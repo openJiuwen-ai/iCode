@@ -1,0 +1,318 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// Standalone DOM helper runtime for iCode browser-use v2 (loaded by driver/chrome.py).
+(() => {
+  if (globalThis.__icodeBrowserV2) return;
+
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const style = el.ownerDocument.defaultView.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 || rect.height > 0;
+  }
+
+  function collectRoots(startRoot) {
+    const roots = [];
+    const seen = new Set();
+    const queue = [startRoot || document];
+    while (queue.length > 0 && roots.length < 256) {
+      const root = queue.shift();
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      roots.push(root);
+      let all;
+      try {
+        all = root.querySelectorAll("*");
+      } catch (_e) {
+        continue;
+      }
+      for (const el of all) {
+        if (el.shadowRoot && !seen.has(el.shadowRoot)) {
+          queue.push(el.shadowRoot);
+        }
+        if (el.tagName === "IFRAME") {
+          try {
+            if (el.contentDocument && !seen.has(el.contentDocument)) {
+              queue.push(el.contentDocument);
+            }
+          } catch (_e) {
+            // Cross-origin iframe: skip safely.
+          }
+        }
+      }
+    }
+    return roots;
+  }
+
+  function queryAllDeep(selector, rootEl) {
+    const out = [];
+    const seen = new Set();
+    for (const root of collectRoots(rootEl || document)) {
+      let matches;
+      try {
+        matches = root.querySelectorAll(selector);
+      } catch (err) {
+        throw new Error("Invalid CSS selector: " + String(err && err.message ? err.message : err));
+      }
+      for (const el of matches) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+    }
+    return out;
+  }
+
+  function findFirst(selector) {
+    const all = queryAllDeep(selector, document);
+    for (const el of all) {
+      if (isVisible(el)) return el;
+    }
+    return all.length > 0 ? all[0] : null;
+  }
+
+  function viewportPoint(el) {
+    let rect = el.getBoundingClientRect();
+    let win = el.ownerDocument.defaultView;
+    let x = rect.left + rect.width / 2;
+    let y = rect.top + rect.height / 2;
+    while (win && win !== window && win.frameElement) {
+      const frameRect = win.frameElement.getBoundingClientRect();
+      x += frameRect.left;
+      y += frameRect.top;
+      win = win.parent;
+    }
+    return { x, y, width: rect.width, height: rect.height };
+  }
+
+  function inspectElement(el) {
+    if (!el || !el.isConnected) return { found: false };
+    try {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    } catch (_e) {
+      el.scrollIntoView();
+    }
+    const pt = viewportPoint(el);
+    const visible = isVisible(el);
+    const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+    const tag = (el.tagName || "").toLowerCase();
+    const editable =
+      !disabled &&
+      !el.readOnly &&
+      (tag === "textarea" ||
+        tag === "select" ||
+        el.isContentEditable ||
+        (tag === "input" && !["hidden", "button", "submit", "reset", "checkbox", "radio"].includes((el.type || "").toLowerCase())));
+    return {
+      found: true,
+      visible,
+      disabled,
+      editable,
+      tag,
+      x: pt.x,
+      y: pt.y,
+      width: pt.width,
+      height: pt.height,
+    };
+  }
+
+  function inspectSelector(selector) {
+    const el = findFirst(selector);
+    if (!el) return { found: false };
+    return inspectElement(el);
+  }
+
+  function fillElement(el, value, clear) {
+    if (!el || !el.isConnected) return { ok: false, error: "not_found", message: "Element is no longer connected." };
+    if (Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true") {
+      return { ok: false, error: "bad_request", message: "Target element is disabled." };
+    }
+    try {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    } catch (_e) {
+      el.scrollIntoView();
+    }
+    el.focus();
+    const tag = (el.tagName || "").toLowerCase();
+    if (el.isContentEditable) {
+      const next = clear ? String(value) : String(el.textContent || "") + String(value);
+      el.textContent = next;
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: String(value) }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { ok: true };
+    }
+    if (tag === "input" || tag === "textarea") {
+      const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      const next = clear ? String(value) : String(el.value || "") + String(value);
+      if (desc && typeof desc.set === "function") {
+        desc.set.call(el, next);
+      } else {
+        el.value = next;
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { ok: true };
+    }
+    return { ok: false, error: "bad_request", message: "Target element <" + tag + "> does not support fill." };
+  }
+
+  function fillSelector(selector, value, clear) {
+    const el = findFirst(selector);
+    if (!el) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
+    return fillElement(el, value, clear);
+  }
+
+  function selectElement(el, value) {
+    if (!el || !el.isConnected) return { ok: false, error: "not_found", message: "Element is no longer connected." };
+    if ((el.tagName || "").toLowerCase() !== "select") {
+      return { ok: false, error: "bad_request", message: "Target element is not a <select>." };
+    }
+    const want = String(value);
+    const options = Array.from(el.options || []);
+    const match =
+      options.find((o) => o.value === want) ||
+      options.find((o) => (o.textContent || "").trim() === want) ||
+      options.find((o) => (o.textContent || "").trim().toLowerCase() === want.toLowerCase());
+    if (!match) {
+      return { ok: false, error: "not_found", message: "No <option> matches " + JSON.stringify(want) };
+    }
+    el.value = match.value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { ok: true };
+  }
+
+  function selectSelector(selector, value) {
+    const el = findFirst(selector);
+    if (!el) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
+    return selectElement(el, value);
+  }
+
+  function scrollTarget(selector, direction) {
+    if (selector) {
+      const el = findFirst(selector);
+      if (!el) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      return { ok: true };
+    }
+    const dx = direction === "left" ? -Math.round(window.innerWidth * 0.75) : direction === "right" ? Math.round(window.innerWidth * 0.75) : 0;
+    const dy = direction === "up" ? -Math.round(window.innerHeight * 0.75) : direction === "down" ? Math.round(window.innerHeight * 0.75) : 0;
+    window.scrollBy(dx, dy);
+    return { ok: true };
+  }
+
+  function readText(selector, offset, maxChars) {
+    let target = document.body || document.documentElement;
+    if (selector) {
+      target = findFirst(selector);
+      if (!target) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
+    }
+    const raw = String((target && (target.innerText || target.textContent)) || "");
+    const clean = raw.replace(/\r\n/g, "\n").trim();
+    const start = Math.max(0, Number(offset) || 0);
+    const limit = Math.max(1, Number(maxChars) || 3500);
+    return { ok: true, text: clean.slice(start, start + limit), totalChars: clean.length };
+  }
+
+  function checkWait(until, selector, value) {
+    if (until === "url") {
+      return window.location.href.includes(String(value || ""));
+    }
+    if (until === "text") {
+      const bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || "");
+      return bodyText.includes(String(value || ""));
+    }
+    if (until === "visible") {
+      const el = selector ? findFirst(selector) : null;
+      return Boolean(el && isVisible(el));
+    }
+    if (until === "editable") {
+      const el = selector ? findFirst(selector) : null;
+      if (!el || !isVisible(el)) return false;
+      const info = inspectElement(el);
+      return Boolean(info.editable);
+    }
+    if (until === "gone") {
+      if (selector) {
+        const el = findFirst(selector);
+        return !el || !isVisible(el);
+      }
+      const bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || "");
+      return !bodyText.includes(String(value || ""));
+    }
+    if (until === "stable") {
+      return document.readyState === "interactive" || document.readyState === "complete";
+    }
+    return false;
+  }
+
+  function extractField(itemEl, spec) {
+    const targets = spec.selector ? queryAllDeep(spec.selector, itemEl) : [itemEl];
+    const readOne = (node) => {
+      if (spec.mode === "exact") return String(node.textContent || "");
+      if (spec.mode === "attr") {
+        const attr = spec.attr;
+        if (attr === "value" && "value" in node) return String(node.value || "");
+        if (attr === "checked" && "checked" in node) return Boolean(node.checked);
+        if (attr === "disabled" && "disabled" in node) return Boolean(node.disabled);
+        const raw = node.getAttribute(attr);
+        return raw === null ? "" : raw;
+      }
+      return String(node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+    };
+    if (spec.multi) return targets.map(readOne);
+    return targets.length > 0 ? readOne(targets[0]) : "";
+  }
+
+  function queryDom(selector, fields, rootSelector, visibleOnly, offset, limit) {
+    let rootEl = document;
+    if (rootSelector) {
+      rootEl = findFirst(rootSelector);
+      if (!rootEl) return { ok: false, error: "not_found", message: "No root matches selector: " + rootSelector };
+    }
+    let matched = queryAllDeep(selector, rootEl);
+    if (visibleOnly) matched = matched.filter(isVisible);
+    const total = matched.length;
+    const scanCap = 2000;
+    const scanCapped = total > scanCap;
+    const slice = matched.slice(offset, offset + limit);
+    const items = slice.map((el, idx) => {
+      const row = { index: offset + idx };
+      if (!fields || fields.length === 0) {
+        row.text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+        return row;
+      }
+      for (const spec of fields) {
+        row[spec.key] = extractField(el, spec);
+      }
+      return row;
+    });
+    return { ok: true, url: window.location.href, totalMatched: total, items, scanCapped };
+  }
+
+  function hasInteractive() {
+    if (document.readyState !== "interactive" && document.readyState !== "complete") return false;
+    const interactive = document.querySelector("a,button,input,select,textarea,[role='button'],[role='link'],canvas");
+    if (interactive) return true;
+    const text = String((document.body && (document.body.innerText || document.body.textContent)) || "").trim();
+    return text.length > 0;
+  }
+
+  globalThis.__icodeBrowserV2 = {
+    inspectElement,
+    inspectSelector,
+    fillElement,
+    fillSelector,
+    selectElement,
+    selectSelector,
+    scrollTarget,
+    readText,
+    checkWait,
+    queryDom,
+    hasInteractive,
+  };
+})();

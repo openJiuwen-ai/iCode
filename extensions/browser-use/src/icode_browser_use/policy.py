@@ -71,6 +71,8 @@ class BrowserConfig:
     close_timeout: float = 10.0
     screenshot_keep: int = 50
     allowed_origins: frozenset[str] = frozenset()
+    executable: str = ""
+    headless: bool = True
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> BrowserConfig:
@@ -87,6 +89,16 @@ class BrowserConfig:
                 return default
             return value if math.isfinite(value) else default
 
+        def flag(name: str, default: bool) -> bool:
+            raw = source.get(_ENV_PREFIX + name, "").strip().lower()
+            if not raw:
+                return default
+            if raw in {"1", "true", "yes", "on"}:
+                return True
+            if raw in {"0", "false", "no", "off"}:
+                return False
+            return default
+
         origins = source.get(_ENV_PREFIX + "ALLOWED_ORIGINS", "")
         return cls(
             max_instances=max(1, int(number("MAX_INSTANCES", defaults.max_instances))),
@@ -99,6 +111,8 @@ class BrowserConfig:
             allowed_origins=frozenset(
                 origin for raw in origins.split(",") if (origin := normalize_origin(raw)) is not None
             ),
+            executable=source.get(_ENV_PREFIX + "EXECUTABLE", "").strip(),
+            headless=flag("HEADLESS", defaults.headless),
         )
 
 

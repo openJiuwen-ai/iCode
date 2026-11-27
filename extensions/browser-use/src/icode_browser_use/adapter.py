@@ -31,8 +31,10 @@ def configure_driver_factory(factory: DriverFactory, config: BrowserConfig | Non
 
 
 def reset_runtime_for_testing() -> None:
+    from .runtime import _default_driver_factory
+
     registry.terminate_all_sync()
-    registry.configure(config=BrowserConfig.from_env())
+    registry.configure(factory=_default_driver_factory, config=BrowserConfig.from_env())
 
 
 @contextmanager

@@ -54,6 +54,12 @@ def _unwired_factory(_owner: Owner, _config: BrowserConfig) -> BrowserDriver:
     raise BrowserError("unavailable", "Browser driver is not configured yet (ChromeDriver lands in Commit #3).")
 
 
+def _default_driver_factory(owner: Owner, config: BrowserConfig) -> BrowserDriver:
+    from .driver import create_chrome_driver
+
+    return create_chrome_driver(owner, config)
+
+
 def _limit(seconds: float) -> float | None:
     return seconds if seconds > 0 else None
 
@@ -85,7 +91,7 @@ class _Slot:
 
 
 class BrowserRegistry:
-    def __init__(self, factory: DriverFactory = _unwired_factory, config: BrowserConfig | None = None) -> None:
+    def __init__(self, factory: DriverFactory = _default_driver_factory, config: BrowserConfig | None = None) -> None:
         self._factory = factory
         self.config = config if config is not None else BrowserConfig.from_env()
         self._slots: dict[OwnerKey, _Slot] = {}

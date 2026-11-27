@@ -310,11 +310,15 @@ async def test_gate_tier1_async_reports_unwired_driver_cleanly_with_isolated_ori
 
 
 def test_gate_cli_tier1_unwired_exits_2_and_writes_report(tmp_path: Path) -> None:
+    from icode_browser_use import adapter
     from icode_browser_use import runtime as runtime_mod
 
     out_path = tmp_path / "report.json"
-    runtime_mod.registry.configure(factory=runtime_mod._unwired_factory)
-    rc = gate_mod.main(["--tier1", "--cases", "l4", "--report", str(out_path)])
+    try:
+        runtime_mod.registry.configure(factory=runtime_mod._unwired_factory)
+        rc = gate_mod.main(["--tier1", "--cases", "l4", "--report", str(out_path)])
+    finally:
+        adapter.reset_runtime_for_testing()
     assert rc == 2
     saved = json.loads(out_path.read_text(encoding="utf-8"))
     assert saved["mode"] == "tier1" and saved["summary"]["skipped"] == 1

@@ -1,0 +1,266 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Owned Chrome/Edge discovery, isolated temporary profile launch, and DevTools endpoint probing."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+from ..protocol import BrowserError
+from .process import ChildProcess, spawn_browser, which_trusted
+
+logger = logging.getLogger(__name__)
+
+_POLL_INTERVAL: Final = 0.05
+_HTTP_TIMEOUT: Final = 5.0
+_WHICH_NAMES: Final = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chrome",
+    "chromium",
+    "chromium-browser",
+    "msedge",
+    "microsoft-edge",
+)
+
+
+@dataclass(frozen=True)
+class LaunchResult:
+    """One launched browser process, its loopback DevTools WS URL, and its isolated temp profile."""
+
+    endpoint: str
+    browser_ws: str
+    child: ChildProcess
+    profile_dir: Path
+
+
+def _fixed_candidates() -> list[str]:
+    if sys.platform == "win32":
+        candidates: list[str] = []
+        for root in (
+            os.environ.get("ProgramFiles"),
+            os.environ.get("ProgramFiles(x86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ):
+            if root:
+                candidates.append(str(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+        for edge_root in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
+            if edge_root:
+                path = str(Path(edge_root) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+                if path not in candidates:
+                    candidates.append(path)
+        prog = os.environ.get("ProgramFiles")
+        if prog:
+            candidates.append(str(Path(prog) / "Chromium" / "Application" / "chrome.exe"))
+        return candidates
+    if sys.platform == "darwin":
+        return [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+    return [
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
+    ]
+
+
+def _win_registry_chrome() -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+            value, _ = winreg.QueryValueEx(key, "")
+    except OSError:
+        return None
+    candidate = str(value).strip().strip('"')
+    return candidate if candidate and os.path.isfile(candidate) else None
+
+
+def discover_chrome(configured: str = "") -> str | None:
+    """Find Chrome/Chromium/Edge: configured path -> standard locations -> HKLM registry -> trusted PATH."""
+    if configured:
+        return configured if os.path.isfile(configured) else None
+    for candidate in _fixed_candidates():
+        if os.path.isfile(candidate):
+            return candidate
+    if registered := _win_registry_chrome():
+        return registered
+    for name in _WHICH_NAMES:
+        if found := which_trusted(name):
+            return found
+    return None
+
+
+def chrome_argv(exe: str, profile: Path, *, headless: bool) -> list[str]:
+    """Owned Chrome flags (ephemeral port, isolated profile, no ``--remote-allow-origins``)."""
+    argv = [
+        exe,
+        "--remote-debugging-port=0",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-popup-blocking",
+        "--hide-crash-restore-bubble",
+        "--window-size=1280,900",
+    ]
+    if headless:
+        argv.append("--headless=new")
+    argv.append("about:blank")
+    return argv
+
+
+def cleanup_profile(profile_dir: Path, *, retries: int = 12, delay: float = 0.08) -> None:
+    """Best-effort recursive deletion of a temporary Chrome profile (retries brief Windows file locks)."""
+    for attempt in range(max(1, retries)):
+        if not profile_dir.exists():
+            return
+        try:
+            shutil.rmtree(profile_dir)
+            return
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(delay)
+    with contextlib.suppress(OSError):
+        shutil.rmtree(profile_dir, ignore_errors=True)
+
+
+def _read_port_file(port_file: Path) -> int | None:
+    try:
+        text = port_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if "\n" not in text:
+        return None
+    first = text.splitlines()[0].strip() if text.strip() else ""
+    try:
+        port = int(first)
+    except ValueError:
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+async def _await_devtools_port(port_file: Path, child: ChildProcess, ready_timeout: float) -> int:
+    deadline = asyncio.get_running_loop().time() + ready_timeout
+    while True:
+        if (port := _read_port_file(port_file)) is not None:
+            return port
+        if not child.alive:
+            raise BrowserError("unavailable", "Browser process exited before DevTools became ready.")
+        if asyncio.get_running_loop().time() >= deadline:
+            raise BrowserError("timeout", f"Timed out waiting for DevToolsActivePort after {ready_timeout:g}s.")
+        await asyncio.sleep(_POLL_INTERVAL)
+
+
+async def _read_http_body(reader: asyncio.StreamReader) -> bytes:
+    status_line = await reader.readline()
+    if not status_line:
+        raise BrowserError("unavailable", "Empty HTTP response from DevTools /json/version.")
+    parts = status_line.decode("latin-1", "replace").split()
+    status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    headers: dict[str, str] = {}
+    while True:
+        line = await reader.readline()
+        if not line or line in (b"\r\n", b"\n"):
+            break
+        text = line.decode("latin-1", "replace").rstrip("\r\n")
+        if ":" in text:
+            name, value = text.split(":", 1)
+            headers[name.strip().lower()] = value.strip()
+    if status != 200:
+        raise BrowserError("unavailable", f"DevTools /json/version returned HTTP {status}.")
+    length = int(headers.get("content-length", "0") or "0")
+    return await reader.readexactly(length) if length else await reader.read()
+
+
+async def _fetch_browser_ws(host: str, port: int) -> str:
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), _HTTP_TIMEOUT)
+    host_header = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    try:
+        request = (
+            "GET /json/version HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            "Accept: application/json\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        writer.write(request.encode("ascii"))
+        await asyncio.wait_for(writer.drain(), _HTTP_TIMEOUT)
+        body = await asyncio.wait_for(_read_http_body(reader), _HTTP_TIMEOUT)
+    finally:
+        with contextlib.suppress(Exception):
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+    payload = json.loads(body.decode("utf-8"))
+    url = str(payload.get("webSocketDebuggerUrl", ""))
+    if not url:
+        raise BrowserError("unavailable", "DevTools /json/version omitted webSocketDebuggerUrl.")
+    return url
+
+
+async def _browser_ws_endpoint(port: int, *, retry_seconds: float = 3.0) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, retry_seconds)
+    last_error = "unknown"
+    while True:
+        for host in ("127.0.0.1", "::1"):
+            try:
+                return await _fetch_browser_ws(host, port)
+            except Exception as exc:  # noqa: BLE001 — try next loopback address
+                last_error = f"{host}: {exc!r}"
+        if loop.time() >= deadline:
+            break
+        await asyncio.sleep(_POLL_INTERVAL)
+    raise BrowserError("unavailable", f"Could not probe DevTools /json/version ({last_error}).")
+
+
+async def launch_chrome(
+    *,
+    executable: str = "",
+    headless: bool = True,
+    ready_timeout: float = 20.0,
+) -> LaunchResult:
+    """Launch an owned Chrome instance with an isolated temporary profile and wait for its CDP endpoint."""
+    exe = discover_chrome(executable)
+    if not exe:
+        hint = f" ({executable})" if executable else ""
+        raise BrowserError("unavailable", f"No Chrome/Chromium/Edge executable found{hint}.")
+    profile_dir = Path(tempfile.mkdtemp(prefix="icode-chrome-"))
+    if sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            os.chmod(profile_dir, 0o700)
+    child: ChildProcess | None = None
+    try:
+        argv = chrome_argv(exe, profile_dir, headless=headless)
+        child = spawn_browser(argv, log_path=profile_dir / "chrome.log", headless=headless)
+        port = await _await_devtools_port(profile_dir / "DevToolsActivePort", child, ready_timeout)
+        browser_ws = await _browser_ws_endpoint(port)
+        return LaunchResult(
+            endpoint=f"http://127.0.0.1:{port}",
+            browser_ws=browser_ws,
+            child=child,
+            profile_dir=profile_dir,
+        )
+    except BaseException:
+        if child is not None:
+            child.terminate_tree_sync(timeout=2.0)
+        cleanup_profile(profile_dir)
+        raise

@@ -1,0 +1,218 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Micro-batch action pipeline: executes 1-8 steps with 4 physical stop gates."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+from ..cdp import CDPClient, CDPConnectionClosed
+from ..protocol import ActionOutcome, BrowserError, DialogInfo, NormalizedStep, PageState, StepReport, StopReason
+
+_KEY_DEFS: dict[str, tuple[str, str, int]] = {
+    "enter": ("Enter", "Enter", 13),
+    "tab": ("Tab", "Tab", 9),
+    "escape": ("Escape", "Escape", 27),
+    "esc": ("Escape", "Escape", 27),
+    "backspace": ("Backspace", "Backspace", 8),
+    "delete": ("Delete", "Delete", 46),
+    "space": (" ", "Space", 32),
+    "arrowup": ("ArrowUp", "ArrowUp", 38),
+    "arrowdown": ("ArrowDown", "ArrowDown", 40),
+    "arrowleft": ("ArrowLeft", "ArrowLeft", 37),
+    "arrowright": ("ArrowRight", "ArrowRight", 39),
+    "home": ("Home", "Home", 36),
+    "end": ("End", "End", 35),
+    "pageup": ("PageUp", "PageUp", 33),
+    "pagedown": ("PageDown", "PageDown", 34),
+}
+
+
+def url_route_key(url: str) -> str:
+    """Return ``scheme://netloc/path`` so query-only changes do not trigger ``navigation_changed``."""
+    parts = urlsplit(url)
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path or '/'}"
+
+
+class PipelineTab(Protocol):
+    session_id: str
+    url: str
+    dialog: DialogInfo | None
+
+
+class PipelineHost(Protocol):
+    @property
+    def is_open(self) -> bool: ...
+
+    def require_cdp(self) -> CDPClient: ...
+
+    async def refresh_tab_meta(self, tab: Any) -> None: ...
+
+    async def capture_state(self, tab: Any) -> PageState: ...
+
+    def dialog_state(self, tab: Any) -> PageState: ...
+
+    async def call_runtime(self, tab: Any, fn: str, *args: Any, timeout: float = 10.0) -> Any: ...
+
+    async def call_on_ref(self, tab: Any, ref: str, fn: str, *args: Any) -> Any: ...
+
+    async def sleep_interruptible(self, seconds: float) -> None: ...
+
+    def begin_popup_tracking(self) -> None: ...
+
+    def popup_opened(self) -> bool: ...
+
+    def end_popup_tracking(self) -> None: ...
+
+
+async def dispatch_click(cdp: CDPClient, session_id: str, x: float, y: float) -> None:
+    for kind, count in (("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)):
+        params: dict[str, Any] = {"type": kind, "x": x, "y": y}
+        if count:
+            params["button"] = "left"
+            params["clickCount"] = count
+        await cdp.send("Input.dispatchMouseEvent", params, session_id=session_id, timeout=5.0)
+
+
+async def _press_key(cdp: CDPClient, session_id: str, raw_key: str) -> None:
+    key, code, vk = _KEY_DEFS.get(raw_key.strip().lower(), (raw_key, raw_key, 0))
+    payload: dict[str, Any] = {"type": "keyDown", "key": key, "code": code}
+    if vk:
+        payload["windowsVirtualKeyCode"] = vk
+    if len(key) == 1:
+        payload["text"] = key
+    await cdp.send("Input.dispatchKeyEvent", payload, session_id=session_id, timeout=5.0)
+    up = dict(payload)
+    up["type"] = "keyUp"
+    up.pop("text", None)
+    await cdp.send("Input.dispatchKeyEvent", up, session_id=session_id, timeout=5.0)
+
+
+async def _wait_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) -> None:
+    deadline = time.monotonic() + step.timeout_ms / 1000.0
+    while True:
+        if not host.is_open:
+            raise CDPConnectionClosed("Browser closed while waiting.")
+        matched = await host.call_runtime(
+            tab, "checkWait", step.until or "text", step.selector, step.value, timeout=3.0
+        )
+        if matched:
+            return
+        if time.monotonic() >= deadline:
+            raise BrowserError("timeout", f"Timed out after {step.timeout_ms}ms waiting for {step.until}.")
+        await host.sleep_interruptible(min(0.05, max(0.01, deadline - time.monotonic())))
+
+
+async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) -> None:
+    if step.op == "click_xy":
+        x = 0.0 if step.x is None else step.x
+        y = 0.0 if step.y is None else step.y
+        await dispatch_click(host.require_cdp(), tab.session_id, x, y)
+        return
+    if step.op in {"click", "hover"}:
+        info = (
+            await host.call_on_ref(tab, step.ref, "inspectElement")
+            if step.ref
+            else await host.call_runtime(tab, "inspectSelector", step.selector)
+        )
+        if not isinstance(info, dict) or not info.get("found"):
+            code = "stale_ref" if step.ref else "not_found"
+            raise BrowserError(code, f"Target {step.ref or step.selector!r} was not found.")
+        if info.get("disabled"):
+            raise BrowserError("bad_request", f"Target {step.ref or step.selector!r} is disabled.")
+        x, y = float(info["x"]), float(info["y"])
+        if step.op == "hover":
+            await host.require_cdp().send(
+                "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, session_id=tab.session_id
+            )
+        else:
+            await dispatch_click(host.require_cdp(), tab.session_id, x, y)
+        return
+    if step.op == "fill":
+        res = (
+            await host.call_on_ref(tab, step.ref, "fillElement", step.value, step.clear)
+            if step.ref
+            else await host.call_runtime(tab, "fillSelector", step.selector, step.value, step.clear)
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            err = str((res or {}).get("error") or "not_found")
+            code = "bad_request" if err == "bad_request" else ("stale_ref" if step.ref else "not_found")
+            raise BrowserError(code, str((res or {}).get("message") or "fill failed."))
+        return
+    if step.op == "select":
+        res = (
+            await host.call_on_ref(tab, step.ref, "selectElement", step.value)
+            if step.ref
+            else await host.call_runtime(tab, "selectSelector", step.selector, step.value)
+        )
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise BrowserError("not_found", str((res or {}).get("message") or "select failed."))
+        return
+    if step.op == "scroll":
+        res = await host.call_runtime(tab, "scrollTarget", step.selector, step.direction)
+        if not isinstance(res, dict) or not res.get("ok"):
+            raise BrowserError("not_found", str((res or {}).get("message") or "scroll failed."))
+        return
+    if step.op == "press":
+        await _press_key(host.require_cdp(), tab.session_id, step.value)
+        return
+    if step.op == "wait":
+        await _wait_step(host, tab, step)
+
+
+async def execute_batch(
+    host: PipelineHost,
+    tab: PipelineTab,
+    steps: Sequence[NormalizedStep],
+    *,
+    run_step: Callable[[PipelineHost, PipelineTab, NormalizedStep], Awaitable[None]] = _run_step,
+) -> ActionOutcome:
+    """Execute 1-8 steps with fail-fast stop on dialog, popup, route change, or step error."""
+    await host.refresh_tab_meta(tab)
+    start_route = url_route_key(tab.url)
+    reports: list[StepReport] = []
+    stop_reason: StopReason = ""
+    nav_changed = False
+    host.begin_popup_tracking()
+    try:
+        for idx, step in enumerate(steps, 1):
+            if nav_changed and step.op != "wait":
+                break
+            target = step.ref or step.selector or (f"({step.x},{step.y})" if step.x is not None else step.value)
+            try:
+                await run_step(host, tab, step)
+                reports.append(StepReport(idx, step.op, "ok", target))
+            except CDPConnectionClosed:
+                raise
+            except BrowserError as exc:
+                if exc.code == "unavailable" and not host.is_open:
+                    raise
+                reports.append(StepReport(idx, step.op, "error", target, exc.message))
+                stop_reason = "step_failed"
+                break
+            if step.op in {"click", "click_xy", "press"}:
+                await host.sleep_interruptible(0.08)
+            if tab.dialog is not None:
+                stop_reason = "dialog_opened"
+                break
+            if host.popup_opened():
+                stop_reason = "popup_opened"
+                break
+            await host.refresh_tab_meta(tab)
+            if url_route_key(tab.url) != start_route:
+                if nav_changed:
+                    stop_reason = "navigation_changed"
+                    break
+                nav_changed = True
+                if idx >= len(steps) or steps[idx].op != "wait":
+                    stop_reason = "navigation_changed"
+                    break
+        if nav_changed and not stop_reason:
+            stop_reason = "navigation_changed"
+    finally:
+        host.end_popup_tracking()
+    state = await host.capture_state(tab) if tab.dialog is None else host.dialog_state(tab)
+    return ActionOutcome(state=state, steps=tuple(reports), stop_reason=stop_reason)
