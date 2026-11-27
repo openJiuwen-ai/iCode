@@ -13,6 +13,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 from rich.markup import escape
@@ -105,6 +106,10 @@ _MODEL_SETTINGS_TITLE = msg("tui.model_config.title.settings", fallback="Model S
 _VALIDATION_ERROR_TITLE = msg("tui.model_config.title.validation_error", fallback="Validation Error")
 _SAVE_ERROR_TITLE = msg("tui.model_config.title.save_error", fallback="Save Error")
 _MODEL_PROFILE_SAVED = msg("tui.model_config.saved", fallback="Model profile saved")
+_MODEL_PROFILE_FILE_MISSING = msg(
+    "tui.model_config.delete.file_missing",
+    fallback="Model profile file was not found on disk; removed the stale entry.",
+)
 _CONFIGURATION_TITLE = msg("tui.model_config.title.configuration", fallback="Model Configuration")
 _PROFILE_NAME = msg("tui.model_config.profile_name", fallback="Profile Name")
 _PROFILE_NAME_PLACEHOLDER = msg(
@@ -2072,8 +2077,28 @@ class ModelConfigScreen(BaseDialog[str]):
         active_profile = resolve_profile_selector(self._registry, get_active_profile_id())
         was_runtime_effective = active_profile is not None and active_profile.id == profile_id
 
-        await asyncio.to_thread(delete_profile, profile_id)
+        # Resolve the real source path from the registry before calling
+        # delete_profile, because delete_profile only checks `<id>.yaml` and
+        # will miss files stored under different spelling (e.g. `.yml`) or
+        # whose filename does not match the explicit id in the YAML body.
+        source_path: Path | None = None
+        for path, p in self._registry.sources.items():
+            if p.id == profile_id:
+                source_path = path
+                break
+
+        disk_present = source_path is not None and source_path.is_file()
+        deleted = await asyncio.to_thread(delete_profile, profile_id)
         self._registry.remove(profile_id)
+        if not deleted and not disk_present:
+            # The file was truly absent on disk — the registry row was stale.
+            self.notify(
+                self._render_toast(_MODEL_PROFILE_FILE_MISSING.bind()),
+                title=self._render_toast(_MODEL_SETTINGS_TITLE.bind()),
+                severity="warning",
+                timeout=5,
+                markup=False,
+            )
 
         profiles = self._listed_profiles()
         seeded_default = not profiles
