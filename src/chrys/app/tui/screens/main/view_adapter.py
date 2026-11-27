@@ -664,6 +664,7 @@ class MainScreenViewAdapter:
                 on_surfaces_changed=remember,
                 workspaces=state_store.workspace_registry,
                 current_workspace_name=membership.name if (membership := self._state.workspace.membership) else None,
+                on_session_deleted=None if workflow_mode else self._screen._workspace_sessions_changed,
             ),
             on_result,
         )
@@ -890,6 +891,7 @@ class MainScreenViewAdapter:
         panel.update_welcome(profile=profile, cwd=cwd)
         self.update_toc()
         self.clear_todos()
+        self._screen._workspace_sessions_changed()
         with contextlib.suppress(Exception):
             self._screen.query_one(SidebarPanel).context_panel.reset()
 
