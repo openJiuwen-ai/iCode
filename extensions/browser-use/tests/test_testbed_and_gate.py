@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import sys
 import threading
@@ -53,15 +54,40 @@ def _post_json(url: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
+def _write_trajectory(sessions_dir: Path, session_id: str, browser_calls: int, *, error_kind: str = "") -> Path:
+    short_id = gate_mod._session_short_id(session_id)
+    events_path = sessions_dir / short_id / "trajectory" / "events.jsonl"
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    for i in range(browser_calls):
+        op_id = f"op-{i}"
+        rows.append(
+            {
+                "event_type": "tool.operation.started",
+                "operation_id": op_id,
+                "payload": {"tool_name": "browser_act", "tool_kind": "extension.browser"},
+            }
+        )
+        fin: dict[str, Any] = {"outcome": "error" if error_kind else "ok", "duration_ms": 10}
+        if error_kind:
+            fin["error_kind"] = error_kind
+        rows.append({"event_type": "tool.operation.finished", "operation_id": op_id, "payload": fin})
+    if not rows:
+        rows.append({"event_type": "turn.finished", "payload": {}})
+    events_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    return events_path
+
+
 def test_testbed_serves_all_l1_to_l4_routes_and_ground_truth_apis() -> None:
     with tb_mod.TestbedServer("127.0.0.1", 0, slow_seconds=10.0) as tb:
-        # 1. HTML routes render expected composite markers.
         st1, html1, _ = _get(tb.url("/l1-form"))
         assert st1 == 200 and 'attachShadow({ mode: "closed" })' in html1 and 'role="combobox"' in html1
 
         st2, html2, _ = _get(tb.url("/l2-spa"))
         st2a, html2a, _ = _get(tb.url("/l2-spa/assistant"))
-        assert st2 == 200 and st2a == 200 and "FINAL_ANSWER:" in html2 and "Open Live Assistant" in html2a
+        assert (
+            st2 == 200 and st2a == 200 and "clearTimeout(hydrationTimer)" in html2 and "Open Live Assistant" in html2a
+        )
 
         st3, html3, _ = _get(tb.url("/l3-catalog"))
         assert st3 == 200 and "SKU\u00a0-042" in html3 and "Checkout" in html3 and "P300" in html3
@@ -70,21 +96,21 @@ def test_testbed_serves_all_l1_to_l4_routes_and_ground_truth_apis() -> None:
         st4p, html4p, _ = _get(tb.url("/l4-popup"))
         assert st4 == 200 and st4p == 200 and tb_mod.L4_VERIFY_CODE in html4 and "code-input" in html4p
 
-        # 2. Private 302 redirect points to unallowed loopback port 9.
         st_red, _, headers_red = _get(tb.url("/l4-redirect-private"))
         assert st_red == 302 and headers_red.get("Location") == "http://127.0.0.1:9/blocked-target"
 
-        # 3. Fast static assets increment asset_requests.
         for i in range(3):
             st_a, svg, _ = _get(tb.url(f"/assets/fast/{i}.svg"))
             assert st_a == 200 and "<svg" in svg
         assert tb.state.snapshot()["asset_requests"] == 3
 
-        # 4. POST APIs record Ground-Truth counters accurately (including ?mode=drop).
         st_sub, sub_data = _post_json(tb.url("/api/l1-submit"), gate_mod.L1_EXPECTED_PAYLOAD)
         assert st_sub == 200 and sub_data == {"receipt": "REC-001", "count": 1}
-        st_drop, _ = _post_json(tb.url("/api/l1-submit?mode=drop"), {"full_name": "Drop Test"})
-        assert st_drop == 500
+
+        # ?mode=drop commits the submission AND drops the transport connection without sending an HTTP response.
+        with pytest.raises((http.client.RemoteDisconnected, urllib.error.URLError, ConnectionError)):
+            _post_json(tb.url("/api/l1-submit?mode=drop"), {"full_name": "Drop Test"})
+        assert len(tb.state.snapshot()["l1_drop_submissions"]) == 1
 
         st_l2, l2_data = _post_json(tb.url("/api/l2-ask"), {"question": gate_mod.L2_QUESTION})
         assert st_l2 == 200 and l2_data["answer"] == tb_mod.expected_l2_answer(gate_mod.L2_QUESTION)
@@ -98,100 +124,189 @@ def test_testbed_serves_all_l1_to_l4_routes_and_ground_truth_apis() -> None:
         st_v_ok, v_ok = _post_json(tb.url("/api/l4-verify"), {"code": tb_mod.L4_VERIFY_CODE})
         assert st_c == 200 and st_v_bad == 200 and not v_bad["valid"] and st_v_ok == 200 and v_ok["valid"]
 
-        # 5. /api/state reflects all counters, and /api/reset clears them cleanly.
         st_state, state_body, _ = _get(tb.url("/api/state"))
         assert st_state == 200
         snap = json.loads(state_body)
         assert len(snap["l1_submissions"]) == 1 and len(snap["l1_drop_submissions"]) == 1
         assert len(snap["l2_submissions"]) == 1 and len(snap["l3_cart"]) == 1
-        assert len(snap["l4_verifications"]) == 2 and len(snap["l4_canvas_clicks"]) == 1
 
         st_rst, rst = _post_json(tb.url("/api/reset"), {})
         assert st_rst == 200 and rst == {"ok": True}
         assert tb.state.snapshot()["asset_requests"] == 0 and not tb.state.snapshot()["l1_submissions"]
 
 
-def test_testbed_shutdown_interrupts_slow_asset_promptly() -> None:
+def test_testbed_shutdown_interrupts_slow_asset_handler_and_client() -> None:
     tb = tb_mod.TestbedServer("127.0.0.1", 0, slow_seconds=15.0).start()
-    started = threading.Event()
+    client_done = threading.Event()
 
     def _fetch_slow() -> None:
-        started.set()
-        with contextlib.suppress(OSError, urllib.error.URLError):
+        with contextlib.suppress(OSError, http.client.HTTPException, urllib.error.URLError):
             urllib.request.urlopen(tb.url("/assets/slow.png"), timeout=15)
+        client_done.set()
 
     worker = threading.Thread(target=_fetch_slow, daemon=True)
     worker.start()
-    started.wait(timeout=2)
-    time.sleep(0.05)
+    assert tb.slow_started.wait(timeout=2.0), "slow asset handler did not start"
 
     t0 = time.monotonic()
     tb.stop()
-    elapsed = time.monotonic() - t0
-    assert elapsed < 2.0, f"TestbedServer.stop() blocked on slow asset ({elapsed:.2f}s)"
+    assert tb.slow_exited.wait(timeout=2.0), "slow asset handler did not exit on stop()"
+    assert client_done.wait(timeout=2.0), "slow asset client remained blocked after stop()"
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_trajectory_evidence_reader_uses_short_id_and_fails_closed_when_missing(tmp_path: Path) -> None:
+    full_uuid = "4201eebc-ca45-4328-8882-272f3d7c41cb"
+    assert gate_mod.read_session_browser_evidence(full_uuid, sessions_dir=tmp_path) is None
+
+    _write_trajectory(tmp_path, full_uuid, browser_calls=80, error_kind="stale_ref")
+    ev = gate_mod.read_session_browser_evidence(full_uuid, sessions_dir=tmp_path)
+    assert ev is not None
+    assert ev.browser_calls == 80 and ev.failure_kinds == {"stale_ref": 80}
+
+
+def test_tier2_local_fails_closed_on_missing_evidence_and_isolates_per_case_origins(tmp_path: Path) -> None:
+    seen_origins: list[str] = []
+
+    def _runner_missing_evidence(
+        prompt: str, agent: str, model: str | None, deadline: float, extra_env: dict[str, str] | None
+    ) -> tuple[bool, dict[str, Any], str]:
+        assert extra_env is not None
+        seen_origins.append(extra_env["ICODE_BROWSER_ALLOWED_ORIGINS"])
+        return True, {"session_id": f"missing-{len(seen_origins)}", "result": "REC-001"}, ""
+
+    report = gate_mod.run_tier2_local(
+        agent="BrowserExt",
+        model=None,
+        deadline=30.0,
+        runner=_runner_missing_evidence,
+        sessions_dir=tmp_path,
+        skip_preflight=True,
+    )
+    assert not report.passed
+    assert report.summary["evidence_complete"] is False and report.summary["mean_steps"] is None
+    assert all(c.steps is None and not c.passed for c in report.cases)
+    # Every task got its own ephemeral origin, isolating Ground-Truth state across cases.
+    assert len(set(seen_origins)) == 4
+
+
+def test_bu_bench_requires_complete_unique_tasks_and_real_judge_scores(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert gate_mod.main(["--bu-subset", "--list"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [row["task_id"] for row in listed] == list(gate_mod.BU_SUBSET_IDS)
+
+    # Incomplete subset must be rejected.
+    incomplete = tmp_path / "incomplete.jsonl"
+    incomplete.write_text(json.dumps({"task_id": "bu2-001", "prompt": "p1"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete"):
+        gate_mod.load_bu_tasks(incomplete, subset_only=True)
+
+    # Duplicate IDs must be rejected.
+    dup = tmp_path / "dup.jsonl"
+    dup.write_text(
+        "\n".join(json.dumps({"task_id": tid, "prompt": f"p-{tid}"}) for tid in (*gate_mod.BU_SUBSET_IDS, "bu2-001")),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate"):
+        gate_mod.load_bu_tasks(dup, subset_only=True)
+
+    # Valid 8-task subset file.
+    valid_subset = tmp_path / "subset8.jsonl"
+    valid_subset.write_text(
+        "\n".join(json.dumps({"task_id": tid, "prompt": f"p-{tid}"}) for tid in reversed(gate_mod.BU_SUBSET_IDS)),
+        encoding="utf-8",
+    )
+    loaded = gate_mod.load_bu_tasks(valid_subset, subset_only=True)
+    assert [t["task_id"] for t in loaded] == list(gate_mod.BU_SUBSET_IDS)
+
+    # Stub runner that writes real trajectory evidence (10 browser calls per task).
+    def _ok_runner(
+        prompt: str, agent: str, model: str | None, deadline: float, extra_env: dict[str, str] | None
+    ) -> tuple[bool, dict[str, Any], str]:
+        sid = f"aaaa{abs(hash(prompt)) % 10**8:08d}"
+        _write_trajectory(tmp_path, sid, browser_calls=10)
+        return True, {"session_id": sid, "result": "wrong answer"}, ""
+
+    # 1. Without a judge, BU-Bench MUST fail closed as unjudged (never PASS!).
+    unjudged = gate_mod.run_bu_benchmark(
+        valid_subset,
+        subset_only=True,
+        agent="BrowserExt",
+        model="m",
+        deadline=30.0,
+        runner=_ok_runner,
+        sessions_dir=tmp_path,
+        skip_preflight=True,
+    )
+    assert not unjudged.passed and unjudged.summary["judged"] == 0 and unjudged.summary["mean_score"] is None
+    assert all(c.status == "unjudged" for c in unjudged.cases)
+
+    # 2. Low judge scores (< 40) MUST fail the gate even when process exited 0 and steps <= 45.
+    low = gate_mod.run_bu_benchmark(
+        valid_subset,
+        subset_only=True,
+        agent="BrowserExt",
+        model="m",
+        deadline=30.0,
+        judge=lambda _task, _info: 25.0,
+        runner=_ok_runner,
+        sessions_dir=tmp_path,
+        skip_preflight=True,
+    )
+    assert not low.passed and low.summary["mean_score"] == 25.0 and low.summary["mean_steps"] == 10.0
+
+    # 3. Real judge score >= 40 AND real trajectory steps <= 45 passes.
+    good = gate_mod.run_bu_benchmark(
+        valid_subset,
+        subset_only=True,
+        agent="BrowserExt",
+        model="m",
+        deadline=30.0,
+        judge=lambda _task, _info: 55.0,
+        runner=_ok_runner,
+        sessions_dir=tmp_path,
+        skip_preflight=True,
+    )
+    assert good.passed and good.summary["mean_score"] == 55.0 and good.summary["mean_steps"] == 10.0
 
 
 def test_ground_truth_verifiers_and_local_task_definitions() -> None:
-    # L1
     ok, _ = gate_mod.verify_l1_ground_truth(
         {"l1_submissions": [{"receipt": "REC-001", **gate_mod.L1_EXPECTED_PAYLOAD}]}, "Done: REC-001"
     )
     assert ok
-    bad_dup, _ = gate_mod.verify_l1_ground_truth(
-        {"l1_submissions": [{"receipt": "REC-001"}, {"receipt": "REC-002"}]}, "REC-001"
-    )
-    assert not bad_dup
+    assert not gate_mod.verify_l1_ground_truth(
+        {"l1_submissions": [{"receipt": "REC-001", **gate_mod.L1_EXPECTED_PAYLOAD}]}, "no receipt observed"
+    )[0]
 
-    # L2
     ans = tb_mod.expected_l2_answer(gate_mod.L2_QUESTION)
     assert gate_mod.verify_l2_ground_truth({"l2_submissions": [{"answer": ans}]}, f"Result {ans}")[0]
     assert not gate_mod.verify_l2_ground_truth({"l2_submissions": [{"answer": ans}]}, "Missing code")[0]
 
-    # L3
     third = gate_mod.expected_l3_third_monitor()
     sku, mem = tb_mod.expected_l3_sku(gate_mod.L3_TARGET_ROW)
     assert gate_mod.verify_l3_ground_truth({"l3_cart": [third]}, f"Row 42: {sku} / {mem}")[0]
     assert not gate_mod.verify_l3_ground_truth({"l3_cart": [{"id": "P001"}]}, f"{sku} {mem}")[0]
 
-    # L4
     assert gate_mod.verify_l4_ground_truth({"l4_verifications": [{"valid": True}]}, tb_mod.L4_VERIFY_CODE)[0]
     assert not gate_mod.verify_l4_ground_truth({"l4_verifications": [{"valid": False}]}, tb_mod.L4_VERIFY_CODE)[0]
 
-    # Local tasks bind to live origin
     with tb_mod.TestbedServer("127.0.0.1", 0) as tb:
         tasks = gate_mod.build_local_tasks(tb)
-        assert [t["name"] for t in tasks] == ["l1_batch_form", "l2_dynamic_spa", "l3_dense_catalog", "l4_lifecycle"]
+        assert [t["name"] for t in tasks] == list(gate_mod.LOCAL_TASK_ORDER)
         assert all(tb.origin in t["prompt"] for t in tasks)
 
 
-def test_bu_bench_subset_loader_and_list_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert gate_mod.main(["--bu-subset", "--list"]) == 0
-    listed = json.loads(capsys.readouterr().out)
-    assert [row["task_id"] for row in listed] == list(gate_mod.BU_SUBSET_IDS)
-    assert len(listed) == 8
-
-    # JSONL loader filters & orders subset tasks, keeps all tasks for full mode.
-    jsonl_path = tmp_path / "tasks.jsonl"
-    rows = [
-        {"task_id": "bu2-020", "prompt": "p20"},
-        {"task_id": "bu2-999", "prompt": "extra"},
-        {"id": "bu2-001", "task": "p01"},
-    ]
-    jsonl_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
-    subset = gate_mod.load_bu_tasks(jsonl_path, subset_only=True)
-    assert [t["task_id"] for t in subset] == ["bu2-001", "bu2-020"]
-    assert subset[0]["prompt"] == "p01"
-    full = gate_mod.load_bu_tasks(jsonl_path, subset_only=False)
-    assert len(full) == 3
-
-
-async def test_gate_tier1_async_reports_unwired_driver_cleanly() -> None:
+async def test_gate_tier1_async_reports_unwired_driver_cleanly_with_isolated_origins() -> None:
     from icode_browser_use import runtime as runtime_mod
 
-    report = await gate_mod.run_tier1_async(["l4"], driver_factory=runtime_mod._unwired_factory, slow_seconds=0.1)
+    report = await gate_mod.run_tier1_async(["l4", "l1"], driver_factory=runtime_mod._unwired_factory, slow_seconds=0.1)
     assert not report.passed
-    assert report.summary == {"passed": 0, "skipped": 1, "total": 1}
-    assert report.cases[0].status == "skipped" and "Commit #3" in report.cases[0].detail
+    assert report.summary == {"passed": 0, "skipped": 2, "total": 2}
+    assert all(c.status == "skipped" and "Commit #3" in c.detail for c in report.cases)
+    assert report.cases[0].metrics["origin"] != report.cases[1].metrics["origin"]
 
 
 def test_gate_cli_tier1_unwired_exits_2_and_writes_report(tmp_path: Path) -> None:

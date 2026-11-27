@@ -126,10 +126,22 @@ def truncate_head_tail(lines: Sequence[str], max_chars: int, *, hint: str = "scr
 def _format_tabs(tabs: Sequence[p.TabInfo]) -> str:
     if len(tabs) <= 1:
         return "tabs=1/1"
-    active = next((i for i, t in enumerate(tabs, 1) if t.active), 1)
-    items = [f'{_one(t.tab_id, 16)}{"*" if t.active else ""}:"{_one(t.title, 32, quote=True)}"' for t in tabs[:8]]
-    extra = f" +{len(tabs) - 8} more" if len(tabs) > 8 else ""
-    return f"tabs={active}/{len(tabs)} [{', '.join(items)}{extra}]"
+    active_idx = next((i for i, t in enumerate(tabs) if t.active), 0)
+    shown_indices = list(range(min(8, len(tabs))))
+    if active_idx >= 8:
+        shown_indices = [*range(7), active_idx]
+    shown_set = set(shown_indices)
+    items = [
+        f'{_one(tabs[i].tab_id, 16)}{"*" if tabs[i].active else ""}:"{_one(tabs[i].title, 32, quote=True)}"'
+        for i in shown_indices
+    ]
+    hidden = [tabs[i] for i in range(len(tabs)) if i not in shown_set]
+    if hidden:
+        extra_ids = ", ".join(_one(t.tab_id, 16) for t in hidden[:24])
+        extra = f" +{len(hidden)} more: {extra_ids}"
+    else:
+        extra = ""
+    return f"tabs={active_idx + 1}/{len(tabs)} [{', '.join(items)}{extra}]"
 
 
 def render_state_header(state: p.PageState) -> str:
@@ -203,25 +215,38 @@ def _raw_prefix_for_clean_limit(raw: str, limit: int) -> int:
 
 
 def render_read_outcome(outcome: p.ReadOutcome, max_tokens: int) -> str:
-    header = render_state_header(outcome.state)
+    full_header = render_state_header(outcome.state)
     if outcome.mode == "snapshot":
-        return _fit(
-            lambda chars: f"{header}\n{render_view_section(outcome.state, max_chars=chars)}",
-            outcome.max_chars,
-            max_tokens,
-            floor=120,
-        )
+
+        def _snap(chars: int) -> str:
+            hdr = full_header if len(full_header) <= chars - 60 else full_header[: max(24, chars - 61)] + "…"
+            view = render_view_section(outcome.state, max_chars=max(40, chars - len(hdr) - 1))
+            out = f"{hdr}\n{view}"
+            return out[: max(1, chars - 1)] + "…" if len(out) > chars else out
+
+        return _fit(_snap, outcome.max_chars, max_tokens, floor=200)
+
     raw = outcome.text
     total = max(outcome.total_chars, outcome.offset + len(raw))
 
     def _text(chars: int) -> str:
-        limit = max(80, chars - len(header) - 64)
+        # Reserve space for the [TEXT] meta line and at least a short body slice so max_chars is strictly honored.
+        worst_meta = f"[TEXT] (offset={outcome.offset}, shown={total}, total={total}, next_offset={total})"
+        max_hdr = max(24, chars - len(worst_meta) - 24)
+        hdr = full_header if len(full_header) <= max_hdr else full_header[: max_hdr - 1] + "…"
+        limit = max(1, chars - len(hdr) - len(worst_meta) - 2)
         consumed = _raw_prefix_for_clean_limit(raw, limit)
         shown = sanitize_text(raw[:consumed])
         end = outcome.offset + consumed
         more = f", next_offset={end}" if end < total else ""
         meta = f"[TEXT] (offset={outcome.offset}, shown={len(shown)}, total={total}{more})"
-        return f"{header}\n{meta}\n{shown or '(empty)'}"
+        body = shown or "(empty)"
+        out = f"{hdr}\n{meta}\n{body}"
+        if len(out) > chars:
+            # Trim only body if "(empty)" pushed past the exact cap; meta header stays intact.
+            room = max(0, chars - len(hdr) - len(meta) - 2)
+            out = f"{hdr}\n{meta}\n{body[:room]}"
+        return out
 
     return _fit(_text, outcome.max_chars, max_tokens, floor=200)
 
@@ -258,7 +283,14 @@ def _render_query(outcome: p.QueryOutcome, max_chars: int, url_keys: frozenset[s
         return rendered
     if kept and len(compact := _dump(kept, compact=True)) <= max_chars:
         return compact
-    return _dump([], too_large=bool(kept), compact=True)
+    fallback = _dump([], too_large=bool(kept), compact=True)
+    if len(fallback) > max_chars:
+        safe_url, safe_sel = safe_url[:24], safe_sel[:16]
+        fallback = _dump([], too_large=bool(kept), compact=True)
+    if len(fallback) > max_chars:
+        safe_url, safe_sel = "", ""
+        fallback = _dump([], too_large=bool(kept), compact=True)
+    return fallback
 
 
 def render_query_outcome(

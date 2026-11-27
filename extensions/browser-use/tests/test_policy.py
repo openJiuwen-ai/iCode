@@ -51,6 +51,18 @@ def test_config_is_a_parsed_snapshot_with_safe_fallbacks() -> None:
     assert cfg.op_timeout == 0 and cfg.screenshot_keep == 0
     assert cfg.allowed_origins == {"http://127.0.0.1:8765", "http://localhost:3000"}
 
+    # Non-finite values (inf, -inf, nan) must never crash int() conversion or silently disable deadlines.
+    non_finite = BrowserConfig.from_env(
+        {
+            "ICODE_BROWSER_MAX_INSTANCES": "inf",
+            "ICODE_BROWSER_SCREENSHOT_KEEP": "nan",
+            "ICODE_BROWSER_OP_TIMEOUT": "inf",
+            "ICODE_BROWSER_START_TIMEOUT": "-inf",
+            "ICODE_BROWSER_CLOSE_TIMEOUT": "NaN",
+        }
+    )
+    assert non_finite == BrowserConfig()
+
 
 def test_tool_specs_cover_exactly_the_eight_tools_and_the_dialog_allowlist() -> None:
     assert set(TOOL_SPECS) == {

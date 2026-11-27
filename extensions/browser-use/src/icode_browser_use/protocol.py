@@ -345,17 +345,51 @@ def validate_read_request(mode: ReadMode, ref: str, selector: str, offset: int, 
     return ReadRequest(mode, clean_ref, clean_sel, offset, max(200, min(12000, max_chars)))
 
 
+def _split_query_spec(spec: str) -> tuple[str, bool, str]:
+    """Split a trailing top-level ``@exact`` / ``@attr`` suffix, ignoring ``@`` inside ``[...]`` or quotes."""
+    quote: str | None = None
+    bracket_depth = 0
+    paren_depth = 0
+    escaped = False
+    split_at = -1
+    for index, ch in enumerate(spec):
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "@" and bracket_depth == 0 and paren_depth == 0:
+            split_at = index
+    if split_at < 0:
+        return spec, False, ""
+    return spec[:split_at], True, spec[split_at + 1 :]
+
+
 def _parse_query_field(key: str, raw_spec: str) -> QueryFieldSpec:
     if not _FIELD_KEY_RE.fullmatch(key) or key in _RESERVED_KEYS:
         raise BrowserError("bad_request", f"Invalid or reserved field key {key!r}.")
     if not (spec := raw_spec.strip()):
         raise BrowserError("bad_request", f"Field {key!r} extraction spec must not be empty.")
-    sel_part, at, target = spec.rpartition("@") if "@" in spec else (spec, "", "")
+    sel_part, has_at, target = _split_query_spec(spec)
     sel_part, target = sel_part.strip(), target.strip().lower()
     if (multi := sel_part.endswith("[]")) and not (sel_part := sel_part[:-2].strip()):
         raise BrowserError("bad_request", f"Field {key!r} using '[]' requires a selector before '[]'.")
-    if not at or target == "exact":
-        return QueryFieldSpec(key, sel_part, "exact" if at else "text", "", multi)
+    if not has_at or target == "exact":
+        return QueryFieldSpec(key, sel_part, "exact" if has_at else "text", "", multi)
     if _QUERY_ATTR_RE.fullmatch(target) and not (
         target.startswith("data-") and _SECRET_DATA_ATTR_RE.search(target[5:])
     ):

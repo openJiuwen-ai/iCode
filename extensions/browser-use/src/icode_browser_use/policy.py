@@ -9,6 +9,7 @@ here; the adapter gate and the registry only execute these decisions (zero chrys
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -78,10 +79,13 @@ class BrowserConfig:
 
         def number(name: str, default: float) -> float:
             raw = source.get(_ENV_PREFIX + name, "").strip()
+            if not raw:
+                return default
             try:
-                return float(raw) if raw else default
+                value = float(raw)
             except ValueError:
                 return default
+            return value if math.isfinite(value) else default
 
         origins = source.get(_ENV_PREFIX + "ALLOWED_ORIGINS", "")
         return cls(

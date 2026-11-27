@@ -49,6 +49,7 @@ from icode_browser_use.protocol import (
     QueryOutcome,
     ReadOutcome,
     ReadRequest,
+    ScreenshotOutcome,
     StepReport,
     TabInfo,
     ViewElement,
@@ -355,6 +356,9 @@ def test_four_rule_browser_query_validation() -> None:
             "author": "div@data-author",
             "row_key": "li@data-key",
             "session_slot": "div@data-session-id",
+            "email_text": 'a[href*="user@example.com"]',
+            "email_href": 'a[href*="user@example.com"]@href',
+            "email_exact": "a[data-email='a@b.test']@exact",
         },
         root="@e12",
         visible_only=True,
@@ -377,6 +381,9 @@ def test_four_rule_browser_query_validation() -> None:
         QueryFieldSpec("author", "div", "attr", "data-author", False),
         QueryFieldSpec("row_key", "li", "attr", "data-key", False),
         QueryFieldSpec("session_slot", "div", "attr", "data-session-id", False),
+        QueryFieldSpec("email_text", 'a[href*="user@example.com"]', "text", "", False),
+        QueryFieldSpec("email_href", 'a[href*="user@example.com"]', "attr", "href", False),
+        QueryFieldSpec("email_exact", "a[data-email='a@b.test']", "exact", "", False),
     )
     query = {"selector": "li", "fields": None, "visible_only": True, "offset": 0, "limit": 10, "max_chars": 2000}
     assert validate_query_request(root="h2", **query).root == "h2"
@@ -563,6 +570,43 @@ def test_read_text_next_offset_tracks_raw_chars_across_stripped_control_chars() 
         ReadOutcome(state=state, mode="text", text="\x00" * 120, total_chars=200, offset=10, max_chars=200), 4000
     )
     assert "shown=0, total=200, next_offset=130" in ctrl_only.splitlines()[1]
+
+
+def test_ninth_tab_id_is_discoverable_and_max_chars_is_strictly_bounded() -> None:
+    tabs = tuple(TabInfo(f"t{i}", f"Tab {i}", f"https://shop.test/{i}", active=(i == 9)) for i in range(1, 11))
+    hdr = render_state_header(PageState(url="https://shop.test/9", title="Tab 9", tabs=tabs))
+    assert 't9*:"Tab 9"' in hdr and "t10" in hdr and "t8" in hdr
+
+    # Strict max_chars=200 even with a long state header (both text and snapshot) and oversized query fallback.
+    long_state = PageState(
+        url="https://shop.example/" + "segment/" * 25,
+        title="Very Long Page Title " * 4,
+        tabs=tabs,
+        elements=(ViewElement("e1", "button", "Submit"),),
+    )
+    read_txt = render_read_outcome(
+        ReadOutcome(state=long_state, mode="text", text="Body " * 200, total_chars=1000, offset=0, max_chars=200),
+        4000,
+    )
+    assert len(read_txt) <= 200 and "[TEXT] (" in read_txt
+    read_snap = render_read_outcome(ReadOutcome(state=long_state, mode="snapshot", max_chars=200), 4000)
+    assert len(read_snap) <= 200
+
+    q_fallback = render_query_outcome(
+        QueryOutcome(
+            url="https://shop.example/" + "a" * 180,
+            selector="div.very-long-selector-name-that-exceeds-normal-width",
+            total_matched=50,
+            offset=2,
+            items=({"index": 2, "blob": "X" * 500},),
+            scan_capped=True,
+        ),
+        max_chars=200,
+        max_tokens=4000,
+    )
+    assert len(q_fallback) <= 200
+    parsed = json.loads(q_fallback)
+    assert parsed["item_too_large"] is True and parsed["next_offset"] == 3 and parsed["scan_capped"] is True
 
 
 async def test_every_renderer_fits_its_token_budget_so_the_host_bound_never_cuts() -> None:
@@ -1127,7 +1171,7 @@ async def test_driver_factory_receives_the_registry_config_as_the_only_settings_
     assert config.allowed_origins == {"http://127.0.0.1:8765"}
 
 
-async def test_escalations_and_kill_failures_are_logged_never_silent(
+async def test_escalations_and_kill_failures_retain_quota_until_confirmed(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, _clean_runtime: list[FakeDriver]
 ) -> None:
     caplog.set_level(logging.WARNING, logger=runtime_mod.__name__)
@@ -1135,16 +1179,121 @@ async def test_escalations_and_kill_failures_are_logged_never_silent(
     await adapter.browser_goto(ctx, url="https://example.com")
     drv = _clean_runtime[0]
     drv.close_errors.append(RuntimeError("graceful close failed"))
+    orig_terminate = drv.terminate_sync
 
     def _kill_fails() -> None:
         raise OSError("access denied")
 
     drv.terminate_sync = _kill_fails  # type: ignore[method-assign]
-    assert await adapter.browser_close(ctx) == "Browser closed."
+    with pytest.raises(ToolError) as exc_kill:
+        await adapter.browser_close(ctx)
+    assert exc_kill.value.code == "unavailable"
     messages = [record.getMessage() for record in caplog.records]
     assert any("Graceful close" in m and "killing it" in m for m in messages)
     assert any("may be orphaned" in m for m in messages)
-    assert not runtime_mod.registry._quota  # accounting still reaches CLOSED; the log is the evidence trail
+    # Instance, quota, and handle stay retained until exit is actually confirmed!
+    assert len(runtime_mod.registry._quota) == 1 and drv.is_open
+
+    # Once terminate_sync succeeds, a retried browser_close confirms exit and releases quota.
+    drv.terminate_sync = orig_terminate  # type: ignore[method-assign]
+    drv.close_errors.append(RuntimeError("still cannot close gracefully"))
+    assert await adapter.browser_close(ctx) == "Browser closed."
+    assert not drv.is_open and not runtime_mod.registry._quota
+
+
+async def test_uncooperative_cancel_still_escalates_and_reclaims_on_deadline(
+    tmp_path: Path, _clean_runtime: list[FakeDriver]
+) -> None:
+    _configure(close_timeout=0.05, op_timeout=0.05)
+    ctx = _ctx(tmp_path)
+    await adapter.browser_goto(ctx, url="https://example.com")
+    drv = _clean_runtime[0]
+    unblock = asyncio.Event()
+
+    async def _wedged_close() -> None:
+        # Simulates a driver that catches/ignores CancelledError and awaits an internal task forever.
+        while not unblock.is_set():
+            try:
+                await unblock.wait()
+            except asyncio.CancelledError:
+                continue
+
+    drv.close = _wedged_close  # type: ignore[method-assign]
+    t0 = asyncio.get_running_loop().time()
+    assert await adapter.browser_close(ctx) == "Browser closed."
+    assert asyncio.get_running_loop().time() - t0 < 1.0
+    assert drv.terminated_sync == 1 and not drv.is_open and not runtime_mod.registry._quota
+    unblock.set()
+
+
+async def test_per_owner_close_boundary_and_stale_read_keeps_new_idle_timer(
+    tmp_path: Path, _clean_runtime: list[FakeDriver]
+) -> None:
+    _configure(max_instances=4, session_idle_seconds=0.08)
+    ctx = _ctx(tmp_path)
+    await adapter.browser_goto(ctx, url="https://one.example")
+    drv1 = _clean_runtime[0]
+    drv1.act_gate = asyncio.Event()
+    op1 = asyncio.create_task(adapter.browser_act(ctx, [{"op": "scroll"}]))
+    await drv1.act_started.wait()
+
+    # Queue a goto AND a stale read BEFORE explicit browser_close().
+    queued_goto = asyncio.create_task(adapter.browser_goto(ctx, url="https://resurrect.example"))
+    queued_read = asyncio.create_task(adapter.browser_read(ctx, mode="text"))
+    await asyncio.sleep(0)
+
+    drv1.close_gate = asyncio.Event()
+    close_task = asyncio.create_task(adapter.browser_close(ctx))
+    await drv1.close_started.wait()
+    # A new goto arriving AFTER close started must wait for drv1 to finish closing (never 2 browsers for 1 owner).
+    post_close_goto = asyncio.create_task(adapter.browser_goto(ctx, url="https://two.example"))
+    await asyncio.sleep(0.02)
+    assert len(_clean_runtime) == 1, "same owner must not launch a 2nd browser while 1st is still CLOSING"
+
+    drv1.close_gate.set()
+    with pytest.raises(ToolError):
+        await op1
+    assert await close_task == "Browser closed."
+    # The goto queued BEFORE close must NOT resurrect a browser after close completed.
+    with pytest.raises(ToolError) as exc_pre_goto:
+        await queued_goto
+    assert exc_pre_goto.value.code == "not_found"
+    with pytest.raises(ToolError) as exc_stale_read:
+        await queued_read
+    assert exc_stale_read.value.code == "not_found"
+
+    # The goto arriving AFTER close starts drv2 cleanly, and drv2's idle reclaim stays intact.
+    assert "two.example" in await post_close_goto
+    assert len(_clean_runtime) == 2
+    drv2 = _clean_runtime[1]
+    await asyncio.sleep(0.18)
+    assert not drv2.is_open and drv2.closed_async == 1
+
+
+async def test_concurrent_screenshots_keep_1_never_self_deletes_and_cancel_never_publishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot_dir = tmp_path / "shots"
+    a_writing = threading.Event()
+    release_a = threading.Event()
+    orig_fill = screenshots_mod._fill
+
+    def _controlled_fill(staged: Path, data: bytes) -> None:
+        if data == b"SLOW-A":
+            a_writing.set()
+            release_a.wait(timeout=5.0)
+        orig_fill(staged, data)
+
+    monkeypatch.setattr(screenshots_mod, "_fill", _controlled_fill)
+    task_a = asyncio.create_task(screenshots_mod.save_screenshot(shot_dir, ScreenshotOutcome(data=b"SLOW-A"), keep=1))
+    await asyncio.to_thread(a_writing.wait, 5.0)
+    # B starts later and finishes first; when A finishes later with keep=1, A's own path must survive!
+    path_b = await screenshots_mod.save_screenshot(shot_dir, ScreenshotOutcome(data=b"FAST-B"), keep=1)
+    assert path_b.is_file()
+    release_a.set()
+    path_a = await task_a
+    assert path_a.is_file() and path_a.read_bytes() == b"SLOW-A"
+    assert not path_b.exists() and len(list(shot_dir.glob("shot-*"))) == 1
 
 
 async def test_error_mapping_hides_internal_exceptions(tmp_path: Path, _clean_runtime: list[FakeDriver]) -> None:

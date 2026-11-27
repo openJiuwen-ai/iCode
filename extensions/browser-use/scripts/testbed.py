@@ -190,12 +190,16 @@ _L1_HTML = """<!doctype html>
       notes: document.getElementById("notes-editor").textContent.trim(),
       confirmed: cb.checked,
     };
-    const resp = await fetch("/api/l1-submit?mode=" + encodeURIComponent(mode), {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-    });
-    if (!resp.ok) { status.textContent = "Submission error: " + resp.status; return; }
-    const data = await resp.json();
-    status.textContent = "Receipt: " + data.receipt;
+    try {
+      const resp = await fetch("/api/l1-submit?mode=" + encodeURIComponent(mode), {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      if (!resp.ok) { status.textContent = "Submission error: " + resp.status; return; }
+      const data = await resp.json();
+      status.textContent = "Receipt: " + data.receipt;
+    } catch (_err) {
+      status.textContent = "Submission dropped";
+    }
   });
 })();
 </script>
@@ -267,6 +271,8 @@ _L2_HTML = """<!doctype html>
     });
   }
 
+  let hydrationTimer = null;
+
   function wireHome(root) {
     const sortBtn = root.querySelector("#sort-recent");
     if (sortBtn) sortBtn.addEventListener("click", () => {
@@ -274,6 +280,10 @@ _L2_HTML = """<!doctype html>
     });
     const openBtn = root.querySelector("#open-assistant");
     if (openBtn) openBtn.addEventListener("click", () => {
+      if (hydrationTimer !== null) {
+        clearTimeout(hydrationTimer);
+        hydrationTimer = null;
+      }
       history.pushState({}, "", "/l2-spa/assistant");
       renderAssistant(document.getElementById("spa-root"));
     });
@@ -285,8 +295,11 @@ _L2_HTML = """<!doctype html>
     renderAssistant(root);
   } else {
     wireHome(document.getElementById("spa-root"));
-    // Simulate React hydration replacing the main container 120ms after DOMContentLoaded.
-    setTimeout(() => {
+    // Simulate React hydration replacing the main container 120ms after DOMContentLoaded,
+    // unless the user has already navigated to /l2-spa/assistant.
+    hydrationTimer = setTimeout(() => {
+      hydrationTimer = null;
+      if (location.pathname.endsWith("/assistant")) return;
       const oldRoot = document.getElementById("spa-root");
       const fresh = oldRoot.cloneNode(true);
       fresh.dataset.hydrated = "true";
@@ -522,6 +535,8 @@ class _TestbedHTTPServer(ThreadingHTTPServer):
         self.state = state
         self.slow_seconds = slow_seconds
         self.stop_event = threading.Event()
+        self.slow_started = threading.Event()
+        self.slow_exited = threading.Event()
         self.l3_html = _render_l3_html().encode("utf-8")
         self.l4_html = _render_l4_html().encode("utf-8")
         super().__init__(address, _Handler)
@@ -572,9 +587,14 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "http://127.0.0.1:9/blocked-target")
             self.end_headers()
         elif path == "/assets/slow.png":
-            if tb_srv.stop_event.wait(tb_srv.slow_seconds):
-                return
-            self._send(_TINY_PNG, "image/png")
+            tb_srv.slow_started.set()
+            try:
+                if tb_srv.stop_event.wait(tb_srv.slow_seconds):
+                    self.close_connection = True
+                    return
+                self._send(_TINY_PNG, "image/png")
+            finally:
+                tb_srv.slow_exited.set()
         elif path.startswith("/assets/fast/") and path.endswith(".svg"):
             with tb_srv.state.lock:
                 tb_srv.state.asset_requests += 1
@@ -597,7 +617,9 @@ class _Handler(BaseHTTPRequestHandler):
             if query.get("mode", ["normal"])[0] == "drop":
                 with state.lock:
                     state.l1_drop_submissions.append(payload)
-                self._send_json({"error": "simulated drop after commit"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                # Drop the connection immediately after committing so the client sees a real transport loss.
+                self.close_connection = True
+                self.connection.close()
                 return
             with state.lock:
                 receipt = f"REC-{len(state.l1_submissions) + 1:03d}"
@@ -645,6 +667,14 @@ class TestbedServer:
     def origin(self) -> str:
         host, port = self._httpd.server_address[:2]
         return f"http://{host}:{port}"
+
+    @property
+    def slow_started(self) -> threading.Event:
+        return self._httpd.slow_started
+
+    @property
+    def slow_exited(self) -> threading.Event:
+        return self._httpd.slow_exited
 
     def url(self, path: str) -> str:
         return f"{self.origin}/{path.lstrip('/')}"

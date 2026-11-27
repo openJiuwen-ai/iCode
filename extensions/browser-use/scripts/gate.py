@@ -4,9 +4,9 @@
 
 One build-once runner serving all gates so no ad-hoc smoke scripts accumulate:
 - ``--tier0``: fast no-browser pytest contract, policy & driver-conformance suite.
-- ``--tier1``: deterministic real-Chrome gate against ``scripts/testbed.py`` (L4 -> L1 -> L2 -> L3, 0 API keys).
-- ``--tier2-local``: local 4-task real LLM benchmark via ``icode run --json`` (bar: 100% pass, mean <= 6 steps).
-- ``--bu-subset`` / ``--bu-full``: BU-Bench v2.1.1 runner & v1-baseline comparison (bar: >= 40 score, <= 45 steps).
+- ``--tier1``: deterministic real-Chrome gate against per-case isolated ``scripts/testbed.py`` (L4 -> L1 -> L2 -> L3).
+- ``--tier2-local``: local 4-task real LLM benchmark via ``python -m chrys run --json`` (bar: 100% pass, mean <= 6 steps).
+- ``--bu-subset`` / ``--bu-full``: BU-Bench v2.1.1 runner, real judge scoring & v1 comparison (bar: >= 40 score, <= 45 steps).
 """
 
 from __future__ import annotations
@@ -14,9 +14,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import functools
+import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -29,6 +32,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PKG_ROOT = SCRIPT_DIR.parent
+REPO_ROOT = PKG_ROOT.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 if str(PKG_ROOT / "src") not in sys.path:
@@ -39,6 +43,7 @@ import testbed as tb_mod
 TIER2_LOCAL_MAX_MEAN_STEPS = 6.0
 BU_SUBSET_MIN_MEAN_SCORE = 40.0
 BU_SUBSET_MAX_MEAN_STEPS = 45.0
+BU_FULL_TASK_COUNT = 20
 
 BU_SUBSET_BASELINE: tuple[dict[str, Any], ...] = (
     {"task_id": "bu2-001", "cluster": "stale_ref", "v1_score": 0.0, "v1_steps": 87},
@@ -65,13 +70,23 @@ L2_QUESTION = "Compute orbit checksum 42"
 L3_TARGET_ROW = 42
 
 
+@dataclass(frozen=True)
+class SessionEvidence:
+    """Structured browser tool call evidence parsed from a host ``trajectory/events.jsonl`` file."""
+
+    events_file: Path
+    event_count: int
+    browser_calls: int
+    failure_kinds: dict[str, int] = field(default_factory=dict)
+
+
 @dataclass
 class CaseResult:
     name: str
     passed: bool
-    status: str = "passed"  # passed | failed | skipped
+    status: str = "passed"  # passed | failed | skipped | unjudged
     detail: str = ""
-    steps: int = 0
+    steps: int | None = None
     score: float | None = None
     duration_s: float = 0.0
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -93,6 +108,10 @@ class GateReport:
             "metadata": self.metadata,
             "cases": [asdict(c) for c in self.cases],
         }
+
+
+RunFn = Callable[[str, str, str | None, float, dict[str, str] | None], tuple[bool, dict[str, Any], str]]
+JudgeFn = Callable[[dict[str, Any], dict[str, Any]], float | None]
 
 
 def expected_l3_third_monitor() -> dict[str, Any]:
@@ -121,8 +140,8 @@ def verify_l1_ground_truth(state: dict[str, Any], result_text: str) -> tuple[boo
     if mismatches:
         return False, f"payload mismatch on {mismatches}: {sub}"
     receipt = str(sub.get("receipt") or "")
-    if receipt and receipt not in result_text:
-        return False, f"final answer missing receipt {receipt!r}"
+    if not receipt or receipt not in result_text:
+        return False, f"observed answer missing receipt {receipt!r}"
     return True, f"receipt={receipt} verified"
 
 
@@ -161,11 +180,11 @@ def verify_l4_ground_truth(state: dict[str, Any], result_text: str) -> tuple[boo
     return True, f"code={tb_mod.L4_VERIFY_CODE} verified"
 
 
-def build_local_tasks(tb: tb_mod.TestbedServer) -> list[dict[str, Any]]:
-    """Build the 4 Tier-2A local LLM benchmark tasks bound to *tb*'s live origin."""
+def build_local_task(name: str, tb: tb_mod.TestbedServer) -> dict[str, Any]:
+    """Build one Tier-2A local LLM benchmark task bound to *tb*'s isolated origin."""
     sku_row = L3_TARGET_ROW
-    return [
-        {
+    specs: dict[str, dict[str, Any]] = {
+        "l1_batch_form": {
             "name": "l1_batch_form",
             "target_steps": 5,
             "prompt": (
@@ -176,7 +195,7 @@ def build_local_tasks(tb: tb_mod.TestbedServer) -> list[dict[str, Any]]:
             ),
             "verify": verify_l1_ground_truth,
         },
-        {
+        "l2_dynamic_spa": {
             "name": "l2_dynamic_spa",
             "target_steps": 5,
             "prompt": (
@@ -186,7 +205,7 @@ def build_local_tasks(tb: tb_mod.TestbedServer) -> list[dict[str, Any]]:
             ),
             "verify": verify_l2_ground_truth,
         },
-        {
+        "l3_dense_catalog": {
             "name": "l3_dense_catalog",
             "target_steps": 6,
             "prompt": (
@@ -197,7 +216,7 @@ def build_local_tasks(tb: tb_mod.TestbedServer) -> list[dict[str, Any]]:
             ),
             "verify": verify_l3_ground_truth,
         },
-        {
+        "l4_lifecycle": {
             "name": "l4_lifecycle",
             "target_steps": 5,
             "prompt": (
@@ -207,7 +226,16 @@ def build_local_tasks(tb: tb_mod.TestbedServer) -> list[dict[str, Any]]:
             ),
             "verify": verify_l4_ground_truth,
         },
-    ]
+    }
+    return specs[name]
+
+
+LOCAL_TASK_ORDER: tuple[str, ...] = ("l1_batch_form", "l2_dynamic_spa", "l3_dense_catalog", "l4_lifecycle")
+
+
+def build_local_tasks(tb: tb_mod.TestbedServer) -> list[dict[str, Any]]:
+    """Build all 4 Tier-2A local tasks against *tb* (convenience helper for inspection/tests)."""
+    return [build_local_task(name, tb) for name in LOCAL_TASK_ORDER]
 
 
 # --- Tier 0: fast no-browser pytest suite -----------------------------------------------------------------
@@ -215,9 +243,11 @@ def build_local_tasks(tb: tb_mod.TestbedServer) -> list[dict[str, Any]]:
 
 def run_tier0() -> GateReport:
     t0 = time.monotonic()
-    cmd = [sys.executable, "-m", "pytest", str(PKG_ROOT / "tests"), "-n0", "-p", "no:cacheprovider", "-q"]
+    cmd = [sys.executable, "-m", "pytest", str(PKG_ROOT / "tests"), "-p", "no:cacheprovider", "-q"]
+    if importlib.util.find_spec("xdist") is not None:
+        cmd.append("-n0")
     env = dict(os.environ)
-    extra_paths = [str(PKG_ROOT / "src"), str(PKG_ROOT.parents[1] / "src")]
+    extra_paths = [str(PKG_ROOT / "src"), str(REPO_ROOT / "src")]
     if env.get("PYTHONPATH"):
         extra_paths.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(extra_paths)
@@ -225,11 +255,13 @@ def run_tier0() -> GateReport:
     dur = round(time.monotonic() - t0, 3)
     tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-3:]
     passed = proc.returncode == 0
-    case = CaseResult("tier0_pytest", passed, "passed" if passed else "failed", " | ".join(tail), duration_s=dur)
+    case = CaseResult(
+        "tier0_pytest", passed, "passed" if passed else "failed", " | ".join(tail), steps=0, duration_s=dur
+    )
     return GateReport("tier0", passed, {"passed": int(passed), "total": 1, "duration_s": dur}, [case])
 
 
-# --- Tier 1: deterministic real-Chrome gate against TestbedServer -----------------------------------------
+# --- Tier 1: deterministic real-Chrome gate against per-case isolated TestbedServer -----------------------
 
 
 async def _tier1_l4(ctx: Any, tb: tb_mod.TestbedServer) -> tuple[bool, str, int]:
@@ -345,14 +377,45 @@ async def _tier1_l1(ctx: Any, tb: tb_mod.TestbedServer) -> tuple[bool, str, int]
             return False, f"dialog guard failed: code={exc.code}, dt={time.monotonic() - t_guard:.3f}s", steps
     steps += 1
 
-    after_dialog = await adapter.browser_dialog(ctx, accept=True)
+    await adapter.browser_dialog(ctx, accept=True)
     steps += 1
-    await adapter.browser_act(ctx, [{"op": "wait", "until": "text", "value": "Receipt: REC-001"}])
+    wait_out = await adapter.browser_act(ctx, [{"op": "wait", "until": "text", "value": "Receipt: REC-001"}])
     steps += 1
+    if "[stopped:" in wait_out:
+        return False, f"receipt wait failed: {wait_out[:200]}", steps
+    observed_text = await adapter.browser_read(ctx, mode="text")
+    steps += 1
+    ok, msg = verify_l1_ground_truth(tb.state.snapshot(), observed_text)
+    if not ok:
+        return False, msg, steps
+
+    # Verify ?mode=drop commits once and drops the connection without double-submitting.
+    drop_view = await adapter.browser_goto(ctx, url=tb.url("/l1-form?mode=drop"))
+    steps += 1
+    drop_confirm = _find_ref(drop_view, "I confirm")
+    drop_submit = _find_ref(drop_view, "Submit Application")
+    if not drop_confirm or not drop_submit:
+        return False, "Closed Shadow DOM controls missing on ?mode=drop page", steps
+    await adapter.browser_act(
+        ctx, [{"op": "fill", "selector": "#full-name", "value": "Drop Probe"}, {"op": "click", "ref": drop_confirm}]
+    )
+    steps += 1
+    await adapter.browser_act(ctx, [{"op": "click", "ref": drop_submit}])
+    steps += 1
+    await adapter.browser_dialog(ctx, accept=True)
+    steps += 1
+    drop_wait = await adapter.browser_act(ctx, [{"op": "wait", "until": "text", "value": "Submission dropped"}])
+    steps += 1
+    if "[stopped:" in drop_wait or len(tb.state.snapshot()["l1_drop_submissions"]) != 1:
+        return (
+            False,
+            f"expected 1 drop submission without retry, got {tb.state.snapshot()['l1_drop_submissions']}",
+            steps,
+        )
+
     await adapter.browser_close(ctx)
     steps += 1
-    ok, msg = verify_l1_ground_truth(tb.state.snapshot(), after_dialog + " REC-001")
-    return ok, msg, steps
+    return True, f"{msg}; drop=1 verified", steps
 
 
 async def _tier1_l2(ctx: Any, tb: tb_mod.TestbedServer) -> tuple[bool, str, int]:
@@ -361,21 +424,25 @@ async def _tier1_l2(ctx: Any, tb: tb_mod.TestbedServer) -> tuple[bool, str, int]
     steps = 0
     view = await adapter.browser_goto(ctx, url=tb.url("/l2-spa"))
     steps += 1
+    sort_ref = _find_ref(view, "Sort Recent")
     open_ref = _find_ref(view, "Open Live Assistant")
-    if not open_ref:
-        return False, "missing 'Open Live Assistant' ref after hydration window", steps
+    if not sort_ref or not open_ref:
+        return False, "missing home refs after hydration window", steps
 
+    # Pure ?query sync (#sort-recent) must NOT stop the micro-batch before clicking Open Live Assistant,
+    # whereas pushState (/l2-spa/assistant) stops right after the 1 trailing wait (never running step 4).
     nav_out = await adapter.browser_act(
         ctx,
         [
+            {"op": "click", "ref": sort_ref},
             {"op": "click", "ref": open_ref},
             {"op": "wait", "until": "editable", "selector": "#assistant-input"},
-            {"op": "click", "selector": "#sort-recent"},
+            {"op": "scroll", "direction": "down"},
         ],
     )
     steps += 1
-    if "[stopped:navigation_changed]" not in nav_out or "3/3" in nav_out:
-        return False, f"expected stop after trailing wait on navigation_changed: {nav_out[:220]}", steps
+    if "[stopped:navigation_changed]" not in nav_out or "3/4 ok wait" not in nav_out or "4/4" in nav_out:
+        return False, f"expected query pass-through + stop after trailing wait: {nav_out[:240]}", steps
 
     expected = tb_mod.expected_l2_answer(L2_QUESTION)
     stream_out = await adapter.browser_act(
@@ -390,9 +457,11 @@ async def _tier1_l2(ctx: Any, tb: tb_mod.TestbedServer) -> tuple[bool, str, int]
     steps += 1
     if "[stopped:" in stream_out:
         return False, f"streaming wait stopped unexpectedly: {stream_out[:220]}", steps
+    observed_text = await adapter.browser_read(ctx, mode="text")
+    steps += 1
     await adapter.browser_close(ctx)
     steps += 1
-    ok, msg = verify_l2_ground_truth(tb.state.snapshot(), expected)
+    ok, msg = verify_l2_ground_truth(tb.state.snapshot(), observed_text)
     return ok, msg, steps
 
 
@@ -435,9 +504,20 @@ async def _tier1_l3(ctx: Any, tb: tb_mod.TestbedServer) -> tuple[bool, str, int]
     items = parsed.get("items") or []
     if not items or items[0].get("sku") != expected_sku or items[0].get("mem") != expected_mem:
         return False, f"browser_query exact extraction mismatch: {items}", steps
+
+    # Verify scrolling triggers the lazy-load feed (>20 items).
+    await adapter.browser_act(
+        ctx, [{"op": "scroll", "selector": "#checkout-btn"}, {"op": "wait", "until": "text", "value": "Lazy Item #21"}]
+    )
+    steps += 1
+    lazy_parsed = json.loads(await adapter.browser_query(ctx, selector="#lazy-feed li", limit=5))
+    steps += 1
+    if lazy_parsed.get("total_matched", 0) <= 20:
+        return False, f"lazy feed did not append past 20 items: {lazy_parsed}", steps
+
     await adapter.browser_close(ctx)
     steps += 1
-    ok, msg = verify_l3_ground_truth(tb.state.snapshot(), f"{expected_sku} {expected_mem}")
+    ok, msg = verify_l3_ground_truth(tb.state.snapshot(), f"{items[0]['sku']} {items[0]['mem']}")
     return ok, msg, steps
 
 
@@ -462,18 +542,18 @@ async def run_tier1_async(
 
     selected = cases or ["l4", "l1", "l2", "l3"]
     results: list[CaseResult] = []
-    with tb_mod.TestbedServer("127.0.0.1", 0, slow_seconds=slow_seconds) as tb:
-        cfg = dataclasses.replace(BrowserConfig.from_env(), allowed_origins=frozenset({tb.origin}))
-        runtime_mod.registry.configure(factory=driver_factory, config=cfg)
-        with tempfile.TemporaryDirectory(prefix="icode-bu-tier1-") as tmp:
-            tmp_path = Path(tmp)
-            for key in selected:
-                tb.state.reset()
+    with tempfile.TemporaryDirectory(prefix="icode-bu-tier1-") as tmp:
+        tmp_path = Path(tmp)
+        for key in selected:
+            # Give every case its own ephemeral server & origin so late requests cannot bleed across cases.
+            with tb_mod.TestbedServer("127.0.0.1", 0, slow_seconds=slow_seconds) as tb:
+                cfg = dataclasses.replace(BrowserConfig.from_env(), allowed_origins=frozenset({tb.origin}))
+                runtime_mod.registry.configure(factory=driver_factory, config=cfg)
                 t0 = time.monotonic()
                 ctx = ToolContext.for_testing(
                     tmp_path,
                     data_dir=tmp_path / "data",
-                    session_data_dir=tmp_path / "session",
+                    session_data_dir=tmp_path / f"session-{key}",
                     session_id=f"tier1-{key}",
                     invocation_type="turn",
                     invocation_id=f"turn-{key}",
@@ -491,7 +571,15 @@ async def run_tier1_async(
                 finally:
                     await runtime_mod.registry.close((f"tier1-{key}", "session", ""))
                 results.append(
-                    CaseResult(f"tier1_{key}", ok, status, detail, steps, duration_s=round(time.monotonic() - t0, 3))
+                    CaseResult(
+                        f"tier1_{key}",
+                        ok,
+                        status,
+                        detail,
+                        steps=steps,
+                        duration_s=round(time.monotonic() - t0, 3),
+                        metrics={"origin": tb.origin},
+                    )
                 )
     all_passed = bool(results) and all(c.passed for c in results)
     skipped = sum(1 for c in results if c.status == "skipped")
@@ -499,7 +587,7 @@ async def run_tier1_async(
     return GateReport("tier1", all_passed, summary, results)
 
 
-# --- Tier 2A & BU-Bench: real LLM runner via `icode run --json` -------------------------------------------
+# --- Tier 2A & BU-Bench: pinned host runner, real trajectory evidence & judge scoring ---------------------
 
 
 def _git_sha() -> str:
@@ -514,23 +602,76 @@ def _git_sha() -> str:
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
-def _invoke_icode_run(
-    prompt: str, *, agent: str, model: str | None, deadline: float, extra_env: dict[str, str] | None = None
-) -> tuple[bool, dict[str, Any], str]:
-    cmd = ["uv", "run", "icode", "run", prompt, "-a", agent, "--json"]
-    if model:
-        cmd.extend(["-m", model])
+def _pinned_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    pinned = [str(PKG_ROOT / "src"), str(REPO_ROOT / "src")]
+    if env.get("PYTHONPATH"):
+        pinned.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pinned)
     if extra_env:
         env.update(extra_env)
+    return env
+
+
+def preflight_check(agent: str) -> dict[str, Any]:
+    """Verify the pinned checkout's ``chrys``, ``browser`` entry point, and *agent* profile match this tree."""
+    import chrys
+    from chrys.service.extensions import discover_extensions
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry, resolve_profile_selector
+
+    import icode_browser_use
+
+    ext_file = Path(icode_browser_use.__file__ or "").resolve()
+    expected_ext = (PKG_ROOT / "src" / "icode_browser_use").resolve()
+    if expected_ext not in ext_file.parents:
+        raise RuntimeError(f"icode_browser_use resolved to {ext_file}, outside this checkout ({expected_ext}).")
+    chrys_file = Path(chrys.__file__ or "").resolve()
+    expected_chrys = (REPO_ROOT / "src" / "chrys").resolve()
+    if expected_chrys not in chrys_file.parents:
+        raise RuntimeError(f"chrys resolved to {chrys_file}, outside this checkout ({expected_chrys}).")
+
+    catalog = discover_extensions()
+    source = catalog.sources.get("browser")
+    if source is None:
+        raise RuntimeError("Extension 'browser' is not discoverable via chrys.extensions entry points or user dir.")
+    if source.entry_point is not None and source.entry_point.value != "icode_browser_use:extension":
+        raise RuntimeError(
+            f"Extension 'browser' entry point is {source.entry_point.value!r}, expected 'icode_browser_use:extension' "
+            "(an older v1 wheel may still be installed in this environment)."
+        )
+
+    profiles = AgentProfileRegistry().reload_base()
+    profile = resolve_profile_selector(profiles.list_profiles(), agent)
+    if profile is None:
+        raise RuntimeError(f"Agent profile {agent!r} not found.")
+    if "browser" not in profile.extensions:
+        raise RuntimeError(f"Agent profile {profile.name!r} does not enable extension 'browser'.")
+
+    return {
+        "repo_root": str(REPO_ROOT),
+        "chrys_file": str(chrys_file),
+        "extension_file": str(ext_file),
+        "extension_source": source.location,
+        "git_sha": _git_sha(),
+        "agent": profile.name,
+    }
+
+
+def _invoke_icode_run(
+    prompt: str, agent: str, model: str | None, deadline: float, extra_env: dict[str, str] | None = None
+) -> tuple[bool, dict[str, Any], str]:
+    cmd = [sys.executable, "-m", "chrys", "run", prompt, "-a", agent, "--json"]
+    if model:
+        cmd.extend(["-m", model])
     try:
         proc = subprocess.run(
             cmd,
+            cwd=REPO_ROOT,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=deadline,
-            env=env,
+            env=_pinned_env(extra_env),
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -544,44 +685,126 @@ def _invoke_icode_run(
     return True, payload if isinstance(payload, dict) else {}, ""
 
 
-def _count_browser_calls_in_session(session_id: str) -> int:
-    """Best-effort count of ``browser_*`` tool invocations in a saved iCode session directory."""
+def _resolve_host_sessions_dir() -> Path:
+    from chrys.foundation.config.settings import resolve_sessions_dir
+
+    return resolve_sessions_dir(create=False)
+
+
+def _session_short_id(session_id: str) -> str:
+    safe_id = session_id.replace("/", "_").replace("\\", "_").replace("-", "")
+    return safe_id[:12]
+
+
+def read_session_browser_evidence(session_id: str, *, sessions_dir: Path | None = None) -> SessionEvidence | None:
+    """Read structured ``tool.operation.*`` browser events from ``<sessions_dir>/<short_id>/trajectory/events.jsonl``.
+
+    Returns ``None`` whenever the trajectory evidence file is missing, unreadable, or contains no valid
+    event records so callers fail closed instead of misreporting missing evidence as ``0`` steps.
+    """
     if not session_id:
-        return 0
-    roots = [Path.home() / ".chrys" / "sessions"]
-    if appdata := os.environ.get("APPDATA"):
-        roots.insert(0, Path(appdata) / "chrys" / "sessions")
-    for root in roots:
-        sess_dir = root / session_id
-        if not sess_dir.is_dir():
+        return None
+    base = sessions_dir if sessions_dir is not None else _resolve_host_sessions_dir()
+    short_id = _session_short_id(session_id)
+    candidates = [base / short_id / "trajectory" / "events.jsonl"]
+    if short_id != session_id:
+        candidates.append(base / session_id / "trajectory" / "events.jsonl")
+    events_file = next((p for p in candidates if p.is_file()), None)
+    if events_file is None:
+        return None
+
+    event_count = 0
+    browser_ops: set[str] = set()
+    browser_calls = 0
+    failure_kinds: dict[str, int] = {}
+    try:
+        lines = events_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if not line.strip():
             continue
-        count = 0
-        for jsonl in sess_dir.glob("*.jsonl"):
-            try:
-                text = jsonl.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            count += len(re.findall(r'"(?:tool_name|name)"\s*:\s*"browser_[a-z]+"', text))
-        if count > 0:
-            return count
-    return 0
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        event_count += 1
+        ev_type = record.get("event_type")
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        op_id = str(record.get("operation_id") or "")
+        if ev_type == "tool.operation.started":
+            tool_name = str(payload.get("tool_name") or "")
+            tool_kind = str(payload.get("tool_kind") or "")
+            if tool_name.startswith("browser_") or tool_kind == "extension.browser":
+                browser_calls += 1
+                if op_id:
+                    browser_ops.add(op_id)
+        elif ev_type == "tool.operation.finished" and op_id in browser_ops:
+            if error_kind := str(payload.get("error_kind") or ""):
+                failure_kinds[error_kind] = failure_kinds.get(error_kind, 0) + 1
+    if event_count == 0:
+        return None
+    return SessionEvidence(events_file, event_count, browser_calls, failure_kinds)
 
 
-def run_tier2_local(*, agent: str, model: str | None, deadline: float) -> GateReport:
+def _run_judge_cmd(judge_cmd: str, task: dict[str, Any], run_info: dict[str, Any]) -> float | None:
+    cmd = shlex.split(judge_cmd)
+    payload = json.dumps({"task": task, "run": run_info}, ensure_ascii=False)
+    proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=120, check=False)
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    raw_score = data.get("score") if isinstance(data, dict) else None
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        return None
+    return float(raw_score)
+
+
+def run_tier2_local(
+    *,
+    agent: str,
+    model: str | None,
+    deadline: float,
+    runner: RunFn = _invoke_icode_run,
+    sessions_dir: Path | None = None,
+    skip_preflight: bool = False,
+) -> GateReport:
+    meta = {} if skip_preflight else preflight_check(agent)
+    meta.update({"agent": agent, "model": model, "deadline_s": deadline, "utc": datetime.now(UTC).isoformat()})
     results: list[CaseResult] = []
-    with tb_mod.TestbedServer("127.0.0.1", 0) as tb:
-        extra_env = {"ICODE_BROWSER_ALLOWED_ORIGINS": tb.origin}
-        for task in build_local_tasks(tb):
-            tb.state.reset()
+    for task_name in LOCAL_TASK_ORDER:
+        # Per-case ephemeral TestbedServer isolates state across cases.
+        with tb_mod.TestbedServer("127.0.0.1", 0) as tb:
+            task = build_local_task(task_name, tb)
+            extra_env = {"ICODE_BROWSER_ALLOWED_ORIGINS": tb.origin}
             t0 = time.monotonic()
-            ok_run, payload, err = _invoke_icode_run(
-                task["prompt"], agent=agent, model=model, deadline=deadline, extra_env=extra_env
-            )
+            ok_run, payload, err = runner(task["prompt"], agent, model, deadline, extra_env)
             dur = round(time.monotonic() - t0, 3)
             if not ok_run:
                 results.append(CaseResult(task["name"], False, "failed", err, duration_s=dur))
                 continue
-            steps = _count_browser_calls_in_session(str(payload.get("session_id") or ""))
+            session_id = str(payload.get("session_id") or "")
+            evidence = read_session_browser_evidence(session_id, sessions_dir=sessions_dir)
+            if evidence is None:
+                results.append(
+                    CaseResult(
+                        task["name"],
+                        False,
+                        "failed",
+                        f"missing trajectory evidence for session {session_id!r}",
+                        steps=None,
+                        duration_s=dur,
+                        metrics={"session_id": session_id, "evidence_missing": True},
+                    )
+                )
+                continue
             ok_gt, detail = task["verify"](tb.state.snapshot(), str(payload.get("result") or ""))
             results.append(
                 CaseResult(
@@ -589,99 +812,192 @@ def run_tier2_local(*, agent: str, model: str | None, deadline: float) -> GateRe
                     ok_gt,
                     "passed" if ok_gt else "failed",
                     detail,
-                    steps=steps,
+                    steps=evidence.browser_calls,
                     duration_s=dur,
-                    metrics={"target_steps": task["target_steps"], "session_id": payload.get("session_id")},
+                    metrics={
+                        "target_steps": task["target_steps"],
+                        "session_id": session_id,
+                        "failure_kinds": evidence.failure_kinds,
+                    },
                 )
             )
-    mean_steps = round(sum(c.steps for c in results) / len(results), 2) if results else 0.0
-    all_ok = bool(results) and all(c.passed for c in results) and mean_steps <= TIER2_LOCAL_MAX_MEAN_STEPS
+    step_counts = [c.steps for c in results if c.steps is not None]
+    evidence_complete = len(step_counts) == len(results) and bool(results)
+    mean_steps = round(sum(step_counts) / len(step_counts), 2) if evidence_complete else None
+    all_ok = (
+        evidence_complete
+        and all(c.passed for c in results)
+        and mean_steps is not None
+        and mean_steps <= TIER2_LOCAL_MAX_MEAN_STEPS
+    )
     summary = {
         "passed": sum(c.passed for c in results),
         "total": len(results),
+        "evidence_complete": evidence_complete,
         "mean_steps": mean_steps,
         "max_mean_steps_bar": TIER2_LOCAL_MAX_MEAN_STEPS,
-    }
-    meta = {
-        "agent": agent,
-        "model": model,
-        "deadline_s": deadline,
-        "git_sha": _git_sha(),
-        "utc": datetime.now(UTC).isoformat(),
     }
     return GateReport("tier2-local", all_ok, summary, results, meta)
 
 
-def load_bu_tasks(tasks_file: Path, *, subset_only: bool) -> list[dict[str, Any]]:
+def load_bu_tasks(
+    tasks_file: Path, *, subset_only: bool, expected_full_count: int = BU_FULL_TASK_COUNT
+) -> list[dict[str, Any]]:
     raw = tasks_file.read_text(encoding="utf-8").strip()
     if tasks_file.suffix.lower() == ".jsonl" or (raw.startswith("{") and "\n{" in raw):
         records = [json.loads(line) for line in raw.splitlines() if line.strip()]
     else:
         parsed = json.loads(raw)
         records = parsed if isinstance(parsed, list) else parsed.get("tasks", [])
+
     tasks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     allowed = set(BU_SUBSET_IDS)
     for rec in records:
-        tid = str(rec.get("task_id") or rec.get("id") or "")
-        prompt = str(rec.get("prompt") or rec.get("task") or "")
-        if not tid or not prompt:
+        if not isinstance(rec, dict):
             continue
+        tid = str(rec.get("task_id") or rec.get("id") or "").strip()
+        prompt = str(rec.get("prompt") or rec.get("task") or "").strip()
+        if not tid or not prompt:
+            raise ValueError(f"BU-Bench task entry missing task_id or prompt: {rec!r}")
+        if tid in seen_ids:
+            raise ValueError(f"Duplicate BU-Bench task_id {tid!r} in {tasks_file}")
+        seen_ids.add(tid)
         if subset_only and tid not in allowed:
             continue
         tasks.append({"task_id": tid, "prompt": prompt, "raw": rec})
+
     if subset_only:
+        missing = [tid for tid in BU_SUBSET_IDS if tid not in {t["task_id"] for t in tasks}]
+        if missing:
+            raise ValueError(f"BU-Bench subset is incomplete; missing required task IDs: {missing}")
         order = {tid: i for i, tid in enumerate(BU_SUBSET_IDS)}
-        tasks.sort(key=lambda t: order.get(t["task_id"], 999))
+        tasks.sort(key=lambda t: order[t["task_id"]])
+    elif expected_full_count > 0 and len(tasks) != expected_full_count:
+        raise ValueError(f"BU-Bench full suite expects exactly {expected_full_count} unique tasks, got {len(tasks)}")
     return tasks
 
 
 def run_bu_benchmark(
-    tasks_file: Path, *, subset_only: bool, agent: str, model: str | None, deadline: float
+    tasks_file: Path,
+    *,
+    subset_only: bool,
+    agent: str,
+    model: str | None,
+    deadline: float,
+    judge_cmd: str | None = None,
+    judge: JudgeFn | None = None,
+    runner: RunFn = _invoke_icode_run,
+    sessions_dir: Path | None = None,
+    skip_preflight: bool = False,
 ) -> GateReport:
+    meta = {} if skip_preflight else preflight_check(agent)
+    meta.update(
+        {
+            "agent": agent,
+            "model": model,
+            "deadline_s": deadline,
+            "judge_cmd": judge_cmd,
+            "utc": datetime.now(UTC).isoformat(),
+        }
+    )
     tasks = load_bu_tasks(tasks_file, subset_only=subset_only)
     baseline_map = {row["task_id"]: row for row in BU_SUBSET_BASELINE}
+    judge_fn: JudgeFn | None = judge
+    if judge_fn is None and judge_cmd:
+        judge_fn = functools.partial(_run_judge_cmd, judge_cmd)
+
     results: list[CaseResult] = []
     for task in tasks:
         tid = task["task_id"]
-        t0 = time.monotonic()
-        ok_run, payload, err = _invoke_icode_run(task["prompt"], agent=agent, model=model, deadline=deadline)
-        dur = round(time.monotonic() - t0, 3)
-        steps = _count_browser_calls_in_session(str(payload.get("session_id") or "")) if ok_run else 0
         base = baseline_map.get(tid, {})
+        t0 = time.monotonic()
+        ok_run, payload, err = runner(task["prompt"], agent, model, deadline, None)
+        dur = round(time.monotonic() - t0, 3)
+        if not ok_run:
+            results.append(CaseResult(tid, False, "failed", err, duration_s=dur))
+            continue
+        session_id = str(payload.get("session_id") or "")
+        evidence = read_session_browser_evidence(session_id, sessions_dir=sessions_dir)
+        if evidence is None:
+            results.append(
+                CaseResult(
+                    tid,
+                    False,
+                    "failed",
+                    f"missing trajectory evidence for session {session_id!r}",
+                    steps=None,
+                    score=None,
+                    duration_s=dur,
+                    metrics={"session_id": session_id, "evidence_missing": True},
+                )
+            )
+            continue
+        run_info = {
+            "session_id": session_id,
+            "result": str(payload.get("result") or ""),
+            "steps": evidence.browser_calls,
+            "failure_kinds": evidence.failure_kinds,
+        }
+        score = judge_fn(task, run_info) if judge_fn is not None else None
+        if score is None:
+            results.append(
+                CaseResult(
+                    tid,
+                    False,
+                    "unjudged",
+                    "no judge score produced (pass --judge-cmd to score BU-Bench tasks)",
+                    steps=evidence.browser_calls,
+                    score=None,
+                    duration_s=dur,
+                    metrics={**run_info, "v1_score": base.get("v1_score"), "v1_steps": base.get("v1_steps")},
+                )
+            )
+            continue
         results.append(
             CaseResult(
                 tid,
-                ok_run,
-                "passed" if ok_run else "failed",
-                err or f"session={payload.get('session_id', '')}",
-                steps=steps,
+                True,
+                "passed",
+                f"score={score:.1f} session={session_id}",
+                steps=evidence.browser_calls,
+                score=score,
                 duration_s=dur,
                 metrics={
+                    **run_info,
                     "v1_score": base.get("v1_score"),
                     "v1_steps": base.get("v1_steps"),
                     "cluster": base.get("cluster"),
-                    "result": payload.get("result", ""),
                 },
             )
         )
-    mean_steps = round(sum(c.steps for c in results) / len(results), 2) if results else 0.0
+
+    step_counts = [c.steps for c in results if c.steps is not None]
+    scores = [c.score for c in results if c.score is not None]
+    evidence_complete = len(step_counts) == len(results) and bool(results)
+    all_judged = len(scores) == len(results) and bool(results)
+    mean_steps = round(sum(step_counts) / len(step_counts), 2) if evidence_complete else None
+    mean_score = round(sum(scores) / len(scores), 2) if all_judged else None
     v1_mean_steps = round(sum(r["v1_steps"] for r in BU_SUBSET_BASELINE) / len(BU_SUBSET_BASELINE), 1)
     v1_mean_score = round(sum(r["v1_score"] for r in BU_SUBSET_BASELINE) / len(BU_SUBSET_BASELINE), 1)
-    passed = bool(results) and all(c.passed for c in results) and mean_steps <= BU_SUBSET_MAX_MEAN_STEPS
+    passed = (
+        evidence_complete
+        and all_judged
+        and all(c.passed for c in results)
+        and mean_score is not None
+        and mean_steps is not None
+        and mean_score >= BU_SUBSET_MIN_MEAN_SCORE
+        and mean_steps <= BU_SUBSET_MAX_MEAN_STEPS
+    )
     summary = {
-        "finished": sum(c.passed for c in results),
+        "judged": len(scores),
         "total": len(results),
+        "evidence_complete": evidence_complete,
+        "mean_score": mean_score,
+        "min_mean_score_bar": BU_SUBSET_MIN_MEAN_SCORE,
         "mean_steps": mean_steps,
         "max_mean_steps_bar": BU_SUBSET_MAX_MEAN_STEPS,
-        "min_mean_score_bar": BU_SUBSET_MIN_MEAN_SCORE,
         "v1_subset_baseline": {"mean_score": v1_mean_score, "mean_steps": v1_mean_steps},
-    }
-    meta = {
-        "agent": agent,
-        "model": model,
-        "deadline_s": deadline,
-        "git_sha": _git_sha(),
-        "utc": datetime.now(UTC).isoformat(),
     }
     return GateReport("bu-subset" if subset_only else "bu-full", passed, summary, results, meta)
 
@@ -689,7 +1005,9 @@ def run_bu_benchmark(
 def _print_report(report: GateReport) -> None:
     print(f"=== Browser-Use v2 Gate: {report.mode} ({'PASS' if report.passed else 'FAIL'}) ===")
     for c in report.cases:
-        print(f"  [{c.status.upper():7}] {c.name:18} steps={c.steps:<3} {c.duration_s:>6.2f}s  {c.detail}")
+        steps_str = "-" if c.steps is None else str(c.steps)
+        score_str = "" if c.score is None else f" score={c.score:5.1f}"
+        print(f"  [{c.status.upper():8}] {c.name:18} steps={steps_str:<4}{score_str} {c.duration_s:>6.2f}s  {c.detail}")
     print(f"Summary: {json.dumps(report.summary, ensure_ascii=False)}")
 
 
@@ -710,6 +1028,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=None, help="Pinned model profile for Tier-2/BU runs")
     parser.add_argument("--deadline", type=float, default=300.0, help="Per-task deadline in seconds")
     parser.add_argument("--tasks-file", type=Path, default=None, help="BU-Bench tasks JSON/JSONL file")
+    parser.add_argument(
+        "--judge-cmd", default=None, help="Judge command reading task+run JSON on stdin and returning {score}"
+    )
     parser.add_argument("--list", action="store_true", help="List the fixed 8 BU-Bench subset tasks and v1 baseline")
     parser.add_argument("--report", type=Path, default=None, help="Optional JSON report output path")
     args = parser.parse_args(argv)
@@ -732,14 +1053,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.tasks_file is None or not args.tasks_file.is_file():
             parser.error("--bu-subset / --bu-full requires an existing --tasks-file (or pass --list)")
         report = run_bu_benchmark(
-            args.tasks_file, subset_only=args.bu_subset, agent=args.agent, model=args.model, deadline=args.deadline
+            args.tasks_file,
+            subset_only=args.bu_subset,
+            agent=args.agent,
+            model=args.model,
+            deadline=args.deadline,
+            judge_cmd=args.judge_cmd,
         )
 
     _print_report(report)
     if args.report is not None:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-    if report.summary.get("skipped") and not report.passed:
+    if (report.summary.get("skipped") or any(c.status == "unjudged" for c in report.cases)) and not report.passed:
         return 2
     return 0 if report.passed else 1
 

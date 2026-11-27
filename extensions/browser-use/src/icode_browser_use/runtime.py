@@ -6,15 +6,15 @@ Invariants (each pinned by a contract test):
 
 - Liveness has one source of truth, this registry's state. A driver reports an unexpected death only by
   calling ``on_disconnect`` on the event-loop thread; ``is_open`` is read in exactly one place, ``_usable``.
-- Every non-terminal state is bounded: STARTING by ``start_timeout``, a running operation by ``op_timeout``,
-  CLOSING by ``close_timeout`` and then ``terminate_sync()``. Every instance therefore reaches CLOSED and
-  returns its quota slot exactly once, whatever the driver does; every escalation is logged.
+- Every non-terminal state is bounded independently of driver cooperation with ``CancelledError``:
+  STARTING by ``start_timeout``, a running operation by ``op_timeout``, CLOSING by ``close_timeout`` and
+  then ``terminate_sync()``. Quota is returned ONLY once exit is confirmed (graceful close or kill succeeds
+  and ``not is_open``); a failed kill retains the instance and quota for retry / ``atexit`` and raises.
+- Per-owner generational boundary: one owner never holds a CLOSING and a READY browser simultaneously, and
+  a ``lazy_start`` call queued before an explicit ``close()`` does not resurrect a browser after close.
 - The quota covers STARTING, READY and CLOSING. Invocation-scoped owners (sub-agents, workflow nodes)
   hold at most ``max_instances - 1`` slots, so one always stays free for a session's main chat.
-- One event loop per registry: locks and tasks belong to the loop that first used them. A registry whose
-  loop has closed is reset (its browsers killed) on next use; using it from a second live loop raises.
-- Drivers get their settings only from this registry's ``BrowserConfig`` (via the factory), so there is
-  exactly one configuration source.
+- One event loop per registry; drivers get settings only from this registry's ``BrowserConfig``.
 """
 
 from __future__ import annotations
@@ -43,6 +43,11 @@ def _consume_task_exception(task: asyncio.Future[Any]) -> None:
 DriverFactory = Callable[[Owner, BrowserConfig], BrowserDriver]
 """Builds one driver for *owner*; the driver takes every setting it needs from the given config."""
 _State = Literal["STARTING", "READY", "CLOSING", "CLOSED"]
+_CANCEL_GRACE_SECONDS = 0.05
+
+
+class _DeadlineExceeded(Exception):
+    """Internal signal that a driver coroutine did not settle within its registry deadline."""
 
 
 def _unwired_factory(_owner: Owner, _config: BrowserConfig) -> BrowserDriver:
@@ -67,12 +72,14 @@ class _Instance:
     state: _State = "STARTING"
     last_used: float = field(default_factory=time.monotonic)
     close_task: asyncio.Task[None] | None = None
+    pending_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
 @dataclass
 class _Slot:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     admitted: int = 0
+    close_epoch: int = 0
     current: _Instance | None = None
     idle_task: asyncio.Task[None] | None = None
 
@@ -115,25 +122,26 @@ class BrowserRegistry:
         bound = None if lazy_start or slot is None else slot.current
         if slot is None or (not lazy_start and (bound is None or bound.state not in {"STARTING", "READY"})):
             raise BrowserError("not_found", "No browser is open; call browser_goto first.")
+        seen_epoch = slot.close_epoch
         slot.admitted += 1
         try:
             async with slot.lock:
-                self._cancel_idle(slot)
+                if lazy_start and slot.close_epoch != seen_epoch:
+                    raise BrowserError("not_found", "Browser was closed while waiting; call browser_goto again.")
                 inst = await self._acquire(slot, owner, bound)
-                deadline = asyncio.timeout(_limit(self.config.op_timeout))
+                self._cancel_idle(slot)
                 try:
                     if not allow_dialog and (state := inst.driver.peek_state()) is not None and state.dialog:
                         raise BrowserError("dialog_open", "A JavaScript dialog is open; call browser_dialog first.")
-                    async with deadline:
-                        return await fn(inst.driver)
-                except TimeoutError as exc:
-                    if not deadline.expired():
-                        raise
-                    logger.warning("Browser operation for %s exceeded %gs; closing it", key, self.config.op_timeout)
-                    self._begin_close(slot, inst)
-                    raise BrowserError(
-                        "timeout", f"Browser operation exceeded {self.config.op_timeout:g}s; the browser was closed."
-                    ) from exc
+                    try:
+                        return await self._await_bounded(fn(inst.driver), self.config.op_timeout, inst)
+                    except _DeadlineExceeded as exc:
+                        logger.warning("Browser operation for %s exceeded %gs; closing it", key, self.config.op_timeout)
+                        self._begin_close(slot, inst)
+                        raise BrowserError(
+                            "timeout",
+                            f"Browser operation exceeded {self.config.op_timeout:g}s; the browser was closed.",
+                        ) from exc
                 finally:
                     self._settle(slot, inst)
         finally:
@@ -141,12 +149,15 @@ class BrowserRegistry:
             self._maybe_drop_slot(key, slot)
 
     async def close(self, key: OwnerKey) -> bool:
-        """Close every instance *key* still holds; never raises for a failed graceful close (it escalates)."""
+        """Close every instance *key* still holds; raises ``BrowserError('unavailable')`` if kill fails."""
         self._bind_loop()
         slot = self._slots.get(key)
         targets = {inst for inst in self._quota if inst.owner.key == key}
-        if slot is not None and slot.current is not None:
-            targets.add(slot.current)
+        if slot is not None:
+            if targets or slot.current is not None or slot.admitted > 0:
+                slot.close_epoch += 1
+            if slot.current is not None:
+                targets.add(slot.current)
         tasks = {task for inst in targets if (task := self._begin_close(slot, inst)) is not None}
         for task in tasks:
             await asyncio.shield(task)
@@ -158,6 +169,10 @@ class BrowserRegistry:
         for slot in self._slots.values():
             self._cancel_idle(slot)
         for inst in instances:
+            for pending in list(inst.pending_tasks):
+                with contextlib.suppress(RuntimeError):
+                    pending.cancel()
+            inst.pending_tasks.clear()
             inst.state = "CLOSED"
             inst.close_task = None
             self._terminate(inst)
@@ -178,16 +193,49 @@ class BrowserRegistry:
         self._loop = loop
 
     @staticmethod
-    def _terminate(inst: _Instance) -> None:
-        """Hard-kill one driver; a failure is logged (the process may be orphaned) but never propagates."""
+    def _terminate(inst: _Instance) -> bool:
+        """Hard-kill one driver; returns True only when kill succeeded and the driver reports closed."""
         try:
             inst.driver.terminate_sync()
         except Exception:
             logger.exception("terminate_sync failed for browser %s; its process may be orphaned", inst.owner.key)
+            return False
+        if inst.driver.is_open:
+            logger.error("terminate_sync returned for browser %s but driver still reports open", inst.owner.key)
+            return False
+        return True
 
     @staticmethod
     def _usable(inst: _Instance) -> bool:
         return inst.state == "READY" and inst.driver.is_open
+
+    async def _await_bounded[T](self, coro: Awaitable[T], seconds: float, inst: _Instance) -> T:
+        """Await *coro* up to *seconds* without hanging if a driver ignores ``CancelledError``."""
+        limit = _limit(seconds)
+        task = asyncio.ensure_future(coro)
+        inst.pending_tasks.add(task)
+        task.add_done_callback(_consume_task_exception)
+        task.add_done_callback(inst.pending_tasks.discard)
+        try:
+            if limit is None:
+                return await task
+            done, _ = await asyncio.wait({task}, timeout=limit)
+            if task in done:
+                return task.result()
+            task.cancel()
+            await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+            raise _DeadlineExceeded
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+
+    async def _drain_owner_closing(self, key: OwnerKey) -> None:
+        """Wait for any in-flight CLOSING instances of *key* so one owner never holds two browsers at once."""
+        closing = [inst for inst in self._quota if inst.owner.key == key and inst.state == "CLOSING"]
+        for inst in closing:
+            task = self._begin_close(None, inst)
+            if task is not None:
+                await asyncio.shield(task)
 
     async def _acquire(self, slot: _Slot, owner: Owner, bound: _Instance | None) -> _Instance:
         inst = slot.current
@@ -198,22 +246,28 @@ class BrowserRegistry:
             if inst is not bound:
                 raise BrowserError("not_found", "Browser was closed or restarted; call browser_goto first.")
             return inst
-        return inst if inst is not None else await self._start(slot, owner)
+        if inst is not None:
+            return inst
+        await self._drain_owner_closing(owner.key)
+        return await self._start(slot, owner)
 
     async def _start(self, slot: _Slot, owner: Owner) -> _Instance:
         self._check_capacity(owner)
         inst = _Instance(owner, self._factory(owner, self.config))
         self._quota.add(inst)
         slot.current = inst
-        deadline = asyncio.timeout(_limit(self.config.start_timeout))
         try:
-            async with deadline:
-                await inst.driver.start(on_disconnect=functools.partial(self._on_disconnect, inst))
-        except BaseException as exc:
+            await self._await_bounded(
+                inst.driver.start(on_disconnect=functools.partial(self._on_disconnect, inst)),
+                self.config.start_timeout,
+                inst,
+            )
+        except _DeadlineExceeded as exc:
+            logger.warning("Browser for %s did not start within %gs", owner.key, self.config.start_timeout)
             self._begin_close(slot, inst)
-            if isinstance(exc, TimeoutError) and deadline.expired():
-                logger.warning("Browser for %s did not start within %gs", owner.key, self.config.start_timeout)
-                raise BrowserError("timeout", f"Browser did not start within {self.config.start_timeout:g}s.") from exc
+            raise BrowserError("timeout", f"Browser did not start within {self.config.start_timeout:g}s.") from exc
+        except BaseException:
+            self._begin_close(slot, inst)
             raise
         if inst.state != "STARTING" or slot.current is not inst:
             self._begin_close(slot, inst)
@@ -267,17 +321,38 @@ class BrowserRegistry:
         return inst.close_task
 
     async def _run_close(self, inst: _Instance) -> None:
+        reason: str | None = None
         try:
-            async with asyncio.timeout(_limit(self.config.close_timeout)):
-                await inst.driver.close()
+            await self._await_bounded(inst.driver.close(), self.config.close_timeout, inst)
+            if inst.driver.is_open:
+                reason = "close() returned with driver still open"
+        except _DeadlineExceeded:
+            reason = f"timed out after {self.config.close_timeout:g}s"
+        except Exception as exc:  # noqa: BLE001 — any graceful-close error escalates to terminate_sync
+            reason = repr(exc)
         except BaseException as exc:
-            # A failed or overrunning graceful close escalates to a hard kill, so CLOSED is always reached.
-            logger.warning("Graceful close of browser %s failed (%r); killing it", inst.owner.key, exc)
-            self._terminate(inst)
-            if not isinstance(exc, Exception):
+            logger.warning("Graceful close of browser %s interrupted (%r); killing it", inst.owner.key, exc)
+            if self._terminate(inst):
                 self._finish(inst)
-                raise
-        self._finish(inst)
+            else:
+                inst.close_task = None
+            raise
+
+        if reason is None:
+            self._finish(inst)
+            return
+
+        logger.warning("Graceful close of browser %s failed (%s); killing it", inst.owner.key, reason)
+        if self._terminate(inst):
+            self._finish(inst)
+            return
+
+        # Keep inst in CLOSING and in _quota until exit is confirmed; allow retry via browser_close or atexit.
+        inst.close_task = None
+        raise BrowserError(
+            "unavailable",
+            f"Browser for {inst.owner.key} could not be terminated; slot remains reserved until exit is confirmed.",
+        )
 
     def _finish(self, inst: _Instance) -> None:
         inst.state = "CLOSED"
