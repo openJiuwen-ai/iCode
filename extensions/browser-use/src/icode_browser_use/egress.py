@@ -1,12 +1,17 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Phase-1 single-point egress sanitization, 80/20 truncation, and envelope rendering (zero chrys/CDP)."""
+"""Single output authority: Phase-1 sanitization, 80/20 truncation, and token-bounded envelopes (zero chrys/CDP).
+
+Every renderer takes the tool's ``max_tokens`` and shrinks its own content until the text fits, measured
+with the host's token estimate, so the host's generic result bound never cuts an envelope (which would
+drop the bottom of a ``[VIEW]``, the pagination of a ``[TEXT]`` or the validity of query JSON).
+"""
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -16,6 +21,29 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 _SPOOF_SECTION_RE = re.compile(r"(?m)^(\s*)\[(STATE|STEPS|VIEW|TEXT|WARNING)\]")
 _ABOUT_PATH_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _PATH_SESSION_RE = re.compile(r";(?:j?sessionid|phpsessid|sid)=[^/;]*", re.IGNORECASE)
+# Mirrors the host estimate (chrys MixedLanguageTokenizer): a CJK ideograph costs 0.6 tokens, any other
+# character 0.25. A contract test checks this copy against the real host tokenizer.
+_CJK_RUN_RE = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002a6df\U0002f800-\U0002fa1f]+")
+_TOKEN_SAFETY = 0.9
+
+
+def token_units(text: str) -> int:
+    """Estimated tokens of *text*, in hundredths, exactly as the host counts them."""
+    return len(text) * 25 + sum(map(len, _CJK_RUN_RE.findall(text))) * 35
+
+
+def _fit(render: Callable[[int], str], max_chars: int, max_tokens: int, *, floor: int) -> str:
+    """Render at *max_chars*, shrinking the content budget until the text fits *max_tokens* (with margin)."""
+    if max_tokens <= 0:
+        return render(max_chars)
+    ceiling = int(max_tokens * 100 * _TOKEN_SAFETY)
+    chars = max(floor, max_chars)
+    while True:
+        text = render(chars)
+        units = token_units(text)
+        if units <= ceiling or chars <= floor:
+            return text
+        chars = max(floor, int(chars * ceiling / units * 0.95))
 
 
 def sanitize_text(text: str, *, single_line: bool = False) -> str:
@@ -49,11 +77,12 @@ def sanitize_url(url: str, *, max_len: int = 240) -> str:
     scheme = parts.scheme.lower()
     if not parts.netloc and scheme:
         return f"about:{parts.path}" if scheme == "about" and _ABOUT_PATH_RE.fullmatch(parts.path) else f"{scheme}:"
-    host, path = parts.netloc.rpartition("@")[2] if parts.netloc else "", _PATH_SESSION_RE.sub("", parts.path)
+    host = parts.netloc.rpartition("@")[2] if parts.netloc else ""
+    path = _PATH_SESSION_RE.sub("", parts.path)
     frag = parts.fragment
     if "?" in frag:
-        fp, _, fq = frag.partition("?")
-        frag = f"{fp}?{_mask_query(fq)}"
+        frag_path, _, frag_query = frag.partition("?")
+        frag = f"{frag_path}?{_mask_query(frag_query)}"
     elif "=" in frag:
         frag = _mask_query(frag)
     rebuilt = urlunsplit((scheme, host, path, _mask_query(parts.query), frag))
@@ -104,7 +133,9 @@ def _format_tabs(tabs: Sequence[p.TabInfo]) -> str:
 
 
 def render_state_header(state: p.PageState) -> str:
-    url, title, d = sanitize_url(state.url) or "about:blank", _one(state.title, 80, quote=True), state.dialog
+    url = sanitize_url(state.url) or "about:blank"
+    title = _one(state.title, 80, quote=True)
+    d = state.dialog
     dialog = f'{_one(d.kind, 16) or "dialog"}:"{_one(d.message, 80, quote=True)}"' if d is not None else "none"
     return f'[STATE] url={url} title="{title}" {_format_tabs(state.tabs)} dialog={dialog}'
 
@@ -131,7 +162,9 @@ def render_view_section(state: p.PageState, *, max_chars: int = p.DEFAULT_VIEW_C
     return f"{header}\n{truncate_head_tail(lines, max(120, max_chars - len(header) - 1))}"
 
 
-def render_action_outcome(outcome: p.ActionOutcome, *, max_view_chars: int = p.DEFAULT_VIEW_CHARS) -> str:
+def render_action_outcome(
+    outcome: p.ActionOutcome, max_tokens: int, *, max_view_chars: int = p.DEFAULT_VIEW_CHARS
+) -> str:
     sections = [render_state_header(outcome.state)]
     if outcome.steps:
         n = len(outcome.steps)
@@ -145,39 +178,54 @@ def render_action_outcome(outcome: p.ActionOutcome, *, max_view_chars: int = p.D
         sections.append("[STEPS] " + " | ".join(items) + stop)
     if outcome.warning:
         sections.append(f"[WARNING] {_one(outcome.warning, 200)}")
-    sections.append(render_view_section(outcome.state, max_chars=max_view_chars))
-    return "\n".join(sections)
+    prefix = "\n".join(sections)
+    return _fit(
+        lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=chars)}",
+        max_view_chars,
+        max_tokens,
+        floor=120,
+    )
 
 
-def render_read_outcome(outcome: p.ReadOutcome) -> str:
+def render_read_outcome(outcome: p.ReadOutcome, max_tokens: int) -> str:
     header = render_state_header(outcome.state)
     if outcome.mode == "snapshot":
-        return f"{header}\n{render_view_section(outcome.state, max_chars=outcome.max_chars)}"
+        return _fit(
+            lambda chars: f"{header}\n{render_view_section(outcome.state, max_chars=chars)}",
+            outcome.max_chars,
+            max_tokens,
+            floor=120,
+        )
     cleaned = sanitize_text(outcome.text)
     total = max(outcome.total_chars, outcome.offset + len(cleaned))
-    cleaned = cleaned[: max(80, outcome.max_chars - len(header) - 64)]
-    end = outcome.offset + len(cleaned)
-    body = f"{cleaned}\n... (+{total - end} more chars; next offset={end})" if end < total else (cleaned or "(empty)")
-    return f"{header}\n[TEXT] (offset={outcome.offset}, total={total})\n{body}"
+
+    def _text(chars: int) -> str:
+        shown = cleaned[: max(80, chars - len(header) - 64)]
+        end = outcome.offset + len(shown)
+        more = f", next_offset={end}" if end < total else ""
+        meta = f"[TEXT] (offset={outcome.offset}, shown={len(shown)}, total={total}{more})"
+        return f"{header}\n{meta}\n{shown or '(empty)'}"
+
+    return _fit(_text, outcome.max_chars, max_tokens, floor=200)
 
 
-def render_query_outcome(outcome: p.QueryOutcome, *, max_chars: int, url_keys: frozenset[str] = frozenset()) -> str:
+def _render_query(outcome: p.QueryOutcome, max_chars: int, url_keys: frozenset[str]) -> str:
     safe_url, safe_sel = sanitize_url(outcome.url), _one(outcome.selector, 200)
     kept = [_sanitize_json(dict(item), url_keys=url_keys) for item in outcome.items if isinstance(item, Mapping)]
 
     def _dump(items: list[dict[str, Any]], *, too_large: bool = False, compact: bool = False) -> str:
-        ret, tot, off = len(items), outcome.total_matched, outcome.offset
+        returned, total, offset = len(items), outcome.total_matched, outcome.offset
         payload: dict[str, Any] = {
             "url": safe_url,
             "selector": safe_sel,
-            "total_matched": tot,
-            "offset": off,
-            "returned": ret,
-            "truncated": off + ret < tot or outcome.scan_capped or too_large,
+            "total_matched": total,
+            "offset": offset,
+            "returned": returned,
+            "truncated": offset + returned < total or outcome.scan_capped or too_large,
             "items": items,
         }
-        if (step := ret or int(too_large)) and off + step < tot:
-            payload["next_offset"] = off + step
+        if (step := returned or int(too_large)) and offset + step < total:
+            payload["next_offset"] = offset + step
         if too_large:
             payload["item_too_large"] = True
         if outcome.scan_capped:
@@ -191,9 +239,15 @@ def render_query_outcome(outcome: p.QueryOutcome, *, max_chars: int, url_keys: f
         kept.pop()
     if len(rendered := _dump(kept)) <= max_chars:
         return rendered
-    if kept and len(c := _dump(kept, compact=True)) <= max_chars:
-        return c
+    if kept and len(compact := _dump(kept, compact=True)) <= max_chars:
+        return compact
     return _dump([], too_large=bool(kept), compact=True)
+
+
+def render_query_outcome(
+    outcome: p.QueryOutcome, *, max_chars: int, max_tokens: int, url_keys: frozenset[str] = frozenset()
+) -> str:
+    return _fit(lambda chars: _render_query(outcome, chars, url_keys), max_chars, max_tokens, floor=200)
 
 
 def render_turn_context(state: p.PageState | None) -> str | None:

@@ -192,19 +192,59 @@ class ScreenshotOutcome:
 
 
 class BrowserDriver(Protocol):
+    """One owned browser process, driven by exactly one registry instance and started at most once.
+
+    The behavioral contract below is what ``runtime.BrowserRegistry`` relies on; every driver must pass
+    ``tests/test_driver_conformance.py``:
+
+    - The registry serializes operations (never two at once), but ``close()`` may run concurrently with
+      ``start()`` or any operation and must make it finish promptly (raise or return).
+    - Expected failures raise ``BrowserError``; any other exception reaches the model only as a generic
+      failure. Page content must never be put in exception text unsanitized.
+    - ``act()`` never raises for a step-level failure once its first step was dispatched: the failure becomes a
+      ``StepReport`` with ``stop_reason="step_failed"`` so earlier progress is never lost. Only a closed or
+      disconnected browser may make it raise.
+    - The registry bounds every call with its own deadlines; a driver keeps its own timeouts below them.
+    """
+
     @property
-    def is_open(self) -> bool: ...
-    def peek_state(self) -> PageState | None: ...
-    async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None: ...
+    def is_open(self) -> bool:
+        """Whether the browser process is still connected; cheap and synchronous (read only by the registry)."""
+        ...
+
+    def peek_state(self) -> PageState | None:
+        """The last observed page without I/O; ``dialog`` is set while a JavaScript dialog is open."""
+        ...
+
+    async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
+        """Launch and connect the browser; after a failure or cancellation the registry calls ``close()``.
+
+        ``on_disconnect`` must be called on the event-loop thread (``loop.call_soon_threadsafe`` from a
+        reader thread) when the browser dies without ``close()``.
+        """
+        ...
+
     async def goto(self, *, url: str = "", action: GotoAction = "goto") -> ActionOutcome: ...
+
     async def act(self, steps: Sequence[NormalizedStep]) -> ActionOutcome: ...
+
     async def read(self, request: ReadRequest) -> ReadOutcome: ...
+
     async def query(self, request: QueryRequest) -> QueryOutcome: ...
+
     async def tabs(self, *, action: TabAction, tab_id: str = "", url: str = "") -> ActionOutcome: ...
+
     async def dialog(self, *, accept: bool, prompt_text: str = "") -> ActionOutcome: ...
+
     async def screenshot(self, *, ref: str = "", full_page: bool = False) -> ScreenshotOutcome: ...
-    async def close(self) -> None: ...
-    def terminate_sync(self) -> None: ...
+
+    async def close(self) -> None:
+        """Gracefully end the browser and release its profile; the registry escalates to ``terminate_sync``."""
+        ...
+
+    def terminate_sync(self) -> None:
+        """Kill the process tree synchronously within about a second; safe before ``start``, twice, and at exit."""
+        ...
 
 
 def normalize_ref(raw: str) -> str:
@@ -220,7 +260,11 @@ def _coord(val: object) -> float | None:
 
 
 def _parse_wait_until(idx: int, raw: str, ref: str, selector: str, value: str) -> WaitUntil:
-    key = raw.strip().lower() or ("text" if value and not (ref or selector) else "visible" if (ref or selector) else "")
+    key = raw.strip().lower()
+    if not key and (ref or selector):
+        key = "visible"
+    elif not key and value:
+        key = "text"
     match key:
         case "text" | "gone" | "visible" | "editable" | "stable" | "url" as until:
             pass
@@ -253,11 +297,13 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
             case _:
                 raise BrowserError("bad_request", f"step[{idx}] has invalid direction {raw.get('direction')!r}.")
         ref = normalize_ref(str(raw.get("ref") or ""))
-        selector, value = str(raw.get("selector") or "").strip(), str(raw.get("value") or "")
-        x, y, rt = _coord(raw.get("x")), _coord(raw.get("y")), raw.get("timeout_ms")
-        if rt is not None and (isinstance(rt, bool) or not isinstance(rt, int)):
+        selector = str(raw.get("selector") or "").strip()
+        value = str(raw.get("value") or "")
+        x, y = _coord(raw.get("x")), _coord(raw.get("y"))
+        raw_timeout = raw.get("timeout_ms")
+        if raw_timeout is not None and (isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int)):
             raise BrowserError("bad_request", f"step[{idx}] timeout_ms must be an integer.")
-        timeout_ms = DEFAULT_WAIT_TIMEOUT_MS if rt is None else max(100, min(30000, rt))
+        timeout_ms = DEFAULT_WAIT_TIMEOUT_MS if raw_timeout is None else max(100, min(30000, raw_timeout))
         if op in {"click", "fill", "select", "hover"} and not (ref or selector):
             raise BrowserError("bad_request", f"step[{idx}] ({op}) requires ref or selector.")
         if op in {"press", "select"} and not value.strip():
@@ -267,8 +313,8 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
         if op == "click_xy" and (x is None or y is None):
             raise BrowserError("bad_request", f"step[{idx}] (click_xy) requires numeric x and y viewport coordinates.")
         until = _parse_wait_until(idx, str(raw.get("until") or ""), ref, selector, value) if op == "wait" else None
-        clr = bool(raw.get("clear", True))
-        out.append(NormalizedStep(op, ref, selector, value, until, clr, direction, x, y, timeout_ms))
+        clear = bool(raw.get("clear", True))
+        out.append(NormalizedStep(op, ref, selector, value, until, clear, direction, x, y, timeout_ms))
     return tuple(out)
 
 

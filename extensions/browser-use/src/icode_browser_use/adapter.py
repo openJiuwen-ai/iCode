@@ -1,65 +1,88 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Minimal ``chrys.extensions`` adapter (the ONLY module importing ``chrys``; <= 220 lines)."""
+"""Thin ``chrys.extensions`` binding: 8 tools + 1 context routed through ONE policy gate.
+
+This is the only module importing ``chrys``. Each tool validates its own arguments, then calls ``_gate``,
+which runs the shared rules in a fixed order: owner policy, navigation URL policy, the registry (a call
+starts a browser only if it navigates to a URL; dialog guard; deadlines), egress rendering bounded by the
+tool's ``max_tokens``, and the single ``BrowserError`` to ``ToolError`` mapping.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Annotated
 
 from chrys.extensions import Extension, ToolContext, ToolError, TurnContext
 
 from . import protocol as p
 from .egress import render_action_outcome, render_query_outcome, render_read_outcome, render_turn_context
-from .runtime import DriverFactory, OwnerKey, registry
+from .policy import TOOL_SPECS, BrowserConfig, Owner, check_navigation_url, resolve_owner
+from .runtime import DriverFactory, registry
+from .screenshots import save_screenshot
 
 extension = Extension()
 
 
-def owner_key(ctx: ToolContext) -> OwnerKey:
-    inv_type = ctx.invocation_type or "turn"
-    if inv_type == "turn":
-        return (ctx.session_id, "turn", ctx.caller_name or ctx.agent_name)
-    return (ctx.session_id, inv_type, ctx.invocation_id or ctx.caller_name or ctx.agent_name)
-
-
-def configure_driver_factory(factory: DriverFactory) -> None:
-    registry.configure_factory(factory)
+def configure_driver_factory(factory: DriverFactory, config: BrowserConfig | None = None) -> None:
+    registry.configure(factory=factory, config=config)
 
 
 def reset_runtime_for_testing() -> None:
     registry.terminate_all_sync()
+    registry.configure(config=BrowserConfig.from_env())
 
 
-def _guard[T](fn: Callable[[], T]) -> T:
+@contextmanager
+def _tool_errors() -> Generator[None]:
+    """The single place a ``BrowserError`` becomes the ``ToolError`` the model reads."""
     try:
-        return fn()
+        yield
     except p.BrowserError as exc:
         raise ToolError(exc.message, code=exc.code) from exc
 
 
-async def _call[T](ctx: ToolContext, fn: Callable[[p.BrowserDriver], Awaitable[T]], *, lazy_start: bool = False) -> T:
-    try:
-        return await registry.run(owner_key(ctx), fn, lazy_start=lazy_start)
-    except p.BrowserError as exc:
-        raise ToolError(exc.message, code=exc.code) from exc
+def _owner(ctx: ToolContext) -> Owner:
+    return resolve_owner(ctx.session_id, ctx.invocation_type, ctx.invocation_id, registry.config)
 
 
-async def _render[T](
-    ctx: ToolContext, fn: Callable[[p.BrowserDriver], Awaitable[T]], fmt: Callable[[T], str], *, lazy: bool = False
+def _tool[F: Callable[..., Awaitable[str]]](name: str) -> Callable[[F], F]:
+    spec = TOOL_SPECS[name]
+    return extension.tool(name=name, requires_approval=spec.requires_approval, max_result_tokens=spec.max_tokens)
+
+
+async def _gate[T](
+    ctx: ToolContext,
+    name: str,
+    op: Callable[[p.BrowserDriver], Awaitable[T]],
+    render: Callable[[T, int], str],
+    *,
+    url: str = "",
 ) -> str:
-    async def _run(drv: p.BrowserDriver) -> str:
-        return fmt(await fn(drv))
+    spec = TOOL_SPECS[name]
+    with _tool_errors():
+        owner = _owner(ctx)
+        if url:
+            check_navigation_url(url, registry.config.allowed_origins)
 
-    return await _call(ctx, _run, lazy_start=lazy)
+        async def _run(driver: p.BrowserDriver) -> str:
+            return render(await op(driver), spec.max_tokens)
+
+        return await registry.run(owner, _run, lazy_start=bool(url), allow_dialog=spec.allowed_with_dialog)
 
 
 @extension.context(name="browser_state")
 async def browser_state(ctx: TurnContext) -> str | None:
-    return render_turn_context(registry.peek_state(owner_key(ctx)))
+    try:
+        owner = _owner(ctx)
+    except p.BrowserError:
+        return None
+    return render_turn_context(registry.peek_state(owner.key))
 
 
-@extension.tool(requires_approval=True, max_result_tokens=4000)
+@_tool("browser_goto")
 async def browser_goto(
     ctx: ToolContext,
     url: Annotated[str, "HTTP(S) URL for action='goto'; omit for back/forward/reload"] = "",
@@ -68,23 +91,26 @@ async def browser_goto(
     """Lazy-start the browser if needed, navigate, and return [STATE] + compact [VIEW]."""
     if action not in {"goto", "back", "forward", "reload"}:
         raise ToolError(f"Invalid navigation action {action!r}.", code="bad_request")
-    u = url.strip()
-    if action == "goto" and not u:
+    target = url.strip() if action == "goto" else ""
+    if action == "goto" and not target:
         raise ToolError("url is required when action='goto'.", code="bad_request")
-    return await _render(ctx, lambda d: d.goto(url=u, action=action), render_action_outcome, lazy=(action == "goto"))
+    return await _gate(
+        ctx, "browser_goto", lambda d: d.goto(url=target, action=action), render_action_outcome, url=target
+    )
 
 
-@extension.tool(requires_approval=True, max_result_tokens=4000)
+@_tool("browser_act")
 async def browser_act(
     ctx: ToolContext,
     steps: Annotated[list[p.ActionStep], "1-8 page actions (click/fill/press/select/hover/scroll/wait/click_xy)"],
 ) -> str:
     """Execute 1-8 ordered browser steps with fail-fast stop on navigation, dialog, popup, or error."""
-    validated = _guard(lambda: p.validate_steps(steps))
-    return await _render(ctx, lambda d: d.act(validated), render_action_outcome)
+    with _tool_errors():
+        validated = p.validate_steps(steps)
+    return await _gate(ctx, "browser_act", lambda d: d.act(validated), render_action_outcome)
 
 
-@extension.tool(requires_approval=False, max_result_tokens=4000)
+@_tool("browser_read")
 async def browser_read(
     ctx: ToolContext,
     mode: Annotated[p.ReadMode, "'snapshot' for [VIEW] elements, or 'text' for visible text"] = "snapshot",
@@ -94,11 +120,12 @@ async def browser_read(
     max_chars: Annotated[int, "Maximum characters to return (200-12000)"] = p.DEFAULT_VIEW_CHARS,
 ) -> str:
     """Read-only observation: capture an expanded [VIEW] snapshot or paginated visible [TEXT]."""
-    req = _guard(lambda: p.validate_read_request(mode, ref, selector, offset, max_chars))
-    return await _render(ctx, lambda d: d.read(req), render_read_outcome)
+    with _tool_errors():
+        request = p.validate_read_request(mode, ref, selector, offset, max_chars)
+    return await _gate(ctx, "browser_read", lambda d: d.read(request), render_read_outcome)
 
 
-@extension.tool(requires_approval=False, max_result_tokens=4000)
+@_tool("browser_query")
 async def browser_query(
     ctx: ToolContext,
     selector: Annotated[str, "CSS selector matching items/rows to extract (light + open Shadow + same-origin iframe)"],
@@ -110,14 +137,20 @@ async def browser_query(
     max_chars: Annotated[int, "Maximum JSON output characters (200-12000)"] = p.DEFAULT_QUERY_CHARS,
 ) -> str:
     """Read-only declarative CSS structured query returning strictly valid bounded JSON."""
-    req = _guard(lambda: p.validate_query_request(selector, fields, root, visible_only, offset, limit, max_chars))
-    uk = frozenset(f.key for f in req.fields if f.mode == "attr" and f.attr in {"href", "src"})
-    return await _render(
-        ctx, lambda d: d.query(req), lambda o: render_query_outcome(o, max_chars=req.max_chars, url_keys=uk)
+    with _tool_errors():
+        request = p.validate_query_request(selector, fields, root, visible_only, offset, limit, max_chars)
+    url_keys = frozenset(f.key for f in request.fields if f.mode == "attr" and f.attr in {"href", "src"})
+    return await _gate(
+        ctx,
+        "browser_query",
+        lambda d: d.query(request),
+        lambda outcome, max_tokens: render_query_outcome(
+            outcome, max_chars=request.max_chars, max_tokens=max_tokens, url_keys=url_keys
+        ),
     )
 
 
-@extension.tool(requires_approval=True, max_result_tokens=2000)
+@_tool("browser_tabs")
 async def browser_tabs(
     ctx: ToolContext,
     action: Annotated[p.TabAction, "'switch' to activate tab_id, 'close' to close it, or 'new' to open a tab"],
@@ -127,48 +160,63 @@ async def browser_tabs(
     """Switch, close, or open a browser tab (open tab ids are listed inline in [STATE] whenever tabs > 1)."""
     if action not in {"switch", "close", "new"}:
         raise ToolError(f"Invalid tab action {action!r}.", code="bad_request")
-    tid, u = tab_id.strip(), url.strip()
+    tid = tab_id.strip()
+    target = url.strip() if action == "new" else ""
     if action != "new" and not tid:
         raise ToolError("tab_id is required for action='switch' or 'close'.", code="bad_request")
-    return await _render(
-        ctx, lambda d: d.tabs(action=action, tab_id=tid, url=u), render_action_outcome, lazy=(action == "new")
+    return await _gate(
+        ctx,
+        "browser_tabs",
+        lambda d: d.tabs(action=action, tab_id=tid, url=target),
+        render_action_outcome,
+        url=target,
     )
 
 
-@extension.tool(requires_approval=True, max_result_tokens=2000)
+@_tool("browser_dialog")
 async def browser_dialog(
     ctx: ToolContext,
     accept: Annotated[bool, "True to accept/confirm the dialog, False to dismiss/cancel"],
     prompt_text: Annotated[str, "Optional text for JavaScript prompt() dialogs"] = "",
 ) -> str:
     """Accept or dismiss the currently open JavaScript modal dialog and return refreshed [VIEW]."""
-    return await _render(ctx, lambda d: d.dialog(accept=accept, prompt_text=prompt_text), render_action_outcome)
+    return await _gate(
+        ctx, "browser_dialog", lambda d: d.dialog(accept=accept, prompt_text=prompt_text), render_action_outcome
+    )
 
 
-@extension.tool(requires_approval=False, max_result_tokens=1000)
+@_tool("browser_screenshot")
 async def browser_screenshot(
     ctx: ToolContext,
     ref: Annotated[str, "Optional short ref from [VIEW] to clip to that element"] = "",
     full_page: Annotated[bool, "Capture beyond the viewport when ref is empty"] = False,
 ) -> str:
     """Capture a viewport or element screenshot, save it to session_data_dir, and return its path for view_image."""
-    clean_ref = _guard(lambda: p.normalize_ref(ref))
-    key = owner_key(ctx)
+    with _tool_errors():
+        clean_ref = p.normalize_ref(ref)
+    session_dir = ctx.session_data_dir
+    directory = session_dir / "screenshots" if session_dir is not None else ctx.data_dir / "screenshots"
+    keep = 0 if session_dir is not None else registry.config.screenshot_keep
 
-    async def _run(drv: p.BrowserDriver) -> str:
-        shot = await drv.screenshot(ref=clean_ref, full_page=full_page)
-        path, rel = await registry.save_screenshot(key, ctx.session_data_dir, shot)
+    async def _shoot(driver: p.BrowserDriver) -> tuple[p.ScreenshotOutcome, Path]:
+        shot = await driver.screenshot(ref=clean_ref, full_page=full_page)
+        return shot, await save_screenshot(directory, shot, keep=keep)
+
+    def _render(result: tuple[p.ScreenshotOutcome, Path], _max_tokens: int) -> str:
+        shot, path = result
         dims = f"{shot.width}x{shot.height}, " if shot.width and shot.height else ""
-        return f"Screenshot saved to {path} ({shot.mime_type}, {dims}{len(shot.data)} bytes)\nSession file: {rel}\nUse view_image with the absolute path to inspect it."
+        lines = [f"Screenshot saved to {path} ({shot.mime_type}, {dims}{len(shot.data)} bytes)"]
+        if session_dir is not None:
+            lines.append(f"Session file: screenshots/{path.name}")
+        lines.append("Use view_image with the absolute path to inspect it.")
+        return "\n".join(lines)
 
-    return await _call(ctx, _run)
+    return await _gate(ctx, "browser_screenshot", _shoot, _render)
 
 
-@extension.tool(requires_approval=False, max_result_tokens=1000)
+@_tool("browser_close")
 async def browser_close(ctx: ToolContext) -> str:
     """Close the current caller's browser instance and release its temporary profile."""
-    try:
-        closed = await registry.close(owner_key(ctx))
-    except p.BrowserError as exc:
-        raise ToolError(exc.message, code=exc.code) from exc
+    with _tool_errors():
+        closed = await registry.close(_owner(ctx).key)
     return "Browser closed." if closed else "No open browser to close."
