@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -657,10 +658,15 @@ def preflight_check(agent: str) -> dict[str, Any]:
     }
 
 
+def _icode_cli_cmd(*args: str) -> list[str]:
+    """Build the pinned ``icode`` CLI command using the real module entry point (``chrys.app.cli.app``)."""
+    return [sys.executable, "-m", "chrys.app.cli.app", *args]
+
+
 def _invoke_icode_run(
     prompt: str, agent: str, model: str | None, deadline: float, extra_env: dict[str, str] | None = None
 ) -> tuple[bool, dict[str, Any], str]:
-    cmd = [sys.executable, "-m", "chrys", "run", prompt, "-a", agent, "--json"]
+    cmd = _icode_cli_cmd("run", prompt, "-a", agent, "--json")
     if model:
         cmd.extend(["-m", model])
     try:
@@ -751,8 +757,15 @@ def read_session_browser_evidence(session_id: str, *, sessions_dir: Path | None 
     return SessionEvidence(events_file, event_count, browser_calls, failure_kinds)
 
 
+def _split_command(raw: str) -> list[str]:
+    tokens = shlex.split(raw, posix=(os.name != "nt"))
+    if os.name != "nt":
+        return tokens
+    return [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {'"', "'"} else t for t in tokens]
+
+
 def _run_judge_cmd(judge_cmd: str, task: dict[str, Any], run_info: dict[str, Any]) -> float | None:
-    cmd = shlex.split(judge_cmd)
+    cmd = _split_command(judge_cmd)
     payload = json.dumps({"task": task, "run": run_info}, ensure_ascii=False)
     proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=120, check=False)
     if proc.returncode != 0:
@@ -764,7 +777,8 @@ def _run_judge_cmd(judge_cmd: str, task: dict[str, Any], run_info: dict[str, Any
     raw_score = data.get("score") if isinstance(data, dict) else None
     if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
         return None
-    return float(raw_score)
+    score = float(raw_score)
+    return score if math.isfinite(score) and 0.0 <= score <= 100.0 else None
 
 
 def run_tier2_local(

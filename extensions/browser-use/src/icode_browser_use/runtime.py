@@ -128,7 +128,7 @@ class BrowserRegistry:
             async with slot.lock:
                 if lazy_start and slot.close_epoch != seen_epoch:
                     raise BrowserError("not_found", "Browser was closed while waiting; call browser_goto again.")
-                inst = await self._acquire(slot, owner, bound)
+                inst = await self._acquire(slot, owner, bound, seen_epoch)
                 self._cancel_idle(slot)
                 try:
                     if not allow_dialog and (state := inst.driver.peek_state()) is not None and state.dialog:
@@ -237,7 +237,7 @@ class BrowserRegistry:
             if task is not None:
                 await asyncio.shield(task)
 
-    async def _acquire(self, slot: _Slot, owner: Owner, bound: _Instance | None) -> _Instance:
+    async def _acquire(self, slot: _Slot, owner: Owner, bound: _Instance | None, seen_epoch: int) -> _Instance:
         inst = slot.current
         if inst is not None and not self._usable(inst):
             self._begin_close(slot, inst)
@@ -249,6 +249,8 @@ class BrowserRegistry:
         if inst is not None:
             return inst
         await self._drain_owner_closing(owner.key)
+        if slot.close_epoch != seen_epoch:
+            raise BrowserError("not_found", "Browser was closed while waiting; call browser_goto again.")
         return await self._start(slot, owner)
 
     async def _start(self, slot: _Slot, owner: Owner) -> _Instance:

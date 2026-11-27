@@ -318,3 +318,31 @@ def test_gate_cli_tier1_unwired_exits_2_and_writes_report(tmp_path: Path) -> Non
     assert rc == 2
     saved = json.loads(out_path.read_text(encoding="utf-8"))
     assert saved["mode"] == "tier1" and saved["summary"]["skipped"] == 1
+
+
+def test_icode_cli_entrypoint_and_judge_cmd_validation(tmp_path: Path) -> None:
+    import subprocess
+
+    proc = subprocess.run(
+        gate_mod._icode_cli_cmd("run", "--help"),
+        cwd=gate_mod.REPO_ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=gate_mod._pinned_env(),
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0 and "--json" in proc.stdout
+
+    judge_script = tmp_path / "judge_stub.py"
+    judge_script.write_text(
+        "import json, sys\ndata = json.load(sys.stdin)\nsys.stdout.write(data['run']['result'])\n",
+        encoding="utf-8",
+    )
+    cmd = f'"{sys.executable}" "{judge_script}"'
+    assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": 72.5}'}) == 72.5
+    assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": 150}'}) is None
+    assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": -1}'}) is None
+    assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": NaN}'}) is None
+    assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": Infinity}'}) is None

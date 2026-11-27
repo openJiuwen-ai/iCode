@@ -1270,6 +1270,30 @@ async def test_per_owner_close_boundary_and_stale_read_keeps_new_idle_timer(
     assert not drv2.is_open and drv2.closed_async == 1
 
 
+async def test_close_arriving_while_draining_old_close_prevents_resurrection(
+    tmp_path: Path, _clean_runtime: list[FakeDriver]
+) -> None:
+    ctx = _ctx(tmp_path)
+    await adapter.browser_goto(ctx, url="https://one.example")
+    drv1 = _clean_runtime[0]
+    drv1.close_gate = asyncio.Event()
+    # Unexpected disconnect starts closing drv1 without bumping close_epoch.
+    drv1.trigger_disconnect()
+    await drv1.close_started.wait()
+    # A goto enters _drain_owner_closing waiting for drv1 to finish closing.
+    draining_goto = asyncio.create_task(adapter.browser_goto(ctx, url="https://two.example"))
+    await asyncio.sleep(0.02)
+    # While goto is draining, an explicit browser_close() arrives and bumps close_epoch.
+    explicit_close = asyncio.create_task(adapter.browser_close(ctx))
+    await asyncio.sleep(0)
+    drv1.close_gate.set()
+    assert await explicit_close == "Browser closed."
+    with pytest.raises(ToolError) as exc_resurrect:
+        await draining_goto
+    assert exc_resurrect.value.code == "not_found"
+    assert len(_clean_runtime) == 1
+
+
 async def test_concurrent_screenshots_keep_1_never_self_deletes_and_cancel_never_publishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
