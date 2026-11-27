@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, Required, TypedDict
 
@@ -44,13 +44,10 @@ _RESERVED_KEYS = frozenset({"__proto__", "constructor", "prototype", "index"})
 
 
 def is_secret_key(key: str) -> bool:
-    """Whether a query-param or ``data-*`` attribute name matches a sensitive token boundary."""
     return bool(_SECRET_KEY_RE.search(_CAMEL_RE.sub(r"\1_\2", key).lower()))
 
 
 class ActionStep(TypedDict, total=False):
-    """Flat scalar-only step spec for ``browser_act`` (zero ``anyOf`` in JSON Schema)."""
-
     op: Required[StepOp]
     ref: str
     selector: str
@@ -64,8 +61,6 @@ class ActionStep(TypedDict, total=False):
 
 
 class BrowserError(Exception):
-    """Structured error surfaced across the Port boundary to ``adapter.py``."""
-
     def __init__(self, code: ErrorCode, message: str) -> None:
         super().__init__(message)
         self.code: ErrorCode = code
@@ -197,11 +192,10 @@ class ScreenshotOutcome:
 
 
 class BrowserDriver(Protocol):
-    """Single-process browser engine Port implemented by ``FakeDriver`` and ``ChromeDriver``."""
-
     @property
     def is_open(self) -> bool: ...
     def peek_state(self) -> PageState | None: ...
+    async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None: ...
     async def goto(self, *, url: str = "", action: GotoAction = "goto") -> ActionOutcome: ...
     async def act(self, steps: Sequence[NormalizedStep]) -> ActionOutcome: ...
     async def read(self, request: ReadRequest) -> ReadOutcome: ...
@@ -214,27 +208,15 @@ class BrowserDriver(Protocol):
 
 
 def normalize_ref(raw: str) -> str:
-    """Normalize ``"12"`` / ``"e12"`` / ``"@e12"`` into opaque ``"e12"`` (or ``""``)."""
-    text = raw.strip()
-    if not text:
+    if not (text := raw.strip()):
         return ""
     if (match := _REF_RE.fullmatch(text)) is None:
         raise BrowserError("bad_request", f"Invalid element ref {raw!r}; pass a short ref from [VIEW] such as 'e12'.")
     return f"e{match.group(1)}"
 
 
-def _as_op(raw: object) -> StepOp | None:
-    match str(raw or "").strip().lower():
-        case "click" | "fill" | "press" | "select" | "hover" | "scroll" | "wait" | "click_xy" as op:
-            return op
-    return None
-
-
-def _as_dir(raw: object) -> ScrollDirection | None:
-    match str(raw or "down").strip().lower():
-        case "up" | "down" | "left" | "right" as direction:
-            return direction
-    return None
+def _coord(val: object) -> float | None:
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) else None
 
 
 def _parse_wait_until(idx: int, raw: str, ref: str, selector: str, value: str) -> WaitUntil:
@@ -254,23 +236,25 @@ def _parse_wait_until(idx: int, raw: str, ref: str, selector: str, value: str) -
 
 
 def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
-    """Validate 1–8 ``ActionStep`` entries before touching any browser session."""
     if not 1 <= len(steps) <= MAX_BATCH_STEPS:
         raise BrowserError("bad_request", f"steps must contain 1 to {MAX_BATCH_STEPS} steps (got {len(steps)}).")
     out: list[NormalizedStep] = []
     for idx, raw in enumerate(steps, 1):
         if not isinstance(raw, Mapping):
             raise BrowserError("bad_request", f"step[{idx}] must be an action object.")
-        if (op := _as_op(raw.get("op"))) is None:
-            raise BrowserError("bad_request", f"step[{idx}] has unsupported op {raw.get('op')!r}.")
-        if (direction := _as_dir(raw.get("direction"))) is None:
-            raise BrowserError("bad_request", f"step[{idx}] has invalid direction {raw.get('direction')!r}.")
+        match str(raw.get("op") or "").strip().lower():
+            case "click" | "fill" | "press" | "select" | "hover" | "scroll" | "wait" | "click_xy" as op:
+                pass
+            case _:
+                raise BrowserError("bad_request", f"step[{idx}] has unsupported op {raw.get('op')!r}.")
+        match str(raw.get("direction") or "down").strip().lower():
+            case "up" | "down" | "left" | "right" as direction:
+                pass
+            case _:
+                raise BrowserError("bad_request", f"step[{idx}] has invalid direction {raw.get('direction')!r}.")
         ref = normalize_ref(str(raw.get("ref") or ""))
-        selector = str(raw.get("selector") or "").strip()
-        value = str(raw.get("value") or "")
-        rx, ry, rt = raw.get("x"), raw.get("y"), raw.get("timeout_ms")
-        x = float(rx) if isinstance(rx, (int, float)) and not isinstance(rx, bool) and math.isfinite(rx) else None
-        y = float(ry) if isinstance(ry, (int, float)) and not isinstance(ry, bool) and math.isfinite(ry) else None
+        selector, value = str(raw.get("selector") or "").strip(), str(raw.get("value") or "")
+        x, y, rt = _coord(raw.get("x")), _coord(raw.get("y")), raw.get("timeout_ms")
         if rt is not None and (isinstance(rt, bool) or not isinstance(rt, int)):
             raise BrowserError("bad_request", f"step[{idx}] timeout_ms must be an integer.")
         timeout_ms = DEFAULT_WAIT_TIMEOUT_MS if rt is None else max(100, min(30000, rt))
@@ -283,14 +267,12 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
         if op == "click_xy" and (x is None or y is None):
             raise BrowserError("bad_request", f"step[{idx}] (click_xy) requires numeric x and y viewport coordinates.")
         until = _parse_wait_until(idx, str(raw.get("until") or ""), ref, selector, value) if op == "wait" else None
-        out.append(
-            NormalizedStep(op, ref, selector, value, until, bool(raw.get("clear", True)), direction, x, y, timeout_ms)
-        )
+        clr = bool(raw.get("clear", True))
+        out.append(NormalizedStep(op, ref, selector, value, until, clr, direction, x, y, timeout_ms))
     return tuple(out)
 
 
-def validate_read_request(*, mode: ReadMode, ref: str, selector: str, offset: int, max_chars: int) -> ReadRequest:
-    """Validate and bound ``browser_read`` arguments."""
+def validate_read_request(mode: ReadMode, ref: str, selector: str, offset: int, max_chars: int) -> ReadRequest:
     if mode not in {"snapshot", "text"}:
         raise BrowserError("bad_request", f"Invalid read mode {mode!r}; use 'snapshot' or 'text'.")
     if offset < 0:
@@ -315,7 +297,6 @@ def _parse_query_field(key: str, raw_spec: str) -> QueryFieldSpec:
 
 
 def validate_query_request(
-    *,
     selector: str,
     fields: Mapping[str, str] | None,
     root: str,
@@ -324,7 +305,6 @@ def validate_query_request(
     limit: int,
     max_chars: int,
 ) -> QueryRequest:
-    """Validate declarative 4-rule ``browser_query`` arguments before touching the page."""
     if not (clean_sel := selector.strip()):
         raise BrowserError("bad_request", "selector must not be empty.")
     if offset < 0:
@@ -332,12 +312,7 @@ def validate_query_request(
     if fields and len(fields) > 16:
         raise BrowserError("bad_request", "fields accepts at most 16 entries.")
     parsed = tuple(_parse_query_field(k, str(v or "")) for k, v in (fields or {}).items())
-    return QueryRequest(
-        clean_sel,
-        parsed,
-        normalize_ref(r) if _ROOT_REF_RE.fullmatch(r := root.strip()) else r,
-        bool(visible_only),
-        offset,
-        max(1, min(50, limit)),
-        max(200, min(12000, max_chars)),
-    )
+    r = root.strip()
+    clean_root = normalize_ref(r) if _ROOT_REF_RE.fullmatch(r) else r
+    lim, mc = max(1, min(50, limit)), max(200, min(12000, max_chars))
+    return QueryRequest(clean_sel, parsed, clean_root, bool(visible_only), offset, lim, mc)

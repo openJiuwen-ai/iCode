@@ -7,8 +7,9 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import threading
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +21,8 @@ from chrys.foundation.tool_approval import declares_requires_approval
 from chrys.service.extensions import bind_extension
 
 from icode_browser_use import adapter, extension
+from icode_browser_use import runtime as runtime_mod
+from icode_browser_use import screenshots as screenshots_mod
 from icode_browser_use.egress import (
     render_action_outcome,
     render_query_outcome,
@@ -58,7 +61,7 @@ SRC_ROOT = PKG_ROOT / "src" / "icode_browser_use"
 
 
 class FakeDriver:
-    """In-memory ``BrowserDriver`` test double for verifying protocol & adapter contracts."""
+    """In-memory ``BrowserDriver`` test double for verifying protocol & lifecycle contracts."""
 
     def __init__(self, key: OwnerKey) -> None:
         self.key = key
@@ -68,10 +71,20 @@ class FakeDriver:
         self.in_flight = 0
         self.max_in_flight = 0
         self.act_delay = 0.0
+        self.act_started = asyncio.Event()
         self.act_gate: asyncio.Event | None = None
+        self.start_started = asyncio.Event()
+        self.start_gate: asyncio.Event | None = None
+        self.start_error: Exception | None = None
+        self.partial_acquired = False
+        self.close_started = asyncio.Event()
+        self.close_gate: asyncio.Event | None = None
+        self.close_errors: list[Exception] = []
+        self.on_disconnect: Callable[[], None] | None = None
         self.next_error: Exception | None = None
         self.terminated_sync = 0
         self.closed_async = 0
+        self.started_async = 0
         self.next_outcome: ActionOutcome | None = None
         self.next_read: ReadOutcome | None = None
         self.next_query: QueryOutcome | None = None
@@ -82,6 +95,24 @@ class FakeDriver:
 
     def peek_state(self) -> PageState | None:
         return self.state if self._open else None
+
+    async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
+        self.started_async += 1
+        self.on_disconnect = on_disconnect
+        self.partial_acquired = True
+        self.start_started.set()
+        if self.start_gate is not None:
+            await self.start_gate.wait()
+        if self.start_error is not None:
+            err = self.start_error
+            self.start_error = None
+            raise err
+        self._open = True
+
+    def trigger_disconnect(self) -> None:
+        self._open = False
+        if self.on_disconnect is not None:
+            self.on_disconnect()
 
     async def _enter(self) -> None:
         self.in_flight += 1
@@ -115,6 +146,7 @@ class FakeDriver:
         await self._enter()
         try:
             self.calls.append(("act", tuple(steps)))
+            self.act_started.set()
             if self.act_gate is not None:
                 await self.act_gate.wait()
             if self.act_delay > 0:
@@ -204,11 +236,18 @@ class FakeDriver:
 
     async def close(self) -> None:
         self.closed_async += 1
+        self.close_started.set()
+        if self.close_gate is not None:
+            await self.close_gate.wait()
+        if self.close_errors:
+            raise self.close_errors.pop(0)
         self._open = False
+        self.partial_acquired = False
 
     def terminate_sync(self) -> None:
         self.terminated_sync += 1
         self._open = False
+        self.partial_acquired = False
 
 
 @pytest.fixture(autouse=True)
@@ -295,16 +334,13 @@ def _find_inline_js_violations(source: str) -> list[int]:
 
 
 def test_architecture_circuit_breakers_and_chrys_isolation() -> None:
-    per_file_caps = {"adapter.py": 220, "protocol.py": 370, "egress.py": 250, "runtime.py": 205}
-    protocol_files = ("__init__.py", "adapter.py", "protocol.py", "egress.py", "runtime.py")
-    protocol_total = 0
-
+    per_file_caps = {"adapter.py": 220, "protocol.py": 370, "egress.py": 250, "runtime.py": 205, "screenshots.py": 110}
     for name, cap in per_file_caps.items():
         count = len((SRC_ROOT / name).read_text(encoding="utf-8").splitlines())
         assert count <= cap, f"{name} exceeded {cap}-line cap ({count} lines)"
 
-    for name in protocol_files:
-        protocol_total += len((SRC_ROOT / name).read_text(encoding="utf-8").splitlines())
+    # Count every top-level protocol module under SRC_ROOT (never miss a newly added file).
+    protocol_total = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in SRC_ROOT.glob("*.py"))
     assert protocol_total <= 1000, f"protocol layer exceeded 1000-line total cap ({protocol_total} lines)"
 
     # Verify the AST inline-JS guard catches >10-line f-strings as well as plain string literals.
@@ -717,10 +753,12 @@ async def test_owner_isolation_context_and_end_to_end_tools(tmp_path: Path, _cle
 
     # Restarting a fresh registry on the same session_dir does not overwrite earlier shot-001-*.png.
     fresh_reg = BrowserRegistry(lambda key: FakeDriver(key))
+    await fresh_reg.run(("sess-1", "turn", "Code"), lambda d: d.goto(url="https://example.com"))
     await fresh_reg.save_screenshot(
         ("sess-1", "turn", "Code"), tmp_path / "session", ScreenshotOutcome(data=b"\x89PNGsecond")
     )
     assert len(list((tmp_path / "session" / "screenshots").glob("shot-001-*.png"))) == 2
+    fresh_reg.terminate_all_sync()
 
     # Fallback screenshot path when session_data_dir is None is cleaned on close.
     no_sess = _ctx(tmp_path, session_id=None, invocation_id="no-sess", with_session_dir=False)
@@ -795,38 +833,260 @@ async def test_idle_reclaim_rechecks_last_used_under_lock_and_atexit_calls_termi
     assert drv2.terminated_sync == 1 and not drv2.is_open
 
 
-async def test_max_instances_evicts_oldest_idle_and_rejects_when_all_busy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _clean_runtime: list[FakeDriver]
+async def test_quota_enforced_across_starting_ready_closing_and_no_lru_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("ICODE_BROWSER_MAX_INSTANCES", "2")
+    monkeypatch.setenv("ICODE_BROWSER_MAX_INSTANCES", "1")
+    created: list[FakeDriver] = []
+    start_gate = asyncio.Event()
+    close_gate = asyncio.Event()
+
+    def _factory(key: OwnerKey) -> FakeDriver:
+        drv = FakeDriver(key)
+        if not created:
+            drv.start_gate = start_gate
+            drv.close_gate = close_gate
+        created.append(drv)
+        return drv
+
+    adapter.configure_driver_factory(_factory)
     s1 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-1")
     s2 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-2")
-    s3 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-3")
 
-    await adapter.browser_goto(s1, url="https://one.example")
-    await adapter.browser_goto(s2, url="https://two.example")
-    assert _clean_runtime[0].is_open and _clean_runtime[1].is_open
+    # While A is STARTING (holding quota before CDP is ready), B cannot over-admit.
+    task_a = asyncio.create_task(adapter.browser_goto(s1, url="https://a.example"))
+    await asyncio.sleep(0)
+    await created[0].start_started.wait()
+    with pytest.raises(ToolError) as exc_starting:
+        await adapter.browser_goto(s2, url="https://b.example")
+    assert exc_starting.value.code == "unavailable"
+    assert len(created) == 1
 
-    # Opening a 3rd instance evicts the oldest idle instance (s1) cleanly.
-    await adapter.browser_goto(s3, url="https://three.example")
-    assert not _clean_runtime[0].is_open and _clean_runtime[0].closed_async == 1
-    assert _clean_runtime[1].is_open and _clean_runtime[2].is_open
+    # Once A is READY, full quota returns unavailable without destroying A via LRU eviction.
+    start_gate.set()
+    await task_a
+    with pytest.raises(ToolError) as exc_ready:
+        await adapter.browser_goto(s2, url="https://b.example")
+    assert exc_ready.value.code == "unavailable"
+    assert created[0].is_open and created[0].closed_async == 0
 
-    # If both active instances are busy (holding their locks), a 3rd caller fails fast with unavailable.
-    gate = asyncio.Event()
-    _clean_runtime[1].act_gate = gate
-    _clean_runtime[2].act_gate = gate
-    t2 = asyncio.create_task(adapter.browser_act(s2, [{"op": "scroll"}]))
-    t3 = asyncio.create_task(adapter.browser_act(s3, [{"op": "scroll"}]))
+    # While A is CLOSING (process exit not yet confirmed), quota stays reserved.
+    close_task = asyncio.create_task(adapter.browser_close(s1))
+    await created[0].close_started.wait()
+    with pytest.raises(ToolError) as exc_closing:
+        await adapter.browser_goto(s2, url="https://b.example")
+    assert exc_closing.value.code == "unavailable"
+
+    # Once A confirms exit, quota returns and B can start cleanly.
+    close_gate.set()
+    assert await close_task == "Browser closed."
+    out_b = await adapter.browser_goto(s2, url="https://b.example")
+    assert "[STATE] url=https://b.example" in out_b
+
+
+async def test_partial_start_failure_reclaims_first_goto_failure_keeps_ready_and_shared_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ICODE_BROWSER_MAX_INSTANCES", "1")
+    created: list[FakeDriver] = []
+
+    def _factory(key: OwnerKey) -> FakeDriver:
+        drv = FakeDriver(key)
+        if len(created) == 0:
+            drv.start_error = RuntimeError("cdp handshake failed")
+        elif len(created) == 1:
+            drv.next_error = BrowserError("blocked", "URL blocked by policy")
+        created.append(drv)
+        return drv
+
+    adapter.configure_driver_factory(_factory)
+    s1 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-1")
+    s2 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-2")
+
+    # 1. Partial start failure triggers unified close and returns quota.
+    with pytest.raises(RuntimeError, match="cdp handshake failed"):
+        await adapter.browser_goto(s1, url="https://a.example")
     await asyncio.sleep(0.02)
-    try:
-        s4 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-4")
-        with pytest.raises(ToolError) as exc_busy:
-            await adapter.browser_goto(s4, url="https://four.example")
-        assert exc_busy.value.code == "unavailable"
-    finally:
-        gate.set()
-        await asyncio.gather(t2, t3)
+    assert created[0].closed_async == 1 and not created[0].partial_acquired
+
+    # 2. Healthy start + first navigation error keeps instance READY and readable.
+    with pytest.raises(ToolError) as exc_nav:
+        await adapter.browser_goto(s2, url="https://blocked.example")
+    assert exc_nav.value.code == "blocked"
+    assert created[1].is_open and created[1].closed_async == 0
+    assert "Visible body text" in await adapter.browser_read(s2, mode="text")
+
+    # 3. Concurrent closes share ONE in-flight close; cancelling one waiter keeps close alive.
+    close_gate = asyncio.Event()
+    created[1].close_gate = close_gate
+    c1 = asyncio.create_task(adapter.browser_close(s2))
+    await created[1].close_started.wait()
+    c2 = asyncio.create_task(adapter.browser_close(s2))
+    await asyncio.sleep(0)
+    c1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await c1
+    assert created[1].closed_async == 1
+    close_gate.set()
+    assert await c2 == "Browser closed."
+    assert created[1].closed_async == 1 and not created[1].is_open
+
+
+async def test_queued_op_bound_to_old_instance_and_close_never_orphans_new_start(
+    tmp_path: Path, _clean_runtime: list[FakeDriver]
+) -> None:
+    ctx = _ctx(tmp_path)
+    await adapter.browser_goto(ctx, url="https://first.example")
+    drv1 = _clean_runtime[0]
+
+    # Hold drv1 busy with op1 while op2 queues waiting for the slot lock.
+    act_gate = asyncio.Event()
+    drv1.act_gate = act_gate
+    op1 = asyncio.create_task(adapter.browser_act(ctx, [{"op": "scroll"}]))
+    await drv1.act_started.wait()
+    op2 = asyncio.create_task(adapter.browser_read(ctx, mode="text"))
+    await asyncio.sleep(0)
+
+    # Explicit close marks drv1 CLOSING while op1/op2 are still attached, and op3 (goto) queues during close.
+    close_gate = asyncio.Event()
+    drv1.close_gate = close_gate
+    close_task = asyncio.create_task(adapter.browser_close(ctx))
+    await drv1.close_started.wait()
+    op3 = asyncio.create_task(adapter.browser_goto(ctx, url="https://second.example"))
+    await asyncio.sleep(0)
+    act_gate.set()
+    close_gate.set()
+    await op1
+    assert await close_task == "Browser closed."
+
+    # op2 was bound to old drv1 and must fail cleanly instead of touching new drv2.
+    with pytest.raises(ToolError) as exc_old:
+        await op2
+    assert exc_old.value.code == "not_found"
+
+    # op3 opened drv2 on a properly tracked slot (closing it succeeds instead of being orphaned).
+    out2 = await op3
+    assert "[STATE] url=https://second.example" in out2
+    assert len(_clean_runtime) == 2
+    assert await adapter.browser_close(ctx) == "Browser closed."
+    assert not _clean_runtime[1].is_open
+
+
+async def test_late_disconnect_cannot_harm_new_instance_and_queued_op_blocks_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _clean_runtime: list[FakeDriver]
+) -> None:
+    monkeypatch.setenv("ICODE_BROWSER_IDLE_SECONDS", "0.05")
+    ctx = _ctx(tmp_path)
+    await adapter.browser_goto(ctx, url="https://one.example")
+    drv1 = _clean_runtime[0]
+
+    # Hold drv1 busy across the idle deadline with a queued op2: idle reclaim must NOT close drv1.
+    gate = asyncio.Event()
+    drv1.act_gate = gate
+    op1 = asyncio.create_task(adapter.browser_act(ctx, [{"op": "scroll"}]))
+    await drv1.act_started.wait()
+    op2 = asyncio.create_task(adapter.browser_read(ctx, mode="text"))
+    await asyncio.sleep(0.08)
+    assert drv1.is_open and drv1.closed_async == 0
+    gate.set()
+    await op1
+    assert "Visible body text" in await op2
+
+    # Explicitly close drv1 and open drv2; a late disconnect from drv1 must NOT touch drv2.
+    monkeypatch.setenv("ICODE_BROWSER_IDLE_SECONDS", "0")
+    assert await adapter.browser_close(ctx) == "Browser closed."
+    await adapter.browser_goto(ctx, url="https://two.example")
+    drv2 = _clean_runtime[1]
+    drv1.trigger_disconnect()
+    await asyncio.sleep(0.02)
+    assert drv2.is_open and drv2.closed_async == 0
+
+    # Live disconnect on drv2 triggers unified close and reclaims drv2.
+    drv2.trigger_disconnect()
+    await asyncio.sleep(0.02)
+    assert drv2.closed_async == 1 and not drv2.is_open
+    assert await adapter.browser_state(_turn_ctx(tmp_path)) is None
+
+
+async def test_close_timeout_retains_quota_retries_once_and_dir_error_isolates_atexit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _clean_runtime: list[FakeDriver]
+) -> None:
+    monkeypatch.setenv("ICODE_BROWSER_MAX_INSTANCES", "1")
+    s1 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-1")
+    s2 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-2")
+    await adapter.browser_goto(s1, url="https://one.example")
+    drv1 = _clean_runtime[0]
+    drv1.close_errors.append(TimeoutError("process exit not confirmed"))
+
+    # Failed close confirmation retains quota so s2 cannot over-admit.
+    with pytest.raises(TimeoutError, match="process exit not confirmed"):
+        await adapter.browser_close(s1)
+    with pytest.raises(ToolError) as exc_held:
+        await adapter.browser_goto(s2, url="https://two.example")
+    assert exc_held.value.code == "unavailable"
+
+    # Retried close confirms exit and returns quota ONCE so s2 can start.
+    assert await adapter.browser_close(s1) == "Browser closed."
+    await adapter.browser_goto(s2, url="https://two.example")
+    assert len(_clean_runtime) == 2
+
+    # Independent atexit isolation: dir cleanup error on one instance must not skip terminating another.
+    monkeypatch.setenv("ICODE_BROWSER_MAX_INSTANCES", "2")
+    no_sess1 = _ctx(tmp_path, session_id=None, invocation_type="sub_agent", invocation_id="ep1", with_session_dir=False)
+    no_sess2 = _ctx(tmp_path, session_id=None, invocation_type="sub_agent", invocation_id="ep2", with_session_dir=False)
+    await adapter.browser_close(s2)
+    await adapter.browser_goto(no_sess1, url="https://ep1.example")
+    await adapter.browser_goto(no_sess2, url="https://ep2.example")
+    await adapter.browser_screenshot(no_sess1)
+    shot2 = await adapter.browser_screenshot(no_sess2)
+    path2 = Path(shot2.splitlines()[0].split("Screenshot saved to ", 1)[1].split(" (", 1)[0])
+    d1, d2 = _clean_runtime[-2], _clean_runtime[-1]
+
+    # Force cleanup failure on the first instance's fallback_dir.
+    for inst in list(runtime_mod.registry._quota):
+        tmp_dir = runtime_mod.registry._shots.temp_dir(inst)
+        if inst.driver is d1 and tmp_dir is not None:
+            monkeypatch.setattr(tmp_dir, "cleanup", lambda: (_ for _ in ()).throw(PermissionError("locked")))
+    adapter.reset_runtime_for_testing()
+    assert d1.terminated_sync == 1 and d2.terminated_sync == 1
+    assert not path2.exists()
+
+
+async def test_screenshot_cancel_while_write_hangs_concurrent_close_never_recreates_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _clean_runtime: list[FakeDriver]
+) -> None:
+    no_sess = _ctx(
+        tmp_path, session_id=None, invocation_type="sub_agent", invocation_id="shot-c", with_session_dir=False
+    )
+    await adapter.browser_goto(no_sess, url="https://shot.example")
+
+    write_started = threading.Event()
+    allow_finish = threading.Event()
+    orig_write = screenshots_mod._write_existing
+
+    def _blocked_write(path: Path, data: bytes) -> None:
+        write_started.set()
+        allow_finish.wait(timeout=5.0)
+        orig_write(path, data)
+
+    monkeypatch.setattr(screenshots_mod, "_write_existing", _blocked_write)
+
+    shot_task = asyncio.create_task(adapter.browser_screenshot(no_sess))
+    await asyncio.to_thread(write_started.wait, 5.0)
+    inst = next(i for i in runtime_mod.registry._quota if i.driver is _clean_runtime[0])
+    tmp_dir = runtime_mod.registry._shots.temp_dir(inst)
+    assert tmp_dir is not None
+    temp_root = Path(tmp_dir.name)
+
+    # Cancel screenshot while worker thread is blocked, then concurrently close browser.
+    shot_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await shot_task
+    close_task = asyncio.create_task(adapter.browser_close(no_sess))
+    await asyncio.sleep(0.02)
+    allow_finish.set()
+    assert await close_task == "Browser closed."
+    assert not temp_root.exists()
 
 
 def test_terminate_all_sync_safe_without_running_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
