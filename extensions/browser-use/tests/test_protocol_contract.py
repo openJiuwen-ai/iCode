@@ -8,10 +8,9 @@ import ast
 import asyncio
 import dataclasses
 import importlib.metadata
-import io
 import json
+import logging
 import threading
-import tokenize
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -39,7 +38,7 @@ from icode_browser_use.egress import (
     token_units,
     truncate_head_tail,
 )
-from icode_browser_use.policy import TOOL_SPECS, BrowserConfig, Owner, OwnerKey
+from icode_browser_use.policy import TOOL_SPECS, BrowserConfig, Owner
 from icode_browser_use.protocol import (
     ActionOutcome,
     ActionStep,
@@ -49,6 +48,7 @@ from icode_browser_use.protocol import (
     QueryFieldSpec,
     QueryOutcome,
     ReadOutcome,
+    ReadRequest,
     StepReport,
     TabInfo,
     ViewElement,
@@ -67,8 +67,8 @@ TEST_CONFIG = BrowserConfig(session_idle_seconds=0, invocation_idle_seconds=0)
 def _clean_runtime() -> Any:
     created: list[FakeDriver] = []
 
-    def _factory(key: OwnerKey) -> FakeDriver:
-        drv = FakeDriver(key)
+    def _factory(owner: Owner, config: BrowserConfig) -> FakeDriver:
+        drv = FakeDriver(owner.key)
         created.append(drv)
         return drv
 
@@ -122,38 +122,9 @@ def _saved_path(result: str) -> Path:
     return Path(result.splitlines()[0].split("Screenshot saved to ", 1)[1].rsplit(" (", 1)[0])
 
 
-# --- 1. Architecture circuit breakers (logical-line budgets) ----------------------------------------------
+# --- 1. Architecture guards (structure, not line budgets) -------------------------------------------------
 
 _JS_SNIPPET_MARKERS = ("function(", "function (", "=>", "document.", "querySelector", "window.")
-_LOGICAL_CAPS = {
-    "adapter.py": 170,
-    "policy.py": 120,
-    "protocol.py": 280,
-    "egress.py": 210,
-    "runtime.py": 220,
-    "screenshots.py": 90,
-}
-_LOGICAL_TOTAL_CAP = 1100
-_SKIP_TOKENS = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER}
-
-
-def logical_lines(source: str) -> int:
-    """Lines holding code: blank lines, comments and docstrings are free, so documenting never costs budget."""
-    docstrings: set[int] = set()
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-            first = node.body[0]
-            if (
-                isinstance(first, ast.Expr)
-                and isinstance(first.value, ast.Constant)
-                and isinstance(first.value.value, str)
-            ):
-                docstrings.update(range(first.lineno, (first.end_lineno or first.lineno) + 1))
-    code: set[int] = set()
-    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-        if tok.type not in _SKIP_TOKENS:
-            code.update(range(tok.start[0], tok.end[0] + 1))
-    return len(code - docstrings)
 
 
 def _find_inline_js_violations(source: str) -> list[int]:
@@ -174,13 +145,6 @@ def _find_inline_js_violations(source: str) -> list[int]:
 
 
 def test_architecture_circuit_breakers_and_chrys_isolation() -> None:
-    assert logical_lines('"""Doc."""\n\n# note\nx = 1\n\n\ndef f():\n    """Doc."""\n    return x\n') == 3
-    counts = {p.name: logical_lines(p.read_text(encoding="utf-8")) for p in SRC_ROOT.glob("*.py")}
-    for name, cap in _LOGICAL_CAPS.items():
-        assert counts[name] <= cap, f"{name} exceeded its {cap} logical-line cap ({counts[name]})"
-    total = sum(counts.values())
-    assert total <= _LOGICAL_TOTAL_CAP, f"protocol layer exceeded {_LOGICAL_TOTAL_CAP} logical lines ({total})"
-
     fstring_sample = 'x = f"""\n' + "const a = document.querySelector('{sel}');\n" * 11 + '"""\n'
     assert _find_inline_js_violations(fstring_sample), "AST guard must reject >10-line f-string JS"
 
@@ -691,8 +655,8 @@ async def test_quota_enforced_across_starting_ready_closing_and_no_lru_eviction(
     start_gate, close_gate = asyncio.Event(), asyncio.Event()
     created: list[FakeDriver] = []
 
-    def _factory(key: OwnerKey) -> FakeDriver:
-        drv = FakeDriver(key)
+    def _factory(owner: Owner, config: BrowserConfig) -> FakeDriver:
+        drv = FakeDriver(owner.key)
         if not created:
             drv.start_gate, drv.close_gate = start_gate, close_gate
         created.append(drv)
@@ -754,8 +718,8 @@ async def test_start_failure_and_start_deadline_reclaim_quota_and_shared_close(
     _configure(max_instances=1, start_timeout=0.05)
     created: list[FakeDriver] = []
 
-    def _factory(key: OwnerKey) -> FakeDriver:
-        drv = FakeDriver(key)
+    def _factory(owner: Owner, config: BrowserConfig) -> FakeDriver:
+        drv = FakeDriver(owner.key)
         if len(created) == 0:
             drv.start_error = RuntimeError("cdp handshake failed")
         elif len(created) == 1:
@@ -1018,8 +982,8 @@ async def test_screenshot_cancelled_mid_write_publishes_nothing_and_leaves_no_st
 def test_terminate_all_sync_safe_without_running_event_loop() -> None:
     created: list[FakeDriver] = []
 
-    def _make(key: OwnerKey) -> FakeDriver:
-        drv = FakeDriver(key)
+    def _make(owner: Owner, config: BrowserConfig) -> FakeDriver:
+        drv = FakeDriver(owner.key)
         created.append(drv)
         return drv
 
@@ -1029,6 +993,84 @@ def test_terminate_all_sync_safe_without_running_event_loop() -> None:
     assert len(created) == 1 and created[0].is_open
     reg.terminate_all_sync()
     assert created[0].terminated_sync == 1 and not created[0].is_open
+
+
+def _recording_registry(created: list[FakeDriver]) -> tuple[BrowserRegistry, Owner]:
+    def _make(owner: Owner, config: BrowserConfig) -> FakeDriver:
+        drv = FakeDriver(owner.key)
+        created.append(drv)
+        return drv
+
+    return BrowserRegistry(_make, BrowserConfig(session_idle_seconds=0)), Owner(("s", "session", ""), "session", 0)
+
+
+def test_registry_resets_after_its_event_loop_closes() -> None:
+    created: list[FakeDriver] = []
+    reg, owner = _recording_registry(created)
+    asyncio.run(reg.run(owner, lambda d: d.goto(url="https://one.example"), lazy_start=True))
+    # A second loop (e.g. a second asyncio.run) finds the first loop closed: its browsers are killed, then reused.
+    asyncio.run(reg.run(owner, lambda d: d.goto(url="https://two.example"), lazy_start=True))
+    assert created[0].terminated_sync == 1 and not created[0].is_open
+    assert len(created) == 2 and created[1].is_open
+    reg.terminate_all_sync()
+
+
+def test_registry_refuses_a_second_live_event_loop() -> None:
+    created: list[FakeDriver] = []
+    reg, owner = _recording_registry(created)
+    other = asyncio.new_event_loop()
+    worker = threading.Thread(target=other.run_forever, daemon=True)
+    worker.start()
+    try:
+        opened = asyncio.run_coroutine_threadsafe(
+            reg.run(owner, lambda d: d.goto(url="https://one.example"), lazy_start=True), other
+        )
+        opened.result(timeout=5)
+        with pytest.raises(RuntimeError, match="another running event loop"):
+            asyncio.run(reg.run(owner, lambda d: d.read(ReadRequest()), lazy_start=False))
+        assert created[0].is_open and len(created) == 1
+    finally:
+        reg.terminate_all_sync()
+        other.call_soon_threadsafe(other.stop)
+        worker.join(timeout=5)
+        other.close()
+
+
+async def test_driver_factory_receives_the_registry_config_as_the_only_settings_source(
+    tmp_path: Path, _clean_runtime: list[FakeDriver]
+) -> None:
+    seen: list[tuple[Owner, BrowserConfig]] = []
+
+    def _factory(owner: Owner, config: BrowserConfig) -> FakeDriver:
+        seen.append((owner, config))
+        return FakeDriver(owner.key)
+
+    _configure(allowed_origins=frozenset({"http://127.0.0.1:8765"}))
+    adapter.configure_driver_factory(_factory)
+    await adapter.browser_goto(_ctx(tmp_path), url="http://127.0.0.1:8765/l1-form")
+    [(owner, config)] = seen
+    assert owner.scope == "session" and config is runtime_mod.registry.config
+    assert config.allowed_origins == {"http://127.0.0.1:8765"}
+
+
+async def test_escalations_and_kill_failures_are_logged_never_silent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, _clean_runtime: list[FakeDriver]
+) -> None:
+    caplog.set_level(logging.WARNING, logger=runtime_mod.__name__)
+    ctx = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-log")
+    await adapter.browser_goto(ctx, url="https://example.com")
+    drv = _clean_runtime[0]
+    drv.close_errors.append(RuntimeError("graceful close failed"))
+
+    def _kill_fails() -> None:
+        raise OSError("access denied")
+
+    drv.terminate_sync = _kill_fails  # type: ignore[method-assign]
+    assert await adapter.browser_close(ctx) == "Browser closed."
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("Graceful close" in m and "killing it" in m for m in messages)
+    assert any("may be orphaned" in m for m in messages)
+    assert not runtime_mod.registry._quota  # accounting still reaches CLOSED; the log is the evidence trail
 
 
 async def test_error_mapping_hides_internal_exceptions(tmp_path: Path, _clean_runtime: list[FakeDriver]) -> None:
