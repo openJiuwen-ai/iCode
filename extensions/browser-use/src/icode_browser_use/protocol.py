@@ -33,11 +33,16 @@ _SECRET_KEY_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:token|secret|password|passwd|pwd|auth|authorization|apikey|key"
     r"|session|sessionid|jsessionid|phpsessid|sid|cookie|csrf|jwt|sig|signature)(?:$|[^a-z0-9])"
 )
+_SECRET_DATA_ATTR_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:token|secret|password|passwd|pwd|authorization|api[_-]?key|apikey"
+    r"|cookie|csrf|jwt|signature)(?:$|[^a-z0-9])"
+)
 _QUERY_ATTR_RE = re.compile(
     r"^(?:href|src|value|title|alt|id|name|role|type|datetime|placeholder|colspan|rowspan"
     r"|disabled|checked|selected|aria-[a-z][a-z0-9-]{0,31}|data-[a-z][a-z0-9_-]{0,47})$"
 )
 _REF_RE = re.compile(r"^@?e?(\d+)$", re.IGNORECASE)
+_TAB_ID_RE = re.compile(r"^t?(\d+)\*?$", re.IGNORECASE)
 _ROOT_REF_RE = re.compile(r"^@?e\d+$", re.IGNORECASE)
 _FIELD_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 _RESERVED_KEYS = frozenset({"__proto__", "constructor", "prototype", "index"})
@@ -255,6 +260,14 @@ def normalize_ref(raw: str) -> str:
     return f"e{match.group(1)}"
 
 
+def normalize_tab_id(raw: str) -> str:
+    if not (text := raw.strip()):
+        return ""
+    if (match := _TAB_ID_RE.fullmatch(text)) is None:
+        raise BrowserError("bad_request", f"Invalid tab_id {raw!r}; pass a tab id from [STATE] such as 't2'.")
+    return f"t{match.group(1)}"
+
+
 def _coord(val: object) -> float | None:
     return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) else None
 
@@ -323,7 +336,13 @@ def validate_read_request(mode: ReadMode, ref: str, selector: str, offset: int, 
         raise BrowserError("bad_request", f"Invalid read mode {mode!r}; use 'snapshot' or 'text'.")
     if offset < 0:
         raise BrowserError("bad_request", "offset must be >= 0.")
-    return ReadRequest(mode, normalize_ref(ref), selector.strip(), offset, max(200, min(12000, max_chars)))
+    clean_ref = normalize_ref(ref)
+    clean_sel = selector.strip()
+    if clean_ref and clean_sel:
+        raise BrowserError("bad_request", "Pass either ref or selector, not both.")
+    if mode == "snapshot" and (clean_ref or clean_sel or offset > 0):
+        raise BrowserError("bad_request", "ref, selector, and offset are only supported when mode='text'.")
+    return ReadRequest(mode, clean_ref, clean_sel, offset, max(200, min(12000, max_chars)))
 
 
 def _parse_query_field(key: str, raw_spec: str) -> QueryFieldSpec:
@@ -337,7 +356,9 @@ def _parse_query_field(key: str, raw_spec: str) -> QueryFieldSpec:
         raise BrowserError("bad_request", f"Field {key!r} using '[]' requires a selector before '[]'.")
     if not at or target == "exact":
         return QueryFieldSpec(key, sel_part, "exact" if at else "text", "", multi)
-    if _QUERY_ATTR_RE.fullmatch(target) and not (target.startswith("data-") and is_secret_key(target[5:])):
+    if _QUERY_ATTR_RE.fullmatch(target) and not (
+        target.startswith("data-") and _SECRET_DATA_ATTR_RE.search(target[5:])
+    ):
         return QueryFieldSpec(key, sel_part, "attr", target, multi)
     raise BrowserError("bad_request", f"Field {key!r} attribute @{target} is not in the safe read-only allowlist.")
 

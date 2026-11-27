@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from icode_browser_use.policy import TOOL_SPECS, BrowserConfig, check_navigation_url, resolve_owner
+from icode_browser_use.policy import TOOL_SPECS, BrowserConfig, check_navigation_url, normalize_origin, resolve_owner
 from icode_browser_use.protocol import BrowserError
 
 CFG = BrowserConfig()
@@ -132,6 +132,34 @@ def test_allowed_origins_open_only_the_listed_local_testbed() -> None:
     check_navigation_url("http://127.0.0.1:8765/l1-form", allowed)
     with pytest.raises(BrowserError) as exc_info:
         check_navigation_url("http://127.0.0.1:8766/", allowed)
+    assert exc_info.value.code == "blocked"
+
+
+def test_allowed_origins_normalize_default_ports_and_ignore_non_origins() -> None:
+    assert normalize_origin("HTTP://127.0.0.1:80/") == "http://127.0.0.1"
+    assert normalize_origin("https://localhost:443") == "https://localhost"
+    assert normalize_origin("http://[::1]:80") == "http://[::1]"
+    assert normalize_origin("http://[::1]:8080/") == "http://[::1]:8080"
+    assert normalize_origin("http://127.0.0.1:8765/admin") is None
+    assert normalize_origin("http://user:pw@127.0.0.1:8765") is None
+
+    cfg = BrowserConfig.from_env(
+        {
+            "ICODE_BROWSER_ALLOWED_ORIGINS": (
+                "http://127.0.0.1:80, https://localhost:443/, http://[::1]:80, http://127.0.0.1:8765/only-path"
+            )
+        }
+    )
+    assert cfg.allowed_origins == {"http://127.0.0.1", "https://localhost", "http://[::1]"}
+
+    check_navigation_url("http://127.0.0.1/", cfg.allowed_origins)
+    check_navigation_url("http://127.0.0.1:80/page", cfg.allowed_origins)
+    check_navigation_url("https://localhost/app", cfg.allowed_origins)
+    check_navigation_url("http://[::1]/", cfg.allowed_origins)
+    # Also works when allowed_origins is passed unnormalized directly in Python.
+    check_navigation_url("http://127.0.0.1/page", frozenset({"http://127.0.0.1:80"}))
+    with pytest.raises(BrowserError) as exc_info:
+        check_navigation_url("http://127.0.0.1:8765/only-path", cfg.allowed_origins)
     assert exc_info.value.code == "blocked"
 
 

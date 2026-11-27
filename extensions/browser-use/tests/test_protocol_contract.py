@@ -53,7 +53,9 @@ from icode_browser_use.protocol import (
     TabInfo,
     ViewElement,
     normalize_ref,
+    normalize_tab_id,
     validate_query_request,
+    validate_read_request,
     validate_steps,
 )
 from icode_browser_use.runtime import BrowserRegistry
@@ -160,6 +162,8 @@ def test_architecture_circuit_breakers_and_chrys_isolation() -> None:
                 assert not any(a.name.startswith("chrys") for a in node.names), f"{py_file.name} imports chrys"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert not node.module.startswith("chrys"), f"{py_file.name} imports from chrys"
+                if py_file.name == "runtime.py":
+                    assert node.module != "screenshots", "runtime.py must not depend on screenshots.py"
 
 
 # --- 2. Shipped path: iCode discovers and loads the package through its entry point ----------------------
@@ -309,6 +313,31 @@ def test_ref_normalization_and_step_validation() -> None:
         validate_steps([{"op": "wait"}])
 
 
+def test_tab_id_normalization_and_conflicting_read_goto_tab_params() -> None:
+    assert normalize_tab_id("2") == "t2"
+    assert normalize_tab_id("t2") == "t2"
+    assert normalize_tab_id("T2") == "t2"
+    assert normalize_tab_id("t1*") == "t1"
+    assert normalize_tab_id("") == ""
+    for bad_tab in ("tab-1", "foo", "t", "t1*2"):
+        with pytest.raises(BrowserError) as exc_info:
+            normalize_tab_id(bad_tab)
+        assert exc_info.value.code == "bad_request"
+
+    assert validate_read_request("snapshot", "", "", 0, 3500).mode == "snapshot"
+    assert validate_read_request("text", "e1", "", 10, 3500).ref == "e1"
+    assert validate_read_request("text", "", ".body", 0, 3500).selector == ".body"
+    for bad_args in (
+        ("text", "e1", ".body", 0, 3500),
+        ("snapshot", "e1", "", 0, 3500),
+        ("snapshot", "", ".body", 0, 3500),
+        ("snapshot", "", "", 10, 3500),
+    ):
+        with pytest.raises(BrowserError) as exc_info:
+            validate_read_request(*bad_args)  # type: ignore[arg-type]
+        assert exc_info.value.code == "bad_request"
+
+
 def test_four_rule_browser_query_validation() -> None:
     req = validate_query_request(
         selector=".row",
@@ -324,6 +353,8 @@ def test_four_rule_browser_query_validation() -> None:
             "placeholder": "input@placeholder",
             "price": "div@data-price",
             "author": "div@data-author",
+            "row_key": "li@data-key",
+            "session_slot": "div@data-session-id",
         },
         root="@e12",
         visible_only=True,
@@ -344,6 +375,8 @@ def test_four_rule_browser_query_validation() -> None:
         QueryFieldSpec("placeholder", "input", "attr", "placeholder", False),
         QueryFieldSpec("price", "div", "attr", "data-price", False),
         QueryFieldSpec("author", "div", "attr", "data-author", False),
+        QueryFieldSpec("row_key", "li", "attr", "data-key", False),
+        QueryFieldSpec("session_slot", "div", "attr", "data-session-id", False),
     )
     query = {"selector": "li", "fields": None, "visible_only": True, "offset": 0, "limit": 10, "max_chars": 2000}
     assert validate_query_request(root="h2", **query).root == "h2"
@@ -359,7 +392,14 @@ def test_four_rule_browser_query_validation() -> None:
         {"bad": "div@style"},
         {"bad": "span@data-token"},
         {"bad": "span@data-api-key"},
+        {"bad": "span@data-apikey"},
         {"bad": "span@data-csrf"},
+        {"bad": "span@data-secret"},
+        {"bad": "span@data-password"},
+        {"bad": "span@data-jwt"},
+        {"bad": "span@data-cookie"},
+        {"bad": "span@data-authorization"},
+        {"bad": "span@data-signature"},
         {"bad": "div@data-"},
         {"bad": "a@"},
         {"bad": "[]"},
@@ -489,6 +529,40 @@ def test_three_section_envelope_inline_tabs_and_query_json_pagination() -> None:
     parsed = json.loads(huge_json)
     assert len(huge_json) <= 200 and parsed["returned"] == 0 and parsed["item_too_large"] is True
     assert parsed["next_offset"] == 3 and "xyz" not in parsed["url"]
+
+
+def test_read_text_next_offset_tracks_raw_chars_across_stripped_control_chars() -> None:
+    state = PageState(url="https://example.com", title="T")
+    # Interleave control chars across chunk boundaries: re-assembling paginated reads must never duplicate or loop.
+    raw_full = "".join(f"w{i:03d}\x00\x07" for i in range(60))
+    offset = 0
+    assembled: list[str] = []
+    for _ in range(10):
+        rendered = render_read_outcome(
+            ReadOutcome(
+                state=state,
+                mode="text",
+                text=raw_full[offset:],
+                total_chars=len(raw_full),
+                offset=offset,
+                max_chars=200,
+            ),
+            4000,
+        )
+        meta, body = rendered.splitlines()[1], "\n".join(rendered.splitlines()[2:])
+        assembled.append(body)
+        if "next_offset=" not in meta:
+            break
+        next_off = int(meta.split("next_offset=", 1)[1].rstrip(")"))
+        assert next_off > offset
+        offset = next_off
+    assert "".join(assembled) == sanitize_text(raw_full)
+
+    # A chunk made solely of stripped control chars still advances next_offset past them instead of looping.
+    ctrl_only = render_read_outcome(
+        ReadOutcome(state=state, mode="text", text="\x00" * 120, total_chars=200, offset=10, max_chars=200), 4000
+    )
+    assert "shown=0, total=200, next_offset=130" in ctrl_only.splitlines()[1]
 
 
 async def test_every_renderer_fits_its_token_budget_so_the_host_bound_never_cuts() -> None:
@@ -1078,15 +1152,27 @@ async def test_error_mapping_hides_internal_exceptions(tmp_path: Path, _clean_ru
     with pytest.raises(ToolError) as exc_bad_nav:
         await adapter.browser_goto(ctx, action="bogus")  # type: ignore[arg-type]
     assert exc_bad_nav.value.code == "bad_request"
+    with pytest.raises(ToolError) as exc_back_url:
+        await adapter.browser_goto(ctx, action="back", url="https://example.com")
+    assert exc_back_url.value.code == "bad_request"
     with pytest.raises(ToolError) as exc_bad_tab:
         await adapter.browser_tabs(ctx, action="list", tab_id="t1")  # type: ignore[arg-type]
     assert exc_bad_tab.value.code == "bad_request"
+    with pytest.raises(ToolError) as exc_new_tid:
+        await adapter.browser_tabs(ctx, action="new", tab_id="t1")
+    assert exc_new_tid.value.code == "bad_request"
+    with pytest.raises(ToolError) as exc_switch_url:
+        await adapter.browser_tabs(ctx, action="switch", tab_id="2", url="https://example.com")
+    assert exc_switch_url.value.code == "bad_request"
     with pytest.raises(ToolError) as exc_info:
         await adapter.browser_read(ctx)
     assert exc_info.value.code == "not_found"
 
     await adapter.browser_goto(ctx, url="https://example.com")
     drv = _clean_runtime[0]
+    await adapter.browser_tabs(ctx, action="switch", tab_id="2")
+    await adapter.browser_tabs(ctx, action="switch", tab_id="T1*")
+    assert drv.calls[-2:] == [("tabs", ("switch", "t2", "")), ("tabs", ("switch", "t1", ""))]
     drv.next_error = BrowserError("occluded", "Element e2 is covered by sticky header")
     with pytest.raises(ToolError) as exc_occ:
         await adapter.browser_act(ctx, [{"op": "click", "ref": "e2"}])

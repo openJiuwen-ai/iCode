@@ -27,13 +27,18 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from .policy import BrowserConfig, Owner, OwnerKey
 from .protocol import BrowserDriver, BrowserError, PageState
-from .screenshots import consume_task_exception
 
 logger = logging.getLogger(__name__)
+
+
+def _consume_task_exception(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
 
 DriverFactory = Callable[[Owner, BrowserConfig], BrowserDriver]
 """Builds one driver for *owner*; the driver takes every setting it needs from the given config."""
@@ -258,7 +263,7 @@ class BrowserRegistry:
             self._maybe_drop_slot(inst.owner.key, slot)
         if inst.close_task is None or inst.close_task.done():
             inst.close_task = loop.create_task(self._run_close(inst))
-            inst.close_task.add_done_callback(consume_task_exception)
+            inst.close_task.add_done_callback(_consume_task_exception)
         return inst.close_task
 
     async def _run_close(self, inst: _Instance) -> None:

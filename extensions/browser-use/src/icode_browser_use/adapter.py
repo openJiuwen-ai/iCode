@@ -91,9 +91,11 @@ async def browser_goto(
     """Lazy-start the browser if needed, navigate, and return [STATE] + compact [VIEW]."""
     if action not in {"goto", "back", "forward", "reload"}:
         raise ToolError(f"Invalid navigation action {action!r}.", code="bad_request")
-    target = url.strip() if action == "goto" else ""
+    target = url.strip()
     if action == "goto" and not target:
         raise ToolError("url is required when action='goto'.", code="bad_request")
+    if action != "goto" and target:
+        raise ToolError("url is only used when action='goto'.", code="bad_request")
     return await _gate(
         ctx, "browser_goto", lambda d: d.goto(url=target, action=action), render_action_outcome, url=target
     )
@@ -160,10 +162,15 @@ async def browser_tabs(
     """Switch, close, or open a browser tab (open tab ids are listed inline in [STATE] whenever tabs > 1)."""
     if action not in {"switch", "close", "new"}:
         raise ToolError(f"Invalid tab action {action!r}.", code="bad_request")
-    tid = tab_id.strip()
-    target = url.strip() if action == "new" else ""
+    with _tool_errors():
+        tid = p.normalize_tab_id(tab_id)
+    target = url.strip()
     if action != "new" and not tid:
         raise ToolError("tab_id is required for action='switch' or 'close'.", code="bad_request")
+    if action != "new" and target:
+        raise ToolError("url is only used when action='new'.", code="bad_request")
+    if action == "new" and tid:
+        raise ToolError("tab_id is not used when action='new'.", code="bad_request")
     return await _gate(
         ctx,
         "browser_tabs",

@@ -22,7 +22,40 @@ OwnerKey = tuple[str | None, str, str]
 Scope = Literal["session", "invocation"]
 
 _ENV_PREFIX = "ICODE_BROWSER_"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 _LEGACY_IPV4_RE = re.compile(r"^(?:0x[0-9a-f]*|[0-9]+)(?:\.(?:0x[0-9a-f]*|[0-9]+)){0,3}$", re.IGNORECASE)
+
+
+def _canonical_origin(scheme: str, host: str, port: int | None) -> str:
+    formatted_host = f"[{host}]" if ":" in host else host
+    if port is None or port == _DEFAULT_PORTS.get(scheme):
+        return f"{scheme}://{formatted_host}"
+    return f"{scheme}://{formatted_host}:{port}"
+
+
+def normalize_origin(raw: str) -> str | None:
+    """Canonicalize a bare HTTP(S) origin as ``scheme://host[:non-default-port]``, or return None if invalid."""
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").rstrip(".").lower()
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if (
+        scheme not in _DEFAULT_PORTS
+        or not host
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in {"", "/"}
+        or parts.query
+        or parts.fragment
+    ):
+        return None
+    return _canonical_origin(scheme, host, port)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +92,9 @@ class BrowserConfig:
             op_timeout=number("OP_TIMEOUT", defaults.op_timeout),
             close_timeout=number("CLOSE_TIMEOUT", defaults.close_timeout),
             screenshot_keep=max(0, int(number("SCREENSHOT_KEEP", defaults.screenshot_keep))),
-            allowed_origins=frozenset(o.strip().rstrip("/").lower() for o in origins.split(",") if o.strip()),
+            allowed_origins=frozenset(
+                origin for raw in origins.split(",") if (origin := normalize_origin(raw)) is not None
+            ),
         )
 
 
@@ -151,14 +186,15 @@ def check_navigation_url(url: str, allowed_origins: frozenset[str]) -> None:
     """
     try:
         parts = urlsplit(url)
-        host = (parts.hostname or "").rstrip(".")
-        _ = parts.port
+        host = (parts.hostname or "").rstrip(".").lower()
+        port = parts.port
     except ValueError as exc:
         raise BrowserError("bad_request", f"Invalid URL {url!r}.") from exc
     scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"} or not host:
+    if scheme not in _DEFAULT_PORTS or not host:
         raise BrowserError("blocked", "Only absolute http(s) URLs can be opened.")
-    if f"{scheme}://{parts.netloc.rpartition('@')[2].lower()}" in allowed_origins:
+    origin = _canonical_origin(scheme, host, port)
+    if origin in allowed_origins or any(normalize_origin(entry) == origin for entry in allowed_origins):
         return
     ip = _literal_ip(host)
     if host == "localhost" or host.endswith(".localhost") or (ip is not None and not ip.is_global):

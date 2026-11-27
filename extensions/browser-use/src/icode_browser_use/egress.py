@@ -187,6 +187,21 @@ def render_action_outcome(
     )
 
 
+def _raw_prefix_for_clean_limit(raw: str, limit: int) -> int:
+    """Return the length of the longest prefix of *raw* whose sanitized text has at most *limit* chars."""
+    if len(raw) <= limit:
+        return len(raw)
+    kept = 0
+    pos = 0
+    for match in _CTRL_RE.finditer(raw):
+        span = match.start() - pos
+        if kept + span > limit:
+            return pos + (limit - kept)
+        kept += span
+        pos = match.end()
+    return min(len(raw), pos + (limit - kept))
+
+
 def render_read_outcome(outcome: p.ReadOutcome, max_tokens: int) -> str:
     header = render_state_header(outcome.state)
     if outcome.mode == "snapshot":
@@ -196,12 +211,14 @@ def render_read_outcome(outcome: p.ReadOutcome, max_tokens: int) -> str:
             max_tokens,
             floor=120,
         )
-    cleaned = sanitize_text(outcome.text)
-    total = max(outcome.total_chars, outcome.offset + len(cleaned))
+    raw = outcome.text
+    total = max(outcome.total_chars, outcome.offset + len(raw))
 
     def _text(chars: int) -> str:
-        shown = cleaned[: max(80, chars - len(header) - 64)]
-        end = outcome.offset + len(shown)
+        limit = max(80, chars - len(header) - 64)
+        consumed = _raw_prefix_for_clean_limit(raw, limit)
+        shown = sanitize_text(raw[:consumed])
+        end = outcome.offset + consumed
         more = f", next_offset={end}" if end < total else ""
         meta = f"[TEXT] (offset={outcome.offset}, shown={len(shown)}, total={total}{more})"
         return f"{header}\n{meta}\n{shown or '(empty)'}"

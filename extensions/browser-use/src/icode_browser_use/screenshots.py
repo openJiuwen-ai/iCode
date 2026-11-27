@@ -25,7 +25,7 @@ _MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
 _STALE_PART_SECONDS = 600.0
 
 
-def consume_task_exception(task: asyncio.Future[Any]) -> None:
+def _consume_task_exception(task: asyncio.Future[Any]) -> None:
     if not task.cancelled():
         task.exception()
 
@@ -76,7 +76,7 @@ async def save_screenshot(directory: Path, shot: ScreenshotOutcome, *, keep: int
     os.close(fd)
     abandoned = [False]
     job = asyncio.ensure_future(asyncio.to_thread(_write_and_publish, Path(staged), final, shot.data, abandoned, keep))
-    job.add_done_callback(consume_task_exception)
+    job.add_done_callback(_consume_task_exception)
     try:
         await asyncio.shield(job)
     except asyncio.CancelledError:
