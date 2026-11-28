@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import itertools
+import re
 import struct
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -277,17 +278,28 @@ async def capture_page_state(
     )
 
 
+_NORMALIZED_REF_RE = re.compile(r"^e\d+$")
+
+
 async def read_text_outcome(
     state: PageState,
     request: ReadRequest,
     call_runtime: Callable[..., Awaitable[Any]],
+    call_on_ref: Callable[..., Awaitable[Any]] | None = None,
 ) -> ReadOutcome:
-    """Execute ``browser_read`` (snapshot or paginated visible text)."""
+    """Execute ``browser_read`` (snapshot or paginated visible text, resolving ``ref`` when given)."""
     if request.mode == "snapshot":
         return ReadOutcome(state=state, mode="snapshot", max_chars=request.max_chars)
-    res = await call_runtime("readText", request.selector, request.offset, request.max_chars)
+    if request.ref:
+        if call_on_ref is None:
+            raise BrowserError("stale_ref", f"Element ref {request.ref!r} cannot be resolved.")
+        res = await call_on_ref(request.ref, "readTextOn", request.offset, request.max_chars)
+    else:
+        res = await call_runtime("readText", request.selector, request.offset, request.max_chars)
     if not isinstance(res, dict) or not res.get("ok"):
-        raise BrowserError("not_found", str((res or {}).get("message") or "Selector not found."))
+        raise BrowserError(
+            "stale_ref" if request.ref else "not_found", str((res or {}).get("message") or "Selector not found.")
+        )
     return ReadOutcome(
         state=state,
         mode="text",
@@ -302,22 +314,33 @@ async def query_dom_outcome(
     tab_url: str,
     request: QueryRequest,
     call_runtime: Callable[..., Awaitable[Any]],
+    call_on_ref: Callable[..., Awaitable[Any]] | None = None,
 ) -> QueryOutcome:
-    """Execute declarative ``browser_query`` via standalone ``dom_runtime.js``."""
+    """Execute declarative ``browser_query`` via standalone ``dom_runtime.js``, resolving ``root`` refs."""
     fields = [
         {"key": f.key, "selector": f.selector, "mode": f.mode, "attr": f.attr, "multi": f.multi} for f in request.fields
     ]
-    res = await call_runtime(
-        "queryDom",
-        request.selector,
-        fields,
-        request.root,
-        request.visible_only,
-        request.offset,
-        request.limit,
-    )
+    is_ref_root = bool(request.root and _NORMALIZED_REF_RE.fullmatch(request.root))
+    if is_ref_root:
+        if call_on_ref is None:
+            raise BrowserError("stale_ref", f"Root ref {request.root!r} cannot be resolved.")
+        res = await call_on_ref(
+            request.root, "queryDomOn", request.selector, fields, request.visible_only, request.offset, request.limit
+        )
+    else:
+        res = await call_runtime(
+            "queryDom",
+            request.selector,
+            fields,
+            request.root,
+            request.visible_only,
+            request.offset,
+            request.limit,
+        )
     if not isinstance(res, dict) or not res.get("ok"):
-        raise BrowserError("not_found", str((res or {}).get("message") or "Query failed."))
+        raise BrowserError(
+            "stale_ref" if is_ref_root else "not_found", str((res or {}).get("message") or "Query failed.")
+        )
     items = tuple(row for row in (res.get("items") or ()) if isinstance(row, dict))
     return QueryOutcome(
         url=str(res.get("url") or tab_url),
@@ -344,16 +367,18 @@ async def capture_screenshot(
     full_page: bool,
     inspect_ref: Callable[[str], Awaitable[Any]],
 ) -> ScreenshotOutcome:
-    """Capture a viewport, full-page, or element-clipped PNG screenshot."""
+    """Capture a viewport, full-page, or element-clipped PNG screenshot (using document coordinates for clip)."""
     params: dict[str, Any] = {"format": "png"}
     if ref:
         info = await inspect_ref(ref)
         if not isinstance(info, dict) or not info.get("found"):
             raise BrowserError("stale_ref", f"Element ref {ref!r} is stale; read the latest [VIEW].")
         w, h = float(info["width"]), float(info["height"])
+        doc_x = float(info.get("docX", info["x"]))
+        doc_y = float(info.get("docY", info["y"]))
         params["clip"] = {
-            "x": max(0.0, float(info["x"]) - w / 2),
-            "y": max(0.0, float(info["y"]) - h / 2),
+            "x": max(0.0, doc_x - w / 2),
+            "y": max(0.0, doc_y - h / 2),
             "width": max(1.0, w),
             "height": max(1.0, h),
             "scale": 1,

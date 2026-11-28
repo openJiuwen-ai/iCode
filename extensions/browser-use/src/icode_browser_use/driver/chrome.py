@@ -509,11 +509,21 @@ class ChromeDriver:
     async def read(self, request: ReadRequest) -> ReadOutcome:
         tab = self._require_active_tab()
         state = await self.capture_state(tab)
-        return await read_text_outcome(state, request, lambda fn, *a: self.call_runtime(tab, fn, *a))
+        return await read_text_outcome(
+            state,
+            request,
+            lambda fn, *a: self.call_runtime(tab, fn, *a),
+            lambda ref, fn, *a: self.call_on_ref(tab, ref, fn, *a),
+        )
 
     async def query(self, request: QueryRequest) -> QueryOutcome:
         tab = self._require_active_tab()
-        return await query_dom_outcome(tab.url, request, lambda fn, *a: self.call_runtime(tab, fn, *a))
+        return await query_dom_outcome(
+            tab.url,
+            request,
+            lambda fn, *a: self.call_runtime(tab, fn, *a),
+            lambda ref, fn, *a: self.call_on_ref(tab, ref, fn, *a),
+        )
 
     async def tabs(self, *, action: TabAction, tab_id: str = "", url: str = "") -> ActionOutcome:
         cdp = self.require_cdp()

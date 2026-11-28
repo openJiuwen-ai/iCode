@@ -227,11 +227,16 @@ class BrowserRegistry:
                 return await task
             done, _ = await asyncio.wait({task}, timeout=limit)
             if task in done:
+                if task.cancelled():
+                    raise BrowserError("unavailable", "Browser closed while the call was in flight.")
                 return task.result()
             task.cancel()
             await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
             raise _DeadlineExceeded
         except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() == 0 and task.cancelled():
+                raise BrowserError("unavailable", "Browser closed while the call was in flight.") from None
             task.cancel()
             raise
 

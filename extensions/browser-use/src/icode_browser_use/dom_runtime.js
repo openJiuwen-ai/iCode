@@ -172,6 +172,8 @@
       tag,
       x: pt.x,
       y: pt.y,
+      docX: pt.x + (window.scrollX || 0),
+      docY: pt.y + (window.scrollY || 0),
       width: pt.width,
       height: pt.height,
     };
@@ -275,17 +277,37 @@
     return selectElement(el, value);
   }
 
+  function scrollElement(el) {
+    if (!el || !el.isConnected) return { ok: false, error: "not_found", message: "Element is no longer connected." };
+    try {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    } catch (_e) {
+      el.scrollIntoView();
+    }
+    return { ok: true };
+  }
+
   function scrollTarget(selector, direction) {
     if (selector) {
       const el = findFirst(selector);
       if (!el) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
-      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      return { ok: true };
+      return scrollElement(el);
     }
     const dx = direction === "left" ? -Math.round(window.innerWidth * 0.75) : direction === "right" ? Math.round(window.innerWidth * 0.75) : 0;
     const dy = direction === "up" ? -Math.round(window.innerHeight * 0.75) : direction === "down" ? Math.round(window.innerHeight * 0.75) : 0;
     window.scrollBy(dx, dy);
     return { ok: true };
+  }
+
+  function readTextOn(target, offset, maxChars) {
+    if (!target || !target.isConnected) {
+      return { ok: false, error: "not_found", message: "Element is no longer connected." };
+    }
+    const raw = String((target.innerText || target.textContent) || "");
+    const clean = raw.replace(/\r\n/g, "\n").trim();
+    const start = Math.max(0, Number(offset) || 0);
+    const limit = Math.max(1, Number(maxChars) || 3500);
+    return { ok: true, text: clean.slice(start, start + limit), totalChars: clean.length };
   }
 
   function readText(selector, offset, maxChars) {
@@ -294,11 +316,29 @@
       target = findFirst(selector);
       if (!target) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
     }
-    const raw = String((target && (target.innerText || target.textContent)) || "");
-    const clean = raw.replace(/\r\n/g, "\n").trim();
-    const start = Math.max(0, Number(offset) || 0);
-    const limit = Math.max(1, Number(maxChars) || 3500);
-    return { ok: true, text: clean.slice(start, start + limit), totalChars: clean.length };
+    return readTextOn(target, offset, maxChars);
+  }
+
+  function checkWaitOn(el, until, value) {
+    if (until === "gone") {
+      return !el || !el.isConnected || !isVisible(el);
+    }
+    if (!el || !el.isConnected) return false;
+    if (until === "visible") {
+      return isVisible(el);
+    }
+    if (until === "editable") {
+      if (!isVisible(el)) return false;
+      return Boolean(inspectElement(el).editable);
+    }
+    if (until === "text") {
+      const txt = String((el.innerText || el.textContent) || "");
+      return txt.includes(String(value || ""));
+    }
+    if (until === "stable") {
+      return document.readyState === "interactive" || document.readyState === "complete";
+    }
+    return false;
   }
 
   function checkWait(until, selector, value) {
@@ -351,11 +391,9 @@
     return targets.length > 0 ? readOne(targets[0]) : "";
   }
 
-  function queryDom(selector, fields, rootSelector, visibleOnly, offset, limit) {
-    let rootEl = document;
-    if (rootSelector) {
-      rootEl = findFirst(rootSelector);
-      if (!rootEl) return { ok: false, error: "not_found", message: "No root matches selector: " + rootSelector };
+  function queryDomOn(rootEl, selector, fields, visibleOnly, offset, limit) {
+    if (!rootEl || (rootEl !== document && !rootEl.isConnected)) {
+      return { ok: false, error: "not_found", message: "Root element is no longer connected." };
     }
     let matched = queryAllDeep(selector, rootEl);
     if (visibleOnly) matched = matched.filter(isVisible);
@@ -375,6 +413,15 @@
       return row;
     });
     return { ok: true, url: window.location.href, totalMatched: total, items, scanCapped };
+  }
+
+  function queryDom(selector, fields, rootSelector, visibleOnly, offset, limit) {
+    let rootEl = document;
+    if (rootSelector) {
+      rootEl = findFirst(rootSelector);
+      if (!rootEl) return { ok: false, error: "not_found", message: "No root matches selector: " + rootSelector };
+    }
+    return queryDomOn(rootEl, selector, fields, visibleOnly, offset, limit);
   }
 
   function navReadiness() {
@@ -405,9 +452,13 @@
     fillSelector,
     selectElement,
     selectSelector,
+    scrollElement,
     scrollTarget,
+    readTextOn,
     readText,
+    checkWaitOn,
     checkWait,
+    queryDomOn,
     queryDom,
     navReadiness,
     pageMeta,

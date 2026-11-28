@@ -33,14 +33,15 @@ _KEY_DEFS: dict[str, tuple[str, str, int]] = {
 
 
 def url_route_key(url: str) -> str:
-    """Return ``scheme://netloc/path`` so query-only changes do not trigger ``navigation_changed``."""
+    """Return ``scheme://netloc/path#fragment`` so path or hash-route changes stop the batch while pure query edits continue."""
     parts = urlsplit(url)
-    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path or '/'}"
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path or '/'}#{parts.fragment}"
 
 
 class PipelineTab(Protocol):
     session_id: str
     url: str
+    doc_epoch: int
     dialog: DialogInfo | None
 
 
@@ -127,20 +128,36 @@ async def _press_key(host: PipelineHost, tab: PipelineTab, raw_key: str) -> None
     await host.send_dialog_interruptible(tab, "Input.dispatchKeyEvent", up, timeout=5.0)
 
 
+async def _call_target(
+    host: PipelineHost, tab: PipelineTab, step: NormalizedStep, ref_fn: str, sel_fn: str, *args: Any
+) -> Any:
+    """Unified target dispatch: every op accepting ``ref`` routes through ``call_on_ref``."""
+    if step.ref:
+        return await host.call_on_ref(tab, step.ref, ref_fn, *args)
+    return await host.call_runtime(tab, sel_fn, step.selector, *args)
+
+
 async def _wait_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) -> None:
     deadline = time.monotonic() + step.timeout_ms / 1000.0
+    until = step.until or ("visible" if step.ref or step.selector else "text")
     while True:
         if not host.is_open:
             raise CDPConnectionClosed("Browser closed while waiting.")
         if tab.dialog is not None:
             return
-        matched = await host.call_runtime(
-            tab, "checkWait", step.until or "text", step.selector, step.value, timeout=3.0
-        )
+        if step.ref:
+            try:
+                matched = await host.call_on_ref(tab, step.ref, "checkWaitOn", until, step.value)
+            except BrowserError as exc:
+                if exc.code == "stale_ref" and until == "gone":
+                    return
+                raise
+        else:
+            matched = await host.call_runtime(tab, "checkWait", until, step.selector, step.value, timeout=3.0)
         if matched:
             return
         if time.monotonic() >= deadline:
-            raise BrowserError("timeout", f"Timed out after {step.timeout_ms}ms waiting for {step.until}.")
+            raise BrowserError("timeout", f"Timed out after {step.timeout_ms}ms waiting for {until}.")
         await host.sleep_interruptible(min(0.05, max(0.01, deadline - time.monotonic())))
 
 
@@ -184,11 +201,7 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
                 with contextlib.suppress(BrowserError):
                     await host.call_runtime(tab, "releaseBound", bound_token, timeout=2.0)
     if step.op == "fill":
-        res = (
-            await host.call_on_ref(tab, step.ref, "fillElement", step.value, step.clear)
-            if step.ref
-            else await host.call_runtime(tab, "fillSelector", step.selector, step.value, step.clear)
-        )
+        res = await _call_target(host, tab, step, "fillElement", "fillSelector", step.value, step.clear)
         if tab.dialog is not None:
             return
         if not isinstance(res, dict) or not res.get("ok"):
@@ -197,20 +210,22 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
             raise BrowserError(code, str((res or {}).get("message") or "fill failed."))
         return
     if step.op == "select":
-        res = (
-            await host.call_on_ref(tab, step.ref, "selectElement", step.value)
-            if step.ref
-            else await host.call_runtime(tab, "selectSelector", step.selector, step.value)
-        )
+        res = await _call_target(host, tab, step, "selectElement", "selectSelector", step.value)
         if tab.dialog is not None:
             return
         if not isinstance(res, dict) or not res.get("ok"):
             raise BrowserError("not_found", str((res or {}).get("message") or "select failed."))
         return
     if step.op == "scroll":
-        res = await host.call_runtime(tab, "scrollTarget", step.selector, step.direction)
+        res = (
+            await host.call_on_ref(tab, step.ref, "scrollElement")
+            if step.ref
+            else await host.call_runtime(tab, "scrollTarget", step.selector, step.direction)
+        )
         if not isinstance(res, dict) or not res.get("ok"):
-            raise BrowserError("not_found", str((res or {}).get("message") or "scroll failed."))
+            raise BrowserError(
+                "stale_ref" if step.ref else "not_found", str((res or {}).get("message") or "scroll failed.")
+            )
         return
     if step.op == "press":
         await _press_key(host, tab, step.value)
@@ -229,6 +244,7 @@ async def execute_batch(
     """Execute 1-8 steps with fail-fast stop on dialog, popup, route change, or step error."""
     await host.refresh_tab_meta(tab)
     start_route = url_route_key(tab.url)
+    start_doc_epoch = tab.doc_epoch
     reports: list[StepReport] = []
     stop_reason: StopReason = ""
     nav_changed = False
@@ -262,7 +278,7 @@ async def execute_batch(
                 stop_reason = "popup_opened"
                 break
             await host.refresh_tab_meta(tab)
-            if url_route_key(tab.url) != start_route:
+            if tab.doc_epoch != start_doc_epoch or url_route_key(tab.url) != start_route:
                 if nav_changed:
                     stop_reason = "navigation_changed"
                     break

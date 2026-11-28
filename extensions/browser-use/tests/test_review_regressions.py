@@ -1,0 +1,366 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Regression tests pinning GLM-5.4 & Codex review findings (unit + real Chrome)."""
+
+from __future__ import annotations
+
+import asyncio
+import http.server
+import io
+import socketserver
+import threading
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+from PIL import Image
+
+from icode_browser_use.cdp import discover_chrome
+from icode_browser_use.driver import ChromeDriver
+from icode_browser_use.driver.observe import query_dom_outcome, read_text_outcome
+from icode_browser_use.driver.pipeline import execute_batch, url_route_key
+from icode_browser_use.policy import BrowserConfig, Owner
+from icode_browser_use.protocol import (
+    BrowserError,
+    DialogInfo,
+    NormalizedStep,
+    PageState,
+    QueryRequest,
+    ReadRequest,
+)
+from icode_browser_use.runtime import BrowserRegistry
+
+_HAS_CHROME = discover_chrome() is not None
+
+
+@contextmanager
+def _local_pages(pages: dict[str, str]) -> Generator[str]:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            body = pages.get(path, "<h1>Not Found</h1>").encode("utf-8")
+            self.send_response(200 if path in pages else 404)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Server(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+# --- 1. P1: CancelledError leak vs true outer cancellation -----------------------------------------------
+
+
+class _CancellingStartDriver:
+    """Driver whose ``close()`` cancels its in-flight ``start()`` task, mirroring ChromeDriver."""
+
+    def __init__(self) -> None:
+        self._open = False
+        self._start_task: asyncio.Task[Any] | None = None
+        self.started_entered = asyncio.Event()
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    def peek_state(self) -> PageState | None:
+        return None
+
+    async def start(self, *, on_disconnect: Any = None) -> None:
+        self._start_task = asyncio.current_task()
+        self.started_entered.set()
+        await asyncio.Event().wait()
+
+    async def close(self) -> None:
+        self._open = False
+        if self._start_task is not None and not self._start_task.done():
+            self._start_task.cancel()
+
+    def terminate_sync(self) -> None:
+        self._open = False
+
+
+async def test_concurrent_close_cancelling_start_raises_browser_error_not_cancelled() -> None:
+    for timeout_val in (10.0, 0.0):  # bounded AND unbounded (_limit is None)
+        drv = _CancellingStartDriver()
+        owner = Owner((f"cancel-{timeout_val}", "session", ""), "session", 0.0)
+        cfg = BrowserConfig(start_timeout=timeout_val, op_timeout=timeout_val, session_idle_seconds=0.0)
+        reg = BrowserRegistry(factory=lambda _o, _c, d=drv: d, config=cfg)
+
+        run_task = asyncio.create_task(reg.run(owner, lambda _d: asyncio.sleep(0), lazy_start=True))
+        await drv.started_entered.wait()
+        closed = await reg.close(owner.key)
+        assert closed is True
+        with pytest.raises(BrowserError) as exc_info:
+            await run_task
+        assert exc_info.value.code == "unavailable"
+
+
+async def test_true_external_cancellation_still_propagates_cancelled_error() -> None:
+    drv = _CancellingStartDriver()
+    owner = Owner(("ext-cancel", "session", ""), "session", 0.0)
+    reg = BrowserRegistry(factory=lambda _o, _c: drv, config=BrowserConfig(session_idle_seconds=0.0))
+
+    run_task = asyncio.create_task(reg.run(owner, lambda _d: asyncio.sleep(0), lazy_start=True))
+    await drv.started_entered.wait()
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+    await asyncio.sleep(0.02)
+    assert drv._start_task is not None and drv._start_task.cancelled()
+
+
+# --- 2 & 3. Recording-host unit tests: navigation stop gate + unified ref dispatch ------------------------
+
+
+@dataclass
+class _FakeTab:
+    session_id: str = "sid-1"
+    url: str = "https://example.com/app#/one"
+    doc_epoch: int = 1
+    dialog: DialogInfo | None = None
+
+
+class _RecordingHost:
+    def __init__(self, tab: _FakeTab) -> None:
+        self.tab = tab
+        self.calls: list[tuple[str, str, tuple[Any, ...]]] = []
+        self.on_click: Any = None
+        self.wait_ref_exc: BrowserError | None = None
+
+    @property
+    def is_open(self) -> bool:
+        return True
+
+    def require_cdp(self) -> Any:
+        return None
+
+    async def send_dialog_interruptible(
+        self, tab: Any, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0
+    ) -> dict[str, Any] | None:
+        if method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseReleased" and self.on_click:
+            self.on_click(tab)
+        return {}
+
+    async def refresh_tab_meta(self, tab: Any) -> None:
+        return None
+
+    async def capture_state(self, tab: Any) -> PageState:
+        return PageState(url=tab.url)
+
+    def dialog_state(self, tab: Any) -> PageState:
+        return PageState(url=tab.url, dialog=tab.dialog)
+
+    async def call_runtime(self, tab: Any, fn: str, *args: Any, timeout: float = 10.0) -> Any:
+        self.calls.append(("runtime", fn, args))
+        if fn in {"bindSelector", "inspectSelector", "reinspectBound"}:
+            return {
+                "found": True,
+                "visible": True,
+                "disabled": False,
+                "occluded": False,
+                "x": 10,
+                "y": 10,
+                "token": "t1",
+            }
+        if fn == "releaseBound":
+            return True
+        if fn == "scrollTarget":
+            return {"ok": True}
+        return True
+
+    async def call_on_ref(self, tab: Any, ref: str, fn: str, *args: Any) -> Any:
+        self.calls.append(("ref", f"{ref}:{fn}", args))
+        if fn == "checkWaitOn":
+            if self.wait_ref_exc is not None:
+                raise self.wait_ref_exc
+            return True
+        if fn == "scrollElement":
+            return {"ok": True}
+        return {"found": True, "visible": True, "disabled": False, "occluded": False, "x": 10, "y": 10}
+
+    async def sleep_interruptible(self, seconds: float) -> None:
+        return None
+
+    def begin_popup_tracking(self) -> None:
+        return None
+
+    def popup_opened(self) -> bool:
+        return False
+
+    async def wait_pending_attaches(self, *, timeout: float = 2.0) -> None:
+        return None
+
+    def end_popup_tracking(self) -> None:
+        return None
+
+
+async def test_navigation_stop_gate_handles_hash_routes_doc_epoch_and_query_passthrough() -> None:
+    assert url_route_key("https://a.test/p?x=1#/a") == url_route_key("https://a.test/p?x=2#/a")
+    assert url_route_key("https://a.test/p#/a") != url_route_key("https://a.test/p#/b")
+
+    # Hash route change stops batch before step 2.
+    tab1 = _FakeTab(url="https://example.com/app#/one")
+    host1 = _RecordingHost(tab1)
+    host1.on_click = lambda t: setattr(t, "url", "https://example.com/app#/two")
+    out1 = await execute_batch(host1, tab1, [NormalizedStep("click", ref="e1"), NormalizedStep("scroll")])
+    assert out1.stop_reason == "navigation_changed" and len(out1.steps) == 1 and out1.total_steps == 2
+
+    # Same-URL cross-document navigation (doc_epoch increments) stops batch before step 2.
+    tab2 = _FakeTab(url="https://example.com/form", doc_epoch=1)
+    host2 = _RecordingHost(tab2)
+    host2.on_click = lambda t: setattr(t, "doc_epoch", t.doc_epoch + 1)
+    out2 = await execute_batch(host2, tab2, [NormalizedStep("click", ref="e1"), NormalizedStep("scroll")])
+    assert out2.stop_reason == "navigation_changed" and len(out2.steps) == 1 and out2.total_steps == 2
+
+    # Pure same-document query change continues batch cleanly.
+    tab3 = _FakeTab(url="https://example.com/list?sort=a", doc_epoch=1)
+    host3 = _RecordingHost(tab3)
+    host3.on_click = lambda t: setattr(t, "url", "https://example.com/list?sort=b")
+    out3 = await execute_batch(host3, tab3, [NormalizedStep("click", ref="e1"), NormalizedStep("scroll")])
+    assert out3.stop_reason == "" and len(out3.steps) == 2
+
+
+async def test_unified_ref_dispatch_for_wait_scroll_read_and_query_root() -> None:
+    tab = _FakeTab()
+    host = _RecordingHost(tab)
+
+    out = await execute_batch(
+        host,
+        tab,
+        [
+            NormalizedStep("wait", ref="e1", until="visible", timeout_ms=500),
+            NormalizedStep("scroll", ref="e2"),
+        ],
+    )
+    assert out.stop_reason == ""
+    assert ("ref", "e1:checkWaitOn", ("visible", "")) in host.calls
+    assert ("ref", "e2:scrollElement", ()) in host.calls
+
+    # wait(until="gone", ref=...) treats stale_ref as element gone (succeeds).
+    host.wait_ref_exc = BrowserError("stale_ref", "detached")
+    gone_out = await execute_batch(host, tab, [NormalizedStep("wait", ref="e3", until="gone", timeout_ms=500)])
+    assert gone_out.stop_reason == "" and gone_out.steps[0].status == "ok"
+
+    # read_text_outcome and query_dom_outcome route ref / root=eN through call_on_ref.
+    recorded: list[tuple[str, Any]] = []
+
+    async def _runtime(fn: str, *args: Any) -> Any:
+        recorded.append(("runtime", fn))
+        return {"ok": True, "text": "whole-page", "totalChars": 10, "items": [], "totalMatched": 0}
+
+    async def _on_ref(ref: str, fn: str, *args: Any) -> Any:
+        recorded.append(("ref", (ref, fn)))
+        return {"ok": True, "text": "scoped-only", "totalChars": 11, "items": [{"text": "inside"}], "totalMatched": 1}
+
+    r_out = await read_text_outcome(PageState(url=tab.url), ReadRequest(mode="text", ref="e4"), _runtime, _on_ref)
+    assert r_out.text == "scoped-only"
+    q_out = await query_dom_outcome(tab.url, QueryRequest(selector="li", root="e5"), _runtime, _on_ref)
+    assert q_out.items == ({"text": "inside"},)
+    assert recorded == [("ref", ("e4", "readTextOn")), ("ref", ("e5", "queryDomOn"))]
+
+
+# --- 4. Real Chrome verification for hash/cross-doc nav, scoped refs, and tall-page screenshot clip -------
+
+
+@pytest.mark.skipif(not _HAS_CHROME, reason="No local Chrome/Chromium/Edge executable found")
+async def test_real_chrome_hash_nav_cross_doc_ref_scoping_and_tall_screenshot() -> None:
+    pages = {
+        "/hash": """<!doctype html><html><body>
+            <a id="go-hash" href="#/second">Go Second</a>
+            <button id="after-btn" onclick="document.getElementById('h-out').textContent='SECOND_CLICKED'">After</button>
+            <div id="h-out">IDLE</div>
+        </body></html>""",
+        "/reload-same": """<!doctype html><html><body>
+            <button id="reload-btn" onclick="location.href='/reload-same'">Reload Same URL</button>
+            <button id="second-btn" onclick="document.getElementById('r-out').textContent='RAN_ON_NEW_DOC'">Second</button>
+            <div id="r-out">FRESH</div>
+        </body></html>""",
+        "/refs-and-tall": """<!doctype html><html><body style="margin:0;background:#ffffff">
+            <div id="outside">OUTSIDE_TEXT <span>outside-span</span></div>
+            <button id="scoped-btn">SCOPED_BTN_ONLY</button>
+            <div id="box" role="listbox" aria-label="Target Box">
+              <div role="option">Alpha Option</div>
+              <span class="tag">inside-span</span>
+            </div>
+            <div style="height:2500px;background:#ffffff"></div>
+            <button id="red-bottom" style="display:block;margin-left:80px;width:200px;height:100px;background:#ff0000;color:#ff0000;border:0">Red Target</button>
+            <div style="height:400px;background:#ffffff"></div>
+        </body></html>""",
+    }
+    with _local_pages(pages) as origin:
+        owner = Owner(("rev-real", "session", ""), "session", 0.0)
+        cfg = BrowserConfig(allowed_origins=frozenset({origin}), session_idle_seconds=0.0)
+        driver = ChromeDriver(owner, cfg)
+        await driver.start()
+        try:
+            # Hash route navigation stops batch before clicking #after-btn.
+            await driver.goto(url=f"{origin}/hash")
+            h_out = await driver.act(
+                [
+                    NormalizedStep("click", selector="#go-hash"),
+                    NormalizedStep("click", selector="#after-btn"),
+                ]
+            )
+            assert h_out.stop_reason == "navigation_changed" and len(h_out.steps) == 1
+            assert "IDLE" in (await driver.read(ReadRequest(mode="text"))).text
+
+            # Same-URL cross-document navigation stops batch before clicking #second-btn.
+            await driver.goto(url=f"{origin}/reload-same")
+            r_out = await driver.act(
+                [
+                    NormalizedStep("click", selector="#reload-btn"),
+                    NormalizedStep("click", selector="#second-btn"),
+                ]
+            )
+            assert r_out.stop_reason == "navigation_changed" and len(r_out.steps) == 1
+            assert "FRESH" in (await driver.read(ReadRequest(mode="text"))).text
+
+            # Scoped ref wait, scroll, read(ref), query(root=eN), and tall-page element screenshot clip.
+            g = await driver.goto(url=f"{origin}/refs-and-tall")
+            scoped_btn_ref = next(el.ref for el in g.state.elements if el.name == "SCOPED_BTN_ONLY")
+            box_ref = next(el.ref for el in g.state.elements if el.name == "Target Box")
+            red_ref = next(el.ref for el in g.state.elements if el.name == "Red Target")
+
+            # wait(ref, visible) succeeds promptly.
+            w_out = await driver.act([NormalizedStep("wait", ref=scoped_btn_ref, until="visible", timeout_ms=2000)])
+            assert w_out.stop_reason == "" and w_out.steps[0].status == "ok"
+
+            # read(mode="text", ref=...) reads ONLY the scoped element text (no OUTSIDE_TEXT).
+            rd = await driver.read(ReadRequest(mode="text", ref=scoped_btn_ref))
+            assert "SCOPED_BTN_ONLY" in rd.text and "OUTSIDE_TEXT" not in rd.text
+
+            # query(root=box_ref) finds ONLY inside-span (never outside-span).
+            qr = await driver.query(QueryRequest(selector="span", root=box_ref))
+            assert qr.total_matched == 1 and qr.items[0]["text"] == "inside-span"
+
+            # scroll(ref=red_ref) scrolls page down to the bottom element.
+            sc = await driver.act([NormalizedStep("scroll", ref=red_ref)])
+            assert sc.stop_reason == ""
+            scroll_y = await driver.call_runtime(driver._require_active_tab(), "inspectSelector", "#red-bottom")
+            assert float(scroll_y["docY"]) > 2000.0
+
+            # screenshot(ref=red_ref) captures the RED bottom button (not white blank area).
+            shot = await driver.screenshot(ref=red_ref)
+            img = Image.open(io.BytesIO(shot.data)).convert("RGB")
+            r, g_ch, b = img.getpixel((img.width // 2, img.height // 2))
+            assert r > 200 and g_ch < 30 and b < 30, f"expected red pixel, got {(r, g_ch, b)}"
+        finally:
+            await driver.close()

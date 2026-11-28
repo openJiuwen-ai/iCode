@@ -210,6 +210,9 @@ class BrowserDriver(Protocol):
     - ``act()`` never raises for a step-level failure once its first step was dispatched: the failure becomes a
       ``StepReport`` with ``stop_reason="step_failed"`` so earlier progress is never lost. Only a closed or
       disconnected browser may make it raise.
+    - Any operation that accepts an element ``ref`` (``click``, ``hover``, ``fill``, ``select``, ``scroll``,
+      ``wait``, ``read``, ``query(root=eN)``, ``screenshot``) must resolve it through the driver's scoped ref
+      table and never silently ignore it.
     - The registry bounds every call with its own deadlines; a driver keeps its own timeouts below them.
     """
 
