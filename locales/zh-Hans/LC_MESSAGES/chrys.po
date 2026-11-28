@@ -3950,6 +3950,12 @@ msgstr "{label}不得包含空{item}。"
 msgid "tui.agent_config.validation.mcp.transport"
 msgstr "传输方式必须是 stdio 或 http。"
 
+#. English: Enter a URL with a host, such as https://example.com/mcp.
+#. chrys-meta={"fingerprint":"3f6c18e1824e54dfdec4d3e8986a123486dfbb550d8016b2bfacf3ca23abbe95","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.mcp.url_host"
+msgstr "请输入包含主机名或 IP 地址的 URL，例如 https://example.com/mcp。"
+
 #. English: URL is required for HTTP transport.
 #. chrys-meta={"fingerprint":"e4958c17d78feeebcf69123e32eedd8c59a0e43f690850319bcf0c1f7d4a606b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
@@ -9248,6 +9254,12 @@ msgstr[0] ""
 "已向模型提供 {count} 个工具。\n"
 "\n"
 "{catalog}"
+
+#. English: Working directory: {cwd}
+#. chrys-meta={"fingerprint":"57e7599b5d472549da7e05207bc6d8760cc318204babbc5f3b8668e7db1b9158","multiline":false,"placeholders":["cwd"]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.connection_report.working_directory"
+msgstr "工作目录：{cwd}"
 
 #. English: Connection test was cancelled. Please try again.
 #. chrys-meta={"fingerprint":"3aad64b49eed0f4694a6439f91ee29c5fd29386bcaecc1fa391569d1e1e4ac85","multiline":false,"placeholders":[]}

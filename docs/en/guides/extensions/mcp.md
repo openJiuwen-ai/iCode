@@ -16,7 +16,7 @@ Click "+ Add" to reuse an MCP configuration from another agent. When configurati
 
 Equivalent configurations from several agents appear once with all their sources. Configurations with the same name but different settings appear separately. Selectable configurations appear first, followed by grayed-out configurations; each group is sorted by name. Grayed-out items explain why they cannot be added: the current agent already has that name, or uses the same connection and tool name prefix with overlapping allowed tools. Disabled configurations are included in this check.
 
-The picker does not connect to servers. If loading the agent reports a tool name conflict, follow the error guidance to adjust the affected servers’ tool name prefixes or exclude overlapping tools. Testing one server successfully does not rule out conflicts with other servers.
+The picker does not connect to servers. If loading the agent reports a tool name conflict, follow the error guidance to adjust the affected servers' tool name prefixes or exclude overlapping tools. Testing one server successfully does not rule out conflicts with other servers.
 
 To configure a new server, select "+ New MCP configuration…". If no valid configurations are available from other agents, "+ Add" creates a blank card directly. Invalid source configurations are omitted. Canceling the picker leaves your configuration unchanged. Both copied and new configurations take effect through the configuration page's existing Save flow.
 
@@ -53,10 +53,12 @@ HTTP redirects must keep the request method and stay on the same origin (scheme,
 
 1. Set "Transport" to `STDIO`.
 2. In "Command", enter the program name or path used to start the server, along with any required arguments. The TUI splits this line and saves it into the `command` and `args` fields in the agent YAML. When editing YAML by hand, put the executable in `command` and each argument in `args` as a separate item. On Windows, if `command` is `python` or `python3`, iCode skips the placeholder that only offers Python from the Microsoft Store and runs the next program of that name on `PATH`. python.org's traditional installer adds no `python3`, and puts `python` on `PATH` only if you choose that when installing: otherwise write the full path of its `python.exe`.
-3. Leave "Working Directory" blank to start the server in the [current session's working directory](../daily-use/workspaces.md). If the server needs to start in another folder to find its scripts or configuration, enter that folder here (`cwd` in the agent YAML).
+3. Leave "Working Directory" blank to start the server in the [current session's working directory](../daily-use/workspaces.md), which is the primary folder in a named workspace. If the server needs to start in another folder to find its scripts or configuration, enter that folder here (`cwd` in the agent YAML).
 4. Add any environment variables the process needs. Enter values directly or use `{{ENV_VAR}}` to reference environment variables set before starting iCode.
 
 An STDIO connection starts the specified program on the local machine. If the startup command downloads or runs third-party packages or scripts, confirm that their sources are trustworthy and review the relevant content first.
+
+The program also receives most of the environment variables iCode was started with, such as `PATH`, proxy settings and any tokens set in that terminal. If a server must not see a credential, start iCode without that variable.
 
 #### Choose a working directory
 
@@ -118,6 +120,8 @@ With Claude Opus 5.5, Fable 5.1 and Sonnet 5.5, on-demand loading has a cost. Th
 1. **Enable or disable the server**: To enable an MCP server, keep "Enabled" checked at the bottom left of its configuration card. To keep the configuration but temporarily disable the server, uncheck it. A disabled server does not provide tools, prompt templates, or usage instructions to the agent.
 2. **Test the server connection**: Click "Test" at the bottom right of the server configuration card. iCode attempts to connect and displays the server's identity, advertised capabilities, and usage instructions in a connection report, along with the tools and prompt templates available under the current configuration.
 3. **Save the configuration**: Click "Save". If you are editing the agent used by the current session, the saved MCP configuration applies to subsequent requests.
+
+For STDIO servers, a successful report shows "Working directory" below the connection command: the start folder the test passed to the server process. With a blank "Working Directory" field, this is the current session's working directory. Environment variables and `~` are already expanded and relative paths are joined to the session's working directory, so the path can be compared directly with the intended folder; symbolic links are not resolved, and `..` may remain. HTTP reports show no working directory.
 
 If the test fails:
 
