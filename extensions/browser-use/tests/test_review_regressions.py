@@ -364,3 +364,238 @@ async def test_real_chrome_hash_nav_cross_doc_ref_scoping_and_tall_screenshot() 
             assert r > 200 and g_ch < 30 and b < 30, f"expected red pixel, got {(r, g_ch, b)}"
         finally:
             await driver.close()
+
+
+@pytest.mark.skipif(not _HAS_CHROME, reason="No local Chrome/Chromium/Edge executable found")
+async def test_observation_exposes_native_controls_item_context_and_queryable_table() -> None:
+    page = """<!doctype html><body>
+        <label>Arrival Date <input id="arrival" type="date"
+          oninput="document.getElementById('picked').textContent = this.value"></label>
+        <output id="picked"></output>
+        <label>Passengers <input type="range" min="1" max="5"
+          oninput="document.getElementById('count').textContent = this.value"></label>
+        <output id="count"></output>
+        <label>Cabin <select id="cabin"><option>Coach</option><option>Business</option></select></label>
+        <input readonly role="combobox" aria-label="Airport">
+        <div id="notice" role="status">Ready <strong>for booking</strong></div>
+        <section aria-label="Available Trips">
+          <div role="list">
+            <article role="listitem" aria-label="Westbound trip"><button>Reserve</button></article>
+            <article role="listitem" aria-label="Eastbound trip"><button>Reserve</button></article>
+          </div>
+          <table aria-label="Timetable">
+            <thead><tr><th scope="col">Departure</th><th scope="col">Duration</th></tr></thead>
+            <tbody><tr><td>08:00</td><td>1 hour</td></tr></tbody>
+          </table>
+        </section>
+        <div id="other">A matching phrase</div><div id="scope">Waiting for arrival</div>
+        </body>"""
+    with _local_pages({"/trip": page}) as origin:
+        driver = ChromeDriver(
+            Owner(("review-observation", "session", ""), "session", 0.0),
+            BrowserConfig(allowed_origins=frozenset({origin})),
+        )
+        try:
+            await driver.start()
+            view = (await driver.goto(url=f"{origin}/trip")).state
+            by_name = {el.name: el for el in view.elements}
+            assert by_name["Arrival Date"].control == "input:date"
+            assert by_name["Cabin"].control == "select"
+            assert by_name["Passengers"].control == "input:range"
+            assert by_name["Airport"].control == "custom"
+            assert by_name["Ready for booking"].role == "status"
+            assert {el.region for el in view.elements if el.name == "Reserve"} == {
+                "listitem: Westbound trip",
+                "listitem: Eastbound trip",
+            }
+            table = by_name["Timetable"]
+            assert table.role == "table"
+            rows = await driver.query(QueryRequest(selector="tbody tr", root=table.ref))
+            assert rows.total_matched == 1
+            out = await driver.act(
+                [
+                    NormalizedStep("fill", ref=by_name["Arrival Date"].ref, value="2026-12-01"),
+                    NormalizedStep("select", ref=by_name["Cabin"].ref, value="Business"),
+                    NormalizedStep("fill", ref=by_name["Passengers"].ref, value="4"),
+                ]
+            )
+            assert [step.status for step in out.steps] == ["ok", "ok", "ok"]
+            assert (await driver.read(ReadRequest(mode="text", selector="#picked"))).text == "2026-12-01"
+            assert (await driver.read(ReadRequest(mode="text", selector="#count"))).text == "4"
+            wait = await driver.act(
+                [NormalizedStep("wait", selector="#scope", until="text", value="A matching phrase", timeout_ms=100)]
+            )
+            assert wait.stop_reason == "step_failed"
+            assert wait.steps[0].error_code == "timeout"
+            wait = await driver.act(
+                [NormalizedStep("wait", selector="#scope", until="text", value="Waiting for arrival", timeout_ms=100)]
+            )
+            assert wait.steps[0].status == "ok"
+        finally:
+            await driver.close()
+
+
+# --- 5. Codex Milestone-4 review regressions: press/fill/select, HTTP 403/429, step error_code, query hint ---
+
+
+def test_codex_press_rejects_target_and_query_allowlist_hints_and_step_error_code_rendering() -> None:
+    from icode_browser_use.egress import render_action_outcome
+    from icode_browser_use.protocol import ActionOutcome, StepReport, validate_query_request, validate_steps
+
+    # press must reject ref or selector (it always sends keys to the focused element).
+    for bad in ({"op": "press", "ref": "e2", "value": "Enter"}, {"op": "press", "selector": "#b", "value": "Tab"}):
+        with pytest.raises(BrowserError) as exc_info:
+            validate_steps([bad])  # type: ignore[list-item]
+        assert exc_info.value.code == "bad_request" and "focused element" in exc_info.value.message
+    assert validate_steps([{"op": "press", "value": "Enter"}])[0].op == "press"
+
+    # browser_query allows benign read-only structural attrs (class, rel, tabindex) and hints allowed set on rejection.
+    req = validate_query_request(".item", {"cls": "@class", "r": "a@rel", "ti": "@tabindex"}, "", True, 0, 10, 2000)
+    assert [f.attr for f in req.fields] == ["class", "rel", "tabindex"]
+    with pytest.raises(BrowserError) as q_exc:
+        validate_query_request(".item", {"s": "@style"}, "", True, 0, 10, 2000)
+    assert q_exc.value.code == "bad_request" and "Allowed:" in q_exc.value.message
+
+    # StepReport.error_code is rendered in [STEPS] and HTTP >= 400 is rendered in [STATE].
+    rendered = render_action_outcome(
+        ActionOutcome(
+            state=PageState(url="https://site.test/blocked", title="Access Denied", http_status=403),
+            steps=(
+                StepReport(1, "fill", "ok", "e1"),
+                StepReport(2, "click", "error", "e2", "Target 'e2' is occluded", error_code="occluded"),
+            ),
+            stop_reason="step_failed",
+            total_steps=3,
+        ),
+        max_tokens=1500,
+    )
+    assert "http=403" in rendered
+    assert "2/3 error click e2 [occluded]" in rendered
+
+
+@pytest.mark.skipif(not _HAS_CHROME, reason="No local Chrome/Chromium/Edge executable found")
+async def test_real_chrome_codex_fill_select_validation_and_http_403_429_classification() -> None:
+    routes: dict[str, tuple[int, str]] = {
+        "/403": (
+            403,
+            "<!doctype html><html><head><title>Access Denied</title></head><body><h1>Forbidden</h1></body></html>",
+        ),
+        "/429": (
+            429,
+            "<!doctype html><html><head><title>Too Many Requests</title></head><body><h1>Rate Limited</h1></body></html>",
+        ),
+        "/controls": (
+            200,
+            """<!doctype html><html><body>
+              <input id="dt" type="date" value="2026-01-01"
+                oninput="window.__events.push('dt:input:' + this.value)"
+                onchange="window.__events.push('dt:change:' + this.value)" />
+              <input id="rng" type="range" min="1" max="5" value="3"
+                oninput="window.__events.push('rng:input:' + this.value)"
+                onchange="window.__events.push('rng:change:' + this.value)" />
+              <select id="sel-dis" disabled onchange="window.__events.push('sel-dis:change:' + this.value)">
+                <option value="a" selected>Alpha</option>
+                <option value="b">Beta</option>
+              </select>
+              <select id="sel-opt" onchange="window.__events.push('sel-opt:change:' + this.value)">
+                <option value="a" selected>Alpha</option>
+                <option value="b" disabled>Beta Disabled</option>
+              </select>
+              <div id="log"></div>
+              <script>window.__events = [];</script>
+            </body></html>""",
+        ),
+    }
+
+    class _StatusHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            status, html = routes.get(self.path.split("?", 1)[0], (404, "<h1>Not Found</h1>"))
+            body = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class _StatusServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _StatusServer(("127.0.0.1", 0), _StatusHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{port}"
+    try:
+        driver = ChromeDriver(
+            Owner(("codex-real", "session", ""), "session", 0.0),
+            BrowserConfig(allowed_origins=frozenset({origin}), session_idle_seconds=0.0),
+        )
+        await driver.start()
+        try:
+            g403 = await driver.goto(url=f"{origin}/403")
+            assert g403.state.http_status == 403
+            assert "403" in g403.warning
+
+            g429 = await driver.goto(url=f"{origin}/429")
+            assert g429.state.http_status == 429
+            assert "429" in g429.warning
+
+            g200 = await driver.goto(url=f"{origin}/controls")
+            assert g200.state.http_status == 200 and g200.warning == ""
+
+            # Invalid date must fail with bad_request, preserve original value, and fire 0 events.
+            bad_date = await driver.act([NormalizedStep("fill", selector="#dt", value="not-a-date")])
+            assert bad_date.stop_reason == "step_failed"
+            assert bad_date.steps[0].error_code == "bad_request"
+
+            # Clamped range value (99 > max 5) must fail with bad_request and restore original value 3.
+            bad_rng = await driver.act([NormalizedStep("fill", selector="#rng", value="99")])
+            assert bad_rng.stop_reason == "step_failed"
+            assert bad_rng.steps[0].error_code == "bad_request"
+
+            # Disabled <select> and disabled <option> must both fail with bad_request.
+            bad_dis = await driver.act([NormalizedStep("select", selector="#sel-dis", value="Beta")])
+            assert bad_dis.stop_reason == "step_failed"
+            assert bad_dis.steps[0].error_code == "bad_request"
+
+            bad_opt = await driver.act([NormalizedStep("select", selector="#sel-opt", value="Beta Disabled")])
+            assert bad_opt.stop_reason == "step_failed"
+            assert bad_opt.steps[0].error_code == "bad_request"
+
+            # Verify zero values were mutated and zero input/change events fired!
+            q = await driver.query(
+                QueryRequest(
+                    selector="body",
+                    fields=(
+                        # Read values via @value
+                    ),
+                )
+            )
+            assert q.total_matched == 1
+            tab = driver._require_active_tab()
+            cdp = driver.require_cdp()
+            check = await cdp.send(
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        "({dt: document.querySelector('#dt').value, "
+                        "rng: document.querySelector('#rng').value, "
+                        "selDis: document.querySelector('#sel-dis').value, "
+                        "selOpt: document.querySelector('#sel-opt').value, "
+                        "events: window.__events})"
+                    ),
+                    "returnByValue": True,
+                },
+                session_id=tab.session_id,
+            )
+            vals = check["result"]["value"]
+            assert vals == {"dt": "2026-01-01", "rng": "3", "selDis": "a", "selOpt": "a", "events": []}
+        finally:
+            await driver.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

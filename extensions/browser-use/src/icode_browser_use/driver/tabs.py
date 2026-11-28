@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ..cdp import CDPClient
-from ..protocol import BrowserError, DialogInfo
+from ..protocol import BrowserError, DialogInfo, ErrorCode
 from .observe import RefTable
 
 _DOM_RUNTIME_JS = (Path(__file__).resolve().parent.parent / "dom_runtime.js").read_text(encoding="utf-8")
@@ -30,7 +32,8 @@ class TabState:
     doc_epoch: int = 1
     isolated_context_id: int | None = None
     dom_ready: asyncio.Event = field(default_factory=asyncio.Event)
-    blocked_error: str = ""
+    nav_error: tuple[ErrorCode, str] | None = None
+    http_status: int | None = None
     dialog: DialogInfo | None = None
     dialog_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -38,10 +41,10 @@ class TabState:
         if not self.main_frame_id:
             self.main_frame_id = self.target_id
 
-    def consume_blocked_error(self) -> str:
-        msg = self.blocked_error
-        self.blocked_error = ""
-        return msg
+    def consume_nav_error(self) -> tuple[ErrorCode, str] | None:
+        err = self.nav_error
+        self.nav_error = None
+        return err
 
     def invalidate_context(self) -> None:
         self.isolated_context_id = None
@@ -181,3 +184,40 @@ async def call_on_ref(cdp: CDPClient, tab: TabState, refs: RefTable, ref: str, f
     if "exceptionDetails" in res:
         raise BrowserError("stale_ref", f"Element ref {ref!r} failed evaluation; read the latest [VIEW].")
     return res.get("result", {}).get("value")
+
+
+async def settle_after_nav(
+    cdp: CDPClient,
+    tab: TabState,
+    *,
+    wait_dom_event: bool,
+    is_closing: Callable[[], bool],
+    sleep: Callable[[float], Awaitable[None]],
+) -> None:
+    """Wait for DOM ready and quiet resource ticks after navigation, raising any captured nav error."""
+    if wait_dom_event:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(tab.dom_ready.wait(), timeout=5.0)
+    if nav_err := tab.consume_nav_error():
+        raise BrowserError(nav_err[0], nav_err[1])
+    deadline = time.monotonic() + (1.2 if wait_dom_event else 0.8)
+    last_res = -1
+    quiet_ticks = 0
+    while time.monotonic() < deadline and not is_closing():
+        try:
+            probe = await call_runtime(cdp, tab, "navReadiness", timeout=2.0)
+        except BrowserError:
+            probe = None
+        if isinstance(probe, dict) and probe.get("ready"):
+            if not wait_dom_event:
+                await sleep(0.05)
+                return
+            res_count = int(probe.get("resources") or 0)
+            if res_count == last_res:
+                quiet_ticks += 1
+                if quiet_ticks >= 3:
+                    return
+            else:
+                last_res = res_count
+                quiet_ticks = 0
+        await sleep(0.06)

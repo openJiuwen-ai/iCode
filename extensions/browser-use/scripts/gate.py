@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
-import functools
 import importlib.util
 import json
 import math
@@ -73,12 +72,22 @@ L3_TARGET_ROW = 42
 
 @dataclass(frozen=True)
 class SessionEvidence:
-    """Structured browser tool call evidence parsed from a host ``trajectory/events.jsonl`` file."""
+    """Structured browser tool + batch-step evidence parsed from a host session directory."""
 
     events_file: Path
     event_count: int
     browser_calls: int
     failure_kinds: dict[str, int] = field(default_factory=dict)
+    step_failure_kinds: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class JudgeOutcome:
+    """Isolated per-task judge result so a timeout or parse failure never aborts a batch."""
+
+    status: str  # judged | judge_timeout | judge_error | unjudged
+    score: float | None = None
+    detail: str = ""
 
 
 @dataclass
@@ -664,12 +673,78 @@ def _icode_cli_cmd(*args: str) -> list[str]:
     return [sys.executable, "-m", "chrys.app.cli.app", *args]
 
 
+_STEP_ERROR_CODE_RE = re.compile(
+    r"\b\d+/\d+\s+error\s+\S+(?:\s+[^|\[\](]+?)?\s*"
+    r"\[(bad_request|not_found|stale_ref|occluded|dialog_open|blocked|timeout|unavailable)\]"
+)
+_DELIVERY_WRAPUP_PROMPT = (
+    "Exploration time budget has ended. Stop browsing immediately and output your final structured answer "
+    "using ONLY the verified evidence already gathered in this session. State any incomplete coverage honestly."
+)
+
+
+def _discover_latest_session_id(sessions_dir: Path) -> str:
+    """Return the most recently modified session folder name under *sessions_dir* containing trajectory events."""
+    if not sessions_dir.is_dir():
+        return ""
+    candidates = [p.parents[1] for p in sessions_dir.glob("*/trajectory/events.jsonl") if p.is_file()]
+    if not candidates:
+        return ""
+    latest = max(candidates, key=lambda p: p.stat().st_mtime)
+    return latest.name
+
+
+def _read_step_failure_kinds(session_dir: Path) -> dict[str, int]:
+    """Extract sub-step error codes (``[occluded]``, ``[timeout]``, ...) from ``browser_act`` tool results."""
+    step_failures: dict[str, int] = {}
+    session_file = next(
+        (p for name in ("session.json", "session.recovery.json") if (p := session_dir / name).is_file()), None
+    )
+    if session_file is None:
+        return step_failures
+    try:
+        state = json.loads(session_file.read_text(encoding="utf-8"))
+        messages = state.get("state", {}).get("messages", [])
+    except OSError, ValueError, AttributeError:
+        return step_failures
+    call_names: dict[str, str] = {}
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        for item in msg.get("contents") or ():
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind == "function_call":
+                call_names[str(item.get("call_id") or "")] = str(item.get("name") or "")
+            elif kind == "function_result":
+                name = call_names.get(str(item.get("call_id") or ""), "")
+                if name and name != "browser_act":
+                    continue
+                val = item.get("result")
+                if not isinstance(val, str) or "[STEPS]" not in val:
+                    continue
+                for line in val.splitlines():
+                    if line.startswith("[STEPS] "):
+                        for code in _STEP_ERROR_CODE_RE.findall(line):
+                            step_failures[code] = step_failures.get(code, 0) + 1
+    return step_failures
+
+
 def _invoke_icode_run(
-    prompt: str, agent: str, model: str | None, deadline: float, extra_env: dict[str, str] | None = None
+    prompt: str,
+    agent: str,
+    model: str | None,
+    deadline: float,
+    extra_env: dict[str, str] | None = None,
+    *,
+    session_id: str = "",
 ) -> tuple[bool, dict[str, Any], str]:
     cmd = _icode_cli_cmd("run", prompt, "-a", agent, "--json")
     if model:
         cmd.extend(["-m", model])
+    if session_id:
+        cmd.extend(["-s", session_id])
     try:
         proc = subprocess.run(
             cmd,
@@ -690,6 +765,42 @@ def _invoke_icode_run(
     except json.JSONDecodeError as exc:
         return False, {}, f"invalid JSON from icode run: {exc}"
     return True, payload if isinstance(payload, dict) else {}, ""
+
+
+def _invoke_with_delivery_window(
+    prompt: str,
+    agent: str,
+    model: str | None,
+    deadline: float,
+    delivery_window: float,
+    sessions_dir: Path,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[bool, dict[str, Any], str, bool]:
+    """Run exploration within ``deadline - delivery_window`` and reserve ``delivery_window`` to emit a final answer."""
+    env = dict(extra_env or {})
+    env["CHRYS_SESSION_ROOT_DIR"] = str(sessions_dir.parent if sessions_dir.name == "sessions" else sessions_dir)
+    actual_sessions = Path(env["CHRYS_SESSION_ROOT_DIR"]) / "sessions"
+    explore_budget = (
+        max(15.0, deadline - delivery_window) if delivery_window > 0 and deadline > delivery_window + 15.0 else deadline
+    )
+    budgeted_prompt = (
+        f"{prompt}\n\n[Execution budget: stop exploring before {int(explore_budget)}s and deliver your verified findings.]"
+        if explore_budget < deadline
+        else prompt
+    )
+    ok, payload, err = _invoke_icode_run(budgeted_prompt, agent, model, explore_budget, env)
+    if ok or delivery_window <= 0 or "timed out" not in err.lower():
+        return ok, payload, err, False
+    sid = str(payload.get("session_id") or "") or _discover_latest_session_id(actual_sessions)
+    if not sid:
+        return False, payload, err, False
+    wrap_ok, wrap_payload, wrap_err = _invoke_icode_run(
+        _DELIVERY_WRAPUP_PROMPT, agent, model, delivery_window, env, session_id=sid
+    )
+    if wrap_ok:
+        wrap_payload.setdefault("session_id", sid)
+        return True, wrap_payload, "", True
+    return False, {"session_id": sid}, f"{err}; delivery wrap-up failed: {wrap_err}", True
 
 
 def _resolve_host_sessions_dir() -> Path:
@@ -755,7 +866,8 @@ def read_session_browser_evidence(session_id: str, *, sessions_dir: Path | None 
                 failure_kinds[error_kind] = failure_kinds.get(error_kind, 0) + 1
     if event_count == 0:
         return None
-    return SessionEvidence(events_file, event_count, browser_calls, failure_kinds)
+    step_failure_kinds = _read_step_failure_kinds(events_file.parents[1])
+    return SessionEvidence(events_file, event_count, browser_calls, failure_kinds, step_failure_kinds)
 
 
 def _split_command(raw: str) -> list[str]:
@@ -765,21 +877,35 @@ def _split_command(raw: str) -> list[str]:
     return [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {'"', "'"} else t for t in tokens]
 
 
-def _run_judge_cmd(judge_cmd: str, task: dict[str, Any], run_info: dict[str, Any]) -> float | None:
+def _invoke_judge_cmd(
+    judge_cmd: str, task: dict[str, Any], run_info: dict[str, Any], *, timeout: float = 120.0
+) -> JudgeOutcome:
     cmd = _split_command(judge_cmd)
     payload = json.dumps({"task": task, "run": run_info}, ensure_ascii=False)
-    proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=120, check=False)
+    try:
+        proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return JudgeOutcome("judge_timeout", None, f"judge timed out after {timeout:g}s")
     if proc.returncode != 0:
-        return None
+        detail = (proc.stderr or proc.stdout).strip()[:200]
+        return JudgeOutcome("judge_error", None, f"judge exited {proc.returncode}: {detail}")
     try:
         data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None
+    except json.JSONDecodeError as exc:
+        return JudgeOutcome("judge_error", None, f"invalid judge JSON: {exc}")
     raw_score = data.get("score") if isinstance(data, dict) else None
     if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-        return None
+        return JudgeOutcome("judge_error", None, "judge output missing numeric score")
     score = float(raw_score)
-    return score if math.isfinite(score) and 0.0 <= score <= 100.0 else None
+    if not (math.isfinite(score) and 0.0 <= score <= 100.0):
+        return JudgeOutcome("judge_error", None, f"judge score out of range: {score!r}")
+    return JudgeOutcome("judged", score)
+
+
+def _run_judge_cmd(
+    judge_cmd: str, task: dict[str, Any], run_info: dict[str, Any], *, timeout: float = 120.0
+) -> float | None:
+    return _invoke_judge_cmd(judge_cmd, task, run_info, timeout=timeout).score
 
 
 def run_tier2_local(
@@ -833,12 +959,20 @@ def run_tier2_local(
                         "target_steps": task["target_steps"],
                         "session_id": session_id,
                         "failure_kinds": evidence.failure_kinds,
+                        "step_failure_kinds": evidence.step_failure_kinds,
                     },
                 )
             )
     step_counts = [c.steps for c in results if c.steps is not None]
     evidence_complete = len(step_counts) == len(results) and bool(results)
     mean_steps = round(sum(step_counts) / len(step_counts), 2) if evidence_complete else None
+    tool_failures: dict[str, int] = {}
+    step_failures: dict[str, int] = {}
+    for c in results:
+        for k, v in (c.metrics.get("failure_kinds") or {}).items():
+            tool_failures[k] = tool_failures.get(k, 0) + int(v)
+        for k, v in (c.metrics.get("step_failure_kinds") or {}).items():
+            step_failures[k] = step_failures.get(k, 0) + int(v)
     all_ok = (
         evidence_complete
         and all(c.passed for c in results)
@@ -851,6 +985,8 @@ def run_tier2_local(
         "evidence_complete": evidence_complete,
         "mean_steps": mean_steps,
         "max_mean_steps_bar": TIER2_LOCAL_MAX_MEAN_STEPS,
+        "tool_failure_kinds": tool_failures,
+        "step_failure_kinds": step_failures,
     }
     return GateReport("tier2-local", all_ok, summary, results, meta)
 
@@ -893,6 +1029,29 @@ def load_bu_tasks(
     return tasks
 
 
+def _write_task_artifact(artifacts_dir: Path | None, task_id: str, case: CaseResult) -> None:
+    if artifacts_dir is None:
+        return
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    path = artifacts_dir / f"{task_id}.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(asdict(case), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _load_task_artifact(artifacts_dir: Path | None, task_id: str) -> CaseResult | None:
+    if artifacts_dir is None:
+        return None
+    path = artifacts_dir / f"{task_id}.json"
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return CaseResult(**raw)
+    except OSError, ValueError, TypeError:
+        return None
+
+
 def run_bu_benchmark(
     tasks_file: Path,
     *,
@@ -902,6 +1061,10 @@ def run_bu_benchmark(
     deadline: float,
     judge_cmd: str | None = None,
     judge: JudgeFn | None = None,
+    judge_timeout: float = 120.0,
+    delivery_window: float = 0.0,
+    artifacts_dir: Path | None = None,
+    judge_only: bool = False,
     runner: RunFn = _invoke_icode_run,
     sessions_dir: Path | None = None,
     skip_preflight: bool = False,
@@ -912,87 +1075,157 @@ def run_bu_benchmark(
             "agent": agent,
             "model": model,
             "deadline_s": deadline,
+            "delivery_window_s": delivery_window,
             "judge_cmd": judge_cmd,
+            "judge_timeout_s": judge_timeout,
             "utc": datetime.now(UTC).isoformat(),
         }
     )
     tasks = load_bu_tasks(tasks_file, subset_only=subset_only)
     baseline_map = {row["task_id"]: row for row in BU_SUBSET_BASELINE}
-    judge_fn: JudgeFn | None = judge
-    if judge_fn is None and judge_cmd:
-        judge_fn = functools.partial(_run_judge_cmd, judge_cmd)
+
+    def _score_one(task: dict[str, Any], run_info: dict[str, Any]) -> JudgeOutcome:
+        if judge is not None:
+            raw = judge(task, run_info)
+            if raw is None:
+                return JudgeOutcome("unjudged", None, "judge callback returned None")
+            return JudgeOutcome("judged", float(raw))
+        if judge_cmd:
+            return _invoke_judge_cmd(judge_cmd, task, run_info, timeout=judge_timeout)
+        return JudgeOutcome("unjudged", None, "no judge score produced (pass --judge-cmd to score BU-Bench tasks)")
 
     results: list[CaseResult] = []
     for task in tasks:
         tid = task["task_id"]
         base = baseline_map.get(tid, {})
-        t0 = time.monotonic()
-        ok_run, payload, err = runner(task["prompt"], agent, model, deadline, None)
-        dur = round(time.monotonic() - t0, 3)
-        if not ok_run:
-            results.append(CaseResult(tid, False, "failed", err, duration_s=dur))
+        existing = _load_task_artifact(artifacts_dir, tid)
+        if judge_only and existing is not None and existing.metrics.get("scoring_status") == "judged":
+            results.append(existing)
             continue
+
+        dur = 0.0
+        used_delivery_window = False
+        task_sessions_dir = sessions_dir
+        if judge_only and existing is not None:
+            execution_status = str(
+                existing.metrics.get("execution_status") or ("finished" if existing.passed else "error")
+            )
+            ok_run = execution_status == "finished"
+            err = "" if ok_run else existing.detail
+            payload = {
+                "session_id": existing.metrics.get("session_id", ""),
+                "result": existing.metrics.get("result", ""),
+            }
+            dur = existing.duration_s
+        else:
+            t0 = time.monotonic()
+            if delivery_window > 0 and runner is _invoke_icode_run:
+                task_root = (
+                    (artifacts_dir / tid / "sessions")
+                    if artifacts_dir is not None
+                    else Path(tempfile.mkdtemp(prefix=f"bu_{tid}_"))
+                )
+                task_sessions_dir = task_root / "sessions"
+                ok_run, payload, err, used_delivery_window = _invoke_with_delivery_window(
+                    task["prompt"], agent, model, deadline, delivery_window, task_sessions_dir
+                )
+            else:
+                ok_run, payload, err = runner(task["prompt"], agent, model, deadline, None)
+            dur = round(time.monotonic() - t0, 3)
+            execution_status = "finished" if ok_run else ("timeout" if "timed out" in err.lower() else "error")
+
         session_id = str(payload.get("session_id") or "")
-        evidence = read_session_browser_evidence(session_id, sessions_dir=sessions_dir)
+        if not session_id and task_sessions_dir is not None:
+            session_id = _discover_latest_session_id(task_sessions_dir)
+        evidence = read_session_browser_evidence(session_id, sessions_dir=task_sessions_dir)
         if evidence is None:
-            results.append(
-                CaseResult(
-                    tid,
-                    False,
-                    "failed",
-                    f"missing trajectory evidence for session {session_id!r}",
-                    steps=None,
-                    score=None,
-                    duration_s=dur,
-                    metrics={"session_id": session_id, "evidence_missing": True},
-                )
-            )
-            continue
-        run_info = {
-            "session_id": session_id,
-            "result": str(payload.get("result") or ""),
-            "steps": evidence.browser_calls,
-            "failure_kinds": evidence.failure_kinds,
-        }
-        score = judge_fn(task, run_info) if judge_fn is not None else None
-        if score is None:
-            results.append(
-                CaseResult(
-                    tid,
-                    False,
-                    "unjudged",
-                    "no judge score produced (pass --judge-cmd to score BU-Bench tasks)",
-                    steps=evidence.browser_calls,
-                    score=None,
-                    duration_s=dur,
-                    metrics={**run_info, "v1_score": base.get("v1_score"), "v1_steps": base.get("v1_steps")},
-                )
-            )
-            continue
-        results.append(
-            CaseResult(
+            case = CaseResult(
                 tid,
-                True,
-                "passed",
-                f"score={score:.1f} session={session_id}",
-                steps=evidence.browser_calls,
-                score=score,
+                False,
+                "failed",
+                err or f"missing trajectory evidence for session {session_id!r}",
+                steps=None,
+                score=None,
                 duration_s=dur,
                 metrics={
-                    **run_info,
+                    "session_id": session_id,
+                    "execution_status": execution_status,
+                    "evidence_status": "missing",
+                    "scoring_status": "skipped_no_evidence",
+                    "evidence_missing": True,
+                    "used_delivery_window": used_delivery_window,
                     "v1_score": base.get("v1_score"),
                     "v1_steps": base.get("v1_steps"),
                     "cluster": base.get("cluster"),
                 },
             )
-        )
+            _write_task_artifact(artifacts_dir, tid, case)
+            results.append(case)
+            continue
+
+        run_info = {
+            "session_id": session_id,
+            "result": str(payload.get("result") or ""),
+            "steps": evidence.browser_calls,
+            "failure_kinds": evidence.failure_kinds,
+            "step_failure_kinds": evidence.step_failure_kinds,
+            "execution_status": execution_status,
+        }
+        outcome = _score_one(task, run_info)
+        metrics = {
+            **run_info,
+            "evidence_status": "complete",
+            "scoring_status": outcome.status,
+            "used_delivery_window": used_delivery_window,
+            "v1_score": base.get("v1_score"),
+            "v1_steps": base.get("v1_steps"),
+            "cluster": base.get("cluster"),
+        }
+        if outcome.status != "judged" or outcome.score is None:
+            case_status = (
+                outcome.status if outcome.status in {"judge_timeout", "judge_error", "unjudged"} else "unjudged"
+            )
+            detail = outcome.detail or err or f"scoring_status={outcome.status}"
+            case = CaseResult(
+                tid,
+                False,
+                case_status,
+                detail,
+                steps=evidence.browser_calls,
+                score=None,
+                duration_s=dur,
+                metrics=metrics,
+            )
+        else:
+            case_passed = ok_run
+            case_status = "passed" if case_passed else execution_status
+            detail = f"score={outcome.score:.1f} session={session_id}" + (f" ({err})" if err else "")
+            case = CaseResult(
+                tid,
+                case_passed,
+                case_status,
+                detail,
+                steps=evidence.browser_calls,
+                score=outcome.score,
+                duration_s=dur,
+                metrics=metrics,
+            )
+        _write_task_artifact(artifacts_dir, tid, case)
+        results.append(case)
 
     step_counts = [c.steps for c in results if c.steps is not None]
     scores = [c.score for c in results if c.score is not None]
+    tool_failures: dict[str, int] = {}
+    step_failures: dict[str, int] = {}
+    for c in results:
+        for k, v in (c.metrics.get("failure_kinds") or {}).items():
+            tool_failures[k] = tool_failures.get(k, 0) + int(v)
+        for k, v in (c.metrics.get("step_failure_kinds") or {}).items():
+            step_failures[k] = step_failures.get(k, 0) + int(v)
     evidence_complete = len(step_counts) == len(results) and bool(results)
     all_judged = len(scores) == len(results) and bool(results)
     mean_steps = round(sum(step_counts) / len(step_counts), 2) if evidence_complete else None
-    mean_score = round(sum(scores) / len(scores), 2) if all_judged else None
+    mean_score = round(sum(scores) / len(scores), 2) if scores else None
     v1_mean_steps = round(sum(r["v1_steps"] for r in BU_SUBSET_BASELINE) / len(BU_SUBSET_BASELINE), 1)
     v1_mean_score = round(sum(r["v1_score"] for r in BU_SUBSET_BASELINE) / len(BU_SUBSET_BASELINE), 1)
     passed = (
@@ -1006,12 +1239,17 @@ def run_bu_benchmark(
     )
     summary = {
         "judged": len(scores),
+        "judge_timeouts": sum(c.metrics.get("scoring_status") == "judge_timeout" for c in results),
+        "judge_errors": sum(c.metrics.get("scoring_status") == "judge_error" for c in results),
         "total": len(results),
         "evidence_complete": evidence_complete,
+        "all_judged": all_judged,
         "mean_score": mean_score,
         "min_mean_score_bar": BU_SUBSET_MIN_MEAN_SCORE,
         "mean_steps": mean_steps,
         "max_mean_steps_bar": BU_SUBSET_MAX_MEAN_STEPS,
+        "tool_failure_kinds": tool_failures,
+        "step_failure_kinds": step_failures,
         "v1_subset_baseline": {"mean_score": v1_mean_score, "mean_steps": v1_mean_steps},
     }
     return GateReport("bu-subset" if subset_only else "bu-full", passed, summary, results, meta)
@@ -1046,6 +1284,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--judge-cmd", default=None, help="Judge command reading task+run JSON on stdin and returning {score}"
     )
+    parser.add_argument("--judge-timeout", type=float, default=120.0, help="Per-task judge timeout in seconds")
+    parser.add_argument(
+        "--delivery-window",
+        type=float,
+        default=0.0,
+        help="Reserved wrap-up window (seconds) to deliver findings on timeout",
+    )
+    parser.add_argument(
+        "--artifacts-dir", type=Path, default=None, help="Optional per-task resumable artifact directory"
+    )
+    parser.add_argument(
+        "--judge-only", action="store_true", help="Re-judge unfinished/failed judge tasks from --artifacts-dir"
+    )
     parser.add_argument("--list", action="store_true", help="List the fixed 8 BU-Bench subset tasks and v1 baseline")
     parser.add_argument("--report", type=Path, default=None, help="Optional JSON report output path")
     args = parser.parse_args(argv)
@@ -1074,6 +1325,10 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             deadline=args.deadline,
             judge_cmd=args.judge_cmd,
+            judge_timeout=args.judge_timeout,
+            delivery_window=args.delivery_window,
+            artifacts_dir=args.artifacts_dir,
+            judge_only=args.judge_only,
         )
 
     _print_report(report)

@@ -38,8 +38,12 @@ _SECRET_DATA_ATTR_RE = re.compile(
     r"|cookie|csrf|jwt|signature)(?:$|[^a-z0-9])"
 )
 _QUERY_ATTR_RE = re.compile(
-    r"^(?:href|src|value|title|alt|id|name|role|type|datetime|placeholder|colspan|rowspan"
+    r"^(?:href|src|value|title|alt|id|name|class|role|type|rel|datetime|placeholder|tabindex|colspan|rowspan"
     r"|disabled|checked|selected|aria-[a-z][a-z0-9-]{0,31}|data-[a-z][a-z0-9_-]{0,47})$"
+)
+_ALLOWED_QUERY_ATTR_HINT = (
+    "Allowed: @exact, href, src, value, title, alt, id, name, class, role, type, rel, "
+    "datetime, placeholder, tabindex, colspan, rowspan, disabled, checked, selected, aria-*, non-secret data-*."
 )
 _REF_RE = re.compile(r"^@?e?(\d+)$", re.IGNORECASE)
 _TAB_ID_RE = re.compile(r"^t?(\d+)\*?$", re.IGNORECASE)
@@ -109,6 +113,7 @@ class ViewElement:
     states: tuple[str, ...] = ()
     region: str = ""
     changed: bool = False
+    control: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +125,7 @@ class PageState:
     elements: tuple[ViewElement, ...] = ()
     headings: tuple[str, ...] = ()
     offscreen_count: int = 0
+    http_status: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +135,7 @@ class StepReport:
     status: StepStatus
     target: str = ""
     detail: str = ""
+    error_code: ErrorCode | Literal[""] = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +330,11 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
         timeout_ms = DEFAULT_WAIT_TIMEOUT_MS if raw_timeout is None else max(100, min(30000, raw_timeout))
         if op in {"click", "fill", "select", "hover"} and not (ref or selector):
             raise BrowserError("bad_request", f"step[{idx}] ({op}) requires ref or selector.")
+        if op == "press" and (ref or selector):
+            raise BrowserError(
+                "bad_request",
+                f"step[{idx}] (press) sends keys to the focused element and does not accept ref or selector; focus/click it first.",
+            )
         if op in {"press", "select"} and not value.strip():
             raise BrowserError("bad_request", f"step[{idx}] ({op}) requires a non-empty value.")
         if op == "fill" and raw.get("value") is None:
@@ -398,7 +410,10 @@ def _parse_query_field(key: str, raw_spec: str) -> QueryFieldSpec:
         target.startswith("data-") and _SECRET_DATA_ATTR_RE.search(target[5:])
     ):
         return QueryFieldSpec(key, sel_part, "attr", target, multi)
-    raise BrowserError("bad_request", f"Field {key!r} attribute @{target} is not in the safe read-only allowlist.")
+    raise BrowserError(
+        "bad_request",
+        f"Field {key!r} attribute @{target} is not in the safe read-only allowlist. {_ALLOWED_QUERY_ATTR_HINT}",
+    )
 
 
 def validate_query_request(

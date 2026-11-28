@@ -9,7 +9,7 @@ import contextlib
 import itertools
 import re
 import struct
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 from ..cdp import CDPClient
@@ -61,6 +61,7 @@ _LANDMARK_ROLES: dict[str, str] = {
 }
 
 
+_HTML_PICKERS = frozenset({"date", "datetime-local", "month", "time", "week"})
 _REF_COUNTER = itertools.count(1)
 
 
@@ -134,16 +135,8 @@ def _ax_states(node: dict[str, Any]) -> tuple[str, ...]:
     return tuple(states)
 
 
-def _compute_regions(nodes: list[dict[str, Any]]) -> dict[str, str]:
-    by_id: dict[str, dict[str, Any]] = {}
-    parent_of: dict[str, str] = {}
-    for node in nodes:
-        nid = str(node.get("nodeId") or "")
-        if not nid:
-            continue
-        by_id[nid] = node
-        for cid in node.get("childIds") or ():
-            parent_of[str(cid)] = nid
+def _compute_regions(by_id: dict[str, dict[str, Any]]) -> dict[str, str]:
+    parent_of = {str(child): nid for nid, node in by_id.items() for child in node.get("childIds") or ()}
 
     regions: dict[str, str] = {}
     for nid in by_id:
@@ -153,6 +146,9 @@ def _compute_regions(nodes: list[dict[str, Any]]) -> dict[str, str]:
             pnode = by_id.get(cur)
             if pnode is not None:
                 role = _ax_str(pnode.get("role")).lower()
+                if role in {"listitem", "row", "region"} and (name := _ax_str(pnode.get("name")).strip()):
+                    regions[nid] = f"{role}: {name}"
+                    break
                 if role in _LANDMARK_ROLES:
                     regions[nid] = _LANDMARK_ROLES[role]
                     break
@@ -161,15 +157,55 @@ def _compute_regions(nodes: list[dict[str, Any]]) -> dict[str, str]:
     return regions
 
 
-def _snapshot_bounds(snapshot: dict[str, Any]) -> dict[int, tuple[float, float, float, float]]:
-    """Map ``backendNodeId`` -> ``(x, y, width, height)`` from ``DOMSnapshot.captureSnapshot``."""
+def _ax_descendants(by_id: dict[str, dict[str, Any]], node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    pending = list(reversed(node.get("childIds") or ()))
+    while pending:
+        child = by_id.get(str(pending.pop()))
+        if child is not None:
+            yield child
+            pending.extend(reversed(child.get("childIds") or ()))
+
+
+def _status_text(by_id: dict[str, dict[str, Any]], node: dict[str, Any]) -> str:
+    parts: list[str] = []
+    length = 0
+    for child in itertools.islice(_ax_descendants(by_id, node), 48):
+        if child.get("ignored") or _ax_str(child.get("role")).lower() != "statictext":
+            continue
+        if text := _ax_str(child.get("name")).strip():
+            parts.append(text[: 120 - length])
+            length += len(text) + 1
+            if length >= 120:
+                break
+    return " ".join(parts)
+
+
+def _snapshot_layout(
+    snapshot: dict[str, Any],
+) -> tuple[dict[int, tuple[float, float, float, float]], dict[int, str]]:
+    """Return layout bounds and DOM control types keyed by backend node ID."""
+    strings = snapshot.get("strings") or []
     bounds_map: dict[int, tuple[float, float, float, float]] = {}
+    tags: dict[int, str] = {}
     for doc in snapshot.get("documents") or ():
         if not isinstance(doc, dict):
             continue
         nodes = doc.get("nodes") or {}
         layout = doc.get("layout") or {}
         backend_ids = nodes.get("backendNodeId") or []
+        names = nodes.get("nodeName") or []
+        attrs = nodes.get("attributes") or []
+        for index, (backend_id, name_index) in enumerate(zip(backend_ids, names, strict=False)):
+            name = strings[name_index].lower()
+            if name == "input" and index < len(attrs):
+                raw = attrs[index]
+                for key, value in zip(raw[::2], raw[1::2], strict=False):
+                    if strings[key] == "type":
+                        input_type = strings[value].lower()
+                        if input_type in _HTML_PICKERS or input_type == "range":
+                            name = f"input:{input_type}"
+                        break
+            tags[backend_id] = name
         node_indices = layout.get("nodeIndex") or []
         bounds_list = layout.get("bounds") or []
         for idx_pos, node_idx in enumerate(node_indices):
@@ -181,7 +217,7 @@ def _snapshot_bounds(snapshot: dict[str, Any]) -> dict[int, tuple[float, float, 
                     backend_id = backend_ids[node_idx]
                     if isinstance(backend_id, int):
                         bounds_map[backend_id] = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
-    return bounds_map
+    return bounds_map, tags
 
 
 async def capture_page_state(
@@ -195,10 +231,12 @@ async def capture_page_state(
     title: str,
     tabs: tuple[TabInfo, ...],
     dialog: DialogInfo | None,
+    http_status: int | None = None,
 ) -> PageState:
     """Build a compact :class:`PageState` from CDP Accessibility + DOMSnapshot (viewport-first)."""
     ax_nodes: list[dict[str, Any]] = []
     bounds_map: dict[int, tuple[float, float, float, float]] = {}
+    tags: dict[int, str] = {}
     viewport_h = 900.0
     scroll_y = 0.0
 
@@ -215,7 +253,7 @@ async def capture_page_state(
             session_id=session_id,
             timeout=8.0,
         )
-        bounds_map = _snapshot_bounds(snap_resp)
+        bounds_map, tags = _snapshot_layout(snap_resp)
 
     with contextlib.suppress(BrowserError):
         metrics = await cdp.send("Page.getLayoutMetrics", session_id=session_id, timeout=3.0)
@@ -224,27 +262,59 @@ async def capture_page_state(
             viewport_h = float(vp.get("clientHeight") or 900.0)
             scroll_y = float(vp.get("pageY") or 0.0)
 
-    regions = _compute_regions(ax_nodes)
+    ax_by_id = {str(node["nodeId"]): node for node in ax_nodes if node.get("nodeId")}
+    regions = _compute_regions(ax_by_id)
+    # Chrome exposes private picker fields as AX descendants of the native input.
+    picker_children = {
+        str(child.get("nodeId"))
+        for node in ax_nodes
+        if tags.get(node.get("backendDOMNodeId"), "").removeprefix("input:") in _HTML_PICKERS
+        for child in itertools.islice(_ax_descendants(ax_by_id, node), 64)
+    }
     headings: list[str] = []
+    statuses: list[ViewElement] = []
+    tables: list[ViewElement] = []
     in_viewport: list[ViewElement] = []
     off_viewport: list[ViewElement] = []
 
     for node in ax_nodes:
-        if node.get("ignored"):
+        node_id = str(node.get("nodeId") or "")
+        if node.get("ignored") or node_id in picker_children:
             continue
         role = _ax_str(node.get("role")).lower()
         name = _ax_str(node.get("name")).strip()
         if role == "heading" and name:
             headings.append(name)
             continue
-        if role not in _INTERACTIVE_ROLES:
-            continue
         backend_id = node.get("backendDOMNodeId")
         if not isinstance(backend_id, int) or backend_id <= 0:
             continue
+        tag = tags.get(backend_id, "")
+        region = regions.get(node_id, "")
+        rect = bounds_map.get(backend_id)
+        if role in {"status", "alert"} and len(statuses) < 3 and rect is not None:
+            _, y, w, h = rect
+            if (
+                (w > 0 or h > 0)
+                and y + h >= scroll_y
+                and y <= scroll_y + viewport_h
+                and (message := _status_text(ax_by_id, node))
+            ):
+                statuses.append(ViewElement(refs.ref_for(tab_id, doc_epoch, backend_id), role, message))
+            continue
+        if tag == "table" and role in {"table", "grid", "treegrid"} and len(tables) < 3 and rect is not None:
+            if rect[2] > 0 and rect[3] > 0:
+                tables.append(ViewElement(refs.ref_for(tab_id, doc_epoch, backend_id), "table", name, region=region))
+            continue
+        if role not in _INTERACTIVE_ROLES and not tag.startswith("input:"):
+            continue
+        control = ""
+        if tag == "select" or tag.startswith("input:"):
+            control = tag
+        elif role == "combobox" and tag:
+            control = "custom"
         value = _ax_str(node.get("value")).strip()
         states = _ax_states(node)
-        region = regions.get(str(node.get("nodeId") or ""), "")
         elem = ViewElement(
             ref=refs.ref_for(tab_id, doc_epoch, backend_id),
             role=role,
@@ -252,8 +322,8 @@ async def capture_page_state(
             value=value,
             states=states,
             region=region,
+            control=control,
         )
-        rect = bounds_map.get(backend_id)
         if rect is None:
             in_viewport.append(elem)
             continue
@@ -266,7 +336,7 @@ async def capture_page_state(
             off_viewport.append(elem)
 
     # Keep viewport elements first, then append offscreen tail so landmarks/footer buttons remain discoverable.
-    combined = tuple(in_viewport + off_viewport)
+    combined = tuple(statuses + tables + in_viewport + off_viewport)
     return PageState(
         url=url,
         title=title,
@@ -275,6 +345,7 @@ async def capture_page_state(
         elements=combined,
         headings=tuple(headings[:20]),
         offscreen_count=len(off_viewport),
+        http_status=http_status,
     )
 
 

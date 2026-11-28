@@ -7,12 +7,45 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+from collections.abc import Sequence
 from urllib.parse import urlsplit
 
 from ..policy import check_navigation_url, normalize_origin
 from ..protocol import BrowserError
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_CHALLENGE_MARKERS = (
+    "access denied",
+    "robot or human",
+    "verify you are human",
+    "are you a robot",
+    "just a moment",
+    "human verification",
+    "security check",
+    "我是人类",
+    "captcha",
+)
+
+
+def classify_navigation_warning(http_status: int | None, title: str, headings: Sequence[str] = ()) -> str:
+    """Return an actionable navigation warning for HTTP errors or human-verification/access challenges."""
+    if http_status == 403:
+        return "Site denied access (HTTP 403 Forbidden). Stop retrying this path and report the access restriction."
+    if http_status == 429:
+        return "Site rate-limited requests (HTTP 429 Too Many Requests). Stop polling this endpoint and report rate limiting."
+    if http_status == 401:
+        return "Site requires authentication (HTTP 401 Unauthorized). Stop and report sign-in requirement."
+    if http_status is not None and http_status >= 500:
+        return f"Site returned server error (HTTP {http_status})."
+    if http_status == 404:
+        return "Page not found (HTTP 404)."
+    haystack = " ".join([title, *headings[:4]]).lower()
+    if any(marker in haystack for marker in _CHALLENGE_MARKERS):
+        return (
+            "Page appears to be an access restriction or human-verification challenge; "
+            "stop retrying this path and report it honestly."
+        )
+    return ""
 
 
 def _is_allowed_origin(url: str, allowed_origins: frozenset[str]) -> bool:
@@ -50,9 +83,16 @@ async def check_url_and_dns(url: str, allowed_origins: frozenset[str]) -> None:
     try:
         infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise BrowserError("blocked", f"DNS resolution failed for host {host!r}; navigation blocked.") from exc
+        detail = exc.strerror or str(exc) or type(exc).__name__
+        raise BrowserError(
+            "unavailable",
+            f"DNS resolution failed for host {host!r} ({detail}); navigation aborted without connecting.",
+        ) from exc
     if not infos:
-        raise BrowserError("blocked", f"DNS resolution returned no addresses for host {host!r}; navigation blocked.")
+        raise BrowserError(
+            "unavailable",
+            f"DNS resolution returned no addresses for host {host!r}; navigation aborted without connecting.",
+        )
     for info in infos:
         sockaddr = info[4]
         raw_ip = str(sockaddr[0]).split("%", 1)[0]

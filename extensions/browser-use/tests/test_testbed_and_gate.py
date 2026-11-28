@@ -350,3 +350,127 @@ def test_icode_cli_entrypoint_and_judge_cmd_validation(tmp_path: Path) -> None:
     assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": -1}'}) is None
     assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": NaN}'}) is None
     assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": Infinity}'}) is None
+
+
+def test_gate_tracks_step_error_codes_isolates_judge_timeout_and_preserves_timeout_evidence(tmp_path: Path) -> None:
+    # 1. Step-level error codes from browser_act [STEPS] are aggregated separately from tool-level errors.
+    sid = "beef12345678"
+    _write_trajectory(tmp_path, sid, browser_calls=3, error_kind="bad_request")
+    session_json = tmp_path / sid / "session.json"
+    session_json.write_text(
+        json.dumps(
+            {
+                "state": {
+                    "messages": [
+                        {
+                            "contents": [
+                                {"type": "function_call", "call_id": "c1", "name": "browser_act", "arguments": "{}"},
+                                {
+                                    "type": "function_result",
+                                    "call_id": "c1",
+                                    "result": (
+                                        "[STATE] url=https://a.test\n"
+                                        "[STEPS] 1/2 ok fill e1 | 2/2 error click e2 [occluded](Target occluded) [stopped:step_failed]\n"
+                                        "[VIEW] (0 elements)"
+                                    ),
+                                },
+                                {"type": "function_call", "call_id": "c2", "name": "browser_act", "arguments": "{}"},
+                                {
+                                    "type": "function_result",
+                                    "call_id": "c2",
+                                    "result": (
+                                        "[STATE] url=https://a.test\n"
+                                        "[STEPS] 1/1 error wait e3 [timeout](Timed out) [stopped:step_failed]\n"
+                                        "[VIEW] (0 elements)"
+                                    ),
+                                },
+                            ]
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev = gate_mod.read_session_browser_evidence(sid, sessions_dir=tmp_path)
+    assert ev is not None
+    assert ev.failure_kinds == {"bad_request": 3}
+    assert ev.step_failure_kinds == {"occluded": 1, "timeout": 1}
+
+    # 2. Slow judge subprocess yields JudgeOutcome('judge_timeout') instead of raising TimeoutExpired.
+    slow_judge = tmp_path / "slow_judge.py"
+    slow_judge.write_text(
+        "import json, sys, time\n"
+        "data = json.load(sys.stdin)\n"
+        "if data['task']['task_id'] == 'bu2-007':\n"
+        "    time.sleep(5)\n"
+        "sys.stdout.write('{\"score\": 60.0}')\n",
+        encoding="utf-8",
+    )
+    slow_cmd = f'"{sys.executable}" "{slow_judge}"'
+    timed_out = gate_mod._invoke_judge_cmd(slow_cmd, {"task_id": "bu2-007"}, {"result": "ok"}, timeout=0.2)
+    assert timed_out.status == "judge_timeout" and timed_out.score is None
+
+    # 3. In run_bu_benchmark: one judge_timeout AND one execution timeout must NOT abort the batch;
+    #    evidence is still read and scored for the timed-out execution, and --judge-only can rescore just bu2-007.
+    subset_file = tmp_path / "subset8.jsonl"
+    subset_file.write_text(
+        "\n".join(json.dumps({"task_id": tid, "prompt": f"p-{tid}"}) for tid in gate_mod.BU_SUBSET_IDS),
+        encoding="utf-8",
+    )
+    artifacts = tmp_path / "artifacts"
+
+    def _mixed_runner(
+        prompt: str, agent: str, model: str | None, deadline: float, extra_env: dict[str, str] | None
+    ) -> tuple[bool, dict[str, Any], str]:
+        tid = prompt.removeprefix("p-")
+        case_sid = f"run{tid.replace('-', '')}"
+        _write_trajectory(tmp_path, case_sid, browser_calls=12)
+        if tid == "bu2-002":
+            return False, {"session_id": case_sid, "result": ""}, "icode run timed out after 30s"
+        return True, {"session_id": case_sid, "result": "final answer"}, ""
+
+    rep = gate_mod.run_bu_benchmark(
+        subset_file,
+        subset_only=True,
+        agent="BrowserExtV2Tune",
+        model="dsv4.1",
+        deadline=30.0,
+        judge_cmd=slow_cmd,
+        judge_timeout=0.3,
+        artifacts_dir=artifacts,
+        runner=_mixed_runner,
+        sessions_dir=tmp_path,
+        skip_preflight=True,
+    )
+    by_id = {c.name: c for c in rep.cases}
+    assert len(by_id) == 8
+    assert rep.summary["evidence_complete"] is True
+    assert rep.summary["judged"] == 7 and rep.summary["judge_timeouts"] == 1
+    assert by_id["bu2-007"].status == "judge_timeout" and by_id["bu2-007"].metrics["scoring_status"] == "judge_timeout"
+    assert by_id["bu2-002"].metrics["execution_status"] == "timeout"
+    assert by_id["bu2-002"].metrics["evidence_status"] == "complete"
+    assert by_id["bu2-002"].metrics["scoring_status"] == "judged"
+    assert by_id["bu2-002"].score == 60.0 and not by_id["bu2-002"].passed
+
+    # Re-judging with judge_only=True using a fast judge scores ONLY the previously timed-out bu2-007!
+    fast_calls: list[str] = []
+
+    def _fast_judge(task: dict[str, Any], _run: dict[str, Any]) -> float:
+        fast_calls.append(task["task_id"])
+        return 80.0
+
+    rep2 = gate_mod.run_bu_benchmark(
+        subset_file,
+        subset_only=True,
+        agent="BrowserExtV2Tune",
+        model="dsv4.1",
+        deadline=30.0,
+        judge=_fast_judge,
+        artifacts_dir=artifacts,
+        judge_only=True,
+        sessions_dir=tmp_path,
+        skip_preflight=True,
+    )
+    assert fast_calls == ["bu2-007"]
+    assert rep2.summary["judged"] == 8 and rep2.summary["judge_timeouts"] == 0

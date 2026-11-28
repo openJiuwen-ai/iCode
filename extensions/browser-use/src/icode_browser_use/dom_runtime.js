@@ -210,33 +210,73 @@
     return true;
   }
 
+  function setFormValue(el, tag, val) {
+    const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && typeof desc.set === "function") {
+      desc.set.call(el, val);
+    } else {
+      el.value = val;
+    }
+  }
+
+  function valuesMatchInput(inputType, expected, actual) {
+    if (inputType === "range" || inputType === "number") {
+      const trimmed = expected.trim();
+      if (trimmed === "") return actual === "";
+      const expNum = Number(trimmed);
+      const actNum = Number(actual);
+      return actual !== "" && Number.isFinite(expNum) && Number.isFinite(actNum) && expNum === actNum;
+    }
+    if (inputType === "color") {
+      return actual.toLowerCase() === expected.trim().toLowerCase();
+    }
+    return actual === expected.replace(/\r\n/g, "\n");
+  }
+
   function fillElement(el, value, clear) {
     if (!el || !el.isConnected) return { ok: false, error: "not_found", message: "Element is no longer connected." };
     if (Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true") {
       return { ok: false, error: "bad_request", message: "Target element is disabled." };
+    }
+    if (Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true") {
+      return { ok: false, error: "bad_request", message: "Target element is read-only." };
     }
     try {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     } catch (_e) {
       el.scrollIntoView();
     }
-    el.focus();
+    if (!isVisible(el)) {
+      return { ok: false, error: "not_visible", message: "Target element is not visible." };
+    }
     const tag = (el.tagName || "").toLowerCase();
     if (el.isContentEditable) {
-      const next = clear ? String(value) : String(el.textContent || "") + String(value);
+      el.focus();
+      const prev = String(el.textContent || "");
+      const next = clear ? String(value) : prev + String(value);
       el.textContent = next;
       el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: String(value) }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return { ok: true };
     }
     if (tag === "input" || tag === "textarea") {
-      const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const desc = Object.getOwnPropertyDescriptor(proto, "value");
-      const next = clear ? String(value) : String(el.value || "") + String(value);
-      if (desc && typeof desc.set === "function") {
-        desc.set.call(el, next);
-      } else {
-        el.value = next;
+      const inputType = tag === "input" ? (el.type || "text").toLowerCase() : "textarea";
+      if (["hidden", "button", "submit", "reset", "checkbox", "radio", "file", "image"].includes(inputType)) {
+        return { ok: false, error: "bad_request", message: "Target <input type=" + inputType + "> does not support fill." };
+      }
+      el.focus();
+      const prev = String(el.value || "");
+      const next = clear ? String(value) : prev + String(value);
+      setFormValue(el, tag, next);
+      const actual = String(el.value || "");
+      if (!valuesMatchInput(inputType, next, actual)) {
+        setFormValue(el, tag, prev);
+        return {
+          ok: false,
+          error: "bad_request",
+          message: "Control rejected or clamped value " + JSON.stringify(next) + " (got " + JSON.stringify(actual) + ").",
+        };
       }
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -256,6 +296,17 @@
     if ((el.tagName || "").toLowerCase() !== "select") {
       return { ok: false, error: "bad_request", message: "Target element is not a <select>." };
     }
+    if (Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true") {
+      return { ok: false, error: "bad_request", message: "Target <select> is disabled." };
+    }
+    try {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    } catch (_e) {
+      el.scrollIntoView();
+    }
+    if (!isVisible(el)) {
+      return { ok: false, error: "not_visible", message: "Target <select> is not visible." };
+    }
     const want = String(value);
     const options = Array.from(el.options || []);
     const match =
@@ -265,7 +316,19 @@
     if (!match) {
       return { ok: false, error: "not_found", message: "No <option> matches " + JSON.stringify(want) };
     }
+    if (
+      Boolean(match.disabled) ||
+      Boolean(match.parentElement && (match.parentElement.tagName || "").toLowerCase() === "optgroup" && match.parentElement.disabled)
+    ) {
+      return { ok: false, error: "bad_request", message: "Matched <option> is disabled." };
+    }
+    const prev = el.value;
+    el.focus();
     el.value = match.value;
+    if (el.value !== match.value) {
+      el.value = prev;
+      return { ok: false, error: "bad_request", message: "Target <select> rejected value " + JSON.stringify(match.value) };
+    }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
     return { ok: true };
@@ -345,31 +408,12 @@
     if (until === "url") {
       return window.location.href.includes(String(value || ""));
     }
-    if (until === "text") {
-      const bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || "");
-      return bodyText.includes(String(value || ""));
-    }
-    if (until === "visible") {
-      const el = selector ? findFirst(selector) : null;
-      return Boolean(el && isVisible(el));
-    }
-    if (until === "editable") {
-      const el = selector ? findFirst(selector) : null;
-      if (!el || !isVisible(el)) return false;
-      const info = inspectElement(el);
-      return Boolean(info.editable);
-    }
-    if (until === "gone") {
-      if (selector) {
-        const el = findFirst(selector);
-        return !el || !isVisible(el);
-      }
-      const bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || "");
-      return !bodyText.includes(String(value || ""));
-    }
     if (until === "stable") {
       return document.readyState === "interactive" || document.readyState === "complete";
     }
+    if (selector) return checkWaitOn(findFirst(selector), until, value);
+    if (until === "text") return checkWaitOn(document.body, "text", value);
+    if (until === "gone") return !checkWaitOn(document.body, "text", value);
     return false;
   }
 

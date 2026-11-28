@@ -206,7 +206,12 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
             return
         if not isinstance(res, dict) or not res.get("ok"):
             err = str((res or {}).get("error") or "not_found")
-            code = "bad_request" if err == "bad_request" else ("stale_ref" if step.ref else "not_found")
+            if err == "bad_request":
+                code = "bad_request"
+            elif err == "not_visible":
+                code = "not_found"
+            else:
+                code = "stale_ref" if step.ref else "not_found"
             raise BrowserError(code, str((res or {}).get("message") or "fill failed."))
         return
     if step.op == "select":
@@ -214,7 +219,18 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
         if tab.dialog is not None:
             return
         if not isinstance(res, dict) or not res.get("ok"):
-            raise BrowserError("not_found", str((res or {}).get("message") or "select failed."))
+            err = str((res or {}).get("error") or "not_found")
+            if err == "bad_request":
+                code = "bad_request"
+            elif err == "not_visible":
+                code = "not_found"
+            else:
+                code = (
+                    "stale_ref"
+                    if step.ref and "not connected" in str((res or {}).get("message") or "")
+                    else "not_found"
+                )
+            raise BrowserError(code, str((res or {}).get("message") or "select failed."))
         return
     if step.op == "scroll":
         res = (
@@ -262,7 +278,7 @@ async def execute_batch(
             except BrowserError as exc:
                 if exc.code == "unavailable" and not host.is_open:
                     raise
-                reports.append(StepReport(idx, step.op, "error", target, exc.message))
+                reports.append(StepReport(idx, step.op, "error", target, exc.message, error_code=exc.code))
                 stop_reason = "step_failed"
                 break
             if tab.dialog is not None:

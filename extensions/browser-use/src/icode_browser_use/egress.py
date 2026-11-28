@@ -149,18 +149,23 @@ def render_state_header(state: p.PageState) -> str:
     title = _one(state.title, 80, quote=True)
     d = state.dialog
     dialog = f'{_one(d.kind, 16) or "dialog"}:"{_one(d.message, 80, quote=True)}"' if d is not None else "none"
-    return f'[STATE] url={url} title="{title}" {_format_tabs(state.tabs)} dialog={dialog}'
+    http = f" http={state.http_status}" if state.http_status is not None and state.http_status >= 400 else ""
+    return f'[STATE] url={url} title="{title}"{http} {_format_tabs(state.tabs)} dialog={dialog}'
 
 
 def _render_element(el: p.ViewElement) -> str:
     head = f'{"*" if el.changed else ""}[{_one(el.ref, 16)}] {_one(el.role, 24) or "node"} "{_one(el.name, 120, quote=True)}"'
     parts = [head]
+    if el.control:
+        parts.append(f"({_one(el.control, 24)})")
     if el.value:
         parts.append(f'= "{_one(el.value, 80, quote=True)}"')
     if states := [_one(s, 20) for s in el.states if s]:
         parts.append(" ".join(states))
     if el.region:
         parts.append(f"(in {_one(el.region, 48)})")
+    if el.role == "table":
+        parts.append("(query root)")
     return " ".join(parts)
 
 
@@ -183,6 +188,7 @@ def render_action_outcome(
         items = [
             f"{s.index}/{n} {s.status} {s.op}"
             + (f" {_one(s.target, 32)}" if s.target else "")
+            + (f" [{_one(s.error_code, 20)}]" if s.error_code else "")
             + (f"({_one(s.detail, 48)})" if s.detail else "")
             for s in outcome.steps
         ]

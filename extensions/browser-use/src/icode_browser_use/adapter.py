@@ -106,9 +106,15 @@ async def browser_goto(
 @_tool("browser_act")
 async def browser_act(
     ctx: ToolContext,
-    steps: Annotated[list[p.ActionStep], "1-8 page actions (click/fill/press/select/hover/scroll/wait/click_xy)"],
+    steps: Annotated[
+        list[p.ActionStep],
+        "1-8 ordered actions. Use a [VIEW] ref or CSS selector for an element target. "
+        "For press, pass only value (no ref or selector); focus with click or fill first. "
+        "For wait until='editable' or 'visible', include ref or selector. For wait until='text', put the "
+        "case-sensitive substring in value. Wait requires a condition, not just timeout_ms.",
+    ],
 ) -> str:
-    """Execute 1-8 ordered browser steps in one batch (prefer batching multiple fills/clicks) with fail-fast stop on navigation, dialog, popup, or error."""
+    """Batch page actions. Fill text, dates (ISO format), and sliders (numeric string) with fill. Use select for native selects and click to open custom comboboxes. Press sends a key to the focused element. Stops on navigation, dialog, popup, or error."""
     with _tool_errors():
         validated = p.validate_steps(steps)
     return await _gate(ctx, "browser_act", lambda d: d.act(validated), render_action_outcome)
@@ -139,7 +145,9 @@ async def browser_query(
         "'@exact' or '.sku@exact' for raw textContent, '@href' or 'a@href' for an attribute, or 'td[]' for a list. "
         "Omit fields to read each matched item's text directly.",
     ] = None,
-    root: Annotated[str, "Optional container CSS selector or short ref"] = "",
+    root: Annotated[
+        str, "Optional CSS selector or [VIEW] ref. For a table root, use 'tbody tr' to query data rows."
+    ] = "",
     visible_only: Annotated[bool, "Exclude CSS-hidden elements (default True)"] = True,
     offset: Annotated[int, "Item pagination offset"] = 0,
     limit: Annotated[int, "Maximum items per page (1-50)"] = 20,

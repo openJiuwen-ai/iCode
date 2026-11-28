@@ -329,6 +329,8 @@ async def test_p1_fetch_enable_failure_does_not_release_target() -> None:
 
 
 async def test_p1_dns_resolution_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from icode_browser_use.driver.tabs import TabState
+
     loop = asyncio.get_running_loop()
 
     async def _fail_dns(*_args: Any, **_kwargs: Any) -> Any:
@@ -337,7 +339,28 @@ async def test_p1_dns_resolution_failure_fails_closed(monkeypatch: pytest.Monkey
     monkeypatch.setattr(loop, "getaddrinfo", _fail_dns)
     with pytest.raises(BrowserError) as exc_info:
         await check_url_and_dns("https://unresolvable.example.invalid/", frozenset())
-    assert exc_info.value.code == "blocked"
+    assert exc_info.value.code == "unavailable"
+    assert "DNS resolution failed" in exc_info.value.message
+
+    # In Fetch.requestPaused, DNS failure must still fail-closed (Fetch.failRequest) while preserving unavailable.
+    owner = Owner(("p1-dns", "session", ""), "session", 0.0)
+    driver = ChromeDriver(owner, BrowserConfig(session_idle_seconds=0.0))
+    fake_cdp = _FakeCDP()
+    driver._cdp = fake_cdp  # type: ignore[assignment]
+    tab = TabState(tab_id="t1", target_id="tid-1", session_id="sid-1")
+    driver._session_to_tab["sid-1"] = tab
+    await driver._on_fetch_paused(
+        {"requestId": "req-1", "frameId": "tid-1", "request": {"url": "https://unresolvable.example.invalid/"}},
+        "sid-1",
+    )
+    assert any(m == "Fetch.failRequest" for m, _p, _s in fake_cdp.calls)
+    assert not any(m == "Fetch.continueRequest" for m, _p, _s in fake_cdp.calls)
+    assert tab.nav_error is not None and tab.nav_error[0] == "unavailable"
+
+    # Private-IP policy violation stays classified as 'blocked' (distinct from DNS 'unavailable').
+    with pytest.raises(BrowserError) as priv_exc:
+        await check_url_and_dns("http://127.0.0.1/admin", frozenset())
+    assert priv_exc.value.code == "blocked"
 
     # Explicit allowed_origins bypass remains intact.
     await check_url_and_dns("http://127.0.0.1:43210/page", frozenset({"http://127.0.0.1:43210"}))
