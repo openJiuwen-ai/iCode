@@ -2,10 +2,11 @@
 
 """Cross-platform browser subprocess ownership, console isolation, and whole-tree termination.
 
-Windows spawns suspended, attaches a ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` Job object, then resumes
-the suspended main thread (never ``CREATE_NO_WINDOW`` so the parent TUI console cannot be corrupted).
-Linux isolates the child in its own session with ``PR_SET_PDEATHSIG``; macOS spawns a tiny pipe
-watchdog so unexpected parent death kills the browser process group.
+Windows spawns suspended, requires a ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` Job object before
+resuming the main thread (never ``CREATE_NO_WINDOW`` so the parent TUI console cannot be corrupted),
+and keeps the Job handle open until every member exits. Linux isolates the child in its own session
+with ``PR_SET_PDEATHSIG`` and ignores unreaped zombies when probing group liveness; macOS spawns a
+tiny pipe watchdog so unexpected parent death kills the browser process group.
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ import ctypes
 import logging
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import threading
@@ -26,55 +26,47 @@ from pathlib import Path
 from typing import Any, BinaryIO, Final, cast
 
 from ..protocol import BrowserError
+from ._win32 import (
+    terminate_windows as _terminate_windows,
+)
+from ._win32 import (
+    win_assign_to_job as _win_assign_to_job,
+)
+from ._win32 import (
+    win_close_handle as _win_close_handle,
+)
+from ._win32 import (
+    win_create_kill_job as _win_create_kill_job,
+)
+from ._win32 import (
+    win_job_alive as _win_job_alive,
+)
+from ._win32 import (
+    win_job_pids as _win_job_pids,
+)
+from ._win32 import (
+    win_pid_alive as _win_pid_alive,
+)
+from ._win32 import (
+    win_resume_main_thread as _win_resume_main_thread,
+)
+from ._win32 import (
+    windows_hidden_kwargs,
+    windows_system_exe,
+)
 
 logger = logging.getLogger(__name__)
 
 _CREATE_SUSPENDED: Final = 0x00000004
 _DETACHED_PROCESS: Final = 0x00000008
-_CREATE_NEW_CONSOLE: Final = 0x00000010
 _CREATE_NEW_PROCESS_GROUP: Final = 0x00000200
-_SYNCHRONIZE_ACCESS: Final = 0x00100000
-_ERROR_ACCESS_DENIED: Final = 5
-_WAIT_TIMEOUT: Final = 0x00000102
 _PR_SET_PDEATHSIG: Final = 1
 _SIGKILL: Final = 9
 _KILL_TIMEOUT: Final = 5.0
 _GRACEFUL_CLOSE_TIMEOUT: Final = 3.0
 
-# Win32 ABI constants: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes on 64-bit Windows (112 on 32-bit),
-# with LimitFlags (uint32) at offset 16. THREADENTRY32 is 28 bytes (dwSize @ 0, th32ThreadID @ 8, owner PID @ 12).
-_WIN_KILL_ON_CLOSE: Final = 0x2000
-_WIN_EXTENDED_LIMIT_CLASS: Final = 9
-_WIN_EXTENDED_LIMIT_BYTES: Final = 144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112
-_WIN_LIMIT_FLAGS_OFFSET: Final = 16
-_WIN_THREAD_ENTRY_BYTES: Final = 28
-_WIN_INVALID_HANDLE: Final = ctypes.c_void_p(-1).value
-_WIN_RESUME_FAILED: Final = 0xFFFFFFFF
-
-_WIN_KERNEL32_SPECS: Final[tuple[tuple[str, list[Any], Any], ...]] = (
-    ("OpenProcess", [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p),
-    ("WaitForSingleObject", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32),
-    ("CreateJobObjectW", [ctypes.c_void_p, ctypes.c_wchar_p], ctypes.c_void_p),
-    ("SetInformationJobObject", [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
-    ("AssignProcessToJobObject", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
-    ("TerminateJobObject", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
-    ("TerminateProcess", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
-    ("CloseHandle", [ctypes.c_void_p], ctypes.c_int),
-    ("CreateToolhelp32Snapshot", [ctypes.c_uint32, ctypes.c_uint32], ctypes.c_void_p),
-    ("Thread32First", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
-    ("Thread32Next", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
-    ("OpenThread", [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p),
-    ("ResumeThread", [ctypes.c_void_p], ctypes.c_uint32),
-)
-
 _LINUX_PRCTL: Any | None = None
 _LINUX_PRCTL_PROBED = False
-
-
-def windows_system_exe(*parts: str) -> str:
-    """Return an absolute executable path under ``%SystemRoot%`` to avoid Windows CWD hijacking."""
-    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
-    return str(Path(system_root).joinpath(*parts))
 
 
 def which_trusted(name: str) -> str | None:
@@ -92,38 +84,12 @@ def which_trusted(name: str) -> str | None:
     return None
 
 
-def windows_hidden_kwargs() -> dict[str, Any]:
-    """Subprocess kwargs that hide a child window on Windows without sharing the parent console."""
-    if sys.platform != "win32":
-        return {}
-    info = subprocess.STARTUPINFO()
-    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    info.wShowWindow = subprocess.SW_HIDE
-    return {"startupinfo": info, "creationflags": _CREATE_NEW_CONSOLE}
-
-
-def _kernel32() -> Any:
-    dll = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
-    for fn_name, argtypes, restype in _WIN_KERNEL32_SPECS:
-        fn = getattr(dll, fn_name)
-        fn.argtypes = argtypes
-        fn.restype = restype
-    return dll
-
-
 def pid_alive(pid: int) -> bool:
     """Whether *pid* currently refers to a live OS process without spawning anything."""
     if pid <= 0:
         return False
     if sys.platform == "win32":
-        dll = _kernel32()
-        handle = dll.OpenProcess(_SYNCHRONIZE_ACCESS, False, pid)
-        if not handle:
-            return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
-        try:
-            return int(dll.WaitForSingleObject(handle, 0)) == _WAIT_TIMEOUT
-        finally:
-            dll.CloseHandle(handle)
+        return _win_pid_alive(pid)
     try:
         os.kill(pid, 0)
     except PermissionError:
@@ -133,96 +99,70 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def _win_create_kill_job() -> int | None:
-    dll = _kernel32()
-    job_handle = dll.CreateJobObjectW(None, None)
-    if not job_handle:
-        return None
-    buf = ctypes.create_string_buffer(_WIN_EXTENDED_LIMIT_BYTES)
-    struct.pack_into("<I", buf, _WIN_LIMIT_FLAGS_OFFSET, _WIN_KILL_ON_CLOSE)
-    if not dll.SetInformationJobObject(job_handle, _WIN_EXTENDED_LIMIT_CLASS, buf, len(buf)):
-        dll.CloseHandle(job_handle)
-        return None
-    return int(job_handle)
+def _linux_proc_group_has_live_member(pgid: int, proc_root: Path = Path("/proc")) -> bool | None:
+    """Inspect ``/proc/<pid>/stat`` to distinguish running members of *pgid* from unreaped zombies.
 
-
-def _win_assign_to_job(job: int, pid: int) -> bool:
-    dll = _kernel32()
-    proc_handle = dll.OpenProcess(0x0100 | 0x0001, False, pid)
-    if not proc_handle:
-        return False
+    Returns ``True`` if at least one non-zombie (state not in ``Z``/``X``/``x``) member belongs to
+    *pgid*, ``False`` if ``/proc`` was scanned and only zombies/no members remain, or ``None`` when
+    ``/proc`` is unavailable.
+    """
     try:
-        return bool(dll.AssignProcessToJobObject(job, proc_handle))
-    finally:
-        dll.CloseHandle(proc_handle)
-
-
-def _win_resume_main_thread(pid: int) -> bool:
-    """Locate the suspended main thread owned by *pid* via Toolhelp32 and resume it."""
-    dll = _kernel32()
-    snap = dll.CreateToolhelp32Snapshot(0x00000004, 0)
-    if not snap or int(snap) in (_WIN_INVALID_HANDLE, -1):
-        return False
-    try:
-        entry = ctypes.create_string_buffer(_WIN_THREAD_ENTRY_BYTES)
-        struct.pack_into("<I", entry, 0, _WIN_THREAD_ENTRY_BYTES)
-        has_entry = bool(dll.Thread32First(snap, entry))
-        while has_entry:
-            tid, owner_pid = struct.unpack_from("<II", entry, 8)
-            if owner_pid == pid:
-                thread = dll.OpenThread(0x0002, False, tid)
-                if thread:
-                    try:
-                        prev = int(dll.ResumeThread(thread))
-                        # Suspend count 0 means a non-suspended thread (e.g. injected EDR/AV); keep scanning.
-                        if prev != _WIN_RESUME_FAILED and prev >= 1:
-                            return True
-                    finally:
-                        dll.CloseHandle(thread)
-            has_entry = bool(dll.Thread32Next(snap, entry))
-    finally:
-        dll.CloseHandle(snap)
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        fields = raw[rparen + 1 :].split()
+        if len(fields) < 3:
+            continue
+        state = fields[0]
+        try:
+            member_pgid = int(fields[2])
+        except ValueError:
+            continue
+        if member_pgid == pgid and state not in {"Z", "X", "x"}:
+            return True
     return False
 
 
-def _win_close_handle(handle: int) -> None:
-    _kernel32().CloseHandle(handle)
-
-
-def _terminate_windows(pid: int, job: int | None) -> None:
-    """Kill the tree via Job object, else ``taskkill /F /T`` with ``TerminateProcess`` fallback."""
-    dll = _kernel32()
-    if job is not None and dll.TerminateJobObject(job, 1):
-        return
+def _posix_group_alive(pid: int) -> bool:
+    if sys.platform == "win32" or pid <= 0:
+        return False
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:
+        return False
     try:
-        result = subprocess.run(
-            [windows_system_exe("System32", "taskkill.exe"), "/F", "/T", "/PID", str(int(pid))],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False,
-            **windows_hidden_kwargs(),
-        )
-        if result.returncode == 0:
-            return
-    except OSError, subprocess.SubprocessError:
-        pass
-    handle = dll.OpenProcess(0x0001, False, pid)
-    if handle:
-        try:
-            dll.TerminateProcess(handle, 1)
-        finally:
-            dll.CloseHandle(handle)
+        killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    if sys.platform.startswith("linux"):
+        live = _linux_proc_group_has_live_member(pid)
+        if live is not None:
+            return live
+    return True
 
 
 def _posix_kill_group(pid: int) -> None:
     posix_os = cast(Any, os)
-    try:
-        posix_os.killpg(posix_os.getpgid(pid), _SIGKILL)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.kill(pid, _SIGKILL)
+    pgid = pid
+    with contextlib.suppress(OSError):
+        pgid = int(posix_os.getpgid(pid))
+    with contextlib.suppress(OSError):
+        posix_os.killpg(pgid, _SIGKILL)
+    with contextlib.suppress(OSError):
+        os.kill(pid, _SIGKILL)
 
 
 def _get_linux_prctl() -> Any | None:
@@ -294,8 +234,9 @@ def _wait_popen_bounded(popen: subprocess.Popen[Any], timeout: float) -> bool:
 class ChildProcess:
     """Ownership wrapper around one owned browser ``Popen``.
 
-    Distinguishes termination requests from confirmed process exit: ``alive`` always reflects the
-    real OS process state, and handles are released only once exit is confirmed.
+    Distinguishes termination requests from confirmed process-tree exit: ``alive`` reflects real OS
+    tree state (Win32 Job members or live POSIX group members), and handles are released only once
+    exit is confirmed.
     """
 
     pid: int
@@ -305,16 +246,35 @@ class ChildProcess:
     _exited: bool = field(default=False, compare=False, repr=False)
     _watchdog_fd: int | None = field(default=None, compare=False, repr=False)
     _watchdog_proc: subprocess.Popen[Any] | None = field(default=None, compare=False, repr=False)
+    _win_pids: set[int] = field(default_factory=set, compare=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
+
+    def _refresh_win_pids(self) -> bool:
+        job = self._take_job()
+        pids = _win_job_pids(job)
+        with self._lock:
+            self._win_pids.update(p for p in pids if p > 0)
+            tracked = list(self._win_pids)
+        still_alive = {p for p in tracked if pid_alive(p)}
+        with self._lock:
+            self._win_pids.intersection_update(still_alive)
+        return bool(still_alive) or _win_job_alive(job)
+
+    def _tree_alive(self) -> bool:
+        if sys.platform == "win32":
+            # Snapshot Job member PIDs even while root runs so post-TerminateJobObject rundown is tracked.
+            job_alive = self._refresh_win_pids()
+            return self._popen.poll() is None or job_alive
+        return self._popen.poll() is None or _posix_group_alive(self.pid)
 
     @property
     def alive(self) -> bool:
         if self._exited:
             return False
-        if self._popen.poll() is not None:
-            self._mark_exited()
-            return False
-        return True
+        if self._tree_alive():
+            return True
+        self._mark_exited()
+        return False
 
     def _mark_exited(self) -> None:
         with self._lock:
@@ -351,33 +311,53 @@ class ChildProcess:
                 proc.wait(timeout=0.5)
 
     async def wait_for_exit(self, *, timeout: float = _GRACEFUL_CLOSE_TIMEOUT) -> bool:
-        """Wait up to *timeout* seconds for the browser to exit; returns True only on confirmed exit."""
+        """Wait up to *timeout* seconds for the browser process tree to exit; True only on confirmed exit."""
         if not self.alive:
             return True
-        if timeout > 0:
+        deadline = time.monotonic() + max(0.0, timeout)
+        if timeout > 0 and self._popen.poll() is None:
             try:
                 await asyncio.to_thread(_wait_popen_bounded, self._popen, timeout)
             except RuntimeError:
                 _wait_popen_bounded(self._popen, min(timeout, 0.5))
+        while self.alive and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
         return not self.alive
+
+    def _wait_tree_bounded(self, timeout: float) -> bool:
+        if not self._tree_alive():
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            if not self._tree_alive():
+                return True
+            time.sleep(0.03)
+        return not self._tree_alive()
+
+    def _kill_once(self) -> None:
+        if sys.platform == "win32":
+            self._refresh_win_pids()
+            _terminate_windows(self.pid, self._take_job())
+        else:
+            _posix_kill_group(self.pid)
 
     def terminate_tree_sync(self, *, timeout: float = _KILL_TIMEOUT) -> None:
         """Synchronously force-kill the browser process tree; repeatable until exit is confirmed."""
         if not self.alive:
             return
         try:
-            if sys.platform == "win32":
-                _terminate_windows(self.pid, self._take_job())
-            else:
-                _posix_kill_group(self.pid)
+            self._kill_once()
             if not _wait_popen_bounded(self._popen, timeout):
                 with contextlib.suppress(OSError):
                     self._popen.kill()
                 _wait_popen_bounded(self._popen, 0.5)
+            if not self._wait_tree_bounded(min(timeout, 1.0)):
+                self._kill_once()
+                self._wait_tree_bounded(0.5)
         except Exception:
             logger.exception("Failed to terminate browser process tree (pid=%d)", self.pid)
         finally:
-            if self._popen.poll() is not None:
+            if not self._tree_alive():
                 self._mark_exited()
 
     async def terminate_tree(self, *, timeout: float = _KILL_TIMEOUT) -> None:
@@ -385,21 +365,21 @@ class ChildProcess:
         if not self.alive:
             return
         try:
-            if sys.platform == "win32":
-                await asyncio.to_thread(_terminate_windows, self.pid, self._take_job())
-            else:
-                _posix_kill_group(self.pid)
+            await asyncio.to_thread(self._kill_once)
             if not await asyncio.to_thread(_wait_popen_bounded, self._popen, timeout):
                 with contextlib.suppress(OSError):
                     self._popen.kill()
                 await asyncio.to_thread(_wait_popen_bounded, self._popen, 0.5)
+            if not await asyncio.to_thread(self._wait_tree_bounded, min(timeout, 1.0)):
+                await asyncio.to_thread(self._kill_once)
+                await asyncio.to_thread(self._wait_tree_bounded, 0.5)
         except RuntimeError:
             self.terminate_tree_sync(timeout=min(timeout, 1.5))
             return
         except Exception:
             logger.exception("Failed to terminate browser process tree (pid=%d)", self.pid)
         finally:
-            if self._popen.poll() is not None:
+            if not self._tree_alive():
                 self._mark_exited()
 
 
@@ -424,10 +404,10 @@ def _spawn_windows(argv: list[str], log_file: BinaryIO, *, headless: bool) -> Ch
     job: int | None = None
     try:
         job = _win_create_kill_job()
-        if job is not None and not _win_assign_to_job(job, popen.pid):
-            logger.warning("Could not assign browser pid=%d to Job object; falling back to taskkill", popen.pid)
-            _win_close_handle(job)
-            job = None
+        if job is None:
+            raise BrowserError("unavailable", f"Failed to create Windows Job object for browser (pid={popen.pid}).")
+        if not _win_assign_to_job(job, popen.pid):
+            raise BrowserError("unavailable", f"Failed to assign browser (pid={popen.pid}) to Windows Job object.")
         if not _win_resume_main_thread(popen.pid):
             raise BrowserError("unavailable", f"Failed to resume suspended browser main thread (pid={popen.pid}).")
         return ChildProcess(pid=popen.pid, start_time=time.time(), _popen=popen, _job=job)
@@ -436,6 +416,7 @@ def _spawn_windows(argv: list[str], log_file: BinaryIO, *, headless: bool) -> Ch
             _terminate_windows(popen.pid, job)
         with contextlib.suppress(OSError):
             popen.kill()
+        _wait_popen_bounded(popen, 2.0)
         if job is not None:
             with contextlib.suppress(Exception):
                 _win_close_handle(job)
@@ -481,3 +462,13 @@ def spawn_browser(argv: list[str], *, log_path: Path, headless: bool = True) -> 
             return _spawn_posix(argv, log_file)
     except OSError as exc:
         raise BrowserError("unavailable", f"Failed to launch browser executable ({argv[0]}): {exc}") from exc
+
+
+__all__ = [
+    "ChildProcess",
+    "pid_alive",
+    "spawn_browser",
+    "which_trusted",
+    "windows_hidden_kwargs",
+    "windows_system_exe",
+]

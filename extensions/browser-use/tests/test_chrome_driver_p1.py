@@ -8,6 +8,7 @@ import asyncio
 import http.server
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Generator
@@ -17,7 +18,8 @@ from typing import Any
 
 import pytest
 
-from icode_browser_use.cdp import ChildProcess, LaunchResult, discover_chrome
+from icode_browser_use.cdp import ChildProcess, LaunchResult, discover_chrome, pid_alive
+from icode_browser_use.cdp.process import _linux_proc_group_has_live_member, spawn_browser
 from icode_browser_use.driver import ChromeDriver
 from icode_browser_use.driver.security import check_url_and_dns
 from icode_browser_use.policy import BrowserConfig, Owner
@@ -107,6 +109,7 @@ async def test_p1_exit_confirmation_retains_quota_when_process_refuses_to_die(
 ) -> None:
     monkeypatch.setattr("icode_browser_use.cdp.process._terminate_windows", lambda _pid, _job: None)
     monkeypatch.setattr("icode_browser_use.cdp.process._posix_kill_group", lambda _pid: None)
+    monkeypatch.setattr("icode_browser_use.cdp.process._posix_group_alive", lambda _pid: False)
 
     popen = _RefusesExitPopen()
     child = ChildProcess(pid=popen.pid, start_time=time.time(), _popen=popen)  # type: ignore[arg-type]
@@ -146,6 +149,158 @@ async def test_p1_exit_confirmation_retains_quota_when_process_refuses_to_die(
     assert not driver.is_open
     assert not profile.exists()
     assert len(reg._quota) == 0
+
+
+async def test_p1_startup_timeout_retains_quota_and_posix_group_descendants_block_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("icode_browser_use.cdp.process.sys.platform", "linux")
+    monkeypatch.setattr("icode_browser_use.cdp.process._terminate_windows", lambda _pid, _job: None)
+    monkeypatch.setattr("icode_browser_use.cdp.process._posix_kill_group", lambda _pid: None)
+    group_alive = False
+    monkeypatch.setattr("icode_browser_use.cdp.process._posix_group_alive", lambda _pid: group_alive)
+
+    popen = _RefusesExitPopen()
+    child = ChildProcess(pid=popen.pid, start_time=time.time(), _popen=popen)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("icode_browser_use.cdp.launcher.discover_chrome", lambda _exe="": "chrome-double")
+    monkeypatch.setattr("icode_browser_use.cdp.launcher.spawn_browser", lambda *_a, **_kw: child)
+
+    owner = Owner(("p1-start-hold", "session", ""), "session", 0.0)
+    cfg = BrowserConfig(max_instances=1, session_idle_seconds=0.0, start_timeout=0.15, close_timeout=0.15)
+    reg = BrowserRegistry(config=cfg)
+
+    with pytest.raises(BrowserError) as exc_info:
+        await reg.run(owner, lambda _d: asyncio.sleep(0), lazy_start=True)
+    assert exc_info.value.code == "timeout"
+    await asyncio.sleep(0.25)
+    assert child.alive
+    assert len(reg._quota) == 1, "Registry must retain quota while spawned process refuses to exit after start failure"
+
+    # Even if root process exits, live POSIX process-group descendants keep child.alive True.
+    group_alive = True
+    popen.allow_exit = True
+    assert child.alive
+    with pytest.raises(BrowserError):
+        await reg.close(owner.key)
+    assert len(reg._quota) == 1
+
+    # Once descendants also exit, close confirms exit and returns quota.
+    group_alive = False
+    assert await reg.close(owner.key) is True
+    assert not child.alive
+    assert len(reg._quota) == 0
+
+
+async def test_p1_outer_cancel_settles_unsent_cdp_command_in_send_dialog_interruptible() -> None:
+    from icode_browser_use.driver.tabs import TabState
+
+    owner = Owner(("p1-cancel", "session", ""), "session", 0.0)
+    driver = ChromeDriver(owner, BrowserConfig(session_idle_seconds=0.0))
+    write_gate = asyncio.Event()
+    dispatched: list[str] = []
+
+    class _GatedCDP(_FakeCDP):
+        async def send(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 5.0,
+        ) -> dict[str, Any]:
+            await write_gate.wait()
+            dispatched.append(method)
+            return {}
+
+    driver._cdp = _GatedCDP()  # type: ignore[assignment]
+    tab = TabState(tab_id="t1", target_id="target-1", session_id="sid-1")
+
+    op_task = asyncio.create_task(
+        driver.send_dialog_interruptible(tab, "Input.dispatchMouseEvent", {"type": "mousePressed", "x": 10, "y": 10})
+    )
+    await asyncio.sleep(0.02)
+    op_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await op_task
+
+    # Releasing the write gate after outer cancellation must NOT dispatch the cancelled command.
+    write_gate.set()
+    await asyncio.sleep(0.02)
+    assert dispatched == []
+
+
+def test_p1_linux_proc_group_ignores_zombies_and_detects_live_members(tmp_path: Path) -> None:
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+
+    def _add_proc(pid: int, comm: str, state: str, pgid: int) -> None:
+        d = proc_root / str(pid)
+        d.mkdir()
+        (d / "stat").write_text(f"{pid} ({comm}) {state} 1 {pgid} {pgid} 0 -1 0\n", encoding="utf-8")
+
+    # Zombie-only group (including spaces/parens in comm) + live process in unrelated group => False.
+    _add_proc(2001, "chrome (gpu)", "Z", 4200)
+    _add_proc(2002, "crashpad", "X", 4200)
+    _add_proc(3001, "other", "S", 9999)
+    assert _linux_proc_group_has_live_member(4200, proc_root=proc_root) is False
+
+    # Adding one live sleeping member in pgid 4200 flips it to True.
+    _add_proc(2003, "chrome renderer", "S", 4200)
+    assert _linux_proc_group_has_live_member(4200, proc_root=proc_root) is True
+
+    # Missing /proc returns None so caller falls back safely.
+    assert _linux_proc_group_has_live_member(4200, proc_root=tmp_path / "missing") is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows JobObject lifecycle test")
+def test_p1_windows_job_fail_closed_and_tracks_surviving_descendant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Fail-closed when Job creation fails: spawn_browser must raise and never leave the child running.
+    spawned_pids: list[int] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        proc = real_popen(*args, **kwargs)
+        spawned_pids.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr("icode_browser_use.cdp.process.subprocess.Popen", _tracking_popen)
+    monkeypatch.setattr("icode_browser_use.cdp.process._win_create_kill_job", lambda: None)
+    with pytest.raises(BrowserError) as exc_info:
+        spawn_browser([sys.executable, "-c", "import time; time.sleep(30)"], log_path=tmp_path / "fail.log")
+    assert exc_info.value.code == "unavailable"
+    assert spawned_pids and not pid_alive(spawned_pids[-1])
+
+    # 2. Normal Job path: parent spawns a descendant and exits; ChildProcess.alive stays True until tree killed.
+    monkeypatch.undo()
+    child_pid_file = tmp_path / "descendant.pid"
+    parent_script = (
+        "import pathlib, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL); "
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(p.pid), encoding='utf-8')"
+    )
+    child = spawn_browser([sys.executable, "-c", parent_script], log_path=tmp_path / "tree.log")
+    descendant_pid = 0
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not child_pid_file.exists():
+            time.sleep(0.03)
+        assert child_pid_file.exists(), "parent did not write descendant pid"
+        descendant_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Wait for root parent process to exit while descendant stays alive inside the Job.
+        while time.monotonic() < deadline and child._popen.poll() is None:
+            time.sleep(0.03)
+        assert child._popen.poll() is not None
+        assert pid_alive(descendant_pid)
+        assert child.alive, "ChildProcess.alive must stay True while Job descendant is still running"
+
+        child.terminate_tree_sync(timeout=3.0)
+        assert not child.alive
+        assert not pid_alive(descendant_pid)
+    finally:
+        child.terminate_tree_sync(timeout=2.0)
 
 
 # --- P1-2: Fail-closed network guard ----------------------------------------------------------------------
@@ -216,6 +371,34 @@ async def test_p1_isolated_world_scoped_refs_and_occlusion_on_real_chrome() -> N
               onclick="document.getElementById('occ-out').textContent='COVER'">Cover Button</button>
             <div id="occ-out">NONE</div>
         </body></html>""",
+        "/hover-trap": """<!doctype html><html><body style="margin:0">
+            <button id="target-btn" style="position:fixed;left:40px;top:40px;width:160px;height:50px"
+              onmousemove="document.getElementById('trap-btn').style.display='block'"
+              onclick="document.getElementById('trap-out').textContent='TARGET'">Target Button</button>
+            <button id="trap-btn" style="display:none;position:fixed;left:40px;top:40px;width:160px;height:50px;z-index:20"
+              onclick="document.getElementById('trap-out').textContent='TRAP'">Trap Overlay</button>
+            <div id="trap-out">IDLE</div>
+        </body></html>""",
+        "/fill-dialog": """<!doctype html><html><body>
+            <input id="d-in" oninput="if(confirm('Apply input?')){document.getElementById('d-out').textContent=this.value}">
+            <div id="d-out">EMPTY</div>
+        </body></html>""",
+        "/hover-choice": """<!doctype html><html><body style="margin:0">
+            <button id="btn-b" style="position:fixed;left:40px;top:40px;width:120px;height:40px"
+              onclick="document.getElementById('choice-out').textContent='CLICKED_B'">Button B</button>
+            <button id="btn-a" class="choice" style="position:fixed;left:40px;top:110px;width:120px;height:40px"
+              onmousemove="document.getElementById('btn-b').classList.add('choice')"
+              onclick="document.getElementById('choice-out').textContent='CLICKED_A'">Button A</button>
+            <div id="choice-out">NONE</div>
+        </body></html>""",
+        "/hover-vanish": """<!doctype html><html><body style="margin:0">
+            <button id="v-b" style="position:fixed;left:40px;top:40px;width:120px;height:40px"
+              onclick="document.getElementById('v-out').textContent='CLICKED_B'">Button B</button>
+            <button id="v-a" class="choice" style="position:fixed;left:40px;top:110px;width:120px;height:40px"
+              onmousemove="document.getElementById('v-b').classList.add('choice');this.remove()"
+              onclick="document.getElementById('v-out').textContent='CLICKED_A'">Button A</button>
+            <div id="v-out">NONE</div>
+        </body></html>""",
     }
     with _local_pages(pages) as origin:
         owner = Owner(("p1-real", "session", ""), "session", 0.0)
@@ -245,5 +428,52 @@ async def test_p1_isolated_world_scoped_refs_and_occlusion_on_real_chrome() -> N
             assert occ.steps[0].status == "error" and "occluded" in occ.steps[0].detail.lower()
             txt_occ = await driver.read(ReadRequest(mode="text"))
             assert "NONE" in txt_occ.text and "COVER" not in txt_occ.text
+
+            # Hover-triggered occlusion: overlay shown on mouseMoved must be rejected before mousePressed.
+            await driver.goto(url=f"{origin}/hover-trap")
+            trap = await driver.act([NormalizedStep("click", selector="#target-btn")])
+            assert trap.stop_reason == "step_failed"
+            assert trap.steps[0].status == "error" and "occluded" in trap.steps[0].detail.lower()
+            txt_trap = await driver.read(ReadRequest(mode="text"))
+            assert "IDLE" in txt_trap.text and "TRAP" not in txt_trap.text
+
+            # Fill triggering oninput confirm() must stop immediately with dialog_opened instead of 10s timeout.
+            await driver.goto(url=f"{origin}/fill-dialog")
+            t0 = time.monotonic()
+            fill_out = await driver.act([NormalizedStep("fill", selector="#d-in", value="CONFIRMED_VAL")])
+            assert time.monotonic() - t0 < 4.0
+            assert fill_out.stop_reason == "dialog_opened"
+            assert fill_out.state.dialog is not None
+            await driver.dialog(accept=True)
+            txt_dlg = await driver.read(ReadRequest(mode="text"))
+            assert "CONFIRMED_VAL" in txt_dlg.text
+
+            # Selector-bound hover re-check: Button B matching .choice earlier on hover must NOT hijack click from A.
+            await driver.goto(url=f"{origin}/hover-choice")
+            choice_out = await driver.act([NormalizedStep("click", selector=".choice")])
+            assert choice_out.stop_reason == ""
+            txt_choice = await driver.read(ReadRequest(mode="text"))
+            assert "CLICKED_A" in txt_choice.text and "CLICKED_B" not in txt_choice.text
+
+            # If hover removes original node A while B starts matching .choice, click must fail instead of clicking B.
+            await driver.goto(url=f"{origin}/hover-vanish")
+            vanish_out = await driver.act([NormalizedStep("click", selector=".choice")])
+            assert vanish_out.stop_reason == "step_failed"
+            assert vanish_out.steps[0].status == "error"
+            txt_vanish = await driver.read(ReadRequest(mode="text"))
+            assert "NONE" in txt_vanish.text and "CLICKED_B" not in txt_vanish.text
         finally:
             await driver.close()
+
+        # Cross-instance ref isolation: ref from closed driver A must fail with stale_ref on newly opened driver B.
+        driver_b = ChromeDriver(owner, cfg)
+        await driver_b.start()
+        try:
+            await driver_b.goto(url=f"{origin}/tab-b")
+            stale_cross = await driver_b.act([NormalizedStep("click", ref=real_ref)])
+            assert stale_cross.stop_reason == "step_failed"
+            assert stale_cross.steps[0].status == "error" and "stale" in stale_cross.steps[0].detail.lower()
+            txt_b2 = await driver_b.read(ReadRequest(mode="text"))
+            assert "B_IDLE" in txt_b2.text and "B_CLICKED" not in txt_b2.text
+        finally:
+            await driver_b.close()

@@ -177,10 +177,35 @@
     };
   }
 
+  const boundTargets = new Map();
+  let nextTargetToken = 1;
+
   function inspectSelector(selector) {
     const el = findFirst(selector);
     if (!el) return { found: false };
     return inspectElement(el);
+  }
+
+  function bindSelector(selector) {
+    const el = findFirst(selector);
+    if (!el) return { found: false };
+    const info = inspectElement(el);
+    if (!info.found) return info;
+    const token = "t" + String(nextTargetToken++);
+    boundTargets.set(token, el);
+    info.token = token;
+    return info;
+  }
+
+  function reinspectBound(token) {
+    const el = boundTargets.get(String(token || ""));
+    if (!el || !el.isConnected) return { found: false };
+    return inspectElement(el);
+  }
+
+  function releaseBound(token) {
+    boundTargets.delete(String(token || ""));
+    return true;
   }
 
   function fillElement(el, value, clear) {
@@ -373,6 +398,9 @@
   globalThis.__icodeBrowserV2 = {
     inspectElement,
     inspectSelector,
+    bindSelector,
+    reinspectBound,
+    releaseBound,
     fillElement,
     fillSelector,
     selectElement,

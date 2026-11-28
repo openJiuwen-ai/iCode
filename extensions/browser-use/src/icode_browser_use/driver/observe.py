@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import itertools
 import struct
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -59,14 +60,17 @@ _LANDMARK_ROLES: dict[str, str] = {
 }
 
 
+_REF_COUNTER = itertools.count(1)
+
+
 class RefTable:
     """Instance-wide opaque ``eN`` table scoped by ``(tab_id, doc_epoch, backend_node_id)``.
 
-    Monotonic numbering guarantees a ref minted on one tab or document can never resolve on another.
+    Process-monotonic numbering guarantees a ref minted on one instance, tab, or document can never
+    resolve on another.
     """
 
     def __init__(self) -> None:
-        self._next_id = 1
         self._key_to_ref: dict[tuple[str, int, int], str] = {}
         self._ref_to_key: dict[str, tuple[str, int, int]] = {}
 
@@ -75,8 +79,7 @@ class RefTable:
         existing = self._key_to_ref.get(key)
         if existing is not None:
             return existing
-        ref = f"e{self._next_id}"
-        self._next_id += 1
+        ref = f"e{next(_REF_COUNTER)}"
         self._key_to_ref[key] = ref
         self._ref_to_key[ref] = key
         return ref

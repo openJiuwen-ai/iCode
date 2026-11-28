@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
@@ -74,17 +75,40 @@ class PipelineHost(Protocol):
     def end_popup_tracking(self) -> None: ...
 
 
-async def dispatch_click(host: PipelineHost, tab: PipelineTab, x: float, y: float) -> None:
-    for kind, count in (("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)):
+async def dispatch_press_and_release(host: PipelineHost, tab: PipelineTab, x: float, y: float) -> None:
+    for kind in ("mousePressed", "mouseReleased"):
         if tab.dialog is not None:
             return
-        params: dict[str, Any] = {"type": kind, "x": x, "y": y}
-        if count:
-            params["button"] = "left"
-            params["clickCount"] = count
+        params: dict[str, Any] = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
         await host.send_dialog_interruptible(tab, "Input.dispatchMouseEvent", params, timeout=5.0)
         if tab.dialog is not None:
             return
+
+
+async def dispatch_click(host: PipelineHost, tab: PipelineTab, x: float, y: float) -> None:
+    if tab.dialog is not None:
+        return
+    await host.send_dialog_interruptible(
+        tab, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=5.0
+    )
+    if tab.dialog is not None:
+        return
+    await dispatch_press_and_release(host, tab, x, y)
+
+
+def _verify_target_info(step: NormalizedStep, info: Any) -> tuple[float, float]:
+    target = step.ref or step.selector
+    if not isinstance(info, dict) or not info.get("found"):
+        code = "stale_ref" if step.ref else "not_found"
+        raise BrowserError(code, f"Target {target!r} was not found.")
+    if not info.get("visible"):
+        raise BrowserError("not_found", f"Target {target!r} is not visible.")
+    if info.get("disabled"):
+        raise BrowserError("bad_request", f"Target {target!r} is disabled.")
+    if step.op == "click" and info.get("occluded"):
+        blocker = str(info.get("occludedBy") or "another element")
+        raise BrowserError("occluded", f"Target {target!r} is occluded by {blocker}.")
+    return float(info["x"]), float(info["y"])
 
 
 async def _press_key(host: PipelineHost, tab: PipelineTab, raw_key: str) -> None:
@@ -127,35 +151,46 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
         await dispatch_click(host, tab, x, y)
         return
     if step.op in {"click", "hover"}:
-        info = (
-            await host.call_on_ref(tab, step.ref, "inspectElement")
-            if step.ref
-            else await host.call_runtime(tab, "inspectSelector", step.selector)
-        )
-        if not isinstance(info, dict) or not info.get("found"):
-            code = "stale_ref" if step.ref else "not_found"
-            raise BrowserError(code, f"Target {step.ref or step.selector!r} was not found.")
-        if not info.get("visible"):
-            raise BrowserError("not_found", f"Target {step.ref or step.selector!r} is not visible.")
-        if info.get("disabled"):
-            raise BrowserError("bad_request", f"Target {step.ref or step.selector!r} is disabled.")
-        if step.op == "click" and info.get("occluded"):
-            blocker = str(info.get("occludedBy") or "another element")
-            raise BrowserError("occluded", f"Target {step.ref or step.selector!r} is occluded by {blocker}.")
-        x, y = float(info["x"]), float(info["y"])
-        if step.op == "hover":
+        bound_token = ""
+        try:
+            if step.ref:
+                info = await host.call_on_ref(tab, step.ref, "inspectElement")
+            elif step.op == "click":
+                info = await host.call_runtime(tab, "bindSelector", step.selector)
+                if isinstance(info, dict) and info.get("token"):
+                    bound_token = str(info["token"])
+            else:
+                info = await host.call_runtime(tab, "inspectSelector", step.selector)
+            if tab.dialog is not None:
+                return
+            x, y = _verify_target_info(step, info)
             await host.send_dialog_interruptible(
-                tab, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}
+                tab, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=5.0
             )
-        else:
-            await dispatch_click(host, tab, x, y)
-        return
+            if step.op == "hover" or tab.dialog is not None:
+                return
+            post_info = (
+                await host.call_on_ref(tab, step.ref, "inspectElement")
+                if step.ref
+                else await host.call_runtime(tab, "reinspectBound", bound_token)
+            )
+            if tab.dialog is not None:
+                return
+            px, py = _verify_target_info(step, post_info)
+            await dispatch_press_and_release(host, tab, px, py)
+            return
+        finally:
+            if bound_token and tab.dialog is None and host.is_open:
+                with contextlib.suppress(BrowserError):
+                    await host.call_runtime(tab, "releaseBound", bound_token, timeout=2.0)
     if step.op == "fill":
         res = (
             await host.call_on_ref(tab, step.ref, "fillElement", step.value, step.clear)
             if step.ref
             else await host.call_runtime(tab, "fillSelector", step.selector, step.value, step.clear)
         )
+        if tab.dialog is not None:
+            return
         if not isinstance(res, dict) or not res.get("ok"):
             err = str((res or {}).get("error") or "not_found")
             code = "bad_request" if err == "bad_request" else ("stale_ref" if step.ref else "not_found")
@@ -167,6 +202,8 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
             if step.ref
             else await host.call_runtime(tab, "selectSelector", step.selector, step.value)
         )
+        if tab.dialog is not None:
+            return
         if not isinstance(res, dict) or not res.get("ok"):
             raise BrowserError("not_found", str((res or {}).get("message") or "select failed."))
         return

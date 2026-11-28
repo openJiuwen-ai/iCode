@@ -32,14 +32,9 @@ from ..protocol import (
 from .observe import RefTable, capture_page_state, capture_screenshot, query_dom_outcome, read_text_outcome
 from .pipeline import execute_batch
 from .security import check_url_and_dns
-from .tabs import TabState, call_on_ref, call_runtime
+from .tabs import TabState, await_dialog_interruptible, call_on_ref, call_runtime
 
 logger = logging.getLogger(__name__)
-
-
-def _consume_exception(task: asyncio.Future[Any]) -> None:
-    if not task.cancelled():
-        task.exception()
 
 
 class ChromeDriver:
@@ -105,7 +100,8 @@ class ChromeDriver:
             return PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=tab.dialog)
         return self._last_state
 
-    # --- lifecycle ----------------------------------------------------------------------------------------
+    def _bind_launch(self, launch: LaunchResult) -> None:
+        self._launch = launch
 
     async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
         self._on_disconnect = on_disconnect
@@ -114,16 +110,16 @@ class ChromeDriver:
         try:
             if self._closing:
                 raise BrowserError("unavailable", "Browser closed before startup completed.")
-            launch = await launch_chrome(
+            self._launch = await launch_chrome(
                 executable=self._config.executable,
                 headless=self._config.headless,
                 ready_timeout=ready_timeout,
+                on_spawn=self._bind_launch,
             )
-            self._launch = launch
             if self._closing:
                 raise BrowserError("unavailable", "Browser closed during startup.")
             cdp = await CDPClient.connect(
-                launch.browser_ws,
+                self._launch.browser_ws,
                 open_timeout=min(10.0, ready_timeout),
                 on_disconnect=self._handle_cdp_disconnect,
             )
@@ -401,21 +397,10 @@ class ChromeDriver:
         self, tab: TabState, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0
     ) -> dict[str, Any] | None:
         """Race a CDP input command against ``Page.javascriptDialogOpening`` so JS dialogs never stall."""
-        if tab.dialog is not None:
-            return None
         cdp = self.require_cdp()
-        cmd_task = asyncio.create_task(cdp.send(method, params, session_id=tab.session_id, timeout=timeout))
-        cmd_task.add_done_callback(_consume_exception)
-        dlg_task = asyncio.create_task(tab.dialog_event.wait())
-        try:
-            done, _ = await asyncio.wait({cmd_task, dlg_task}, return_when=asyncio.FIRST_COMPLETED)
-            if cmd_task in done:
-                return cmd_task.result()
-            cmd_task.cancel()
-            return None
-        finally:
-            if not dlg_task.done():
-                dlg_task.cancel()
+        return await await_dialog_interruptible(
+            tab, cdp.send(method, params, session_id=tab.session_id, timeout=timeout)
+        )
 
     async def call_runtime(self, tab: TabState, fn: str, *args: Any, timeout: float = 10.0) -> Any:
         return await call_runtime(self.require_cdp(), tab, fn, *args, timeout=timeout)

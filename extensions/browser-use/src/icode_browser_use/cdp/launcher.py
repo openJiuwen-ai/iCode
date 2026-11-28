@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -237,6 +238,7 @@ async def launch_chrome(
     executable: str = "",
     headless: bool = True,
     ready_timeout: float = 20.0,
+    on_spawn: Callable[[LaunchResult], None] | None = None,
 ) -> LaunchResult:
     """Launch an owned Chrome instance with an isolated temporary profile and wait for its CDP endpoint."""
     exe = discover_chrome(executable)
@@ -251,16 +253,22 @@ async def launch_chrome(
     try:
         argv = chrome_argv(exe, profile_dir, headless=headless)
         child = spawn_browser(argv, log_path=profile_dir / "chrome.log", headless=headless)
+        if on_spawn is not None:
+            on_spawn(LaunchResult(endpoint="", browser_ws="", child=child, profile_dir=profile_dir))
         port = await _await_devtools_port(profile_dir / "DevToolsActivePort", child, ready_timeout)
         browser_ws = await _browser_ws_endpoint(port)
-        return LaunchResult(
+        result = LaunchResult(
             endpoint=f"http://127.0.0.1:{port}",
             browser_ws=browser_ws,
             child=child,
             profile_dir=profile_dir,
         )
+        if on_spawn is not None:
+            on_spawn(result)
+        return result
     except BaseException:
         if child is not None:
             child.terminate_tree_sync(timeout=2.0)
-        cleanup_profile(profile_dir)
+        if child is None or not child.alive:
+            cleanup_profile(profile_dir)
         raise

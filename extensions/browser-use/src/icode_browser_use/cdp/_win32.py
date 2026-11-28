@@ -1,0 +1,205 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Win32 JobObject, console-isolation, and process-tree helpers for ``cdp.process``."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Final, cast
+
+_CREATE_NEW_CONSOLE: Final = 0x00000010
+_SYNCHRONIZE_ACCESS: Final = 0x00100000
+_ERROR_ACCESS_DENIED: Final = 5
+_WAIT_TIMEOUT: Final = 0x00000102
+
+# Win32 ABI constants: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes on 64-bit Windows (112 on 32-bit),
+# with LimitFlags (uint32) at offset 16. JOBOBJECT_BASIC_ACCOUNTING_INFORMATION is 48 bytes on both
+# architectures, with ActiveProcesses (uint32) at offset 40. THREADENTRY32 is 28 bytes (dwSize @ 0,
+# th32ThreadID @ 8, owner PID @ 12).
+_WIN_KILL_ON_CLOSE: Final = 0x2000
+_WIN_BASIC_ACCOUNTING_CLASS: Final = 1
+_WIN_BASIC_ACCOUNTING_BYTES: Final = 48
+_WIN_ACTIVE_PROCESSES_OFFSET: Final = 40
+_WIN_PROCESS_ID_LIST_CLASS: Final = 3
+_WIN_PTR_BYTES: Final = ctypes.sizeof(ctypes.c_void_p)
+_WIN_PTR_FMT: Final = "<Q" if _WIN_PTR_BYTES == 8 else "<I"
+_WIN_EXTENDED_LIMIT_CLASS: Final = 9
+_WIN_EXTENDED_LIMIT_BYTES: Final = 144 if _WIN_PTR_BYTES == 8 else 112
+_WIN_LIMIT_FLAGS_OFFSET: Final = 16
+_WIN_THREAD_ENTRY_BYTES: Final = 28
+_WIN_INVALID_HANDLE: Final = ctypes.c_void_p(-1).value
+_WIN_RESUME_FAILED: Final = 0xFFFFFFFF
+
+_WIN_KERNEL32_SPECS: Final[tuple[tuple[str, list[Any], Any], ...]] = (
+    ("OpenProcess", [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p),
+    ("WaitForSingleObject", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32),
+    ("CreateJobObjectW", [ctypes.c_void_p, ctypes.c_wchar_p], ctypes.c_void_p),
+    ("SetInformationJobObject", [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    (
+        "QueryInformationJobObject",
+        [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)],
+        ctypes.c_int,
+    ),
+    ("AssignProcessToJobObject", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+    ("TerminateJobObject", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    ("TerminateProcess", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
+    ("CloseHandle", [ctypes.c_void_p], ctypes.c_int),
+    ("CreateToolhelp32Snapshot", [ctypes.c_uint32, ctypes.c_uint32], ctypes.c_void_p),
+    ("Thread32First", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+    ("Thread32Next", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+    ("OpenThread", [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p),
+    ("ResumeThread", [ctypes.c_void_p], ctypes.c_uint32),
+)
+
+
+def windows_system_exe(*parts: str) -> str:
+    """Return an absolute executable path under ``%SystemRoot%`` to avoid Windows CWD hijacking."""
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return str(Path(system_root).joinpath(*parts))
+
+
+def windows_hidden_kwargs() -> dict[str, Any]:
+    """Subprocess kwargs that hide a child window on Windows without sharing the parent console."""
+    if sys.platform != "win32":
+        return {}
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return {"startupinfo": info, "creationflags": _CREATE_NEW_CONSOLE}
+
+
+def _kernel32() -> Any:
+    dll = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
+    for fn_name, argtypes, restype in _WIN_KERNEL32_SPECS:
+        fn = getattr(dll, fn_name)
+        fn.argtypes = argtypes
+        fn.restype = restype
+    return dll
+
+
+def win_pid_alive(pid: int) -> bool:
+    if sys.platform != "win32":
+        return False
+    dll = _kernel32()
+    handle = dll.OpenProcess(_SYNCHRONIZE_ACCESS, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+    try:
+        return int(dll.WaitForSingleObject(handle, 0)) == _WAIT_TIMEOUT
+    finally:
+        dll.CloseHandle(handle)
+
+
+def win_create_kill_job() -> int | None:
+    dll = _kernel32()
+    job_handle = dll.CreateJobObjectW(None, None)
+    if not job_handle:
+        return None
+    buf = ctypes.create_string_buffer(_WIN_EXTENDED_LIMIT_BYTES)
+    struct.pack_into("<I", buf, _WIN_LIMIT_FLAGS_OFFSET, _WIN_KILL_ON_CLOSE)
+    if not dll.SetInformationJobObject(job_handle, _WIN_EXTENDED_LIMIT_CLASS, buf, len(buf)):
+        dll.CloseHandle(job_handle)
+        return None
+    return int(job_handle)
+
+
+def win_assign_to_job(job: int, pid: int) -> bool:
+    dll = _kernel32()
+    proc_handle = dll.OpenProcess(0x0100 | 0x0001, False, pid)
+    if not proc_handle:
+        return False
+    try:
+        return bool(dll.AssignProcessToJobObject(job, proc_handle))
+    finally:
+        dll.CloseHandle(proc_handle)
+
+
+def win_resume_main_thread(pid: int) -> bool:
+    """Locate the suspended main thread owned by *pid* via Toolhelp32 and resume it."""
+    dll = _kernel32()
+    snap = dll.CreateToolhelp32Snapshot(0x00000004, 0)
+    if not snap or int(snap) in (_WIN_INVALID_HANDLE, -1):
+        return False
+    try:
+        entry = ctypes.create_string_buffer(_WIN_THREAD_ENTRY_BYTES)
+        struct.pack_into("<I", entry, 0, _WIN_THREAD_ENTRY_BYTES)
+        has_entry = bool(dll.Thread32First(snap, entry))
+        while has_entry:
+            tid, owner_pid = struct.unpack_from("<II", entry, 8)
+            if owner_pid == pid:
+                thread = dll.OpenThread(0x0002, False, tid)
+                if thread:
+                    try:
+                        prev = int(dll.ResumeThread(thread))
+                        # Suspend count 0 means a non-suspended thread (e.g. injected EDR/AV); keep scanning.
+                        if prev != _WIN_RESUME_FAILED and prev >= 1:
+                            return True
+                    finally:
+                        dll.CloseHandle(thread)
+            has_entry = bool(dll.Thread32Next(snap, entry))
+    finally:
+        dll.CloseHandle(snap)
+    return False
+
+
+def win_close_handle(handle: int) -> None:
+    _kernel32().CloseHandle(handle)
+
+
+def win_job_pids(job: int | None) -> tuple[int, ...]:
+    """Return PIDs currently listed in *job* via ``JobObjectBasicProcessIdList``."""
+    if sys.platform != "win32" or job is None:
+        return ()
+    dll = _kernel32()
+    buf = ctypes.create_string_buffer(8 + 64 * _WIN_PTR_BYTES)
+    returned = ctypes.c_uint32(0)
+    if not dll.QueryInformationJobObject(job, _WIN_PROCESS_ID_LIST_CLASS, buf, len(buf), ctypes.byref(returned)):
+        return ()
+    _assigned, in_list = struct.unpack_from("<II", buf, 0)
+    count = min(int(in_list), 64)
+    return tuple(int(struct.unpack_from(_WIN_PTR_FMT, buf, 8 + i * _WIN_PTR_BYTES)[0]) for i in range(count))
+
+
+def win_job_alive(job: int | None) -> bool:
+    """Return True while *job* still has at least one active member process."""
+    if sys.platform != "win32" or job is None:
+        return False
+    dll = _kernel32()
+    buf = ctypes.create_string_buffer(_WIN_BASIC_ACCOUNTING_BYTES)
+    returned = ctypes.c_uint32(0)
+    if not dll.QueryInformationJobObject(job, _WIN_BASIC_ACCOUNTING_CLASS, buf, len(buf), ctypes.byref(returned)):
+        return False
+    active = struct.unpack_from("<I", buf, _WIN_ACTIVE_PROCESSES_OFFSET)[0]
+    return int(active) > 0
+
+
+def terminate_windows(pid: int, job: int | None) -> None:
+    """Kill the tree via Job object, else ``taskkill /F /T`` with ``TerminateProcess`` fallback."""
+    dll = _kernel32()
+    if job is not None and dll.TerminateJobObject(job, 1):
+        return
+    try:
+        result = subprocess.run(
+            [windows_system_exe("System32", "taskkill.exe"), "/F", "/T", "/PID", str(int(pid))],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+            **windows_hidden_kwargs(),
+        )
+        if result.returncode == 0:
+            return
+    except OSError, subprocess.SubprocessError:
+        pass
+    handle = dll.OpenProcess(0x0001, False, pid)
+    if handle:
+        try:
+            dll.TerminateProcess(handle, 1)
+        finally:
+            dll.CloseHandle(handle)

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -107,9 +108,42 @@ async def eval_isolated(cdp: CDPClient, tab: TabState, expr: str, *, timeout: fl
     raise BrowserError("unavailable", "Isolated execution context could not be stabilized.")
 
 
+def _consume_exception(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def await_dialog_interruptible(tab: TabState, coro: Any) -> Any:
+    """Race *coro* against ``tab.dialog_event`` and settle *coro* on dialog or cancellation."""
+    if tab.dialog is not None:
+        with contextlib.suppress(BaseException):
+            coro.close()
+        return None
+    cmd_task: asyncio.Task[Any] = asyncio.create_task(coro)
+    cmd_task.add_done_callback(_consume_exception)
+    dlg_task = asyncio.create_task(tab.dialog_event.wait())
+    try:
+        done, _ = await asyncio.wait({cmd_task, dlg_task}, return_when=asyncio.FIRST_COMPLETED)
+        if cmd_task in done:
+            return cmd_task.result()
+        cmd_task.cancel()
+        with contextlib.suppress(BaseException):
+            await cmd_task
+        return None
+    finally:
+        if not dlg_task.done():
+            dlg_task.cancel()
+        if not cmd_task.done():
+            cmd_task.cancel()
+            with contextlib.suppress(BaseException):
+                await cmd_task
+
+
 async def call_runtime(cdp: CDPClient, tab: TabState, fn: str, *args: Any, timeout: float = 10.0) -> Any:
     encoded = ", ".join(json.dumps(arg, ensure_ascii=False) for arg in args)
-    return await eval_isolated(cdp, tab, f"globalThis.__icodeBrowserV2.{fn}({encoded})", timeout=timeout)
+    return await await_dialog_interruptible(
+        tab, eval_isolated(cdp, tab, f"globalThis.__icodeBrowserV2.{fn}({encoded})", timeout=timeout)
+    )
 
 
 async def call_on_ref(cdp: CDPClient, tab: TabState, refs: RefTable, ref: str, fn: str, *args: Any) -> Any:
@@ -128,17 +162,22 @@ async def call_on_ref(cdp: CDPClient, tab: TabState, refs: RefTable, ref: str, f
     obj_id = str((resolved.get("object") or {}).get("objectId") or "")
     if not obj_id:
         raise BrowserError("stale_ref", f"Element ref {ref!r} could not be resolved; read the latest [VIEW].")
-    res = await cdp.send(
-        "Runtime.callFunctionOn",
-        {
-            "objectId": obj_id,
-            "functionDeclaration": f"function(...a) {{ return globalThis.__icodeBrowserV2.{fn}(this, ...a); }}",
-            "arguments": [{"value": a} for a in args],
-            "returnByValue": True,
-        },
-        session_id=tab.session_id,
-        timeout=8.0,
+    res = await await_dialog_interruptible(
+        tab,
+        cdp.send(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": obj_id,
+                "functionDeclaration": f"function(...a) {{ return globalThis.__icodeBrowserV2.{fn}(this, ...a); }}",
+                "arguments": [{"value": a} for a in args],
+                "returnByValue": True,
+            },
+            session_id=tab.session_id,
+            timeout=8.0,
+        ),
     )
+    if res is None:
+        return None
     if "exceptionDetails" in res:
         raise BrowserError("stale_ref", f"Element ref {ref!r} failed evaluation; read the latest [VIEW].")
     return res.get("result", {}).get("value")
