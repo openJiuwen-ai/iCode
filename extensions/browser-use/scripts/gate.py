@@ -683,15 +683,35 @@ _DELIVERY_WRAPUP_PROMPT = (
 )
 
 
-def _discover_latest_session_id(sessions_dir: Path) -> str:
-    """Return the most recently modified session folder name under *sessions_dir* containing trajectory events."""
+def _snapshot_session_dirs(sessions_dir: Path | None) -> frozenset[str]:
+    """Return existing session directory names under *sessions_dir* before an attempt begins."""
+    if sessions_dir is None or not sessions_dir.is_dir():
+        return frozenset()
+    return frozenset(p.name for p in sessions_dir.iterdir() if p.is_dir())
+
+
+def _discover_latest_session_id(sessions_dir: Path, *, exclude: frozenset[str] = frozenset()) -> str:
+    """Return the most recently modified new session folder under *sessions_dir* (ignoring *exclude*)."""
     if not sessions_dir.is_dir():
         return ""
-    candidates = [p.parents[1] for p in sessions_dir.glob("*/trajectory/events.jsonl") if p.is_file()]
+    candidates = [
+        p.parents[1]
+        for p in sessions_dir.glob("*/trajectory/events.jsonl")
+        if p.is_file() and p.parents[1].name not in exclude
+    ]
     if not candidates:
         return ""
     latest = max(candidates, key=lambda p: p.stat().st_mtime)
     return latest.name
+
+
+def split_delivery_budget(deadline: float, delivery_window: float) -> tuple[float, float]:
+    """Partition *deadline* into ``(explore_budget, wrap_budget)`` so total time never exceeds *deadline*."""
+    if delivery_window <= 0:
+        return deadline, 0.0
+    if deadline <= 0 or delivery_window >= deadline:
+        raise ValueError(f"delivery_window ({delivery_window:g}s) must be strictly less than deadline ({deadline:g}s).")
+    return deadline - delivery_window, delivery_window
 
 
 def _read_step_failure_kinds(session_dir: Path) -> dict[str, int]:
@@ -777,25 +797,24 @@ def _invoke_with_delivery_window(
     extra_env: dict[str, str] | None = None,
 ) -> tuple[bool, dict[str, Any], str, bool]:
     """Run exploration within ``deadline - delivery_window`` and reserve ``delivery_window`` to emit a final answer."""
+    explore_budget, wrap_budget = split_delivery_budget(deadline, delivery_window)
     env = dict(extra_env or {})
     env["CHRYS_SESSION_ROOT_DIR"] = str(sessions_dir.parent if sessions_dir.name == "sessions" else sessions_dir)
     actual_sessions = Path(env["CHRYS_SESSION_ROOT_DIR"]) / "sessions"
-    explore_budget = (
-        max(15.0, deadline - delivery_window) if delivery_window > 0 and deadline > delivery_window + 15.0 else deadline
-    )
+    before_sessions = _snapshot_session_dirs(actual_sessions)
     budgeted_prompt = (
         f"{prompt}\n\n[Execution budget: stop exploring before {int(explore_budget)}s and deliver your verified findings.]"
-        if explore_budget < deadline
+        if wrap_budget > 0
         else prompt
     )
     ok, payload, err = _invoke_icode_run(budgeted_prompt, agent, model, explore_budget, env)
-    if ok or delivery_window <= 0 or "timed out" not in err.lower():
+    if ok or wrap_budget <= 0 or "timed out" not in err.lower():
         return ok, payload, err, False
-    sid = str(payload.get("session_id") or "") or _discover_latest_session_id(actual_sessions)
+    sid = str(payload.get("session_id") or "") or _discover_latest_session_id(actual_sessions, exclude=before_sessions)
     if not sid:
-        return False, payload, err, False
+        return False, {}, err, False
     wrap_ok, wrap_payload, wrap_err = _invoke_icode_run(
-        _DELIVERY_WRAPUP_PROMPT, agent, model, delivery_window, env, session_id=sid
+        _DELIVERY_WRAPUP_PROMPT, agent, model, wrap_budget, env, session_id=sid
     )
     if wrap_ok:
         wrap_payload.setdefault("session_id", sid)
@@ -1082,6 +1101,8 @@ def run_bu_benchmark(
         }
     )
     tasks = load_bu_tasks(tasks_file, subset_only=subset_only)
+    if not judge_only:
+        split_delivery_budget(deadline, delivery_window)
     baseline_map = {row["task_id"]: row for row in BU_SUBSET_BASELINE}
 
     def _score_one(task: dict[str, Any], run_info: dict[str, Any]) -> JudgeOutcome:
@@ -1106,6 +1127,7 @@ def run_bu_benchmark(
         dur = 0.0
         used_delivery_window = False
         task_sessions_dir = sessions_dir
+        before_sessions: frozenset[str] = frozenset()
         if judge_only and existing is not None:
             execution_status = str(
                 existing.metrics.get("execution_status") or ("finished" if existing.passed else "error")
@@ -1126,17 +1148,19 @@ def run_bu_benchmark(
                     else Path(tempfile.mkdtemp(prefix=f"bu_{tid}_"))
                 )
                 task_sessions_dir = task_root / "sessions"
+                before_sessions = _snapshot_session_dirs(task_sessions_dir)
                 ok_run, payload, err, used_delivery_window = _invoke_with_delivery_window(
                     task["prompt"], agent, model, deadline, delivery_window, task_sessions_dir
                 )
             else:
+                before_sessions = _snapshot_session_dirs(task_sessions_dir)
                 ok_run, payload, err = runner(task["prompt"], agent, model, deadline, None)
             dur = round(time.monotonic() - t0, 3)
             execution_status = "finished" if ok_run else ("timeout" if "timed out" in err.lower() else "error")
 
         session_id = str(payload.get("session_id") or "")
-        if not session_id and task_sessions_dir is not None:
-            session_id = _discover_latest_session_id(task_sessions_dir)
+        if not session_id and not judge_only and task_sessions_dir is not None:
+            session_id = _discover_latest_session_id(task_sessions_dir, exclude=before_sessions)
         evidence = read_session_browser_evidence(session_id, sessions_dir=task_sessions_dir)
         if evidence is None:
             case = CaseResult(

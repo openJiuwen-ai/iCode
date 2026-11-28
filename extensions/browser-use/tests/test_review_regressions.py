@@ -599,3 +599,124 @@ async def test_real_chrome_codex_fill_select_validation_and_http_403_429_classif
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+def test_codex_challenge_warning_avoids_article_false_positive_and_keeps_occlusion_detail() -> None:
+    from icode_browser_use.driver.security import classify_navigation_warning
+    from icode_browser_use.egress import render_action_outcome
+    from icode_browser_use.protocol import ActionOutcome, StepReport, ViewElement
+
+    # Ordinary article mentioning CAPTCHA with HTTP 200 must NOT trigger challenge warning.
+    article = PageState(
+        url="https://blog.example/how-captcha-works",
+        title="How CAPTCHA Works in Modern Browsers",
+        headings=("How CAPTCHA Works", "Security Check Architecture"),
+        http_status=200,
+    )
+    assert classify_navigation_warning(article) == ""
+
+    # Even a page with many interactive elements mentioning "Access Denied" in a heading is not a sparse interstitial.
+    rich_page = PageState(
+        url="https://docs.example/errors",
+        title="Troubleshooting Access Denied Errors",
+        elements=tuple(ViewElement(f"e{i}", "link", f"Link {i}") for i in range(1, 30)),
+        http_status=200,
+    )
+    assert classify_navigation_warning(rich_page) == ""
+
+    # Sparse interstitial challenge gate on HTTP 200 DOES trigger the warning.
+    challenge = PageState(
+        url="https://shop.example/blocked",
+        title="Robot or human?",
+        elements=(ViewElement("e1", "button", "Press & Hold"),),
+        http_status=200,
+    )
+    assert "human-verification challenge" in classify_navigation_warning(challenge)
+
+    # Occlusion detail must preserve the full blocker description without 48-char mid-tag truncation.
+    blocker = 'div.cookie-banner[role=dialog] "Accept Cookies"'
+    detail = f"Target 'e24' is occluded by {blocker}; inspect [VIEW] for the covering overlay instead of repeating this click."
+    rendered = render_action_outcome(
+        ActionOutcome(
+            state=PageState(url="https://shop.example/"),
+            steps=(StepReport(1, "click", "error", "e24", detail, error_code="occluded"),),
+            stop_reason="step_failed",
+            total_steps=1,
+        ),
+        max_tokens=1500,
+    )
+    assert blocker in rendered
+
+
+@pytest.mark.skipif(not _HAS_CHROME, reason="No local Chrome/Chromium/Edge executable found")
+async def test_real_chrome_act_link_click_to_403_matches_goto_warning_and_rich_blocker_desc() -> None:
+    routes: dict[str, tuple[int, str]] = {
+        "/start": (
+            200,
+            """<!doctype html><html><head><title>Start</title></head><body style="margin:0">
+              <a id="go403" href="/denied">Go Denied</a>
+              <button id="under" style="position:fixed;left:40px;top:80px;width:160px;height:40px">Underlying</button>
+              <div class="cookie-banner" role="dialog" aria-label="Cookie Consent"
+                style="position:fixed;left:40px;top:80px;width:160px;height:40px;z-index:10">Accept Cookies</div>
+            </body></html>""",
+        ),
+        "/denied": (
+            403,
+            "<!doctype html><html><head><title>Access Denied</title></head><body><h1>403 Forbidden</h1></body></html>",
+        ),
+        "/article": (
+            200,
+            "<!doctype html><html><head><title>How CAPTCHA Works</title></head><body><h1>Understanding CAPTCHA</h1><p>Guide text.</p></body></html>",
+        ),
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            status, html = routes.get(self.path.split("?", 1)[0], (404, "<h1>Not Found</h1>"))
+            body = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Server(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{port}"
+    try:
+        driver = ChromeDriver(
+            Owner(("codex-p2-nav", "session", ""), "session", 0.0),
+            BrowserConfig(allowed_origins=frozenset({origin}), session_idle_seconds=0.0),
+        )
+        await driver.start()
+        try:
+            # Article mentioning CAPTCHA must NOT warn.
+            art = await driver.goto(url=f"{origin}/article")
+            assert art.state.http_status == 200 and art.warning == ""
+
+            # Occlusion reports full class + role + aria-label of covering element.
+            await driver.goto(url=f"{origin}/start")
+            occ = await driver.act([NormalizedStep("click", selector="#under")])
+            assert occ.stop_reason == "step_failed" and occ.steps[0].error_code == "occluded"
+            assert "cookie-banner" in occ.steps[0].detail and "Cookie Consent" in occ.steps[0].detail
+
+            # Clicking link to /denied via browser_act must produce the exact same HTTP 403 warning as goto.
+            via_act = await driver.act([NormalizedStep("click", selector="#go403")])
+            via_goto = await driver.goto(url=f"{origin}/denied")
+            assert via_act.stop_reason == "navigation_changed"
+            assert via_act.state.http_status == 403
+            assert via_act.warning == via_goto.warning and "403" in via_act.warning
+        finally:
+            await driver.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

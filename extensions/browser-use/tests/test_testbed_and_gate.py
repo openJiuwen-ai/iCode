@@ -474,3 +474,68 @@ def test_gate_tracks_step_error_codes_isolates_judge_timeout_and_preserves_timeo
     )
     assert fast_calls == ["bu2-007"]
     assert rep2.summary["judged"] == 8 and rep2.summary["judge_timeouts"] == 0
+
+
+def test_gate_delivery_window_never_resumes_stale_session_and_validates_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Budget split never lets explore + delivery exceed total deadline.
+    assert gate_mod.split_delivery_budget(60.0, 50.0) == (10.0, 50.0)
+    assert gate_mod.split_delivery_budget(60.0, 0.0) == (60.0, 0.0)
+    with pytest.raises(ValueError, match="strictly less than deadline"):
+        gate_mod.split_delivery_budget(60.0, 60.0)
+    with pytest.raises(ValueError, match="strictly less than deadline"):
+        gate_mod.split_delivery_budget(60.0, 70.0)
+
+    # 2. Pre-existing session in reused artifacts dir must NOT be resumed when a new attempt times out before creating one.
+    reused_root = tmp_path / "task-sessions"
+    actual_sessions = reused_root / "sessions"
+    _write_trajectory(actual_sessions, "oldsession11", browser_calls=9)
+
+    invocations: list[tuple[float, str]] = []
+
+    def _stub_invoke(
+        prompt: str,
+        agent: str,
+        model: str | None,
+        deadline: float,
+        extra_env: dict[str, str] | None = None,
+        *,
+        session_id: str = "",
+    ) -> tuple[bool, dict[str, Any], str]:
+        invocations.append((deadline, session_id))
+        return False, {}, f"icode run timed out after {deadline:g}s"
+
+    monkeypatch.setattr(gate_mod, "_invoke_icode_run", _stub_invoke)
+    ok, payload, err, used_delivery = gate_mod._invoke_with_delivery_window(
+        "task prompt", "BrowserExtV2Tune", "dsv4.1", 60.0, 50.0, actual_sessions
+    )
+    assert not ok and not used_delivery and payload == {} and "timed out" in err
+    # Explore ran with 10s (= 60 - 50), and wrap-up was NEVER called with the stale 'oldsession11' ID.
+    assert invocations == [(10.0, "")]
+
+    # 3. When the new attempt DOES create its own fresh session before timing out, wrap-up resumes ONLY that new session.
+    invocations.clear()
+
+    def _stub_creates_new(
+        prompt: str,
+        agent: str,
+        model: str | None,
+        deadline: float,
+        extra_env: dict[str, str] | None = None,
+        *,
+        session_id: str = "",
+    ) -> tuple[bool, dict[str, Any], str]:
+        invocations.append((deadline, session_id))
+        if not session_id:
+            _write_trajectory(actual_sessions, "newsession22", browser_calls=4)
+            return False, {}, f"icode run timed out after {deadline:g}s"
+        return True, {"session_id": session_id, "result": "wrapped answer"}, ""
+
+    monkeypatch.setattr(gate_mod, "_invoke_icode_run", _stub_creates_new)
+    ok2, payload2, err2, used_delivery2 = gate_mod._invoke_with_delivery_window(
+        "task prompt", "BrowserExtV2Tune", "dsv4.1", 60.0, 50.0, actual_sessions
+    )
+    assert ok2 and used_delivery2 and err2 == ""
+    assert payload2["session_id"] == "newsession22" and payload2["result"] == "wrapped answer"
+    assert invocations == [(10.0, ""), (50.0, "newsession22")]

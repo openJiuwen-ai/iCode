@@ -189,7 +189,7 @@ def render_action_outcome(
             f"{s.index}/{n} {s.status} {s.op}"
             + (f" {_one(s.target, 32)}" if s.target else "")
             + (f" [{_one(s.error_code, 20)}]" if s.error_code else "")
-            + (f"({_one(s.detail, 48)})" if s.detail else "")
+            + (f"({_one(s.detail, 140)})" if s.detail else "")
             for s in outcome.steps
         ]
         stop = f" [stopped:{outcome.stop_reason}]" if outcome.stop_reason else ""

@@ -7,28 +7,31 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from collections.abc import Sequence
 from urllib.parse import urlsplit
 
 from ..policy import check_navigation_url, normalize_origin
-from ..protocol import BrowserError
+from ..protocol import BrowserError, PageState
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_CHALLENGE_INTERSTITIAL_MAX_ELEMENTS = 25
 _CHALLENGE_MARKERS = (
     "access denied",
     "robot or human",
     "verify you are human",
     "are you a robot",
     "just a moment",
+    "attention required",
+    "pardon our interruption",
     "human verification",
-    "security check",
+    "request blocked",
     "我是人类",
-    "captcha",
+    "人机验证",
 )
 
 
-def classify_navigation_warning(http_status: int | None, title: str, headings: Sequence[str] = ()) -> str:
-    """Return an actionable navigation warning for HTTP errors or human-verification/access challenges."""
+def classify_navigation_warning(state: PageState) -> str:
+    """Return an actionable navigation warning for HTTP errors or sparse interstitial challenge gates."""
+    http_status = state.http_status
     if http_status == 403:
         return "Site denied access (HTTP 403 Forbidden). Stop retrying this path and report the access restriction."
     if http_status == 429:
@@ -39,7 +42,9 @@ def classify_navigation_warning(http_status: int | None, title: str, headings: S
         return f"Site returned server error (HTTP {http_status})."
     if http_status == 404:
         return "Page not found (HTTP 404)."
-    haystack = " ".join([title, *headings[:4]]).lower()
+    if len(state.elements) > _CHALLENGE_INTERSTITIAL_MAX_ELEMENTS:
+        return ""
+    haystack = " ".join([state.title, *state.headings[:4]]).lower()
     if any(marker in haystack for marker in _CHALLENGE_MARKERS):
         return (
             "Page appears to be an access restriction or human-verification challenge; "

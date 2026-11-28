@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from ..cdp import CDPClient, CDPConnectionClosed
 from ..protocol import ActionOutcome, BrowserError, DialogInfo, NormalizedStep, PageState, StepReport, StopReason
+from .security import classify_navigation_warning
 
 _KEY_DEFS: dict[str, tuple[str, str, int]] = {
     "enter": ("Enter", "Enter", 13),
@@ -108,7 +109,10 @@ def _verify_target_info(step: NormalizedStep, info: Any) -> tuple[float, float]:
         raise BrowserError("bad_request", f"Target {target!r} is disabled.")
     if step.op == "click" and info.get("occluded"):
         blocker = str(info.get("occludedBy") or "another element")
-        raise BrowserError("occluded", f"Target {target!r} is occluded by {blocker}.")
+        raise BrowserError(
+            "occluded",
+            f"Target {target!r} is occluded by {blocker}; inspect [VIEW] for the covering overlay instead of repeating this click.",
+        )
     return float(info["x"]), float(info["y"])
 
 
@@ -307,4 +311,12 @@ async def execute_batch(
     finally:
         host.end_popup_tracking()
     state = await host.capture_state(tab) if tab.dialog is None else host.dialog_state(tab)
-    return ActionOutcome(state=state, steps=tuple(reports), stop_reason=stop_reason, total_steps=len(steps))
+    warning = (
+        classify_navigation_warning(state)
+        if tab.dialog is None
+        and (stop_reason == "navigation_changed" or (state.http_status is not None and state.http_status >= 400))
+        else ""
+    )
+    return ActionOutcome(
+        state=state, steps=tuple(reports), stop_reason=stop_reason, warning=warning, total_steps=len(steps)
+    )

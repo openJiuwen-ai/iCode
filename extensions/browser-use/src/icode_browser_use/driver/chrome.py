@@ -308,9 +308,10 @@ class ChromeDriver:
                 await check_url_and_dns(url, self._config.allowed_origins)
             except BrowserError as exc:
                 nav_error = (exc.code, exc.message)
+        tab, frame_id = self._session_to_tab.get(session_id), str(params.get("frameId") or "")
+        is_main = tab is not None and (not frame_id or frame_id == tab.main_frame_id)
         if nav_error is not None:
-            tab, frame_id = self._session_to_tab.get(session_id), str(params.get("frameId") or "")
-            if tab is not None and (not frame_id or frame_id == tab.main_frame_id):
+            if is_main and tab is not None:
                 tab.nav_error = nav_error
             with contextlib.suppress(BrowserError):
                 await cdp.send(
@@ -320,6 +321,8 @@ class ChromeDriver:
                     timeout=5.0,
                 )
             return
+        if is_main and tab is not None:
+            tab.http_status = None
         with contextlib.suppress(BrowserError):
             await cdp.send("Fetch.continueRequest", {"requestId": request_id}, session_id=session_id, timeout=5.0)
 
@@ -500,9 +503,7 @@ class ChromeDriver:
             )
             await self._settle_after_nav(tab, wait_dom_event=True)
         state = await self.capture_state(tab)
-        return ActionOutcome(
-            state=state, warning=classify_navigation_warning(state.http_status, state.title, state.headings)
-        )
+        return ActionOutcome(state=state, warning=classify_navigation_warning(state))
 
     async def act(self, steps: Sequence[NormalizedStep]) -> ActionOutcome:
         return await execute_batch(self, self._require_active_tab(), steps)
@@ -564,9 +565,7 @@ class ChromeDriver:
         if url:
             await self._settle_after_nav(tab, wait_dom_event=False)
         state = await self.capture_state(tab)
-        return ActionOutcome(
-            state=state, warning=classify_navigation_warning(state.http_status, state.title, state.headings)
-        )
+        return ActionOutcome(state=state, warning=classify_navigation_warning(state))
 
     async def dialog(self, *, accept: bool, prompt_text: str = "") -> ActionOutcome:
         cdp = self.require_cdp()

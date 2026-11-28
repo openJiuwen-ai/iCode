@@ -78,8 +78,15 @@
     if (!el || el.nodeType !== 1) return "another element";
     const tag = (el.tagName || "element").toLowerCase();
     const id = el.id ? "#" + String(el.id).slice(0, 32) : "";
+    const cls =
+      !id && typeof el.className === "string" && el.className.trim()
+        ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".").slice(0, 32)
+        : "";
     const role = el.getAttribute("role");
-    return role ? tag + id + "[role=" + String(role).slice(0, 24) + "]" : tag + id;
+    const rolePart = role ? "[role=" + String(role).slice(0, 24) + "]" : "";
+    const label = String(el.getAttribute("aria-label") || el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 32);
+    const labelPart = label ? ' "' + label.replace(/"/g, "'") + '"' : "";
+    return tag + id + cls + rolePart + labelPart;
   }
 
   function isSameOrLabelFor(hit, target) {
