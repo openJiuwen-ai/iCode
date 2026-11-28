@@ -611,6 +611,7 @@ class _Handler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         state = self._tb().state
         if path == "/api/reset":
+            self._read_json()
             state.reset()
             self._send_json({"ok": True})
         elif path == "/api/l1-submit":

@@ -108,7 +108,7 @@ async def browser_act(
     ctx: ToolContext,
     steps: Annotated[list[p.ActionStep], "1-8 page actions (click/fill/press/select/hover/scroll/wait/click_xy)"],
 ) -> str:
-    """Execute 1-8 ordered browser steps with fail-fast stop on navigation, dialog, popup, or error."""
+    """Execute 1-8 ordered browser steps in one batch (prefer batching multiple fills/clicks) with fail-fast stop on navigation, dialog, popup, or error."""
     with _tool_errors():
         validated = p.validate_steps(steps)
     return await _gate(ctx, "browser_act", lambda d: d.act(validated), render_action_outcome)
@@ -133,7 +133,12 @@ async def browser_read(
 async def browser_query(
     ctx: ToolContext,
     selector: Annotated[str, "CSS selector matching items/rows to extract (light + open Shadow + same-origin iframe)"],
-    fields: Annotated[dict[str, str] | None, "4-rule map: 'sel', 'sel@exact', 'sel@attr', or 'sel[]'"] = None,
+    fields: Annotated[
+        dict[str, str] | None,
+        "Optional {key: spec} map relative to each matched item: CSS sub-selector for text (e.g. '.price'), "
+        "'@exact' or '.sku@exact' for raw textContent, '@href' or 'a@href' for an attribute, or 'td[]' for a list. "
+        "Omit fields to read each matched item's text directly.",
+    ] = None,
     root: Annotated[str, "Optional container CSS selector or short ref"] = "",
     visible_only: Annotated[bool, "Exclude CSS-hidden elements (default True)"] = True,
     offset: Annotated[int, "Item pagination offset"] = 0,

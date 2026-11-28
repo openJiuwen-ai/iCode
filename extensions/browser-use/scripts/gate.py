@@ -641,7 +641,8 @@ def preflight_check(agent: str) -> dict[str, Any]:
             "(an older v1 wheel may still be installed in this environment)."
         )
 
-    profiles = AgentProfileRegistry().reload_base()
+    profiles = AgentProfileRegistry()
+    profiles.load_all_readonly()
     profile = resolve_profile_selector(profiles.list_profiles(), agent)
     if profile is None:
         raise RuntimeError(f"Agent profile {agent!r} not found.")
@@ -1039,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
         "--cases", default="l4,l1,l2,l3", help="Comma-separated Tier-1 case subset (default: l4,l1,l2,l3)"
     )
     parser.add_argument("--agent", default="BrowserExt", help="iCode agent profile for Tier-2/BU runs")
-    parser.add_argument("--model", default=None, help="Pinned model profile for Tier-2/BU runs")
+    parser.add_argument("--model", default="glm5.4", help="Pinned model profile for Tier-2/BU runs (default: glm5.4)")
     parser.add_argument("--deadline", type=float, default=300.0, help="Per-task deadline in seconds")
     parser.add_argument("--tasks-file", type=Path, default=None, help="BU-Bench tasks JSON/JSONL file")
     parser.add_argument(
