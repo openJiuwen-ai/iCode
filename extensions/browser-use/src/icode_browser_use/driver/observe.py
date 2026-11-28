@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import struct
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -17,6 +19,7 @@ from ..protocol import (
     QueryRequest,
     ReadOutcome,
     ReadRequest,
+    ScreenshotOutcome,
     TabInfo,
     ViewElement,
 )
@@ -57,32 +60,45 @@ _LANDMARK_ROLES: dict[str, str] = {
 
 
 class RefTable:
-    """Stable opaque ``eN`` <-> ``backendDOMNodeId`` table per tab session."""
+    """Instance-wide opaque ``eN`` table scoped by ``(tab_id, doc_epoch, backend_node_id)``.
+
+    Monotonic numbering guarantees a ref minted on one tab or document can never resolve on another.
+    """
 
     def __init__(self) -> None:
         self._next_id = 1
-        self._backend_to_ref: dict[int, str] = {}
-        self._ref_to_backend: dict[str, int] = {}
+        self._key_to_ref: dict[tuple[str, int, int], str] = {}
+        self._ref_to_key: dict[str, tuple[str, int, int]] = {}
 
-    def ref_for(self, backend_node_id: int) -> str:
-        existing = self._backend_to_ref.get(backend_node_id)
+    def ref_for(self, tab_id: str, doc_epoch: int, backend_node_id: int) -> str:
+        key = (tab_id, doc_epoch, backend_node_id)
+        existing = self._key_to_ref.get(key)
         if existing is not None:
             return existing
         ref = f"e{self._next_id}"
         self._next_id += 1
-        self._backend_to_ref[backend_node_id] = ref
-        self._ref_to_backend[ref] = backend_node_id
+        self._key_to_ref[key] = ref
+        self._ref_to_key[ref] = key
         return ref
 
-    def backend_id_for(self, ref: str) -> int:
-        backend_id = self._ref_to_backend.get(ref)
-        if backend_id is None:
-            raise BrowserError("stale_ref", f"Element ref {ref!r} is unknown or stale; read the latest [VIEW].")
-        return backend_id
+    def resolve(self, ref: str, *, tab_id: str, doc_epoch: int) -> int:
+        entry = self._ref_to_key.get(ref)
+        if entry is None or entry[0] != tab_id or entry[1] != doc_epoch:
+            raise BrowserError(
+                "stale_ref",
+                f"Element ref {ref!r} is stale or belongs to another tab/document; read the latest [VIEW].",
+            )
+        return entry[2]
 
-    def clear(self) -> None:
-        self._backend_to_ref.clear()
-        self._ref_to_backend.clear()
+    def prune_tab(self, tab_id: str, *, keep_epoch: int | None = None) -> None:
+        stale = [
+            ref
+            for ref, (tid, epoch, _bid) in self._ref_to_key.items()
+            if tid == tab_id and (keep_epoch is None or epoch != keep_epoch)
+        ]
+        for ref in stale:
+            key = self._ref_to_key.pop(ref)
+            self._key_to_ref.pop(key, None)
 
 
 def _ax_str(prop: Any) -> str:
@@ -169,6 +185,8 @@ async def capture_page_state(
     session_id: str,
     refs: RefTable,
     *,
+    tab_id: str,
+    doc_epoch: int,
     url: str,
     title: str,
     tabs: tuple[TabInfo, ...],
@@ -224,7 +242,7 @@ async def capture_page_state(
         states = _ax_states(node)
         region = regions.get(str(node.get("nodeId") or ""), "")
         elem = ViewElement(
-            ref=refs.ref_for(backend_id),
+            ref=refs.ref_for(tab_id, doc_epoch, backend_id),
             role=role,
             name=name,
             value=value,
@@ -306,3 +324,40 @@ async def query_dom_outcome(
         items=items,
         scan_capped=bool(res.get("scanCapped")),
     )
+
+
+def _png_dimensions(data: bytes) -> tuple[int, int]:
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    return 0, 0
+
+
+async def capture_screenshot(
+    cdp: CDPClient,
+    session_id: str,
+    *,
+    ref: str,
+    full_page: bool,
+    inspect_ref: Callable[[str], Awaitable[Any]],
+) -> ScreenshotOutcome:
+    """Capture a viewport, full-page, or element-clipped PNG screenshot."""
+    params: dict[str, Any] = {"format": "png"}
+    if ref:
+        info = await inspect_ref(ref)
+        if not isinstance(info, dict) or not info.get("found"):
+            raise BrowserError("stale_ref", f"Element ref {ref!r} is stale; read the latest [VIEW].")
+        w, h = float(info["width"]), float(info["height"])
+        params["clip"] = {
+            "x": max(0.0, float(info["x"]) - w / 2),
+            "y": max(0.0, float(info["y"]) - h / 2),
+            "width": max(1.0, w),
+            "height": max(1.0, h),
+            "scale": 1,
+        }
+    elif full_page:
+        params["captureBeyondViewport"] = True
+    res = await cdp.send("Page.captureScreenshot", params, session_id=session_id, timeout=15.0)
+    raw = base64.b64decode(str(res.get("data") or ""))
+    width, height = _png_dimensions(raw)
+    return ScreenshotOutcome(data=raw, mime_type="image/png", width=width, height=height)

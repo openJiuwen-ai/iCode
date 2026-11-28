@@ -292,27 +292,37 @@ def _wait_popen_bounded(popen: subprocess.Popen[Any], timeout: float) -> bool:
 
 @dataclass
 class ChildProcess:
-    """Ownership wrapper around one owned browser ``Popen``."""
+    """Ownership wrapper around one owned browser ``Popen``.
+
+    Distinguishes termination requests from confirmed process exit: ``alive`` always reflects the
+    real OS process state, and handles are released only once exit is confirmed.
+    """
 
     pid: int
     start_time: float
     _popen: subprocess.Popen[Any] = field(compare=False, repr=False)
     _job: int | None = field(default=None, compare=False, repr=False)
-    _terminated: bool = field(default=False, compare=False, repr=False)
+    _exited: bool = field(default=False, compare=False, repr=False)
     _watchdog_fd: int | None = field(default=None, compare=False, repr=False)
     _watchdog_proc: subprocess.Popen[Any] | None = field(default=None, compare=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     @property
     def alive(self) -> bool:
-        return self._popen.poll() is None
+        if self._exited:
+            return False
+        if self._popen.poll() is not None:
+            self._mark_exited()
+            return False
+        return True
 
-    def _claim_termination(self) -> bool:
+    def _mark_exited(self) -> None:
         with self._lock:
-            if self._terminated:
-                return False
-            self._terminated = True
-            return True
+            if self._exited:
+                return
+            self._exited = True
+        self._close_watchdog()
+        self._close_job()
 
     def _take_job(self) -> int | None:
         with self._lock:
@@ -341,46 +351,40 @@ class ChildProcess:
                 proc.wait(timeout=0.5)
 
     async def wait_for_exit(self, *, timeout: float = _GRACEFUL_CLOSE_TIMEOUT) -> bool:
-        """Wait up to *timeout* seconds for the browser to exit cleanly."""
-        with self._lock:
-            if self._terminated:
-                return True
-        if self._popen.poll() is None and timeout > 0:
-            await asyncio.to_thread(_wait_popen_bounded, self._popen, timeout)
-        if self._popen.poll() is not None:
-            self._claim_termination()
-            self._close_watchdog()
-            self._close_job()
+        """Wait up to *timeout* seconds for the browser to exit; returns True only on confirmed exit."""
+        if not self.alive:
             return True
-        return False
+        if timeout > 0:
+            try:
+                await asyncio.to_thread(_wait_popen_bounded, self._popen, timeout)
+            except RuntimeError:
+                _wait_popen_bounded(self._popen, min(timeout, 0.5))
+        return not self.alive
 
     def terminate_tree_sync(self, *, timeout: float = _KILL_TIMEOUT) -> None:
-        """Synchronously force-kill the browser process tree; idempotent and never raises."""
-        if not self._claim_termination():
+        """Synchronously force-kill the browser process tree; repeatable until exit is confirmed."""
+        if not self.alive:
             return
         try:
-            if self._popen.poll() is None:
-                if sys.platform == "win32":
-                    _terminate_windows(self.pid, self._take_job())
-                else:
-                    _posix_kill_group(self.pid)
-                if not _wait_popen_bounded(self._popen, timeout):
-                    with contextlib.suppress(OSError):
-                        self._popen.kill()
-                    _wait_popen_bounded(self._popen, 0.5)
+            if sys.platform == "win32":
+                _terminate_windows(self.pid, self._take_job())
+            else:
+                _posix_kill_group(self.pid)
+            if not _wait_popen_bounded(self._popen, timeout):
+                with contextlib.suppress(OSError):
+                    self._popen.kill()
+                _wait_popen_bounded(self._popen, 0.5)
         except Exception:
             logger.exception("Failed to terminate browser process tree (pid=%d)", self.pid)
         finally:
-            self._close_watchdog()
-            self._close_job()
+            if self._popen.poll() is not None:
+                self._mark_exited()
 
     async def terminate_tree(self, *, timeout: float = _KILL_TIMEOUT) -> None:
-        """Force-kill the browser process tree without blocking the event loop; idempotent."""
-        if not self._claim_termination():
+        """Force-kill the browser process tree without blocking the event loop; repeatable."""
+        if not self.alive:
             return
         try:
-            if self._popen.poll() is not None:
-                return
             if sys.platform == "win32":
                 await asyncio.to_thread(_terminate_windows, self.pid, self._take_job())
             else:
@@ -389,11 +393,14 @@ class ChildProcess:
                 with contextlib.suppress(OSError):
                     self._popen.kill()
                 await asyncio.to_thread(_wait_popen_bounded, self._popen, 0.5)
+        except RuntimeError:
+            self.terminate_tree_sync(timeout=min(timeout, 1.5))
+            return
         except Exception:
             logger.exception("Failed to terminate browser process tree (pid=%d)", self.pid)
         finally:
-            self._close_watchdog()
-            self._close_job()
+            if self._popen.poll() is not None:
+                self._mark_exited()
 
 
 def _spawn_windows(argv: list[str], log_file: BinaryIO, *, headless: bool) -> ChildProcess:

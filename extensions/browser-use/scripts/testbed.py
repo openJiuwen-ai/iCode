@@ -9,6 +9,7 @@ build-once stdlib server so no ad-hoc ``*_smoke.py`` scripts are ever needed.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import threading
@@ -617,7 +618,13 @@ class _Handler(BaseHTTPRequestHandler):
             if query.get("mode", ["normal"])[0] == "drop":
                 with state.lock:
                     state.l1_drop_submissions.append(payload)
-                # Drop the connection immediately after committing so the client sees a real transport loss.
+                # Send a truncated HTTP response then close so clients observe a mid-response transport drop
+                # (Chromium's HTTP stack auto-retries 0-byte pre-header closes, not mid-response drops).
+                with contextlib.suppress(OSError):
+                    self.wfile.write(
+                        b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{"receipt":'
+                    )
+                    self.wfile.flush()
                 self.close_connection = True
                 self.connection.close()
                 return

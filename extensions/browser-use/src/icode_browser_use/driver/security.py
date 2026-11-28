@@ -49,9 +49,10 @@ async def check_url_and_dns(url: str, allowed_origins: frozenset[str]) -> None:
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except OSError:
-        # Let Chrome produce its own network error if DNS fails; do not misclassify as SSRF.
-        return
+    except OSError as exc:
+        raise BrowserError("blocked", f"DNS resolution failed for host {host!r}; navigation blocked.") from exc
+    if not infos:
+        raise BrowserError("blocked", f"DNS resolution returned no addresses for host {host!r}; navigation blocked.")
     for info in infos:
         sockaddr = info[4]
         raw_ip = str(sockaddr[0]).split("%", 1)[0]

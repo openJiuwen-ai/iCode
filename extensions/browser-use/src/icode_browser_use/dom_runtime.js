@@ -1,5 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-// Standalone DOM helper runtime for iCode browser-use v2 (loaded by driver/chrome.py).
+// Standalone DOM helper runtime for iCode browser-use v2 (runs exclusively in an isolated world).
 (() => {
   if (globalThis.__icodeBrowserV2) return;
 
@@ -74,8 +74,63 @@
     return all.length > 0 ? all[0] : null;
   }
 
+  function describeElement(el) {
+    if (!el || el.nodeType !== 1) return "another element";
+    const tag = (el.tagName || "element").toLowerCase();
+    const id = el.id ? "#" + String(el.id).slice(0, 32) : "";
+    const role = el.getAttribute("role");
+    return role ? tag + id + "[role=" + String(role).slice(0, 24) + "]" : tag + id;
+  }
+
+  function isSameOrLabelFor(hit, target) {
+    if (!hit || !target) return false;
+    if (hit === target || target.contains(hit)) return true;
+    if (hit.tagName === "LABEL" && (hit.control === target || hit.contains(target))) return true;
+    if (target.labels) {
+      for (const lbl of target.labels) {
+        if (lbl === hit || lbl.contains(hit)) return true;
+      }
+    }
+    return false;
+  }
+
+  function checkOcclusion(el) {
+    let cur = el;
+    let rect = cur.getBoundingClientRect();
+    let x = rect.left + rect.width / 2;
+    let y = rect.top + rect.height / 2;
+    let hops = 0;
+    while (cur && hops < 16) {
+      hops += 1;
+      const root = typeof cur.getRootNode === "function" ? cur.getRootNode() : cur.ownerDocument;
+      if (root && typeof root.elementsFromPoint === "function") {
+        const hits = root.elementsFromPoint(x, y);
+        if (hits && hits.length > 0) {
+          const top = hits[0];
+          if (!isSameOrLabelFor(top, cur)) {
+            return { occluded: true, occludedBy: describeElement(top) };
+          }
+        }
+      }
+      if (root && root.host) {
+        cur = root.host;
+        continue;
+      }
+      const win = cur.ownerDocument && cur.ownerDocument.defaultView;
+      if (win && win !== window && win.frameElement) {
+        const frameRect = win.frameElement.getBoundingClientRect();
+        x += frameRect.left;
+        y += frameRect.top;
+        cur = win.frameElement;
+        continue;
+      }
+      break;
+    }
+    return { occluded: false, occludedBy: "" };
+  }
+
   function viewportPoint(el) {
-    let rect = el.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
     let win = el.ownerDocument.defaultView;
     let x = rect.left + rect.width / 2;
     let y = rect.top + rect.height / 2;
@@ -106,11 +161,14 @@
         tag === "select" ||
         el.isContentEditable ||
         (tag === "input" && !["hidden", "button", "submit", "reset", "checkbox", "radio"].includes((el.type || "").toLowerCase())));
+    const occ = visible ? checkOcclusion(el) : { occluded: false, occludedBy: "" };
     return {
       found: true,
       visible,
       disabled,
       editable,
+      occluded: occ.occluded,
+      occludedBy: occ.occludedBy,
       tag,
       x: pt.x,
       y: pt.y,
@@ -294,12 +352,22 @@
     return { ok: true, url: window.location.href, totalMatched: total, items, scanCapped };
   }
 
-  function hasInteractive() {
-    if (document.readyState !== "interactive" && document.readyState !== "complete") return false;
+  function navReadiness() {
+    const domReady = document.readyState === "interactive" || document.readyState === "complete";
+    if (!domReady) return { ready: false, resources: 0, url: window.location.href, title: document.title };
     const interactive = document.querySelector("a,button,input,select,textarea,[role='button'],[role='link'],canvas");
-    if (interactive) return true;
-    const text = String((document.body && (document.body.innerText || document.body.textContent)) || "").trim();
-    return text.length > 0;
+    const hasText = String((document.body && (document.body.innerText || document.body.textContent)) || "").trim().length > 0;
+    let resources = 0;
+    try {
+      resources = performance.getEntriesByType("resource").length;
+    } catch (_e) {
+      resources = 0;
+    }
+    return { ready: Boolean(interactive || hasText), resources, url: window.location.href, title: document.title };
+  }
+
+  function pageMeta() {
+    return { url: window.location.href, title: document.title };
   }
 
   globalThis.__icodeBrowserV2 = {
@@ -313,6 +381,7 @@
     readText,
     checkWait,
     queryDom,
-    hasInteractive,
+    navReadiness,
+    pageMeta,
   };
 })();

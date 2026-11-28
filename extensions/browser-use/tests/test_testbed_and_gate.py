@@ -107,8 +107,8 @@ def test_testbed_serves_all_l1_to_l4_routes_and_ground_truth_apis() -> None:
         st_sub, sub_data = _post_json(tb.url("/api/l1-submit"), gate_mod.L1_EXPECTED_PAYLOAD)
         assert st_sub == 200 and sub_data == {"receipt": "REC-001", "count": 1}
 
-        # ?mode=drop commits the submission AND drops the transport connection without sending an HTTP response.
-        with pytest.raises((http.client.RemoteDisconnected, urllib.error.URLError, ConnectionError)):
+        # ?mode=drop commits the submission AND drops the transport mid-response.
+        with pytest.raises((http.client.HTTPException, urllib.error.URLError, ConnectionError)):
             _post_json(tb.url("/api/l1-submit?mode=drop"), {"full_name": "Drop Test"})
         assert len(tb.state.snapshot()["l1_drop_submissions"]) == 1
 

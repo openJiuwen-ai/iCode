@@ -137,6 +137,7 @@ class ActionOutcome:
     steps: tuple[StepReport, ...] = ()
     stop_reason: StopReason = ""
     warning: str = ""
+    total_steps: int = 0
 
 
 @dataclass(frozen=True, slots=True)

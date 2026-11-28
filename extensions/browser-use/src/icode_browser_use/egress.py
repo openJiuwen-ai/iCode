@@ -179,7 +179,7 @@ def render_action_outcome(
 ) -> str:
     sections = [render_state_header(outcome.state)]
     if outcome.steps:
-        n = len(outcome.steps)
+        n = max(outcome.total_steps, len(outcome.steps))
         items = [
             f"{s.index}/{n} {s.status} {s.op}"
             + (f" {_one(s.target, 32)}" if s.target else "")

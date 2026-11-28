@@ -1,0 +1,144 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Per-tab state and isolated-world JavaScript bridge (keeps helpers unreachable by page scripts)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..cdp import CDPClient
+from ..protocol import BrowserError, DialogInfo
+from .observe import RefTable
+
+_DOM_RUNTIME_JS = (Path(__file__).resolve().parent.parent / "dom_runtime.js").read_text(encoding="utf-8")
+_ISOLATED_WORLD_NAME = "icode_browser_v2"
+
+
+@dataclass
+class TabState:
+    tab_id: str
+    target_id: str
+    session_id: str
+    main_frame_id: str = ""
+    url: str = "about:blank"
+    title: str = ""
+    doc_epoch: int = 1
+    isolated_context_id: int | None = None
+    dom_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    blocked_error: str = ""
+    dialog: DialogInfo | None = None
+    dialog_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def __post_init__(self) -> None:
+        if not self.main_frame_id:
+            self.main_frame_id = self.target_id
+
+    def consume_blocked_error(self) -> str:
+        msg = self.blocked_error
+        self.blocked_error = ""
+        return msg
+
+    def invalidate_context(self) -> None:
+        self.isolated_context_id = None
+
+
+def _is_stale_context_error(exc: BrowserError) -> bool:
+    msg = exc.message.lower()
+    return "cannot find context" in msg or "execution context" in msg or "inspected target navigated" in msg
+
+
+async def ensure_isolated_context(cdp: CDPClient, tab: TabState) -> int:
+    """Create (or reuse) an isolated execution world on *tab*'s main frame and load ``dom_runtime.js``."""
+    if tab.isolated_context_id is not None:
+        return tab.isolated_context_id
+    frame_id = tab.main_frame_id
+    if not frame_id:
+        tree = await cdp.send("Page.getFrameTree", session_id=tab.session_id, timeout=5.0)
+        frame_id = str(((tree.get("frameTree") or {}).get("frame") or {}).get("id") or tab.target_id)
+        tab.main_frame_id = frame_id
+    world = await cdp.send(
+        "Page.createIsolatedWorld",
+        {"frameId": frame_id, "worldName": _ISOLATED_WORLD_NAME, "grantUniveralAccess": False},
+        session_id=tab.session_id,
+        timeout=5.0,
+    )
+    ctx_id = world.get("executionContextId")
+    if not isinstance(ctx_id, int) or isinstance(ctx_id, bool):
+        raise BrowserError("unavailable", "Chrome did not return an isolated executionContextId.")
+    res = await cdp.send(
+        "Runtime.evaluate",
+        {"expression": _DOM_RUNTIME_JS, "contextId": ctx_id, "returnByValue": True},
+        session_id=tab.session_id,
+        timeout=5.0,
+    )
+    if "exceptionDetails" in res:
+        raise BrowserError("unavailable", "Failed to initialize isolated DOM runtime.")
+    tab.isolated_context_id = ctx_id
+    return ctx_id
+
+
+async def eval_isolated(cdp: CDPClient, tab: TabState, expr: str, *, timeout: float = 10.0) -> Any:
+    """Evaluate *expr* inside *tab*'s isolated world, recreating the world once on navigation races."""
+    for attempt in range(2):
+        ctx_id = await ensure_isolated_context(cdp, tab)
+        try:
+            res = await cdp.send(
+                "Runtime.evaluate",
+                {"expression": expr, "contextId": ctx_id, "returnByValue": True, "awaitPromise": True},
+                session_id=tab.session_id,
+                timeout=timeout,
+            )
+        except BrowserError as exc:
+            if attempt == 0 and _is_stale_context_error(exc):
+                tab.invalidate_context()
+                continue
+            raise
+        if "exceptionDetails" in res:
+            desc = str(res["exceptionDetails"].get("text") or "JavaScript evaluation error")
+            if attempt == 0 and "not defined" in desc.lower():
+                tab.invalidate_context()
+                continue
+            raise BrowserError("bad_request", desc)
+        return res.get("result", {}).get("value")
+    raise BrowserError("unavailable", "Isolated execution context could not be stabilized.")
+
+
+async def call_runtime(cdp: CDPClient, tab: TabState, fn: str, *args: Any, timeout: float = 10.0) -> Any:
+    encoded = ", ".join(json.dumps(arg, ensure_ascii=False) for arg in args)
+    return await eval_isolated(cdp, tab, f"globalThis.__icodeBrowserV2.{fn}({encoded})", timeout=timeout)
+
+
+async def call_on_ref(cdp: CDPClient, tab: TabState, refs: RefTable, ref: str, fn: str, *args: Any) -> Any:
+    """Resolve scoped *ref* into *tab*'s isolated world and invoke ``__icodeBrowserV2.<fn>(el, ...)``."""
+    backend_id = refs.resolve(ref, tab_id=tab.tab_id, doc_epoch=tab.doc_epoch)
+    ctx_id = await ensure_isolated_context(cdp, tab)
+    try:
+        resolved = await cdp.send(
+            "DOM.resolveNode",
+            {"backendNodeId": backend_id, "executionContextId": ctx_id},
+            session_id=tab.session_id,
+            timeout=5.0,
+        )
+    except BrowserError as exc:
+        raise BrowserError("stale_ref", f"Element ref {ref!r} is stale; read the latest [VIEW].") from exc
+    obj_id = str((resolved.get("object") or {}).get("objectId") or "")
+    if not obj_id:
+        raise BrowserError("stale_ref", f"Element ref {ref!r} could not be resolved; read the latest [VIEW].")
+    res = await cdp.send(
+        "Runtime.callFunctionOn",
+        {
+            "objectId": obj_id,
+            "functionDeclaration": f"function(...a) {{ return globalThis.__icodeBrowserV2.{fn}(this, ...a); }}",
+            "arguments": [{"value": a} for a in args],
+            "returnByValue": True,
+        },
+        session_id=tab.session_id,
+        timeout=8.0,
+    )
+    if "exceptionDetails" in res:
+        raise BrowserError("stale_ref", f"Element ref {ref!r} failed evaluation; read the latest [VIEW].")
+    return res.get("result", {}).get("value")

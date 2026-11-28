@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Micro-batch action pipeline: executes 1-8 steps with 4 physical stop gates."""
+"""Micro-batch action pipeline: executes 1-8 steps with 4 physical stop gates and occlusion checks."""
 
 from __future__ import annotations
 
@@ -49,6 +49,10 @@ class PipelineHost(Protocol):
 
     def require_cdp(self) -> CDPClient: ...
 
+    async def send_dialog_interruptible(
+        self, tab: Any, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0
+    ) -> dict[str, Any] | None: ...
+
     async def refresh_tab_meta(self, tab: Any) -> None: ...
 
     async def capture_state(self, tab: Any) -> PageState: ...
@@ -65,30 +69,38 @@ class PipelineHost(Protocol):
 
     def popup_opened(self) -> bool: ...
 
+    async def wait_pending_attaches(self, *, timeout: float = 2.0) -> None: ...
+
     def end_popup_tracking(self) -> None: ...
 
 
-async def dispatch_click(cdp: CDPClient, session_id: str, x: float, y: float) -> None:
+async def dispatch_click(host: PipelineHost, tab: PipelineTab, x: float, y: float) -> None:
     for kind, count in (("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)):
+        if tab.dialog is not None:
+            return
         params: dict[str, Any] = {"type": kind, "x": x, "y": y}
         if count:
             params["button"] = "left"
             params["clickCount"] = count
-        await cdp.send("Input.dispatchMouseEvent", params, session_id=session_id, timeout=5.0)
+        await host.send_dialog_interruptible(tab, "Input.dispatchMouseEvent", params, timeout=5.0)
+        if tab.dialog is not None:
+            return
 
 
-async def _press_key(cdp: CDPClient, session_id: str, raw_key: str) -> None:
+async def _press_key(host: PipelineHost, tab: PipelineTab, raw_key: str) -> None:
     key, code, vk = _KEY_DEFS.get(raw_key.strip().lower(), (raw_key, raw_key, 0))
     payload: dict[str, Any] = {"type": "keyDown", "key": key, "code": code}
     if vk:
         payload["windowsVirtualKeyCode"] = vk
     if len(key) == 1:
         payload["text"] = key
-    await cdp.send("Input.dispatchKeyEvent", payload, session_id=session_id, timeout=5.0)
+    await host.send_dialog_interruptible(tab, "Input.dispatchKeyEvent", payload, timeout=5.0)
+    if tab.dialog is not None:
+        return
     up = dict(payload)
     up["type"] = "keyUp"
     up.pop("text", None)
-    await cdp.send("Input.dispatchKeyEvent", up, session_id=session_id, timeout=5.0)
+    await host.send_dialog_interruptible(tab, "Input.dispatchKeyEvent", up, timeout=5.0)
 
 
 async def _wait_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) -> None:
@@ -96,6 +108,8 @@ async def _wait_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep)
     while True:
         if not host.is_open:
             raise CDPConnectionClosed("Browser closed while waiting.")
+        if tab.dialog is not None:
+            return
         matched = await host.call_runtime(
             tab, "checkWait", step.until or "text", step.selector, step.value, timeout=3.0
         )
@@ -110,7 +124,7 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
     if step.op == "click_xy":
         x = 0.0 if step.x is None else step.x
         y = 0.0 if step.y is None else step.y
-        await dispatch_click(host.require_cdp(), tab.session_id, x, y)
+        await dispatch_click(host, tab, x, y)
         return
     if step.op in {"click", "hover"}:
         info = (
@@ -121,15 +135,20 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
         if not isinstance(info, dict) or not info.get("found"):
             code = "stale_ref" if step.ref else "not_found"
             raise BrowserError(code, f"Target {step.ref or step.selector!r} was not found.")
+        if not info.get("visible"):
+            raise BrowserError("not_found", f"Target {step.ref or step.selector!r} is not visible.")
         if info.get("disabled"):
             raise BrowserError("bad_request", f"Target {step.ref or step.selector!r} is disabled.")
+        if step.op == "click" and info.get("occluded"):
+            blocker = str(info.get("occludedBy") or "another element")
+            raise BrowserError("occluded", f"Target {step.ref or step.selector!r} is occluded by {blocker}.")
         x, y = float(info["x"]), float(info["y"])
         if step.op == "hover":
-            await host.require_cdp().send(
-                "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, session_id=tab.session_id
+            await host.send_dialog_interruptible(
+                tab, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}
             )
         else:
-            await dispatch_click(host.require_cdp(), tab.session_id, x, y)
+            await dispatch_click(host, tab, x, y)
         return
     if step.op == "fill":
         res = (
@@ -157,7 +176,7 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
             raise BrowserError("not_found", str((res or {}).get("message") or "scroll failed."))
         return
     if step.op == "press":
-        await _press_key(host.require_cdp(), tab.session_id, step.value)
+        await _press_key(host, tab, step.value)
         return
     if step.op == "wait":
         await _wait_step(host, tab, step)
@@ -193,8 +212,12 @@ async def execute_batch(
                 reports.append(StepReport(idx, step.op, "error", target, exc.message))
                 stop_reason = "step_failed"
                 break
+            if tab.dialog is not None:
+                stop_reason = "dialog_opened"
+                break
             if step.op in {"click", "click_xy", "press"}:
                 await host.sleep_interruptible(0.08)
+                await host.wait_pending_attaches()
             if tab.dialog is not None:
                 stop_reason = "dialog_opened"
                 break
@@ -215,4 +238,4 @@ async def execute_batch(
     finally:
         host.end_popup_tracking()
     state = await host.capture_state(tab) if tab.dialog is None else host.dialog_state(tab)
-    return ActionOutcome(state=state, steps=tuple(reports), stop_reason=stop_reason)
+    return ActionOutcome(state=state, steps=tuple(reports), stop_reason=stop_reason, total_steps=len(steps))
