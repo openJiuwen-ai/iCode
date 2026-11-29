@@ -573,11 +573,11 @@ async def test_begin_delete_session_canonicalizes_short_ids_and_scopes_by_cwd(tm
     )
     manager = _manager(str(project), store)
 
-    canonical = await manager.begin_delete_session(cwd=str(project), session_id="saved-session")
     from_short = await manager.begin_delete_session(cwd=str(project), session_id=session_short_id("saved-session"))
 
-    assert canonical == "saved-session"
-    assert from_short == canonical
+    assert from_short == "saved-session"
+    with pytest.raises(AcpSessionError, match="already being deleted"):
+        await manager.begin_delete_session(cwd=str(project), session_id="saved-session")
     with pytest.raises(AcpSessionError):
         await manager.begin_delete_session(cwd=str(other), session_id="saved-session")
     with pytest.raises(AcpSessionError):
