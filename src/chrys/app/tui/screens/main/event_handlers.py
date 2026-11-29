@@ -2254,6 +2254,7 @@ class BackendEventHandler:
                 self.refresh_hook_indicator()
                 ui.set_input_clipboard_dir(None)
                 await self._reset_chat_for_session_change("")
+                self._callbacks.refresh_workspace()
             if s.agent_loading:
                 self._agent_load().fail(f"{display_full}\n{raw_msg}" if with_raw else display_full)
             ui.flash_status(STATUS_ERROR.bind(message=short_msg), error=True)

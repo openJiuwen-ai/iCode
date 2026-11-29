@@ -15,6 +15,7 @@ from chrys.foundation.events.types import (
     InvocationSideQuestionEnded,
     InvocationSideQuestionFailed,
     RollbackResult,
+    SessionSaved,
     SideQuestionCancelled,
     SideQuestionHistoryRequested,
     SideQuestionRequested,
@@ -95,15 +96,20 @@ class SideQuestions:
         self._memory_entries: tuple[SideQuestionEntry, ...] = ()
         self._active: _Question | None = None
         self._run_tasks: set[asyncio.Task[None]] = set()
-        self._commit_tasks: set[asyncio.Task[None]] = set()
+        self._commit_tasks: dict[asyncio.Task[None], threading.Event] = {}
         self._closed = False
         self._writes_cancelled = threading.Event()
 
     @property
     def blocks_takeover(self) -> bool:
         """An answer can outlive its failed save as the only copy in this window."""
-        return bool(self._run_tasks or self._commit_tasks) or (
-            self._unsaved_answer_session_id is not None and self._unsaved_answer_session_id == self._session.session_id
+        return (
+            bool(self._run_tasks)
+            or self._writes_cancelled in self._commit_tasks.values()
+            or (
+                self._unsaved_answer_session_id is not None
+                and self._unsaved_answer_session_id == self._session.session_id
+            )
         )
 
     async def subscribe(self) -> None:
@@ -254,8 +260,8 @@ class SideQuestions:
                 # Present the answer independently of disk I/O. Completed answers remain available
                 # in this session even if best-effort persistence fails.
                 commit = asyncio.create_task(self._persist(active, entry))
-                self._commit_tasks.add(commit)
-                commit.add_done_callback(self._commit_tasks.discard)
+                self._commit_tasks[commit] = active.writes_cancelled
+                commit.add_done_callback(self._commit_tasks.pop)
                 projector = ContentProjector(active.emitter, shows_whole_segments=True)
                 await projector.publish_text("answer", answer)
                 if self._is_current(active):
@@ -285,7 +291,7 @@ class SideQuestions:
         if self._store is None or active.writes_cancelled.is_set():
             return
         try:
-            await self._store.save_side_question(
+            created_archive = await self._store.save_side_question(
                 active.emitter.origin.session_id, entry, active.seed, cancelled=active.writes_cancelled
             )
         except Exception:
@@ -293,6 +299,9 @@ class SideQuestions:
             if not active.writes_cancelled.is_set():
                 self._unsaved_answer_session_id = active.emitter.origin.session_id
                 await active.emitter.publish(InvocationSideQuestionFailed(origin=active.emitter.origin, kind="save"))
+        else:
+            if created_archive:
+                await self._bus.publish(SessionSaved(session_id=active.emitter.origin.session_id))
 
     async def read_history(self, event: SideQuestionHistoryRequested) -> None:
         session_id = self._session.session_id
@@ -351,14 +360,16 @@ class SideQuestions:
 
         Store workers check the invalidation under the existing session write lock. A worker
         already holding it finishes before deletion; a queued one cannot recreate a deleted session.
-        Cancel run and commit tasks with a short cleanup grace period. Session operations never
-        await the store workers themselves, which may be waiting for the session write lock.
+        On a session change, stop running questions and let commits finish in the background.
+        A commit already holding the lock can then report that it created an archive. Closing
+        the engine cancels commit tasks as well.
         """
         self._writes_cancelled.set()
         self._writes_cancelled = threading.Event()
         self._memory_session, self._memory_entries = "", ()
         self._unsaved_answer_session_id = None
-        await self._stop(tuple(self._run_tasks | self._commit_tasks))
+        tasks = self._run_tasks | self._commit_tasks.keys() if self._closed else self._run_tasks
+        await self._stop(tuple(tasks))
 
     async def _stop(self, tasks: tuple[asyncio.Task[None], ...]) -> None:
         cancelled = self._cancel_active()
