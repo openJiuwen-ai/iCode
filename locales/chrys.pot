@@ -5247,6 +5247,25 @@ msgstr ""
 msgid "tui.btw.failed"
 msgstr ""
 
+#. English: A follow-up is already queued. Wait for it to run, or press Esc to
+#. cancel it.
+#. chrys-meta={"fingerprint":"6e55a7749aabad26595d4c68842f2a87268b5d85d7948dc6df93cc77e638d9fb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.follow_up_pending"
+msgstr ""
+
+#. English: Ask a follow-up...
+#. chrys-meta={"fingerprint":"c2f8426e6a44ccc051e9d93edca8f9129b24b093667512af33642060e5aaaa2d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.follow_up_placeholder"
+msgstr ""
+
+#. English: This side question was interrupted and is not saved.
+#. chrys-meta={"fingerprint":"d4304dae04c5f01490a2be1d14402079a1b9dccfb117ceea3bac8b7fe0306fa9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.interrupted"
+msgstr ""
+
 #. English: Next side question
 #. chrys-meta={"fingerprint":"dfe2b73c9ca1cdd7246bea7ccedf0ef42aa2a68581467df9821e2346530eb6ef","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
@@ -5269,6 +5288,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"868d8746d7e4b42628701a19d6e690b87aba5774ee5f5dc5774b509ada6d57dd","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
 msgid "tui.btw.question"
+msgstr ""
+
+#. English: Queued · Esc to cancel
+#. chrys-meta={"fingerprint":"211d5fb2d3f13c3bc596b443262bba59322ef16b48110bc6590c641272f95086","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.queued"
 msgstr ""
 
 #. English: Side question history could not be read. Your saved file was kept.
@@ -5294,6 +5319,18 @@ msgstr ""
 #. chrys-meta={"fingerprint":"5c53a809d60b05f1916183b7107cdb107cabe7a7504aa532a82aefc2de32840d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/chrome/input_bar.py
 msgid "tui.btw.send"
+msgstr ""
+
+#. English: Ask
+#. chrys-meta={"fingerprint":"143604dbd32c3a502f2bb12cb69361c62d8a5e7c07ccce16ac61759c094db606","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.send_follow_up"
+msgstr ""
+
+#. English: Stop
+#. chrys-meta={"fingerprint":"2daa1a836bbe1f64cc789345cc84a4d878b90c6aae2d9e5cd4717190db2d28db","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.stop"
 msgstr ""
 
 #. English: Thinking...

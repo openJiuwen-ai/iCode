@@ -38,7 +38,7 @@ In this table:
 
 | Command and usage | Aliases | Description | Options |
 | --- | --- | --- | --- |
-| `/btw [question]` | — | Ask a side question using the current conversation while the main task continues. The answer appears in a separate card below the chat. See [Ask a side question](../guides/daily-use/sessions.md#ask-a-side-question). | `question`: optional; may span multiple lines. Omit it to reopen saved side questions for this session. |
+| `/btw [question]` | — | Ask a side question using the current conversation while the main task continues. The answer appears in a separate card below the chat, where you can also follow up on the thread. See [Ask a side question](../guides/daily-use/sessions.md#ask-a-side-question). | `question`: optional; may span multiple lines. Omit it to reopen saved side questions for this session. |
 | `/new` | — | Start a new session and keep the current session. See [Switch to a new session](../guides/daily-use/sessions.md#switch-to-a-new-session). | — |
 | `/clear` | — | Delete the current session and start a new one. This cannot be undone after confirmation. See [Switch to a new session](../guides/daily-use/sessions.md#switch-to-a-new-session). | — |
 | `/exit` | `/quit` | Exit iCode and return to the terminal. | — |

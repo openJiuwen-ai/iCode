@@ -5283,6 +5283,25 @@ msgstr "暂无顺便问记录。输入 /btw <问题> 开始提问。"
 msgid "tui.btw.failed"
 msgstr "顺便问未能完成，请关闭后重新提问。"
 
+#. English: A follow-up is already queued. Wait for it to run, or press Esc to
+#. cancel it.
+#. chrys-meta={"fingerprint":"6e55a7749aabad26595d4c68842f2a87268b5d85d7948dc6df93cc77e638d9fb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.follow_up_pending"
+msgstr "已有一条排队的追问，请等待其运行或按 Esc 取消。"
+
+#. English: Ask a follow-up...
+#. chrys-meta={"fingerprint":"c2f8426e6a44ccc051e9d93edca8f9129b24b093667512af33642060e5aaaa2d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.follow_up_placeholder"
+msgstr "输入追问…"
+
+#. English: This side question was interrupted and is not saved.
+#. chrys-meta={"fingerprint":"d4304dae04c5f01490a2be1d14402079a1b9dccfb117ceea3bac8b7fe0306fa9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.interrupted"
+msgstr "该轮侧问已中断，未保存。"
+
 #. English: Next side question
 #. chrys-meta={"fingerprint":"dfe2b73c9ca1cdd7246bea7ccedf0ef42aa2a68581467df9821e2346530eb6ef","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
@@ -5306,6 +5325,12 @@ msgstr "上一个顺便问"
 #: src/chrys/app/tui/widgets/btw.py
 msgid "tui.btw.question"
 msgstr "问题"
+
+#. English: Queued · Esc to cancel
+#. chrys-meta={"fingerprint":"211d5fb2d3f13c3bc596b443262bba59322ef16b48110bc6590c641272f95086","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.queued"
+msgstr "已排队 · Esc 取消"
 
 #. English: Side question history could not be read. Your saved file was kept.
 #. chrys-meta={"fingerprint":"a26d854d6bf7dbae8ba50b9e226f943c50d2a9353a5aae329043660fffc05cd5","multiline":false,"placeholders":[]}
@@ -5331,6 +5356,18 @@ msgstr "这条顺便问的回答未能保存，离开此会话前仍可查看。
 #: src/chrys/app/tui/widgets/chrome/input_bar.py
 msgid "tui.btw.send"
 msgstr "发送顺便问"
+
+#. English: Ask
+#. chrys-meta={"fingerprint":"143604dbd32c3a502f2bb12cb69361c62d8a5e7c07ccce16ac61759c094db606","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.send_follow_up"
+msgstr "提问"
+
+#. English: Stop
+#. chrys-meta={"fingerprint":"2daa1a836bbe1f64cc789345cc84a4d878b90c6aae2d9e5cd4717190db2d28db","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.stop"
+msgstr "停止"
 
 #. English: Thinking...
 #. chrys-meta={"fingerprint":"4b4ca080bc36c9e58a1cfb4e47bf7b603b5381bd3ca3353a6ce22c2e2bf8b017","multiline":false,"placeholders":[]}
