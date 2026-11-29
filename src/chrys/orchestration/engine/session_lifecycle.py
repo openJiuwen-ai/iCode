@@ -11,6 +11,7 @@ import logging
 import os
 import shutil
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -53,6 +54,7 @@ from chrys.foundation.models.workspace import (
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.platform.files import surrogate_safe_text, unlink_with_retry
 from chrys.foundation.trajectory.event_types import RuntimeFinishReason as TrajectoryRuntimeFinishReason
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.once_close import finish_close
 from chrys.foundation.util.session_ids import session_short_id
@@ -446,6 +448,9 @@ class _RestoreResume:
     identity: tuple[int, int] | str
 
 
+_FRESH_RESTART: ContextVar[SessionLifecycle | None] = ContextVar("fresh_restart_lifecycle", default=None)
+
+
 class SessionLifecycle:
     """Orchestrates session startup, reload, restore, reset, fork, deletion, and shutdown."""
 
@@ -472,6 +477,8 @@ class SessionLifecycle:
         side_questions: SideQuestions,
     ) -> None:
         self._session = session
+        self._process_closing = False
+        self._fresh_restart_task: asyncio.Task[None] | None = None
         self._startup_cwd = safe_getcwd()
         self._current = current
         self._loader = loader
@@ -622,9 +629,11 @@ class SessionLifecycle:
             self.workspaces.begin_session()
         snapshot = workspace_snapshot
         if snapshot is None:
-            snapshot = self.workspaces.snapshot() if operation == "startup" else RegistrySnapshot()
+            snapshot = await self.workspaces.read_snapshot() if operation == "startup" else RegistrySnapshot()
         if workspace_id is not None:
-            workspace_plan = self.workspaces.plan(
+            workspace_plan = await run_abandonable(
+                "icode-workspace-plan",
+                self.workspaces.plan,
                 workspace=workspace or self._session.workspace or Workspace.from_cwd(),
                 opened_cwd=workspace.primary_cwd if workspace is not None else "",
                 snapshot=snapshot,
@@ -662,7 +671,15 @@ class SessionLifecycle:
                 self._settings_handle.check_prepared(settings)
                 profiles = await self._loader.stage_restore_profiles()
                 profile = profiles.updated_agent(profile) or profile
-                await commit_workspace.save_async(lambda: session_id)
+
+                def validate_startup() -> str:
+                    if self._session.shutting_down or self._session.session_id != session_id:
+                        raise ConfigError(_RESTORE_SESSION_CHANGED.bind())
+                    self._settings_handle.check_prepared(settings)
+                    profiles.check_versions()
+                    return session_id
+
+                await commit_workspace.save_async(validate_startup)
                 await self._loader.normalize_candidate_profiles(profiles)
                 profiles.install()
 
@@ -937,8 +954,23 @@ class SessionLifecycle:
         """
         await self._teardown(release_lock=False, close_mcp=False, keep_side_answers=keep_side_answers)
 
+    def begin_shutdown(self) -> None:
+        """Prevent a committed session replacement from continuing past process shutdown."""
+        if self._process_closing:
+            return
+        self._process_closing = True
+        self._session.mark_closing()
+        if _FRESH_RESTART.get() is self:
+            # A callback of the replacement itself can await shutdown.
+            self._fresh_restart_task = None
+        elif self._fresh_restart_task is not None:
+            self._fresh_restart_task.cancel()
+
     async def shutdown(self) -> None:
-        """Close the session and process resources."""
+        """Close the session and process resources after any replacement has unwound."""
+        self.begin_shutdown()
+        if self._fresh_restart_task is not None:
+            await asyncio.gather(self._fresh_restart_task, return_exceptions=True)
         await self._teardown(release_lock=True, close_mcp=True)
 
     async def _stop_background_tasks(self) -> None:
@@ -1403,9 +1435,13 @@ class SessionLifecycle:
             return current
         return {**current, **active_model_profile_fields(saved)}
 
-    def _restore_resume(self) -> _RestoreResume | None:
+    async def _restore_resume(self) -> _RestoreResume | None:
         cwd = self._session.workspace_cwd()
-        return _RestoreResume(cwd, path_identity(cwd)) if os.path.isdir(cwd) else None
+
+        def inspect_cwd() -> _RestoreResume | None:
+            return _RestoreResume(cwd, path_identity(cwd)) if os.path.isdir(cwd) else None
+
+        return await run_abandonable("icode-workspace-folders", inspect_cwd)
 
     async def _discard_incomplete_session(self, resume_at: _RestoreResume | None) -> None:
         try:
@@ -1544,7 +1580,7 @@ class SessionLifecycle:
                             return False
 
             profile = self._session.agent_profile
-            resume_at = self._restore_resume()
+            resume_at = await self._restore_resume()
             restore_state = (
                 _reset_restore_history_state(self._current.loaded.bindings.backend.history_state)
                 if self._current.loaded is not None
@@ -1675,7 +1711,7 @@ class SessionLifecycle:
             await self._session.todo_tracker.restore(todo_state)
         if profile is None:
             return
-        resume_at = self._restore_resume()
+        resume_at = await self._restore_resume()
         try:
             await self.start(profile, operation="reset_failed")
         except Exception as exc:
@@ -1720,9 +1756,16 @@ class SessionLifecycle:
             else:
                 plan = await self._plan_implicit_new_session(outgoing_id) if self._session.workspace_id else None
                 staged_loaded = None
+            resume_at = await self._restore_resume()
+            if self._process_closing:
+                return
             self._permits.commit_session_transition(owner)
             committed = True
-            await self._start_fresh_session(plan, staged_loaded, outgoing_id=outgoing_id, profile=profile)
+            await self._permits.finish_committed_session_step(
+                lambda: self._start_fresh_session(
+                    plan, staged_loaded, outgoing_id=outgoing_id, profile=profile, resume_at=resume_at
+                )
+            )
         except Exception as exc:
             error = exc
         finally:
@@ -1754,9 +1797,11 @@ class SessionLifecycle:
         workspaces = self.workspaces
         source_id = self._session.workspace_id
         confirmation = event.confirmation
-        snapshot = workspaces.snapshot()
+        snapshot = await workspaces.read_snapshot()
         if event.workspace_id is not None:
-            plan = workspaces.plan(
+            plan = await run_abandonable(
+                "icode-workspace-plan",
+                workspaces.plan,
                 workspace=workspace,
                 live_plan=self._session.workspace_plan,
                 snapshot=snapshot,
@@ -1767,19 +1812,23 @@ class SessionLifecycle:
         else:
             if event.primary_cwd or workspace.id:
                 workspace = Workspace.from_cwd(event.primary_cwd or workspace.primary_cwd)
-            if missing := workspace.missing_primary():
-                source = self._session.session_workspace
-                workspace_name = (
-                    source.name
-                    if source is not None and same_directory(source.primary_cwd, missing, realpath_fallback=True)
-                    else None
-                )
-                raise MissingWorkspacePrimary(missing, workspace_name=workspace_name)
-            if confirmation is not None:
-                if not confirmation.matches(source_id, workspace.primary_cwd):
-                    raise LeaveConfirmationRequired()
-                workspace = Workspace.from_cwd(confirmation.primary_cwd)
-            plan = workspaces.plan(workspace=workspace, snapshot=snapshot)
+            source = self._session.session_workspace
+
+            def plan_unspecified(destination: Workspace) -> WorkspacePlan:
+                if missing := destination.missing_primary():
+                    workspace_name = (
+                        source.name
+                        if source is not None and same_directory(source.primary_cwd, missing, realpath_fallback=True)
+                        else None
+                    )
+                    raise MissingWorkspacePrimary(missing, workspace_name=workspace_name)
+                if confirmation is not None:
+                    if not confirmation.matches(source_id, destination.primary_cwd):
+                        raise LeaveConfirmationRequired()
+                    destination = Workspace.from_cwd(confirmation.primary_cwd)
+                return workspaces.plan(workspace=destination, snapshot=snapshot)
+
+            plan = await run_abandonable("icode-workspace-plan", plan_unspecified, workspace)
         staged_loaded = await self.stage_workspace_settings(plan.workspace.primary_cwd)
         return plan, staged_loaded
 
@@ -1787,13 +1836,15 @@ class SessionLifecycle:
         installed = self._session.session_workspace
         if installed is None:
             return self._session.workspace_plan
-        if missing := installed.missing_primary():
+        if missing := await run_abandonable("icode-workspace-folders", installed.missing_primary):
             raise MissingWorkspacePrimary(missing, workspace_name=installed.name)
         latest = await self.workspaces.inherited_workspace(installed, session_id)
         if latest is installed:
             # A failed registry read preserves the installed plan, including its missing entries.
             return self._session.workspace_plan
-        return self.workspaces.plan(
+        return await run_abandonable(
+            "icode-workspace-plan",
+            self.workspaces.plan,
             workspace=latest if latest is not None else Workspace.from_cwd(installed.primary_cwd),
             snapshot=RegistrySnapshot(),
         )
@@ -1803,7 +1854,8 @@ class SessionLifecycle:
     ) -> LoadedSettings:
         """Resolve and route settings under the target root while holding its lifecycle permit."""
         old_loaded = self._settings_handle.base
-        candidate = await asyncio.to_thread(
+        candidate = await run_abandonable(
+            "icode-workspace-settings",
             settings_loader or load_settings,
             workdir=Path(cwd),
             eval_context=self._reload_eval_context(),
@@ -1823,7 +1875,7 @@ class SessionLifecycle:
         directory, the next build tries again.
         """
         installed = self._settings_handle.base.workdir_identity
-        if installed is None or installed == path_identity(cwd):
+        if installed is None or installed == await run_abandonable("icode-workspace-folders", path_identity, cwd):
             return None
         try:
             return await self.stage_workspace_settings(cwd)
@@ -1849,20 +1901,26 @@ class SessionLifecycle:
         *,
         outgoing_id: str | None,
         profile: AgentProfile,
+        resume_at: _RestoreResume | None,
     ) -> None:
         """Close the previous conversation after the transition has committed."""
+        if self._process_closing:
+            return
         session_workspace = (
             workspace_plan.workspace if workspace_plan is not None and workspace_plan.workspace_id else None
         )
-        resume_at = self._restore_resume()
         registry = self.workspaces.registry
         commit = (
             MembershipWrite(registry, session_workspace, best_effort=True)
             if registry is not None and session_workspace is not None
             else None
         )
+        token = _FRESH_RESTART.set(self)
+        self._fresh_restart_task = asyncio.current_task()
         try:
             await self.close_session()
+            if self._process_closing:
+                return
             self.reset_turn_runtime_after_session_shutdown()
             self.reset_for_restart(None)
             self.workspaces.begin_session()
@@ -1874,6 +1932,8 @@ class SessionLifecycle:
                 commit_workspace=commit,
             )
         except BaseException as exc:
+            if self._process_closing:
+                raise
             if outgoing_id is not None and self._current.loaded is not None and self._session.guard.owns(outgoing_id):
                 # A failed closing save can still be retried on the outgoing session.
                 raise
@@ -1885,14 +1945,23 @@ class SessionLifecycle:
                 await self._discard_incomplete_session(resume_at)
             raise
         finally:
-            # Recorded at the commit point and reported here, so a cancel since cannot drop it.
-            if commit is not None and commit.failure is not None and session_workspace is not None:
-                await self.workspaces.warn_membership_write(
-                    self._session.session_id,
-                    NEW_MEMBERSHIP_WRITE_FAILED.bind(name=session_workspace.name),
-                    commit.failure,
-                )
-        await self._publish_settings_warnings(staged_loaded)
+            try:
+                if (
+                    not self._process_closing
+                    and commit is not None
+                    and commit.failure is not None
+                    and session_workspace is not None
+                ):
+                    await self.workspaces.warn_membership_write(
+                        self._session.session_id,
+                        NEW_MEMBERSHIP_WRITE_FAILED.bind(name=session_workspace.name),
+                        commit.failure,
+                    )
+            finally:
+                self._fresh_restart_task = None
+                _FRESH_RESTART.reset(token)
+        if not self._process_closing:
+            await self._publish_settings_warnings(staged_loaded)
 
     async def on_session_clear(self, event: SessionClear) -> None:
         """Delete the ACTIVE session and start a fresh one as one fenced transition.
@@ -1927,13 +1996,18 @@ class SessionLifecycle:
                     failure_message = str(exc)
                     failure_display = workspace_error_display(exc) or _CLEAR_SESSION_FAILED.bind(detail=failure_message)
                 else:
+                    resume_at = await self._restore_resume()
+                    if self._process_closing:
+                        return
                     failure = await self._delete_session_reporting(event.session_id)
                     if failure is not None:
                         failure_message = failure.message
                     else:
                         self._permits.commit_session_transition(transition_owner)
                         await self._permits.finish_committed_session_step(
-                            lambda: self._start_fresh_session(plan, None, profile=profile, outgoing_id=event.session_id)
+                            lambda: self._start_fresh_session(
+                                plan, None, profile=profile, outgoing_id=event.session_id, resume_at=resume_at
+                            )
                         )
         finally:
             self._permits.finish_session_transition(transition_owner)
@@ -1961,7 +2035,7 @@ class SessionLifecycle:
         defer_file_repairs = strict or confirmation is not None
         snapshot = event.workspace_snapshot
         if snapshot is None:
-            snapshot = RegistrySnapshot() if for_rollback else self.workspaces.snapshot()
+            snapshot = RegistrySnapshot() if for_rollback else await self.workspaces.read_snapshot()
         target_lock: FileLock | None = None
         transition_owner: str | None = None
         restore_incomplete = False
@@ -2066,7 +2140,7 @@ class SessionLifecycle:
 
             async def check_restore_cwd(path: str) -> bool:
                 nonlocal cwd_warning
-                if not path or os.path.isdir(path):
+                if not path or await run_abandonable("icode-workspace-folders", os.path.isdir, path):
                     return True
                 if restoring_current:
                     cwd_warning = f"Working directory no longer exists: {surrogate_safe_text(path)}"
@@ -2122,8 +2196,11 @@ class SessionLifecycle:
                 and confirmation is None
             ):
                 try:
-                    opened_cwd = validate_workspace_primary(
-                        early_workspace.primary_cwd, workspace_name=early_workspace.name
+                    opened_cwd = await run_abandonable(
+                        "icode-workspace-folders",
+                        validate_workspace_primary,
+                        early_workspace.primary_cwd,
+                        workspace_name=early_workspace.name,
                     )
                 except MissingWorkspacePrimary as exc:
                     await refuse_missing_cwd(early_workspace.primary_cwd, primary_error=exc)
@@ -2245,13 +2322,13 @@ class SessionLifecycle:
 
             ordinary_workspace = restore_workspace(requested_cwd) if requested_cwd is not None else None
             # Taken inside the fence, so a reload that finished first is what a failure returns to.
-            resume_at = self._restore_resume()
+            resume_at = await self._restore_resume()
 
             left_name = None
             if confirmation is not None:
                 # A picker snapshot describes what the user saw. Check its confirmation
                 # against membership under the restore lock and transition fence.
-                snapshot = self.workspaces.snapshot()
+                snapshot = await self.workspaces.read_snapshot()
                 early_workspace = snapshot.session_workspace(membership_session_id)
                 saved_workspace_membership = snapshot.maps_session(membership_session_id)
             if ordinary_workspace is not None:
@@ -2275,7 +2352,9 @@ class SessionLifecycle:
                     workspace_plan = (
                         live_plan
                         if for_rollback and live_plan is not None and live_plan.workspace_id
-                        else self.workspaces.plan(
+                        else await run_abandonable(
+                            "icode-workspace-plan",
+                            self.workspaces.plan,
                             workspace=requested_workspace,
                             snapshot=snapshot,
                             live_plan=live_plan,
@@ -2327,7 +2406,12 @@ class SessionLifecycle:
                 if not strict and workspace_plan.left_workspace and source_workspace is not None:
                     # Until the membership change commits, a failed build recovers
                     # the workspace that an ordinary restore of this target resolves.
-                    initial_plan = self.workspaces.plan(workspace=source_workspace, snapshot=RegistrySnapshot())
+                    initial_plan = await run_abandonable(
+                        "icode-workspace-plan",
+                        self.workspaces.plan,
+                        workspace=source_workspace,
+                        snapshot=RegistrySnapshot(),
+                    )
 
             # The restore crosses into the target session's working directory trust domain:
             # its settings are re-derived for that root so the build below reads
@@ -2411,12 +2495,20 @@ class SessionLifecycle:
                             if event.apply_saved_model and profile is not None
                             else {}
                         )
-                        self._settings_handle.check_prepared(
-                            self._settings_handle.prepare(staged_loaded, session=choices)
-                        )
+                        settings = self._settings_handle.prepare(staged_loaded, session=choices)
+                        self._settings_handle.check_prepared(settings)
                         profiles = await self._loader.stage_restore_profiles() if profile is not None else None
+
+                        def validate_restore_membership() -> str:
+                            if self._session.shutting_down:
+                                raise ConfigError(_RESTORE_SESSION_CHANGED.bind())
+                            self._settings_handle.check_prepared(settings)
+                            if profiles is not None:
+                                profiles.check_versions()
+                            return membership_session_id
+
                         if strict:
-                            await commit_workspace.save_async(lambda: membership_session_id)
+                            await commit_workspace.save_async(validate_restore_membership)
                         if profile is not None:
                             load_started = True
                             await self._loader.begin_load(profile, operation="restore", session_id=event.session_id)
@@ -2426,7 +2518,7 @@ class SessionLifecycle:
                         if prepared.build is not None:
                             profile = prepared.build.staged.agent_profile
                         if not strict:
-                            await commit_workspace.save_async(lambda: membership_session_id)
+                            await commit_workspace.save_async(validate_restore_membership)
                     if transition_owner is not None:
                         self._permits.commit_session_transition(transition_owner)
                     if prepared is None:
@@ -2579,7 +2671,8 @@ class SessionLifecycle:
                 settings = build.settings
                 retarget = build.workspace_retarget
             else:
-                retarget = await asyncio.to_thread(
+                retarget = await run_abandonable(
+                    "icode-workspace-retarget",
                     tracker.resolve_retarget,
                     plan.workspace,
                     resolve_scope=settings.effective.settings.workspace_change_notice,
@@ -2690,7 +2783,8 @@ class SessionLifecycle:
             else:
                 owner = self._permits.capture_control_token()
                 prepared = self._settings_handle.prepare(staged_loaded)
-                retarget = await asyncio.to_thread(
+                retarget = await run_abandonable(
+                    "icode-workspace-retarget",
                     self._workspace_change_tracker.resolve_retarget,
                     workspace_plan.workspace,
                     resolve_scope=staged_loaded.settings.workspace_change_notice,

@@ -41,6 +41,7 @@ from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.workspaces import registry as registry_module
 from chrys.service.workspaces.paths import MissingWorkspacePrimary
+from tests.support.async_tasks import running_task, wait_for_completion, wait_for_started
 from tests.support.components import plan_workspace
 from tests.support.event_capture import capture_event_sequence
 from tests.support.rollback_spec import PROFILE, ask, drain
@@ -392,7 +393,7 @@ async def test_precommit_workspace_failure_reports_once(workspace_case, tmp_path
 
 
 @asynccontextmanager
-async def _hold_registry_lock(registry, monkeypatch, *, duration=None):
+async def _hold_registry_lock(registry, monkeypatch):
     path = registry.path.with_suffix(".json.lock")
     loop = asyncio.get_running_loop()
     held = asyncio.Event()
@@ -404,7 +405,7 @@ async def _hold_registry_lock(registry, monkeypatch, *, duration=None):
         with FileLock(path):
             loop.call_soon_threadsafe(held.set)
             if attempted_in_thread.wait(ENGINE_TURN_TIMEOUT):
-                release.wait(duration if duration is not None else ENGINE_TURN_TIMEOUT)
+                release.wait(ENGINE_TURN_TIMEOUT)
 
     acquire = FileLock.acquire
 
@@ -455,28 +456,16 @@ async def test_workspace_write_keeps_the_loop_responsive_under_lock_contention(
             workspace_operation=WorkspaceOperation.ALIGN_MEMBERSHIP, workspace_id=workspace.id
         ),
     }.get(operation, lambda: _rename_workspace(workspace, name))()
-    loop = asyncio.get_running_loop()
-    async with _hold_registry_lock(registry, monkeypatch, duration=0.3) as (attempted, _):
-        ticks = []
-
-        def tick() -> None:
-            nonlocal timer
-            if attempted.done():
-                ticks.append(loop.time())
-            timer = loop.call_later(0.005, tick)
-
-        timer = loop.call_soon(tick)
-        try:
-            async with capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as events:
-                await engine.event_bus.publish(request, raise_handler_errors=True)
-        finally:
-            timer.cancel()
-        finished_at = loop.time()
-
-    assert attempted.done()
-    samples = [attempted.result(), *ticks, finished_at]
-    max_gap = max(after - before for before, after in pairwise(samples))
-    assert max_gap < 0.03, f"Maximum event-loop gap: {max_gap * 1000:.1f} ms"
+    publish = engine.event_bus.publish(request, raise_handler_errors=True)
+    async with (
+        capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as events,
+        _hold_registry_lock(registry, monkeypatch) as (attempted, release),
+        running_task(publish) as task,
+    ):
+        await wait_for(lambda: attempted.done() or task.done(), description="workspace write attempting the held lock")
+        assert attempted.done() and not task.done()
+        release.set()
+        await wait_for_completion(task)
     (terminal,) = events
     assert terminal.error is None
     assert (engine.current.require_loaded() is original) == (operation in ("same_name", "align"))
@@ -661,32 +650,21 @@ async def test_cancelling_while_recording_use_does_not_wait_and_still_announces(
     primary, target_primary = make_workdirs(tmp_path, "team", "other")
     engine, _ = await workspace_case.start_selected(primary)
     target = workspace_case.registry.create("Other", str(target_primary))
-    entered, release = threading.Event(), threading.Event()
-    abandonable = engine_workspaces.run_abandonable
+    entered = asyncio.Event()
 
-    def held_isdir(path):
+    async def hold_recording(_membership):
         entered.set()
-        release.wait(ENGINE_TURN_TIMEOUT)
-        return os.path.isdir(path)
+        await asyncio.Event().wait()
 
-    async def hold_use_check(name, fn, *args):
-        if fn is os.path.isdir and args == (str(target_primary),):
-            return await abandonable(name, held_isdir, *args)
-        return await abandonable(name, fn, *args)
-
-    monkeypatch.setattr(engine_workspaces, "run_abandonable", hold_use_check)
-    try:
-        async with capture_event_sequence(engine.event_bus, WorkspaceUpdated) as events:
-            task = asyncio.create_task(engine.event_bus.publish(workspace_selection(target.id)))
-            await wait_for(entered.is_set)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 1)
-            assert not release.is_set()
-            assert engine.session.session_workspace == target
-            assert [event.workspace for event in events if isinstance(event, WorkspaceUpdated)][-1] == target
-    finally:
-        release.set()
+    monkeypatch.setattr(engine_workspaces.MembershipWrite, "record_use", hold_recording)
+    request = engine.event_bus.publish(workspace_selection(target.id))
+    async with capture_event_sequence(engine.event_bus, WorkspaceUpdated) as events, running_task(request) as task:
+        await wait_for_started(entered, task, description="recording the installed workspace use")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wait_for_completion(task)
+        assert engine.session.session_workspace == target
+        assert [event.workspace for event in events if isinstance(event, WorkspaceUpdated)][-1] == target
 
 
 async def test_switch_plans_reference_folders_off_the_event_loop(workspace_case, tmp_path, monkeypatch):

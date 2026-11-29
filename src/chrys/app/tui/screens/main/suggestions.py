@@ -842,6 +842,8 @@ class SuggestionHandler:
         if generation != self._prompt_shortcuts_generation:
             return
         self._prompt_shortcuts_loading = None
+        if folders != self._prompt_shortcut_folders():
+            return
         unchanged = folders == self._prompt_shortcuts_folders and commands == self._prompt_shortcuts
         self._prompt_shortcuts = commands
         self._prompt_shortcuts_folders = folders

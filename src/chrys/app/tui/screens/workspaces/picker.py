@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from rich.cells import cell_len
@@ -15,7 +16,7 @@ from rich.text import Text
 from textual import events, on
 from textual.containers import VerticalGroup
 from textual.widgets import OptionList
-from textual.widgets.option_list import Option
+from textual.widgets.option_list import Option, OptionDoesNotExist
 
 from chrys.app.tui import workspace_text as labels
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
@@ -23,7 +24,7 @@ from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.util.paths import middle_cut_path
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
-from chrys.app.tui.util.workspace_order import WorkspaceOrder, read_workspace_order
+from chrys.app.tui.util.workspace_order import WorkspaceOrder, read_workspace_order, refine_workspace_order
 from chrys.app.tui.widgets.fitted_prompt import FittedPrompt
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -33,6 +34,8 @@ from chrys.service.workspaces.paths import missing_folders
 if TYPE_CHECKING:
     from textual.app import ComposeResult
     from textual.css.styles import RulesMap
+    from textual.strip import Strip
+    from textual.style import Style
 
     from chrys.foundation.models.workspace import Workspace
     from chrys.service.workspaces.registry import WorkspaceRegistry, WorkspaceRegistryError
@@ -55,15 +58,46 @@ class _WorkspaceOptions(OptionList):
         super().__init__()
         self._row_action = row_action
         self._tooltip_action: str | None = None
+        self._pressed: events.MouseDown | None = None
+
+    def _get_option_render(self, option: Option, style: Style) -> list[Strip]:
+        # A cached or queued click must follow the painted row through reordering.
+        meta = {"workspace_id": option.id}
+        return [strip.apply_meta(meta) for strip in super()._get_option_render(option, style)]
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._pressed = event
 
     def on_click(self, event: events.Click) -> None:
+        event.prevent_default()
+        event.stop()
         meta = event.style.meta
+        pressed, self._pressed = self._pressed, None
+        if pressed is not None:
+            if pressed.button != event.button:
+                return
+            # Textual samples the row again on release. A refresh can move it under the pointer.
+            pressed_meta = pressed.style.meta
+            if pressed.screen_offset != event.screen_offset and (
+                pressed_meta.get("workspace_id") != meta.get("workspace_id")
+                or pressed_meta.get("workspace_action") != meta.get("workspace_action")
+            ):
+                return
+            meta = pressed_meta
         action = meta.get("workspace_action")
         workspace_id = meta.get("workspace_id")
-        if event.button == 1 and action in ("edit", "delete") and isinstance(workspace_id, str):
-            event.prevent_default()
-            event.stop()
+        if "option" not in meta or not isinstance(workspace_id, str):
+            return
+        if event.button == 1 and action in ("edit", "delete"):
             self._row_action(action, workspace_id)
+            return
+        try:
+            index = self.get_option_index(workspace_id)
+        except OptionDoesNotExist:
+            return
+        if not self.get_option_at_index(index).disabled:
+            self.highlighted = index
+            self.action_select()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
         action = event.style.meta.get("workspace_action")
@@ -145,7 +179,7 @@ class WorkspacesScreen(BaseDialog[WorkspacePick | None]):
         self._error: WorkspaceRegistryError | None = None
         # The row to highlight once listed; only the user's own move changes it, not a fallback while it is missing.
         self._wanted_id = highlight or self._current_id
-        self._highlighted_id = self._wanted_id
+        self._highlighted_id: str | None = self._wanted_id
         super().__init__()
 
     def compose(self) -> ComposeResult:
@@ -208,6 +242,8 @@ class WorkspacesScreen(BaseDialog[WorkspacePick | None]):
         workspaces = order.workspaces
         if not workspaces:
             return
+        if not order.physical:
+            self.run_worker(partial(self._refine_rows, order), exit_on_error=False)
         try:
             missing = await run_abandonable(
                 "icode-workspace-folders", missing_folders, tuple(workspace.primary_cwd for workspace in workspaces)
@@ -228,6 +264,17 @@ class WorkspacesScreen(BaseDialog[WorkspacePick | None]):
         if missing and in_view:
             self.call_after_refresh(self._scroll_to_highlight)
 
+    async def _refine_rows(self, order: WorkspaceOrder) -> None:
+        refined = await run_abandonable("icode-workspace-order", refine_workspace_order, order)
+        if not self._composed_live or self.dismiss_requested or self._shown is not order:
+            return
+        if self._on_read is not None:
+            self._on_read(refined)
+        if refined.workspaces != order.workspaces:
+            self._show(refined)
+        else:
+            self._shown = refined
+
     def _show(self, order: WorkspaceOrder) -> None:
         self._shown = order
         self._workspaces = {workspace.id: workspace for workspace in order.workspaces}
@@ -235,11 +282,21 @@ class WorkspacesScreen(BaseDialog[WorkspacePick | None]):
         options = self.query_one(OptionList)
         rows = self._options()
         selectable = {row.id for row in rows if row is not None and not row.disabled}
-        self._highlighted_id = next(
-            (item for item in (self._wanted_id, self._current_id) if item in selectable), "unspecified"
-        )
+        previous = options.highlighted_option
+        previous_id = previous.id if previous is not None else None
+        removed = previous_id is not None and previous_id not in selectable
+        # A pending keyboard move may not have reached the screen's highlight handler yet.
+        if previous_id is not None and (removed or previous_id != self._highlighted_id):
+            self._wanted_id = previous_id
+        if self._wanted_id in selectable:
+            self._highlighted_id = self._wanted_id
+        elif removed:
+            # An Enter already in the queue must not select a different row.
+            self._highlighted_id = None
+        elif self._highlighted_id is not None:
+            self._highlighted_id = self._current_id if self._current_id in selectable else "unspecified"
         options.set_options(rows)
-        options.highlighted = options.get_option_index(self._highlighted_id)
+        options.highlighted = None if self._highlighted_id is None else options.get_option_index(self._highlighted_id)
         self.call_after_refresh(self._scroll_to_highlight)
 
     def _fitted_workspace_prompt(self, workspace: Workspace) -> FittedPrompt:
@@ -296,6 +353,9 @@ class WorkspacesScreen(BaseDialog[WorkspacePick | None]):
     def _highlighted(self, event: OptionList.OptionHighlighted) -> None:
         if not self._composed_live or self.dismiss_requested:
             return
+        options = self.query_one(OptionList)
+        if event.option is not options.highlighted_option:
+            return
         highlighted = event.option.id
         if highlighted is None:
             return
@@ -308,7 +368,6 @@ class WorkspacesScreen(BaseDialog[WorkspacePick | None]):
             return
         if current_id != "unspecified" and current_id not in self._workspaces:
             return
-        options = self.query_one(OptionList)
         if current_id in self._workspaces:
             options.replace_option_prompt(current_id, self._fitted_workspace_prompt(self._workspaces[current_id]))
         else:
@@ -324,21 +383,20 @@ class WorkspacesScreen(BaseDialog[WorkspacePick | None]):
         if not self._composed_live or self.dismiss_requested or self.app.screen is not self:
             return
         option_id = event.option.id
-        if not option_id or option_id == "error":
-            return
-        if option_id == "create":
+        if option_id == "create" and self._error is None:
             self.dismiss(WorkspacePick("create"))
-        else:
-            self.dismiss(
-                WorkspacePick(
-                    "select",
-                    None if option_id == "unspecified" else option_id,
-                    workspace=self._workspaces.get(option_id),
-                )
-            )
+        elif option_id == "unspecified":
+            self.dismiss(WorkspacePick("select"))
+        elif option_id is not None and (workspace := self._workspaces.get(option_id)) is not None:
+            self.dismiss(WorkspacePick("select", workspace.id, workspace))
 
     def _row_action(self, action: Literal["edit", "delete"], workspace_id: str) -> None:
-        if not self._composed_live or self.dismiss_requested or self.app.screen is not self:
+        if (
+            not self._composed_live
+            or self.dismiss_requested
+            or self.app.screen is not self
+            or workspace_id not in self._workspaces
+        ):
             return
         self.dismiss(WorkspacePick(action, workspace_id))
 

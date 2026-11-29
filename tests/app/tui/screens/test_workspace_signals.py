@@ -6,12 +6,16 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from pathlib import Path
+from threading import Event
+from unittest.mock import create_autospec
 
 import pytest
 from textual.widgets import Static
 
 from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
 from chrys.app.tui.screens.dialogs.file_picker import FilePicker
+from chrys.app.tui.screens.main import suggestions as suggestion_module
 from chrys.app.tui.screens.main.session_handlers import RestoreRequest
 from chrys.app.tui.screens.main.workspace_branch import WorkspaceBranchController
 from chrys.foundation.events import types as ev
@@ -23,10 +27,10 @@ from tests.support.async_tasks import wait_for_completion, wait_for_started
 from tests.support.event_capture import capture_events
 from tests.support.toasts import shown_toasts
 from tests.support.tui_helpers import click_when_settled
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 from tests.support.workspace_engine import WorkspaceBoundary, select_workspace
 from tests.support.workspace_engine import workspace_case as workspace_case
-from tests.support.workspace_registry import make_workdirs
+from tests.support.workspace_registry import make_workdirs, write_workspace_shortcut
 
 
 @pytest.fixture(autouse=True)
@@ -270,3 +274,38 @@ async def test_switching_to_a_workspace_on_the_same_primary_reads_its_reference_
             pilot=session.pilot,
             description="the reference folder's shortcut was read",
         )
+
+
+async def test_late_workspace_shortcut_read_keeps_the_current_cache(
+    workspace_case, agent_engine, tmp_path, monkeypatch
+):
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        handler = session.main._suggestions
+        registry = workspace_case.attach(session.engine).registry
+        primary = session.engine.workspace.primary_cwd
+        await asyncio.to_thread(write_workspace_shortcut, Path(primary), "zzlocal", "Current shortcut")
+        (reference,) = make_workdirs(tmp_path, "reference")
+        await asyncio.to_thread(write_workspace_shortcut, reference, "zzref", "Other shortcut")
+        workspace = await asyncio.to_thread(registry.create, "Team", primary, [str(reference)])
+        handler.refresh_prompt_shortcuts()
+        await wait_for(lambda: handler.resolve_typed_name("/zzlocal").kind == "shortcut", pilot=session.pilot)
+        load = suggestion_module.load_prompt_shortcuts
+        entered, release = Event(), Event()
+
+        def held_read(*, config_dir, workspace, workspace_folders=()):
+            if workspace_folders:
+                entered.set()
+                if not release.wait(ENGINE_TURN_TIMEOUT):
+                    raise TimeoutError("test did not release the shortcut read")
+            return load(config_dir=config_dir, workspace=workspace, workspace_folders=workspace_folders)
+
+        monkeypatch.setattr(suggestion_module, "load_prompt_shortcuts", create_autospec(load, side_effect=held_read))
+        try:
+            await _select(session, workspace.id)
+            await wait_for(entered.is_set, pilot=session.pilot)
+            await session.bus.publish(ev.WorkspaceChange(workspace_operation=ev.WorkspaceOperation.UNSPECIFY))
+            await wait_for(lambda: session.main._state.workspace.membership is None, pilot=session.pilot)
+        finally:
+            release.set()
+        await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=session.pilot)
+        assert handler.resolve_typed_name("/zzlocal").kind == "shortcut"

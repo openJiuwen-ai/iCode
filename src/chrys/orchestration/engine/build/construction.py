@@ -14,6 +14,7 @@ from chrys.foundation.events.types import (
     UserInjectResult,
 )
 from chrys.foundation.models.session_surface import SessionSurface
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.orchestration.engine.build.builder import AgentBuildResult
 from chrys.orchestration.engine.build.loaded import AgentManifest, CompletedBuild, LoadedAgent
 from chrys.orchestration.engine.workspaces import WorkspacePlan
@@ -387,14 +388,14 @@ async def build_agent(
             or staged.restore_tracker is not None
         ):
             tracker = staged.restore_tracker or workspace_change_tracker
-            if resolve_scope:
-                workspace_retarget = await asyncio.to_thread(
-                    tracker.resolve_retarget, runtime_workspace, freeze_baseline=True
-                )
-            else:
-                workspace_retarget = tracker.resolve_retarget(
-                    runtime_workspace, resolve_scope=False, freeze_baseline=True
-                )
+            # Resolving even the primary directory can outlive cancellation on an unavailable mount.
+            workspace_retarget = await run_abandonable(
+                "icode-workspace-retarget",
+                tracker.resolve_retarget,
+                runtime_workspace,
+                resolve_scope=resolve_scope,
+                freeze_baseline=True,
+            )
         else:
             workspace_retarget = workspace_change_tracker.resolve_retarget(
                 runtime_workspace, resolve_scope=resolve_scope

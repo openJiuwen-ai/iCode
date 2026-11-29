@@ -7,10 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from threading import Event
 from unittest.mock import create_autospec
@@ -21,7 +19,7 @@ from acp import schema as acp_schema
 
 from chrys.app.acp import session_manager
 from chrys.app.acp.server import ChrysAcpServer
-from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager
+from chrys.app.acp.session_manager import AcpSessionError
 from chrys.foundation.config.settings_store import load_settings
 from chrys.foundation.config.user_settings import user_settings_path
 from chrys.foundation.events.types import WorkspaceUpdated
@@ -35,7 +33,9 @@ from chrys.service.llm.mock import MockResponse
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.workspaces import registry as registry_module
 from chrys.service.workspaces.registry import WorkspaceRegistry
-from tests.app.acp._server_fakes import _FakeClient
+from tests.app.acp._workspace_fixtures import connected_acp as connected_acp
+from tests.app.acp._workspace_fixtures import save_acp_chat as save_acp_chat
+from tests.app.acp._workspace_fixtures import workspace_acp as workspace_acp
 from tests.support.async_tasks import running_task, wait_for_started
 from tests.support.event_capture import capture_event_sequence
 from tests.support.rollback_spec import PROFILE, SpecClient, answer, ask
@@ -47,7 +47,6 @@ from tests.support.workspace_engine import (
     before_await,
     freeze_workspace_settings,
     mock_workspace_runtime,
-    running_acp_manager,
     select_workspace,
 )
 from tests.support.workspace_registry import default_workspace_registry as default_workspace_registry
@@ -58,37 +57,6 @@ from tests.support.workspace_registry import (
     retarget_workdir_alias,
     save_chat_session,
 )
-
-
-@pytest.fixture
-async def workspace_acp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIterator[AcpSessionManager]:
-    loaded, profiles, models = mock_workspace_runtime(monkeypatch)
-    monkeypatch.setattr(
-        session_manager, "load_settings", create_autospec(session_manager.load_settings, return_value=loaded)
-    )
-    async with running_acp_manager(
-        loaded,
-        profiles,
-        models,
-        JsonFileStateStore(tmp_path / "sessions", workspace_registry=WorkspaceRegistry()),
-        profile_name=PROFILE.name,
-        approval_mode=ApprovalMode.BYPASS,
-        process_cwd=str(tmp_path),
-    ) as manager:
-        yield manager
-
-
-@pytest.fixture
-def save_acp_chat(workspace_acp):
-    return partial(save_chat_session, workspace_acp.state_store, profile=PROFILE.name)
-
-
-@pytest.fixture
-def connected_acp(workspace_acp):
-    server = ChrysAcpServer(workspace_acp, initial_vision=False)
-    client = _FakeClient()
-    server.on_connect(client)
-    return server, client
 
 
 async def test_a_workspace_change_tells_the_client_its_workspace_notice_once(
@@ -1283,6 +1251,35 @@ async def test_acp_switch_uses_workspace_references_after_new_with_editor_roots(
     await request("session/close", sessionId=sid)
 
 
+@pytest.mark.parametrize("scope", ["empty", "editor", "mixed"])
+async def test_acp_rename_keeps_the_installed_editor_scope(
+    registry, workspace_acp, save_acp_chat, tmp_path, acp_wire, scope
+):
+    _, request = acp_wire
+    primary, editor, reference = make_workdirs(tmp_path, "project", "editor", "reference")
+    team = registry.create("Team", str(primary), [str(reference)])
+    await save_acp_chat("target", primary)
+    registry.set_session_workspace("target", team.id)
+    roots = {"empty": [], "editor": [str(editor)], "mixed": [str(editor), str(reference)]}[scope]
+    options = {"sessionId": "target", "cwd": str(primary), "mcpServers": [], "additionalDirectories": roots}
+    loaded, _ = await request("session/load", **options)
+    assert "result" in loaded
+    engine = workspace_acp.get("target").host.engine
+    before = engine.session.workspace_plan
+    assert before is not None
+    assert [folder.path for folder in before.workspace.working_dirs] == roots
+    assert before.workspace_folders == ((str(reference),) if scope == "mixed" else ())
+
+    message, _ = await _workspace_slash_reply(request, "target", "/workspace rename Renamed")
+
+    assert message == "Renamed the workspace to “Renamed”."
+    assert engine.session.workspace_plan == replace(before, workspace=replace(before.workspace, name="Renamed"))
+    assert registry.snapshot().workspace(team.id) == replace(team, name="Renamed")
+    reopened, _ = await request("session/load", **options)
+    assert "result" in reopened
+    await request("session/close", sessionId="target")
+
+
 async def test_acp_add_folder_reloads_definition_after_explicit_cold_load(
     registry, workspace_acp, save_acp_chat, tmp_path, acp_wire
 ):
@@ -1304,6 +1301,35 @@ async def test_acp_add_folder_reloads_definition_after_explicit_cold_load(
     assert message == f"Added reference folder `{extra}`."
     assert [d.path for d in engine.workspace.working_dirs] == [str(reference), str(extra)]
     assert registry.snapshot().workspace(team.id) == engine.workspace
+    await request("session/close", sessionId="target")
+
+
+async def test_acp_add_folder_follows_a_retargeted_link_when_reopened(
+    registry, workspace_acp, save_acp_chat, tmp_path, acp_wire
+):
+    _, request = acp_wire
+    primary, old, new = make_workdirs(tmp_path, "primary", "old-checkout", "new-checkout")
+    link = primary.parent / "current-ref"
+    symlink_or_skip(link, old, target_is_directory=True)
+    workspace = registry.create("Team", str(primary))
+    await save_acp_chat("target", primary)
+    registry.set_session_workspace("target", workspace.id)
+    options = {"sessionId": "target", "cwd": str(primary), "mcpServers": []}
+    loaded, _ = await request("session/load", **options)
+    assert "result" in loaded
+
+    message, _ = await _workspace_slash_reply(request, "target", "/workspace add-folder ../current-ref")
+    assert message == f"Added reference folder `{link}`."
+    assert [folder.path for folder in registry.snapshot().workspace(workspace.id).working_dirs] == [str(link)]
+    engine = workspace_acp.get("target").host.engine
+    assert [folder.path for folder in engine.workspace.working_dirs] == [str(old)]
+    await request("session/close", sessionId="target")
+
+    retarget_workdir_alias(link, new)
+    loaded, _ = await request("session/load", **options)
+    assert "result" in loaded
+    engine = workspace_acp.get("target").host.engine
+    assert [folder.path for folder in engine.workspace.working_dirs] == [str(new)]
     await request("session/close", sessionId="target")
 
 
@@ -1622,7 +1648,62 @@ async def test_stop_while_a_switch_waits_for_the_registry_lock_writes_nothing(
     assert registry.snapshot().workspace(target.id) == target
 
 
-async def test_stop_during_workspace_delete_keeps_the_change_and_reply(
+async def test_stop_abandons_loading_after_workspace_membership_was_saved(
+    workspace_acp, connected_acp, tmp_path, monkeypatch
+):
+    server, client = connected_acp
+    (primary,) = make_workdirs(tmp_path, "primary")
+    registry = workspace_acp.state_store.workspace_registry
+    workspace = registry.create("Target", str(primary))
+    session = await workspace_acp.new_session(cwd=str(primary), mcp_servers=None)
+    loader = session.host.engine.loader
+    entered = asyncio.Event()
+
+    async def hold_reload(*_args, **_kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(loader, "reload", create_autospec(loader.reload, side_effect=hold_reload))
+    prompt = [acp_schema.TextContentBlock(type="text", text="/workspace switch Target")]
+    async with running_task(server.prompt(prompt, session.session_id)) as pending:
+        await wait_for(lambda: entered.is_set() or pending.done(), timeout=ENGINE_TURN_TIMEOUT)
+        if pending.done():
+            await pending
+        assert entered.is_set()
+        assert registry.snapshot().workspace_id_for_session(session.session_id) == workspace.id
+        await server.cancel(session.session_id)
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            response = await pending
+        assert response.stop_reason == "cancelled"
+        assert session.host.engine.session.workspace_id is None
+        assert registry.snapshot().workspace_id_for_session(session.session_id) == workspace.id
+        assert any(
+            method == "chrys/warning" and payload["code"] == "workspace_membership_saved_open_failed"
+            for method, payload in client.ext_notifications
+        )
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            await server.close_session(session.session_id)
+
+
+async def test_acp_close_waiting_for_its_prompt_does_not_block_other_sessions(workspace_acp, connected_acp, tmp_path):
+    server, _client = connected_acp
+    (primary,) = make_workdirs(tmp_path, "primary")
+    session = await workspace_acp.new_session(cwd=str(primary), mcp_servers=None)
+    await session.prompt_lock.acquire()
+    async with running_task(server.close_session(session.session_id)) as closing:
+        try:
+            await wait_for(lambda: session.closing or closing.done(), timeout=ENGINE_TURN_TIMEOUT)
+            assert session.closing and not closing.done()
+            async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+                other = await workspace_acp.new_session(cwd=str(primary), mcp_servers=None)
+            assert other.session_id != session.session_id
+        finally:
+            session.prompt_lock.release()
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            await closing
+
+
+async def test_stop_during_workspace_delete_read_leaves_the_workspace(
     registry, workspace_acp, connected_acp, tmp_path, monkeypatch
 ):
     server, client = connected_acp
@@ -1632,8 +1713,8 @@ async def test_stop_during_workspace_delete_keeps_the_change_and_reply(
     manage = session_manager.manage_workspace
     entered, release = Event(), Event()
 
-    def held_manage(registry, command, *, current, cwd, session_id):
-        result = manage(registry, command, current=current, cwd=cwd, session_id=session_id)
+    def held_manage(registry, command, *, current, cwd, session_id, shown):
+        result = manage(registry, command, current=current, cwd=cwd, session_id=session_id, shown=shown)
         entered.set()
         if not release.wait(ENGINE_TURN_TIMEOUT):
             raise TimeoutError("test did not release the workspace command")
@@ -1653,14 +1734,45 @@ async def test_stop_during_workspace_delete_keeps_the_change_and_reply(
         async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
             response = await pending
 
-    assert response.stop_reason == "end_turn"
-    assert registry.snapshot().workspace(workspace.id) is None
-    (reply,) = [
-        item.update
-        for item in client.updates
-        if item.session_id == session.session_id and isinstance(item.update, acp_schema.AgentMessageChunk)
-    ]
-    assert reply.content.text == "Deleted workspace “Target”."
+    assert response.stop_reason == "cancelled"
+    assert registry.snapshot().workspace(workspace.id) == workspace
+    assert not [update for update in client.updates if update.session_id == session.session_id]
+
+
+async def test_stop_and_close_cancel_a_rename_before_the_preview_finishes(
+    workspace_acp, connected_acp, tmp_path, monkeypatch
+):
+    server, _client = connected_acp
+    registry = workspace_acp.state_store.workspace_registry
+    primary, reference = make_workdirs(tmp_path, "primary", "reference")
+    workspace = registry.create("Target", str(primary), [str(reference)])
+    session = await workspace_acp.new_session(cwd=str(primary), mcp_servers=None)
+    await server.prompt([acp_schema.TextContentBlock(type="text", text="/workspace switch Target")], session.session_id)
+    preview = registry.preview_update
+    entered, release = Event(), Event()
+
+    def held_preview(snapshot, workspace, name, folders):
+        entered.set()
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise TimeoutError("test did not release the edit preview")
+        return preview(snapshot, workspace, name, folders)
+
+    monkeypatch.setattr(registry, "preview_update", create_autospec(preview, side_effect=held_preview))
+    prompt = [acp_schema.TextContentBlock(type="text", text="/workspace rename Renamed")]
+    try:
+        async with running_task(server.prompt(prompt, session.session_id)) as pending:
+            await wait_for(lambda: entered.is_set() or pending.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if pending.done():
+                await pending
+            assert entered.is_set()
+            await server.cancel(session.session_id)
+            async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+                response = await pending
+                await server.close_session(session.session_id)
+            assert response.stop_reason == "cancelled"
+            assert registry.snapshot().workspace(workspace.id) == workspace
+    finally:
+        release.set()
 
 
 async def test_acp_set_workspace_reports_active_named_scope(acp_wire, registry, workspace_acp, save_acp_chat, tmp_path):

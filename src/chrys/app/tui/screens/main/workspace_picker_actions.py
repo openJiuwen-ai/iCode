@@ -97,6 +97,7 @@ class WorkspacePickerController:
         self._open = False
         self._screen_generation = 0
         self._manage_lock = asyncio.Lock()
+        self._shown_delete_choices: dict[str, Workspace] | None = None
 
     @property
     def _registry(self) -> WorkspaceRegistry:
@@ -130,7 +131,20 @@ class WorkspacePickerController:
     def screen_changed(self) -> None:
         self._screen_generation += 1
 
+    def open_argument_choices(self, action: str) -> None:
+        if action == "delete" and self._shown_delete_choices is None:
+            self._shown_delete_choices = {}
+            self.argument_choices(action)
+        self._refresh()
+
+    def draft_changed(self, text: str) -> None:
+        if self._shown_delete_choices is not None:
+            words = text.split(maxsplit=2)
+            if len(words) < 2 or words[0] not in {f"/{WORKSPACE}", f"\uff0f{WORKSPACE}"} or words[1] != "delete":
+                self._shown_delete_choices = None
+
     def run_command(self, argument: str) -> None:
+        delete_choices, self._shown_delete_choices = self._shown_delete_choices, None
         if not self._allow_change() or self.busy():
             return
         command = parse_workspace_command(f"/{WORKSPACE} {argument}")
@@ -139,8 +153,15 @@ class WorkspacePickerController:
         elif isinstance(command, WorkspaceCommand):
             if command.action != "switch":
                 snapshot = self._snapshot()
-                # What the completion and picker show now: a delete must hit the workspace listed there.
                 shown = snapshot.workspaces if snapshot is not None and snapshot.error is None else None
+                if command.action == "delete":
+                    name = command.argument.casefold()
+                    chosen = delete_choices.get(name) if delete_choices is not None else None
+                    current = self._state.workspace.membership
+                    if chosen is None and current is not None and current.name.casefold() == name:
+                        chosen = current
+                    if chosen is not None:
+                        shown = (chosen,)
                 self._start_worker(partial(self._manage, command, self._owner(), self._screen_generation, shown))
             elif command.argument:
                 self._start_worker(partial(self._select_name, command.argument, self._screen_generation))
@@ -159,6 +180,18 @@ class WorkspacePickerController:
         async with self._manage_lock:
             if self.busy() or not self._current(owner):
                 return
+            if command.action == "new":
+                try:
+                    created = await self._registry.create_async(
+                        command.argument, self._cwd(), ready=partial(self._current, owner)
+                    )
+                except WorkspaceRegistryError as error:
+                    if self._current(owner):
+                        self._show_command_reply(WorkspaceCommandReply((error.display_message,), error=True))
+                else:
+                    if created is not None:
+                        await self._finish_create(created, owner, command_screen_generation=screen_generation)
+                return
             prepare = partial(
                 manage_workspace,
                 self._registry,
@@ -166,21 +199,10 @@ class WorkspacePickerController:
                 current=self._state.workspace.membership,
                 cwd=self._cwd(),
                 session_id=owner[0][1] or None,
-                localizer=self._locale_controller.localizer if self._locale_controller is not None else None,
                 shown=shown,
             )
-            # Only `new` writes here; the other actions read folders and build a request the engine applies.
-            if command.action == "new":
-                reply = await asyncio.to_thread(prepare)
-            else:
-                reply = await run_abandonable("icode-workspace-command", prepare)
+            reply = await run_abandonable("icode-workspace-command", prepare)
             if reply.error and not self._current(owner):
-                return
-            if reply.created is not None:
-                if self._current(owner):
-                    await self._finish_create(reply.created, owner, command_screen_generation=screen_generation)
-                else:
-                    self._finish_write(WorkspaceCommandReply((labels.CREATED_PICKER.bind(name=reply.created.name),)))
                 return
             if reply.change is None:
                 self._finish_write(reply)
@@ -241,13 +263,18 @@ class WorkspacePickerController:
         current_id = self._state.workspace.workspace_id
         choices = []
         if snapshot is not None and order is not None and order.matches(snapshot, self._cwd(), current_id):
+            workspaces = tuple(item for item in order.workspaces if not is_unspecified_workspace_name(item.name))
+            if action == "delete" and self._shown_delete_choices is not None:
+                # A reread may add names; an existing name retains the ID from this draft's first list.
+                for workspace in workspaces:
+                    self._shown_delete_choices.setdefault(workspace.name.casefold(), workspace)
             choices = [
                 (
                     workspace.name,
                     ("◦ " if current_id == workspace.id else "  ")
                     + sanitize_legacy_scalar(surrogate_safe_text(workspace.name)),
                 )
-                for workspace in order.workspaces
+                for workspace in workspaces
             ]
         if action == "switch":
             locale = self._locale_controller
@@ -261,8 +288,7 @@ class WorkspacePickerController:
 
     async def _select_name(self, selector: str, screen_generation: int) -> None:
         owner = self._owner()
-        locale = self._locale_controller
-        if is_unspecified_workspace_name(selector, locale.localizer if locale is not None else None):
+        if is_unspecified_workspace_name(selector):
             if self._can_show_dialog(owner, screen_generation):
                 await self._switch(None, owner)
             return
@@ -368,8 +394,8 @@ class WorkspacePickerController:
         )
 
     async def _save_workspace(self, edit: WorkspaceDefinitionEdit, *, owner: WorkspaceActionOwner) -> Workspace | None:
-        deferred = edit.expected.id == self._state.workspace.workspace_id and not same_directory(
-            self._cwd(), edit.expected.primary_cwd, realpath_fallback=True
+        deferred = edit.expected.id == self._state.workspace.workspace_id and not await run_abandonable(
+            "icode-workspace-folders", same_directory, self._cwd(), edit.expected.primary_cwd, realpath_fallback=True
         )
         event = edit_workspace_request(edit, owner[0][1] or None)
         if await self._apply_definition_change(event, owner) is None:

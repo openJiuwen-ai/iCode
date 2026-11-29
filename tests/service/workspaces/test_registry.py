@@ -23,9 +23,42 @@ from chrys.service.workspaces.registry import (
     WorkspaceRegistryError,
     validate_workspace_folders,
 )
+from tests.support.async_tasks import running_task
 from tests.support.symlinks import symlink_or_skip
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 from tests.support.workspace_registry import make_workdirs
 from tests.support.workspace_registry import registry as registry
+
+
+async def test_cancelled_create_does_not_write_when_folder_check_returns(registry, tmp_path, monkeypatch):
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    check = registry.check_folders
+    threads = []
+
+    def held_check(primary, folders, *, new=False):
+        threads.append(threading.current_thread())
+        entered.set()
+        try:
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("test did not release folder check")
+            check(primary, folders, new=new)
+        finally:
+            returned.set()
+
+    monkeypatch.setattr(registry, "check_folders", held_check)
+    try:
+        async with running_task(registry.create_async("Team", str(tmp_path), ready=lambda: True)) as pending:
+            await wait_for(lambda: entered.is_set() or pending.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if pending.done():
+                await pending
+            assert entered.is_set() and threads[0].daemon
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+    finally:
+        release.set()
+    await wait_for(returned.is_set, timeout=ENGINE_TURN_TIMEOUT)
+    assert not registry.path.exists()
 
 
 def test_registry_format_and_membership_writes(registry, tmp_path):

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from chrys.service.workspaces.paths import contains
@@ -30,12 +30,13 @@ def sorted_workspaces(
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceOrder:
-    """One background read and its physical-path ordering, scoped to the active chat."""
+    """Registry choices scoped to the active chat, optionally ordered by physical paths."""
 
     snapshot: RegistrySnapshot
     cwd: str
     current_id: str | None
     workspaces: tuple[Workspace, ...]
+    physical: bool = False
 
     def matches(self, snapshot: RegistrySnapshot, cwd: str, current_id: str | None) -> bool:
         return self.snapshot is snapshot and self.cwd == cwd and self.current_id == current_id
@@ -44,10 +45,15 @@ class WorkspaceOrder:
 def read_workspace_order(
     registry: WorkspaceRegistry, cwd: str, current_id: str | None, cached: WorkspaceOrder | None = None
 ) -> WorkspaceOrder:
-    """Read and order together in the caller's background thread."""
+    """Read a usable list without probing any workspace folders."""
     snapshot = registry.snapshot()
     if cached is not None and cached.matches(snapshot, cwd, current_id):
         return cached
-    return WorkspaceOrder(
-        snapshot, cwd, current_id, tuple(sorted_workspaces(snapshot.workspaces, cwd, snapshot.last_used_at))
-    )
+    ordered = tuple(sorted(snapshot.workspaces, key=lambda item: snapshot.last_used_at.get(item.id, ""), reverse=True))
+    return WorkspaceOrder(snapshot, cwd, current_id, ordered)
+
+
+def refine_workspace_order(order: WorkspaceOrder) -> WorkspaceOrder:
+    """Resolve physical containment after the choices are already usable."""
+    workspaces = sorted_workspaces(order.snapshot.workspaces, order.cwd, order.snapshot.last_used_at)
+    return replace(order, workspaces=tuple(workspaces), physical=True)

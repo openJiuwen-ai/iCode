@@ -67,6 +67,7 @@ from chrys.foundation.models.workspace import Workspace, WorkspaceConfirmation
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.workspaces import validate_workspace_primary
 from chrys.service.session.persistence import has_real_messages
@@ -705,7 +706,7 @@ class SessionHandler:
     ) -> RestoreRequest:
         snapshot = workspace_snapshot
         if snapshot is None:
-            snapshot = store_workspace_snapshot(self.state_store)
+            snapshot = await run_abandonable("icode-workspace-registry", store_workspace_snapshot, self.state_store)
         workspace = snapshot.session_workspace(session_id)
         workspace_restore = workspace_id is not None or workspace is not None or confirmation is not None
         owner = self._workspace_action_owner() if workspace_restore else None
@@ -728,14 +729,21 @@ class SessionHandler:
             try:
                 if saved_workspace_id is not None:
                     saved_workspace = snapshot.workspace(saved_workspace_id)
-                    opened_cwd = validate_workspace_primary(
-                        path, workspace_name=saved_workspace.name if saved_workspace is not None else None
+                    opened_cwd = await run_abandonable(
+                        "icode-workspace-folders",
+                        validate_workspace_primary,
+                        path,
+                        workspace_name=saved_workspace.name if saved_workspace is not None else None,
                     )
-                elif not os.path.isdir(path):
+                elif not await run_abandonable("icode-workspace-folders", os.path.isdir, path):
                     raise MissingWorkspacePrimary(path)
             except MissingWorkspacePrimary:
+                if not is_current():
+                    return decline()
                 return await self._choose_restore_directory(session_id, *saved, attempt=attempt, snapshot=snapshot)
 
+        if not is_current():
+            return decline()
         if workspace_restore and workspace_id is None and primary_cwd and confirmation is None:
             allowed, confirmation = await self._callbacks.confirm_workspace_leave(primary_cwd, session_id, workspace)
             if not allowed or not is_current():
@@ -940,11 +948,18 @@ class SessionHandler:
         )
         if chosen is None or not self._can_restore(attempt) or owner != self._workspace_action_owner():
             return RestoreRequest.DECLINED
+        confirmation = None
+        if workspace_id is not None:
+            confirmation = await run_abandonable(
+                "icode-workspace-folders", WorkspaceConfirmation.capture, workspace_id, chosen
+            )
+            if not self._can_restore(attempt) or owner != self._workspace_action_owner():
+                return RestoreRequest.DECLINED
         return await self._restore_chat_session(
             session_id,
             attempt,
             primary_cwd=chosen,
-            confirmation=WorkspaceConfirmation.capture(workspace_id, chosen) if workspace_id is not None else None,
+            confirmation=confirmation,
             workspace_snapshot=snapshot,
         )
 

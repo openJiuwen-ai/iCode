@@ -1801,6 +1801,10 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "the committed workspace event is drained with finish_close before releasing the rebuild permit",
         ),
+        ("state/controls", "RuntimeControls", "_rebuild_workspace"): (
+            1,
+            "a saved workspace choice warning is drained with finish_close before releasing the rebuild permit",
+        ),
         ("loader", "AgentLoader", "start_outbox_recovery"): (1, "session outbox recovery task"),
         ("workspaces", "SessionWorkspaces", "warn_membership_write"): (
             1,

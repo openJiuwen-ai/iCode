@@ -6,18 +6,23 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import replace
 from pathlib import Path
-from threading import Event, get_ident
+from threading import Event, current_thread, get_ident
 from unittest.mock import create_autospec
 
 import pytest
+from textual import events
 from textual.app import App
 from textual.containers import VerticalScroll
 from textual.widgets import Button, OptionList, Static
+from textual.widgets.option_list import Option
 
 from chrys.app.tui.i18n import LocaleController
+from chrys.app.tui.screens.dialogs import file_picker
 from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
 from chrys.app.tui.screens.dialogs.file_picker import FilePicker, _FilteredDirectoryTree
+from chrys.app.tui.screens.dialogs.new_folder import NewFolderDialog
 from chrys.app.tui.screens.workspaces import edit as workspace_edit
 from chrys.app.tui.screens.workspaces.picker import WorkspacesScreen
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
@@ -26,7 +31,7 @@ from chrys.foundation.config.settings import Settings
 from chrys.service.workspaces import registry as registry_module
 from chrys.service.workspaces.registry import WorkspaceRegistry
 from tests.support.tui_helpers import PlaceholderHostApp, click_when_settled
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 from tests.support.workspace_registry import registry as registry
 from tests.support.workspace_registry import workspace_edit_dialog
 
@@ -143,6 +148,7 @@ async def test_picker_orders_by_containment_then_recency_without_assigning(regis
         dialog = WorkspacesScreen(registry, str(cwd), other if physical_alias else None)
         await _open(pilot.app, dialog)
         options = dialog.query_one(OptionList)
+        await wait_for(lambda: dialog._shown is not None and dialog._shown.physical, pilot=pilot)
         assert [options.get_option_at_index(i).id for i in range(options.option_count)] == [
             inside.id,
             other.id,
@@ -162,6 +168,39 @@ async def test_picker_orders_by_containment_then_recency_without_assigning(regis
         await pilot.press("e", "delete")
         assert pilot.app.screen is dialog
         assert registry.snapshot().workspace(inside.id) == inside
+
+
+async def test_cold_picker_can_select_while_an_unrelated_mount_is_being_probed(registry, folders, monkeypatch):
+    from chrys.service.workspaces import paths
+
+    registry.create("Other", str(folders[1]), [str(folders[2])])
+    healthy = registry.create("Healthy", str(folders[0]))
+    resolve = paths.path_identity
+    entered, release = Event(), Event()
+
+    def held_identity(path):
+        if str(path) == str(folders[2]):
+            entered.set()
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("test did not release the containment check")
+        return resolve(path)
+
+    monkeypatch.setattr(paths, "path_identity", held_identity)
+    app = PlaceholderHostApp()
+    async with app.run_test() as pilot:
+        dialog = WorkspacesScreen(registry, str(folders[0]), None)
+        result = []
+        try:
+            app.push_screen(dialog, result.append)
+            await wait_for(lambda: entered.is_set() and dialog.is_mounted, pilot=pilot)
+            options = dialog.query_one(OptionList)
+            assert {row.id for row in options.options} >= {healthy.id, "unspecified", "create"}
+            options.highlighted = options.get_option_index(healthy.id)
+            await pilot.press("enter")
+            await wait_for(lambda: result, pilot=pilot)
+            assert result[0].workspace_id == healthy.id
+        finally:
+            release.set()
 
 
 async def test_picker_row_actions_name_the_action_under_the_mouse(registry, folders):
@@ -226,9 +265,68 @@ async def test_picker_paints_the_last_read_first_and_keeps_the_highlight_through
             assert options.get_option_at_index(options.highlighted).id == first.id
         finally:
             release.set()
-        await wait_for(lambda: options.option_count == 5, pilot=pilot)
+        await wait_for(
+            lambda: options.option_count == 5 and dialog._shown is not None and dialog._shown.physical, pilot=pilot
+        )
         assert options.get_option_at_index(0).id == added.id
         assert options.get_option_at_index(options.highlighted).id == first.id
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "reorder-before-click",
+        "reorder-while-pressed",
+        "reorder-before-enter",
+        "remove-before-click",
+        "remove-before-selection",
+        "remove-before-enter",
+    ],
+)
+async def test_picker_keeps_the_target_of_a_queued_selection(registry, folders, change):
+    target = registry.create("Target", str(folders[0]))
+    other = registry.create("Other", str(folders[1]))
+    app = PlaceholderHostApp()
+    async with app.run_test(size=(80, 24)) as pilot:
+        by_keyboard = change.endswith("-enter")
+        dialog = WorkspacesScreen(registry, target.primary_cwd, other if by_keyboard else target)
+        results = []
+        app.push_screen(dialog, results.append)
+        await wait_for(lambda: dialog._shown is not None and dialog._shown.physical, pilot=pilot)
+        options = dialog.query_one(OptionList)
+        await wait_for(lambda: any("Target" in line for line in _painted_lines(options)), pilot=pilot)
+        index = options.get_option_index(target.id)
+        option = options.get_option(target.id)
+        y = options._index_to_line[index] - options.scroll_offset.y
+        painted = options.render_line(y)
+        style = next(segment.style for segment in painted if "Target" in segment.text)
+        mouse_x = options.region.x + painted.text.index("Target")
+        mouse_y = options.region.y + y
+        if change == "reorder-while-pressed":
+            app.post_message(events.MouseDown(None, mouse_x, mouse_y, 0, 0, 1, False, False, False))
+            await pilot.pause()
+        if by_keyboard:
+            # Arrow navigation updates the list before its highlight message reaches the dialog.
+            options.highlighted = index
+        assert dialog._shown is not None
+        reorder = change.startswith("reorder-")
+        workspaces = (other, target) if reorder else (other,)
+        dialog._show(replace(dialog._shown, workspaces=workspaces))
+        if change == "remove-before-selection":
+            options.post_message(OptionList.OptionSelected(options, option, index))
+        elif change == "reorder-while-pressed":
+            app.post_message(events.MouseUp(None, mouse_x, mouse_y, 0, 0, 1, False, False, False))
+        elif by_keyboard:
+            options.action_select()
+        else:
+            options.post_message(events.Click(options, 1, y, 0, 0, 1, False, False, False, style=style))
+
+        if reorder:
+            await wait_for(lambda: results, pilot=pilot)
+            assert results[0].workspace_id == target.id
+        else:
+            await pilot.pause()
+            assert not results and app.screen is dialog
 
 
 async def test_narrow_picker_keeps_the_highlight_in_view_when_missing_notes_arrive(registry, tmp_path, monkeypatch):
@@ -352,8 +450,415 @@ async def _highlight_folder(picker, path, pilot):
     assert child is not None
     _ = tree.last_line
     tree.move_cursor(child)
-    tree.select_node(child)
     await wait_for(lambda: picker._selected_path == str(path), pilot=pilot)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["open-after-read", "cancel-during-read"])
+async def test_workspace_editor_stays_responsive_before_the_folder_picker_opens(
+    registry, tmp_path, monkeypatch, cancel
+):
+    primary = tmp_path / "mount" / "primary"
+    primary.mkdir(parents=True)
+    workspace = registry.create("Team", str(primary))
+    async with PlaceholderHostApp().run_test(size=(100, 30)) as pilot:
+        app = pilot.app
+        dialog = workspace_edit_dialog(registry, str(tmp_path), workspace)
+        await _open(app, dialog)
+        held = _HeldFolderCheck(monkeypatch, primary.parent)
+        try:
+            await click_when_settled(pilot, "#workspace-add-folder")
+            await wait_for(held.started.is_set, pilot=pilot)
+            assert app.screen is dialog
+            if cancel:
+                await pilot.press("escape")
+                await wait_for(lambda: app.screen is not dialog, pilot=pilot)
+        finally:
+            held.release.set()
+        if cancel:
+            await pilot.pause()
+            assert not isinstance(app.screen, FilePicker)
+        else:
+            await wait_for(lambda: isinstance(app.screen, FilePicker) and app.screen.is_mounted, pilot=pilot)
+            assert app.screen.query_one("#fsd-tree", _FilteredDirectoryTree).path == primary.parent
+
+
+async def _select_picker_favorite(picker: FilePicker, path: Path, pilot) -> None:
+    favorites = picker.query_one("#fsd-favorites", OptionList)
+    favorites.set_options([Option("Favorite", id=str(path))])
+    favorites.highlighted = 0
+    favorites.focus()
+    await wait_for(lambda: pilot.app.focused is favorites, description="favorites acquired focus")
+    pilot.app.post_message(events.Key("enter", None))
+
+
+@pytest.mark.parametrize("choose_primary", [False, True], ids=["reference-folder", "primary-folder"])
+async def test_workspace_editor_can_cancel_while_validating_a_chosen_folder(
+    registry, folders, monkeypatch, choose_primary
+):
+    primary, selected, _ = folders
+    workspace = None if choose_primary else registry.create("Team", str(primary))
+    started, release, done = Event(), Event(), Event()
+    folder_fits = workspace_edit._folder_fits
+
+    def held_validation(path, other_folders):
+        assert path == str(selected)
+        started.set()
+        try:
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("test did not release folder validation")
+            return folder_fits(path, other_folders)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(workspace_edit, "_folder_fits", held_validation)
+    async with PlaceholderHostApp().run_test(size=(100, 30)) as pilot:
+        app = pilot.app
+        dialog = workspace_edit_dialog(registry, str(primary), workspace)
+        await _open(app, dialog)
+        dialog.query_one("#workspace-name", EnhancedInput).value = "Draft"
+        selector = "#workspace-primary" if choose_primary else "#workspace-add-folder"
+        await click_when_settled(pilot, selector)
+        await wait_for(lambda: isinstance(app.screen, FilePicker) and app.screen.is_mounted, pilot=pilot)
+        picker = app.screen
+        await _highlight_folder(picker, selected, pilot)
+        select = picker.query_one("#fsd-select", Button)
+        await wait_for(lambda: not select.disabled, pilot=pilot)
+        try:
+            # The pilot's idle barrier would wait for the App pump if the callback blocked it.
+            select.press()
+            await wait_for(lambda: app.screen is dialog and started.is_set(), description="folder validation started")
+            assert dialog.query_one("#workspace-save", Button).disabled
+            app.post_message(events.Key("escape", None))
+            await wait_for(lambda: app.screen is not dialog, description="cancel the editor during folder validation")
+            assert not done.is_set()
+        finally:
+            release.set()
+            if started.is_set():
+                await wait_for(done.is_set, description="folder validation released")
+        assert dialog._primary == str(primary) and not dialog._folders
+
+
+async def test_workspace_folder_picker_opens_while_drive_discovery_is_held(registry, folders, monkeypatch):
+    primary, reference, _ = folders
+    workspace = registry.create("Team", str(primary))
+    started, release, done = Event(), Event(), Event()
+
+    def held_drives():
+        started.set()
+        try:
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("test did not release drive discovery")
+            return []
+        finally:
+            done.set()
+
+    monkeypatch.setattr(file_picker, "_get_drives", held_drives)
+    monkeypatch.setattr(file_picker, "get_default_favorites", lambda: [("Local", str(reference))])
+    async with PlaceholderHostApp().run_test(size=(100, 30)) as pilot:
+        app = pilot.app
+        dialog = workspace_edit_dialog(registry, str(primary), workspace)
+        await _open(app, dialog)
+        dialog.query_one("#workspace-add-folder", workspace_edit._FolderChoice).action_choose()
+        try:
+            await wait_for(
+                lambda: started.is_set() and isinstance(app.screen, FilePicker) and app.screen.is_mounted,
+                description="picker mounted with drive discovery held",
+            )
+            picker = app.screen
+            favorites = picker.query_one("#fsd-favorites", OptionList)
+            await wait_for(lambda: favorites.option_count == 1, description="favorites loaded independently")
+            await _highlight_folder(picker, reference, pilot)
+            await click_when_settled(pilot, "#fsd-select")
+            await wait_for(lambda: app.screen is dialog and dialog._folders == [str(reference)], pilot=pilot)
+            assert not done.is_set()
+        finally:
+            release.set()
+            if started.is_set():
+                await wait_for(done.is_set, description="drive discovery released")
+
+
+async def test_workspace_folder_picker_keeps_the_symlink_prefix_of_a_nested_reference(registry, folders):
+    from tests.support.symlinks import symlink_or_skip
+
+    primary, target, _ = folders
+    (target / "nested").mkdir()
+    link = primary.parent / "link"
+    symlink_or_skip(link, target, target_is_directory=True)
+    nested = link / "nested"
+    workspace = registry.create("Team", str(primary))
+    async with PlaceholderHostApp().run_test(size=(100, 30)) as pilot:
+        app = pilot.app
+        dialog = workspace_edit_dialog(registry, str(primary), workspace)
+        await _open(app, dialog)
+        await click_when_settled(pilot, "#workspace-add-folder")
+        await wait_for(lambda: isinstance(app.screen, FilePicker) and app.screen.is_mounted, pilot=pilot)
+        picker = app.screen
+        tree = picker.query_one("#fsd-tree", _FilteredDirectoryTree)
+        await _highlight_folder(picker, link, pilot)
+        await pilot.press("enter")
+        parent = tree.cursor_node
+        assert parent is not None
+        await wait_for(lambda: any(child.data and child.data.path == nested for child in parent.children), pilot=pilot)
+        child = next(child for child in parent.children if child.data and child.data.path == nested)
+        _ = tree.last_line
+        tree.move_cursor(child)
+        await wait_for(lambda: picker._selected_path == str(nested), pilot=pilot)
+        await click_when_settled(pilot, "#fsd-select")
+        await wait_for(lambda: app.screen is dialog and dialog._folders == [str(nested)], pilot=pilot)
+        save = dialog.query_one("#workspace-save", Button)
+        await wait_for(lambda: not save.disabled, pilot=pilot)
+        await click_when_settled(pilot, save)
+        await wait_for(lambda: app.screen is not dialog, pilot=pilot)
+        saved = registry.snapshot().workspace(workspace.id)
+        assert saved is not None and [folder.path for folder in saved.working_dirs] == [str(nested)]
+
+
+@pytest.mark.parametrize("action", ["escape", "favorite", "same-favorite", "sibling", "pending-root"])
+async def test_workspace_folder_picker_handles_input_while_the_directory_listing_is_held(
+    registry, tmp_path, monkeypatch, action
+):
+    primary = tmp_path / "mount" / "primary"
+    primary.mkdir(parents=True)
+    slow, sibling = (primary.parent / name for name in ("aa-slow", "bb-chosen"))
+    nested = slow / "nested"
+    nested.mkdir(parents=True)
+    sibling_child = sibling / "child"
+    sibling_child.mkdir(parents=True)
+    accessible = tmp_path / "accessible"
+    child = accessible / "child"
+    child.mkdir(parents=True)
+    workspace = registry.create("Team", str(primary))
+    started, release, done = Event(), Event(), Event()
+    read = file_picker._WorkspaceFolderTree._read_folders
+    held_path = slow if action in {"sibling", "same-favorite"} else primary.parent
+
+    def held_read(tree, path, worker):
+        if path != held_path:
+            return read(tree, path, worker)
+        assert current_thread().daemon
+        started.set()
+        try:
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("test did not release the folder listing")
+            return read(tree, path, worker)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(file_picker._WorkspaceFolderTree, "_read_folders", held_read)
+    async with PlaceholderHostApp().run_test(size=(100, 30)) as pilot:
+        app = pilot.app
+        dialog = workspace_edit_dialog(registry, str(tmp_path), workspace)
+        await _open(app, dialog)
+        dialog.query_one("#workspace-add-folder", workspace_edit._FolderChoice).action_choose()
+        try:
+            await wait_for(
+                lambda: isinstance(app.screen, FilePicker) and app.screen.is_mounted,
+                timeout=ENGINE_TURN_TIMEOUT,
+            )
+            picker = app.screen
+            tree = picker.query_one("#fsd-tree", _FilteredDirectoryTree)
+            if action in {"sibling", "same-favorite"}:
+                await _highlight_folder(picker, slow, pilot)
+                app.post_message(events.Key("space", " "))
+            await wait_for(started.is_set, timeout=ENGINE_TURN_TIMEOUT, description="slow listing started")
+
+            # Send input without the pilot's idle barrier, since the listing is deliberately held.
+            if action == "escape":
+                app.post_message(events.Key("escape", None))
+                await wait_for(lambda: app.screen is dialog, description="close picker during directory listing")
+            elif action == "favorite":
+                old_root = tree.root
+                await _select_picker_favorite(picker, accessible, pilot)
+                await wait_for(
+                    lambda: any(node.data is not None and node.data.path == child for node in tree.root.children),
+                    description="new directory listed while previous directory is held",
+                )
+                assert tree.root.data is not None and tree.root.data.path == accessible
+                tree.post_message(tree.DirectorySelected(old_root, primary.parent))
+                await pilot.pause()
+                assert picker._selected_path == str(accessible)
+                child_node = next(
+                    node for node in tree.root.children if node.data is not None and node.data.path == child
+                )
+                await click_when_settled(pilot, tree, offset=(12, child_node.line))
+                await wait_for(lambda: picker._selected_path == str(child), pilot=pilot)
+                tree.post_message(tree.DirectorySelected(tree.root, accessible))
+                await pilot.pause()
+                assert picker._selected_path == str(child)
+            elif action == "pending-root":
+                opening = tree.root.data
+                tree.move_cursor(tree.root)
+                app.post_message(events.Key("space", " "))
+                await wait_for(lambda: not tree.root.is_expanded, description="collapse pending root")
+                await _select_picker_favorite(picker, primary.parent, pilot)
+                await wait_for(lambda: tree.root.is_expanded, description="reopen the current location")
+                assert tree.root.data is opening
+            else:
+                app.post_message(events.Key("down", None))
+                await wait_for(lambda: picker._selected_path == str(sibling), description="select another folder")
+                if action == "sibling":
+                    app.post_message(events.Key("space", " "))
+                    sibling_node = next(node for node in tree.root.children if node.data and node.data.path == sibling)
+                    await wait_for(
+                        lambda: any(node.data and node.data.path == sibling_child for node in sibling_node.children),
+                        description="list another folder while the first one is held",
+                    )
+                else:
+                    await _select_picker_favorite(picker, primary.parent, pilot)
+                    await wait_for(
+                        lambda: tree.cursor_node is tree.root and picker._selected_path == str(primary.parent),
+                        description="select the current location itself",
+                    )
+            assert not done.is_set()
+            if action == "sibling":
+                release.set()
+                slow_node = next(node for node in tree.root.children if node.data and node.data.path == slow)
+                await wait_for(
+                    lambda: any(node.data and node.data.path == nested for node in slow_node.children),
+                    description="apply the previous listing",
+                    pilot=pilot,
+                )
+                assert picker._selected_path == str(sibling)
+                await click_when_settled(pilot, "#fsd-select")
+                await wait_for(lambda: app.screen is dialog and dialog._folders == [str(sibling)], pilot=pilot)
+            elif action == "same-favorite":
+                release.set()
+                await wait_for(done.is_set, pilot=pilot)
+                assert picker._selected_path == str(primary.parent)
+                parent = picker._new_folder_parent(tree)
+                assert parent.data is not None and parent.data.path == primary.parent
+            elif action == "pending-root":
+                release.set()
+                await wait_for(
+                    lambda: any(node.data and node.data.path == sibling for node in tree.root.children), pilot=pilot
+                )
+                assert picker._selected_path == str(primary.parent)
+        finally:
+            release.set()
+            if started.is_set():
+                await wait_for(done.is_set, description="directory listing released")
+
+
+@pytest.mark.parametrize("gesture", ["enter", "click"])
+async def test_workspace_folder_picker_selecting_a_folder_toggles_expansion(registry, tmp_path, gesture):
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    reference = tmp_path / "reference"
+    nested = reference / "nested"
+    nested.mkdir(parents=True)
+    workspace = registry.create("Team", str(primary))
+    async with PlaceholderHostApp().run_test(size=(100, 30)) as pilot:
+        app = pilot.app
+        await _open(app, workspace_edit_dialog(registry, str(primary), workspace))
+        await click_when_settled(pilot, "#workspace-add-folder")
+        await wait_for(lambda: isinstance(app.screen, FilePicker) and app.screen.is_mounted, pilot=pilot)
+        picker = app.screen
+        tree = picker.query_one("#fsd-tree", _FilteredDirectoryTree)
+        await _highlight_folder(picker, reference, pilot)
+        folder = tree.cursor_node
+        assert folder is not None and not folder.is_expanded
+
+        async def select() -> None:
+            if gesture == "enter":
+                await pilot.press("enter")
+            else:
+                await click_when_settled(pilot, tree, offset=(12, folder.line))
+
+        await select()
+        await wait_for(
+            lambda: folder.is_expanded and any(node.data and node.data.path == nested for node in folder.children),
+            pilot=pilot,
+        )
+        await select()
+        await wait_for(lambda: not folder.is_expanded, pilot=pilot)
+
+
+@pytest.mark.parametrize("selection", ["favorite", "same-node", "away-and-back", "unchanged"])
+async def test_workspace_picker_respects_selection_during_the_new_folder_refresh(
+    registry, tmp_path, monkeypatch, selection
+):
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    parent = tmp_path if selection == "favorite" else tmp_path / "aa-parent"
+    parent.mkdir(exist_ok=True)
+    sibling = tmp_path / "bb-other"
+    sibling.mkdir()
+    created = parent / "new-reference"
+    workspace = registry.create("Team", str(primary))
+    hold_refresh, started, release, done = Event(), Event(), Event(), Event()
+    read = file_picker._WorkspaceFolderTree._read_folders
+
+    def held_refresh(tree, path, worker):
+        if path != parent or not hold_refresh.is_set() or started.is_set():
+            return read(tree, path, worker)
+        started.set()
+        try:
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("test did not release the new-folder refresh")
+            return read(tree, path, worker)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(file_picker._WorkspaceFolderTree, "_read_folders", held_refresh)
+    async with PlaceholderHostApp().run_test(size=(100, 30)) as pilot:
+        app = pilot.app
+        dialog = workspace_edit_dialog(registry, str(tmp_path), workspace)
+        await _open(app, dialog)
+        await click_when_settled(pilot, "#workspace-add-folder")
+        await wait_for(lambda: isinstance(app.screen, FilePicker) and app.screen.is_mounted, pilot=pilot)
+        picker = app.screen
+        tree = picker.query_one("#fsd-tree", _FilteredDirectoryTree)
+        await wait_for(lambda: any(node.data and node.data.path == primary for node in tree.root.children), pilot=pilot)
+        if selection == "favorite":
+            tree.move_cursor(tree.root)
+        else:
+            await _highlight_folder(picker, parent, pilot)
+        parent_node = tree.cursor_node
+        assert parent_node is not None and parent_node.data is not None and parent_node.data.path == parent
+        await click_when_settled(pilot, "#fsd-new-folder")
+        await wait_for(lambda: isinstance(app.screen, NewFolderDialog) and app.screen.is_mounted, pilot=pilot)
+        app.screen.query_one("#new-folder-input", EnhancedInput).value = created.name
+        hold_refresh.set()
+        try:
+            await click_when_settled(pilot, "#new-folder-create")
+            await wait_for(
+                lambda: started.is_set() and app.screen is picker,
+                timeout=ENGINE_TURN_TIMEOUT,
+                description="folder created and its listing held",
+            )
+            if selection == "favorite":
+                await _select_picker_favorite(picker, parent, pilot)
+                await wait_for(
+                    lambda: any(node.data and node.data.path == created for node in tree.root.children),
+                    description="explicit root navigation supersedes the held refresh",
+                )
+            elif selection != "unchanged":
+                tree.focus()
+                await wait_for(lambda: app.focused is tree, pilot=pilot)
+                if selection == "away-and-back":
+                    await pilot.press("down")
+                    await wait_for(lambda: picker._selected_path == str(sibling), pilot=pilot)
+                    await pilot.press("up")
+                await pilot.press("enter")
+                await wait_for(lambda: picker._selected_path == str(parent), pilot=pilot)
+            assert not done.is_set()
+            release.set()
+            await wait_for(done.is_set, pilot=pilot)
+            await wait_for(
+                lambda: any(node.data and node.data.path == created for node in parent_node.children), pilot=pilot
+            )
+            expected = created if selection == "unchanged" else parent
+            if selection == "unchanged":
+                await wait_for(lambda: picker._selected_path == str(expected), pilot=pilot)
+            await pilot.pause()
+            assert picker._selected_path == str(expected)
+            if selection != "favorite":
+                await click_when_settled(pilot, "#fsd-select")
+                await wait_for(lambda: app.screen is dialog and dialog._folders == [str(expected)], pilot=pilot)
+        finally:
+            release.set()
+            if started.is_set():
+                await wait_for(done.is_set, description="new-folder refresh released")
 
 
 @pytest.mark.parametrize(
@@ -432,7 +937,7 @@ async def test_workspace_dialog_checks_duplicate_scope_only_on_submit(registry, 
             picker = pilot.app.screen
             await _highlight_folder(picker, Path(path), pilot)
             await click_when_settled(pilot, "#fsd-select")
-            await wait_for(lambda: pilot.app.screen is dialog, pilot=pilot)
+            await wait_for(lambda: pilot.app.screen is dialog and dialog._folder_picker_worker is None, pilot=pilot)
 
         if not editing:
             await choose("#workspace-primary", primary)
@@ -518,7 +1023,9 @@ async def test_related_folders_are_limited_to_five_painted_rows(registry, folder
         await _return_folder(pilot, folders[2])
         await wait_for(lambda: app.screen is dialog and len(folder_list.query(Button)) == len(related) + 1, pilot=pilot)
         assert folder_list.children[-1] is add
-        await click_when_settled(pilot, "#workspace-save")
+        save = dialog.query_one("#workspace-save", Button)
+        await wait_for(lambda: not save.disabled, pilot=pilot)
+        await click_when_settled(pilot, save)
         await wait_for(lambda: app.screen is not dialog, pilot=pilot)
         assert tuple(directory.path for directory in registry.snapshot().workspace(workspace.id).working_dirs) == (
             *map(str, related),
@@ -813,7 +1320,9 @@ async def test_workspace_save_keeps_the_draft_if_the_definition_was_deleted(regi
 
         await _submit_mutation(pilot, dialog, "save")
         message = "This workspace was deleted elsewhere. You can copy your draft before closing this dialog."
-        await wait_for(lambda: app.screen is not dialog or error.render().plain == message, pilot=pilot)
+        await wait_for(
+            lambda: app.screen is not dialog or (error.render().plain == message and draft.has_focus), pilot=pilot
+        )
         assert app.screen is dialog and draft.value == "Local draft"
         assert error.render().plain == message
         assert draft.has_focus

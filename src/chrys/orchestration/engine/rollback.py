@@ -724,7 +724,7 @@ class RollbackController:
 
         live_turns = turn_records(self._history.state if self._history.is_bound else None)
 
-        resume_at = self._lifecycle._restore_resume()
+        resume_at = await self._lifecycle._restore_resume()
         try:
             snapshot = self._publish_rollback_snapshot(
                 session_dir, sid, target_turn, transition_owner, lock_timeout_seconds

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from tests.support.event_capture import capture_events
 from tests.support.rollback_spec import drain
 from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
+from tests.support.workspace_registry import save_chat_session
 
 
 async def test_named_workspace_status_label_follows_locale(live_workspace_chat, monkeypatch):
@@ -50,6 +52,51 @@ async def test_workspace_switch_completion_keeps_unspecified_without_order(works
         monkeypatch.setattr(picker, "_order", lambda: None)
     assert picker.argument_choices("switch") == [("Unspecified", "  Unspecified")]
     assert picker.argument_choices("delete") == []
+
+
+@pytest.mark.parametrize(("locale", "label"), [("en", "Unspecified"), ("zh-Hans", "未指定")])
+async def test_workspace_slash_completion_offers_only_the_virtual_reserved_choice(
+    live_workspace_chat, tmp_path, monkeypatch, locale, label
+):
+    from chrys.app.tui import i18n as tui_i18n
+
+    pilot, main, _engine, registry, current, target = live_workspace_chat
+    monkeypatch.setattr(tui_i18n, "persist_locale", lambda _locale: None)
+    legacy = {}
+    for index, name in enumerate(("Unspecified", "未指定")):
+        directory = tmp_path / f"legacy-{index}"
+        directory.mkdir()
+        workspace = await asyncio.to_thread(registry.create, directory.name, str(directory))
+        legacy[workspace.id] = name
+    document = json.loads(registry.path.read_text(encoding="utf-8"))
+    for entry in document["workspaces"]:
+        if entry["id"] in legacy:
+            entry["name"] = legacy[entry["id"]]
+    registry.path.write_text(json.dumps(document), encoding="utf-8")
+    pilot.app.locale_controller.switch_locale(locale)
+    main._refresh_workspace()
+
+    await wait_for(
+        lambda: (
+            (snapshot := main._workspace_snapshot) is not None
+            and all(
+                (workspace := snapshot.workspace(workspace_id)) is not None and workspace.name == name
+                for workspace_id, name in legacy.items()
+            )
+        ),
+        pilot=pilot,
+    )
+
+    picker = main._workspace_picker
+    switch_choices = picker.argument_choices("switch")
+    assert {value for value, _rendered in switch_choices} == {current.name, target.name, label}
+    assert [row for row in switch_choices if row[0] in legacy.values()] == [(label, f"  {label}")]
+    assert {value for value, _rendered in picker.argument_choices("delete")} == {current.name, target.name}
+
+    picker.open()
+    await wait_for(lambda: isinstance(pilot.app.screen, WorkspacesScreen) and pilot.app.screen.is_mounted, pilot=pilot)
+    options = pilot.app.screen.query_one(OptionList)
+    await wait_for(lambda: set(legacy).issubset(row.id for row in options.options), pilot=pilot)
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
@@ -617,8 +664,75 @@ async def test_picker_snapshot_survives_an_older_main_read(live_workspace_chat, 
     assert (added.name, "  " + added.name) in main._workspace_picker.argument_choices("delete")
 
 
-async def test_a_delete_suggestion_does_not_delete_a_same_named_replacement(live_workspace_chat, tmp_path):
-    """Another window deletes the listed workspace and reuses its name: Enter deletes nothing."""
+async def test_pasted_delete_uses_the_current_workspace_shown_in_the_status(live_workspace_chat, tmp_path):
+    from chrys.service.workspaces.registry import WorkspaceRegistry
+
+    pilot, main, engine, registry, current, unrelated = live_workspace_chat
+    composer = main.query_one(InputBar)
+    status = main.query_one("#workspace-tag", Static)
+    await wait_for(lambda: main._workspace_snapshot is not None and current.name in status.render().plain, pilot=pilot)
+    replacement_dir = tmp_path / "replacement"
+    replacement_dir.mkdir()
+    other = WorkspaceRegistry(registry.path)
+    await asyncio.to_thread(other.delete, current.id, expected=current)
+    replacement = await asyncio.to_thread(other.create, current.name, str(replacement_dir))
+    await save_chat_session(main._services.state_store, "replacement-chat", replacement_dir)
+    await asyncio.to_thread(other.set_session_workspace, "replacement-chat", replacement.id)
+
+    # An unrelated command refreshes the cached list before the replacement is ever shown.
+    composer.value = f"/workspace delete {unrelated.name}"
+    composer.focus_input()
+    await composer.action_submit()
+    await wait_for(
+        lambda: (
+            main._workspace_snapshot.workspace(replacement.id) == replacement
+            and registry.snapshot().workspace(unrelated.id) is None
+        ),
+        pilot=pilot,
+    )
+    assert current.name in status.render().plain
+    assert not composer.suggestions_active
+
+    composer.value = f"/workspace delete {current.name}"
+    await composer.action_submit()
+    await wait_for(
+        lambda: any("replaced elsewhere" in notice.message for notice in pilot.app._notifications), pilot=pilot
+    )
+
+    assert engine.workspace.id == current.id
+    assert registry.snapshot().workspace(replacement.id) == replacement
+    assert registry.snapshot().workspace_id_for_session("replacement-chat") == replacement.id
+
+
+async def test_new_delete_draft_does_not_reuse_choices_from_a_cleared_draft(live_workspace_chat, tmp_path):
+    pilot, main, _engine, registry, _current, target = live_workspace_chat
+    composer = main.query_one(InputBar)
+    suggestions = main.query_one(SuggestionList)
+    await wait_for(lambda: main._workspace_picker._snapshot().workspace(target.id) is not None, pilot=pilot)
+    composer.focus_input()
+    await pilot.press(*"/workspace delete Target")
+    await wait_for(lambda: suggestions._values == ["Target"], pilot=pilot)
+    await pilot.press("escape")
+    composer.value = ""
+    await wait_for(lambda: main._workspace_picker._shown_delete_choices is None, pilot=pilot)
+
+    folder = tmp_path / "replacement"
+    folder.mkdir()
+    await asyncio.to_thread(registry.delete, target.id)
+    replacement = await asyncio.to_thread(registry.create, target.name, str(folder))
+    main._refresh_workspace()
+    await wait_for(lambda: main._workspace_picker._snapshot().workspace(replacement.id) == replacement, pilot=pilot)
+    composer.value = "/workspace delete Target"
+    composer.focus_input()
+    await pilot.press("enter")
+    await wait_for(lambda: registry.snapshot().workspace(replacement.id) is None, pilot=pilot)
+
+
+@pytest.mark.parametrize("read_replacement", [False, True])
+async def test_a_delete_suggestion_does_not_delete_a_same_named_replacement(
+    live_workspace_chat, tmp_path, read_replacement
+):
+    """A same-name replacement cannot change the identity the draft is confirming."""
     from chrys.service.workspaces.registry import WorkspaceRegistry
 
     pilot, main, _engine, registry, _current, target = live_workspace_chat
@@ -637,6 +751,10 @@ async def test_a_delete_suggestion_does_not_delete_a_same_named_replacement(live
     await asyncio.to_thread(other_window.delete, target.id)
     replacement = await asyncio.to_thread(other_window.create, target.name, str(replacement_dir))
     await asyncio.to_thread(other_window.set_session_workspace, "other-chat", replacement.id)
+    if read_replacement:
+        main._refresh_workspace()
+        await wait_for(lambda: main._workspace_snapshot.workspace(replacement.id) == replacement, pilot=pilot)
+        assert suggestions._values == [target.name]
     await pilot.press("enter")
     refused = (
         "Workspace “Target” was replaced elsewhere, so nothing was deleted. Check the workspace list and try again."

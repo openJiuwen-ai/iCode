@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -177,7 +176,7 @@ class StaleWorkspacePlan(WorkspaceRegistryError):
 
 
 class _StopGate:
-    """Abandons a workspace change on the requester's stop, until the change first writes or installs."""
+    """Abandons the pending workspace operation until its final write or installation."""
 
     def __init__(self, stop: asyncio.Event | None) -> None:
         self._stop = stop
@@ -215,10 +214,10 @@ _STOP_GATE: ContextVar[_StopGate | None] = ContextVar("workspace_change_stop", d
 
 @contextlib.contextmanager
 def stoppable_workspace_change(stop: asyncio.Event | None) -> Generator[None]:
-    """Let *stop* abandon the workspace change run inside, until it first writes the registry or installs.
+    """Let *stop* abandon pending work up to its final write or installation.
 
-    The owners of those steps enforce the boundary: every ``MembershipWrite`` attempt checks the stop
-    and its first success ends it; writing off the loop and installing call ``commit_workspace_change``.
+    Writes check Stop before taking effect. A selection saved before building can
+    still abandon the build. Installation always concludes the stoppable part.
     """
     gate = _StopGate(stop)
     token = _STOP_GATE.set(gate)
@@ -266,8 +265,8 @@ class MembershipWrite:
     def edits_definition(self) -> bool:
         return self.delete is not None or self.edit is not None
 
-    async def save_async(self, validate: Callable[[], str | None]) -> None:
-        """Yield only while another process holds the lock; validate and write in each attempt."""
+    async def save_async(self, validate: Callable[[], str | None], *, stop_at_write: bool = True) -> None:
+        """Validate on each lock attempt. A choice saved before rebuilding can still abandon the build."""
         validated = False
         gate = _STOP_GATE.get()
 
@@ -284,7 +283,12 @@ class MembershipWrite:
             if self.edit is not None and not self.folders_checked:
                 # For callers that did not preview the edit. The folders are the same in every attempt:
                 # read them once, not once per lock retry.
-                self.registry.check_folders(self.edit.expected.primary_cwd, self.edit.folders)
+                await run_abandonable(
+                    "icode-workspace-folders",
+                    self.registry.check_folders,
+                    self.edit.expected.primary_cwd,
+                    self.edit.folders,
+                )
             await retry_workspace_write(attempt)
         except WorkspaceRegistryError as error:
             # A validation failure is the caller's; only a lock timeout is best-effort.
@@ -292,14 +296,9 @@ class MembershipWrite:
                 raise
             self.failure = error
         else:
-            # Only a write that changed the list commits; a best-effort failure or a no-op leaves Stop armed.
-            if gate is not None and self.saved:
+            # Pre-build membership writes leave Stop armed until installation. A best-effort failure leaves it armed too.
+            if stop_at_write and gate is not None and self.saved:
                 gate.close()
-
-    async def save_off_loop(self, session_id: str | None) -> None:
-        """Write on a thread, waiting for the lock there; the write completes even if the caller stops."""
-        commit_workspace_change()
-        await asyncio.to_thread(self.save, session_id)
 
     def save(self, session_id: str | None, *, try_lock: bool = False, folders_checked: bool = False) -> None:
         try:
@@ -360,9 +359,11 @@ class MembershipWrite:
 
 
 async def record_workspace_use(registry: WorkspaceRegistry | None, workspace: Workspace | None) -> None:
+    """Record use after a validated open, without probing the primary again."""
     if registry is None or workspace is None or not workspace.id:
         return
-    if await run_abandonable("icode-workspace-folders", os.path.isdir, workspace.primary_cwd):
+    task = asyncio.current_task()
+    if task is None or not task.cancelling():
         await asyncio.to_thread(registry.touch, workspace.id)
 
 
@@ -419,9 +420,12 @@ class SessionWorkspaces:
     def snapshot(self) -> RegistrySnapshot:
         return self.registry.snapshot() if self.registry is not None else RegistrySnapshot()
 
+    async def read_snapshot(self) -> RegistrySnapshot:
+        return await run_abandonable("icode-workspace-registry", self.snapshot)
+
     async def read_and_warn(self, session_id: str | None) -> RegistrySnapshot:
         """Warn once per open cycle since a failed read cannot establish whether the session is Unspecified."""
-        snapshot = self.snapshot()
+        snapshot = await self.read_snapshot()
         if snapshot.error and not self._warned:
             self._warned = True
             await self.publish_unreadable(session_id, snapshot.error)
@@ -441,7 +445,7 @@ class SessionWorkspaces:
             await self._bus.publish(_workspace_warning(WORKSPACE_REFERENCE_MISSING, display, session_id))
 
     async def inherited_workspace(self, installed: Workspace, session_id: str | None) -> Workspace | None:
-        snapshot = self.snapshot()
+        snapshot = await self.read_snapshot()
         if snapshot.error:
             # A failed read cannot establish deletion. Keep the installed definition
             # so the best-effort membership write can report the failure as usual.

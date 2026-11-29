@@ -161,6 +161,8 @@ its new cwd. List and delete continue to use the saved cwd until the next save.
 
 A prompt that is one text block whose only line of text starts with `/workspace` is handled as a workspace command and is not sent to the model. Whitespace and blank lines around the command are ignored. Path arguments keep their spaces as typed. Any other prompt, such as one with text before the command, a second line of text or more blocks, goes to the model as usual.
 
+A `session/cancel` notification can abandon a workspace command's pending reads or runtime build. The prompt ends with `stopReason: "cancelled"` for an abandoned switch. A selection written before a cancelled build is kept for the next open, and the client receives a warning while the current runtime keeps its previous workspace. A newly created workspace definition stays available if cancellation abandons the join.
+
 Send a workspace command as one text block in `session/prompt`. iCode replies
 with an `agent_message_chunk` and returns `end_turn`. The reply explains errors.
 These requests carry no turn usage or turn metadata. History replay omits the
@@ -174,7 +176,7 @@ agent is busy.
 | `/workspace switch <name>` | Join the named workspace if its primary folder is the current cwd. |
 | `/workspace switch Unspecified` | Switch the current session to Unspecified and keep its cwd. |
 | `/workspace new <name>` | Create a workspace at the current cwd and join it. |
-| `/workspace rename <new name>` | Rename the current workspace. |
+| `/workspace rename <new name>` | Rename the current workspace and retain the session's installed directories. |
 | `/workspace add-folder <path>` | Add a reference folder to the current workspace. |
 | `/workspace remove-folder <path>` | Remove a reference folder from the current workspace. |
 | `/workspace delete <name>` | Delete the named workspace. |

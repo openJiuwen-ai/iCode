@@ -54,8 +54,8 @@ def launch_cwd_missing_message(*, workdir_flag: bool, workdir: str = "") -> str 
     return f"The current directory no longer exists; {hint}"
 
 
-def resolve_workspace_selector(selector: str) -> tuple[Workspace, RegistrySnapshot]:
-    """Resolve a workspace by exact ID, then case-insensitive name, then ID prefix.
+def resolve_workspace_selector(selector: str, *, exact_id_first: bool = True) -> tuple[Workspace, RegistrySnapshot]:
+    """Resolve a case-insensitive name or ID prefix, optionally prioritizing an exact ID.
 
     Every ID starts with the same prefix, so a selector no longer than it names no workspace by ID.
     """
@@ -65,13 +65,15 @@ def resolve_workspace_selector(selector: str) -> tuple[Workspace, RegistrySnapsh
     snapshot = registry.snapshot()
     if snapshot.error:
         raise snapshot.error
-    selected = snapshot.workspace(selector)
-    if selected is not None:
+    if exact_id_first and (selected := snapshot.workspace(selector)) is not None:
         return selected, snapshot
     folded = selector.casefold()
-    matches = [workspace for workspace in snapshot.workspaces if workspace.name.casefold() == folded]
-    if not matches and len(selector) > len(WORKSPACE_ID_PREFIX):
-        matches = [workspace for workspace in snapshot.workspaces if workspace.id.startswith(selector)]
+    accepts_prefix = len(selector) > len(WORKSPACE_ID_PREFIX)
+    matches = [
+        workspace
+        for workspace in snapshot.workspaces
+        if workspace.name.casefold() == folded or (accepts_prefix and workspace.id.startswith(selector))
+    ]
     if len(matches) > 1:
         raise workspace_selector_ambiguous(selector)
     if not matches:

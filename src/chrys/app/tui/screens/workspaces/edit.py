@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -21,9 +20,9 @@ from textual.widgets import Button, Static
 from chrys.app.tui import workspace_text as labels
 from chrys.app.tui.binding_display import CANCEL_BINDING, localized_binding
 from chrys.app.tui.i18n import LocaleController, render_str, widget_localizer
-from chrys.app.tui.screens.dialogs.base import BaseDialog
+from chrys.app.tui.screens.dialogs.base import BaseDialog, ask_dialog
 from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
-from chrys.app.tui.screens.dialogs.file_picker import FilePicker, FilePickerMode
+from chrys.app.tui.screens.dialogs.file_picker import FilePicker
 from chrys.app.tui.util.paths import middle_cut_path
 from chrys.app.tui.util.removal import remove_shielded
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
@@ -49,6 +48,7 @@ from chrys.service.workspaces.registry import (
 if TYPE_CHECKING:
     from textual.app import ComposeResult
     from textual.binding import BindingType
+    from textual.worker import Worker
 
 _EDIT_CONFLICT = msg(
     "tui.workspaces.edit_conflict",
@@ -140,6 +140,7 @@ class WorkspaceEditDialog(BaseDialog[WorkspaceEdit | None]):
         self._folders = [directory.path for directory in workspace.working_dirs] if workspace else []
         self._missing_folders: set[str] = set()
         self._saving = False
+        self._folder_picker_worker: Worker[None] | None = None
         super().__init__()
 
     def _label(self, definition: MessageDef, *, required: bool = False) -> Text:
@@ -269,17 +270,10 @@ class WorkspaceEditDialog(BaseDialog[WorkspaceEdit | None]):
     @on(_FolderChoice.Selected, "#workspace-primary")
     def _choose_primary(self) -> None:
         if self._workspace is None and self._interactive():
-            self.app.push_screen(
-                FilePicker(
-                    mode=FilePickerMode.FOLDER,
-                    initial_path=self._primary,
-                    title=labels.SELECT_PRIMARY.bind(),
-                ),
-                self._primary_chosen,
-            )
+            self._start_folder_picker(self._primary, labels.SELECT_PRIMARY.bind(), self._primary_chosen)
 
-    async def _primary_chosen(self, path: str | None) -> None:
-        if self._workspace is not None or not self._editable() or path is None or path == self._primary:
+    async def _primary_chosen(self, path: str) -> None:
+        if self._workspace is not None or not self._editable() or path == self._primary:
             return
         primary, folders = self._primary, tuple(self._folders)
         if not await run_abandonable("icode-workspace-folders", _folder_fits, path, folders):
@@ -294,17 +288,40 @@ class WorkspaceEditDialog(BaseDialog[WorkspaceEdit | None]):
     @on(_FolderChoice.Selected, "#workspace-add-folder")
     def _choose_folder(self) -> None:
         if self._interactive():
-            self.app.push_screen(
-                FilePicker(
-                    mode=FilePickerMode.FOLDER,
-                    initial_path=os.path.dirname(self._primary),
-                    title=labels.ADD_REFERENCE.bind(),
-                ),
-                self._folder_added,
-            )
+            self._start_folder_picker(os.path.dirname(self._primary), labels.ADD_REFERENCE.bind(), self._folder_added)
 
-    async def _folder_added(self, path: str | None) -> None:
-        if path is None or not self._editable():
+    def _start_folder_picker(
+        self, initial_path: str, title: MessageRef, on_chosen: Callable[[str], Awaitable[None]]
+    ) -> None:
+        if self._folder_picker_worker is not None:
+            return
+        self._folder_picker_worker = self.run_worker(
+            self._open_folder_picker(initial_path, title, on_chosen),
+            group="workspace-folder-picker",
+            exit_on_error=False,
+        )
+        self._refresh_state(preserve_error=True)
+
+    async def _open_folder_picker(
+        self, initial_path: str, title: MessageRef, on_chosen: Callable[[str], Awaitable[None]]
+    ) -> None:
+        try:
+            if not self._interactive():
+                return
+            primary = self._primary
+            picker = await FilePicker.prepare_folder(initial_path, title=title)
+            if self._interactive() and self._primary == primary:
+                # Keep directory validation in this worker. Textual awaits result callbacks on the App pump.
+                path = await ask_dialog(self.app.push_screen, picker)
+                if path is not None:
+                    await on_chosen(path)
+        finally:
+            self._folder_picker_worker = None
+            if self._live():
+                self._refresh_state(preserve_error=True)
+
+    async def _folder_added(self, path: str) -> None:
+        if not self._editable():
             return
         scope = (self._primary, *self._folders)
         if not await run_abandonable("icode-workspace-folders", _folder_fits, path, scope):
@@ -348,7 +365,7 @@ class WorkspaceEditDialog(BaseDialog[WorkspaceEdit | None]):
         if not self._composed_live:
             return False
         name = self.query_one("#workspace-name", EnhancedInput).value
-        can_submit = True
+        can_submit = self._folder_picker_worker is None
         shown = ""
         try:
             validate_workspace_name(name, (), check_reserved=False)
@@ -395,7 +412,7 @@ class WorkspaceEditDialog(BaseDialog[WorkspaceEdit | None]):
 
         async def write() -> Workspace | None:
             if existing is None:
-                return await asyncio.to_thread(self._registry.create, name, primary, folders)
+                return await self._registry.create_async(name, primary, folders, ready=self._live)
             if self._update_workspace is None:
                 raise RuntimeError("Editing a workspace requires an update callback.")
             return await self._update_workspace(WorkspaceDefinitionEdit(existing, name, folders))

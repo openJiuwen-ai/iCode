@@ -556,7 +556,7 @@ class SlashCommandActionPort(Protocol):
     def workspace(self, arg: str) -> None: ...
     def has_named_workspace(self) -> bool: ...
     def workspace_choices(self, action: str) -> list[tuple[str, str]]: ...
-    def reread_workspace_choices(self) -> None: ...
+    def reread_workspace_choices(self, action: str) -> None: ...
     def copy_agent_responses(self, arg: str) -> None: ...
     def toggle_fold(self) -> None: ...
     def show_diff(self) -> None: ...
@@ -624,7 +624,7 @@ class SlashCommandActions:
     run_workspace_command: Callable[[str], None] = lambda _arg: None
     is_workspace_assigned: Callable[[], bool] = lambda: False
     list_workspace_choices: Callable[[str], list[tuple[str, str]]] = lambda _action: []
-    refresh_workspace_choices: Callable[[], None] = lambda: None
+    refresh_workspace_choices: Callable[[str], None] = lambda _action: None
 
     def open_workflows(self) -> None:
         self.workflow_selection()
@@ -699,9 +699,9 @@ class SlashCommandActions:
     def workspace_choices(self, action: str) -> list[tuple[str, str]]:
         return self.list_workspace_choices(action)
 
-    def reread_workspace_choices(self) -> None:
+    def reread_workspace_choices(self, action: str) -> None:
         # Another window may have created or renamed a workspace since this one last read the list.
-        self.refresh_workspace_choices()
+        self.refresh_workspace_choices(action)
 
     def copy_agent_responses(self, arg: str) -> None:
         self.copy_conversation(arg)
@@ -1079,7 +1079,9 @@ class MainSlashCommandRegistry:
                         exact=action in _LISTED_ARGUMENTS,
                         matches=workspace_folder_argument_matches if action == "remove-folder" else None,
                         literal=action == "remove-folder",
-                        on_open=actions.reread_workspace_choices if action in _LISTED_ARGUMENTS else None,
+                        on_open=partial(actions.reread_workspace_choices, action)
+                        if action in _LISTED_ARGUMENTS
+                        else None,
                     )
                     for action in WORKSPACE_ACTIONS
                 },

@@ -22,7 +22,10 @@ _WORKSPACE_READS = frozenset(
         "compute_preview_counts",
         "discover_file_skills",
         "find_missing_tooltip_folders",
-        "list_workspaces",
+        "_list_sessions_for_workspace",
+        "_resolve_requested_cwd",
+        "_validate_saved_cwd",
+        "_workspace_extra_dirs_match",
         "load_prompt_shortcuts",
         "manage_workspace",
         "missing_folders",
@@ -103,25 +106,6 @@ def _joined_reads(tree: ast.Module) -> list[str]:
                 found |= names(value, seen)
         return found
 
-    def creates_only(node: ast.AST) -> bool:
-        """Whether *node* sits in the body of an ``if <x>.action == "new":``."""
-        child = node
-        while child in parents:
-            branch = parents[child]
-            test = branch.test if isinstance(branch, ast.If) else None
-            if (
-                isinstance(test, ast.Compare)
-                and isinstance(test.left, ast.Attribute)
-                and test.left.attr == "action"
-                and [type(op) for op in test.ops] == [ast.Eq]
-                and isinstance(test.comparators[0], ast.Constant)
-                and test.comparators[0].value == "new"
-                and child in branch.body
-            ):
-                return True
-            child = branch
-        return False
-
     joined = []
     for call in ast.walk(tree):
         if (
@@ -131,8 +115,7 @@ def _joined_reads(tree: ast.Module) -> list[str]:
             and call.args
         ):
             for name in names(call.args[0]) & _WORKSPACE_READS:
-                if not (name == "manage_workspace" and creates_only(call)):
-                    joined.append(f"{call.lineno}: {name}")
+                joined.append(f"{call.lineno}: {name}")
     return joined
 
 

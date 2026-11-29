@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "new":
             command.add_argument("name")
         else:
-            command.add_argument("workspace", help="Workspace name, full ID or unique ID prefix")
+            command.add_argument("workspace", help="Unambiguous workspace name, full ID or ID prefix")
             if action == "rename":
                 command.add_argument("argument", metavar="new_name")
             elif action in {"add-folder", "remove-folder"}:
@@ -152,11 +152,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "new":
             created = registry.create(args.name, cwd)
             message = format_message(WORKSPACE_CREATED.bind(name=created.name))
-            # The full ID needs no shell quoting and cannot be ambiguous as a selector.
+            # The full ID needs no shell quoting.
             command = f"{APP_COMMAND} workspace add-folder {created.id} <path>"
             message += " " + format_message(_ADD_FOLDERS_HINT.bind(command=command))
         else:
-            target, _ = resolve_workspace_selector(args.workspace)
+            target, _ = resolve_workspace_selector(args.workspace, exact_id_first=False)
             if args.action == "delete":
                 registry.delete(target.id, expected=target)
                 message = format_message(WORKSPACE_DELETED.bind(name=target.name))

@@ -44,6 +44,7 @@ from chrys.orchestration.engine.workspaces import (
     SessionWorkspaces,
     StaleWorkspacePlan,
     WorkspacePlan,
+    commit_workspace_change,
     record_workspace_use,
     workspace_updated_event,
 )
@@ -990,8 +991,7 @@ class AgentLoader:
                 await self.release(replaced)
         finally:
             try:
-                # Recording the use stays cancellable, so exit never waits on a primary that stopped answering;
-                # a finish that is already being cancelled does not start the read at all.
+                # Recency is best effort. Skip it when the finish is already being cancelled.
                 task = asyncio.current_task()
                 if commit is not None and (task is None or not task.cancelling()):
                     await commit.record_use()
@@ -1060,6 +1060,7 @@ class AgentLoader:
                 await commit_workspace.save_async(validate_candidate)
             else:
                 validate_candidate()
+            commit_workspace_change()
             if profiles_before_install and profiles is not None and launch_agent is not None:
                 self._install_candidate_profiles(profiles, launch_agent)
             replaced = self.install(completed)

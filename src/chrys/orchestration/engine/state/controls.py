@@ -61,7 +61,6 @@ from chrys.orchestration.engine.workspaces import (
     MembershipWrite,
     StaleWorkspacePlan,
     WorkspacePlan,
-    commit_workspace_change,
     stoppable_workspace_change,
     workspace_error_display,
     workspace_left_warning,
@@ -599,8 +598,6 @@ class RuntimeControls:
         session: Mapping[str, Any] | None = None,
         commit_workspace: MembershipWrite | None = None,
     ) -> None:
-        # Installing commits a stoppable workspace change.
-        commit_workspace_change()
         rebuild = (
             self._lifecycle.start_with_rebuild_permit
             if self._current.loaded is None
@@ -1270,18 +1267,26 @@ class RuntimeControls:
                         return self._workspace_refusal()
                     if definition.id != self._session.workspace_id or (
                         editing is not None
-                        and not same_directory(workspace.primary_cwd, definition.primary_cwd, realpath_fallback=True)
+                        and not await run_abandonable(
+                            "icode-workspace-folders",
+                            same_directory,
+                            workspace.primary_cwd,
+                            definition.primary_cwd,
+                            realpath_fallback=True,
+                        )
                     ):
                         commit = MembershipWrite(registry, workspace, delete=deleting, edit=editing)
-                        await commit.save_off_loop(None)
+                        await commit.save_async(lambda: None)
                         return workspace_updated_event(self._session, session_id=token.session_id)
                 snapshot = event.workspace_snapshot
                 if snapshot is None:
                     # Explicit changes report a failed read through their terminal result.
                     if operation is not WorkspaceOperation.NONE or event.confirmation is not None:
-                        snapshot = workspaces.snapshot()
+                        snapshot = await workspaces.read_snapshot()
                     else:
                         snapshot = await workspaces.read_and_warn(self._session.session_id)
+                live_plan = self._session.workspace_plan
+                renamed_plan = None
                 if editing is not None and registry is not None:
                     candidate = await run_abandonable(
                         "icode-workspace-registry",
@@ -1297,9 +1302,21 @@ class RuntimeControls:
                             candidate if item.id == candidate.id else item for item in snapshot.workspaces
                         ),
                     )
+                    if (
+                        self._session.surface is SessionSurface.ACP
+                        and operation is WorkspaceOperation.SELECT
+                        and live_plan is not None
+                        and live_plan.workspace_id == candidate.id
+                        and editing.folders == tuple(folder.path for folder in editing.expected.working_dirs)
+                    ):
+                        # A name-only edit keeps the editor's installed roots and the registered skill scope.
+                        renamed_plan = dataclasses.replace(
+                            live_plan,
+                            workspace=dataclasses.replace(live_plan.workspace, name=candidate.name),
+                            noop=live_plan.workspace.name == candidate.name,
+                        )
                 if operation is WorkspaceOperation.NONE and self._session.workspace_id is None and event.primary_cwd:
                     workspace = Workspace.from_cwd(event.primary_cwd)
-                live_plan = self._session.workspace_plan
                 planned = functools.partial(
                     workspaces.plan,
                     workspace=workspace,
@@ -1314,7 +1331,7 @@ class RuntimeControls:
                 )
 
                 def plan_with_primary() -> tuple[WorkspacePlan, str | None]:
-                    plan = planned()
+                    plan = renamed_plan or planned()
                     return plan, plan.workspace.missing_primary() if operation is WorkspaceOperation.NONE else None
 
                 # Planning probes every folder of the workspace; one on a mount that stops answering must not hold the loop.
@@ -1424,19 +1441,21 @@ class RuntimeControls:
 
             if commit is not None and not commit.best_effort and not commit.edits_definition:
                 try:
-                    self._settings_handle.check_prepared(self._settings_handle.prepare(staged_loaded))
+                    settings = self._settings_handle.prepare(staged_loaded)
+                    self._settings_handle.check_prepared(settings)
                     if self._session.session_id is None:
                         self._session.begin(agent_profile=profile)
 
                     def validate_membership() -> str:
                         if self._session.shutting_down:
                             raise RuntimeError(format_message(_WORKSPACE_SESSION_CHANGED.bind()))
+                        self._settings_handle.check_prepared(settings)
                         session_id = self._session.membership_session_id
                         if session_id is None:
                             raise RuntimeError("Saving workspace membership requires a session ID.")
                         return session_id
 
-                    await commit.save_async(validate_membership)
+                    await commit.save_async(validate_membership, stop_at_write=False)
                 except WorkspaceRegistryError:
                     raise
                 except Exception as exc:
@@ -1463,6 +1482,24 @@ class RuntimeControls:
             if update is None:
                 update = await self._publish_workspace_updated_snapshot(self._session.session_id)
             return update
+        except asyncio.CancelledError:
+            if commit is not None and commit.saved and self._current.loaded is before:
+                failure = commit.open_failure(
+                    self._session.workspace, RuntimeError(format_message(_WORKSPACE_CHANGE_CANCELLED.bind()))
+                )
+                await finish_close(
+                    asyncio.create_task(
+                        self._bus.publish(
+                            Warning(
+                                code=failure.code,
+                                message=str(failure),
+                                display_message=failure.display_message,
+                                session_id=self._session.session_id,
+                            )
+                        )
+                    )
+                )
+            raise
         except Exception as exc:
             if commit is not None and commit.saved:
                 current = self._session.workspace if self._current.loaded is not None else None

@@ -28,6 +28,7 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.workspace import WorkingDir, Workspace, control_chars_as_spaces, path_identity
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_text
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import session_id_key
 from chrys.service.workspaces.paths import PRIMARY_MISSING, contains
@@ -142,20 +143,18 @@ class _RegistryLockBusy(Exception):
         self.error = error
 
 
-async def retry_workspace_write(write: Callable[[], object]) -> None:
+async def retry_workspace_write[T](write: Callable[[], T]) -> T:
     """Retry lock acquisition, with validation and the write in one synchronous attempt."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _LOCK_TIMEOUT
     while True:
         try:
-            write()
+            return write()
         except _RegistryLockBusy as busy:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise _write_failed(busy.error) from busy.error
             await asyncio.sleep(min(_LOCK_RETRY_INTERVAL, remaining))
-        else:
-            return
 
 
 def _read_regular_text(path: Path) -> str:
@@ -318,8 +317,19 @@ def workspace_folder_path(cwd: str, path: str) -> str:
 
 
 def workspace_folder_spelling(cwd: str, path: str) -> str:
-    """The entered path made absolute, symlinks kept, to compare with registered spellings."""
-    return _tidy_path(os.path.join(cwd, os.path.expanduser(path)))
+    """Make the entered path absolute while keeping symlinks."""
+    try:
+        entered = _tidy_path(os.path.expanduser(path))
+        # Leading parents resolve against the open cwd. Keep parents after a named component
+        # so a path such as link/../folder follows the same rules when reopened.
+        while entered == ".." or entered.startswith(f"..{os.sep}"):
+            cwd = os.path.dirname(cwd)
+            entered = entered[3:]
+        joined = os.path.join(cwd, entered)
+        # A Windows path relative to another drive needs that drive's working directory.
+        return _tidy_path(joined if os.path.isabs(joined) else os.path.abspath(joined))
+    except (OSError, ValueError) as error:
+        raise WorkspaceRegistryError("Invalid workspace folder path.", _FOLDER_INVALID.bind()) from error
 
 
 def validate_workspace_name(
@@ -614,7 +624,15 @@ class WorkspaceRegistry:
         except OSError as error:
             raise _write_failed(error) from error
 
-    def create(self, name: str, primary: str, folders: Sequence[str] = ()) -> Workspace:
+    def create(
+        self,
+        name: str,
+        primary: str,
+        folders: Sequence[str] = (),
+        *,
+        try_lock: bool = False,
+        folders_checked: bool = False,
+    ) -> Workspace:
         def change(entries: list[Workspace], _sessions: dict[str, str], used: dict[str, str]) -> Workspace:
             valid_name, valid_primary, related = self._validate_proposed(
                 name, primary, folders, workspaces=tuple(entries), previous=None, probed=True
@@ -624,13 +642,30 @@ class WorkspaceRegistry:
             used[workspace.id] = ""
             return workspace
 
-        _probe_folders(primary, folders, new=True)
-        return self._mutate(change)
+        if not folders_checked:
+            self.check_folders(primary, folders, new=True)
+        return self._mutate(change, try_lock=try_lock)
+
+    async def create_async(
+        self,
+        name: str,
+        primary: str,
+        folders: Sequence[str] = (),
+        *,
+        ready: Callable[[], bool],
+    ) -> Workspace | None:
+        """Abandon folder checks on cancellation and validate the caller at the write boundary."""
+        await run_abandonable("icode-workspace-folders", self.check_folders, primary, folders, new=True)
+
+        def write() -> Workspace | None:
+            return self.create(name, primary, folders, try_lock=True, folders_checked=True) if ready() else None
+
+        return await retry_workspace_write(write)
 
     @staticmethod
-    def check_folders(primary: str, folders: Sequence[str]) -> None:
-        """Run an edit's folder checks that read the filesystem, outside the registry lock."""
-        _probe_folders(primary, folders, new=False)
+    def check_folders(primary: str, folders: Sequence[str], *, new: bool = False) -> None:
+        """Run the folder checks that read the filesystem, outside the registry lock."""
+        _probe_folders(primary, folders, new=new)
 
     def preview_update(
         self, snapshot: RegistrySnapshot, workspace: Workspace, name: str, folders: Sequence[str]

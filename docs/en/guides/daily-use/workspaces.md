@@ -45,11 +45,11 @@ A workspace groups a primary folder and optional reference folders. A session ca
 2. Choose **New workspace…**, enter a name, and select the primary folder. Use **Add folder…** to include reference folders.
 3. Click **Create**. iCode saves the workspace. If the conversation has messages, the confirmation shows how moving will affect the conversation and working directory. You can move the conversation, start a new session in the workspace, or cancel the switch.
 
-After you select a folder, you return to the workspace form. iCode adds a reference folder only if it is available and neither matches, contains, nor is contained by the primary folder or another reference folder. When you create or save a workspace, iCode checks for a duplicate name or an identical set of folders. If it finds a duplicate, the form keeps your draft so you can change the name or folders.
+After you select a folder, you return to the workspace form. iCode checks the selection before you can save. You can cancel the form while this check is in progress. iCode adds a reference folder only if it is available and neither matches, contains, nor is contained by the primary folder or another reference folder. When you create or save a workspace, iCode checks for a duplicate name or an identical set of folders. If it finds a duplicate, the form keeps your draft so you can change the name or folders.
 
 If saving fails, the form displays the reason and keeps your draft so you can retry.
 
-Workspaces containing the current directory come first, followed by the most recently used workspaces. The picker and command suggestions use this order. The picker opens with your current workspace or **Unspecified** highlighted. Choose a workspace in the picker or enter `/workspace switch <name>` to switch directly. Choose **Unspecified** or enter `/workspace switch Unspecified` to switch to Unspecified in the current working directory. If the conversation has messages, choose **Move this session**, **New session**, or **Cancel**. **New session** keeps the original conversation and starts another under the selected item. Selecting the current item closes the picker. If the selected workspace's primary folder is missing, iCode shows the workspace name and folder path.
+Workspaces containing the current directory come first, followed by the most recently used workspaces. The picker and command suggestions show the choices by recent use while iCode checks which workspaces contain the current directory. The picker opens with your current workspace or **Unspecified** highlighted. Choose a workspace in the picker or enter `/workspace switch <name>` to switch directly. Choose **Unspecified** or enter `/workspace switch Unspecified` to switch to Unspecified in the current working directory. If the conversation has messages, choose **Move this session**, **New session**, or **Cancel**. **New session** keeps the original conversation and starts another under the selected item. Selecting the current item closes the picker. If the selected workspace's primary folder is missing, iCode shows the workspace name and folder path.
 
 Use **Edit** at the end of a row to change the name and reference folders, including when the primary folder is missing. The picker marks a missing primary folder, and the editor and status-bar tooltip mark the missing folders they list, in the theme's warning color. Restore a missing primary folder before entering the workspace, or create a workspace to use a different primary folder. Click **✕** to remove a reference folder.
 
@@ -67,7 +67,7 @@ To start in a workspace, pass its name or ID with `--workspace`. `icode run` acc
 icode --workspace <workspace-name>
 ```
 
-Manage workspaces from the command line without opening a session. `new` uses the current directory as the primary folder. `<workspace>` accepts the same selectors as `--workspace`: a full ID, a case-insensitive name, or a unique ID prefix. Sessions that are already open see these changes the next time they open.
+Manage workspaces from the command line without opening a session. `new` uses the current directory as the primary folder. You can select a workspace by name (ignoring case), full ID, or unique ID prefix. At startup, `--workspace` prioritizes a full ID. Workspace management commands require a selector that identifies a single workspace. If a name conflicts with an ID or prefix, use another unique selector or rename the conflicting workspace in the TUI picker. Sessions that are already open see these changes the next time they open.
 
 ```shell
 icode workspace list
@@ -85,7 +85,7 @@ iCode opens the session in the workspace's primary folder, and the agent can als
 
 If the primary folder no longer exists when you resume a workspace session, iCode asks you to choose a replacement working directory. The session opens in that directory as Unspecified. If you started iCode with `--workspace`, it reports the missing folder and exits.
 
-If a folder link in a workspace now points somewhere else, reopen the workspace to use the new target.
+When you add a folder link or a subfolder reached through one, iCode saves the path through the link. If the link later points somewhere else, reopen the workspace to use the new target.
 
 If your workspace list was saved by a newer version of iCode, this version shows a warning and does not save workspace changes.
 
@@ -105,11 +105,17 @@ In the terminal, type a space after `/workspace` for action and name suggestions
 | `/workspace remove-folder <path>` | Remove a reference folder from the current workspace. |
 | `/workspace delete <name>` | Delete the named workspace immediately. Its folders and conversations are kept. |
 
+In the terminal, if a workspace shown in the delete suggestions is replaced with a different workspace of the same name, iCode asks you to check the list and try the command again.
+
 **Unspecified** and its translated labels are reserved workspace names. If an existing workspace already uses one of these names, rename it with `icode workspace rename <id> <new-name>`, using the full ID from `icode workspace list --json`. Workspace names must be unique, ignoring case; if an edited workspace list contains the same name twice, iCode cannot read the list until one of them is renamed in the file.
 
 To switch to a workspace with a different primary folder in an ACP editor, open that folder, start a new conversation, and run `/workspace switch <name>` there. An ACP editor moves the current session into a newly created workspace. In the terminal, if the conversation has messages, iCode offers to move it, start a new session, or cancel the switch. If you cancel, you can enter the saved workspace later from the workspace picker.
 
-Folders supplied by an ACP editor apply when it creates or loads a session. An active session keeps its current folders when reopened. When loading a closed session, omitting the folders uses the workspace definition for a workspace session or the saved folders for an Unspecified session. Switching to Unspecified keeps only the current folder.
+In an ACP editor, Stop cancels a workspace command while it is still preparing its changes. Changes already saved stay in the registry. If Stop interrupts the opening of a saved workspace selection, the current conversation stays in its previous workspace until it is reopened. A newly created workspace stays available if you stop before joining it.
+
+If a name now points to a different workspace than the one you last saw in the ACP conversation, `/workspace delete` asks you to check the list again before deleting it.
+
+Folders supplied by an ACP editor apply when it creates or loads a session. An active session keeps its current folders when reopened or when you rename its workspace. Edits to the workspace's reference folders apply the workspace definition. When loading a closed session, omitting the folders uses the workspace definition for a workspace session or the saved folders for an Unspecified session. Switching to Unspecified keeps only the current folder.
 
 Type names and paths with spaces directly, without quotes. Relative paths start at the session's current directory. You can also enter an absolute path or use `~` for your home directory. Workspace names are matched without regard to case. Unspecified is a reserved item and cannot be deleted. Edits to the current workspace apply immediately when the session is in its primary folder. If the session uses another folder, edits apply the next time you open the session. To use a different primary folder, create a workspace.
 

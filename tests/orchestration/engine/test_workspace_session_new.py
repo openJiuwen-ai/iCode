@@ -25,14 +25,16 @@ from chrys.foundation.events.types import (
 from chrys.foundation.i18n import DisplayPath
 from chrys.foundation.models.workspace import WorkspaceConfirmation
 from chrys.orchestration.engine import session_lifecycle
+from chrys.orchestration.engine import workspaces as engine_workspaces
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.profiles.agents.schema import MCPServerConfig
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.workspaces.paths import MissingWorkspacePrimary
 from chrys.service.workspaces.registry import WorkspaceRegistryError
+from tests.support.async_tasks import running_task, wait_for_completion, wait_for_started
 from tests.support.event_capture import capture_event_sequence
 from tests.support.rollback_spec import ask
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 from tests.support.workspace_engine import workspace_case as workspace_case
 from tests.support.workspace_registry import make_workdir_alias, make_workdirs, retarget_workdir_alias
 
@@ -45,6 +47,92 @@ async def _session_with_options(workspace_case, tmp_path):
     engine = await workspace_case(a, workspace_id=first.id)
     await ask(engine, "A has history")
     return engine, first, target, d
+
+
+@pytest.mark.parametrize("cancel_request", [False, True])
+async def test_shutdown_prevents_new_session_after_outgoing_directory_probe(
+    workspace_case, tmp_path, monkeypatch, cancel_request
+):
+    engine, first, target, _ = await _session_with_options(workspace_case, tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    isdir = session_lifecycle.os.path.isdir
+
+    def delayed_isdir(path):
+        if path == first.primary_cwd and threading.current_thread().name == "icode-workspace-folders":
+            entered.set()
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("outgoing probe was not released")
+        return isdir(path)
+
+    monkeypatch.setattr(session_lifecycle.os.path, "isdir", delayed_isdir)
+    request = engine.event_bus.publish(SessionNew(workspace_id=target.id), raise_handler_errors=True)
+    async with capture_event_sequence(engine.event_bus, SessionReady) as ready, running_task(request) as operation:
+        try:
+            await wait_for(entered.is_set, description="outgoing directory probe")
+            if cancel_request:
+                operation.cancel()
+            await wait_for_completion(engine.shutdown())
+            assert engine.current.loaded is None
+        finally:
+            release.set()
+        if cancel_request:
+            with pytest.raises(asyncio.CancelledError):
+                await wait_for_completion(operation)
+        else:
+            await wait_for_completion(operation)
+
+    assert engine.current.loaded is None
+    assert ready == []
+
+
+@pytest.mark.parametrize("action", ["new", "clear"])
+async def test_shutdown_cancels_committed_session_start(workspace_case, tmp_path, monkeypatch, action):
+    engine, _, target, _ = await _session_with_options(workspace_case, tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    stage = engine.loader.stage_hook_manager
+
+    async def delayed_stage(**kwargs):
+        entered.set()
+        await release.wait()
+        return await stage(**kwargs)
+
+    monkeypatch.setattr(engine.loader, "stage_hook_manager", create_autospec(stage, side_effect=delayed_stage))
+    event = SessionNew(workspace_id=target.id) if action == "new" else SessionClear(session_id=engine.session_id)
+    request = engine.event_bus.publish(event, raise_handler_errors=True)
+    async with capture_event_sequence(engine.event_bus, SessionReady) as ready, running_task(request) as operation:
+        try:
+            await wait_for_started(entered, operation, description="committed new session hook loading")
+            await wait_for_completion(engine.shutdown())
+            with pytest.raises(asyncio.CancelledError):
+                await wait_for_completion(operation)
+        finally:
+            release.set()
+
+    assert engine.current.loaded is None
+    assert ready == []
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_new_session_resolves_reference_folders_off_the_loop(workspace_case, tmp_path, monkeypatch, explicit):
+    current, target, reference = make_workdirs(tmp_path, "current", "target", "reference")
+    registry = workspace_case.registry
+    scope = registry.create("Team", str(target if explicit else current), [str(reference)])
+    engine = await workspace_case(current, workspace_id=None if explicit else scope.id)
+    sid = engine.session_id
+    loop_thread = threading.get_ident()
+    reads = []
+    resolve = engine_workspaces.resolve_workspace_directory
+
+    def observe(path):
+        if path == str(reference):
+            reads.append(threading.get_ident())
+        return resolve(path)
+
+    monkeypatch.setattr(engine_workspaces, "resolve_workspace_directory", create_autospec(resolve, side_effect=observe))
+    await engine.event_bus.publish(SessionNew(workspace_id=scope.id if explicit else None), raise_handler_errors=True)
+    assert engine.session_id != sid
+    assert engine.session.workspace_id == scope.id
+    assert reads and loop_thread not in reads
 
 
 @pytest.mark.parametrize("action", ["exit", "new", "reset"])

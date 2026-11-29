@@ -273,6 +273,25 @@ async def test_cross_session_select_failure_does_not_install_target(workspace_ca
     assert any(message.text == "only in memory" for message in engine.history_messages)
 
 
+async def test_strict_restore_records_use_without_probing_the_installed_primary(workspace_case, tmp_path, monkeypatch):
+    running, destination = make_workdirs(tmp_path, "running", "destination")
+    registry, store = workspace_case.registry, workspace_case.store
+    target = registry.create("Target", str(destination))
+    await save_chat_session(store, "target", destination, profile=PROFILE.name, messages=[Message("user", ["saved"])])
+    engine = await workspace_case(running)
+    isdir = os.path.isdir
+
+    def check_isdir(path):
+        if path == target.primary_cwd and threading.current_thread().name == "icode-workspace-folders":
+            assert engine.session.workspace_id != target.id, "restoring probed the named primary after installation"
+        return isdir(path)
+
+    monkeypatch.setattr(os.path, "isdir", check_isdir)
+    await engine.event_bus.publish(workspace_restore("target", target.id), raise_handler_errors=True)
+    assert engine.session.workspace_id == target.id
+    assert registry.snapshot().last_used_at[target.id]
+
+
 async def test_strict_restore_reports_membership_saved_before_open_failed(workspace_case, tmp_path, monkeypatch):
     running, destination = make_workdirs(tmp_path, "running", "destination")
     registry, store = workspace_case.registry, workspace_case.store

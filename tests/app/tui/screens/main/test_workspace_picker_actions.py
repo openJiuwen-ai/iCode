@@ -199,15 +199,15 @@ async def test_workspace_new_reports_the_save_without_interrupting_f1(live_works
 
     entered, release = threading.Event(), threading.Event()
     ui_registry = main._services.workspaces
-    create = ui_registry.create
+    check_folders = ui_registry.check_folders
 
-    def held_create(name, primary, folders=()):
+    def held_check(primary, folders, *, new=False):
         entered.set()
         if not release.wait(ENGINE_TURN_TIMEOUT):
-            raise TimeoutError("test did not release the workspace save")
-        return create(name, primary, folders)
+            raise TimeoutError("test did not release the workspace folder check")
+        check_folders(primary, folders, new=new)
 
-    monkeypatch.setattr(ui_registry, "create", create_autospec(create, side_effect=held_create))
+    monkeypatch.setattr(ui_registry, "check_folders", create_autospec(check_folders, side_effect=held_check))
     composer.value = "/workspace new Late"
     await composer.action_submit()
     try:

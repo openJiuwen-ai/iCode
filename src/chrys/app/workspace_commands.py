@@ -25,7 +25,6 @@ from chrys.service.workspaces.registry import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from chrys.foundation.i18n import Localizer
     from chrys.foundation.models.workspace import Workspace
     from chrys.service.workspaces.registry import RegistrySnapshot, WorkspaceRegistry
 
@@ -149,6 +148,7 @@ class WorkspaceCommandReply:
     error: bool = False
     created: Workspace | None = None
     list_count: int = 0
+    observed_workspace: Workspace | None = None
 
 
 def parse_workspace_command(text: str) -> WorkspaceCommand | WorkspaceCommandReply | None:
@@ -233,7 +233,6 @@ def manage_workspace(
     current: Workspace | None,
     cwd: str,
     session_id: str | None,
-    localizer: Localizer | None = None,
     shown: Sequence[Workspace] | None = None,
 ) -> WorkspaceCommandReply:
     """Prepare the workspace command and its session change.
@@ -243,23 +242,15 @@ def manage_workspace(
     """
     action, argument = command.action, command.argument
     current_id = current.id if current is not None else None
+    if action == "delete" and is_unspecified_workspace_name(argument):
+        return WorkspaceCommandReply((_UNSPECIFIED_DELETE.bind(),), error=True)
     try:
-        if action == "new":
-            created = registry.create(argument, cwd)
-            confirmation = WorkspaceConfirmation.capture(current_id, created.primary_cwd)
-            return WorkspaceCommandReply(
-                (),
-                workspace_change(created.id, session_id, confirmation=confirmation),
-                created=created,
-            )
         snapshot = registry.snapshot()
         if action == "delete":
             if snapshot.error is not None:
                 raise snapshot.error
             target = next((item for item in snapshot.workspaces if item.name.casefold() == argument.casefold()), None)
             if target is None:
-                if is_unspecified_workspace_name(argument, localizer):
-                    return WorkspaceCommandReply((_UNSPECIFIED_DELETE.bind(),), error=True)
                 return WorkspaceCommandReply((_WORKSPACE_ALREADY_ABSENT.bind(name=argument),))
             listed = next((item for item in shown or () if item.name.casefold() == argument.casefold()), None)
             if listed is not None and listed.id != target.id:
@@ -304,16 +295,15 @@ def prepare_definition_edit(
 def _edit_reference_folder(
     folders: list[str], cwd: str, argument: str, *, primary: str, add: bool
 ) -> MessageRef | WorkspaceCommandReply:
-    if not add:
-        # A listed spelling names its own entry, so the folder itself is not read.
-        typed = workspace_folder_spelling(cwd, argument)
-        if typed in folders:
-            folders.remove(typed)
-            return _FOLDER_REMOVED.bind(path=DisplayPath(typed))
-    path = workspace_folder_path(cwd, argument)
-    display = DisplayPath(path)
-    if add and resolve_workspace_directory(path) is None:
-        return WorkspaceCommandReply((_FOLDER_MISSING.bind(path=display),), error=True)
+    typed = workspace_folder_spelling(cwd, argument)
+    if not add and typed in folders:
+        # A listed spelling names its own entry, even after a link is retargeted.
+        folders.remove(typed)
+        return _FOLDER_REMOVED.bind(path=DisplayPath(typed))
+    path = resolve_workspace_directory(typed) if add else workspace_folder_path(cwd, argument)
+    if path is None:
+        return WorkspaceCommandReply((_FOLDER_MISSING.bind(path=DisplayPath(typed)),), error=True)
+    display = DisplayPath(typed if add else path)
     identity = path_identity(path)
     same = [folder for folder in folders if path_identity(folder) == identity]
     if add:
@@ -328,7 +318,7 @@ def _edit_reference_folder(
             if folders_overlap(path, folder):
                 error = _FOLDER_OVERLAPS_REFERENCE.bind(path=display, reference=DisplayPath(folder))
                 return WorkspaceCommandReply((error,), error=True)
-        folders.append(path)
+        folders.append(typed)
         message = _FOLDER_ADDED
     else:
         # Not a listed spelling: a symlink may now point where several entries do.

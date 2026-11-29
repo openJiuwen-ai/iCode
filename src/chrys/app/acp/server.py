@@ -101,6 +101,7 @@ from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_sca
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
+from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
 from chrys.service.mutations.types import FileMutationTextSnapshot
 
@@ -703,9 +704,10 @@ class ChrysAcpServer:
                     if result is None:
                         return acp_schema.PromptResponse(stopReason="cancelled")
                     reply, updated = result
-                    if updated is not None:
+                    if updated is not None and not session.closing:
                         await self._handle_chrys_extension_event(session_id, updated)
-                        await self._send_runtime_update(session_id)
+                        if not session.closing:
+                            await self._send_runtime_update(session_id)
                     return await self._send_workspace_reply(session_id, reply)
             finally:
                 session.release_turn()
@@ -996,6 +998,7 @@ class ChrysAcpServer:
             canonical_id = await self._manager.begin_delete_session(cwd=cwd, session_id=session_id)
         except Exception as exc:
             raise _request_error(exc) from exc
+
         # Deleting an active session tears it down like close: once the
         # request validates, release pending client waits under the canonical
         # id so the manager's prompt-lock-protected teardown cannot wedge
@@ -1005,9 +1008,12 @@ class ChrysAcpServer:
         # begin_delete_session also marks the session closing, so a prompt
         # queued behind the released waits is rejected instead of being
         # admitted into a fresh turn the teardown would wedge behind.
-        try:
+        async def finish_deletion() -> None:
             await self._interrupt_and_cancel_pending_waits(canonical_id)
             await self._manager.finish_delete_session(canonical_id)
+
+        try:
+            await finish_close(asyncio.create_task(finish_deletion()))
         except Exception as exc:
             raise _request_error(exc) from exc
         finally:

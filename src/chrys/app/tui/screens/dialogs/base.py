@@ -93,7 +93,8 @@ class BaseDialog(
 
 
 async def ask_dialog[ResultT](
-    push_screen: Callable[[object, object | None], object], dialog: BaseDialog[ResultT]
+    push_screen: Callable[[BaseDialog[ResultT], Callable[[ResultT | None], None]], object],
+    dialog: BaseDialog[ResultT],
 ) -> ResultT | None:
     """Push *dialog* and wait for its result; a cancelled wait closes the dialog when it is on top."""
     result: asyncio.Future[ResultT | None] = asyncio.get_running_loop().create_future()

@@ -15,6 +15,8 @@ from chrys.app.cli import app, workspaces
 from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.service.workspaces import registry as registry_module
 from chrys.service.workspaces.registry import WorkspaceRegistry
+from tests.support.symlinks import symlink_or_skip
+from tests.support.workspace_registry import make_workdirs, retarget_workdir_alias
 
 
 @pytest.fixture
@@ -95,6 +97,21 @@ def test_rename_add_remove_and_delete_clears_membership(registry, tmp_path, monk
     assert primary.is_dir() and reference.is_dir()
 
 
+def test_remove_folder_keeps_the_retargeted_links_separately_registered_target(registry, tmp_path, monkeypatch):
+    primary, old, new = make_workdirs(tmp_path, "primary", "old-checkout", "new-checkout")
+    link = primary.parent / "current-ref"
+    symlink_or_skip(link, old, target_is_directory=True)
+    workspace = registry.create("Team", str(primary), [str(new)])
+    monkeypatch.chdir(primary)
+
+    assert workspaces.main(["add-folder", "Team", "../current-ref"]) == 0
+    assert [folder.path for folder in registry.snapshot().workspace(workspace.id).working_dirs] == [str(new), str(link)]
+
+    retarget_workdir_alias(link, new)
+    assert workspaces.main(["remove-folder", "Team", "../current-ref"]) == 0
+    assert [folder.path for folder in registry.snapshot().workspace(workspace.id).working_dirs] == [str(new)]
+
+
 @pytest.mark.parametrize("selector", ["tEaM", "id", "prefix"])
 def test_selectors_accept_name_full_id_and_unique_prefix(registry, tmp_path, capsys, selector):
     target = registry.create("Team", str(tmp_path))
@@ -123,7 +140,7 @@ def test_selector_errors_are_exact(registry, tmp_path, monkeypatch, capsys, sele
     assert registry.snapshot() == before
 
 
-def test_exact_name_wins_over_a_short_id_prefix(registry, tmp_path, capsys):
+def test_shared_id_stem_can_still_be_a_workspace_name(registry, tmp_path, capsys):
     other = tmp_path / "other"
     other.mkdir()
     named = registry.create("ws", str(tmp_path))
@@ -131,6 +148,36 @@ def test_exact_name_wins_over_a_short_id_prefix(registry, tmp_path, capsys):
     assert workspaces.main(["rename", "ws", "Renamed"]) == 0
     assert capsys.readouterr() == ("Renamed the workspace to “Renamed”.\n", "")
     assert registry.snapshot().workspace(named.id).name == "Renamed"
+
+
+@pytest.mark.parametrize("id_length", [-1, None], ids=["prefix", "full-id"])
+def test_delete_refuses_a_name_that_matches_another_workspace_id(registry, tmp_path, capsys, monkeypatch, id_length):
+    other = tmp_path / "other"
+    other.mkdir()
+    ids = iter(["a" * 32, "b" * 32])
+    monkeypatch.setattr(registry_module, "uuid4", lambda: SimpleNamespace(hex=next(ids)))
+    target = registry.create("Team", str(tmp_path))
+    selector = target.id[:id_length]
+    named = registry.create(selector, str(other))
+    registry.set_session_workspace("target-chat", target.id)
+    registry.set_session_workspace("named-chat", named.id)
+    before = registry.snapshot()
+
+    assert workspaces.main(["delete", selector]) == 1
+    assert capsys.readouterr() == ("", f"Error: Workspace selector is ambiguous: {selector}\n")
+    assert registry.snapshot() == before
+    assert workspaces.main(["delete", named.id]) == 0
+    assert registry.snapshot().workspace(target.id) == target
+
+
+def test_name_and_prefix_matching_the_same_workspace_count_once(registry, tmp_path, capsys):
+    target = registry.create("Team", str(tmp_path))
+    prefix = target.id[:-1]
+    registry.update(target.id, name=prefix, primary=target.primary_cwd)
+
+    assert workspaces.main(["rename", prefix, "Selected"]) == 0
+    assert capsys.readouterr() == ("Renamed the workspace to “Selected”.\n", "")
+    assert registry.snapshot().workspace(target.id).name == "Selected"
 
 
 def test_folder_validation_matches_interactive_commands(registry, tmp_path, monkeypatch, capsys):
@@ -160,8 +207,8 @@ def test_expected_target_refuses_concurrent_edit(registry, tmp_path, monkeypatch
     registry.set_session_workspace("chat", target.id)
     resolve = workspaces.resolve_workspace_selector
 
-    def resolve_then_change(selector: str):
-        result = resolve(selector)
+    def resolve_then_change(selector: str, *, exact_id_first: bool):
+        result = resolve(selector, exact_id_first=exact_id_first)
         registry.update(target.id, name="Changed elsewhere", primary=target.primary_cwd, folders=[str(reference)])
         return result
 

@@ -206,6 +206,7 @@ class _FakeSession:
     _turns_reserved: int = 0
     cancels_requested: int = 0
     closing: bool = False
+    workspace_stop: asyncio.Event | None = None
     answer_message_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
@@ -220,6 +221,11 @@ class _FakeSession:
 
     def release_turn(self) -> None:
         self._turns_reserved = max(0, self._turns_reserved - 1)
+
+    def begin_close(self) -> None:
+        self.closing = True
+        if self.workspace_stop is not None:
+            self.workspace_stop.set()
 
 
 class _FakeStateStore:
