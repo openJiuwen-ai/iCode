@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -53,7 +53,7 @@ from chrys.app.tui.widgets.chat.tool_call import (
 )
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.i18n import MessageRef
+from chrys.foundation.i18n import Localizer, MessageRef
 from chrys.kernel import Content
 from tests.support.images import image_bytes
 from tests.support.pilot_barrier import screen_is_settled
@@ -369,16 +369,46 @@ def test_format_message_created_at_uses_local_time() -> None:
     assert format_message_created_at({}) == ""
 
 
-def test_format_message_created_at_resolves_through_the_timestamp_message() -> None:
-    created_at = datetime(2026, 8, 19, 1, 2, 3, tzinfo=UTC)
+@pytest.mark.parametrize(
+    ("now", "created", "expected_en", "expected_zh", "key"),
+    [
+        ("2026-08-19T12:00", "2026-08-19T00:05", "- 00:05", "- 00:05", "message_timestamp"),
+        ("2026-08-19T00:01", "2026-08-18T23:59", "- 8/18 23:59", "- 8月18日 23:59", "message_date"),
+        ("2026-08-01T00:01", "2026-07-31T23:59", "- 7/31 23:59", "- 7月31日 23:59", "message_date"),
+        ("2026-08-19T12:00", "2026-01-02T01:02", "- 1/2 01:02", "- 1月2日 01:02", "message_date"),
+        ("2026-01-01T00:01", "2025-12-31T23:59", "- 12/31/2025 23:59", "- 2025年12月31日 23:59", "message_full_date"),
+        ("2026-08-19T12:00", "2024-02-29T01:02", "- 2/29/2024 01:02", "- 2024年2月29日 01:02", "message_full_date"),
+    ],
+)
+@pytest.mark.parametrize("locale", ["en", "zh-Hans"])
+def test_format_message_created_at_uses_local_calendar_date(
+    now: str, created: str, expected_en: str, expected_zh: str, key: str, locale: str
+) -> None:
+    local_now = datetime.fromisoformat(now).astimezone()
+    local_created = datetime.fromisoformat(created).astimezone()
     seen: list[MessageRef] = []
+    localizer = Localizer(locale)
+    expected = expected_zh if locale == "zh-Hans" else expected_en
 
     def resolver(reference: MessageRef) -> str:
         seen.append(reference)
         return "- STAMP"
 
-    assert format_message_created_at(created_at, resolver) == "- STAMP"
-    assert [reference.definition.key for reference in seen] == ["tui.chat.message_timestamp"]
+    with patch("chrys.app.tui.widgets.chat.messages.datetime", wraps=datetime) as clock:
+        clock.now.return_value = local_now
+        # All input forms denote the same instant, even across UTC/local date boundaries.
+        utc_created = local_created.astimezone(UTC)
+        for value in (
+            utc_created,
+            utc_created.isoformat(),
+            utc_created.isoformat().replace("+00:00", "Z"),
+            utc_created.replace(tzinfo=None),
+            utc_created.replace(tzinfo=None).isoformat(),
+            local_created.astimezone(timezone(timedelta(hours=-12))).isoformat(),
+        ):
+            assert format_message_created_at(value, localizer.render) == expected
+        assert format_message_created_at(utc_created, resolver) == "- STAMP"
+    assert [reference.definition.key for reference in seen] == [f"tui.chat.{key}"]
 
 
 def test_message_headers_include_dim_timestamp_when_present() -> None:

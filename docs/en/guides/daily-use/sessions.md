@@ -2,6 +2,8 @@
 
 A session contains conversation history and related data, such as snapshots for discarding turns and diagnostic logs. iCode saves sessions automatically so you can resume a conversation or look up past tasks later. This guide explains how to switch, name, find, resume, and delete sessions in the terminal user interface (TUI), and how to migrate existing sessions when changing their storage location.
 
+User and agent message headers always show `HH:mm` (24-hour time) in your local time zone. Other days this year also show the date as `M/D HH:mm`; other years show `M/D/YYYY HH:mm`. Dates follow the interface language: for example, `8/18 23:59` in English and `8月18日 23:59` in Chinese.
+
 ## Switch to a new session
 
 When the agent is idle, enter the appropriate command in the input field, depending on whether you want to keep the current session:

@@ -3,7 +3,7 @@
 
 msgid ""
 msgstr ""
-"Project-Id-Version: Chrys 0.37.0\n"
+"Project-Id-Version: Chrys 0.38.0\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
 "POT-Creation-Date: 2026-01-01 00:00+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
@@ -5601,6 +5601,18 @@ msgstr ""
 #. chrys-meta={"fingerprint":"00af528dab63a2db16529ae9ff025a4b9e52a55bb05efdb505cb63eab4fa1ea9","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/chat/messages.py
 msgid "tui.chat.interrupted_rollback_button"
+msgstr ""
+
+#. English: - {month}/{day} {hour}:{minute}
+#. chrys-meta={"fingerprint":"3817296d914ee2cd6259763ba1ecb77d9bb5177c17f4af3a6ea62d551adc17a9","multiline":false,"placeholders":["day","hour","minute","month"]}
+#: src/chrys/app/tui/widgets/chat/messages.py
+msgid "tui.chat.message_date"
+msgstr ""
+
+#. English: - {month}/{day}/{year} {hour}:{minute}
+#. chrys-meta={"fingerprint":"8d4e3fa5756c06cd36dddc5cdaf51f7dbbb6ab06f93cfb046f3e1b84bceb65bc","multiline":false,"placeholders":["day","hour","minute","month","year"]}
+#: src/chrys/app/tui/widgets/chat/messages.py
+msgid "tui.chat.message_full_date"
 msgstr ""
 
 #. English: - {hour}:{minute}
