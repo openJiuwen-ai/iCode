@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 
+from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.util.chrys_headers import RequestRole
 from chrys.kernel import EXCLUDED_KEY, Content, Message
 from chrys.service.llm import side_question
@@ -181,3 +184,220 @@ def test_snapshot_does_not_pair_results_across_history_markers() -> None:
     ]
     snapshot = side_question.conversation_snapshot(messages)
     assert "[Tool result: tool]\norphaned output" in snapshot
+
+
+# --- Thread follow-ups (context ladder, design §5.5.2) -----------------------
+
+
+def _thread_profile(max_context_tokens: int) -> ModelProfile:
+    return ModelProfile(
+        id="side",
+        name="Side",
+        provider="openai",
+        model_id="test",
+        max_context_tokens=max_context_tokens,
+        max_output_tokens=4096,
+    )
+
+
+def _entry(
+    question: str, answer: str, *, created_at: str = "2026-11-01T15:00:00+00:00", offset_minutes: int = 0
+) -> SideQuestionEntry:
+    stamp = (datetime.fromisoformat(created_at) + timedelta(minutes=offset_minutes)).isoformat()
+    return SideQuestionEntry(stamp, question, answer, "thread-0001")
+
+
+def _tokens(text: str) -> int:
+    return MixedLanguageTokenizer().count_tokens(text)
+
+
+async def _answer_with_thread(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    profile: ModelProfile,
+    question: str,
+    context: str,
+    thread_history: tuple[SideQuestionEntry, ...],
+) -> tuple[list[Message], str]:
+    client = MockChatClient(responses=[MockResponse(text="The answer.")])
+
+    @asynccontextmanager
+    async def scoped(
+        _profile: ModelProfile,
+        *,
+        session_id: str | None,
+        parent_session_id: str | None,
+        session_dir: Path | None,
+        request_role: RequestRole,
+    ) -> AsyncIterator[MockChatClient]:
+        yield client
+
+    monkeypatch.setattr(side_question, "scoped_client", scoped)
+    answer = await side_question.answer_side_question(
+        profile,
+        session_id="session",
+        session_dir=None,
+        question=question,
+        context=context,
+        thread_history=thread_history,
+    )
+    messages, _ = client._call_history[-1]
+    return messages, answer
+
+
+async def test_first_question_messages_are_identical_without_thread_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The D14 byte-identity guard: an empty thread history builds the first-question layout."""
+    profile = _thread_profile(10_000)
+    plain, _ = await _answer_with_thread(
+        monkeypatch, profile=profile, question="Why?", context="snap", thread_history=()
+    )
+    explicit, _ = await _answer_with_thread(
+        monkeypatch, profile=profile, question="Why?", context="snap", thread_history=()
+    )
+    assert [(message.role, message.contents) for message in plain] == [
+        (message.role, message.contents) for message in explicit
+    ]
+    assert [message.role for message in plain] == ["system", "user", "user"]
+    assert plain[0].text == side_question.side_question_instructions()
+    assert plain[1].text == "Conversation reference:\nsnap"
+    assert plain[2].text == "Side question:\nWhy?"
+
+
+async def test_follow_up_carries_thread_turns_between_reference_and_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L0: a small thread and snapshot both ride in full, as real user/assistant turns."""
+    profile = _thread_profile(10_000)
+    thread = (
+        _entry("Q1?", "First answer.", offset_minutes=1),
+        _entry("Q2?", "Second answer.", offset_minutes=2),
+    )
+    messages, answer = await _answer_with_thread(
+        monkeypatch, profile=profile, question="Q3?", context="snapshot text", thread_history=thread
+    )
+    assert answer == "The answer."
+    assert [message.role for message in messages] == [
+        "system",
+        "user",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert messages[0].text.startswith(side_question._FOLLOW_UP_INSTRUCTIONS)
+    assert messages[1].text == "Conversation reference:\nsnapshot text"
+    assert messages[2].text == "Q1?"
+    assert messages[3].text == "First answer."
+    assert messages[4].text == "Q2?"
+    assert messages[5].text == "Second answer."
+    assert messages[6].text == "Side question:\nQ3?"
+
+
+async def test_small_snapshot_never_compresses_under_thread_pressure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """L0/局面③: a snapshot at or under the FLOOR share stays verbatim; the thread thins."""
+    profile = _thread_profile(10_000)
+    snapshot = "s" * 800  # 200 tokens, far under the 60% floor
+    thread = tuple(_entry("q" * 400, "a" * 4000, offset_minutes=minute) for minute in range(1, 21))
+    messages, _ = await _answer_with_thread(
+        monkeypatch, profile=profile, question="Why?", context=snapshot, thread_history=thread
+    )
+    # The reference is untouched: no in-band omission marker.
+    assert messages[1].text == "Conversation reference:\n" + snapshot
+    # The thread thinned before any whole turn disappeared, so every kept turn rides
+    # with its question verbatim and its long answer head+tail.
+    kept = (len(messages) - 3) // 2
+    assert 1 < kept < len(thread)
+    for index in range(kept):
+        assert messages[2 + index * 2].text == thread[len(thread) - kept + index].question
+        assert side_question._ANSWER_TRUNCATION_MARKER in messages[3 + index * 2].text
+    assert side_question._DROPPED_TURNS_NOTE in messages[0].text
+
+
+async def test_thread_answers_thin_evenly_and_newest_turns_get_the_remainder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L2: shares split the room; the division remainder lands on the newest turns (P2)."""
+    profile = _thread_profile(10_000)
+    thread = (
+        _entry("q" * 400, "a" * 8000, offset_minutes=1),
+        _entry("q" * 400, "a" * 8000, offset_minutes=2),
+        _entry("q" * 400, "a" * 8000, offset_minutes=3),
+    )
+    messages, _ = await _answer_with_thread(
+        monkeypatch, profile=profile, question="Why?", context="snap", thread_history=thread
+    )
+    oldest, middle, newest = messages[3].text, messages[5].text, messages[7].text
+    for answer in (oldest, middle, newest):
+        assert side_question._ANSWER_TRUNCATION_MARKER in answer
+    # Same-size questions, so the answer rooms differ only by the remainder bonus.
+    assert _tokens(newest) > _tokens(oldest)
+    assert _tokens(middle) in (_tokens(oldest), _tokens(newest))
+
+
+async def test_oldest_turns_drop_only_when_a_share_falls_under_turn_min(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L3: dropping is a last resort, keeps the newest turn, and notes it in the instructions."""
+    profile = _thread_profile(7_000)
+    thread = tuple(_entry("q" * 400, "a" * 400, offset_minutes=minute) for minute in range(1, 7))
+    messages, _ = await _answer_with_thread(
+        monkeypatch, profile=profile, question="Why?", context="snap", thread_history=thread
+    )
+    carried_questions = [messages[index].text for index in range(2, len(messages) - 1, 2)]
+    assert carried_questions == [thread[-1].question]
+    assert side_question._DROPPED_TURNS_NOTE in messages[0].text
+
+
+async def test_newest_turn_question_that_cannot_fit_fails_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L4: the floor payload keeps the newest question verbatim or refuses to build the request."""
+    profile = _thread_profile(7_000)
+    thread = (
+        _entry("q" * 400, "a" * 400, offset_minutes=1),
+        _entry("Q" * 4000, "a" * 400, offset_minutes=2),
+    )
+    with pytest.raises(ValueError, match="no longer fits"):
+        await _answer_with_thread(monkeypatch, profile=profile, question="Why?", context="snap", thread_history=thread)
+
+
+async def test_giant_old_question_squeezes_only_its_own_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P3 accepted boundary: an old question rides verbatim, its answer is omitted wholesale."""
+    profile = _thread_profile(10_000)
+    giant = "Q" * 20_000
+    thread = (
+        _entry("q" * 400, "a" * 400, offset_minutes=1),
+        _entry(giant, "a" * 400, offset_minutes=2),
+        _entry("q" * 400, "a" * 400, offset_minutes=3),
+    )
+    messages, _ = await _answer_with_thread(
+        monkeypatch, profile=profile, question="Why?", context="snap", thread_history=thread
+    )
+    texts = [message.text for message in messages]
+    assert giant in texts
+    assert side_question._ANSWER_OMITTED in texts
+    # The sibling turns keep verbatim questions and untruncated answers.
+    assert thread[0].answer in texts
+    assert thread[2].answer in texts
+
+
+def test_call_preview_matches_the_first_question_prompt_without_history() -> None:
+    assert (
+        side_question.side_question_call_preview(
+            _thread_profile(10_000), question="Why?", context="snap", thread_history=()
+        )
+        == side_question.side_question_instructions()
+    )
+
+
+async def test_call_preview_reports_dropped_turns_for_follow_ups(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = _thread_profile(7_000)
+    thread = tuple(_entry("q" * 400, "a" * 400, offset_minutes=minute) for minute in range(1, 7))
+    preview = side_question.side_question_call_preview(profile, question="Why?", context="snap", thread_history=thread)
+    assert preview.startswith(side_question._FOLLOW_UP_INSTRUCTIONS)
+    assert side_question._DROPPED_TURNS_NOTE in preview
