@@ -40,6 +40,17 @@ def order_side_questions(entries: tuple[SideQuestionEntry, ...]) -> tuple[SideQu
     return tuple(sorted(entries, key=lambda entry: datetime.fromisoformat(entry.created_at)))
 
 
+def entry_thread_id(entry: SideQuestionEntry) -> str:
+    """The thread an entry belongs to: its explicit id, else its own creation time.
+
+    Legacy files written before thread ids existed carry no ``thread_id`` (or an
+    empty one); each such entry is its own single-turn thread, identified by the
+    timestamp that is unique within a file. Every grouping or membership check
+    goes through this helper so legacy and threaded entries resolve the same way.
+    """
+    return entry.thread_id or entry.created_at
+
+
 def load_side_questions(directory: Path, session_id: str) -> tuple[SideQuestionEntry, ...]:
     """An absent file is empty; an invalid file must never be silently overwritten."""
     if not session_id:
@@ -65,8 +76,21 @@ def load_side_questions(directory: Path, session_id: str) -> tuple[SideQuestionE
             raise ValueError("Invalid side question entry")
         if datetime.fromisoformat(item["created_at"]).utcoffset() is None:
             raise ValueError("Side question timestamps require a timezone")
-        entries.append(SideQuestionEntry(item["created_at"], item["question"], item["answer"]))
+        raw_thread_id = item.get("thread_id", "")
+        # Missing or empty: a legacy single-turn entry, resolved by entry_thread_id.
+        # Present but not a non-blank string: the file is invalid.
+        if not isinstance(raw_thread_id, str):
+            raise ValueError("Invalid side question entry")
+        thread_id = raw_thread_id.strip()
+        entries.append(SideQuestionEntry(item["created_at"], item["question"], item["answer"], thread_id))
     return order_side_questions(tuple(entries))
+
+
+def _with_explicit_thread_id(entry: SideQuestionEntry) -> SideQuestionEntry:
+    """Materialize a legacy entry's implicit thread id so the writer never stores an empty one."""
+    if entry.thread_id:
+        return entry
+    return SideQuestionEntry(entry.created_at, entry.question, entry.answer, entry.created_at)
 
 
 def write_side_questions(directory: Path, session_id: str, entries: tuple[SideQuestionEntry, ...]) -> None:
@@ -74,7 +98,10 @@ def write_side_questions(directory: Path, session_id: str, entries: tuple[SideQu
     if not session_id:
         raise ValueError("Side question history requires a session identity")
     payload = json.dumps(
-        {"session_id": session_id, "items": [asdict(entry) for entry in order_side_questions(entries)]},
+        {
+            "session_id": session_id,
+            "items": [asdict(_with_explicit_thread_id(entry)) for entry in order_side_questions(entries)],
+        },
         ensure_ascii=False,
         indent=2,
     )
