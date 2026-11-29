@@ -86,7 +86,7 @@ def _in_view(page: BtwPage, widget: Widget) -> bool:
     return page.scroll_y <= widget.virtual_region.y < page.scroll_y + page.scrollable_content_region.height
 
 
-@pytest.mark.parametrize("size", [(60, 24), (120, 36)])
+@pytest.mark.parametrize("size", [(60, 26), (120, 38)])
 async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_close_visible(
     tmp_path: Path, size: tuple[int, int]
 ) -> None:
@@ -124,7 +124,9 @@ async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_cl
         # The controls sit on the row under the card's title, above the page: the question's header keeps its row.
         assert close.region.y == panel.content_region.y == panel.region.y + 1
         assert page.region.y == close.region.y + 1
-        assert page.region.bottom == panel.content_region.bottom
+        # The composer owns the rows under the thread's page, inside the same card.
+        assert page.region.bottom == panel.query_one("#btw-input-row").region.y - 1
+        assert page.region.bottom < panel.content_region.bottom
         controls = panel.query_one("#btw-history-controls")
         row = app.screen._compositor.render_strips()[close.region.y].text
         # Nothing else on that row: it is the blank between the title and the question.
@@ -682,7 +684,7 @@ async def test_closing_while_a_failed_answer_is_taken_away_lets_its_finish_retur
         )
 
 
-@pytest.mark.parametrize("size", [(60, 24), (80, 24)])
+@pytest.mark.parametrize("size", [(60, 28), (80, 28)])
 @pytest.mark.parametrize("outcome", ["waiting", "failed", "answer", "record"])
 @pytest.mark.parametrize("long_question", [False, True])
 async def test_wrapped_chinese_question_reveals_output_after_layout_settles(
@@ -806,7 +808,7 @@ async def test_labels_switched_to_a_wider_language_paint_whole(tmp_path: Path, m
     """Opened in Chinese, the labels are two cells wide; in English each takes its own width, painted whole."""
     monkeypatch.setattr(tui_i18n, "persist_locale", lambda _locale: None)
     app = make_chrys_app(tmp_path, settings=Settings(locale="zh-Hans"))
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with app.run_test(size=(80, 26)) as pilot:
         panel = app.screen.query_one(BtwPanel)
         await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "为什么?", "因为。"))
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
@@ -825,9 +827,9 @@ async def test_labels_switched_to_a_wider_language_paint_whole(tmp_path: Path, m
     ("size", "locale", "position", "labels"),
     [
         ((76, 26), "en", (0, 1), ["Question", "Copy"]),
-        ((80, 24), "en", (122, 456), ["Question", "Copy"]),
-        ((80, 24), "zh-Hans", (122, 456), ["问题", "复制"]),
-        ((60, 24), "zh-Hans", (0, 1), ["问题", "复制"]),
+        ((80, 26), "en", (122, 456), ["Question", "Copy"]),
+        ((80, 26), "zh-Hans", (122, 456), ["问题", "复制"]),
+        ((60, 26), "zh-Hans", (0, 1), ["问题", "复制"]),
     ],
 )
 async def test_the_question_header_paints_whole_under_the_controls(

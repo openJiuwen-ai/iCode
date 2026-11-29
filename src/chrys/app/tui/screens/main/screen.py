@@ -101,7 +101,7 @@ from chrys.app.tui.util.diff_entries import DiffFocus
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.placement import pin_fixed_placement
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
-from chrys.app.tui.widgets.btw import BtwPage, BtwPanel, ChatColumn
+from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPage, BtwPanel, ChatColumn
 from chrys.app.tui.widgets.chat.messages import (
     ConversationStatusAction,
     InterruptedMessage,
@@ -953,7 +953,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if not question.strip():
             self._btw.open_history(self.query_one(ChatPanel).session_id)
             return
-        if self._btw.panel.running:
+        if self._btw.busy:
             self._warn_slash_command(BTW_BUSY.bind())
             self.query_one(InputBar).restore_draft(f"/btw {question}")
             return
@@ -961,6 +961,23 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._show_model_unconfigured_dialog()
             return
         self._btw.ask(self.query_one(ChatPanel).session_id, question)
+
+    @on(BtwPanel.FollowUpSubmitted)
+    def _on_btw_follow_up_submitted(self, event: BtwPanel.FollowUpSubmitted) -> None:
+        """The card's composer submitted a follow-up on the thread it shows."""
+        event.stop()
+        if self._workflow.workflow_mode or self._state.run.agent_loading:
+            return
+        if self._model_unconfigured():
+            self._show_model_unconfigured_dialog()
+            return
+        self._btw.submit_follow_up(event.thread_id, event.text)
+
+    @on(BtwPanel.InterruptRequested)
+    def _on_btw_interrupt_requested(self, event: BtwPanel.InterruptRequested) -> None:
+        """The composer's button turned to Stop: interrupt the round the card shows."""
+        event.stop()
+        self._btw.interrupt_running()
 
     @on(BtwPanel.Closed)
     def _on_btw_closed(self, event: BtwPanel.Closed) -> None:
@@ -2328,7 +2345,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if request.runs_commands and slash is not None and slash.name == "btw":
             if not slash.arguments.strip():
                 return "command"
-            if self._btw.panel.running:
+            if self._btw.busy:
                 self._warn_slash_command(BTW_BUSY.bind())
                 return "taken"
             if self._model_unconfigured():
@@ -3076,7 +3093,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._suggestions_active_for_bindings():
             self._suggestions.dismiss_suggestions()
             return
-        if self._chat_foreground() and self._btw.close_question():
+        if self._chat_foreground() and self._btw.handle_escape(
+            composer_focused=isinstance(self.focused, BtwFollowUpInput)
+        ):
             return
         # A prompt shortcut's message on its way (its commands running), once the overlays above are closed.
         if self._input_flow.withdraw_submit():

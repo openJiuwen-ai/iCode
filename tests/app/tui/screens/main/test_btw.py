@@ -20,6 +20,7 @@ from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.foundation.events import types as ev
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.orchestration.engine import side_questions
 from chrys.service.session.side_questions import BTW_FILE_NAME, load_side_questions
 from chrys.service.state.store import JsonFileStateStore
@@ -86,6 +87,7 @@ class SideAnswer:
         question: str,
         context: str,
         reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
     ) -> str:
         self.calls.append((question, context))
         self.reminders.append(tuple(reminders))
@@ -162,6 +164,15 @@ async def test_close_cancels_only_side_question_and_ignores_late_answer(
         session.main._suggestions.dismiss_suggestions()
         await session.pilot.press("escape")
         await wait_for(side.cancelled.is_set, pilot=session.pilot, description="side request cancelled")
+        # One Esc interrupts the round: the card stays open on its question with a notice.
+        await wait_for(
+            lambda: not panel.running and panel.display and panel.query_one("#btw-error", Static).display,
+            pilot=session.pilot,
+            description="interrupted round keeps the card open",
+        )
+        assert session.chat.text == "/btw another question"
+        # The next Esc closes the card and restores the chat's height.
+        await session.pilot.press("escape")
         await wait_for(
             lambda: chat.region.height == chat_height, pilot=session.pilot, description="chat height restored"
         )
@@ -343,7 +354,9 @@ async def test_final_answer_stays_in_card_and_scrolls_without_shortening_sidebar
         assert panel.region.height == 17
         assert session.main.query_one(ChatPanel).region.height == 17
         page = panel.query_one(BtwPage)
-        assert page.region.bottom == panel.content_region.bottom
+        # The composer owns the row(s) under the thread's page, inside the same card.
+        assert page.region.bottom < panel.content_region.bottom
+        assert page.region.bottom == panel.query_one("#btw-input-row").region.y - 1
         assert session.seen.of(ev.UserMessage) == []
         if long_answer:
             # The question and its answer scroll together, inside the card.
@@ -520,7 +533,7 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
         assert list(data) == ["session_id", "items"]
         assert data["session_id"] == original
         assert [entry["question"] for entry in data["items"]] == ["First?", "Second?"]
-        assert all(set(entry) == {"created_at", "question", "answer"} for entry in data["items"])
+        assert all(set(entry) == {"created_at", "question", "answer", "thread_id"} for entry in data["items"])
         assert len(await store.list_sessions()) == 1
         assert await store.load_session(original) == {"messages": [], "compressed_msgs": [], "turn_counter": 0}
 

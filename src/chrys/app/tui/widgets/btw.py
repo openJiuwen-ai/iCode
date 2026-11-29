@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar
 
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.widgets import Button, Static
@@ -28,9 +28,12 @@ from chrys.app.tui.util.source_text import sanitize_source_text
 from chrys.app.tui.widgets.chat.messages import AgentMessage, UserMessage
 from chrys.app.tui.widgets.loading import RunningTitle
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
+from chrys.app.tui.widgets.text_area import NEWLINE_SHORTCUT_KEYS, EnhancedTextArea
 from chrys.foundation.i18n import DisplayBlock, msg
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from textual.app import ComposeResult
     from textual.geometry import Size
     from textual.widget import Widget
@@ -58,6 +61,15 @@ _THINKING = msg("tui.btw.thinking", fallback="Thinking...")
 _FAILED = msg("tui.btw.failed", fallback="The side question could not finish. Close it and ask again.")
 _QUESTION = msg("tui.btw.question", fallback="Question")
 _ANSWER = msg("tui.btw.answer", fallback="Answer")
+_FOLLOW_UP_PLACEHOLDER = msg("tui.btw.follow_up_placeholder", fallback="Ask a follow-up...")
+_SEND_FOLLOW_UP = msg("tui.btw.send_follow_up", fallback="Ask")
+_STOP = msg("tui.btw.stop", fallback="Stop")
+_QUEUED = msg("tui.btw.queued", fallback="Queued · Esc to cancel")
+_FOLLOW_UP_PENDING = msg(
+    "tui.btw.follow_up_pending",
+    fallback="A follow-up is already queued. Wait for it to run, or press Esc to cancel it.",
+)
+_INTERRUPTED = msg("tui.btw.interrupted", fallback="This side question was interrupted and is not saved.")
 _log = logging.getLogger(__name__)
 
 
@@ -211,6 +223,102 @@ class _BtwControls(Horizontal):
             parent.keep_text_clear_of_controls()
 
 
+class BtwFollowUpInput(EnhancedTextArea):
+    """The follow-up composer: Enter submits, explicit shortcuts newline — the main bar's contract.
+
+    Bare Enter posts :class:`BtwInputRow.Submitted`; the newline shortcuts insert a line
+    break themselves, the way every other composer in this app does.
+    """
+
+    async def _on_key(self, event: events.Key) -> None:
+        if not self.read_only:
+            if event.key in NEWLINE_SHORTCUT_KEYS:
+                event.stop()
+                event.prevent_default()
+                start, end = self.selection
+                if self._replace_via_keyboard("\n", start, end):
+                    self.scroll_cursor_visible()
+                return
+            if event.key == "enter":
+                event.stop()
+                event.prevent_default()
+                text = self.text.strip()
+                if text:
+                    self.post_message(BtwInputRow.Submitted(self, text))
+                return
+        await super()._on_key(event)
+
+
+class BtwInputRow(Horizontal):
+    """One follow-up composer under the card's thread: a text area, its action button, the queue note."""
+
+    class Submitted(Message):
+        """Enter (or the idle button) submitted the composer's text."""
+
+        def __init__(self, input: BtwFollowUpInput, text: str) -> None:
+            self.input = input
+            self.text = text
+            super().__init__()
+
+    def __init__(self) -> None:
+        super().__init__(id="btw-input-row")
+        self._sending = False
+        self._queued = False
+
+    def compose(self) -> ComposeResult:
+        yield BtwFollowUpInput(id="btw-follow-up-input")
+        yield BtwButton("Ask", id="btw-follow-up-send", classes="btw-action", compact=True)
+        yield Static("", id="btw-queued", markup=False)
+
+    def on_mount(self) -> None:
+        self.query_one(BtwFollowUpInput).placeholder = render_str(widget_localizer(self), _FOLLOW_UP_PLACEHOLDER.bind())
+        self.query_one("#btw-queued").display = False
+        self._refresh_button()
+
+    def _refresh_button(self) -> None:
+        localizer = widget_localizer(self)
+        button = self.query_one("#btw-follow-up-send", BtwButton)
+        button.label = render_str(localizer, (_STOP if self._sending else _SEND_FOLLOW_UP).bind())
+
+    @property
+    def draft(self) -> str:
+        return self.query_one(BtwFollowUpInput).text
+
+    def load_draft(self, text: str) -> None:
+        """Set the composer's whole text; switching threads owns it, editing does not."""
+        self.query_one(BtwFollowUpInput).load_text(text)
+
+    def clear_draft(self) -> bool:
+        """Erase a non-empty draft; False when there was nothing to erase."""
+        input = self.query_one(BtwFollowUpInput)
+        if not input.text.strip():
+            return False
+        input.load_text("")
+        return True
+
+    def set_sending(self, sending: bool) -> None:
+        """The action button follows the card's run state: Stop while a round runs."""
+        if self._sending == sending:
+            return
+        self._sending = sending
+        self._refresh_button()
+
+    def set_queued(self, queued: bool) -> None:
+        self._queued = queued
+        note = self.query_one("#btw-queued", Static)
+        note.update(render_text(widget_localizer(self), _QUEUED.bind()) if queued else "")
+        note.display = queued
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.query_one(BtwFollowUpInput).disabled = not enabled
+        self.query_one("#btw-follow-up-send", BtwButton).disabled = not enabled
+
+    def refresh_localization(self) -> None:
+        self.query_one(BtwFollowUpInput).placeholder = render_str(widget_localizer(self), _FOLLOW_UP_PLACEHOLDER.bind())
+        self._refresh_button()
+        self.set_queued(self._queued)
+
+
 async def _await_update(task: asyncio.Task[None]) -> None:
     """Wait for a card update to its end, which the card's own cancelling reaches too: as it closes or leaves,
     from wherever the update was, even before it started. Only the caller being cancelled reaches the caller."""
@@ -227,7 +335,7 @@ _ROOMY_HEIGHT = 4
 
 
 class BtwPanel(Vertical):
-    """One side question and its answer on a bounded card, with history controls and an always-visible close."""
+    """A side-question thread on a bounded card, with history controls, a follow-up composer and an always-visible close."""
 
     DEFAULT_CSS = """
     BtwPanel {
@@ -252,13 +360,22 @@ class BtwPanel(Vertical):
     BtwPanel #btw-close:hover, BtwPanel #btw-close:focus { background: $primary 35%; }
     BtwPanel #btw-position { width: auto; min-width: 3; height: 1; padding: 0; color: $text-muted; text-align: center; }
     BtwPanel BtwPage {
-        height: 1fr; min-height: 1; margin: 1 0 0 0; padding: 0 0 0 1; overflow-x: hidden; scrollbar-size: 1 1;
+        width: 1fr; height: 1fr; min-height: 1; margin: 1 0 0 0; padding: 0 0 0 1; overflow-x: hidden; scrollbar-size: 1 1;
     }
     BtwPanel.-cramped BtwPage { margin: 0; }
     /* The question opens the page, plain on the card, under the controls' row. */
     BtwPanel BtwQuestion, BtwPanel BtwQuestion:ansi { margin: 0 0 1 0; background: transparent; }
     BtwPanel BtwThinking { margin: 1 0 0 1; }
     BtwPanel #btw-error { height: auto; margin: 1 0 0 0; padding: 0 1; }
+    /* The follow-up composer under the thread: one quiet row that grows with the draft. */
+    BtwPanel #btw-input-row { height: auto; margin: 1 0 0 0; padding: 0 1; }
+    BtwPanel BtwFollowUpInput {
+        height: auto; min-height: 1; max-height: 6; border: none;
+        background: $foreground 5%; padding: 0 1;
+    }
+    BtwPanel BtwFollowUpInput:focus { background: $foreground 10%; }
+    BtwPanel #btw-follow-up-send { width: auto; min-width: 6; }
+    BtwPanel #btw-queued { height: 1; margin: 0; padding: 0; color: $text-muted; }
     """
 
     class Closed(Message):
@@ -268,6 +385,17 @@ class BtwPanel(Vertical):
         def __init__(self, delta: int) -> None:
             super().__init__()
             self.delta = delta
+
+    class FollowUpSubmitted(Message):
+        """The composer submitted a follow-up on the thread the card shows."""
+
+        def __init__(self, thread_id: str, text: str) -> None:
+            self.thread_id = thread_id
+            self.text = text
+            super().__init__()
+
+    class InterruptRequested(Message):
+        """The user asked to stop the round the card shows (the Stop button)."""
 
     class Scrolled(Message):
         """The page scrolled: a quote offer for its text no longer sits beside it."""
@@ -280,12 +408,17 @@ class BtwPanel(Vertical):
         super().__init__()
         self._locale_controller = locale_controller
         self.request_id = ""
+        self.thread_id = ""
         self.running = False
         self.display = False
         self._notice = _FAILED.bind()
         self._content_tasks: set[asyncio.Task[None]] = set()
         self._content_lock = asyncio.Lock()
         self._answer_updates = 0
+        self._drafts: dict[str, str] = {}
+        """Per-thread follow-up drafts (P1): they survive the card closing, not the session."""
+        self._round_appends = False
+        """Whether the running round appends after this thread's turns (a follow-up) or replaces."""
 
     def compose(self) -> ComposeResult:
         with _BtwControls(id="btw-history-controls"):
@@ -296,6 +429,7 @@ class BtwPanel(Vertical):
         with BtwPage():
             yield BtwThinking()
             yield Static(markup=False, id="btw-error")
+        yield BtwInputRow()
 
     def gc_freeze_block_reason(self) -> GcFreezeBlockReason | None:
         return GcFreezeBlockReason.PARTICIPANT if self.running else None
@@ -368,23 +502,27 @@ class BtwPanel(Vertical):
         self.query_one("#btw-next", Button).tooltip = render_text(localizer, _NEXT.bind())
         self._refresh_notice()
         self.query_one(BtwThinking).refresh()
+        self.query_one(BtwInputRow).refresh_localization()
         for message in (*self.query(BtwQuestion), *self.query(BtwAnswer)):
             message.refresh_labels()
 
     def _refresh_notice(self) -> None:
         self.query_one("#btw-error", Static).update(render_text(widget_localizer(self), self._notice))
 
-    def _show(self, question: str | None, answer: str | None, request_id: str) -> asyncio.Task[None] | None:
+    def _show(
+        self, question: str | None, answer: str | None, request_id: str, *, append: bool = False
+    ) -> asyncio.Task[None] | None:
         """Queue a replacement, or put the answer under the question already on this record.
 
         The card owns these tasks: cancelling an EventBus publisher cannot cancel DOM work.
         Only replacing a record invalidates earlier work, including a queued quote request.
+        ``append`` adds a follow-up round's question after the thread's turns instead.
         None when the card is leaving the screen: there is nothing left to show.
         """
         if not composed_live(self):
             return None
         page = self.query_one(BtwPage)
-        if question is not None:
+        if question is not None and not append:
             page.replace_content()
         generation = page.content_generation
         if answer is not None:
@@ -410,14 +548,14 @@ class BtwPanel(Vertical):
                     with self.app.batch_update():
                         # A record's own answer replaces any it showed, as a repeated completion does.
                         kinds = "BtwQuestion, BtwAnswer" if question is not None else "BtwAnswer"
-                        old = list(page.query_children(kinds))
+                        old = [] if append else list(page.query_children(kinds))
                         # A replaced answer takes a selection in it along, as a new record does with the page's.
                         page.clear_selection_in(old)
                         if old:
                             await self._remove_messages(old)
                             if not current():
                                 return
-                        if question is not None:
+                        if question is not None and not append:
                             page.start_at_top()
                         shown: list[Widget] = [BtwQuestion(question)] if question else []
                         # Parse only after mounting: failures belong to this card, not the App.
@@ -442,7 +580,7 @@ class BtwPanel(Vertical):
                     # An earlier completion of this record may have failed: this one stands.
                     self.query_one("#btw-error").display = False
                     page.reveal(reply, reply.query_one(VirtualizedMarkdown))
-                elif self.query_one(BtwThinking).display:
+                elif (append and question is not None) or self.query_one(BtwThinking).display:
                     page.reveal(self.query_one(BtwThinking))
                 elif self.query_one("#btw-error").display:
                     page.reveal(self.query_one("#btw-error"))
@@ -476,30 +614,100 @@ class BtwPanel(Vertical):
         if composed_live(self) and messages:
             self.post_message(GcReclaimRequested(GcReclaimReason.STABLE_CONTENT_REMOVED, prompt=False))
 
-    def begin(self, request_id: str, question: str) -> None:
+    def _swap_thread(self, thread_id: str) -> None:
+        """Keep each thread's draft its own (P1): the composer swaps with the thread shown."""
+        row = self.query_one(BtwInputRow)
+        if self.thread_id == thread_id:
+            # Same thread: whatever the composer holds now is that thread's live draft.
+            return
+        if self.thread_id and row.draft.strip():
+            self._drafts[self.thread_id] = row.draft
+        self.thread_id = thread_id
+        row.load_draft(self._drafts.get(thread_id, ""))
+
+    def clear_drafts(self) -> None:
+        """The session ended: no draft follows it into the next one."""
+        self._drafts.clear()
+        self.query_one(BtwInputRow).load_draft("")
+
+    def set_composer_sending(self, sending: bool) -> None:
+        self.query_one(BtwInputRow).set_sending(sending)
+
+    def set_composer_queued(self, queued: bool) -> None:
+        self.query_one(BtwInputRow).set_queued(queued)
+
+    def set_composer_enabled(self, enabled: bool) -> None:
+        self.query_one(BtwInputRow).set_enabled(enabled)
+
+    def composer_has_draft(self) -> bool:
+        return bool(self.query_one(BtwInputRow).draft.strip())
+
+    def clear_composer_draft(self) -> bool:
+        return self.query_one(BtwInputRow).clear_draft()
+
+    def clear_composer_text(self) -> None:
+        self.query_one(BtwInputRow).load_draft("")
+
+    def return_pending_to_draft(self, text: str) -> None:
+        """A cancelled pending round comes back to the composer it left."""
+        row = self.query_one(BtwInputRow)
+        row.load_draft(text)
+        row.set_queued(False)
+
+    def begin(self, request_id: str, question: str, *, thread_id: str = "", append: bool = False) -> None:
         self.request_id = request_id
         self.running = True
-        self.set_history_position(None, 0)
+        self._round_appends = append
+        self._swap_thread(thread_id or request_id)
+        if not append:
+            self.set_history_position(None, 0)
         self.query_one("#btw-error").display = False
         thinking = self.query_one(BtwThinking)
         thinking.display = True
         thinking.set_running(True)
-        self._show(question, None, request_id)
+        self._show(question, None, request_id, append=append)
+        self.set_composer_sending(True)
         self.display = True
 
     async def finish(self, request_id: str, answer: str) -> None:
         if self.request_id != request_id:
             return
         # The thinking row stays until the answer takes its place: with neither, the page would jump to its top.
-        if (task := self._show(None, answer, request_id)) is not None:
+        if (task := self._show(None, answer, request_id, append=self._round_appends)) is not None:
             await _await_update(task)
+        self.set_composer_sending(False)
 
     def fail(self, request_id: str, *, blocked_reason: str | None = None) -> None:
         if self.request_id != request_id:
             return
         self.running = False
         self._stop_thinking()
+        self.set_composer_sending(False)
         self._notice = _FAILED.bind() if blocked_reason is None else _BLOCKED.bind(reason=DisplayBlock(blocked_reason))
+        self._refresh_notice()
+        self.query_one("#btw-error").display = True
+        self.query_one(BtwPage).reveal(self.query_one("#btw-error"))
+
+    def interrupted(self, request_id: str) -> None:
+        """The running round was stopped: the card stays open, its question kept."""
+        if self.request_id != request_id:
+            return
+        self.running = False
+        self._stop_thinking()
+        self.set_composer_sending(False)
+        self._notice = _INTERRUPTED.bind()
+        self._refresh_notice()
+        self.query_one("#btw-error").display = True
+        self.query_one(BtwPage).reveal(self.query_one("#btw-error"))
+
+    def unavailable(self, request_id: str) -> None:
+        """Admission refused the round (the engine busy, an unknown thread): it never ran."""
+        if self.request_id != request_id:
+            return
+        self.running = False
+        self._stop_thinking()
+        self.set_composer_sending(False)
+        self._notice = _UNAVAILABLE.bind()
         self._refresh_notice()
         self.query_one("#btw-error").display = True
         self.query_one(BtwPage).reveal(self.query_one("#btw-error"))
@@ -534,14 +742,85 @@ class BtwPanel(Vertical):
     def notify_history_read_failed(self) -> None:
         self.notify(render_str(widget_localizer(self), _READ_FAILED.bind()), severity="warning")
 
-    async def show_record(self, request_id: str, entry: SideQuestionEntry) -> None:
+    async def show_thread(self, request_id: str, entries: Sequence[SideQuestionEntry], thread_id: str) -> None:
+        """Show one saved thread's turns in order; drafts swap with the thread."""
         self.request_id = request_id
         self.running = False
         self._stop_thinking()
+        self.set_composer_sending(False)
+        self.set_composer_queued(False)
         self.query_one("#btw-error").display = False
         self.display = True
-        if (task := self._show(entry.question, entry.answer, request_id)) is not None:
+        self._swap_thread(thread_id)
+        turns = [(entry.question, entry.answer) for entry in entries]
+        if (task := self._show_turns(turns, request_id)) is not None:
             await _await_update(task)
+
+    async def show_record(self, request_id: str, entry: SideQuestionEntry) -> None:
+        """Show one single-turn record; kept for callers that hold a single entry."""
+        await self.show_thread(request_id, (entry,), entry.thread_id or entry.created_at)
+
+    def _show_turns(self, turns: list[tuple[str, str]], request_id: str) -> asyncio.Task[None] | None:
+        """Replace the page with a whole thread's turns; the newest answer is revealed last."""
+        if not composed_live(self):
+            return None
+        page = self.query_one(BtwPage)
+        page.replace_content()
+        generation = page.content_generation
+        self._answer_updates += 1
+        answer_update = self._answer_updates
+
+        def current() -> bool:
+            return composed_live(self) and composed_live(page) and page.content_generation == generation
+
+        def decides() -> bool:
+            return current() and self._answer_updates == answer_update
+
+        async def present() -> None:
+            try:
+                async with self._content_lock:
+                    if not current():
+                        return
+                    with self.app.batch_update():
+                        old = list(page.query_children("BtwQuestion, BtwAnswer"))
+                        page.clear_selection_in(old)
+                        if old:
+                            await self._remove_messages(old)
+                            if not current():
+                                return
+                        page.start_at_top()
+                        shown: list[Widget] = []
+                        for question, _answer in turns:
+                            shown.append(BtwQuestion(question))
+                            answer = BtwAnswer()
+                            answer.display = False
+                            shown.append(answer)
+                        await page.mount(*shown, before=self.query_one(BtwThinking))
+                        if not current():
+                            return
+                replies = [widget for widget in page.query(BtwAnswer) if composed_live(widget)]
+                for _question, answer_text, reply in zip(
+                    (turn[0] for turn in turns), (turn[1] for turn in turns), replies, strict=False
+                ):
+                    await reply.show_text(answer_text)
+                    if not decides() or not composed_live(reply):
+                        return
+                    reply.display = True
+                if replies and composed_live(replies[-1]):
+                    page.reveal(replies[-1], replies[-1].query_one(VirtualizedMarkdown))
+            except asyncio.CancelledError:
+                # Cancelled only as the card closes or leaves: whoever waits on it just stops waiting.
+                return
+            except Exception:
+                if not decides():
+                    return
+                _log.warning("Could not render side question thread", exc_info=True)
+                self.fail(request_id)
+
+        task = asyncio.create_task(present())
+        self._content_tasks.add(task)
+        task.add_done_callback(self._content_tasks.discard)
+        return task
 
     def set_history_position(self, index: int | None, total: int, created_at: str = "") -> None:
         """Show which saved record the card shows; with none (a question still on its way, a notice), no pager."""
@@ -558,6 +837,9 @@ class BtwPanel(Vertical):
     def warn_unsaved(self) -> None:
         self.notify(render_str(widget_localizer(self), _SAVE_FAILED.bind()), severity="warning")
 
+    def notify_follow_up_pending(self) -> None:
+        self.notify(render_str(widget_localizer(self), _FOLLOW_UP_PENDING.bind()), severity="warning")
+
     def _stop_thinking(self) -> None:
         thinking = self.query_one(BtwThinking)
         thinking.set_running(False)
@@ -565,9 +847,13 @@ class BtwPanel(Vertical):
 
     def close_question(self) -> None:
         self.request_id = ""
+        self.thread_id = ""
         self.running = False
         if composed_live(self) and self.children:
             self._stop_thinking()
+            self.set_composer_sending(False)
+            self.set_composer_queued(False)
+            self.query_one("#btw-error").display = False
             self.display = False
             # Before the update that empties the page, which must run.
             self._stop_content_updates()
@@ -587,3 +873,19 @@ class BtwPanel(Vertical):
     def _next_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         self.post_message(self.Navigate(1))
+
+    @on(BtwInputRow.Submitted)
+    def _follow_up_submitted(self, event: BtwInputRow.Submitted) -> None:
+        """Enter in the composer: a follow-up on the thread shown, queued if a round still runs."""
+        event.stop()
+        self.post_message(BtwPanel.FollowUpSubmitted(self.thread_id, event.text))
+
+    @on(Button.Pressed, "#btw-follow-up-send")
+    def _follow_up_send_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if self.running:
+            self.post_message(BtwPanel.InterruptRequested())
+            return
+        text = self.query_one(BtwInputRow).draft.strip()
+        if text:
+            self.post_message(BtwPanel.FollowUpSubmitted(self.thread_id, text))
