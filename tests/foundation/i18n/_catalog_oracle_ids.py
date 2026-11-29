@@ -1205,6 +1205,8 @@ _message_ids.update(
         "tui.chat.thought_label",
         "tui.chat.fold_row.folded_label",
         "tui.chat.message_timestamp",
+        "tui.chat.message_date",
+        "tui.chat.message_full_date",
         "tui.chat.process.activity",
         ("tui.chat.process.tool_calls", "tui.chat.process.tool_calls#plural"),
         "tui.chat.thinking_summary_label",

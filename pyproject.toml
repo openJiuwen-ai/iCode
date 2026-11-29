@@ -2,7 +2,7 @@
 # The PyPI distribution name; the import package, the commands' code name and
 # ~/.chrys keep "chrys" (src/chrys/__init__.py::DISTRIBUTION_NAME).
 name = "iCode-TUI"
-version = "0.37.0"
+version = "0.38.0"
 description = "A general-purpose extensible agent platform for rapidly building and evolving custom agents."
 readme = "README.pypi.md"
 requires-python = ">=3.14"
@@ -24,22 +24,20 @@ classifiers = [
 dependencies = [
     "anthropic==0.125.0",
     "openai==2.54.0",
-    # Range, not a pin: the otel packages ship as one release train (api/sdk/
-    # exporter on 1.x, instrumentation on the matching 0.NNbM line) and are
-    # bumped together. uv.lock holds the resolved version.
-    "opentelemetry-api>=1.45.1,<2",
-    "pyyaml==6.0.3",
-    "charset-normalizer==3.5.2",
+    # Pin the OpenTelemetry release train together: API/SDK/exporter on 1.x,
+    # instrumentation on the matching 0.NNbM line.
+    "opentelemetry-api==1.45.2",
+    "pyyaml==6.0.4",
+    "charset-normalizer==3.5.3",
     "mcp==1.30.0",
     # PyPI's Linux wheels need glibc 2.27 from 12.3.0 on, above the offline
     # binaries' 2.17 floor, so those bundle a 2.17 build of this version
     # (scripts/offline_wheel_overrides.txt). Bump the pin and that file together.
     "pillow==13.0.0",
-    # Pinned to nudge pip past older pyjwt[crypto] candidates during PyApp
+    # Pin to nudge pip past older pyjwt[crypto] candidates during PyApp
     # first-run install (mcp pulls pyjwt[crypto]>=2.10.1; pip's resolver can
-    # thrash on the [crypto] extra inside PyApp's isolated env). Floor only —
-    # let mcp's range float so future mcp upgrades don't conflict.
-    "pyjwt[crypto]>=2.15.1,<3",
+    # thrash on the [crypto] extra inside PyApp's isolated env).
+    "pyjwt[crypto]==2.15.1",
     "pathspec==1.1.1",
     "agent-client-protocol==0.10.1",
     "setproctitle==1.3.8",
@@ -48,7 +46,7 @@ dependencies = [
     # Web CONNECT identity adapter uses the pinned pool/backend contract.
     "httpcore==1.0.9",
     "idna==3.20",
-    "markdownify==1.2.3",
+    "markdownify==1.2.4",
     "beautifulsoup4==4.15.0",
     # TUI. PyPI has no macOS wheel of watchdog for this Python, so a macOS
     # install from PyPI builds it (Xcode Command Line Tools); the release
@@ -60,15 +58,17 @@ dependencies = [
     "pywinpty==3.1.0; sys_platform == 'win32'",
     # Document conversion (read_document).
     "pypdf==6.21.4",
+    # lxml 6.2.1 has no CPython 3.14 Windows x64 wheel; keep source and wheel installs on this version.
+    "lxml==6.2.0",
     "python-docx==1.2.0",
     "python-pptx==1.0.2",
     "openpyxl==3.1.5",
     "xlrd==2.0.2",
     # OpenTelemetry export. Same release train as opentelemetry-api above —
     # bump all four together.
-    "opentelemetry-sdk>=1.45.1,<2",
-    "opentelemetry-exporter-otlp-proto-grpc>=1.45.1,<2",
-    "opentelemetry-instrumentation-logging>=0.66b1,<1",
+    "opentelemetry-sdk==1.45.2",
+    "opentelemetry-exporter-otlp-proto-grpc==1.45.2",
+    "opentelemetry-instrumentation-logging==0.66b2",
 ]
 
 [project.urls]
@@ -102,12 +102,11 @@ cache-keys = [
 
 [build-system]
 # Babel compiles the zh-Hans MO in hatch_build.py; bump it with the dev group's pin.
-requires = ["hatchling", "babel==2.18.0"]
+requires = ["hatchling==1.33.0", "babel==2.18.0"]
 build-backend = "hatchling.build"
 
 [dependency-groups]
-# Dev-only, and never published: dependency groups do not reach Requires-Dist,
-# so a range here cannot affect a downstream install. uv.lock still pins them.
+# Dev-only and never published: dependency groups do not reach Requires-Dist.
 # `uv sync` installs this group by default.
 dev = [
     "babel==2.18.0",
@@ -117,8 +116,8 @@ dev = [
     "pytest-timeout==2.4.0",
     "ruff==0.17.1",
     "ty==0.0.89",
-    "pre-commit>=4.7.0",
-    "pytest-cov>=7.1.0",
+    "pre-commit==4.7.0",
+    "pytest-cov==7.1.0",
 ]
 
 [tool.hatch.build.targets.wheel]
