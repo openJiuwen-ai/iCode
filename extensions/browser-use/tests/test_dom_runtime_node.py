@@ -210,3 +210,110 @@ console.log(JSON.stringify({
     assert res["colorOk"] is True
     assert res["page1"] == {"ok": True, "text": "A😀", "totalChars": 5}
     assert res["page2"] == {"ok": True, "text": "B🎉C", "totalChars": 5}
+
+
+@pytest.mark.skipif(NODE_EXE is None, reason="Node.js is not installed")
+def test_dom_runtime_display_contents_preserves_visible_text_and_respects_hidden_ancestors() -> None:
+    """checkVisibility() returns false for display: contents; readSafeText must keep visible children without leaking hidden ones."""
+    script = """
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[1], "utf8");
+const sandbox = { globalThis: {}, document: {}, window: { location: { href: "https://t.test" } } };
+sandbox.globalThis = sandbox;
+vm.runInNewContext(code, sandbox);
+const rt = sandbox.__icodeBrowserV2;
+const api = rt._test;
+const styles = new Map();
+const win = { getComputedStyle: (el) => styles.get(el) || { display: "block", visibility: "visible", contentVisibility: "visible" } };
+const doc = { defaultView: win };
+
+function makeEl(tag, { style, visible = true, open = false, innerText = "", textContent = "", attrs = {}, children = [] } = {}) {
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    ownerDocument: doc,
+    parentElement: null,
+    parentNode: null,
+    childNodes: [],
+    children: [],
+    open,
+    innerText,
+    textContent,
+    type: attrs.type || "",
+    value: attrs.value || "",
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    querySelectorAll: () => [],
+    checkVisibility: () => visible,
+  };
+  if (style) styles.set(el, { display: "block", visibility: "visible", contentVisibility: "visible", ...style });
+  for (const ch of children) {
+    ch.parentNode = el;
+    if (ch.nodeType === 1) {
+      ch.parentElement = el;
+      el.children.push(ch);
+    }
+    el.childNodes.push(ch);
+  }
+  return el;
+}
+
+const visibleP = makeEl("p", { innerText: "Visible Body", textContent: "Visible Body", visible: true });
+const hiddenSpan = makeEl("span", { style: { display: "none" }, innerText: "Hidden Span", textContent: "Hidden Span", visible: false });
+const styleTag = makeEl("style", { textContent: ".secret-css{}", visible: false });
+// Per W3C CSSOM View, display: contents has no box -> checkVisibility() is always false, and innerText falls back to textContent.
+const contentsDiv = makeEl("div", {
+  style: { display: "contents" },
+  visible: false,
+  innerText: "Visible Body Hidden Span .secret-css{}",
+  textContent: "Visible Body Hidden Span .secret-css{}",
+  children: [visibleP, hiddenSpan, styleTag],
+});
+const body = makeEl("body", { visible: true, children: [contentsDiv] });
+
+const hiddenInnerP = makeEl("p", { innerText: "Must Stay Hidden", visible: false });
+const hiddenContents = makeEl("div", {
+  style: { display: "contents" },
+  visible: false,
+  children: [hiddenInnerP],
+});
+makeEl("div", { style: { display: "none" }, visible: false, children: [hiddenContents] });
+
+const closedDetailsContents = makeEl("div", {
+  style: { display: "contents" },
+  visible: false,
+  children: [{ nodeType: 3, nodeValue: "Closed Details Secret", parentElement: null, parentNode: null }],
+});
+closedDetailsContents.childNodes[0].parentElement = closedDetailsContents;
+closedDetailsContents.childNodes[0].parentNode = closedDetailsContents;
+const summaryEl = makeEl("summary", { innerText: "Summary Title", visible: true });
+makeEl("details", { open: false, visible: true, children: [summaryEl, closedDetailsContents] });
+
+const pwd = makeEl("input", { attrs: { type: "password", value: "S3CR3T" }, visible: true });
+const pwdPage = makeEl("body", { visible: true, children: [pwd, contentsDiv] });
+pwdPage.querySelectorAll = () => [pwd];
+contentsDiv.parentElement = pwdPage;
+contentsDiv.parentNode = pwdPage;
+
+console.log(JSON.stringify({
+  directContents: api.readSafeText(contentsDiv, false, true),
+  hiddenAncestorContents: api.readSafeText(hiddenContents, false, true),
+  closedDetailsContents: api.readSafeText(closedDetailsContents, false, true),
+  pwdPageText: api.readSafeText(pwdPage, false, true),
+  isContentsHidden: api.isHiddenByLayout(contentsDiv),
+  isHiddenAncestorHidden: api.isHiddenByLayout(hiddenContents),
+  isClosedDetailsHidden: api.isHiddenByLayout(closedDetailsContents),
+  bodyOk: Boolean(body),
+}));
+"""
+    res = _run_node(script)
+    assert res["isContentsHidden"] is False
+    assert res["isHiddenAncestorHidden"] is True
+    assert res["isClosedDetailsHidden"] is True
+    assert res["directContents"] == "Visible Body"
+    assert res["hiddenAncestorContents"] == ""
+    assert res["closedDetailsContents"] == ""
+    assert "Visible Body" in str(res["pwdPageText"])
+    assert "Hidden Span" not in str(res["pwdPageText"])
+    assert "secret-css" not in str(res["pwdPageText"])
+    assert "S3CR3T" not in str(res["pwdPageText"])

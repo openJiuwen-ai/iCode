@@ -19,10 +19,13 @@ from chrys.extensions import ToolContext
 from icode_browser_use import adapter
 from icode_browser_use import runtime as runtime_mod
 from icode_browser_use.cdp import discover_chrome
+from icode_browser_use.driver.chrome import ChromeDriver
 from icode_browser_use.driver.observe import RefTable, capture_page_state
 from icode_browser_use.driver.observe_ax import _classify_ax_subtrees, _compute_regions, _status_text
-from icode_browser_use.policy import BrowserConfig
-from icode_browser_use.protocol import TabInfo
+from icode_browser_use.driver.pipeline import execute_batch
+from icode_browser_use.driver.tabs import TabState
+from icode_browser_use.policy import BrowserConfig, Owner
+from icode_browser_use.protocol import DialogInfo, NormalizedStep, PageState, TabInfo
 
 
 def _ctx(tmp_path: Path, session_id: str) -> ToolContext:
@@ -524,6 +527,259 @@ async def test_followup_real_chrome_hidden_text_optgroup_status_and_window_open_
         # Dismissing via browser_dialog unfreezes the shared renderer and restores normal [VIEW].
         dismissed = await adapter.browser_dialog(ctx, accept=True)
         assert "dialog=none" in dismissed and "Open Popup Alert" in dismissed
+    finally:
+        adapter.reset_runtime_for_testing()
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)
+
+
+async def test_round3_unit_external_dialog_close_clears_stale_state_and_batch_stops_on_global_dialog() -> None:
+    """Round 3 #3 & #4 unit: external popup/dialog close never leaves stale dialog; batch stops on global dialog."""
+    drv = ChromeDriver(Owner(("dlg-close", "session", ""), "session", 0.0), BrowserConfig())
+    t1 = TabState(tab_id="t1", target_id="tgt-1", session_id="sid-1", url="https://a.test", title="Main")
+    t2 = TabState(
+        tab_id="t2",
+        target_id="tgt-2",
+        session_id="sid-2",
+        url="https://a.test/popup",
+        title="Popup",
+        dialog=DialogInfo("alert", "popup-boom"),
+    )
+    t2.dialog_event.set()
+    drv._tabs = {"t1": t1, "t2": t2}
+    drv._session_to_tab = {"sid-1": t1, "sid-2": t2}
+    drv._tab_order = ["t1", "t2"]
+    drv._active_tab_id = "t1"
+    drv._any_dialog_event.set()
+    drv._last_state = PageState(url=t1.url, title=t1.title, tabs=drv._tab_infos(), dialog=t2.dialog)
+
+    class _FakeLaunchChild:
+        alive = True
+        pid = 1234
+
+    class _FakeLaunch:
+        child = _FakeLaunchChild()
+
+    class _FakeCdp:
+        closed = False
+
+    drv._launch = _FakeLaunch()  # type: ignore[assignment]
+    drv._cdp = _FakeCdp()  # type: ignore[assignment]
+
+    # External popup detach clears stale dialog from both _last_state and peek_state().
+    assert drv.peek_state() is not None and drv.peek_state().dialog == DialogInfo("alert", "popup-boom")  # type: ignore[union-attr]
+    await drv._on_target_detached({"sessionId": "sid-2"}, None)
+    assert not drv.has_open_dialog()
+    assert not drv._any_dialog_event.is_set()
+    assert drv._last_state is not None and drv._last_state.dialog is None
+    peeked = drv.peek_state()
+    assert peeked is not None and peeked.dialog is None
+
+    # External Page.javascriptDialogClosed on active tab also clears stale dialog immediately.
+    t1.dialog = DialogInfo("confirm", "external-confirm")
+    t1.dialog_event.set()
+    drv._any_dialog_event.set()
+    drv._last_state = PageState(url=t1.url, title=t1.title, tabs=drv._tab_infos(), dialog=t1.dialog)
+    await drv._on_dialog_closed({}, "sid-1")
+    assert drv._last_state is not None and drv._last_state.dialog is None
+    peeked2 = drv.peek_state()
+    assert peeked2 is not None and peeked2.dialog is None
+
+    # Batch stops with stop_reason='dialog_opened' when global dialog opens on another tab (tab.dialog stays None).
+    class _CrossTabDialogHost:
+        is_open = True
+
+        def __init__(self) -> None:
+            self.global_dialog: DialogInfo | None = None
+            self.step_calls: list[str] = []
+
+        def require_cdp(self) -> Any:
+            return None
+
+        async def send_dialog_interruptible(
+            self, tab: Any, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0
+        ) -> dict[str, Any] | None:
+            if method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseReleased":
+                self.global_dialog = DialogInfo("alert", "other-tab-alert")
+                return None
+            return {}
+
+        async def refresh_tab_meta(self, tab: Any) -> None:
+            return None
+
+        async def capture_state(self, tab: Any) -> PageState:
+            return PageState(url=tab.url)
+
+        def dialog_state(self, tab: Any) -> PageState:
+            return PageState(url=tab.url, dialog=self.global_dialog)
+
+        def has_open_dialog(self) -> bool:
+            return self.global_dialog is not None
+
+        async def call_runtime(self, tab: Any, fn: str, *args: Any, timeout: float = 10.0) -> Any:
+            self.step_calls.append(f"{fn}:{args}")
+            if fn in {"bindSelector", "reinspectBound"}:
+                return {
+                    "found": True,
+                    "visible": True,
+                    "disabled": False,
+                    "occluded": False,
+                    "x": 10,
+                    "y": 10,
+                    "token": "tok",
+                }
+            return True
+
+        async def call_on_ref(self, tab: Any, ref: str, fn: str, *args: Any) -> Any:
+            self.step_calls.append(f"{ref}:{fn}")
+            return {"found": True, "visible": True, "disabled": False, "occluded": False, "x": 10, "y": 10}
+
+        async def sleep_interruptible(self, seconds: float) -> None:
+            return None
+
+        def begin_popup_tracking(self) -> None:
+            return None
+
+        def popup_opened(self) -> bool:
+            return False
+
+        async def wait_pending_attaches(self, *, timeout: float = 2.0) -> None:
+            return None
+
+        def end_popup_tracking(self) -> None:
+            return None
+
+    host = _CrossTabDialogHost()
+    out = await execute_batch(
+        host,
+        t1,
+        [NormalizedStep("click", selector="#btn1"), NormalizedStep("click", selector="#btn2")],
+    )
+    assert out.stop_reason == "dialog_opened"
+    assert len(out.steps) == 1 and out.total_steps == 2
+    assert out.state.dialog == DialogInfo("alert", "other-tab-alert")
+    assert not any("#btn2" in c for c in host.step_calls)
+
+
+@pytest.mark.skipif(discover_chrome() is None, reason="No local Chrome/Chromium/Edge installed")
+async def test_round3_real_chrome_display_contents_focus_external_close_and_batch_popup_dialog(tmp_path: Path) -> None:
+    """Round 3 #1-#4 real Chrome: display:contents text, post-dialog focus, external popup close, and batch global dialog."""
+    main_html = """<!doctype html>
+<html><body>
+  <input id="pwd" type="password" value="PWD-ROUND3-SECRET">
+  <div id="contents-wrap" style="display: contents">
+    <p>CONTENTS-VISIBLE-TEXT</p>
+    <span style="display:none">CONTENTS-HIDDEN-TEXT</span>
+    <style>.contents-css-marker { display: block; }</style>
+  </div>
+  <div style="display:none">
+    <div id="hidden-contents" style="display: contents"><p>NESTED-HIDDEN-CONTENTS</p></div>
+  </div>
+  <details>
+    <summary>DetailsHeader</summary>
+    <div id="details-contents" style="display: contents">CLOSED-DETAILS-CONTENTS</div>
+  </details>
+  <button id="open-popup-alert" onclick="window.__pop = window.open('/popup-stay')">Open Popup</button>
+  <button id="main-counter" onclick="window.__cnt = (window.__cnt || 0) + 1; this.textContent = 'MainCount ' + window.__cnt;">MainCount 0</button>
+  <button id="trigger-existing-popup" onclick="window.__pop && window.__pop.triggerPopupAlert()">Trigger Existing Popup Alert</button>
+  <button id="second-step-btn" onclick="this.textContent = 'SECOND-RAN'">SecondStepIdle</button>
+</body></html>"""
+
+    popup_html = """<!doctype html>
+<html><head><title>StayPopup</title></head><body>
+  <p>Popup Alive</p>
+  <script>
+    window.triggerPopupAlert = function() { alert('existing-popup-alert'); };
+    alert('initial-popup-alert');
+  </script>
+</body></html>"""
+
+    def _route(req: http.server.BaseHTTPRequestHandler) -> None:
+        _send_html(req, popup_html if req.path == "/popup-stay" else main_html)
+
+    srv, th, port = _start_http_server(_route)
+    origin = f"http://127.0.0.1:{port}"
+    adapter.reset_runtime_for_testing()
+    runtime_mod.registry.configure(
+        config=BrowserConfig(headless=True, allowed_origins=frozenset({origin}), session_idle_seconds=0.0)
+    )
+    ctx = _ctx(tmp_path, "round3-review")
+    try:
+        await adapter.browser_goto(ctx, url=f"{origin}/")
+
+        # #1: display: contents container reads visible text without leaking hidden children/CSS,
+        # and whole-page read on a password page preserves display: contents text.
+        wrap_text = await adapter.browser_read(ctx, mode="text", selector="#contents-wrap")
+        assert "CONTENTS-VISIBLE-TEXT" in wrap_text
+        assert "CONTENTS-HIDDEN-TEXT" not in wrap_text
+        assert "contents-css-marker" not in wrap_text
+
+        full_text = await adapter.browser_read(ctx, mode="text")
+        assert "CONTENTS-VISIBLE-TEXT" in full_text and "DetailsHeader" in full_text
+        for hidden_marker in (
+            "CONTENTS-HIDDEN-TEXT",
+            "contents-css-marker",
+            "NESTED-HIDDEN-CONTENTS",
+            "CLOSED-DETAILS-CONTENTS",
+            "PWD-ROUND3-SECRET",
+        ):
+            assert hidden_marker not in full_text, f"Leaked {hidden_marker!r} into full page read:\n{full_text}"
+
+        hidden_wrap_text = await adapter.browser_read(ctx, mode="text", selector="#hidden-contents")
+        assert "NESTED-HIDDEN-CONTENTS" not in hidden_wrap_text
+        details_wrap_text = await adapter.browser_read(ctx, mode="text", selector="#details-contents")
+        assert "CLOSED-DETAILS-CONTENTS" not in details_wrap_text
+
+        # #2: Open popup with alert, dismiss via browser_dialog (returns t1*), then click on t1 immediately without switching.
+        pop_out = await adapter.browser_act(ctx, [{"op": "click", "selector": "#open-popup-alert"}])
+        assert 'dialog=alert:"initial-popup-alert"' in pop_out
+        after_dismiss = await adapter.browser_dialog(ctx, accept=True)
+        assert "t1*" in after_dismiss and "dialog=none" in after_dismiss
+
+        t0 = time.monotonic()
+        click_main = await adapter.browser_act(ctx, [{"op": "click", "selector": "#main-counter"}])
+        elapsed_focus = time.monotonic() - t0
+        assert elapsed_focus < 3.0, f"Post-dialog click on t1* stalled {elapsed_focus:.2f}s (focus mismatch)"
+        assert "MainCount 1" in click_main, f"Expected MainCount 1 after clicking t1*:\n{click_main}"
+
+        # #4: Multi-step batch where step 1 triggers alert() on the ALREADY-OPEN popup t2 stops immediately with dialog_opened.
+        t1_ts = time.monotonic()
+        batch_out = await adapter.browser_act(
+            ctx,
+            [
+                {"op": "click", "selector": "#trigger-existing-popup"},
+                {"op": "click", "selector": "#second-step-btn"},
+            ],
+        )
+        elapsed_batch = time.monotonic() - t1_ts
+        assert elapsed_batch < 3.0, f"Batch stalled {elapsed_batch:.2f}s on existing-popup alert"
+        assert "[stopped:dialog_opened]" in batch_out and "step_failed" not in batch_out, batch_out
+        assert 'dialog=alert:"existing-popup-alert"' in batch_out, batch_out
+
+        dismissed_batch = await adapter.browser_dialog(ctx, accept=True)
+        assert "SecondStepIdle" in dismissed_batch and "SECOND-RAN" not in dismissed_batch
+
+        # #3: Trigger dialog on popup t2 again, then close t2 externally (outside browser_dialog); normal tools must not deadlock.
+        reopen = await adapter.browser_act(ctx, [{"op": "click", "selector": "#trigger-existing-popup"}])
+        assert 'dialog=alert:"existing-popup-alert"' in reopen
+
+        slot = next(iter(runtime_mod.registry._slots.values()))
+        assert slot.current is not None
+        drv = slot.current.driver
+        assert isinstance(drv, ChromeDriver)
+        popup_tab = drv._open_dialog_tab()
+        assert popup_tab is not None and popup_tab.tab_id != "t1"
+        await drv.require_cdp().send("Target.closeTarget", {"targetId": popup_tab.target_id}, timeout=5.0)
+        for _ in range(30):
+            if not drv.has_open_dialog():
+                break
+            await asyncio.sleep(0.05)
+        assert not drv.has_open_dialog()
+
+        # Normal tool must succeed immediately instead of deadlocking on stale dialog state.
+        after_ext_close = await adapter.browser_act(ctx, [{"op": "click", "selector": "#main-counter"}])
+        assert "MainCount 2" in after_ext_close and "dialog=none" in after_ext_close
     finally:
         adapter.reset_runtime_for_testing()
         srv.shutdown()

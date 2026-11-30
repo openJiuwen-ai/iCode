@@ -62,6 +62,8 @@ class PipelineHost(Protocol):
 
     def dialog_state(self, tab: Any) -> PageState: ...
 
+    def has_open_dialog(self) -> bool: ...
+
     async def call_runtime(self, tab: Any, fn: str, *args: Any, timeout: float = 10.0) -> Any: ...
 
     async def call_on_ref(self, tab: Any, ref: str, fn: str, *args: Any) -> Any: ...
@@ -79,21 +81,21 @@ class PipelineHost(Protocol):
 
 async def dispatch_press_and_release(host: PipelineHost, tab: PipelineTab, x: float, y: float) -> None:
     for kind in ("mousePressed", "mouseReleased"):
-        if tab.dialog is not None:
+        if host.has_open_dialog():
             return
         params: dict[str, Any] = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
         await host.send_dialog_interruptible(tab, "Input.dispatchMouseEvent", params, timeout=5.0)
-        if tab.dialog is not None:
+        if host.has_open_dialog():
             return
 
 
 async def dispatch_click(host: PipelineHost, tab: PipelineTab, x: float, y: float) -> None:
-    if tab.dialog is not None:
+    if host.has_open_dialog():
         return
     await host.send_dialog_interruptible(
         tab, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=5.0
     )
-    if tab.dialog is not None:
+    if host.has_open_dialog():
         return
     await dispatch_press_and_release(host, tab, x, y)
 
@@ -124,7 +126,7 @@ async def _press_key(host: PipelineHost, tab: PipelineTab, raw_key: str) -> None
     if len(key) == 1:
         payload["text"] = key
     await host.send_dialog_interruptible(tab, "Input.dispatchKeyEvent", payload, timeout=5.0)
-    if tab.dialog is not None:
+    if host.has_open_dialog():
         return
     up = dict(payload)
     up["type"] = "keyUp"
@@ -147,7 +149,7 @@ async def _wait_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep)
     while True:
         if not host.is_open:
             raise CDPConnectionClosed("Browser closed while waiting.")
-        if tab.dialog is not None:
+        if host.has_open_dialog():
             return
         if step.ref:
             try:
@@ -158,7 +160,7 @@ async def _wait_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep)
                 raise
         else:
             matched = await host.call_runtime(tab, "checkWait", until, step.selector, step.value, timeout=3.0)
-        if matched:
+        if host.has_open_dialog() or matched:
             return
         if time.monotonic() >= deadline:
             raise BrowserError("timeout", f"Timed out after {step.timeout_ms}ms waiting for {until}.")
@@ -182,31 +184,31 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
                     bound_token = str(info["token"])
             else:
                 info = await host.call_runtime(tab, "inspectSelector", step.selector)
-            if tab.dialog is not None:
+            if host.has_open_dialog():
                 return
             x, y = _verify_target_info(step, info)
             await host.send_dialog_interruptible(
                 tab, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=5.0
             )
-            if step.op == "hover" or tab.dialog is not None:
+            if step.op == "hover" or host.has_open_dialog():
                 return
             post_info = (
                 await host.call_on_ref(tab, step.ref, "inspectElement")
                 if step.ref
                 else await host.call_runtime(tab, "reinspectBound", bound_token)
             )
-            if tab.dialog is not None:
+            if host.has_open_dialog():
                 return
             px, py = _verify_target_info(step, post_info)
             await dispatch_press_and_release(host, tab, px, py)
             return
         finally:
-            if bound_token and tab.dialog is None and host.is_open:
+            if bound_token and not host.has_open_dialog() and host.is_open:
                 with contextlib.suppress(BrowserError):
                     await host.call_runtime(tab, "releaseBound", bound_token, timeout=2.0)
     if step.op == "fill":
         res = await _call_target(host, tab, step, "fillElement", "fillSelector", step.value, step.clear)
-        if tab.dialog is not None:
+        if host.has_open_dialog():
             return
         if not isinstance(res, dict) or not res.get("ok"):
             err = str((res or {}).get("error") or "not_found")
@@ -220,7 +222,7 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
         return
     if step.op == "select":
         res = await _call_target(host, tab, step, "selectElement", "selectSelector", step.value)
-        if tab.dialog is not None:
+        if host.has_open_dialog():
             return
         if not isinstance(res, dict) or not res.get("ok"):
             err = str((res or {}).get("error") or "not_found")
@@ -242,6 +244,8 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
             if step.ref
             else await host.call_runtime(tab, "scrollTarget", step.selector, step.direction)
         )
+        if host.has_open_dialog():
+            return
         if not isinstance(res, dict) or not res.get("ok"):
             raise BrowserError(
                 "stale_ref" if step.ref else "not_found", str((res or {}).get("message") or "scroll failed.")
@@ -271,6 +275,9 @@ async def execute_batch(
     host.begin_popup_tracking()
     try:
         for idx, step in enumerate(steps, 1):
+            if host.has_open_dialog():
+                stop_reason = "dialog_opened"
+                break
             if nav_changed and step.op != "wait":
                 break
             target = step.ref or step.selector or (f"({step.x},{step.y})" if step.x is not None else step.value)
@@ -285,13 +292,13 @@ async def execute_batch(
                 reports.append(StepReport(idx, step.op, "error", target, exc.message, error_code=exc.code))
                 stop_reason = "step_failed"
                 break
-            if tab.dialog is not None:
+            if host.has_open_dialog():
                 stop_reason = "dialog_opened"
                 break
             if step.op in {"click", "click_xy", "press"}:
                 await host.sleep_interruptible(0.08)
                 await host.wait_pending_attaches()
-            if tab.dialog is not None:
+            if host.has_open_dialog():
                 stop_reason = "dialog_opened"
                 break
             if host.popup_opened():
@@ -310,10 +317,10 @@ async def execute_batch(
             stop_reason = "navigation_changed"
     finally:
         host.end_popup_tracking()
-    state = await host.capture_state(tab) if tab.dialog is None else host.dialog_state(tab)
+    state = await host.capture_state(tab) if not host.has_open_dialog() else host.dialog_state(tab)
     warning = (
         classify_navigation_warning(state)
-        if tab.dialog is None
+        if not host.has_open_dialog()
         and (stop_reason == "navigation_changed" or (state.http_status is not None and state.http_status >= 400))
         else ""
     )

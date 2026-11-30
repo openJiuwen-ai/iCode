@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -23,6 +24,7 @@ async def navigate_tab(
     allowed_origins: frozenset[str],
     settle: Callable[[TabState, bool], Awaitable[None]],
     capture: Callable[[TabState], Awaitable[PageState]],
+    dialog_event: asyncio.Event | None = None,
 ) -> ActionOutcome:
     """Execute goto/reload/back/forward on *tab*, recovering crashed tabs on goto/reload."""
     tab.consume_nav_error()
@@ -31,7 +33,9 @@ async def navigate_tab(
     if action == "goto":
         await check_url_and_dns(url, allowed_origins)
         res = await await_dialog_interruptible(
-            tab, cdp.send("Page.navigate", {"url": url}, session_id=tab.session_id, timeout=15.0)
+            tab,
+            cdp.send("Page.navigate", {"url": url}, session_id=tab.session_id, timeout=15.0),
+            dialog_event=dialog_event,
         )
         if res is None:
             return ActionOutcome(state=await capture(tab))
@@ -47,7 +51,9 @@ async def navigate_tab(
         await settle(tab, True)
     elif action == "reload":
         res = await await_dialog_interruptible(
-            tab, cdp.send("Page.reload", {}, session_id=tab.session_id, timeout=15.0)
+            tab,
+            cdp.send("Page.reload", {}, session_id=tab.session_id, timeout=15.0),
+            dialog_event=dialog_event,
         )
         if res is None:
             return ActionOutcome(state=await capture(tab))
@@ -81,6 +87,8 @@ async def manage_tabs(
     settle: Callable[[TabState, bool], Awaitable[None]],
     capture: Callable[[TabState], Awaitable[PageState]],
     sleep: Callable[[float], Awaitable[None]],
+    ensure_focus: Callable[[TabState], Awaitable[None]] | None = None,
+    dialog_event: asyncio.Event | None = None,
 ) -> ActionOutcome:
     """Execute tab switch/close/new operations with exact targetId attachment and safe active updates."""
     if action == "switch":
@@ -104,7 +112,10 @@ async def manage_tabs(
             raise BrowserError("bad_request", "Cannot close the last open tab; call browser_close instead.")
         await cdp.send("Target.closeTarget", {"targetId": target.target_id}, timeout=5.0)
         await sleep(0.05)
-        return ActionOutcome(state=await capture(require_active()))
+        active = require_active()
+        if ensure_focus is not None:
+            await ensure_focus(active)
+        return ActionOutcome(state=await capture(active))
     if url:
         await check_url_and_dns(url, allowed_origins)
     # Create about:blank first so Fetch/Page/Network are fully armed before navigating to *url*.
@@ -133,6 +144,7 @@ async def manage_tabs(
             allowed_origins=allowed_origins,
             settle=settle,
             capture=capture,
+            dialog_event=dialog_event,
         )
     state = await capture(tab)
     return ActionOutcome(state=state, warning=classify_navigation_warning(state))
@@ -146,9 +158,12 @@ async def handle_dialog(
     prompt_text: str,
     on_cleared: Callable[[], None],
     sleep: Callable[[float], Awaitable[None]],
-    capture_active: Callable[[], Awaitable[PageState]],
+    require_active: Callable[[], TabState],
+    has_open_dialog: Callable[[], bool],
+    ensure_focus: Callable[[TabState], Awaitable[None]],
+    capture: Callable[[TabState], Awaitable[PageState]],
 ) -> ActionOutcome:
-    """Accept or dismiss the active JavaScript dialog on *dialog_tab*, then snapshot the active tab."""
+    """Accept or dismiss the active JavaScript dialog on *dialog_tab*, then sync focus and snapshot active tab."""
     if dialog_tab is None or dialog_tab.dialog is None:
         raise BrowserError("not_found", "No JavaScript dialog is currently open.")
     params: dict[str, Any] = {"accept": accept}
@@ -159,4 +174,7 @@ async def handle_dialog(
     dialog_tab.dialog_event.clear()
     on_cleared()
     await sleep(0.08)
-    return ActionOutcome(state=await capture_active())
+    active = require_active()
+    if not has_open_dialog():
+        await ensure_focus(active)
+    return ActionOutcome(state=await capture(active))

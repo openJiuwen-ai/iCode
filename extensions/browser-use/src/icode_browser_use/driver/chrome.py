@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,7 @@ class ChromeDriver:
         self._tab_order: list[str] = []
         self._next_tab_num = 1
         self._active_tab_id = ""
+        self._focused_target_id = ""
         self._last_state: PageState | None = None
         self._closing = False
         self._closed = False
@@ -105,30 +107,31 @@ class ChromeDriver:
                 return tab
         return None
 
+    def _current_dialog(self) -> DialogInfo | None:
+        dlg_tab = self._open_dialog_tab()
+        return dlg_tab.dialog if dlg_tab is not None else None
+
+    def has_open_dialog(self) -> bool:
+        return self._open_dialog_tab() is not None
+
     def _sync_dialog_event(self) -> None:
-        if self._open_dialog_tab() is not None:
+        if self.has_open_dialog():
             self._any_dialog_event.set()
         else:
             self._any_dialog_event.clear()
 
     def peek_state(self) -> PageState | None:
+        """Project live tabs and dialog onto cached state so stale dialogs can never deadlock tools."""
         if not self.is_open:
             return None
-        dlg_tab = self._open_dialog_tab()
-        if dlg_tab is not None and dlg_tab.dialog is not None:
-            if self._last_state is not None:
-                return PageState(
-                    url=self._last_state.url,
-                    title=self._last_state.title,
-                    tabs=self._tab_infos(),
-                    dialog=dlg_tab.dialog,
-                    elements=self._last_state.elements,
-                    headings=self._last_state.headings,
-                    offscreen_count=self._last_state.offscreen_count,
-                )
-            tab = self._tabs.get(self._active_tab_id) or dlg_tab
-            return PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=dlg_tab.dialog)
-        return self._last_state
+        dlg = self._current_dialog()
+        if self._last_state is not None:
+            return replace(self._last_state, tabs=self._tab_infos(), dialog=dlg)
+        if dlg is not None:
+            tab = self._tabs.get(self._active_tab_id) or self._open_dialog_tab()
+            if tab is not None:
+                return PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=dlg)
+        return None
 
     def _bind_launch(self, launch: LaunchResult) -> None:
         self._launch = launch
@@ -279,6 +282,7 @@ class ChromeDriver:
             self._tabs[tab_id] = tab
             self._session_to_tab[session_id] = tab
             self._tab_order.append(tab_id)
+            self._focused_target_id = target_id
             if not self._active_tab_id:
                 self._active_tab_id = tab_id
 
@@ -306,37 +310,23 @@ class ChromeDriver:
         was_active = self._active_tab_id == tab.tab_id
         if was_active:
             self._active_tab_id = self._tab_order[-1] if self._tab_order else ""
+        if self._focused_target_id == tab.target_id:
+            self._focused_target_id = ""
         self._sync_dialog_event()
+        dlg = self._current_dialog()
         active = self._tabs.get(self._active_tab_id)
         if active is None:
             self._last_state = None
         elif was_active:
-            self._last_state = PageState(
-                url=active.url, title=active.title, tabs=self._tab_infos(), dialog=active.dialog
-            )
+            self._last_state = PageState(url=active.url, title=active.title, tabs=self._tab_infos(), dialog=dlg)
         elif self._last_state is not None:
-            self._last_state = PageState(
-                url=self._last_state.url,
-                title=self._last_state.title,
-                tabs=self._tab_infos(),
-                dialog=self._last_state.dialog,
-                elements=self._last_state.elements,
-                headings=self._last_state.headings,
-                offscreen_count=self._last_state.offscreen_count,
-                http_status=self._last_state.http_status,
-                observation_notes=self._last_state.observation_notes,
-            )
+            self._last_state = replace(self._last_state, tabs=self._tab_infos(), dialog=dlg)
 
     async def _on_target_info_changed(self, params: dict[str, Any], _sid: str | None) -> None:
         info = params.get("targetInfo") or {}
         target_id = str(info.get("targetId") or "")
-        for tab in self._tabs.values():
-            if tab.target_id == target_id:
-                if info.get("url"):
-                    tab.url = str(info["url"])
-                if "title" in info:
-                    tab.title = str(info.get("title") or "")
-                break
+        if (tab := next((t for t in self._tabs.values() if t.target_id == target_id), None)) is not None:
+            tab.apply_target_info(info)
 
     async def _on_fetch_paused(self, params: dict[str, Any], session_id: str | None) -> None:
         cdp = self._cdp
@@ -347,15 +337,12 @@ class ChromeDriver:
         )
 
     async def _on_response_received(self, params: dict[str, Any], session_id: str | None) -> None:
-        if not session_id or params.get("type") != "Document":
-            return
-        tab = self._session_to_tab.get(session_id)
-        frame_id = str(params.get("frameId") or "")
-        if tab is None or (frame_id and frame_id != tab.main_frame_id):
-            return
-        status = (params.get("response") or {}).get("status")
-        if isinstance(status, int) and not isinstance(status, bool):
-            tab.http_status = status
+        if (
+            session_id
+            and params.get("type") == "Document"
+            and (tab := self._session_to_tab.get(session_id)) is not None
+        ):
+            tab.apply_document_response(params)
 
     async def _on_dom_content(self, _params: dict[str, Any], session_id: str | None) -> None:
         if session_id and (tab := self._session_to_tab.get(session_id)) is not None:
@@ -363,15 +350,8 @@ class ChromeDriver:
 
     async def _on_frame_navigated(self, params: dict[str, Any], session_id: str | None) -> None:
         frame = params.get("frame") or {}
-        if frame.get("parentId") or not session_id:
-            return
-        if (tab := self._session_to_tab.get(session_id)) is not None:
-            if frame.get("id"):
-                tab.main_frame_id = str(frame["id"])
-            if frame.get("url"):
-                tab.url = str(frame["url"])
-            tab.doc_epoch += 1
-            tab.invalidate_context()
+        if not frame.get("parentId") and session_id and (tab := self._session_to_tab.get(session_id)) is not None:
+            tab.apply_main_frame_nav(frame)
             self._refs.prune_tab(tab.tab_id, keep_epoch=tab.doc_epoch)
 
     async def _on_same_doc_nav(self, params: dict[str, Any], session_id: str | None) -> None:
@@ -383,12 +363,15 @@ class ChromeDriver:
             tab.dialog = DialogInfo(kind=str(params.get("type") or "alert"), message=str(params.get("message") or ""))
             tab.dialog_event.set()
             self._any_dialog_event.set()
+            self._focused_target_id = tab.target_id
 
     async def _on_dialog_closed(self, _params: dict[str, Any], session_id: str | None) -> None:
         if session_id and (tab := self._session_to_tab.get(session_id)) is not None:
             tab.dialog = None
             tab.dialog_event.clear()
             self._sync_dialog_event()
+            if self._last_state is not None:
+                self._last_state = replace(self._last_state, dialog=self._current_dialog())
 
     async def _on_target_crashed(self, params: dict[str, Any], session_id: str | None) -> None:
         tab = self._session_to_tab.get(session_id) if session_id else None
@@ -396,10 +379,7 @@ class ChromeDriver:
             tab = next((t for t in self._tabs.values() if t.target_id == target_id), None)
         if tab is None:
             return
-        tab.crashed = True
-        tab.crash_reason = str(params.get("status") or "crashed")
-        tab.invalidate_context()
-        tab.dom_ready.set()
+        tab.mark_crashed(str(params.get("status") or "crashed"))
         logger.warning("Browser tab %s crashed (%s)", tab.tab_id, tab.crash_reason)
 
     # --- PipelineHost & shared helpers --------------------------------------------------------------------
@@ -444,8 +424,7 @@ class ChromeDriver:
         self._popup_opened = False
 
     def dialog_state(self, tab: TabState) -> PageState:
-        dlg = tab.dialog or (dlg_tab.dialog if (dlg_tab := self._open_dialog_tab()) is not None else None)
-        state = PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=dlg)
+        state = PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=self._current_dialog())
         self._last_state = state
         return state
 
@@ -461,21 +440,20 @@ class ChromeDriver:
         )
 
     async def call_runtime(self, tab: TabState, fn: str, *args: Any, timeout: float = 10.0) -> Any:
-        return await call_runtime(self.require_cdp(), tab, fn, *args, timeout=timeout)
+        return await call_runtime(
+            self.require_cdp(), tab, fn, *args, timeout=timeout, dialog_event=self._any_dialog_event
+        )
 
     async def call_on_ref(self, tab: TabState, ref: str, fn: str, *args: Any) -> Any:
-        return await call_on_ref(self.require_cdp(), tab, self._refs, ref, fn, *args)
+        return await call_on_ref(
+            self.require_cdp(), tab, self._refs, ref, fn, *args, dialog_event=self._any_dialog_event
+        )
 
     async def refresh_tab_meta(self, tab: TabState) -> None:
         with contextlib.suppress(BrowserError):
-            meta = await await_dialog_interruptible(
-                tab, self.call_runtime(tab, "pageMeta", timeout=3.0), dialog_event=self._any_dialog_event
-            )
+            meta = await self.call_runtime(tab, "pageMeta", timeout=3.0)
             if isinstance(meta, dict):
-                if meta.get("url"):
-                    tab.url = str(meta["url"])
-                if "title" in meta:
-                    tab.title = str(meta.get("title") or "")
+                tab.apply_target_info(meta)
 
     async def _capture_state_unlocked(self, tab: TabState) -> PageState:
         cdp = self.require_cdp()
@@ -489,12 +467,12 @@ class ChromeDriver:
             url=tab.url,
             title=tab.title,
             tabs=self._tab_infos(),
-            dialog=tab.dialog,
+            dialog=self._current_dialog(),
             http_status=tab.http_status,
         )
 
     async def capture_state(self, tab: TabState) -> PageState:
-        if self._open_dialog_tab() is not None:
+        if self.has_open_dialog():
             return self.dialog_state(tab)
         state = await await_dialog_interruptible(
             tab, self._capture_state_unlocked(tab), dialog_event=self._any_dialog_event
@@ -520,12 +498,20 @@ class ChromeDriver:
             wait_dom_event=wait_dom_event,
             is_closing=lambda: self._closing,
             sleep=self.sleep_interruptible,
+            dialog_event=self._any_dialog_event,
         )
 
     # --- BrowserDriver methods ----------------------------------------------------------------------------
 
     def _set_active_tab(self, tab_id: str) -> None:
         self._active_tab_id = tab_id
+        if (tab := self._tabs.get(tab_id)) is not None:
+            self._focused_target_id = tab.target_id
+
+    async def _ensure_active_focus(self, tab: TabState) -> None:
+        if self._focused_target_id != tab.target_id and not self.has_open_dialog():
+            await self.require_cdp().send("Target.activateTarget", {"targetId": tab.target_id}, timeout=5.0)
+            self._focused_target_id = tab.target_id
 
     async def goto(self, *, url: str = "", action: GotoAction = "goto") -> ActionOutcome:
         return await navigate_tab(
@@ -536,10 +522,13 @@ class ChromeDriver:
             allowed_origins=self._config.allowed_origins,
             settle=lambda t, wait_dom: self._settle_after_nav(t, wait_dom_event=wait_dom),
             capture=self.capture_state,
+            dialog_event=self._any_dialog_event,
         )
 
     async def act(self, steps: Sequence[NormalizedStep]) -> ActionOutcome:
-        return await execute_batch(self, self._require_active_tab(), steps)
+        tab = self._require_active_tab()
+        await self._ensure_active_focus(tab)
+        return await execute_batch(self, tab, steps)
 
     async def read(self, request: ReadRequest) -> ReadOutcome:
         tab = self._require_active_tab()
@@ -574,6 +563,8 @@ class ChromeDriver:
             settle=lambda t, wait_dom: self._settle_after_nav(t, wait_dom_event=wait_dom),
             capture=self.capture_state,
             sleep=self.sleep_interruptible,
+            ensure_focus=self._ensure_active_focus,
+            dialog_event=self._any_dialog_event,
         )
 
     async def dialog(self, *, accept: bool, prompt_text: str = "") -> ActionOutcome:
@@ -584,11 +575,15 @@ class ChromeDriver:
             prompt_text=prompt_text,
             on_cleared=self._sync_dialog_event,
             sleep=self.sleep_interruptible,
-            capture_active=lambda: self.capture_state(self._require_active_tab()),
+            require_active=self._require_active_tab,
+            has_open_dialog=self.has_open_dialog,
+            ensure_focus=self._ensure_active_focus,
+            capture=self.capture_state,
         )
 
     async def screenshot(self, *, ref: str = "", full_page: bool = False) -> ScreenshotOutcome:
         tab = self._require_active_tab()
+        await self._ensure_active_focus(tab)
         return await capture_screenshot(
             self.require_cdp(),
             tab.session_id,

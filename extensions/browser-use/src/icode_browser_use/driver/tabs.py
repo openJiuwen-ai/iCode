@@ -53,6 +53,34 @@ class TabState:
     def invalidate_context(self) -> None:
         self.isolated_context_id = None
 
+    def apply_target_info(self, info: dict[str, Any]) -> None:
+        if info.get("url"):
+            self.url = str(info["url"])
+        if "title" in info:
+            self.title = str(info.get("title") or "")
+
+    def apply_document_response(self, params: dict[str, Any]) -> None:
+        frame_id = str(params.get("frameId") or "")
+        if frame_id and frame_id != self.main_frame_id:
+            return
+        status = (params.get("response") or {}).get("status")
+        if isinstance(status, int) and not isinstance(status, bool):
+            self.http_status = status
+
+    def apply_main_frame_nav(self, frame: dict[str, Any]) -> None:
+        if frame.get("id"):
+            self.main_frame_id = str(frame["id"])
+        if frame.get("url"):
+            self.url = str(frame["url"])
+        self.doc_epoch += 1
+        self.invalidate_context()
+
+    def mark_crashed(self, reason: str) -> None:
+        self.crashed = True
+        self.crash_reason = reason or "crashed"
+        self.invalidate_context()
+        self.dom_ready.set()
+
 
 def _is_stale_context_error(exc: BrowserError) -> bool:
     msg = exc.message.lower()
@@ -192,26 +220,54 @@ async def await_dialog_interruptible(tab: TabState, coro: Any, *, dialog_event: 
                 await cmd_task
 
 
-async def call_runtime(cdp: CDPClient, tab: TabState, fn: str, *args: Any, timeout: float = 10.0) -> Any:
+async def call_runtime(
+    cdp: CDPClient,
+    tab: TabState,
+    fn: str,
+    *args: Any,
+    timeout: float = 10.0,
+    dialog_event: asyncio.Event | None = None,
+) -> Any:
     encoded = ", ".join(json.dumps(arg, ensure_ascii=False) for arg in args)
     return await await_dialog_interruptible(
-        tab, eval_isolated(cdp, tab, f"globalThis.__icodeBrowserV2.{fn}({encoded})", timeout=timeout)
+        tab,
+        eval_isolated(cdp, tab, f"globalThis.__icodeBrowserV2.{fn}({encoded})", timeout=timeout),
+        dialog_event=dialog_event,
     )
 
 
-async def call_on_ref(cdp: CDPClient, tab: TabState, refs: RefTable, ref: str, fn: str, *args: Any) -> Any:
+async def call_on_ref(
+    cdp: CDPClient,
+    tab: TabState,
+    refs: RefTable,
+    ref: str,
+    fn: str,
+    *args: Any,
+    dialog_event: asyncio.Event | None = None,
+) -> Any:
     """Resolve scoped *ref* into *tab*'s isolated world and invoke ``__icodeBrowserV2.<fn>(el, ...)``."""
+    ev = dialog_event if dialog_event is not None else tab.dialog_event
+    if tab.dialog is not None or ev.is_set():
+        return None
     backend_id = refs.resolve(ref, tab_id=tab.tab_id, doc_epoch=tab.doc_epoch)
-    ctx_id = await ensure_isolated_context(cdp, tab)
+    ctx_id = await await_dialog_interruptible(tab, ensure_isolated_context(cdp, tab), dialog_event=ev)
+    if ctx_id is None:
+        return None
     try:
-        resolved = await cdp.send(
-            "DOM.resolveNode",
-            {"backendNodeId": backend_id, "executionContextId": ctx_id},
-            session_id=tab.session_id,
-            timeout=5.0,
+        resolved = await await_dialog_interruptible(
+            tab,
+            cdp.send(
+                "DOM.resolveNode",
+                {"backendNodeId": backend_id, "executionContextId": ctx_id},
+                session_id=tab.session_id,
+                timeout=5.0,
+            ),
+            dialog_event=ev,
         )
     except BrowserError as exc:
         raise BrowserError("stale_ref", f"Element ref {ref!r} is stale; read the latest [VIEW].") from exc
+    if resolved is None:
+        return None
     obj_id = str((resolved.get("object") or {}).get("objectId") or "")
     if not obj_id:
         raise BrowserError("stale_ref", f"Element ref {ref!r} could not be resolved; read the latest [VIEW].")
@@ -234,6 +290,7 @@ async def call_on_ref(cdp: CDPClient, tab: TabState, refs: RefTable, ref: str, f
                 session_id=tab.session_id,
                 timeout=8.0,
             ),
+            dialog_event=ev,
         )
         if res is None:
             return None
@@ -241,7 +298,7 @@ async def call_on_ref(cdp: CDPClient, tab: TabState, refs: RefTable, ref: str, f
             raise BrowserError("stale_ref", f"Element ref {ref!r} failed evaluation; read the latest [VIEW].")
         return res.get("result", {}).get("value")
     finally:
-        if not cdp.closed:
+        if not cdp.closed and tab.dialog is None and not ev.is_set():
             cur = asyncio.current_task()
             if cur is not None and cur.cancelling() > 0:
                 release_task = asyncio.create_task(_release_object())
@@ -257,26 +314,28 @@ async def settle_after_nav(
     wait_dom_event: bool,
     is_closing: Callable[[], bool],
     sleep: Callable[[float], Awaitable[None]],
+    dialog_event: asyncio.Event | None = None,
 ) -> None:
     """Wait for DOM ready and quiet resource ticks after navigation, raising any captured nav error."""
-    if tab.dialog is not None:
+    ev = dialog_event if dialog_event is not None else tab.dialog_event
+    if tab.dialog is not None or ev.is_set():
         return
     if wait_dom_event:
         with contextlib.suppress(TimeoutError):
-            await await_dialog_interruptible(tab, asyncio.wait_for(tab.dom_ready.wait(), timeout=5.0))
-        if tab.dialog is not None:
+            await await_dialog_interruptible(tab, asyncio.wait_for(tab.dom_ready.wait(), timeout=5.0), dialog_event=ev)
+        if tab.dialog is not None or ev.is_set():
             return
     if nav_err := tab.consume_nav_error():
         raise BrowserError(nav_err[0], nav_err[1])
     deadline = time.monotonic() + (1.2 if wait_dom_event else 0.8)
     last_res = -1
     quiet_ticks = 0
-    while time.monotonic() < deadline and not is_closing() and tab.dialog is None:
+    while time.monotonic() < deadline and not is_closing() and tab.dialog is None and not ev.is_set():
         try:
-            probe = await await_dialog_interruptible(tab, call_runtime(cdp, tab, "navReadiness", timeout=2.0))
+            probe = await call_runtime(cdp, tab, "navReadiness", timeout=2.0, dialog_event=ev)
         except BrowserError:
             probe = None
-        if tab.dialog is not None:
+        if tab.dialog is not None or ev.is_set():
             return
         if isinstance(probe, dict) and probe.get("ready"):
             if not wait_dom_event:

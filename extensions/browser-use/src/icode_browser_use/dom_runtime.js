@@ -436,14 +436,26 @@
     return ("value" in node && node.value) || node.textContent || lbl ? "[REDACTED]" : "";
   }
 
-  function isHiddenByLayout(el) {
-    if (typeof el.checkVisibility === "function") {
-      try {
-        if (!el.checkVisibility({ contentVisibilityAuto: true })) return true;
-      } catch (_e) { /* ignore */ }
-    }
+  function isDisplayContents(el) {
     const style = computedStyleOf(el);
-    return Boolean(style && (style.display === "none" || style.contentVisibility === "hidden"));
+    return Boolean(style && style.display === "contents");
+  }
+
+  function isHiddenByLayout(el) {
+    const style = computedStyleOf(el);
+    if (style && (style.display === "none" || style.contentVisibility === "hidden")) return true;
+    if (style && style.display === "contents") {
+      // display: contents has no box (checkVisibility() is always false); hidden only via an ancestor.
+      for (let cur = el, p = el.parentElement || (el.parentNode && el.parentNode.host) || null; p; cur = p, p = p.parentElement || (p.parentNode && p.parentNode.host) || null) {
+        if ((p.tagName || "").toLowerCase() === "details" && !p.open && (cur.tagName || "").toLowerCase() !== "summary") return true;
+        if (!isDisplayContents(p)) return isHiddenByLayout(p);
+      }
+      return false;
+    }
+    if (typeof el.checkVisibility === "function") {
+      try { if (!el.checkVisibility({ contentVisibilityAuto: true })) return true; } catch (_e) { /* ignore */ }
+    }
+    return false;
   }
 
   function visibleText(node) {
@@ -474,7 +486,7 @@
       return sum ? collectSafeText(sum, exact, multiline) : "";
     }
     if (isInsideSensitiveControl(node)) return redactSensitive(node);
-    if (!exact && !hasSensitiveDescendant(node)) return visibleText(node);
+    if (!exact && !hasSensitiveDescendant(node) && !isDisplayContents(node)) return visibleText(node);
     let out = "";
     for (const child of node.childNodes || []) {
       const piece = collectSafeText(child, exact, multiline);
@@ -492,7 +504,7 @@
 
   function readSafeText(node, exact, multiline) {
     if (isInsideSensitiveControl(node)) return redactSensitive(node);
-    if (!hasSensitiveDescendant(node)) {
+    if (!hasSensitiveDescendant(node) && (exact || !isDisplayContents(node))) {
       if (exact) return String(node.textContent || "");
       const raw = visibleText(node);
       return multiline ? raw.replace(/\r\n/g, "\n").trim() : raw.replace(/\s+/g, " ").trim();
@@ -565,17 +577,11 @@
     const interactive = document.querySelector("a,button,input,select,textarea,[role='button'],[role='link'],canvas");
     const hasText = String((document.body && (document.body.innerText || document.body.textContent)) || "").trim().length > 0;
     let resources = 0;
-    try {
-      resources = performance.getEntriesByType("resource").length;
-    } catch (_e) {
-      resources = 0;
-    }
+    try { resources = performance.getEntriesByType("resource").length; } catch (_e) { resources = 0; }
     return { ready: Boolean(interactive || hasText), resources, url: window.location.href, title: document.title };
   }
 
-  function pageMeta() {
-    return { url: window.location.href, title: document.title };
-  }
+  function pageMeta() { return { url: window.location.href, title: document.title }; }
 
   globalThis.__icodeBrowserV2 = {
     inspectElement, inspectSelector, bindSelector, reinspectBound, releaseBound,
@@ -583,7 +589,7 @@
     readTextOn, readText, checkWaitOn, checkWait, queryDomOn, queryDom, navReadiness, pageMeta,
     _test: {
       isSameOrLabelFor, isSensitiveAutocomplete, isSensitiveInput,
-      isInsideSensitiveControl, readSafeText, valuesMatchInput, extractField,
+      isInsideSensitiveControl, isHiddenByLayout, readSafeText, valuesMatchInput, extractField,
     },
   };
 })();

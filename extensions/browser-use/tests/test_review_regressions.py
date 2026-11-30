@@ -168,6 +168,9 @@ class _RecordingHost:
     def dialog_state(self, tab: Any) -> PageState:
         return PageState(url=tab.url, dialog=tab.dialog)
 
+    def has_open_dialog(self) -> bool:
+        return self.tab.dialog is not None
+
     async def call_runtime(self, tab: Any, fn: str, *args: Any, timeout: float = 10.0) -> Any:
         self.calls.append(("runtime", fn, args))
         if fn in {"bindSelector", "inspectSelector", "reinspectBound"}:
