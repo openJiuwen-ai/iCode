@@ -37,10 +37,12 @@ from .tabs import (
     await_dialog_interruptible,
     call_on_ref,
     call_runtime,
+    cleanup_cdp_and_launch,
     enable_iframe_session,
     enable_page_session,
     install_navigation_fetch_guard,
     settle_after_nav,
+    signal_event_threadsafe,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,6 +69,7 @@ class ChromeDriver:
         self._closed = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._close_event = asyncio.Event()
+        self._any_dialog_event = asyncio.Event()
         self._start_task: asyncio.Task[Any] | None = None
         self._tracking_popups = False
         self._popup_opened = False
@@ -93,22 +96,38 @@ class ChromeDriver:
     def profile_dir(self) -> Path | None:
         return self._launch.profile_dir if self._launch is not None else None
 
+    def _open_dialog_tab(self) -> TabState | None:
+        active = self._tabs.get(self._active_tab_id)
+        if active is not None and active.dialog is not None:
+            return active
+        for tid in reversed(self._tab_order):
+            if (tab := self._tabs.get(tid)) is not None and tab.dialog is not None:
+                return tab
+        return None
+
+    def _sync_dialog_event(self) -> None:
+        if self._open_dialog_tab() is not None:
+            self._any_dialog_event.set()
+        else:
+            self._any_dialog_event.clear()
+
     def peek_state(self) -> PageState | None:
         if not self.is_open:
             return None
-        tab = self._tabs.get(self._active_tab_id)
-        if tab is not None and tab.dialog is not None:
+        dlg_tab = self._open_dialog_tab()
+        if dlg_tab is not None and dlg_tab.dialog is not None:
             if self._last_state is not None:
                 return PageState(
                     url=self._last_state.url,
                     title=self._last_state.title,
                     tabs=self._tab_infos(),
-                    dialog=tab.dialog,
+                    dialog=dlg_tab.dialog,
                     elements=self._last_state.elements,
                     headings=self._last_state.headings,
                     offscreen_count=self._last_state.offscreen_count,
                 )
-            return PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=tab.dialog)
+            tab = self._tabs.get(self._active_tab_id) or dlg_tab
+            return PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=dlg_tab.dialog)
         return self._last_state
 
     def _bind_launch(self, launch: LaunchResult) -> None:
@@ -194,39 +213,12 @@ class ChromeDriver:
 
     async def _cleanup_async(self) -> None:
         cdp, self._cdp = self._cdp, None
-        if cdp is not None and not cdp.closed:
-            with contextlib.suppress(Exception):
-                await cdp.send("Browser.close", timeout=1.5)
-                await cdp.aclose()
-        if (launch := self._launch) is None:
+        if await cleanup_cdp_and_launch(cdp, self._launch):
             self._closed = True
-            return
-        if not await launch.child.wait_for_exit(timeout=2.0):
-            await launch.child.terminate_tree(timeout=2.0)
-        if not launch.child.alive:
-            await asyncio.to_thread(cleanup_profile, launch.profile_dir)
-            self._closed = True
-
-    def _signal_close_event(self) -> None:
-        if self._close_event.is_set():
-            return
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            self._close_event.set()
-            return
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if running is loop:
-            self._close_event.set()
-        else:
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._close_event.set)
 
     def terminate_sync(self) -> None:
         self._closing = True
-        self._signal_close_event()
+        signal_event_threadsafe(self._loop, self._close_event)
         if (launch := self._launch) is None:
             self._closed = True
             return
@@ -314,6 +306,7 @@ class ChromeDriver:
         was_active = self._active_tab_id == tab.tab_id
         if was_active:
             self._active_tab_id = self._tab_order[-1] if self._tab_order else ""
+        self._sync_dialog_event()
         active = self._tabs.get(self._active_tab_id)
         if active is None:
             self._last_state = None
@@ -389,11 +382,13 @@ class ChromeDriver:
         if session_id and (tab := self._session_to_tab.get(session_id)) is not None:
             tab.dialog = DialogInfo(kind=str(params.get("type") or "alert"), message=str(params.get("message") or ""))
             tab.dialog_event.set()
+            self._any_dialog_event.set()
 
     async def _on_dialog_closed(self, _params: dict[str, Any], session_id: str | None) -> None:
         if session_id and (tab := self._session_to_tab.get(session_id)) is not None:
             tab.dialog = None
             tab.dialog_event.clear()
+            self._sync_dialog_event()
 
     async def _on_target_crashed(self, params: dict[str, Any], session_id: str | None) -> None:
         tab = self._session_to_tab.get(session_id) if session_id else None
@@ -449,17 +444,20 @@ class ChromeDriver:
         self._popup_opened = False
 
     def dialog_state(self, tab: TabState) -> PageState:
-        state = PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=tab.dialog)
+        dlg = tab.dialog or (dlg_tab.dialog if (dlg_tab := self._open_dialog_tab()) is not None else None)
+        state = PageState(url=tab.url, title=tab.title, tabs=self._tab_infos(), dialog=dlg)
         self._last_state = state
         return state
 
     async def send_dialog_interruptible(
         self, tab: TabState, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0
     ) -> dict[str, Any] | None:
-        """Race a CDP input command against ``Page.javascriptDialogOpening`` so JS dialogs never stall."""
+        """Race a CDP input command against any open JS dialog (including same-renderer popups)."""
         cdp = self.require_cdp()
         return await await_dialog_interruptible(
-            tab, cdp.send(method, params, session_id=tab.session_id, timeout=timeout)
+            tab,
+            cdp.send(method, params, session_id=tab.session_id, timeout=timeout),
+            dialog_event=self._any_dialog_event,
         )
 
     async def call_runtime(self, tab: TabState, fn: str, *args: Any, timeout: float = 10.0) -> Any:
@@ -470,19 +468,19 @@ class ChromeDriver:
 
     async def refresh_tab_meta(self, tab: TabState) -> None:
         with contextlib.suppress(BrowserError):
-            meta = await self.call_runtime(tab, "pageMeta", timeout=3.0)
+            meta = await await_dialog_interruptible(
+                tab, self.call_runtime(tab, "pageMeta", timeout=3.0), dialog_event=self._any_dialog_event
+            )
             if isinstance(meta, dict):
                 if meta.get("url"):
                     tab.url = str(meta["url"])
                 if "title" in meta:
                     tab.title = str(meta.get("title") or "")
 
-    async def capture_state(self, tab: TabState) -> PageState:
-        if tab.dialog is not None:
-            return self.dialog_state(tab)
+    async def _capture_state_unlocked(self, tab: TabState) -> PageState:
         cdp = self.require_cdp()
         await self.refresh_tab_meta(tab)
-        state = await capture_page_state(
+        return await capture_page_state(
             cdp,
             tab.session_id,
             self._refs,
@@ -494,6 +492,15 @@ class ChromeDriver:
             dialog=tab.dialog,
             http_status=tab.http_status,
         )
+
+    async def capture_state(self, tab: TabState) -> PageState:
+        if self._open_dialog_tab() is not None:
+            return self.dialog_state(tab)
+        state = await await_dialog_interruptible(
+            tab, self._capture_state_unlocked(tab), dialog_event=self._any_dialog_event
+        )
+        if state is None:
+            return self.dialog_state(tab)
         self._last_state = state
         return state
 
@@ -572,11 +579,12 @@ class ChromeDriver:
     async def dialog(self, *, accept: bool, prompt_text: str = "") -> ActionOutcome:
         return await handle_dialog(
             self.require_cdp(),
-            self._require_active_tab(),
+            self._open_dialog_tab(),
             accept=accept,
             prompt_text=prompt_text,
+            on_cleared=self._sync_dialog_event,
             sleep=self.sleep_interruptible,
-            capture=self.capture_state,
+            capture_active=lambda: self.capture_state(self._require_active_tab()),
         )
 
     async def screenshot(self, *, ref: str = "", full_page: bool = False) -> ScreenshotOutcome:

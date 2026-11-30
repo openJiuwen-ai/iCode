@@ -205,17 +205,37 @@ def _ax_descendants(by_id: dict[str, dict[str, Any]], node: dict[str, Any]) -> I
             pending.extend(reversed(child.get("childIds") or ()))
 
 
-def _status_text(by_id: dict[str, dict[str, Any]], node: dict[str, Any]) -> str:
+def _status_text(
+    by_id: dict[str, dict[str, Any]],
+    node: dict[str, Any],
+    *,
+    tags: dict[int, str] | None = None,
+    password_ids: set[int] | None = None,
+) -> str:
+    """Collect status/alert summary text without descending into editable or sensitive form controls."""
     parts: list[str] = []
     length = 0
-    for child in itertools.islice(_ax_descendants(by_id, node), 48):
-        if child.get("ignored") or _ax_str(child.get("role")).lower() != "statictext":
+    seen = 0
+    pending = list(reversed(node.get("childIds") or ()))
+    while pending and seen < 48:
+        child = by_id.get(str(pending.pop()))
+        if child is None:
             continue
-        if text := _ax_str(child.get("name")).strip():
+        seen += 1
+        role = _ax_str(child.get("role")).lower()
+        bid = child.get("backendDOMNodeId")
+        if role in _SENSITIVE_VALUE_ROLES or role == "option":
+            continue
+        if isinstance(bid, int) and (
+            (password_ids and bid in password_ids) or (tags and tags.get(bid) in {"input", "textarea", "select"})
+        ):
+            continue
+        if not child.get("ignored") and role == "statictext" and (text := _ax_str(child.get("name")).strip()):
             parts.append(text[: 120 - length])
             length += len(text) + 1
             if length >= 120:
                 break
+        pending.extend(reversed(child.get("childIds") or ()))
     return " ".join(parts)
 
 

@@ -3,12 +3,15 @@
 (() => {
   if (globalThis.__icodeBrowserV2) return;
 
+  function computedStyleOf(el) {
+    const win = el && el.ownerDocument && el.ownerDocument.defaultView;
+    return win && typeof win.getComputedStyle === "function" ? win.getComputedStyle(el) : null;
+  }
+
   function isVisible(el) {
     if (!el || el.nodeType !== 1) return false;
-    const style = el.ownerDocument.defaultView.getComputedStyle(el);
-    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-      return false;
-    }
+    const style = computedStyleOf(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 || rect.height > 0;
   }
@@ -25,14 +28,11 @@
   }
 
   function isSensitiveAutocomplete(raw) {
-    const tokens = String(raw || "").trim().toLowerCase().split(/\s+/);
-    for (const tok of tokens) {
-      if (!tok) continue;
-      if (tok === "one-time-code" || tok.startsWith("cc-") || tok.includes("password")) {
-        return true;
-      }
-    }
-    return false;
+    return String(raw || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .some((tok) => tok === "one-time-code" || tok.startsWith("cc-") || tok.includes("password"));
   }
 
   function isSensitiveInput(el) {
@@ -51,32 +51,17 @@
     const queue = [startRoot || document];
     let capped = false;
     while (queue.length > 0) {
-      if (roots.length >= 256) {
-        capped = true;
-        break;
-      }
+      if (roots.length >= 256) { capped = true; break; }
       const root = queue.shift();
       if (!root || seen.has(root)) continue;
       seen.add(root);
       roots.push(root);
       let all;
-      try {
-        all = root.querySelectorAll("*");
-      } catch (_e) {
-        continue;
-      }
+      try { all = root.querySelectorAll("*"); } catch (_e) { continue; }
       for (const el of all) {
-        if (el.shadowRoot && !seen.has(el.shadowRoot)) {
-          queue.push(el.shadowRoot);
-        }
+        if (el.shadowRoot && !seen.has(el.shadowRoot)) queue.push(el.shadowRoot);
         if (el.tagName === "IFRAME") {
-          try {
-            if (el.contentDocument && !seen.has(el.contentDocument)) {
-              queue.push(el.contentDocument);
-            }
-          } catch (_e) {
-            // Cross-origin iframe: skip safely.
-          }
+          try { if (el.contentDocument && !seen.has(el.contentDocument)) queue.push(el.contentDocument); } catch (_e) { /* cross-origin */ }
         }
       }
     }
@@ -443,7 +428,8 @@
   function isSensitiveControlOrOption(el) {
     if (!el || el.nodeType !== 1) return false;
     if (isSensitiveInput(el)) return true;
-    if ((el.tagName || "").toLowerCase() === "option") {
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "option" || tag === "optgroup") {
       try {
         return isSensitiveInput(el.closest("select"));
       } catch (_e) {
@@ -457,22 +443,27 @@
 
   function hasSensitiveDescendant(node) {
     if (!node || node.nodeType !== 1 || typeof node.querySelectorAll !== "function") return false;
-    const candidates = node.querySelectorAll(SENSITIVE_SELECTOR);
-    for (const c of candidates) {
+    for (const c of node.querySelectorAll(SENSITIVE_SELECTOR)) {
       if (isSensitiveInput(c)) return true;
     }
     return false;
   }
 
   function redactSensitive(node) {
-    return ("value" in node && node.value) || node.textContent ? "[REDACTED]" : "";
+    const lbl = typeof node.getAttribute === "function" ? node.getAttribute("label") : "";
+    return ("value" in node && node.value) || node.textContent || lbl ? "[REDACTED]" : "";
   }
 
-  const BLOCK_TAGS = new Set([
-    "address", "article", "aside", "blockquote", "dd", "div", "dl", "dt", "fieldset", "figcaption",
-    "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main",
-    "nav", "ol", "p", "pre", "section", "table", "tr", "ul",
-  ]);
+  function visibleText(node) {
+    const style = computedStyleOf(node);
+    if (style && style.display === "none") return "";
+    if ((node.tagName || "").toLowerCase() === "textarea") return String(node.value || "");
+    return "innerText" in node ? String(node.innerText || "") : String(node.textContent || "");
+  }
+
+  const BLOCK_TAGS = new Set(
+    "address article aside blockquote dd div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section table tr ul".split(" "),
+  );
 
   function collectSafeText(node, exact, multiline) {
     if (!node) return "";
@@ -482,9 +473,13 @@
     const tag = (node.tagName || "").toLowerCase();
     if (!exact && tag === "br") return "\n";
     if (!exact && (tag === "script" || tag === "style" || tag === "noscript" || tag === "template")) return "";
-    if (!exact && !hasSensitiveDescendant(node)) return String(node.innerText || node.textContent || "");
+    const style = exact ? null : computedStyleOf(node);
+    if (style && style.display === "none") return "";
+    if (!exact && !hasSensitiveDescendant(node)) return visibleText(node);
+    const hiddenOwnText = Boolean(style && style.visibility === "hidden");
     let out = "";
     for (const child of node.childNodes || []) {
+      if (hiddenOwnText && child.nodeType === 3) continue;
       const piece = collectSafeText(child, exact, multiline);
       if (!piece) continue;
       if (exact) {
@@ -502,7 +497,7 @@
     if (isSensitiveControlOrOption(node)) return redactSensitive(node);
     if (!hasSensitiveDescendant(node)) {
       if (exact) return String(node.textContent || "");
-      const raw = String(node.innerText || node.textContent || "");
+      const raw = visibleText(node);
       return multiline ? raw.replace(/\r\n/g, "\n").trim() : raw.replace(/\s+/g, " ").trim();
     }
     const text = collectSafeText(node, exact, multiline);
@@ -524,6 +519,7 @@
         if (attr === "checked" && "checked" in node) return Boolean(node.checked);
         if (attr === "disabled") return isEffectivelyDisabled(node);
         const raw = node.getAttribute(attr);
+        if (attr === "label" && isSensitiveControlOrOption(node)) return raw ? "[REDACTED]" : "";
         return raw === null ? "" : raw;
       }
       return readSafeText(node, false);

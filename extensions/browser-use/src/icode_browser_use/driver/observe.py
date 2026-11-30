@@ -171,7 +171,7 @@ async def capture_page_state(
                 (w > 0 or h > 0)
                 and y + h >= scroll_y
                 and y <= scroll_y + viewport_h
-                and (message := _status_text(ax_by_id, node))
+                and (message := _status_text(ax_by_id, node, tags=tags, password_ids=password_ids))
             ):
                 statuses.append((backend_id, role, message, "", (), "", ""))
             continue

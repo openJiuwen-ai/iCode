@@ -20,6 +20,7 @@ from icode_browser_use import adapter
 from icode_browser_use import runtime as runtime_mod
 from icode_browser_use.cdp import discover_chrome
 from icode_browser_use.driver.observe import RefTable, capture_page_state
+from icode_browser_use.driver.observe_ax import _status_text
 from icode_browser_use.policy import BrowserConfig
 from icode_browser_use.protocol import TabInfo
 
@@ -228,13 +229,12 @@ async def test_review2_real_chrome_new_tab_immediate_alert_and_fast_403(tmp_path
         forbidden_out = await adapter.browser_tabs(ctx, action="new", url=f"{origin}/forbidden")
         assert "HTTP 403 Forbidden" in forbidden_out
 
-        # 3. Page-triggered target="_blank" popup with immediate alert() captures dialog via pipelined attach.
+        # 3. Page-triggered target="_blank" popup with immediate alert() surfaces dialog immediately and dismisses cleanly.
         await adapter.browser_tabs(ctx, action="switch", tab_id="t1")
-        await adapter.browser_act(ctx, [{"op": "click", "selector": "#pop"}])
         t1 = time.monotonic()
-        popup_out = await adapter.browser_tabs(ctx, action="switch", tab_id="t4")
+        popup_click = await adapter.browser_act(ctx, [{"op": "click", "selector": "#pop"}])
         assert time.monotonic() - t1 < 6.0
-        assert 'dialog=alert:"instant-dialog"' in popup_out
+        assert 'dialog=alert:"instant-dialog"' in popup_click
         after_popup_dialog = await adapter.browser_dialog(ctx, accept=True)
         assert "dialog=none" in after_popup_dialog
     finally:
@@ -337,6 +337,123 @@ async def test_review3_and_4_real_chrome_read_redaction_and_slotted_shadow_butto
         # Genuine overlay covering a slotted button must still be reported as occluded.
         blocked_out = await adapter.browser_act(ctx, [{"op": "click", "ref": blocked_match.group(1)}])
         assert "[occluded]" in blocked_out
+    finally:
+        adapter.reset_runtime_for_testing()
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)
+
+
+def test_followup2_status_text_skips_editable_and_sensitive_descendants() -> None:
+    """Follow-up #2: AX _status_text never pulls text out of textbox/textarea/select controls even without snapshot tags."""
+    by_id: dict[str, dict[str, Any]] = {
+        "st": {"nodeId": "st", "role": {"value": "status"}, "childIds": ["txt1", "ta"]},
+        "txt1": {"nodeId": "txt1", "role": {"value": "StaticText"}, "name": {"value": "Verification sent"}},
+        "ta": {"nodeId": "ta", "role": {"value": "textbox"}, "backendDOMNodeId": 42, "childIds": ["ta_txt"]},
+        "ta_txt": {"nodeId": "ta_txt", "role": {"value": "StaticText"}, "name": {"value": "SECRET-OTP-888"}},
+    }
+    summary = _status_text(by_id, by_id["st"])
+    assert "Verification sent" in summary
+    assert "SECRET-OTP-888" not in summary
+
+
+@pytest.mark.skipif(discover_chrome() is None, reason="No local Chrome/Chromium/Edge installed")
+async def test_followup_real_chrome_hidden_text_optgroup_status_and_window_open_alert(tmp_path: Path) -> None:
+    """Follow-up #1/#2/#3: Hidden text/JS/CSS stay hidden on password pages; optgroup & status textarea redact; window.open() alert returns fast."""
+    main_html = """<!doctype html>
+<html><body>
+  <h1>Visible Heading</h1>
+  <input id="pwd" type="password" value="SECRET-PWD-555">
+  <div style="display:none">
+    HIDDEN-DIV-TEXT
+    <script>const hiddenJsMarker = "SECRET_JS_CODE";</script>
+    <style>.hidden-css-marker { color: red; }</style>
+  </div>
+  <div style="visibility:hidden">VISIBILITY-HIDDEN-TEXT</div>
+  <div style="display:none">
+    HIDDEN-SENSITIVE-WRAP
+    <textarea autocomplete="one-time-code">HIDDEN-OTP-999</textarea>
+  </div>
+  <select id="cc-year" autocomplete="billing cc-exp-year">
+    <optgroup id="cc-og" label="SECRET-OPTGROUP-LABEL">
+      <option value="2029" selected>2029-SECRET-OPT</option>
+    </optgroup>
+  </select>
+  <div role="status" style="display:block; padding:4px;">
+    <span>Status Ready</span>
+    <textarea autocomplete="section-otp one-time-code">STATUS-SECRET-TEXTAREA-777</textarea>
+  </div>
+  <button id="open-popup-btn" onclick="window.open('/popup-alert')">Open Popup Alert</button>
+</body></html>"""
+
+    def _route(req: http.server.BaseHTTPRequestHandler) -> None:
+        if req.path == "/popup-alert":
+            _send_html(
+                req,
+                "<!doctype html><html><head><title>WinOpenAlert</title></head>"
+                "<body><script>alert('win-open-boom');</script><p>PopupDone</p></body></html>",
+            )
+        else:
+            _send_html(req, main_html)
+
+    srv, th, port = _start_http_server(_route)
+    origin = f"http://127.0.0.1:{port}"
+    adapter.reset_runtime_for_testing()
+    runtime_mod.registry.configure(
+        config=BrowserConfig(headless=True, allowed_origins=frozenset({origin}), session_idle_seconds=0.0)
+    )
+    ctx = _ctx(tmp_path, "followup-review")
+    try:
+        view = await adapter.browser_goto(ctx, url=f"{origin}/")
+
+        # Follow-up #2 (AX status): status region preserves public text and excludes sensitive textarea text.
+        assert "Status Ready" in view
+        assert "STATUS-SECRET-TEXTAREA-777" not in view
+
+        # Follow-up #1: browser_read(text) on page with password box must NOT leak hidden text, JS, or CSS.
+        page_text = await adapter.browser_read(ctx, mode="text")
+        assert "Visible Heading" in page_text and "Status Ready" in page_text
+        for forbidden in (
+            "HIDDEN-DIV-TEXT",
+            "hiddenJsMarker",
+            "SECRET_JS_CODE",
+            "hidden-css-marker",
+            "VISIBILITY-HIDDEN-TEXT",
+            "HIDDEN-SENSITIVE-WRAP",
+            "HIDDEN-OTP-999",
+            "SECRET-PWD-555",
+            "SECRET-OPTGROUP-LABEL",
+            "2029-SECRET-OPT",
+            "STATUS-SECRET-TEXTAREA-777",
+        ):
+            assert forbidden not in page_text, f"Leaked {forbidden!r} into browser_read(text):\n{page_text}"
+
+        # Follow-up #2 (optgroup): reading and querying sensitive <optgroup> directly must redact label and option text.
+        og_read = await adapter.browser_read(ctx, mode="text", selector="#cc-og")
+        assert "SECRET-OPTGROUP-LABEL" not in og_read and "2029-SECRET-OPT" not in og_read
+        assert "[REDACTED]" in og_read
+
+        og_query_default = await adapter.browser_query(ctx, selector="#cc-og", visible_only=False)
+        assert "SECRET-OPTGROUP-LABEL" not in og_query_default and "2029-SECRET-OPT" not in og_query_default
+        assert "[REDACTED]" in og_query_default
+
+        og_query_exact = await adapter.browser_query(
+            ctx, selector="#cc-og", fields={"txt": "@exact"}, visible_only=False
+        )
+        assert "SECRET-OPTGROUP-LABEL" not in og_query_exact and "2029-SECRET-OPT" not in og_query_exact
+        assert "[REDACTED]" in og_query_exact
+
+        # Follow-up #3: window.open() popup executing alert() immediately must NOT stall ~25s or report dialog=none.
+        t0 = time.monotonic()
+        click_out = await adapter.browser_act(ctx, [{"op": "click", "selector": "#open-popup-btn"}])
+        elapsed = time.monotonic() - t0
+        assert elapsed < 6.0, f"window.open() immediate alert stalled click for {elapsed:.2f}s"
+        assert 'dialog=alert:"win-open-boom"' in click_out, f"Expected popup dialog in output:\n{click_out}"
+        assert "dialog=none" not in click_out
+
+        # Dismissing via browser_dialog unfreezes the shared renderer and restores normal [VIEW].
+        dismissed = await adapter.browser_dialog(ctx, accept=True)
+        assert "dialog=none" in dismissed and "Open Popup Alert" in dismissed
     finally:
         adapter.reset_runtime_for_testing()
         srv.shutdown()

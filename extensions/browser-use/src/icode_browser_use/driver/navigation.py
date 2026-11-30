@@ -140,21 +140,23 @@ async def manage_tabs(
 
 async def handle_dialog(
     cdp: CDPClient,
-    tab: TabState,
+    dialog_tab: TabState | None,
     *,
     accept: bool,
     prompt_text: str,
+    on_cleared: Callable[[], None],
     sleep: Callable[[float], Awaitable[None]],
-    capture: Callable[[TabState], Awaitable[PageState]],
+    capture_active: Callable[[], Awaitable[PageState]],
 ) -> ActionOutcome:
-    """Accept or dismiss the active JavaScript dialog on *tab*."""
-    if tab.dialog is None:
+    """Accept or dismiss the active JavaScript dialog on *dialog_tab*, then snapshot the active tab."""
+    if dialog_tab is None or dialog_tab.dialog is None:
         raise BrowserError("not_found", "No JavaScript dialog is currently open.")
     params: dict[str, Any] = {"accept": accept}
     if prompt_text:
         params["promptText"] = prompt_text
-    await cdp.send("Page.handleJavaScriptDialog", params, session_id=tab.session_id, timeout=5.0)
-    tab.dialog = None
-    tab.dialog_event.clear()
+    await cdp.send("Page.handleJavaScriptDialog", params, session_id=dialog_tab.session_id, timeout=5.0)
+    dialog_tab.dialog = None
+    dialog_tab.dialog_event.clear()
+    on_cleared()
     await sleep(0.08)
-    return ActionOutcome(state=await capture(tab))
+    return ActionOutcome(state=await capture_active())

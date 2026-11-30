@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..cdp import CDPClient
+from ..cdp import CDPClient, LaunchResult, cleanup_profile
 from ..protocol import BrowserError, DialogInfo, ErrorCode
 from .observe import RefTable
 
@@ -131,15 +131,50 @@ def _consume_exception(task: asyncio.Future[Any]) -> None:
         task.exception()
 
 
-async def await_dialog_interruptible(tab: TabState, coro: Any) -> Any:
-    """Race *coro* against ``tab.dialog_event`` and settle *coro* on dialog or cancellation."""
-    if tab.dialog is not None:
+def signal_event_threadsafe(loop: asyncio.AbstractEventLoop | None, event: asyncio.Event) -> None:
+    """Set *event* safely from either its owning event-loop thread or a worker thread."""
+    if event.is_set():
+        return
+    if loop is None or loop.is_closed():
+        event.set()
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        event.set()
+    else:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(event.set)
+
+
+async def cleanup_cdp_and_launch(cdp: CDPClient | None, launch: LaunchResult | None) -> bool:
+    """Gracefully close CDP, wait/kill the browser process tree, and delete its temp profile. Returns True if exited."""
+    if cdp is not None and not cdp.closed:
+        with contextlib.suppress(Exception):
+            await cdp.send("Browser.close", timeout=1.5)
+            await cdp.aclose()
+    if launch is None:
+        return True
+    if not await launch.child.wait_for_exit(timeout=2.0):
+        await launch.child.terminate_tree(timeout=2.0)
+    if not launch.child.alive:
+        await asyncio.to_thread(cleanup_profile, launch.profile_dir)
+        return True
+    return False
+
+
+async def await_dialog_interruptible(tab: TabState, coro: Any, *, dialog_event: asyncio.Event | None = None) -> Any:
+    """Race *coro* against *dialog_event* (or ``tab.dialog_event``) and settle *coro* on dialog or cancel."""
+    ev = dialog_event if dialog_event is not None else tab.dialog_event
+    if tab.dialog is not None or ev.is_set():
         with contextlib.suppress(BaseException):
             coro.close()
         return None
     cmd_task: asyncio.Task[Any] = asyncio.create_task(coro)
     cmd_task.add_done_callback(_consume_exception)
-    dlg_task = asyncio.create_task(tab.dialog_event.wait())
+    dlg_task = asyncio.create_task(ev.wait())
     try:
         done, _ = await asyncio.wait({cmd_task, dlg_task}, return_when=asyncio.FIRST_COMPLETED)
         if cmd_task in done:
