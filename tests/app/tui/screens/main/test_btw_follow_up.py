@@ -362,3 +362,34 @@ async def test_a_refused_follow_up_returns_its_text_and_says_unavailable(tmp_pat
         assert error.display
         assert "unavailable" in str(error.content)
         assert not panel.running
+
+
+async def test_the_composer_matches_the_main_input_bars_shell(tmp_path: Any) -> None:
+    """One bordered box holds the input and its button, the button carries the accent fill,
+    and focusing the composer never changes its height."""
+    from textual.containers import Horizontal
+
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "First answer.", "t-1")
+        await panel.show_thread("open", (first,), "t-1")
+        await _settle(app, pilot)
+
+        box = panel.query_one("#btw-input-box", Horizontal)
+        composer = _composer(panel)
+        button = panel.query_one("#btw-follow-up-send", object)
+        # One border around both the text area and the button.
+        assert box.styles.border
+        assert box.region.contains_region(composer.region)
+        assert box.region.contains_region(button.region)
+        # The action button carries the accent fill, not the card's glyph-button transparency.
+        assert button.styles.background is not None
+        assert button.styles.background != "transparent"
+
+        height = box.region.height
+        composer.focus()
+        await _settle(app, pilot)
+        # Focusing must not grow the box: the composer's focus border stays suppressed.
+        assert box.region.height == height
+        assert not composer.styles.border

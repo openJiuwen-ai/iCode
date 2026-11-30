@@ -249,8 +249,9 @@ class BtwFollowUpInput(EnhancedTextArea):
         await super()._on_key(event)
 
 
-class BtwInputRow(Horizontal):
-    """One follow-up composer under the card's thread: a text area, its action button, the queue note."""
+class BtwInputRow(Vertical):
+    """One follow-up composer under the card's thread: a bordered input box like the main
+    input bar's, with its action button inside the same border and the queue note below."""
 
     class Submitted(Message):
         """Enter (or the idle button) submitted the composer's text."""
@@ -266,8 +267,9 @@ class BtwInputRow(Horizontal):
         self._queued = False
 
     def compose(self) -> ComposeResult:
-        yield BtwFollowUpInput(id="btw-follow-up-input")
-        yield BtwButton("Ask", id="btw-follow-up-send", classes="btw-action", compact=True)
+        with Horizontal(id="btw-input-box"):
+            yield BtwFollowUpInput(id="btw-follow-up-input")
+            yield BtwButton("Ask", id="btw-follow-up-send", compact=True)
         yield Static("", id="btw-queued", markup=False)
 
     def on_mount(self) -> None:
@@ -279,6 +281,7 @@ class BtwInputRow(Horizontal):
         localizer = widget_localizer(self)
         button = self.query_one("#btw-follow-up-send", BtwButton)
         button.label = render_str(localizer, (_STOP if self._sending else _SEND_FOLLOW_UP).bind())
+        button.set_class(self._sending, "-stop")
 
     @property
     def draft(self) -> str:
@@ -367,15 +370,36 @@ class BtwPanel(Vertical):
     BtwPanel BtwQuestion, BtwPanel BtwQuestion:ansi { margin: 0 0 1 0; background: transparent; }
     BtwPanel BtwThinking { margin: 1 0 0 1; }
     BtwPanel #btw-error { height: auto; margin: 1 0 0 0; padding: 0 1; }
-    /* The follow-up composer under the thread: one quiet row that grows with the draft. */
-    BtwPanel #btw-input-row { height: auto; margin: 1 0 0 0; padding: 0 1; }
-    BtwPanel BtwFollowUpInput {
-        height: auto; min-height: 1; max-height: 6; border: none;
-        background: $foreground 5%; padding: 0 1;
+    /* The follow-up composer under the thread: one bordered input box like the main bar's,
+       its action button inside the same border, the queue note below it. */
+    BtwPanel #btw-input-row { height: auto; margin: 1 0 0 0; }
+    BtwPanel #btw-input-box {
+        height: auto; max-height: 9;
+        border: round $tui-border-accent $border-opacity;
     }
-    BtwPanel BtwFollowUpInput:focus { background: $foreground 10%; }
-    BtwPanel #btw-follow-up-send { width: auto; min-width: 6; }
-    BtwPanel #btw-queued { height: 1; margin: 0; padding: 0; color: $text-muted; }
+    BtwPanel #btw-input-box > BtwFollowUpInput,
+    BtwPanel #btw-input-box > BtwFollowUpInput:focus {
+        width: 1fr; min-width: 4;
+        height: auto; max-height: 6;
+        border: none;
+        background: $foreground 4%;
+        padding: 0 0 0 1;
+        scrollbar-background: $foreground 12%;
+        scrollbar-background-hover: $foreground 16%;
+        scrollbar-background-active: $foreground 20%;
+    }
+    BtwPanel #btw-input-box > #btw-follow-up-send {
+        width: auto; height: 1;
+        border: none; padding: 0 1;
+        background: $accent; color: $button-color-foreground;
+    }
+    BtwPanel #btw-input-box > #btw-follow-up-send:hover,
+    BtwPanel #btw-input-box > #btw-follow-up-send:focus {
+        background: $foreground; color: $background;
+    }
+    BtwPanel #btw-input-box > #btw-follow-up-send.-stop { background: $error; }
+    BtwPanel #btw-input-box > #btw-follow-up-send:disabled { background: $foreground 25%; color: $text-muted; }
+    BtwPanel #btw-queued { height: 1; margin: 0; padding: 0 1; color: $text-muted; }
     """
 
     class Closed(Message):
