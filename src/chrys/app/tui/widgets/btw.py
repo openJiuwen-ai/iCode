@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, ClassVar
 from rich.text import Text
 from textual import events, on
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.scalar import Scalar
 from textual.message import Message
 from textual.widgets import Button, Static
 
@@ -270,7 +271,7 @@ class BtwInputRow(Vertical):
         with Horizontal(id="btw-input-box"):
             yield BtwFollowUpInput(id="btw-follow-up-input")
             with Horizontal(id="btw-follow-up-group"):
-                yield BtwButton("Ask", id="btw-follow-up-send", compact=True)
+                yield BtwButton("Ask", id="btw-follow-up-send")
         yield Static("", id="btw-queued", markup=False)
 
     def on_mount(self) -> None:
@@ -281,8 +282,14 @@ class BtwInputRow(Vertical):
     def _refresh_button(self) -> None:
         localizer = widget_localizer(self)
         button = self.query_one("#btw-follow-up-send", BtwButton)
-        button.label = render_str(localizer, (_STOP if self._sending else _SEND_FOLLOW_UP).bind())
+        label = render_str(localizer, (_STOP if self._sending else _SEND_FOLLOW_UP).bind())
+        button.label = label
         button.set_class(self._sending, "-stop")
+        # A label swap does not re-measure an auto width, and a tight width clips the
+        # paint: the main bar sizes its buttons explicitly at the label's cells plus four
+        # (its own padding plus the render's slack), one rule per swap.
+        if button.styles.set_rule("width", Scalar.from_number(Text(label).cell_len + 4)):
+            button.refresh(layout=True)
 
     @property
     def draft(self) -> str:

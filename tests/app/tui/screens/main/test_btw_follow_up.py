@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from rich.text import Text
 from textual.widgets import Static
 
 from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPanel
@@ -392,6 +393,17 @@ async def test_the_composer_matches_the_main_input_bars_shell(tmp_path: Any) -> 
 
         # The box wears the app's inner-box border, distinct from the card's accent frame.
         assert box.styles.border[1][1] != panel.styles.border[1][1]
+        # The idle label paints whole: its width carries the render slack the main bar's
+        # own formula gives it (cells plus four), not a tight fit that clips the paint.
+        assert str(button.label) in app.screen._compositor.render_strips()[button.region.y].text
+        assert button.region.width == Text(str(button.label)).cell_len + 4
+        panel.set_composer_sending(True)
+        await _settle(app, pilot)
+        # So does the swapped, wider label of the running state.
+        assert str(button.label) in app.screen._compositor.render_strips()[button.region.y].text
+        assert button.region.width == Text(str(button.label)).cell_len + 4
+        panel.set_composer_sending(False)
+        await _settle(app, pilot)
         # The button keeps a one-cell gap from the text area and from the box's right border.
         assert button.region.x == composer.region.right + 1
         assert button.region.right == box.content_region.right - 1
