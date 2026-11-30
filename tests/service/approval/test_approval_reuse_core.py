@@ -455,6 +455,45 @@ def test_grant_migration_uses_the_store_write_lock_and_respects_permissions(serv
     assert store.path.read_text(encoding="utf-8") == expected
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+def test_clear_repairs_a_store_the_preflight_calls_repairable(service):
+    """A 0400 store is replaceable: `rename(2)` needs the parent, so `clear` must work."""
+    assert service.remember(command(), "EXACT_WORKSPACE")
+    store = service.store
+    assert store.load()
+    store.path.chmod(0o400)
+    try:
+        # The preflight and the repair must agree: reporting "read-only" here would
+        # tell the user to delete a store that `clear` fixes in one call.
+        assert store.target_problem() is None
+        assert store.clear_or_reason() is None
+        assert json.loads(store.path.read_text(encoding="utf-8"))["rules"] == []
+        assert store.path.stat().st_mode & 0o777 == 0o600
+    finally:
+        store.path.chmod(0o600)
+
+
+def test_clear_reports_a_lock_leaf_that_is_not_a_regular_file(service):
+    """The preflight must see the sidecar too: a directory there fails every clear."""
+    assert service.remember(command(), "EXACT_WORKSPACE")
+    store = service.store
+    leftover = store.lock_path
+    leftover.unlink(missing_ok=True)
+    leftover.mkdir()
+    try:
+        problem = store.target_problem()
+        assert problem is not None
+        assert "not a regular file" in problem
+        assert str(leftover) in problem
+        reason = store.clear_or_reason()
+        assert reason is not None
+        # The clear's own report carries the OS error, which quotes the path.
+        assert leftover.name in reason
+        assert store.load()  # the grants are untouched, not reported as cleared
+    finally:
+        leftover.rmdir()
+
+
 def test_workspace_file_grant_follows_id_across_primary_edits_and_stops_after_leaving(service):
     workspace_id = "ws_" + "a" * 32
     original = files("/shared/file")
