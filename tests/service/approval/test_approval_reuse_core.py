@@ -494,6 +494,48 @@ def test_clear_reports_a_lock_leaf_that_is_not_a_regular_file(service):
         leftover.rmdir()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="POSIX opens the lock with O_NOFOLLOW")
+def test_windows_clear_allows_a_lock_symlink_to_a_regular_file(service):
+    """Windows opens the lock without O_NOFOLLOW, so a link to a file is a usable lock."""
+    assert service.remember(command(), "EXACT_WORKSPACE")
+    store = service.store
+    leftover = store.lock_path
+    leftover.unlink(missing_ok=True)
+    real = store.path.parent / "real-lock"
+    real.write_bytes(b"")
+    try:
+        leftover.symlink_to(real)
+    except OSError as error:
+        pytest.skip(f"creating a symbolic link needs developer mode or elevation: {error}")
+    try:
+        # Reporting a blocker here would name a repair that in fact succeeds.
+        assert store.target_problem() is None
+        assert store.clear_or_reason() is None
+        assert store.load() == []
+    finally:
+        leftover.unlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX opens the lock with O_NOFOLLOW")
+def test_clear_reports_a_lock_symlink_on_posix(service):
+    """The POSIX open refuses the link itself, so the preflight must report it."""
+    assert service.remember(command(), "EXACT_WORKSPACE")
+    store = service.store
+    leftover = store.lock_path
+    leftover.unlink(missing_ok=True)
+    real = store.path.parent / "real-lock"
+    real.write_bytes(b"")
+    symlink_or_skip(leftover, real)
+    try:
+        problem = store.target_problem()
+        assert problem is not None
+        assert "not a regular file" in problem
+        assert store.clear_or_reason() is not None
+        assert store.load()  # the grants are untouched, not reported as cleared
+    finally:
+        leftover.unlink()
+
+
 def test_workspace_file_grant_follows_id_across_primary_edits_and_stops_after_leaving(service):
     workspace_id = "ws_" + "a" * 32
     original = files("/shared/file")
