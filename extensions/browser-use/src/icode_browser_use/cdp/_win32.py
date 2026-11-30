@@ -151,6 +151,28 @@ def win_close_handle(handle: int) -> None:
     _kernel32().CloseHandle(handle)
 
 
+def win_open_sync_handles(pids: tuple[int, ...]) -> list[int]:
+    """Open ``SYNCHRONIZE`` handles to currently live Job members so rundown waits immune to PID reuse."""
+    if sys.platform != "win32" or not pids:
+        return []
+    dll = _kernel32()
+    handles: list[int] = []
+    for pid in pids:
+        if pid <= 0:
+            continue
+        handle = dll.OpenProcess(_SYNCHRONIZE_ACCESS, False, pid)
+        if handle:
+            handles.append(int(handle))
+    return handles
+
+
+def win_handle_alive(handle: int) -> bool:
+    """Return True while the process referenced by *handle* has not finished kernel exit rundown."""
+    if sys.platform != "win32" or not handle:
+        return False
+    return int(_kernel32().WaitForSingleObject(handle, 0)) == _WAIT_TIMEOUT
+
+
 def win_job_pids(job: int | None) -> tuple[int, ...]:
     """Return PIDs currently listed in *job* via ``JobObjectBasicProcessIdList``."""
     if sys.platform != "win32" or job is None:

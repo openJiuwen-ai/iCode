@@ -714,6 +714,14 @@ async def test_real_chrome_act_link_click_to_403_matches_goto_warning_and_rich_b
             assert via_act.stop_reason == "navigation_changed"
             assert via_act.state.http_status == 403
             assert via_act.warning == via_goto.warning and "403" in via_act.warning
+
+            # Invalid CSS selector in browser_query must surface the real selector error instead of bare 'Uncaught'.
+            await driver.goto(url=f"{origin}/start")
+            with pytest.raises(BrowserError) as sel_exc:
+                await driver.query(QueryRequest(selector='a[href*=\\"/denied\\"]'))
+            assert sel_exc.value.code == "bad_request"
+            assert "Invalid CSS selector" in sel_exc.value.message
+            assert sel_exc.value.message != "Uncaught"
         finally:
             await driver.close()
     finally:

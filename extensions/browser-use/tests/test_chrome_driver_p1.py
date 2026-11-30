@@ -253,6 +253,29 @@ def test_p1_linux_proc_group_ignores_zombies_and_detects_live_members(tmp_path: 
     assert _linux_proc_group_has_live_member(4200, proc_root=tmp_path / "missing") is None
 
 
+def test_p1_windows_job_exit_ignores_reused_historical_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once the Win32 Job empties, a previously observed PID reused by an unrelated process must not block close."""
+    monkeypatch.setattr("icode_browser_use.cdp.process.sys.platform", "win32")
+    monkeypatch.setattr("icode_browser_use.cdp.process._win_close_handle", lambda _h: None)
+
+    job_pids: tuple[int, ...] = (55555,)
+    job_alive = True
+    monkeypatch.setattr("icode_browser_use.cdp.process._win_job_pids", lambda _job: job_pids)
+    monkeypatch.setattr("icode_browser_use.cdp.process._win_job_alive", lambda _job: job_alive)
+    # PID 55555 stays 'alive' forever (simulating Windows PID reuse by an unrelated/elevated process).
+    monkeypatch.setattr("icode_browser_use.cdp.process.pid_alive", lambda p: p == 55555)
+
+    popen = _RefusesExitPopen()
+    child = ChildProcess(pid=popen.pid, start_time=time.time(), _popen=popen, _job=1234)  # type: ignore[arg-type]
+    assert child.alive is True
+
+    # Browser root + Job members all exit; kernel Job is now empty while reused PID 55555 still exists outside Job.
+    popen.allow_exit = True
+    job_pids = ()
+    job_alive = False
+    assert child.alive is False
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows JobObject lifecycle test")
 def test_p1_windows_job_fail_closed_and_tracks_surviving_descendant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

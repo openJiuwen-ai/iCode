@@ -39,10 +39,16 @@ from ._win32 import (
     win_create_kill_job as _win_create_kill_job,
 )
 from ._win32 import (
+    win_handle_alive as _win_handle_alive,
+)
+from ._win32 import (
     win_job_alive as _win_job_alive,
 )
 from ._win32 import (
     win_job_pids as _win_job_pids,
+)
+from ._win32 import (
+    win_open_sync_handles as _win_open_sync_handles,
 )
 from ._win32 import (
     win_pid_alive as _win_pid_alive,
@@ -246,25 +252,40 @@ class ChildProcess:
     _exited: bool = field(default=False, compare=False, repr=False)
     _watchdog_fd: int | None = field(default=None, compare=False, repr=False)
     _watchdog_proc: subprocess.Popen[Any] | None = field(default=None, compare=False, repr=False)
-    _win_pids: set[int] = field(default_factory=set, compare=False, repr=False)
+    _win_rundown_handles: list[int] = field(default_factory=list, compare=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
-    def _refresh_win_pids(self) -> bool:
-        job = self._take_job()
-        pids = _win_job_pids(job)
+    def _poll_win_rundown_handles(self) -> bool:
         with self._lock:
-            self._win_pids.update(p for p in pids if p > 0)
-            tracked = list(self._win_pids)
-        still_alive = {p for p in tracked if pid_alive(p)}
+            handles = list(self._win_rundown_handles)
+            self._win_rundown_handles.clear()
+        still_open: list[int] = []
+        for handle in handles:
+            if _win_handle_alive(handle):
+                still_open.append(handle)
+            else:
+                _win_close_handle(handle)
+        if still_open:
+            with self._lock:
+                self._win_rundown_handles.extend(still_open)
+            return True
+        return False
+
+    def _close_win_rundown_handles(self) -> None:
         with self._lock:
-            self._win_pids.intersection_update(still_alive)
-        return bool(still_alive) or _win_job_alive(job)
+            handles = list(self._win_rundown_handles)
+            self._win_rundown_handles.clear()
+        for handle in handles:
+            _win_close_handle(handle)
 
     def _tree_alive(self) -> bool:
         if sys.platform == "win32":
-            # Snapshot Job member PIDs even while root runs so post-TerminateJobObject rundown is tracked.
-            job_alive = self._refresh_win_pids()
-            return self._popen.poll() is None or job_alive
+            if self._popen.poll() is None:
+                return True
+            job = self._take_job()
+            if job is not None and _win_job_alive(job):
+                return True
+            return self._poll_win_rundown_handles()
         return self._popen.poll() is None or _posix_group_alive(self.pid)
 
     @property
@@ -282,6 +303,7 @@ class ChildProcess:
                 return
             self._exited = True
         self._close_watchdog()
+        self._close_win_rundown_handles()
         self._close_job()
 
     def _take_job(self) -> int | None:
@@ -336,8 +358,14 @@ class ChildProcess:
 
     def _kill_once(self) -> None:
         if sys.platform == "win32":
-            self._refresh_win_pids()
-            _terminate_windows(self.pid, self._take_job())
+            job = self._take_job()
+            # Open SYNCHRONIZE handles to current Job members before TerminateJobObject so post-kill
+            # rundown is tracked by kernel object identity (immune to Windows PID reuse).
+            handles = _win_open_sync_handles(_win_job_pids(job))
+            if handles:
+                with self._lock:
+                    self._win_rundown_handles.extend(handles)
+            _terminate_windows(self.pid, job)
         else:
             _posix_kill_group(self.pid)
 
@@ -351,7 +379,7 @@ class ChildProcess:
                 with contextlib.suppress(OSError):
                     self._popen.kill()
                 _wait_popen_bounded(self._popen, 0.5)
-            if not self._wait_tree_bounded(min(timeout, 1.0)):
+            if not self._wait_tree_bounded(min(timeout, 2.0)):
                 self._kill_once()
                 self._wait_tree_bounded(0.5)
         except Exception:
@@ -370,7 +398,7 @@ class ChildProcess:
                 with contextlib.suppress(OSError):
                     self._popen.kill()
                 await asyncio.to_thread(_wait_popen_bounded, self._popen, 0.5)
-            if not await asyncio.to_thread(self._wait_tree_bounded, min(timeout, 1.0)):
+            if not await asyncio.to_thread(self._wait_tree_bounded, min(timeout, 2.0)):
                 await asyncio.to_thread(self._kill_once)
                 await asyncio.to_thread(self._wait_tree_bounded, 0.5)
         except RuntimeError:

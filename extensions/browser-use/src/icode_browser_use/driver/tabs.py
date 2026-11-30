@@ -85,6 +85,17 @@ async def ensure_isolated_context(cdp: CDPClient, tab: TabState) -> int:
     return ctx_id
 
 
+def _format_js_exception(details: dict[str, Any]) -> str:
+    """Extract the first line of CDP ``exceptionDetails.exception.description`` instead of bare 'Uncaught'."""
+    exc_obj = details.get("exception")
+    if isinstance(exc_obj, dict):
+        raw = str(exc_obj.get("description") or exc_obj.get("value") or "")
+        first_line = " ".join(raw.splitlines()[:1]).strip()
+        if first_line:
+            return first_line[:200]
+    return str(details.get("text") or "JavaScript evaluation error")[:200]
+
+
 async def eval_isolated(cdp: CDPClient, tab: TabState, expr: str, *, timeout: float = 10.0) -> Any:
     """Evaluate *expr* inside *tab*'s isolated world, recreating the world once on navigation races."""
     for attempt in range(2):
@@ -102,7 +113,7 @@ async def eval_isolated(cdp: CDPClient, tab: TabState, expr: str, *, timeout: fl
                 continue
             raise
         if "exceptionDetails" in res:
-            desc = str(res["exceptionDetails"].get("text") or "JavaScript evaluation error")
+            desc = _format_js_exception(res["exceptionDetails"])
             if attempt == 0 and "not defined" in desc.lower():
                 tab.invalidate_context()
                 continue
