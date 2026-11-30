@@ -400,8 +400,9 @@ class BwrapConfig:
         the enumerated read-only bind and the ``--remount-ro`` of that same
         path; a deeper read-only child still applies. Any other read-only
         bind of that destination is a protective cover: it is kept, follows
-        the read-write bind, and keeps its ``--remount-ro``. Root binds stay
-        before ``--proc`` and ``--dev``. Device binds stay after the path
+        the read-write bind, and keeps its ``--remount-ro``; a root bind of
+        ``/`` does not drop it either. Root binds stay before ``--proc`` and
+        ``--dev``. Device binds stay after the path
         binds. The tmpfs covers of ``hidden_host_dirs`` follow ``extra_args``.
         """
         args: list[str] = [BWRAP_BINARY]
@@ -460,35 +461,33 @@ class BwrapConfig:
         # destination would win, and ``--remount-ro`` would lock it again.
         explicit_rw = {_exact_destination(dst) for _src, dst in root_rw_binds}
         explicit_rw.update(_exact_destination(dst) for _src, dst in rw_binds)
-        if root_rw_binds:
-            # A read-write root bind already exposes every absolute child path.
+        enumerated = Counter(self.enumerated_ro_binds)
+        if root_rw_binds or root_ro_binds:
+            # A root bind already exposes every absolute child path.
             # Re-binding private children such as /home/<user>/.jiuwenswarm can
             # fail because bwrap may open sources after entering userns.
             # Keep synthetic binds whose source differs from the sandbox path,
-            # such as the Landlock launcher mounted into /run.
-            ro_binds = [
-                (src, dst)
-                for src, dst in ro_binds
-                if not _same_path_bind_is_covered_by_root(src, dst)
-            ]
+            # such as the Landlock launcher mounted into /run. Only enumerated
+            # read-only children give way: any other read-only bind is a
+            # protective cover, which a read-write root, or a read-write child
+            # of a read-only root, would otherwise leave writable.
+            kept_under_root: list[tuple[str, str]] = []
+            for bind in ro_binds:
+                if enumerated[bind] > 0 and _same_path_bind_is_covered_by_root(*bind):
+                    enumerated[bind] -= 1
+                    continue
+                kept_under_root.append(bind)
+            ro_binds = kept_under_root
+        if root_rw_binds:
             rw_binds = [
                 (src, dst)
                 for src, dst in rw_binds
-                if not _same_path_bind_is_covered_by_root(src, dst)
-            ]
-        elif root_ro_binds:
-            # Read-only child binds are redundant under a read-only root; keep
-            # read-write children because they intentionally override root RO.
-            ro_binds = [
-                (src, dst)
-                for src, dst in ro_binds
                 if not _same_path_bind_is_covered_by_root(src, dst)
             ]
 
         root_ro_binds = [
             (src, dst) for src, dst in root_ro_binds if _exact_destination(dst) not in explicit_rw
         ]
-        enumerated = Counter(self.enumerated_ro_binds)
         protective: list[tuple[str, str]] = []
         kept_ro_binds: list[tuple[str, str]] = []
         for bind in ro_binds:

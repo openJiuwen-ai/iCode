@@ -218,12 +218,14 @@ class SandboxManager:
         # second manager using the same directories keeps its own state.
         self._owned_state_files: set[Path] = set()
         self._owned_policy_files: set[Path] = set()
-        # Set once a create's runtime start for that id has finished, failed or
+        # A create's runtime start for that id, until it has finished, failed or
         # been cancelled. A delete waits for it before cleaning up, so a child
         # the start spawns after the delete began is still removed.
-        self._starting: dict[str, asyncio.Event] = {}
-        # Deletes that stopped waiting for such a start and finish once it ends.
-        self._deferred_deletes: set[asyncio.Task[None]] = set()
+        self._starting: dict[str, asyncio.Task[SandboxRef]] = {}
+        # At most one per id: a delete that stopped waiting for such a start
+        # and finishes once it ends. A later delete of that id waits for it
+        # instead of cleaning up a second time.
+        self._deferred_deletes: dict[str, asyncio.Task[None]] = {}
         # 空闲沙箱淘汰: 后台 reaper task 句柄 + stop event。``None`` 表示当前没有
         # reaper 在跑 (idle_timeout 未配置 / 已被禁用 / 服务尚未 startup)。
         self._idle_reaper_task: asyncio.Task | None = None
@@ -340,9 +342,19 @@ class SandboxManager:
         Individual failures are logged but do not abort the remaining
         teardowns; the goal is to avoid leaking orphan processes even if one
         sandbox's daemon refuses to cooperate.
+
+        A runtime start still under way is cancelled first, since nothing
+        will use its sandbox, so its delete need not wait out the start. The
+        deletes run concurrently: one start that ignores the cancellation
+        holds shutdown for one ``DELETE_START_WAIT_SECONDS`` bound, not one
+        per sandbox. A delete still waiting for its start when this returns
+        is logged as an error rather than dropped silently.
         """
         async with self._lock:
             sandbox_ids = list(self._sandboxes.keys())
+            starts = list(self._starting.values())
+        for start in starts:
+            start.cancel()
         if not sandbox_ids:
             logger.info("shutdown_all_sandboxes: no live sandboxes to tear down")
             return
@@ -351,18 +363,25 @@ class SandboxManager:
             len(sandbox_ids),
             sandbox_ids,
         )
-        for sandbox_id in sandbox_ids:
-            try:
-                await self.delete_sandbox(sandbox_id)
-            except SandboxNotFoundError:
-                # Already deleted between the snapshot above and now; treat
-                # as a clean teardown.
+        results = await asyncio.gather(
+            *(self.delete_sandbox(sandbox_id) for sandbox_id in sandbox_ids),
+            return_exceptions=True,
+        )
+        for sandbox_id, result in zip(sandbox_ids, results, strict=True):
+            # SandboxNotFoundError: deleted between the snapshot above and
+            # now, which is a clean teardown.
+            if result is None or isinstance(result, SandboxNotFoundError):
                 continue
-            except Exception:
-                logger.exception(
-                    "shutdown_all_sandboxes: delete_sandbox(%s) failed",
-                    sandbox_id,
-                )
+            logger.error(
+                "shutdown_all_sandboxes: delete_sandbox(%s) failed",
+                sandbox_id,
+                exc_info=result,
+            )
+        for sandbox_id in self._deferred_deletes:
+            logger.error(
+                "shutdown_all_sandboxes: sandbox %s is still starting; its delete did not finish",
+                sandbox_id,
+            )
 
     def drop_all_host_uplinks(self) -> None:
         """Best-effort: drop isolated-mode host veths without waiting on daemons."""
@@ -690,17 +709,24 @@ class SandboxManager:
                     delivery.registered = None
                 raise
             runtime = self._runtime_for(ref)
-            started = asyncio.Event()
-            self._starting[sandbox_id] = started
+            start = asyncio.create_task(self._start_created(ref, runtime, policy_path, delivery))
+            self._starting[sandbox_id] = start
 
         # Runtime startup can be expensive. Do it outside the manager-wide lock
         # so independent sandboxes can start in parallel.
         try:
-            return await self._start_created(ref, runtime, policy_path, delivery)
+            return await start
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            # Only shutdown cancels the start itself.
+            raise SandboxStateError(
+                f"Sandbox '{sandbox_id}' did not start: the server is shutting down"
+            ) from None
         finally:
-            if self._starting.get(sandbox_id) is started:
+            if self._starting.get(sandbox_id) is start:
                 del self._starting[sandbox_id]
-            started.set()
 
     async def _start_created(
         self,
@@ -939,7 +965,9 @@ class SandboxManager:
         stays registered, in ``DELETING``, until then, so no other create can
         take it. The wait is bounded by ``DELETE_START_WAIT_SECONDS``: when it
         runs out, or this call is cancelled, a task finishes the delete once
-        the start ends and this call returns (or reraises) without it.
+        the start ends and this call returns (or reraises) without it. A
+        delete of an id that already has such a task waits, within the same
+        bound, for that task instead.
         """
         async with self._lock:
             ref = self._get_sandbox(sandbox_id)
@@ -948,20 +976,20 @@ class SandboxManager:
             runtime = self._runtime_for(ref)
             ref.phase = SandboxPhase.DELETING
             self._save_state(ref)
-            starting = self._starting.get(sandbox_id)
+            start = self._starting.get(sandbox_id)
+            deferred = self._deferred_deletes.get(sandbox_id)
 
-        if starting is not None and not starting.is_set():
+        if deferred is not None:
+            await asyncio.wait({deferred}, timeout=DELETE_START_WAIT_SECONDS)
+            return
+        if start is not None and not start.done():
             try:
-                await asyncio.wait_for(starting.wait(), DELETE_START_WAIT_SECONDS)
-            except (TimeoutError, asyncio.CancelledError):
-                task = asyncio.get_running_loop().create_task(
-                    self._delete_after_start(starting, ref, runtime)
-                )
-                self._deferred_deletes.add(task)
-                task.add_done_callback(self._deferred_deletes.discard)
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise
+                await asyncio.wait({start}, timeout=DELETE_START_WAIT_SECONDS)
+            except asyncio.CancelledError:
+                self._defer_delete(start, ref, runtime)
+                raise
+            if not start.done():
+                self._defer_delete(start, ref, runtime)
                 logger.warning(
                     "Sandbox %s is still starting after %.0fs; it is deleted once the start ends",
                     sandbox_id,
@@ -970,13 +998,33 @@ class SandboxManager:
                 return
         await self._finish_delete(ref, runtime)
 
-    async def _delete_after_start(
+    def _defer_delete(
         self,
-        starting: asyncio.Event,
+        start: asyncio.Task[SandboxRef],
         ref: SandboxRef,
         runtime: RuntimeAdapter,
     ) -> None:
-        await starting.wait()
+        sandbox_id = ref.id
+        if sandbox_id in self._deferred_deletes:
+            return
+        task = asyncio.get_running_loop().create_task(
+            self._delete_after_start(start, ref, runtime)
+        )
+        self._deferred_deletes[sandbox_id] = task
+
+        def _forget(done: asyncio.Task[None]) -> None:
+            if self._deferred_deletes.get(sandbox_id) is done:
+                del self._deferred_deletes[sandbox_id]
+
+        task.add_done_callback(_forget)
+
+    async def _delete_after_start(
+        self,
+        start: asyncio.Task[SandboxRef],
+        ref: SandboxRef,
+        runtime: RuntimeAdapter,
+    ) -> None:
+        await asyncio.wait({start})
         try:
             await self._finish_delete(ref, runtime)
         except Exception:

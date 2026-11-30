@@ -120,6 +120,33 @@ def test_explicit_read_write_bind_suppresses_same_destination_enumerated_read_on
     assert "/tmp" in remounts
 
 
+@pytest.mark.parametrize("root_mode", ["rw", "ro"])
+def test_a_root_bind_drops_only_enumerated_read_only_children(jiuwenbox_importable: None, root_mode: str) -> None:
+    """A protective cover stays under either root bind, after the read-write bind it covers."""
+    from jiuwenbox.supervisor.bwrap import BwrapConfig
+
+    root = [("/", "/")]
+    config = BwrapConfig(
+        command=["true"],
+        rw_binds=[*(root if root_mode == "rw" else []), ("/home/user", "/home/user")],
+        ro_binds=[*(root if root_mode == "ro" else []), ("/usr", "/usr"), ("/home/user/.ssh", "/home/user/.ssh")],
+        enumerated_ro_binds=[("/usr", "/usr")],
+        remount_ro=["/usr", "/home/user/.ssh"],
+    )
+    args = config.to_args()
+    path_binds = [
+        (args[index], args[index + 2])
+        for index in range(len(args) - 2)
+        if args[index] in {"--bind", "--ro-bind"} and args[index + 2] != "/"
+    ]
+    remounts = {pair[0] for pair in _flag_args(args, "--remount-ro", 1)}
+
+    expected_home = [] if root_mode == "rw" else [("--bind", "/home/user")]
+    assert path_binds == [*expected_home, ("--ro-bind", "/home/user/.ssh")]
+    assert "/home/user/.ssh" in remounts
+    assert "/usr" not in remounts
+
+
 def test_private_tmp_is_writable_in_landlock_payload(jiuwenbox_importable: None) -> None:
     from jiuwenbox.models.policy import SecurityPolicy
     from jiuwenbox.server.runtime.process import ProcessRuntime
@@ -791,6 +818,150 @@ async def test_a_delete_that_stops_waiting_for_a_start_finishes_once_the_start_e
     assert runtime.running == set()
     assert await manager.list_sandboxes() == []
     assert manager._starting == {}
+
+
+async def test_shutdown_cancels_a_start_under_way_and_removes_its_child(
+    jiuwenbox_importable: None,
+    tmp_path: Path,
+) -> None:
+    """A start no HTTP request waits for, such as an MCP create, does not hold shutdown for the whole bound."""
+    from jiuwenbox.models.sandbox import SandboxSpec
+    from jiuwenbox.server.runtime.errors import SandboxStateError
+
+    from tests.support.waiting import wait_for
+
+    runtime = _LateSpawnRuntime()
+    manager = _route_manager(tmp_path, runtime)
+    creating = asyncio.create_task(manager.create_sandbox(SandboxSpec(env={}, sandbox_id="late")))
+    await wait_for(lambda: runtime.entered.is_set() or creating.done(), description="the runtime start under way")
+    runtime.spawn.set()
+    await wait_for(lambda: "late" in runtime.running or creating.done(), description="the start spawned its child")
+
+    await manager.shutdown_all_sandboxes()
+
+    with pytest.raises(SandboxStateError, match="shutting down"):
+        await creating
+    assert runtime.running == set()
+    assert await manager.list_sandboxes() == []
+    assert manager._starting == {}
+    assert manager._deferred_deletes == {}
+
+
+class _GatedCleanupRuntime(_CreateRuntime):
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def cleanup(self, sandbox_id: str) -> None:
+        await super().cleanup(sandbox_id)
+        if sandbox_id == "held":
+            await self.release.wait()
+
+
+async def test_shutdown_deletes_sandboxes_concurrently(
+    jiuwenbox_importable: None,
+    tmp_path: Path,
+) -> None:
+    from jiuwenbox.models.sandbox import SandboxSpec
+
+    from tests.support.waiting import wait_for
+
+    runtime = _GatedCleanupRuntime()
+    manager = _route_manager(tmp_path, runtime)
+    await manager.create_sandbox(SandboxSpec(env={}, sandbox_id="held"))
+    await manager.create_sandbox(SandboxSpec(env={}, sandbox_id="free"))
+
+    shutdown = asyncio.create_task(manager.shutdown_all_sandboxes())
+    await wait_for(
+        lambda: sorted(runtime.cleaned) == ["free", "held"] or shutdown.done(),
+        description="both cleanups started while the first is held",
+    )
+    assert not shutdown.done()
+    runtime.release.set()
+    await shutdown
+
+    assert sorted(runtime.cleaned) == ["free", "held"]
+    assert await manager.list_sandboxes() == []
+
+
+async def test_shutdown_lets_an_earlier_deferred_delete_finish_instead_of_cleaning_up_twice(
+    jiuwenbox_importable: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jiuwenbox.models.sandbox import SandboxSpec
+    from jiuwenbox.server import sandbox_manager
+    from jiuwenbox.server.runtime.errors import SandboxStateError
+
+    from tests.support.waiting import wait_for
+
+    runtime = _SlowStartRuntime(fails=False)
+    manager = _route_manager(tmp_path, runtime)
+    creating = asyncio.create_task(manager.create_sandbox(SandboxSpec(env={}, sandbox_id="slow")))
+    await wait_for(lambda: runtime.entered.is_set() or creating.done(), description="the runtime start under way")
+    runtime.spawn.set()
+    await wait_for(lambda: "slow" in runtime.running or creating.done(), description="the start spawned its child")
+    with monkeypatch.context() as patch:
+        patch.setattr(sandbox_manager, "DELETE_START_WAIT_SECONDS", 0.0)
+        await manager.delete_sandbox("slow")
+    assert set(manager._deferred_deletes) == {"slow"}
+
+    await manager.shutdown_all_sandboxes()
+
+    with pytest.raises(SandboxStateError, match="shutting down"):
+        await creating
+    assert runtime.cleaned == ["slow"]
+    assert runtime.running == set()
+    assert await manager.list_sandboxes() == []
+    assert manager._deferred_deletes == {}
+
+
+class _StubbornStartRuntime(_LateSpawnRuntime):
+    """Spawns its child at once and ignores cancellation until ``finish`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.finish = asyncio.Event()
+
+    async def create(self, *, sandbox_id: str, policy_path: object, env: object) -> int:
+        del policy_path, env
+        self.running.add(sandbox_id)
+        self.entered.set()
+        while not self.finish.is_set():
+            try:
+                await self.finish.wait()
+            except asyncio.CancelledError:
+                continue
+        return 7
+
+
+async def test_shutdown_leaves_a_start_that_ignores_cancellation_to_its_deferred_delete(
+    jiuwenbox_importable: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown returns within the bound; the pending delete still removes the child once the start ends."""
+    from jiuwenbox.models.sandbox import SandboxSpec
+    from jiuwenbox.server import sandbox_manager
+
+    from tests.support.waiting import wait_for
+
+    monkeypatch.setattr(sandbox_manager, "DELETE_START_WAIT_SECONDS", 0.0)
+    runtime = _StubbornStartRuntime()
+    manager = _route_manager(tmp_path, runtime)
+    creating = asyncio.create_task(manager.create_sandbox(SandboxSpec(env={}, sandbox_id="stuck")))
+    await wait_for(lambda: runtime.entered.is_set() or creating.done(), description="the runtime start under way")
+
+    await manager.shutdown_all_sandboxes()
+
+    assert not creating.done()
+    assert set(manager._deferred_deletes) == {"stuck"}
+    assert runtime.running == {"stuck"}
+    runtime.finish.set()
+    await creating
+    await wait_for(lambda: not manager._deferred_deletes, description="the deferred delete finished")
+    assert runtime.running == set()
+    assert await manager.list_sandboxes() == []
 
 
 async def test_delete_with_an_expected_ref_spares_another_owner(

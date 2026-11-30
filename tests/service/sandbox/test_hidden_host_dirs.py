@@ -63,8 +63,7 @@ def test_a_writable_home_bind_hides_the_directory_after_every_other_mount(tmp_pa
     assert mask > argv.index("/run")
 
 
-def test_a_writable_root_bind_that_drops_the_read_only_cover_still_hides_it(tmp_path: Path) -> None:
-    """A root bind drops same-path covers; the tmpfs is computed from what is emitted."""
+def test_a_writable_root_bind_keeps_the_read_only_cover_and_still_hides_it(tmp_path: Path) -> None:
     from jiuwenbox.supervisor.bwrap import BwrapConfig
 
     _home_path, chrys = _home(tmp_path)
@@ -75,8 +74,10 @@ def test_a_writable_root_bind_that_drops_the_read_only_cover_still_hides_it(tmp_
         hidden_host_dirs=[chrys],
     )
     argv = config.to_args()
-    assert ("--ro-bind", chrys, chrys) not in zip(argv, argv[1:], argv[2:], strict=False)
+    assert ("--ro-bind", chrys, chrys) in zip(argv, argv[1:], argv[2:], strict=False)
     assert _masks(argv) == [chrys]
+    mask = next(index for index in range(len(argv) - 1) if argv[index : index + 2] == ["--tmpfs", chrys])
+    assert mask > _last_bind_index(argv)
 
 
 def test_a_remapped_bind_hides_the_directory_at_its_sandbox_location(tmp_path: Path) -> None:
@@ -282,3 +283,38 @@ def test_a_command_under_real_bubblewrap_cannot_read_or_write_the_hidden_directo
     assert write.returncode != 0
     assert sorted(os.listdir(chrys)) == ["settings.yaml"]
     assert Path(settings).read_text(encoding="utf-8") == "token: secret\n"
+
+
+def test_a_read_only_cover_under_a_writable_root_bind_stays_read_only_under_real_bubblewrap(tmp_path: Path) -> None:
+    from jiuwenbox.supervisor.bwrap import BwrapConfig
+
+    home, _chrys = _home(tmp_path)
+    ssh = os.path.join(home, ".ssh")
+    os.mkdir(ssh)
+    key = os.path.join(ssh, "id_ed25519")
+    Path(key).write_text("private\n", encoding="utf-8")
+
+    def _argv(command: list[str]) -> list[str]:
+        return BwrapConfig(
+            command=command,
+            unshare_net=False,
+            unshare_ipc=False,
+            unshare_cgroup=False,
+            unshare_uts=False,
+            rw_binds=[("/", "/")],
+            ro_binds=[(ssh, ssh)],
+        ).to_args()
+
+    if not _bwrap_runs(_argv(["test", "-f", key])):
+        pytest.skip("bubblewrap cannot start a sandbox on this host")
+    outside = os.path.join(home, "outside")
+    writes = subprocess.run(
+        _argv(["sh", "-c", f"echo x > {shlex.quote(outside)}; echo x > {shlex.quote(key)}"]),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=ENGINE_TURN_TIMEOUT,
+        check=False,
+    )
+    assert writes.returncode != 0
+    assert Path(outside).read_text(encoding="utf-8") == "x\n"
+    assert Path(key).read_text(encoding="utf-8") == "private\n"
