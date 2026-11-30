@@ -15,7 +15,15 @@ from textual.widget import Widget
 from textual.widgets import Button, Static, TextArea
 
 from chrys.app.tui import i18n as tui_i18n
-from chrys.app.tui.widgets.btw import BtwAnswer, BtwPage, BtwPanel, BtwQuestion, BtwThinking, ChatColumn
+from chrys.app.tui.widgets.btw import (
+    BtwAnswer,
+    BtwFollowUpInput,
+    BtwPage,
+    BtwPanel,
+    BtwQuestion,
+    BtwThinking,
+    ChatColumn,
+)
 from chrys.app.tui.widgets.chat.messages import AgentMessage, MessageCopyButton, UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
@@ -948,7 +956,9 @@ async def test_what_lands_under_a_long_question_shows_its_text_without_a_jump(
         assert landed in _shown_rows(app, page)
 
 
-async def test_tab_reaches_the_card_controls_and_clicking_its_text_keeps_typing_in_the_input(tmp_path: Path) -> None:
+async def test_tab_reaches_the_card_controls_and_clicking_its_text_hands_typing_to_the_composer(
+    tmp_path: Path,
+) -> None:
     app = make_chrys_app(tmp_path)
     async with app.run_test(size=(100, 24)) as pilot:
         panel = app.screen.query_one(BtwPanel)
@@ -957,7 +967,7 @@ async def test_tab_reaches_the_card_controls_and_clicking_its_text_keeps_typing_
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         page = panel.query_one(BtwPage)
         close = panel.query_one("#btw-close", Button)
-        chat_input = app.screen.query_one("#chat-input", TextArea)
+        composer = panel.query_one(BtwFollowUpInput)
 
         visited: list[Widget | None] = []
         for _ in range(len(app.screen.focus_chain) + 1):
@@ -971,7 +981,58 @@ async def test_tab_reaches_the_card_controls_and_clicking_its_text_keeps_typing_
         assert not [widget for widget in visited if widget is not None and page in widget.ancestors]
 
         await click_when_settled(pilot, panel.query_one(BtwAnswer).query_one(VirtualizedMarkdown), offset=(1, 0))
-        await wait_for(lambda: app.focused is chat_input, pilot=pilot, description="typing stays in the input")
+        await wait_for(
+            lambda: app.focused is composer,
+            pilot=pilot,
+            description="clicking the card's text hands typing to its composer",
+        )
+
+
+async def test_focus_composer_hands_the_keyboard_to_the_cards_input(tmp_path: Path) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 24)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
+
+        panel.begin("focus", "Why?")
+
+        # Widget.focus() lands on the next pump: the hand-off is awaited, not assumed.
+        assert panel.focus_composer() is True
+        await wait_for(lambda: app.focused is composer, pilot=pilot, description="the composer takes the keyboard")
+
+
+async def test_focus_composer_leaves_a_hidden_card_alone(tmp_path: Path) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 24)):
+        panel = app.screen.query_one(BtwPanel)
+
+        assert panel.focus_composer() is False
+
+
+async def test_focus_composer_leaves_a_disabled_composer_alone(tmp_path: Path) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 24)) as _pilot:
+        panel = app.screen.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
+        panel.begin("focus", "Why?")
+        panel.set_composer_enabled(False)
+
+        assert panel.focus_composer() is False
+        assert app.focused is not composer
+
+
+async def test_the_card_and_chat_subtrees_stay_disjoint(tmp_path: Path) -> None:
+    """The focus guard routes by these subtrees: a layout that nests one in the other breaks it."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 24)):
+        chat = app.screen.query_one(ChatPanel)
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+
+        assert panel not in chat.walk_children(with_self=True)
+        assert chat not in panel.walk_children(with_self=True)
+        assert any(node is panel for node in page.ancestors_with_self)
+        assert not any(isinstance(node, ChatPanel) for node in page.ancestors_with_self)
 
 
 @pytest.mark.parametrize("position", [(None, 0), (0, 1), (122, 456)])

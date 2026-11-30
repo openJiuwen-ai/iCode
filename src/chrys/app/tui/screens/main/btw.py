@@ -73,6 +73,8 @@ class BtwController:
         self._text = ""
         request_id = uuid4().hex
         self.panel.begin(request_id, question)
+        # A new question opens a thread the composer can continue: the card takes the keyboard.
+        self.panel.focus_composer()
         self._start(
             self._request(SideQuestionRequested(session_id=session_id, request_id=request_id, question=question))
         )
@@ -151,6 +153,8 @@ class BtwController:
         await self.panel.show_thread(request_id, thread, entry_thread_id(thread[0]))
         if self.panel.request_id == request_id:
             self.panel.set_history_position(self._index, len(self._threads), thread[0].created_at)
+            # The shown thread is continuable: its composer takes the keyboard.
+            self.panel.focus_composer()
 
     async def navigate(self, delta: int) -> None:
         index = self._index + delta

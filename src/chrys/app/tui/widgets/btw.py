@@ -707,6 +707,20 @@ class BtwPanel(Vertical):
         row.load_draft(text)
         row.set_queued(False)
 
+    def focus_composer(self) -> bool:
+        """Hand the keyboard to the follow-up composer; False leaves focus wherever it is.
+
+        Only a card showing a thread the composer can continue takes the keyboard: a hidden
+        card or a disabled composer (workflow mode, an agent rebuild) cannot take it.
+        """
+        if not self.display or not self.children:
+            return False
+        input = self.query_one(BtwFollowUpInput)
+        if not input.focusable:
+            return False
+        input.focus()
+        return True
+
     def begin(self, request_id: str, question: str, *, thread_id: str = "", append: bool = False) -> None:
         self.request_id = request_id
         self.running = True

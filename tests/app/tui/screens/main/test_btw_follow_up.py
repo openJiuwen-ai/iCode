@@ -466,3 +466,32 @@ async def test_composer_state_swaps_stay_paint_only_on_a_populated_screen(
         await _settle(app, pilot)
         assert len(layout_refreshes) == 1
         assert style_updates == []
+
+
+async def test_the_card_takes_the_keyboard_when_it_opens_and_esc_walks_the_ladder(tmp_path: Any) -> None:
+    """A new question hands the keyboard to the composer, and Esc peels draft, interrupt, close."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        _swap_bus(controller, _AdmittingBus())
+
+        controller.ask("s1", "Why?")
+        await wait_for(
+            lambda: app.focused is _composer(panel) and panel.display,
+            pilot=pilot,
+            description="the card takes the keyboard when it opens",
+        )
+
+        _composer(panel).load_text("a draft")
+        await pilot.press("escape")
+        assert _composer(panel).text == ""
+        assert panel.display
+
+        await pilot.press("escape")
+        await wait_for(lambda: not panel.running, pilot=pilot, description="the second Esc interrupts the round")
+        assert panel.display
+        assert panel.query_one("#btw-error", Static).display
+
+        await pilot.press("escape")
+        await wait_for(lambda: not panel.display, pilot=pilot, description="the third Esc closes the card")
