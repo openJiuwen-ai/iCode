@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
 from rich.text import Text
 from textual.widgets import Static
 
@@ -393,15 +394,15 @@ async def test_the_composer_matches_the_main_input_bars_shell(tmp_path: Any) -> 
 
         # The box wears the app's inner-box border, distinct from the card's accent frame.
         assert box.styles.border[1][1] != panel.styles.border[1][1]
-        # The idle label paints whole: its width carries the render slack the main bar's
-        # own formula gives it (cells plus four), not a tight fit that clips the paint.
+        # Both state labels paint whole, over one shared width: the wider of the two,
+        # plus the main bar's four-cell render slack — never a tight fit that clips.
         assert str(button.label) in app.screen._compositor.render_strips()[button.region.y].text
-        assert button.region.width == Text(str(button.label)).cell_len + 4
+        idle_width = button.region.width
+        assert idle_width == max(Text("Ask").cell_len, Text("Stop").cell_len) + 4
         panel.set_composer_sending(True)
         await _settle(app, pilot)
-        # So does the swapped, wider label of the running state.
         assert str(button.label) in app.screen._compositor.render_strips()[button.region.y].text
-        assert button.region.width == Text(str(button.label)).cell_len + 4
+        assert button.region.width == idle_width  # the swap paints; it never re-sizes
         panel.set_composer_sending(False)
         await _settle(app, pilot)
         # The button keeps a one-cell gap from the text area and from the box's right border.
@@ -420,3 +421,48 @@ async def test_the_composer_matches_the_main_input_bars_shell(tmp_path: Any) -> 
         await _settle(app, pilot)
         assert box.region.height == 6  # the round border plus four text rows
         assert composer.show_vertical_scrollbar is True
+
+
+async def test_composer_state_swaps_stay_paint_only_on_a_populated_screen(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run starting or ending must not re-lay or re-style MainScreen under a mounted
+    transcript: the button swaps its label inside one shared width and paints."""
+    from chrys.app.tui.widgets.chat.messages import AgentMessage, UserMessage
+    from chrys.app.tui.widgets.chat.panel import ChatPanel
+
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        screen = app.screen
+        panel = screen.query_one(BtwPanel)
+        chat = screen.query_one(ChatPanel)
+        transcript: list[Any] = []
+        for index in range(24):
+            transcript.extend(
+                (
+                    UserMessage(f"Question {index}\nsecond line"),
+                    AgentMessage(f"## Answer {index}\n\nA paragraph with `code` and **emphasis**."),
+                )
+            )
+        await chat.mount(*transcript)
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "First answer.", "t-1")
+        await panel.show_thread("open", (first,), "t-1")
+        await wait_for(lambda: screen_is_settled(screen.app, screen) and len(chat.walk_children()) >= 96, pilot=pilot)
+
+        layout_refreshes: list[None] = []
+        style_updates: list[bool] = []
+        monkeypatch.setattr(screen, "_refresh_layout", lambda *args, **kwargs: layout_refreshes.append(None))
+        monkeypatch.setattr(screen, "update_node_styles", lambda animate=True: style_updates.append(animate))
+
+        panel.set_composer_sending(True)
+        await _settle(app, pilot)
+        panel.set_composer_sending(False)
+        await _settle(app, pilot)
+        assert layout_refreshes == []
+        assert style_updates == []
+
+        # The queue note really changes the card's geometry: one relayout is its own work.
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+        assert len(layout_refreshes) == 1
+        assert style_updates == []

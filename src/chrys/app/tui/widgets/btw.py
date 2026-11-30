@@ -278,17 +278,23 @@ class BtwInputRow(Vertical):
         self.query_one(BtwFollowUpInput).placeholder = render_str(widget_localizer(self), _FOLLOW_UP_PLACEHOLDER.bind())
         self.query_one("#btw-queued").display = False
         self._refresh_button()
+        self._resize_button()
 
     def _refresh_button(self) -> None:
+        """Swap the state label; the shared width makes this a paint-only change."""
         localizer = widget_localizer(self)
         button = self.query_one("#btw-follow-up-send", BtwButton)
-        label = render_str(localizer, (_STOP if self._sending else _SEND_FOLLOW_UP).bind())
-        button.label = label
+        button.label = render_str(localizer, (_STOP if self._sending else _SEND_FOLLOW_UP).bind())
         button.set_class(self._sending, "-stop")
-        # A label swap does not re-measure an auto width, and a tight width clips the
-        # paint: the main bar sizes its buttons explicitly at the label's cells plus four
-        # (its own padding plus the render's slack), one rule per swap.
-        if button.styles.set_rule("width", Scalar.from_number(Text(label).cell_len + 4)):
+
+    def _resize_button(self) -> None:
+        """One width per locale, at the wider of the two state labels plus the main bar's
+        four-cell slack: a label swap does not re-measure an auto width, and a tight
+        width clips the paint. A state swap never re-lays anything out."""
+        localizer = widget_localizer(self)
+        cells = max(Text(render_str(localizer, reference.bind())).cell_len for reference in (_SEND_FOLLOW_UP, _STOP))
+        button = self.query_one("#btw-follow-up-send", BtwButton)
+        if button.styles.set_rule("width", Scalar.from_number(cells + 4)):
             button.refresh(layout=True)
 
     @property
@@ -329,6 +335,7 @@ class BtwInputRow(Vertical):
     def refresh_localization(self) -> None:
         self.query_one(BtwFollowUpInput).placeholder = render_str(widget_localizer(self), _FOLLOW_UP_PLACEHOLDER.bind())
         self._refresh_button()
+        self._resize_button()
         if self._queued:
             # Repaint the queued note in the new locale; the idempotent setter would skip it.
             self.query_one("#btw-queued", Static).update(render_text(widget_localizer(self), _QUEUED.bind()))
