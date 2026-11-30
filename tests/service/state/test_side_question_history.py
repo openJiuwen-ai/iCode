@@ -26,8 +26,8 @@ _SECOND = SideQuestionEntry("2026-11-01T15:09:47+00:00", "Why?", "Because of its
 async def test_btw_only_session_is_minimal_restorable_and_forks_independently(tmp_path: Path) -> None:
     store = JsonFileStateStore(tmp_path)
     seed = SideQuestionSessionSeed(agent_profile="Code", agent_display_name="Code", model_id="test-model")
-    await store.save_side_question("parent", _FIRST, seed)
-    await store.save_side_question("parent", _SECOND, seed)
+    assert await store.save_side_question("parent", _FIRST, seed)
+    assert not await store.save_side_question("parent", _SECOND, seed)
     path = store.session_dir("parent") / BTW_FILE_NAME
     assert json.loads(path.read_text(encoding="utf-8")) == {
         "session_id": "parent",

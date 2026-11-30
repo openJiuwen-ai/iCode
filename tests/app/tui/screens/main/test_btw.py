@@ -18,6 +18,7 @@ from chrys.app.tui.widgets.btw import BtwAnswer, BtwPage, BtwPanel, BtwQuestion,
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
+from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
 from chrys.foundation.events import types as ev
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.orchestration.engine import side_questions
@@ -42,6 +43,8 @@ from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import (
     click_when_settled,
     make_wheel,
+    settle_workspace_page_reads,
+    workspace_session_titles,
 )
 from tests.support.waiting import (
     ENGINE_TEST_WAIT_TIMEOUT,
@@ -251,7 +254,7 @@ async def test_closing_a_question_allows_another_while_cancelled_request_is_clea
             cleanup_release.set()
             side.release.set()
             await asyncio.gather(
-                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks),
+                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys()),
                 return_exceptions=True,
             )
 
@@ -276,7 +279,7 @@ async def test_card_click_keeps_composer_typing_and_sending(
                 description="side answer shown",
             )
             owner = session.engine._side_questions
-            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks))
+            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
 
         if target in ("answer", "question"):
             message = panel.query_one(BtwAnswer if target == "answer" else BtwQuestion)
@@ -480,7 +483,7 @@ async def test_next_question_can_start_while_previous_result_is_being_delivered(
             release.set()
             await session.bus.unsubscribe(held_event, hold_first_result)
             await asyncio.gather(
-                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks)
+                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys())
             )
         await wait_for(
             lambda: str(panel.query_one("#btw-position", Static).content) == ("1/1" if first_fails else "2/2"),
@@ -499,6 +502,10 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
     monkeypatch.setattr(side_questions, "answer_side_question", side)
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         panel = session.main.query_one(BtwPanel)
+        workspace = session.main.query_one(WorkspacePanel)
+        original = session.session_id()
+        await wait_for(lambda: original in workspace_session_titles(workspace), pilot=session.pilot)
+        await settle_workspace_page_reads(workspace)
         counter = panel.query_one("#btw-position", Static)
         for question, answer, position in (("First?", "First answer", "1/1"), ("Second?", "Second answer", "2/2")):
             side.answer = answer
@@ -510,10 +517,9 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
                 description="saved answer indexed",
             )
             await asyncio.gather(
-                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks)
+                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys())
             )
         assert session.seen.of(ev.UserMessage) == []
-        original = session.session_id()
         store = JsonFileStateStore(tmp_path / "sessions")
         path = store.session_dir(original) / BTW_FILE_NAME
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -550,6 +556,8 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
 
         await session.bus.publish(ev.SessionNew())
         assert not panel.display
+        await wait_for(lambda: workspace.can_restore_session(original), pilot=session.pilot)
+        assert workspace_session_titles(workspace)[original] == "First?"
         await session.bus.publish(ev.SessionRestore(session_id=original))
         assert session.engine.session.session_id == original
         session.chat.load_text("/btw")
@@ -566,6 +574,47 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
         assert not panel.display
 
 
+async def test_btw_archive_finishing_after_a_session_switch_appears_in_sidebar(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+    build_envelope = JsonFileStateStore._build_session_envelope
+
+    def hold_archive(self, session_id, state, **kwargs):
+        if kwargs.get("title") == "Late archive?":
+            # This is inside the session write lock, after the cancellation check.
+            entered.set()
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("test commit gate was not released")
+        return build_envelope(self, session_id, state, **kwargs)
+
+    side = SideAnswer()
+    side.release.set()
+    monkeypatch.setattr(side_questions, "answer_side_question", side)
+    monkeypatch.setattr(JsonFileStateStore, "_build_session_envelope", hold_archive)
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        workspace = session.main.query_one(WorkspacePanel)
+        original = session.session_id()
+        archive = JsonFileStateStore(tmp_path / "sessions").session_dir(original) / BTW_FILE_NAME
+        await wait_for(lambda: original in workspace_session_titles(workspace), pilot=session.pilot)
+        await settle_workspace_page_reads(workspace)
+        try:
+            session.chat.load_text("/btw Late archive?")
+            session.bar.submit_input()
+            await wait_for(entered.is_set, pilot=session.pilot)
+            await wait_for(lambda: not session.main.query_one(BtwPanel).running, pilot=session.pilot)
+            await asyncio.wait_for(session.bus.publish(ev.SessionNew()), timeout=ENGINE_TURN_TIMEOUT)
+            await wait_for(lambda: workspace._current_id != original, pilot=session.pilot)
+            assert not archive.exists()
+            assert not session.engine.side_questions_block_takeover
+            release.set()
+            await wait_for(archive.is_file, pilot=session.pilot)
+            await wait_for(lambda: workspace.can_restore_session(original), pilot=session.pilot)
+            assert workspace_session_titles(workspace)[original] == "Late archive?"
+        finally:
+            release.set()
+
+
 @pytest.mark.parametrize("operation", ["clear", "rollback"])
 async def test_session_reset_does_not_wait_for_queued_side_write_or_resurrect_it(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
@@ -578,7 +627,7 @@ async def test_session_reset_does_not_wait_for_queued_side_write_or_resurrect_it
         try:
             if not release.wait(ENGINE_TURN_TIMEOUT):
                 raise TimeoutError("test commit gate was not released")
-            original_write(self, session_id, entry, seed, cancelled=cancelled)
+            return original_write(self, session_id, entry, seed, cancelled=cancelled)
         finally:
             finished.set()
 
@@ -624,7 +673,7 @@ async def test_answer_does_not_wait_for_saves_in_completion_order(
             entered.set()
             if not release.wait(ENGINE_TURN_TIMEOUT):
                 raise TimeoutError("test commit gate was not released")
-        original_write(self, session_id, entry, seed, cancelled=cancelled)
+        return original_write(self, session_id, entry, seed, cancelled=cancelled)
 
     side = SideAnswer(answer="First answer")
     side.release.set()
@@ -649,7 +698,7 @@ async def test_answer_does_not_wait_for_saves_in_completion_order(
         finally:
             release.set()
             await asyncio.gather(
-                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks)
+                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys())
             )
         assert [entry.question for entry in load_side_questions(directory, session.session_id())] == [
             "First?",
@@ -695,7 +744,7 @@ async def test_cleanup_timeout_does_not_block_session_operations_or_new_question
         finally:
             release.set()
             await asyncio.gather(
-                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks),
+                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys()),
                 return_exceptions=True,
             )
 
@@ -747,6 +796,11 @@ async def test_save_failure_warns_and_keeps_answer_available_in_current_session(
         session.bar.submit_input()
         await wait_for(lambda: panel.display and shown_answer(panel) == side.answer, pilot=session.pilot)
         assert shown_question(panel) == "Keep this answer"
+        assert session.engine.side_questions_block_takeover
+        if rebuild == "none":
+            await session.bus.publish(ev.SessionNew())
+            assert session.session_id() != original
+            assert not session.engine.side_questions_block_takeover
 
 
 @pytest.mark.parametrize("card_action", ["close", "navigate"])
@@ -761,7 +815,7 @@ async def test_save_failure_warns_after_card_moves_on(
             entered.set()
             await release.wait()
             raise OSError("storage unavailable")
-        await original_save(self, session_id, entry, seed, cancelled=cancelled)
+        return await original_save(self, session_id, entry, seed, cancelled=cancelled)
 
     side = SideAnswer(answer="First answer")
     side.release.set()
@@ -985,7 +1039,7 @@ async def test_session_transition_preserves_pending_side_save(
         await release.wait()
         if save_fails:
             raise OSError("storage unavailable")
-        await original_save(self, session_id, entry, seed, cancelled=cancelled)
+        return await original_save(self, session_id, entry, seed, cancelled=cancelled)
 
     side = SideAnswer()
     side.release.set()
@@ -1011,6 +1065,9 @@ async def test_session_transition_preserves_pending_side_save(
             await wait_for(entered.is_set, pilot=session.pilot)
             commit = next(iter(session.engine._side_questions._commit_tasks))
             await asyncio.gather(*tuple(session.engine._side_questions._run_tasks))
+            assert not panel.running
+            assert session.engine.side_questions_block_takeover
+            assert not session.app._takeover_idle()
             event = (
                 ev.SetModelProfile(profile_id=FAST_MODEL)
                 if transition == "model"
@@ -1034,6 +1091,9 @@ async def test_session_transition_preserves_pending_side_save(
                 directory = session.engine.session.session_dir
                 assert directory is not None
                 assert [entry.answer for entry in load_side_questions(directory, session.session_id())] == [side.answer]
+            assert session.engine.side_questions_block_takeover is save_fails
+            if save_fails:
+                assert not session.app._takeover_idle()
             session.main._btw.close_question()
             session.chat.load_text("/btw")
             session.bar.submit_input()
@@ -1049,16 +1109,16 @@ async def test_session_transition_preserves_pending_side_save(
 async def test_rollback_only_cancels_side_question_on_success(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback: str
 ) -> None:
-    import chrys.orchestration.engine.engine as rollback_module
+    from chrys.foundation.platform import files as platform_files
 
     side = SideAnswer()
     monkeypatch.setattr(side_questions, "answer_side_question", side)
-    original_copy = rollback_module.atomic_copy_file
+    original_replace = platform_files.replace_with_retry
 
     def fail_primary(source: Path, destination: Path) -> None:
         if destination.name == "session.json":
             raise OSError("simulated swap failure")
-        original_copy(source, destination)
+        original_replace(source, destination)
 
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         for turn_number, prompt in enumerate(("one", "two", "three"), 1):
@@ -1082,9 +1142,12 @@ async def test_rollback_only_cancels_side_question_on_success(
             session.engine._permits.advance_session_generation()
         else:
             if rollback == "failure":
-                monkeypatch.setattr(rollback_module, "atomic_copy_file", fail_primary)
+                monkeypatch.setattr(platform_files, "replace_with_retry", fail_primary)
             await session.bus.publish(ev.UserRollback(target_turn=1, revert_changes=False))
-        assert session.engine._permits.session_generation > generation
+        if rollback == "failure":
+            assert session.engine._permits.session_generation == generation
+        else:
+            assert session.engine._permits.session_generation > generation
         if rollback == "success":
             await asyncio.gather(task, return_exceptions=True)
             assert task.cancelled() and side.cancelled.is_set()
@@ -1175,7 +1238,7 @@ async def test_btw_only_session_can_fork_and_reset_without_leaking_history(
         session.bar.submit_input()
         await wait_for(lambda: str(panel.query_one("#btw-position", Static).content) == "1/1", pilot=session.pilot)
         await asyncio.gather(
-            *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks)
+            *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys())
         )
         original = session.session_id()
         session.chat.load_text("/fork")
@@ -1213,7 +1276,7 @@ async def test_fork_only_cancels_running_side_question_when_switching(
         session.bar.submit_input()
         await wait_for(lambda: str(panel.query_one("#btw-position", Static).content) == "1/1", pilot=session.pilot)
         await asyncio.gather(
-            *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks)
+            *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys())
         )
         side.release.clear()
         side.entered.clear()
@@ -1448,7 +1511,7 @@ async def test_side_question_hook_confirmation_and_cancellation(
             session.main._btw.close_question(focus=False)
             await wait_for(lambda: session.app.screen is session.main, pilot=session.pilot)
             await asyncio.gather(
-                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks)
+                *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys())
             )
             assert not side.calls and not panel.running and not panel.display
 
@@ -1625,7 +1688,7 @@ async def test_hook_drain_fails_side_question_without_blocking_or_calling_model(
                 pilot=session.pilot,
                 timeout=ENGINE_TURN_TIMEOUT,
             )
-            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks))
+            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
             assert [question for question, _ in side.calls] == ["Ask again"]
             assert not panel.running and not error.display
             assert shown_answer(panel) == side.answer

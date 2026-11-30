@@ -92,6 +92,8 @@ icode run "检查未提交的变更并说明风险" --agent QA --workdir <workin
 
 将 `<working-directory>` 替换为工作目录的实际路径。可以使用绝对路径，或相对于运行命令时所在目录的路径；路径必须指向一个已有目录。
 
+用 `--workspace <名称或 ID 前缀>` 可以在已创建工作区的主文件夹中运行任务。智能体也可以操作参考文件夹里的文件。`--workspace` 和 `-C` 二选一。
+
 ## 从文件读取任务
 
 较长、需要版本管理或由脚本生成的任务可以放在文本文件中，再通过 `-t` 或 `--task` 读取：
@@ -130,6 +132,8 @@ Active  ID            Name           Provider  API   Model          Context  Fla
 `Active` 列中的 `*` 表示默认生效的模型配置。`ID` 和 `Name` 均可作为 `--model` 的值。
 
 ## 取得 JSON 输出
+
+警告附有原因时，进度输出、安静模式和 JSON 输出都会显示该原因。
 
 添加 `--json` 后，成功结果以 JSON 对象写入标准输出（`stdout`），错误和警告以 JSON 对象写入标准错误（`stderr`），不显示运行进度。例如：
 

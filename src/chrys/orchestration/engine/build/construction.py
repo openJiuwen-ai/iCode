@@ -14,6 +14,7 @@ from chrys.foundation.events.types import (
     UserInjectResult,
 )
 from chrys.foundation.models.session_surface import SessionSurface
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.orchestration.engine.build.builder import AgentBuildResult
 from chrys.orchestration.engine.build.loaded import AgentManifest, CompletedBuild, LoadedAgent
 from chrys.orchestration.engine.workspaces import WorkspacePlan
@@ -125,11 +126,6 @@ def stage_build(
     host one → stage a fresh candidate, which stays uninstalled until the
     build commits.
 
-    The departure line follows the same rule: entering a workspace clears it,
-    a plan that leaves or loses one names it, and any other rebuild keeps the
-    one the session already shows. A restore hands its plan's departure in,
-    computed before the previous runtime was torn down, so this never depends
-    on the order the restored session's fields were installed in.
     """
     target = restore_session or session
     coordinator = target.mutation_coordinator
@@ -324,8 +320,8 @@ async def build_agent(
             settings=staged.loaded.settings,
             model_registry=model_registry,
             workspace=runtime_workspace,
-            departed_workspace=staged.workspace_plan.departure,
             missing_working_dirs=staged.workspace_plan.missing_working_dirs,
+            workspace_folders=staged.workspace_plan.workspace_folders,
             session_id=target.session_id,
             bus=bus,
             agent_registry=agent_registry,
@@ -392,14 +388,14 @@ async def build_agent(
             or staged.restore_tracker is not None
         ):
             tracker = staged.restore_tracker or workspace_change_tracker
-            if resolve_scope:
-                workspace_retarget = await asyncio.to_thread(
-                    tracker.resolve_retarget, runtime_workspace, freeze_baseline=True
-                )
-            else:
-                workspace_retarget = tracker.resolve_retarget(
-                    runtime_workspace, resolve_scope=False, freeze_baseline=True
-                )
+            # Resolving even the primary directory can outlive cancellation on an unavailable mount.
+            workspace_retarget = await run_abandonable(
+                "icode-workspace-retarget",
+                tracker.resolve_retarget,
+                runtime_workspace,
+                resolve_scope=resolve_scope,
+                freeze_baseline=True,
+            )
         else:
             workspace_retarget = workspace_change_tracker.resolve_retarget(
                 runtime_workspace, resolve_scope=resolve_scope

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,7 @@ from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.chrome.status_bar import STATUS_INTERRUPTED, StatusBar
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.app.tui.widgets.workflow.graph import WorkflowGraph
+from chrys.foundation.config.settings import Settings
 from chrys.foundation.events import types as events
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.execution import ExecutionSnapshot
@@ -40,8 +42,9 @@ from tests.app.tui.screens.main._workflow_support import (
     workflow_selection,
 )
 from tests.orchestration.workflows._hosting import make_workdir, write_workflow
+from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import make_chrys_app
-from tests.support.tui_helpers import click_when_settled, resize_when_settled
+from tests.support.tui_helpers import click_sidebar_tab, click_when_settled, resize_when_settled
 from tests.support.waiting import wait_for
 from tests.support.workflow_workers import python_workflow
 
@@ -184,11 +187,11 @@ async def test_app_mode_and_workflow_are_separate_menus(tmp_path: Path, monkeypa
 
 
 async def test_workflow_frame_and_controls_center_after_resize(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    project = make_workdir(tmp_path)
-    monkeypatch.chdir(project)
+    workspace = make_workdir(tmp_path)
+    monkeypatch.chdir(workspace)
     monkeypatch.setattr(tui_i18n, "persist_locale", lambda _locale: None)
     write_workflow(
-        project,
+        workspace,
         "centered",
         python_workflow(
             "# Scrollable source\n" * 60 + "def fn(value):\n    return value\n", "fn", title="A [workflow]"
@@ -357,7 +360,7 @@ async def test_workflow_frame_and_controls_center_after_resize(tmp_path: Path, m
         app.save_screenshot("workflow-output-tab.svg", path=str(tmp_path))
 
 
-@pytest.mark.parametrize("chat_tab", ["tab-toc", "tab-tasks", "tab-context", "tab-debug"])
+@pytest.mark.parametrize("chat_tab", ["tab-workspace", "tab-toc", "tab-tasks", "tab-context", "tab-debug"])
 async def test_workflow_sidebar_hides_chat_tabs_and_restores_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chat_tab: str
 ) -> None:
@@ -369,11 +372,12 @@ async def test_workflow_sidebar_hides_chat_tabs_and_restores_selection(
         assert main is not None
         sidebar = main.query_one(SidebarPanel)
         tabs = sidebar.query_one(TabbedContent)
-        await click_when_settled(pilot, tabs.get_tab(chat_tab))
+        await click_sidebar_tab(pilot, sidebar, tabs.get_tab(chat_tab))
         await wait_for(lambda: tabs.active == chat_tab, pilot=pilot)
         await switch_mode(main, pilot)
         expected = "tab-debug"
         await wait_for(lambda: tabs.active == expected and tabs.get_pane(expected).display, pilot=pilot)
+        assert not tabs.get_pane("tab-workspace").display
         assert not tabs.get_pane("tab-toc").display
         assert not tabs.get_pane("tab-tasks").display
         assert not tabs.get_pane("tab-context").display
@@ -397,12 +401,70 @@ async def test_workflow_sidebar_hides_chat_tabs_and_restores_selection(
         assert not tabs.query_one(Tabs).can_focus
 
 
+@pytest.mark.parametrize(("locale", "width"), [("en", 45), ("zh-Hans", 47)])
+async def test_entering_workflow_keeps_the_current_sidebar_tab_in_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locale: str, width: int
+) -> None:
+    monkeypatch.chdir(make_workdir(tmp_path))
+    app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine(), settings=Settings(locale=locale))
+    app.animation_level = "full"
+    async with app.run_test(size=(width, 28)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        content = main.query_one(SidebarPanel).query_one(TabbedContent)
+        tabs = content.query_one(Tabs)
+        strip = tabs.query_one("#tabs-scroll")
+        await wait_for(lambda: content.active == "tab-workspace" and screen_is_settled(app, main), pilot=pilot)
+        assert strip.scroll_offset.x == 0
+
+        await click_when_settled(pilot, "#mode-badge")
+        await wait_for(lambda: isinstance(app.screen, AppModeDialog) and app.screen.is_mounted, pilot=pilot)
+        picker = app.screen.query_one(OptionList)
+        picker.highlighted = 1
+
+        # Keep the scroll animation at its first frame until the workflow tabs have been laid out.
+        with monkeypatch.context() as animation_patch:
+            now = app.animator._get_time()
+            animation_patch.setattr(app.animator, "_get_time", lambda: now)
+            picker.action_select()
+            await wait_for(
+                lambda: app.screen is main and content.active == "tab-debug" and screen_is_settled(app, main),
+                description="workflow sidebar laid out",
+            )
+
+        await pilot.wait_for_scheduled_animations()
+        debug = content.get_tab("tab-debug")
+        assert strip.content_region.overlaps(debug.content_region)
+
+
+@pytest.mark.parametrize("chat_tab", ["tab-tasks", "tab-debug"])
+async def test_workflow_realigns_the_sidebar_after_scroll_reflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chat_tab: str
+) -> None:
+    monkeypatch.chdir(make_workdir(tmp_path))
+    app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine())
+    async with app.run_test(size=(45, 28)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        sidebar = main.query_one(SidebarPanel)
+        content = sidebar.query_one(TabbedContent)
+        strip = content.query_one("#tabs-scroll")
+        await click_sidebar_tab(pilot, sidebar, content.get_tab(chat_tab))
+        await wait_for(lambda: content.active == chat_tab and strip.scroll_x > 0, pilot=pilot)
+
+        # Textual's scroll reflow can update the tab geometry without notifying virtual_size watchers.
+        monkeypatch.setattr(strip, "_size_updated", partial(strip._size_updated, layout=False))
+        await switch_mode(main, pilot)
+        await wait_for(lambda: content.active == "tab-debug" and screen_is_settled(app, main), pilot=pilot)
+        assert strip.content_region.overlaps(content.get_tab("tab-debug").content_region)
+
+
 async def test_slow_source_read_does_not_switch_back_to_code_tab(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = make_workdir(tmp_path)
-    monkeypatch.chdir(project)
-    write_workflow(project, "tabs", python_workflow("def fn(value):\n    return value\n", "fn"))
+    workspace = make_workdir(tmp_path)
+    monkeypatch.chdir(workspace)
+    write_workflow(workspace, "tabs", python_workflow("def fn(value):\n    return value\n", "fn"))
     app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine())
     async with app.run_test(size=(120, 36)) as pilot:
         main = app._main_screen
@@ -437,10 +499,10 @@ async def test_slow_source_read_does_not_switch_back_to_code_tab(
 async def test_a_workflow_title_is_shown_without_terminal_controls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = make_workdir(tmp_path)
-    monkeypatch.chdir(project)
+    workspace = make_workdir(tmp_path)
+    monkeypatch.chdir(workspace)
     write_workflow(
-        project, "esc", python_workflow("def fn(value):\n    return value\n", "fn", title="Review\x1b[2JInjected")
+        workspace, "esc", python_workflow("def fn(value):\n    return value\n", "fn", title="Review\x1b[2JInjected")
     )
     app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine())
     async with app.run_test(size=(120, 40)) as pilot:

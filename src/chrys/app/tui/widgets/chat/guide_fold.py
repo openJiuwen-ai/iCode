@@ -35,6 +35,14 @@ class SameCellClick(_WidgetBase):
     def on_mouse_down(self, event: MouseDown) -> None:
         self._pressed_cell = event.screen_offset if event.button == 1 else None
 
+    def on_mouse_move(self, event: MouseMove) -> None:
+        if event.screen_offset != self._pressed_cell:
+            self._pressed_cell = None
+
+    def fold_click_at(self, origin: Widget, cell: Offset) -> bool:
+        """Whether a press at this screen cell would target this widget's fold gesture."""
+        return False
+
     def clicked_same_cell(self, event: Click) -> bool:
         pressed, self._pressed_cell = self._pressed_cell, None
         return event.button == 1 and event.screen_offset == pressed
@@ -56,7 +64,6 @@ class _Guide:
     member: GuideFoldMixin
     process: bool = False
     gap: FoldGap | None = None
-    gap_below: bool = False
     clickable: bool = True
 
 
@@ -67,7 +74,7 @@ class _Lit:
 
 
 _LIT: WeakKeyDictionary[Widget, _Lit] = WeakKeyDictionary()
-_GAP_LIT: WeakKeyDictionary[FoldGap, dict[bool, set[int]]] = WeakKeyDictionary()
+_GAP_LIT: WeakKeyDictionary[FoldGap, set[int]] = WeakKeyDictionary()
 
 
 def _light(painter: Widget, holder: object, color: Color, *, resample: bool) -> None:
@@ -108,9 +115,9 @@ def _light_guide(guide: _Guide, holder: object, *, resample: bool = False) -> No
     if color is None:
         return
     if (gap := guide.gap) is not None:
-        holders = _GAP_LIT.setdefault(gap, {}).setdefault(guide.gap_below, set())
+        holders = _GAP_LIT.setdefault(gap, set())
         if resample or not holders:
-            gap.set_gap_hover(guide.gap_below, color)
+            gap.set_gap_hover(color)
         holders.add(id(holder))
     else:
         for painter in guide.painters:
@@ -119,15 +126,12 @@ def _light_guide(guide: _Guide, holder: object, *, resample: bool = False) -> No
 
 def _unlight_guide(guide: _Guide, holder: object) -> None:
     if (gap := guide.gap) is not None:
-        sides = _GAP_LIT.get(gap, {})
-        holders = sides.get(guide.gap_below)
+        holders = _GAP_LIT.get(gap)
         if holders is not None:
             holders.discard(id(holder))
             if not holders:
-                del sides[guide.gap_below]
-                if not sides:
-                    del _GAP_LIT[gap]
-                gap.set_gap_hover(guide.gap_below, None)
+                del _GAP_LIT[gap]
+                gap.set_gap_hover(None)
     else:
         for painter in guide.painters:
             _unlight(painter, holder)
@@ -144,17 +148,15 @@ def _member_guide(member: GuideFoldMixin, *, clickable: bool) -> _Guide | None:
         return _Guide((body,), title, member, clickable=clickable)
     if not isinstance(member, FoldGap) or not member.ends_folded() or member.parent is None:
         return None
-    gap = member if member.gap_below else None
-    if gap is None:
-        entries = member.parent.displayed_children
-        index = entries.index(member)
-        following = entries[index + 1] if index + 1 < len(entries) else None
-        if isinstance(following, FoldGap) and following.gap_above:
-            gap = following
-    return _Guide((), title, member, gap=gap, gap_below=gap is member, clickable=clickable) if gap is not None else None
+    entries = member.parent.displayed_children
+    index = entries.index(member)
+    following = entries[index + 1] if index + 1 < len(entries) else None
+    if isinstance(following, FoldGap) and following.gap_above_from is member:
+        return _Guide((), title, member, gap=following, clickable=clickable)
+    return None
 
 
-type _GuideKey = Literal["process", "process_title", "member_title", "member_body"] | tuple[GuideFoldMixin, bool]
+type _GuideKey = Literal["process", "process_title", "member_title", "member_body"] | GuideFoldMixin
 
 
 class GuideHoverMixin(SameCellClick):
@@ -170,32 +172,31 @@ class GuideHoverMixin(SameCellClick):
         if not isinstance(self, FoldGap) or not self.display or cell not in self.region:
             return None
         content = self.content_region
-        below = self.gap_below and cell.y == content.bottom - 1
-        if below:
-            member = self
-        elif self.gap_above and cell.y == content.y:
-            member = self.gap_above_from
-        else:
-            return None
+        member = self.gap_above_from if cell.y == content.y else None
         if isinstance(member, GuideFoldMixin):
-            gap_x = content.x + self.gap_guide_offset(below=below)
+            gap_x = content.x + self.gap_guide_offset()
             if gap_x <= cell.x < gap_x + 2:
-                return member, below
+                return member
         return None
 
     def _guide_for_key(self, key: _GuideKey) -> _Guide | None:
-        if isinstance(key, tuple):
-            member, below = key
-            if member.display and member.can_toggle_from_guide():
-                from chrys.app.tui.widgets.chat.fold_gap import FoldGap
+        if isinstance(key, GuideFoldMixin) and key.display and key.can_toggle_from_guide():
+            from chrys.app.tui.widgets.chat.fold_gap import FoldGap
 
-                if isinstance(self, FoldGap):
-                    return _Guide((), member.guide_title(), member, gap=self, gap_below=below)
+            if isinstance(self, FoldGap):
+                return _Guide((), key.guide_title(), key, gap=self)
         return None
 
     def _guide_at(self, cell: Offset) -> _Guide | None:
         key = self._guide_key_at(cell)
         return self._guide_for_key(key) if key is not None else None
+
+    def fold_click_at(self, origin: Widget, cell: Offset) -> bool:
+        # Forwarded guide clicks can start on the entry or its own guide surface.
+        if origin is not self and not (isinstance(origin, GuideSurfaceMixin) and origin._guide_owner() is self):
+            return False
+        guide = self._guide_at(cell)
+        return guide is not None and guide.clickable
 
     def _click_guide(self, event: Click) -> bool:
         guide = self._guide_at(event.screen_offset)
@@ -259,7 +260,7 @@ class GuideHoverMixin(SameCellClick):
         if old is not None:
             # The same holder can light overlapping guides. Release only the pieces it left.
             if old.gap is not None:
-                if guide is None or old.gap is not guide.gap or old.gap_below != guide.gap_below:
+                if guide is None or old.gap is not guide.gap:
                     _unlight_guide(old, self)
             else:
                 next_painters = set(guide.painters) if guide is not None else set()
@@ -303,6 +304,9 @@ class GuideFoldMixin(GuideHoverMixin):
     def fold_from_guide(self) -> None:
         raise NotImplementedError
 
+    def fold_click_at(self, origin: Widget, cell: Offset) -> bool:
+        return (self.can_toggle_from_guide() and origin is self.guide_title()) or super().fold_click_at(origin, cell)
+
     def fold_member_guide(self, parent: Widget, *, before_fold: Callable[[], None] | None = None) -> None:
         if self.parent is parent and self.display and self.can_toggle_from_guide():
             if before_fold is not None:
@@ -345,6 +349,9 @@ class ProcessGuideMixin(GuideHoverMixin):
         parent = self.parent
         painters = tuple(entry for entry in self.guide_members() if entry.display and entry.parent is parent)
         return _Guide(painters, self, member, process=True, clickable=clickable)
+
+    def fold_click_at(self, origin: Widget, cell: Offset) -> bool:
+        return (origin is self and self._process_title_at(cell)) or super().fold_click_at(origin, cell)
 
     def _process_title_at(self, cell: Offset) -> bool:
         from chrys.app.tui.widgets.chat.fold_gap import FOLD_GAP_ROWS, FoldGap
