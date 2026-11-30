@@ -375,16 +375,17 @@ class BtwPanel(Vertical):
     BtwPanel BtwThinking { margin: 1 0 0 1; }
     BtwPanel #btw-error { height: auto; margin: 1 0 0 0; padding: 0 1; }
     /* The follow-up composer under the thread: one bordered input box like the main bar's,
-       its action button inside the same border, the queue note below it. */
+       its action button inside the same border, the queue note below it. The box wears the
+       app's inner-box border, not the card's accent frame. */
     BtwPanel #btw-input-row { height: auto; margin: 1 0 0 0; }
     BtwPanel #btw-input-box {
-        height: auto; max-height: 9;
-        border: round $tui-border-accent $border-opacity;
+        height: auto; max-height: 6;
+        border: round $tui-border-primary-darken-3 $inner-border-opacity;
     }
     BtwPanel #btw-input-box > BtwFollowUpInput,
     BtwPanel #btw-input-box > BtwFollowUpInput:focus {
         width: 1fr; min-width: 4;
-        height: auto; max-height: 6;
+        height: auto; max-height: 4;
         border: none;
         background: $foreground 4%;
         padding: 0 0 0 1;
@@ -393,8 +394,9 @@ class BtwPanel(Vertical):
         scrollbar-background-active: $foreground 20%;
     }
     BtwPanel #btw-input-box > #btw-follow-up-send {
-        width: auto; height: 1;
-        border: none; padding: 0 1;
+        width: auto; min-width: 0; height: 1;
+        border: none; padding: 0;
+        margin: 0 1;
         background: $accent; color: $button-color-foreground;
     }
     BtwPanel #btw-input-box > #btw-follow-up-send:hover,

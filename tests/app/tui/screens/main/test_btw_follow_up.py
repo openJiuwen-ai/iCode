@@ -390,9 +390,21 @@ async def test_the_composer_matches_the_main_input_bars_shell(tmp_path: Any) -> 
         assert button.styles.background is not None
         assert button.styles.background != "transparent"
 
+        # The box wears the app's inner-box border, distinct from the card's accent frame.
+        assert box.styles.border[1][1] != panel.styles.border[1][1]
+        # The button keeps a one-cell gap from the text area and from the box's right border.
+        assert button.region.x == composer.region.right + 1
+        assert button.region.right == box.content_region.right - 1
+
         height = box.region.height
         composer.focus()
         await _settle(app, pilot)
         # Focusing must not grow the box: the composer's focus border stays suppressed.
         assert box.region.height == height
         assert not composer.styles.border
+
+        # Four lines is the composer's cap: more text scrolls instead of growing the box.
+        composer.load_text("\n".join(f"line {index}" for index in range(10)))
+        await _settle(app, pilot)
+        assert box.region.height == 6  # the round border plus four text rows
+        assert composer.show_vertical_scrollbar is True
