@@ -182,8 +182,17 @@ _SUPPORTED_CONFIG_OPTIONS: tuple[AcpConfigOption, ...] = (
 class AcpSessionError(RuntimeError):
     """Raised when an ACP session request cannot be fulfilled."""
 
-    def __init__(self, message: str, *, display_message: MessageRef | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        display_message: MessageRef | None = None,
+        short_message: str | None = None,
+    ) -> None:
         self.display_message = display_message
+        # What a JSON-RPC ``message`` should show when ``message`` itself is too
+        # long to survive truncation; ``None`` means "use ``message``".
+        self.short_message = short_message
         super().__init__(message)
 
 
@@ -195,6 +204,29 @@ def _agent_profile_not_found(name: str, registry: AgentProfileRegistry) -> AcpSe
     """
     error = agent_profile_not_found(name, registry)
     return AcpSessionError(error.args[0], display_message=error.display_message)
+
+
+def _model_profile_not_found(profile_id: str, registry: ModelProfileRegistry) -> AcpSessionError:
+    """The error both ACP model lookups raise, naming a corrupt file and its reason.
+
+    A file with a YAML error and an id nobody registered both read as "not
+    found", so the directory is re-read to tell the two apart.  The long
+    sentence carries everything for ``data["details"]``; the short one repeats
+    the parse reason after the base clause, because a JSON-RPC ``message`` is
+    cut to 500 characters and the available list can fill that on its own.
+    """
+    user_dir = registry.user_directory
+    scan = read_model_profile_dir(user_dir) if user_dir is not None else None
+    facts = profile_miss_facts(profile_id, selectable_model_labels(registry.list_profiles()), scan)
+    base = f"Model profile not found: {profile_id}"
+    long = profile_miss_sentence(facts, base=base, available_label="Available model profiles")
+    short = profile_miss_sentence(
+        facts,
+        base=base,
+        available_label="Available model profiles",
+        include_available=False,
+    )
+    return AcpSessionError(long, short_message=short)
 
 
 class _WorkspaceChangeError(AcpSessionError):
@@ -378,7 +410,11 @@ class AcpSessionManager:
         if not self._agent_registry.list_names():
             self._agent_registry.load_all()
         if not self._model_registry.list_ids():
-            self._model_registry.load_all()
+            # Re-read the directory this registry already owns.  ``load_all()``
+            # with no argument would fall back to the host default directory and
+            # overwrite ``user_directory``, so a directory holding only unreadable
+            # files would lose the path the diagnostic needs to name.
+            self._model_registry.load_all(self._model_registry.user_directory)
 
     def list_agent_profiles(self) -> list[dict[str, object]]:
         """Return available agent profile summaries."""
@@ -579,23 +615,12 @@ class AcpSessionManager:
     def get_model_profile(self, profile_id: str) -> ModelProfile:
         """Look up the saved profile used by ACP reads and credential restoration."""
         if not self._model_registry.list_ids():
-            self._model_registry.load_all()
+            # Same reason as ``load_registries``: keep the directory this registry
+            # owns instead of silently adopting the host default.
+            self._model_registry.load_all(self._model_registry.user_directory)
         profile = self._model_registry.get(profile_id)
         if profile is None:
-            # A model file with a YAML error and an id nobody registered both read as
-            # "not found", so the client cannot tell a typo from a corrupt file.  The
-            # re-read names the file; the whole sentence stays on one line because the
-            # JSON-RPC message is this text's first line.
-            user_dir = self._model_registry.user_directory
-            scan = read_model_profile_dir(user_dir) if user_dir is not None else None
-            facts = profile_miss_facts(profile_id, selectable_model_labels(self._model_registry.list_profiles()), scan)
-            raise AcpSessionError(
-                profile_miss_sentence(
-                    facts,
-                    base=f"Model profile not found: {profile_id}",
-                    available_label="Available model profiles",
-                )
-            )
+            raise _model_profile_not_found(profile_id, self._model_registry)
         return profile
 
     def read_model_profile(self, profile_id: str) -> dict[str, object]:
@@ -1341,9 +1366,9 @@ class AcpSessionManager:
         session = self.get(session_id)
         async with self._mutating_session(session):
             self.load_registries()
-            if not profile_id or self._model_registry.get(profile_id) is None:
-                msg = f"Model profile not found: {profile_id}"
-                raise AcpSessionError(msg)
+            # Resolve through the shared lookup so a corrupt model file is named
+            # with its path and parse reason here too, not just on read.
+            self.get_model_profile(profile_id)
             return await self._await_runtime_mutation_locked(
                 session,
                 SetModelProfile(profile_id=profile_id, session_id=session.session_id),

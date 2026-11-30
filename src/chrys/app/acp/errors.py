@@ -43,18 +43,32 @@ def summary(text: str) -> str:
 
 
 def _detailed(code: int, generic: str, data: dict[str, Any]) -> RequestError:
-    details = data.get("details")
-    message = summary(details) if isinstance(details, str) else ""
-    return RequestError(code, message or generic, to_json_object(data))
+    """A JSON-RPC error whose message is ``data["message"]`` if given, else ``data["details"]``.
+
+    ``details`` holds the whole text and can exceed what a one-line message may
+    show, so a caller that has a deliberately shorter wording passes it as
+    ``message``.  That key is a hint for this function only: it never reaches
+    the client in ``data``, and *data* itself is left unmodified.
+    """
+    payload = dict(data)
+    explicit = payload.pop("message", None)
+    details = payload.get("details")
+    if isinstance(explicit, str):
+        text = summary(explicit)
+    elif isinstance(details, str):
+        text = summary(details)
+    else:
+        text = ""
+    return RequestError(code, text or generic, to_json_object(payload))
 
 
 def internal_error(data: dict[str, Any]) -> RequestError:
-    """-32603, whose message is ``data["details"]`` when it has one."""
+    """-32603, whose message is ``data["message"]``, else ``data["details"]``, when it has one."""
     return _detailed(INTERNAL_ERROR_CODE, _INTERNAL_ERROR, data)
 
 
 def invalid_params(data: dict[str, Any]) -> RequestError:
-    """-32602, whose message is ``data["details"]`` when it has one."""
+    """-32602, whose message is ``data["message"]``, else ``data["details"]``, when it has one."""
     return _detailed(INVALID_PARAMS_CODE, _INVALID_PARAMS, data)
 
 

@@ -604,7 +604,14 @@ async def _check_bindings(preview: WorkflowPreview, settings: Settings) -> None:
     agents, models = await asyncio.to_thread(_registries)
     admitted_settings, _model = admission_settings(settings, None, models)
     try:
-        admit_manifest(preview.manifest, agent_registry=agents, model_registry=models, settings=admitted_settings)
+        admit_manifest(
+            preview.manifest,
+            agent_registry=agents,
+            model_registry=models,
+            settings=admitted_settings,
+            # ``_model_hint`` below prints the same list on its help line.
+            include_available_models=False,
+        )
     except AdmissionError as exc:
         hint = None
         if exc.code == REJECT_AGENT_PROFILE_MISSING:

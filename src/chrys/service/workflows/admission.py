@@ -105,6 +105,7 @@ def admit_manifest(
     agent_registry: AgentProfileRegistry,
     model_registry: ModelProfileRegistry | None,
     settings: Settings,
+    include_available_models: bool = True,
 ) -> AdmittedManifest:
     """Validate the manifest as a graph and bind every agent node, in node order.
 
@@ -113,6 +114,10 @@ def admit_manifest(
     profile's own model binding applies exactly as it does for a sub-agent.
     ACP profiles use their remote model id unless the node explicitly overrides
     it with a selectable Chrys model profile; no kernel client is constructed.
+
+    ``include_available_models=False`` drops the model list from the message a
+    mistyped ``model=`` produces.  Only a caller whose own hint line already
+    lists those profiles sets it, so the same list is not printed twice.
     """
     try:
         graph = GraphSpec.from_manifest(manifest)
@@ -160,6 +165,9 @@ def admit_manifest(
                         facts,
                         base=f"Node {node_id!r} names model profile {model_selector!r}, which is not available",
                         available_label="Available model profiles",
+                        # ``workflow validate`` prints the same list on its help
+                        # line, so repeating it here would show it twice.
+                        include_available=include_available_models,
                     ),
                     node_id=node_id,
                 )

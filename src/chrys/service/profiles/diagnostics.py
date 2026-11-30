@@ -46,6 +46,11 @@ def profile_miss_facts(
     )
 
 
+def _single_line(text: str) -> str:
+    """*text* with control characters and Unicode line breaks folded to spaces."""
+    return "".join(" " if ch < " " or ch == "\x7f" or ch in "\u2028\u2029" else ch for ch in text)
+
+
 def profile_miss_sentence(
     facts: ProfileMissFacts,
     *,
@@ -59,13 +64,15 @@ def profile_miss_sentence(
     A caller whose own hint line already lists the available names should pass
     ``include_available=False`` so the same list is not said twice; the
     unreadable notes stay in the sentence either way, because nothing else
-    reports them.
+    reports them.  Profile names are user text and may contain line breaks,
+    which are folded so the list stays on the caller's one-line sentence (and
+    inside whatever prefix comes before it).
     """
     parts = [base.rstrip(".")]
     if facts.available and include_available:
-        parts.append(f"{available_label}: {', '.join(facts.available)}")
+        parts.append(f"{available_label}: {_single_line(', '.join(facts.available))}")
     if facts.unreadable:
-        parts.append(f"{unreadable_label}: {', '.join(facts.unreadable)}")
+        parts.append(f"{unreadable_label}: {_single_line(', '.join(facts.unreadable))}")
     return ". ".join(parts) + "."
 
 

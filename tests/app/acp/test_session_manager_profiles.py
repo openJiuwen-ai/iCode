@@ -14,7 +14,8 @@ from acp import RequestError
 from chrys.app.acp import session_manager as session_manager_module
 from chrys.app.acp.errors import INVALID_PARAMS_CODE
 from chrys.app.acp.server import ChrysAcpServer
-from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager
+from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager, ManagedSession
+from chrys.foundation.events.bus import EventBus
 from chrys.service.profiles.agents.loader import load_profile_from_yaml
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
@@ -29,6 +30,7 @@ from chrys.service.profiles.models.schema import ModelProfile
 from tests.app.acp._session_manager_fakes import (
     _acp_manager,
     _acp_profile,
+    _InjectHost,
     _manager,
     _mcp_profile,
     _profile_manager,
@@ -970,3 +972,147 @@ def _model_registry(directory: Path) -> ModelProfileRegistry:
     registry.install_profiles(target, scan)
     registry.register(ModelProfile(id="m1", name="Model", provider="mock", model_id="m1-model"))
     return registry
+
+
+def _registry_from_directory(directory: Path) -> ModelProfileRegistry:
+    """A registry loaded from *directory* that keeps it as its user directory.
+
+    Nothing is registered beyond what the directory itself holds, so a directory
+    of unreadable files leaves the registry empty and the "reload if empty" paths
+    run on the real thing.
+    """
+    registry = ModelProfileRegistry()
+    target, scan = registry.read_profiles(directory)
+    registry.install_profiles(target, scan)
+    return registry
+
+
+def _manager_with_active_session(model_registry: ModelProfileRegistry, cwd: Path) -> AcpSessionManager:
+    """A manager whose one live session lets ``set_model_profile`` reach the model lookup."""
+    agent_registry = AgentProfileRegistry()
+    agent_registry.register(AgentProfile(name="Code"))
+    manager = _profile_manager("Code", agent_registry, model_registry)
+    manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
+        session_id="s1",
+        cwd=str(cwd),
+        profile_name="Code",
+        host=_InjectHost(EventBus(), is_turn_active=False),  # ty: ignore[invalid-argument-type]
+    )
+    return manager
+
+
+def _plant_model(directory: Path, profile_id: str, name: str) -> Path:
+    """Write one selectable model profile; returns its file."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{profile_id}.yaml"
+    path.write_text(
+        f'id: {profile_id}\nname: "{name}"\nprovider: mock\nmodel_id: {profile_id}-model\n',
+        encoding="utf-8",
+    )
+    return path
+
+
+async def test_set_model_profile_names_the_unreadable_file_when_nothing_loaded(tmp_path: Path) -> None:
+    """``session/set_model`` used to inline its own lookup and report a bare "not found".
+
+    A directory holding only a corrupt YAML loads no profile at all, so both
+    "reload if empty" paths run.  They must re-read the directory the registry
+    already owns: the host default directory has nothing to report, so the path
+    and the parse reason would otherwise be lost.
+    """
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("id: [unclosed\n", encoding="utf-8")
+    registry = _registry_from_directory(tmp_path)
+    manager = _manager_with_active_session(registry, tmp_path)
+
+    with pytest.raises(AcpSessionError) as info:
+        await manager.set_model_profile("s1", "broken")
+
+    assert str(broken) in str(info.value)
+    assert "Invalid YAML" in str(info.value)
+    # The empty-registry reload kept the directory it was given.
+    assert registry.user_directory == tmp_path
+
+
+def _details_of(failed: pytest.ExceptionInfo[RequestError]) -> str:
+    """The long sentence a failed wire call kept in ``data["details"]``."""
+    data = failed.value.data
+    assert isinstance(data, dict)
+    details = data["details"]
+    assert isinstance(details, str)
+    return details
+
+
+async def test_set_model_profile_reports_a_broken_file_as_invalid_params(tmp_path: Path) -> None:
+    """The switch keeps its error class (-32602) and now says why the id was missing."""
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("id: [unclosed\n", encoding="utf-8")
+    registry = _registry_from_directory(tmp_path)
+    manager = _manager_with_active_session(registry, tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+
+    with pytest.raises(RequestError) as failed:
+        await server.set_session_model("broken", "s1")
+
+    assert failed.value.code == INVALID_PARAMS_CODE
+    details = _details_of(failed)
+    assert str(broken) in details
+    assert "Invalid YAML" in details
+    assert "Invalid YAML" in str(failed.value)
+
+
+async def test_set_model_message_keeps_the_parse_reason_beside_many_long_names(tmp_path: Path) -> None:
+    """A JSON-RPC message is cut to 500 characters; the reason must survive that cut.
+
+    The available list renders before the unreadable files, so seven long names
+    fill the budget on their own.  The message therefore carries the shorter
+    wording, while ``details`` keeps the list for a client that can show it.
+    """
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("id: [unclosed\n", encoding="utf-8")
+    for index in range(7):
+        _plant_model(
+            tmp_path,
+            f"long-{index}",
+            f"Extremely Long Model Profile Name Number {index:02d} Kept Long On Purpose",
+        )
+    manager = _manager_with_active_session(_registry_from_directory(tmp_path), tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+
+    with pytest.raises(RequestError) as failed:
+        await server.set_session_model("ghost", "s1")
+
+    message = str(failed.value)
+    details = _details_of(failed)
+    assert "Available model profiles" in details
+    assert len(details) > 500, "the long sentence must be the one that does not fit"
+    assert len(message) <= 500
+    assert "broken.yaml" in message
+    assert "Invalid YAML" in message
+
+
+async def test_set_model_message_folds_a_line_break_in_a_profile_name(tmp_path: Path) -> None:
+    """A profile name is user text and may contain a newline.
+
+    A JSON-RPC message is one line, so a folded name keeps the whole sentence
+    (and the parse reason after it) on that line instead of losing everything
+    after the first break.
+    """
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("id: [unclosed\n", encoding="utf-8")
+    (tmp_path / "wrapped.yaml").write_text(
+        'id: wrapped\nname: "LineOne\\nLineTwo"\nprovider: mock\nmodel_id: wrapped-model\n',
+        encoding="utf-8",
+    )
+    manager = _manager_with_active_session(_registry_from_directory(tmp_path), tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+
+    with pytest.raises(RequestError) as failed:
+        await server.set_session_model("ghost", "s1")
+
+    message = str(failed.value)
+    details = _details_of(failed)
+    assert "\n" not in details
+    assert "LineOne LineTwo (wrapped)" in details
+    assert "\n" not in message
+    assert "Invalid YAML" in message

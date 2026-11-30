@@ -159,6 +159,19 @@ def test_an_unknown_node_model_is_rejected() -> None:
     assert "'nope'" in info.value.message
 
 
+def test_a_run_still_lists_the_model_profiles_a_node_could_pick() -> None:
+    """Nothing but the message lists the models on a run, so it keeps them.
+
+    ``workflow validate`` adds its own ``model=`` help line and turns the list
+    off; a run has no such line, so dropping the list would leave the reader
+    with the bad value and no way to pick a good one.
+    """
+    agents, models, settings = _registries()
+    with pytest.raises(AdmissionError) as info:
+        admit_manifest(_manifest(model="nope"), agent_registry=agents, model_registry=models, settings=settings)
+    assert "Available model profiles: default (default-model), fast (fast-model)" in info.value.message
+
+
 def test_a_profile_that_resolves_to_no_usable_model_is_rejected() -> None:
     agents, _models, _settings = _registries()
     with pytest.raises(AdmissionError) as info:
