@@ -20,6 +20,7 @@ from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotRef, file_snapshot_inline_char_limit
 from chrys.app.tui.widgets.chat.messages import ErrorMessage, UserMessage
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
+from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     Error,
@@ -46,6 +47,7 @@ from tests.support.tui_helpers import (
     main_screen_state_at,
     make_session_handler,
     status_text,
+    workspace_session_rows,
 )
 from tests.support.waiting import wait_for
 
@@ -65,11 +67,17 @@ async def test_failed_session_load_after_close_clears_the_transcript_and_shows_t
         "chrys.app.tui.util.git_branch.GitBranchMonitor._start_observer", lambda _monitor, _target: None
     )
     app = make_chrys_app(tmp_path / "state", engine=engine, event_bus=engine.event_bus, state_store=store)
-    async with app.run_test() as pilot:
+    async with app.run_test(size=(120, 40)) as pilot:
         screen = app.screen
         assert isinstance(screen, MainScreen)
         await screen._sessions.do_session_restore(sid)
         assert [message.text for message in screen.query(UserMessage)] == ["first", "second"]
+        panel = screen.query_one(WorkspacePanel)
+        await wait_for(
+            lambda: any(row_id == sid and current for row_id, _title, current in workspace_session_rows(panel)),
+            pilot=pilot,
+            description="the sidebar marks the active session",
+        )
         if action in {"resume", "restore-workspace"}:
             await store.save_session("another-session", {"messages": [Message("user", ["resume target"])]})
 
@@ -127,10 +135,23 @@ async def test_failed_session_load_after_close_clears_the_transcript_and_shows_t
 
         if action == "clear":
             assert not (store.session_dir(sid) / "session.json").exists()
+            await wait_for(
+                lambda: all(row_id != sid for row_id, _title, _current in workspace_session_rows(panel)),
+                pilot=pilot,
+                description="the sidebar drops the deleted session",
+            )
         else:
-            await screen._sessions.do_session_restore(sid)
+            await wait_for(
+                lambda: panel.can_restore_session(sid), pilot=pilot, description="the sidebar can reopen the saved chat"
+            )
+            panel.post_message(WorkspacePanel.SessionSelected(sid))
+            await wait_for(lambda: screen.chat_session_id == sid, pilot=pilot, description="saved chat reopened")
             expected = ["first"] if action == "rollback" else ["first", "second"]
-            assert [message.text for message in screen.query(UserMessage)] == expected
+            await wait_for(
+                lambda: [message.text for message in screen.query(UserMessage)] == expected,
+                pilot=pilot,
+                description="saved transcript restored",
+            )
 
 
 def test_do_session_restore_ignores_running_agent() -> None:
@@ -204,9 +225,9 @@ async def test_declining_startup_workspace_keeps_the_legacy_checkpoint_in_place(
     resolved = await store.resolve_startup_session(session_id)
     assert resolved is not None
 
-    async def decline(path: str, workspace_restore: bool) -> None:
+    async def decline(path: str, workspace_name: str | None) -> None:
         assert path == str(missing_cwd)
-        assert not workspace_restore
+        assert workspace_name is None
         assert legacy.is_file() and not primary.exists()
 
     async def unexpected_publish(event: object) -> None:

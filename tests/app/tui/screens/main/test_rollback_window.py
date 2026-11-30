@@ -17,7 +17,9 @@ from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
 from chrys.app.tui.widgets.chat.messages import MessageRollbackButton, UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
+from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.events.types import SessionNew, UserRollback
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.service.approval.policy import ApprovalMode
@@ -34,6 +36,7 @@ from chrys.service.state.store import JsonFileStateStore
 from tests.support.engines import AgentEngineFactory
 from tests.support.pipeline_helpers import make_mock_settings_and_registry
 from tests.support.tui_app_harness import make_chrys_app
+from tests.support.tui_helpers import settle_workspace_page_reads, workspace_session_titles
 from tests.support.waiting import (
     ENGINE_TEST_WAIT_TIMEOUT,
     ENGINE_TURN_TIMEOUT,
@@ -192,3 +195,15 @@ async def test_seventh_turn_prunes_first_two_message_links_but_keeps_session_sta
         # The session start needs no snapshot: `/rollback to 0` and the picker keep it after pruning.
         assert [value for _label, value in modal._build_turn_options()] == [6, 5, 4, 3, 2, 0]
         await pilot.press("escape")
+        await wait_for(lambda: app.screen is main, pilot=pilot)
+
+        original = engine.session_id
+        assert original is not None
+        workspace = main.query_one(WorkspacePanel)
+        assert workspace._saved_entry(original) is not None
+        await bus.publish(UserRollback(session_id=original, target_turn=0), raise_handler_errors=True)
+        assert not (store.session_dir(original) / "session.json").exists()
+        await bus.publish(SessionNew(), raise_handler_errors=True)
+        await wait_for(lambda: workspace._current_id not in {"", original}, pilot=pilot)
+        await settle_workspace_page_reads(workspace)
+        assert original not in workspace_session_titles(workspace)

@@ -141,6 +141,8 @@ _RETRY_COUNTDOWN = msg("tui.chat.retry_countdown", fallback="Retrying in {second
 _RETRY_STARTED = msg("tui.chat.retry_started", fallback="Retrying ({attempt}/{max_attempts})...")
 _RETRY_NOW = msg("tui.chat.retry_now", fallback="Retry Now")
 MESSAGE_TIMESTAMP = msg("tui.chat.message_timestamp", fallback="- {hour}:{minute}")
+MESSAGE_DATE = msg("tui.chat.message_date", fallback="- {month}/{day} {hour}:{minute}")
+MESSAGE_FULL_DATE = msg("tui.chat.message_full_date", fallback="- {month}/{day}/{year} {hour}:{minute}")
 _RETRY_COUNTDOWN_TICK_SLACK_SECONDS = 0.02
 """How long after the remaining time crosses a whole second the countdown repaints, so it reads the new second."""
 _RETRY_NOW_GAP_CELLS = 2
@@ -188,13 +190,22 @@ def _aware_created_at(value: Any) -> datetime | None:
 
 
 def format_message_created_at(value: Any, resolve_message: Callable[[MessageRef], str] = format_message) -> str:
-    """Format a persisted message timestamp in the user's local time, on a 24-hour clock."""
+    """Always show local time, adding a localized date and, in other years, the year."""
     dt = _aware_created_at(value)
     if dt is None:
         return ""
 
     local = dt.astimezone()
-    return resolve_message(MESSAGE_TIMESTAMP.bind(hour=f"{local.hour:02d}", minute=f"{local.minute:02d}"))
+    today = datetime.now().astimezone().date()
+    hour, minute = f"{local.hour:02d}", f"{local.minute:02d}"
+    if local.date() == today:
+        return resolve_message(MESSAGE_TIMESTAMP.bind(hour=hour, minute=minute))
+    month, day = local.month, local.day
+    if local.year == today.year:
+        return resolve_message(MESSAGE_DATE.bind(month=month, day=day, hour=hour, minute=minute))
+    return resolve_message(
+        MESSAGE_FULL_DATE.bind(year=f"{local.year:04d}", month=month, day=day, hour=hour, minute=minute)
+    )
 
 
 def turn_duration_ms(started_at: Any, finished_at: Any) -> int | None:

@@ -130,9 +130,29 @@ async def test_chat_panel_clear_preserves_runtime_metadata_for_replay_and_live_h
         assert panel.query_one(AgentMessage)._copy_label() == "Code Agent"
 
 
-async def test_chat_panel_replay_uses_created_at_metadata() -> None:
-    created_at = datetime.now(UTC).replace(second=0, microsecond=0)
-    expected = format_message_created_at(created_at)
+@pytest.mark.parametrize("age", ["today", "yesterday", "last_year"])
+@pytest.mark.parametrize("locale", ["en", "zh-Hans"])
+async def test_chat_panel_replay_uses_created_at_metadata(age: str, locale: str) -> None:
+    # Resolve the UTC offset only after choosing the target local date, which may use a different DST offset.
+    today = datetime.now(UTC).astimezone().replace(tzinfo=None, hour=12, minute=34, second=0, microsecond=0)
+    local = today
+    if age == "yesterday":
+        local = today - timedelta(days=1)
+    elif age == "last_year":
+        local = today.replace(year=today.year - 1, month=1, day=2)
+    created_at = local.astimezone(UTC)
+    if age == "today":
+        expected = "- 12:34"
+    else:
+        if locale == "zh-Hans":
+            date = f"{local.month}月{local.day}日"
+            if local.year != today.year:
+                date = f"{local.year:04d}年{date}"
+        else:
+            date = f"{local.month}/{local.day}"
+            if local.year != today.year:
+                date = f"{date}/{local.year:04d}"
+        expected = f"- {date} 12:34"
 
     raw_messages = [
         {
@@ -166,7 +186,7 @@ async def test_chat_panel_replay_uses_created_at_metadata() -> None:
         },
     ]
 
-    async with ChatPanelApp().run_test() as pilot:
+    async with ChatPanelApp(Localizer(locale)).run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         panel.set_profile("Code Agent")
         await panel.replay_history(raw_messages, initial_profile="Code Agent")

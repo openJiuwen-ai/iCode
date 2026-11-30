@@ -191,6 +191,7 @@ WORKSPACE_WARNING_CODES: frozenset[str] = frozenset(
     {
         "workspace_registry_unreadable",
         "workspace_membership_write_failed",
+        "workspace_membership_saved_open_failed",
         "workspace_selected",
         WORKSPACE_REFERENCE_MISSING,
     }

@@ -573,7 +573,7 @@ class AgentEngine:
     async def shutdown(self) -> None:
         # Closing is declared before the active workflow run is drained: a requester queued behind that
         # run is refused as shutting down instead of being admitted into a session that is going away.
-        self._session.mark_closing()
+        self._lifecycle.begin_shutdown()
         # An input still being admitted ends now, and whatever it waits on with it (a hook's
         # confirmation, a prompt shortcut's commands), whoever is driving the admission.
         self._turns.turn_state.input_operations.invalidate_all("shutdown")
