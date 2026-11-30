@@ -86,10 +86,12 @@ def _make_screen_for_running_toggle() -> SimpleNamespace:
     from chrys.app.tui.widgets.chat.panel import ChatPanel
     from chrys.app.tui.widgets.chrome.input_bar import InputBar
 
+    focus_calls: list[str] = []
     input_bar = SimpleNamespace(
         agent_running=False,
         locked=False,
         unlock_and_keep=lambda: None,
+        focus_input=lambda: focus_calls.append("focus"),
     )
     chat_panel = SimpleNamespace(agent_running=False)
     engine = SimpleNamespace(session_generation=1)
@@ -132,6 +134,7 @@ def _make_screen_for_running_toggle() -> SimpleNamespace:
         query_one=query_one,
         refresh_bindings=lambda: None,
         focused=None,
+        _focus_calls=focus_calls,
     )
 
 
@@ -208,6 +211,28 @@ def test_running_generation_changes_only_when_a_new_turn_starts() -> None:
     assert screen._state.run.generation == 2
     assert screen._live_diff.file_mutations == {}
     assert screen._events.attention_resets == 2
+
+
+def test_only_a_real_turn_end_takes_the_keyboard_back_from_the_card() -> None:
+    """A redundant stop delivery leaves the card's composer alone; a turn's own end takes it back."""
+    from chrys.app.tui.screens.main.screen import MainScreen
+    from chrys.app.tui.widgets.btw import BtwFollowUpInput
+
+    screen = _make_screen_for_running_toggle()
+    screen.focused = BtwFollowUpInput()
+
+    # A stop with no turn of its own behind it (a session-in-use error) is not a handoff.
+    MainScreen._set_agent_running(screen, False)
+    assert screen._focus_calls == []
+
+    # The one stop that ends a real turn hands the keyboard back to the main bar.
+    MainScreen._set_agent_running(screen, True)
+    MainScreen._set_agent_running(screen, False)
+    assert screen._focus_calls == ["focus"]
+
+    # And only once: a second stop delivery does not repeat it.
+    MainScreen._set_agent_running(screen, False)
+    assert screen._focus_calls == ["focus"]
 
 
 def test_inline_ask_user_submit_publishes_response() -> None:
