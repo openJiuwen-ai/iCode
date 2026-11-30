@@ -335,7 +335,9 @@ class SideQuestions:
         try:
             if not self._is_current(active):
                 return
-            thread_history = await self._load_thread_history(active.thread_id)
+            # A first question opens its own thread: its id is minted for the round, so
+            # nothing can sit under it — the thread read is a follow-up's cost alone.
+            thread_history = await self._load_thread_history(active.thread_id) if active.follow_up else ()
             if not self._is_current(active):
                 return
             decision = await check_operation(
