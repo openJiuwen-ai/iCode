@@ -10,7 +10,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import ApprovalAutoFulfillBlocked, ApprovalReviewed
-from chrys.service.approval.review_types import ApprovalJudgeInput as ApprovalJudgeInput
+from chrys.foundation.models.approval_evidence import ApprovalEvidence
+from chrys.service.approval.review_types import (
+    ApprovalJudgeInput as ApprovalJudgeInput,
+)
+from chrys.service.approval.review_types import (
+    ApprovalReviewRequest,
+    EvidenceApprovalJudge,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -29,6 +36,36 @@ def _record_verdict(verdict: JudgeVerdict, callback: Callable[[JudgeVerdict], No
             callback(verdict)
         except Exception:
             _log.warning("Approval audit callback failed", exc_info=True)
+
+
+async def _invoke_judge(
+    judge: ApprovalJudge | EvidenceApprovalJudge,
+    *,
+    judge_input: ApprovalJudgeInput,
+    evidence: ApprovalEvidence,
+    request_id: str,
+    log_dir: Path | None,
+) -> JudgeVerdict:
+    """Dispatch explicitly to ``EvidenceApprovalJudge`` or adapt legacy ``evaluate()`` doubles."""
+    if isinstance(judge, EvidenceApprovalJudge):
+        return await judge.evaluate_request(
+            ApprovalReviewRequest(
+                judge_input=judge_input,
+                evidence=evidence,
+                request_id=request_id,
+                log_dir=log_dir,
+            )
+        )
+    return await judge.evaluate(
+        user_message=judge_input.user_message,
+        user_messages=list(judge_input.user_messages),
+        tool_name=judge_input.tool_name,
+        tool_kind=judge_input.tool_kind,
+        args=judge_input.args,
+        workspace_roots=list(judge_input.workspace_roots),
+        request_id=request_id,
+        log_dir=log_dir,
+    )
 
 
 class ApprovalDecisionArbiter:
@@ -50,13 +87,14 @@ class ApprovalDecisionArbiter:
         self,
         *,
         request_id: str,
-        judge: ApprovalJudge,
+        judge: ApprovalJudge | EvidenceApprovalJudge,
         judge_input: ApprovalJudgeInput,
         decision_future: asyncio.Future[Any],
         approved_value: Any,
         log_dir: Path | None,
         on_verdict: Callable[[JudgeVerdict], None] | None = None,
         attempt: ApprovalAttempt | None = None,
+        evidence: ApprovalEvidence | None = None,
     ) -> None:
         """Publish a verdict and fulfil only while the attempt is valid and undecided."""
         from chrys.service.approval.judge import FormalEvaluationCancelled, JudgeVerdict
@@ -66,13 +104,10 @@ class ApprovalDecisionArbiter:
         if decision_future.done() or (attempt is not None and not attempt.can_judge()):
             return
         try:
-            verdict = await judge.evaluate(
-                user_message=judge_input.user_message,
-                user_messages=list(judge_input.user_messages),
-                tool_name=judge_input.tool_name,
-                tool_kind=judge_input.tool_kind,
-                args=judge_input.args,
-                workspace_roots=list(judge_input.workspace_roots),
+            verdict = await _invoke_judge(
+                judge,
+                judge_input=judge_input,
+                evidence=evidence if evidence is not None else ApprovalEvidence(),
                 request_id=request_id,
                 log_dir=log_dir,
             )

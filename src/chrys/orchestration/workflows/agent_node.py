@@ -43,6 +43,7 @@ from chrys.foundation.events.types import (
     InvocationStarted,
 )
 from chrys.foundation.hosted_tools import HostedToolStatus
+from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
 from chrys.foundation.trajectory.context import TRAJECTORY_CONTEXT_KWARG, TrajectoryContext, workflow_node_actor
@@ -779,7 +780,10 @@ class WorkflowAgentShell:
 
     def _drop_continuation_token(self) -> None:
         if isinstance(self._parts, KernelNodeParts):
-            drop_continuation_token(self._parts.run_kwargs)
+            drop_continuation_token(
+                self._parts.run_kwargs,
+                session=self._backend.session if isinstance(self._backend, KernelConversation) else None,
+            )
 
     async def _interruptible_sleep(self, seconds: int) -> bool:
         for _ in range(max(0, seconds)):
@@ -861,6 +865,7 @@ class WorkflowAgentShell:
     def _seed_input(self) -> list[Any]:
         message = Message("user", [self._user_prompt(self._prompt)])
         ensure_analytics_item_id(message.additional_properties, item_id=self._seed_item_id)
+        stamp_message_source(message.additional_properties, "workflow_generated")
         return [message]
 
     # ------------------------------------------------------------------ events

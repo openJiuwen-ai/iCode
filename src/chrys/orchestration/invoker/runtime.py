@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.models.approval_evidence import AskUserEvidenceRegistry, InheritedApprovalContext
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.retry import RetryAttemptInfo
     from chrys.foundation.util.chrys_headers import RequestScope
@@ -138,6 +139,8 @@ class ApprovalInputs(TypedDict):
     session_archive_read_roots: NotRequired[list[Path] | None]
     turn_context: NotRequired[TurnContextHolder | None]
     extension_hooks: NotRequired[ExtensionToolHooks | None]
+    inherited_context: NotRequired[InheritedApprovalContext | None]
+    ask_user_registry: NotRequired[AskUserEvidenceRegistry | None]
 
 
 class AskUserInputs(TypedDict):
@@ -147,6 +150,7 @@ class AskUserInputs(TypedDict):
     session_id: NotRequired[str | None]
     caller_name: NotRequired[str]
     timeout_seconds: NotRequired[int | None]
+    evidence_registry: NotRequired[AskUserEvidenceRegistry | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,8 +203,8 @@ class KernelRuntime:
     injection: InjectionMiddleware | None = None
     validation: ResponseValidationMiddleware | None = None
 
-    def create_session(self) -> AgentSession:
-        return self.agent.create_session()
+    def create_session(self, *, scope_fingerprint: str | None = None) -> AgentSession:
+        return self.agent.create_session(scope_fingerprint=scope_fingerprint)
 
 
 def create_context(inputs: ContextInputs) -> ContextManager:

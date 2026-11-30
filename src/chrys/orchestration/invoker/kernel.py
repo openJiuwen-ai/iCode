@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.errors import clean_error_message
+from chrys.foundation.models.approval_evidence import AskUserEvidenceRegistry, ServicePrefixState
 from chrys.foundation.models.execution_validity import (
     CommitTaskGroup,
     ExecutionValidity,
@@ -42,6 +43,7 @@ from .contracts import (
     Ok,
     OverlappingRun,
     PreparedClosed,
+    RunIntent,
     RunRequest,
     StaleContinuation,
     StopCause,
@@ -274,6 +276,24 @@ class KernelConversation:
         self.session.service_session_id = value or None
 
     @property
+    def service_prefix(self) -> ServicePrefixState | None:
+        return self.session.service_prefix
+
+    def set_service_prefix(self, state: ServicePrefixState | None) -> None:
+        self.session.set_service_prefix(state)
+
+    @property
+    def scope_fingerprint(self) -> str | None:
+        return self.session.scope_fingerprint
+
+    @property
+    def ask_user_evidence(self) -> AskUserEvidenceRegistry:
+        return self.session.ask_user_evidence
+
+    def clear_response_continuation(self) -> None:
+        self.session.clear_response_continuation()
+
+    @property
     def history_state(self) -> dict[str, Any]:
         """Kernel-only mutable state port; it is absent from the common protocol."""
         return self.session.state.setdefault("chrys_history", {})
@@ -281,6 +301,8 @@ class KernelConversation:
     @history_state.setter
     def history_state(self, value: dict[str, Any]) -> None:
         self.invalidate_continuation()
+        self.session.clear_service_prefix()
+        self.session.clear_response_continuation()
         self.session.state["chrys_history"] = value
 
     def checkpoint(self) -> HistorySnapshot:
@@ -288,6 +310,7 @@ class KernelConversation:
 
     def restore(self, snapshot: HistorySnapshot) -> None:
         self.invalidate_continuation()
+        self.session.clear_response_continuation()
         self._attempts._rollback.restore(snapshot)
 
     def export_audit(self) -> Mapping[str, object]:
@@ -300,6 +323,8 @@ class KernelConversation:
             raise RuntimeError("Running a conversation requires an asyncio task.")
         self.validate(request)
         self.invalidate_continuation()
+        if request.intent is RunIntent.FRESH:
+            self.session.clear_response_continuation()
         invocation_id = request.origin.invocation_id
         ordinal = self._ordinals.get(invocation_id, 0) + 1
         self._ordinals[invocation_id] = ordinal

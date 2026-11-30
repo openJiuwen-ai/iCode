@@ -35,6 +35,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from chrys.foundation.models.approval_evidence import CONTENT_PROVENANCE_KEY, read_content_provenance
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.retry import restore_message_properties, snapshot_message_properties
 from chrys.foundation.tool_invocation_order import TOOL_INVOCATION_ORDER_KEY
@@ -909,6 +910,13 @@ class TestSystemReminderRebuilds:
         assert enriched.additional_properties is message.additional_properties
         assert enriched.message_id == "msg_1"
         assert list(message.contents) == [text, image]
+        # Provenance rides only on freshly created per-call text Contents, never
+        # polluting shared Message.additional_properties or shared non-text Contents.
+        assert CONTENT_PROVENANCE_KEY not in message.additional_properties
+        assert CONTENT_PROVENANCE_KEY not in text.additional_properties
+        assert CONTENT_PROVENANCE_KEY not in image.additional_properties
+        assert read_content_provenance(enriched.contents[0].additional_properties) is not None
+        assert read_content_provenance(enriched.contents[-1].additional_properties) is not None
 
     def test_last_words_refresh_shares_kept_contents_and_props(self, monkeypatch: pytest.MonkeyPatch) -> None:
         middleware, last_words = self._middleware_pair(monkeypatch)
@@ -927,6 +935,10 @@ class TestSystemReminderRebuilds:
         assert rebuilt.contents[0] is content
         assert rebuilt.additional_properties is message.additional_properties
         assert list(message.contents) == [content]
+        assert CONTENT_PROVENANCE_KEY not in message.additional_properties
+        assert CONTENT_PROVENANCE_KEY not in content.additional_properties
+        lw_prov = read_content_provenance(rebuilt.contents[-1].additional_properties)
+        assert lw_prov is not None and lw_prov.source == "summary"
 
     def test_fold_restore_shares_kept_contents_and_records_through_props(self, monkeypatch: pytest.MonkeyPatch) -> None:
         middleware = self._middleware(monkeypatch, catalog="skills catalog")
@@ -945,6 +957,10 @@ class TestSystemReminderRebuilds:
         assert list(message.contents) == [content]
         # The record lands on the shared dict, so the history message keeps it.
         assert HistoryMarkerKind.SYSTEM_REMINDERS_KEY in message.additional_properties
+        assert CONTENT_PROVENANCE_KEY not in message.additional_properties
+        assert CONTENT_PROVENANCE_KEY not in content.additional_properties
+        restored_prov = read_content_provenance(rebuilt.contents[-1].additional_properties)
+        assert restored_prov is not None and restored_prov.source == "system_generated"
 
 
 # ---------------------------------------------------------------------------

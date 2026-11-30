@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 from rich.style import Style
 from rich.text import Text
+from textual.app import ScreenStackError
 from textual.containers import Horizontal, Vertical
+from textual.dom import NoScreen
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static
@@ -16,8 +18,9 @@ from textual.widgets import Static
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.util.diff_entries import MAX_PREVIEW_FILES, DiffFileEntry
 from chrys.app.tui.util.diff_labels import entry_display_key, entry_label_parts
+from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.paths import middle_cut_path
-from chrys.app.tui.util.visibility import is_widget_shown
+from chrys.app.tui.util.visibility import LayoutRefreshWaiter, is_widget_shown, is_widget_shown_on_active_screen
 from chrys.app.tui.widgets.sidebar.toc import ConversationToc
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
@@ -263,6 +266,23 @@ class SidebarChatPanel(Vertical, can_focus=False):
     def __init__(self, *, locale_controller: LocaleController | None = None) -> None:
         super().__init__()
         self._locale_controller = locale_controller
+        self._split_pending = False
+        self._refresh_pending = False
+        self._layout_waiter = LayoutRefreshWaiter(self, self._on_layout_refresh)
+
+    def _is_displayed(self) -> bool:
+        return all(node.display for node in self.ancestors_with_self)
+
+    def _sync_layout_waiter(self) -> None:
+        if self._split_pending or self._refresh_pending:
+            self._layout_waiter.wait()
+        else:
+            self._layout_waiter.cancel()
+
+    def on_unmount(self) -> None:
+        self._split_pending = False
+        self._refresh_pending = False
+        self._layout_waiter.cancel()
 
     def compose(self) -> ComposeResult:
         yield ConversationToc(locale_controller=self._locale_controller)
@@ -275,19 +295,62 @@ class SidebarChatPanel(Vertical, can_focus=False):
         if len(entries) != previous_count:
             self._split()
 
+    def _post_refresh_requested(self) -> None:
+        # Stamp self as sender so cross-widget resume calls (SidebarPanel -> screen_resumed)
+        # never bind an ancestor pump that would stop bubbling before MainScreen/App.
+        self.post_message(DiffPreview.RefreshRequested().set_sender(self))
+
+    def screen_resumed(self) -> None:
+        """Request deferred preview refresh once Chat is shown on the active screen."""
+        if not composed_live(self) or not self._is_displayed():
+            return
+        try:
+            if self.screen is not self.app.screen:
+                return
+        except NoScreen, ScreenStackError:
+            return
+        if is_widget_shown_on_active_screen(self):
+            self._refresh_pending = False
+            self._split()
+            self._sync_layout_waiter()
+            self._post_refresh_requested()
+            return
+        self._refresh_pending = True
+        self._sync_layout_waiter()
+
     def on_resize(self) -> None:
+        self._refresh_pending = False
         self._split()
-        self.post_message(DiffPreview.RefreshRequested())
+        self._sync_layout_waiter()
+        self._post_refresh_requested()
 
     def on_show(self) -> None:
+        self._refresh_pending = False
         self._split()
-        self.post_message(DiffPreview.RefreshRequested())
+        self._sync_layout_waiter()
+        self._post_refresh_requested()
+
+    def _on_layout_refresh(self) -> None:
+        if self._split_pending and is_widget_shown(self):
+            self._split()
+        if self._refresh_pending:
+            if not self._is_displayed():
+                self._refresh_pending = False
+            elif is_widget_shown_on_active_screen(self):
+                self._refresh_pending = False
+                self._split()
+                self._post_refresh_requested()
+        self._sync_layout_waiter()
 
     def _split(self) -> None:
         if not self.is_mounted:
             return
         preview = self.query_one(DiffPreview)
         if preview.entries and not is_widget_shown(self):
+            self._split_pending = True
+            self._sync_layout_waiter()
             return
+        self._split_pending = False
+        self._sync_layout_waiter()
         rows = preview_rows(len(preview.entries), self.content_size.height)
         preview.resize_rows(rows)

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import Warning
+from chrys.foundation.models.approval_evidence import InheritedApprovalContext
 from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.retry import TRANSIENT_RETRY_BACKOFF_SECONDS, StreamStall
@@ -66,6 +67,7 @@ from chrys.orchestration.sub_agents.tools import SubAgentTools
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.agent_middleware.control.sleep import SleepMiddleware
 from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
+from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalPolicy
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME, sub_agent_dropped_turn_relative_path
@@ -144,6 +146,8 @@ class AgentNodeResources:
     """Resolves a sub-agent's own model binding; the node's model is the fallback."""
     parent_validity: ExecutionValidity | None = None
     """Optional session-level validity inherited by the workflow run."""
+    approval_anchor_item_id: str = ""
+    """Stable identity of the verified workflow run request anchor."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,6 +453,21 @@ async def _build_kernel_node(
         origin=callbacks.emitter().origin,
         extension_hooks=extensions.tool_hooks,
     )
+    session = runtime.create_session(
+        scope_fingerprint=compute_scope_fingerprint(
+            provider=model.provider,
+            model=model.model_id,
+            agent_profile_fingerprint=profile.name,
+            model_profile_fingerprint=model.name,
+            workspace_roots=workspace_roots,
+        )
+    )
+    workflow_inherited = InheritedApprovalContext(
+        kind="workflow_anchor",
+        origin_invocation_id=callbacks.emitter().origin.invocation_id,
+        workflow_anchor_text=res.approval_anchor,
+        workflow_anchor_item_id=res.approval_anchor_item_id,
+    )
     middleware: list[Any] = [sub_event_mw]
     ask_user: AskUserMiddleware | None = None
     if res.allow_user_interaction:
@@ -459,6 +478,7 @@ async def _build_kernel_node(
                 session_id=session_id,
                 caller_name=display_name,
                 timeout_seconds=res.settings.ask_user_timeout_seconds,
+                evidence_registry=session.ask_user_evidence,
             ),
         )
         middleware.append(ask_user)
@@ -482,6 +502,8 @@ async def _build_kernel_node(
             session_archive_read_roots=[res.session_dir / COMPACTIONS_DIR_NAME],
             turn_context=turn_context,
             extension_hooks=extensions.tool_hooks,
+            inherited_context=workflow_inherited,
+            ask_user_registry=session.ask_user_evidence,
         ),
     )
     approval.bind_publisher(callbacks.emitter())
@@ -509,7 +531,6 @@ async def _build_kernel_node(
         on_result_checkpoint=callbacks.checkpoint,
         message_hasher=serialized_message_payload,
     )
-    session = runtime.create_session()
     client_kwargs: dict[str, Any] = {"loop_recorder": loop_recorder}
     run_kwargs: AgentRunKwargs = {
         "session": session,
@@ -727,6 +748,12 @@ def build_acp_node(
     turn_context = TurnContextHolder()
     turn_context.replace([res.approval_anchor])
     effective_validity = parent_validity if parent_validity is not None else conversation.validity
+    workflow_inherited = InheritedApprovalContext(
+        kind="workflow_anchor",
+        origin_invocation_id=callbacks.emitter().origin.invocation_id,
+        workflow_anchor_text=res.approval_anchor,
+        workflow_anchor_item_id=res.approval_anchor_item_id,
+    )
     broker = AcpPermissionBroker(
         event_bus=res.bus,
         session_id=session_id,
@@ -739,6 +766,7 @@ def build_acp_node(
         ask_user_timeout_seconds=res.settings.ask_user_timeout_seconds,
         allow_user_interaction=res.allow_user_interaction,
         validity=effective_validity or ALWAYS_VALID,
+        inherited_context=workflow_inherited,
     )
     stderr_path = archive.stderr_path
     backend = AcpConversation(

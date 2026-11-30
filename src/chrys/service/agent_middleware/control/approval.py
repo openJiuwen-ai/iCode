@@ -24,6 +24,12 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.i18n import msg
+from chrys.foundation.models.approval_evidence import (
+    ApprovalEvidence,
+    AskUserEvidenceRegistry,
+    InheritedApprovalContext,
+    current_approval_evidence,
+)
 from chrys.foundation.models.execution_validity import (
     ALWAYS_VALID,
     CommitTaskGroup,
@@ -63,6 +69,7 @@ from chrys.service.agent_middleware.events.hook_dispatch import (
 )
 from chrys.service.approval.arbitration import ApprovalDecisionArbiter, ApprovalJudgeInput
 from chrys.service.approval.correlation import OneShotCorrelation
+from chrys.service.approval.evidence import build_local_approval_evidence
 from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding, PreparedReuse
@@ -260,12 +267,16 @@ class ApprovalMiddleware(FunctionMiddleware):
         turn_context: TurnContextHolder | None = None,
         reuse: ApprovalReuseBinding | None = None,
         extension_hooks: ExtensionToolHooks | None = None,
+        inherited_context: InheritedApprovalContext | None = None,
+        ask_user_registry: AskUserEvidenceRegistry | None = None,
     ) -> None:
         from chrys.service.approval.turn_context import TurnContextHolder
 
         self._policy = approval_policy
         self._extension_hooks = extension_hooks
         self._reuse = reuse
+        self._inherited_context = inherited_context
+        self._ask_user_registry = ask_user_registry
         self._publisher: InvocationPublisher | None = None
         self._pass_binding: PassExecutionBinding | None = None
         self._fallback_commit_tasks = CommitTaskGroup()
@@ -353,6 +364,23 @@ class ApprovalMiddleware(FunctionMiddleware):
         self,
         context: FunctionInvocationContext,
         call_next: Callable[[], Awaitable[None]],
+    ) -> None:
+        evidence = build_local_approval_evidence(
+            context,
+            ask_user_registry=self._ask_user_registry,
+            inherited_context=self._inherited_context,
+        )
+        token = current_approval_evidence.set(evidence)
+        try:
+            await self._process_with_evidence(context, call_next, evidence)
+        finally:
+            current_approval_evidence.reset(token)
+
+    async def _process_with_evidence(
+        self,
+        context: FunctionInvocationContext,
+        call_next: Callable[[], Awaitable[None]],
+        evidence: ApprovalEvidence,
     ) -> None:
         publisher = self._publisher
         pass_binding = self._pass_binding
@@ -655,6 +683,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                                     log_dir=self._approval_log_dir,
                                     on_verdict=_record_judge_audit,
                                     attempt=attempt,
+                                    evidence=evidence,
                                 )
                             )
 

@@ -49,6 +49,11 @@ from chrys.foundation.events.types import (
     InvocationToolCallStart,
     QuestionToUser,
 )
+from chrys.foundation.models.approval_evidence import (
+    AcpInputBridgeRecord,
+    InheritedApprovalContext,
+    RemoteToolIdentity,
+)
 from chrys.foundation.models.ask_user import Cancelled as AskUserCancelled
 from chrys.foundation.models.ask_user import (
     parse_ask_user_answers,
@@ -68,6 +73,7 @@ from chrys.foundation.text.images import (
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY, TOOL_INTERRUPTED_METADATA_KEY
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.event_types import WaitCategory
+from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.kernel import Content
 from chrys.service.acp_client.errors import (
     AcpTransportError,
@@ -75,6 +81,7 @@ from chrys.service.acp_client.errors import (
 from chrys.service.acp_client.spec import PermissionDecision
 from chrys.service.approval.arbitration import ApprovalDecisionArbiter, ApprovalJudgeInput
 from chrys.service.approval.correlation import OneShotCorrelation
+from chrys.service.approval.evidence import build_acp_approval_evidence, build_remote_tool_identity
 from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.session.sub_agent_logs import ACP_ANSWER_WITHDRAWN_UPDATE
@@ -819,6 +826,7 @@ class AcpTransportBinding:
     pass_handle: PassHandle | None = None
     trajectory_context: TrajectoryContext | None = None
     trajectory_boundary_operation_id: str | None = None
+    transport_id: str = field(default_factory=new_analytics_id)
 
 
 class BoundAcpBroker:
@@ -872,6 +880,7 @@ class AcpPermissionBroker:
         trajectory_context: TrajectoryContext | None = None,
         trajectory_boundary_operation_id: str | None = None,
         validity: ExecutionValidity = ALWAYS_VALID,
+        inherited_context: InheritedApprovalContext | None = None,
     ) -> None:
         self._bus = event_bus
         self._session_id = session_id
@@ -886,6 +895,9 @@ class AcpPermissionBroker:
         self._trajectory_context = trajectory_context
         self._trajectory_boundary_operation_id = trajectory_boundary_operation_id
         self._validity = validity
+        self._inherited_context = inherited_context
+        self._default_transport_id = new_analytics_id()
+        self._input_bridge_by_transport: dict[str, list[AcpInputBridgeRecord]] = {}
         self._translator: AcpUpdateTranslator | None = None
         self._arbiter = ApprovalDecisionArbiter(event_bus, session_id=session_id)
         self._permission_waits: dict[str, asyncio.Future[ApprovalResponse]] = {}
@@ -918,7 +930,13 @@ class AcpPermissionBroker:
             translator=self._translator,
             trajectory_context=self._trajectory_context,
             trajectory_boundary_operation_id=self._trajectory_boundary_operation_id,
+            transport_id=self._default_transport_id,
         )
+
+    def input_bridge_records(self, transport_id: str | None = None) -> tuple[AcpInputBridgeRecord, ...]:
+        """Return host ``chrys/request_input`` bridge records for *transport_id*."""
+        key = transport_id or self._default_transport_id
+        return tuple(self._input_bridge_by_transport.get(key, ()))
 
     def set_translator(self, translator: AcpUpdateTranslator) -> None:
         self._translator = translator
@@ -1109,6 +1127,12 @@ class AcpPermissionBroker:
                 judge_task: asyncio.Task[None] | None = None
                 try:
                     if judging:
+                        remote_identity = _remote_tool_identity(tool_call)
+                        evidence = build_acp_approval_evidence(
+                            inherited_context=self._inherited_context,
+                            acp_input_bridge=self.input_bridge_records(binding.transport_id),
+                            remote_tool_identity=remote_identity,
+                        )
                         judge_task = asyncio.create_task(
                             self._arbiter.judge(
                                 request_id=request_id,
@@ -1130,6 +1154,7 @@ class AcpPermissionBroker:
                                 log_dir=None,
                                 on_verdict=record_verdict,
                                 attempt=attempt,
+                                evidence=evidence,
                             ),
                         )
                 except BaseException:
@@ -1315,6 +1340,16 @@ class AcpPermissionBroker:
             if self._aborted or not validity.is_valid:
                 return {"cancelled": True}
         if response.cancelled:
+            self._input_bridge_by_transport.setdefault(resolved.transport_id, []).append(
+                AcpInputBridgeRecord(
+                    transport_id=resolved.transport_id,
+                    request_id=correlation.request_id,
+                    questions=questions,
+                    answers=(),
+                    cancelled=True,
+                    answered=False,
+                )
+            )
             return {"cancelled": True}
         answers = parse_ask_user_answers(response.answers or (), question_count=len(questions))
         payload: dict[str, Any] = {
@@ -1322,7 +1357,27 @@ class AcpPermissionBroker:
             "cancelled": False,
         }
         if isinstance(validate_request_input_response(payload, questions=questions), AskUserCancelled):
+            self._input_bridge_by_transport.setdefault(resolved.transport_id, []).append(
+                AcpInputBridgeRecord(
+                    transport_id=resolved.transport_id,
+                    request_id=correlation.request_id,
+                    questions=questions,
+                    answers=(),
+                    cancelled=True,
+                    answered=False,
+                )
+            )
             return {"cancelled": True}
+        self._input_bridge_by_transport.setdefault(resolved.transport_id, []).append(
+            AcpInputBridgeRecord(
+                transport_id=resolved.transport_id,
+                request_id=correlation.request_id,
+                questions=questions,
+                answers=answers,
+                cancelled=False,
+                answered=any(a.answered for a in answers),
+            )
+        )
         return payload
 
     async def _publish_initial_dialog_cleanup(self, event: ApprovalCancelled | AskUserTimedOut) -> None:
@@ -1350,6 +1405,10 @@ class AcpPermissionBroker:
             if not future.done():
                 future.cancel()
             await self._bus.publish(AskUserTimedOut(request_id=request_id, session_id=self._session_id))
+        if binding is not None:
+            self._input_bridge_by_transport.pop(binding.transport_id, None)
+        else:
+            self._input_bridge_by_transport.clear()
 
     async def close(self) -> None:
         await self.cancel_pending_waits()
@@ -1365,6 +1424,21 @@ def _select_option(
             if option.kind == kind:
                 return option
     return None
+
+
+def _remote_tool_identity(tool_call: ToolCallUpdate) -> RemoteToolIdentity:
+    """Build remote-reported standard vs ``_meta.chrys`` tool kind without silent downgrade."""
+    metadata = tool_call.field_meta or {}
+    chrys_meta = metadata.get("chrys")
+    raw_remote_kind: str | None = None
+    if isinstance(chrys_meta, Mapping):
+        candidate = chrys_meta.get("tool_kind", chrys_meta.get("toolKind"))
+        if isinstance(candidate, str):
+            raw_remote_kind = preview_text(candidate, limit=_MAX_FIELD_CHARS)
+    return build_remote_tool_identity(
+        standard_kind=tool_call.kind if isinstance(tool_call.kind, str) else None,
+        extension_tool_kind=raw_remote_kind,
+    )
 
 
 def _permission_judge_fields(tool_call: ToolCallUpdate) -> tuple[str, str, dict[str, Any]]:

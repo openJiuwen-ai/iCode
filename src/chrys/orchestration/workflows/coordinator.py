@@ -734,6 +734,7 @@ class WorkflowCoordinator:
             session_id=session_id,
             session_dir=session_dir,
             approval_anchor=event.input_text,
+            approval_anchor_item_id=event.request_id or new_analytics_id(),
             usage_publisher=owner.usage,
             workspace=workspace,
             settings=settings,

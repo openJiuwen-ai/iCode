@@ -35,6 +35,10 @@ from chrys.foundation.events.types import (
     InvocationStarted,
     Warning,
 )
+from chrys.foundation.models.approval_evidence import (
+    InheritedApprovalContext,
+    current_approval_evidence,
+)
 from chrys.foundation.models.execution_validity import current_execution_validity
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.files import (
@@ -96,6 +100,7 @@ from chrys.service.agent_middleware import (
     SubAgentStatsMiddleware,
 )
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
+from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.context.compaction.last_words_state import DropRoundBreakerState
@@ -1197,6 +1202,23 @@ class SubAgentTools:
                 )
 
             parent_validity = current_execution_validity.get()
+            parent_evidence = current_approval_evidence.get()
+            parent_origin = current_invocation_origin.get()
+            parent_depth = (
+                parent_evidence.inherited_context.delegation_depth + 1
+                if parent_evidence is not None and parent_evidence.inherited_context is not None
+                else 1
+            )
+            acp_inherited_context = (
+                InheritedApprovalContext(
+                    kind="parent_delegation",
+                    origin_invocation_id=parent_origin.invocation_id if parent_origin is not None else "",
+                    parent_evidence=parent_evidence,
+                    delegation_depth=parent_depth,
+                )
+                if parent_evidence is not None
+                else None
+            )
             invocation_id = uuid4().hex[:12]
             origin = InvocationOrigin(
                 "sub_agent", self._session_id or "", invocation_id, current_invocation_origin.get()
@@ -1364,6 +1386,7 @@ class SubAgentTools:
                         sub_agent_trace.operation_id if sub_agent_trace is not None else None
                     ),
                     validity=controller.validity,
+                    inherited_context=acp_inherited_context,
                 )
 
                 async def _adopt_translator(translator: Any) -> None:
@@ -1728,6 +1751,23 @@ class SubAgentTools:
             stopped: list[BackgroundTask] = []
             try:
                 parent_validity = current_execution_validity.get()
+                parent_evidence = current_approval_evidence.get()
+                parent_origin = current_invocation_origin.get()
+                parent_depth = (
+                    parent_evidence.inherited_context.delegation_depth + 1
+                    if parent_evidence is not None and parent_evidence.inherited_context is not None
+                    else 1
+                )
+                child_inherited_context = (
+                    InheritedApprovalContext(
+                        kind="parent_delegation",
+                        origin_invocation_id=parent_origin.invocation_id if parent_origin is not None else "",
+                        parent_evidence=parent_evidence,
+                        delegation_depth=parent_depth,
+                    )
+                    if parent_evidence is not None
+                    else None
+                )
                 self._total_active += 1
                 total_counter_incremented = True
                 self._agent_active[tool_name] = per_active + 1
@@ -1845,6 +1885,16 @@ class SubAgentTools:
                     capture_service_loop_messages=capture_service_loop_messages,
                     message_hasher=serialized_message_payload,
                 )
+                model_prov = self._model_provenance_by_tool.get(tool_name)
+                sub_session = invocation_agent.create_session(
+                    scope_fingerprint=compute_scope_fingerprint(
+                        provider=model_prov.provider if model_prov is not None else "",
+                        model=model_prov.model_id if model_prov is not None else "",
+                        base_url=model_prov.base_url_origin if model_prov is not None else "",
+                        agent_profile_fingerprint=tool_name,
+                        workspace_roots=self._workspace_roots,
+                    )
+                )
                 if self._bus is not None:
                     sub_event_mw = SubAgentEventMiddleware(
                         self._bus,
@@ -1872,6 +1922,7 @@ class SubAgentTools:
                             session_id=self._session_id,
                             caller_name=self._display_names.get(tool_name, tool_name),
                             timeout_seconds=self._ask_user_timeout_seconds,
+                            evidence_registry=sub_session.ask_user_evidence,
                         ),
                     )
                     middleware.append(ask_user_mw)
@@ -1905,6 +1956,8 @@ class SubAgentTools:
                                 ),
                                 turn_context=self._turn_context,
                                 extension_hooks=self._extension_hooks.get(tool_name),
+                                inherited_context=child_inherited_context,
+                                ask_user_registry=sub_session.ask_user_evidence,
                             ),
                         )
                         approval_mw.bind_publisher(emitter)
@@ -1998,7 +2051,6 @@ class SubAgentTools:
                     middleware.append(per_invocation_usage)
 
                 run_kwargs: AgentRunKwargs = {}
-                sub_session = invocation_agent.create_session()
                 run_kwargs["session"] = sub_session
                 # Per-invocation channel for the chrys ToolLoopLayer — parallel
                 # sub-agents share one client stack, so the recorder must ride

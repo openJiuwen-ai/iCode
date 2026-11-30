@@ -370,6 +370,7 @@ class TurnBindings:
         # response even when Stop prevents ``run()``/``resume()`` from
         # reaching their normal reset paths.
         self.inputs.pending_continuation_token = None
+        self._session.clear_response_continuation()
         self._interrupt.reset()
 
     def _begin_hosted_baseline(self) -> None:
@@ -639,6 +640,7 @@ class TurnBindings:
         self.tool_events.bind_origin(request.origin)
         if request.intent is RunIntent.FRESH:
             self.inputs.pending_continuation_token = None
+            self._session.clear_response_continuation()
         self.state.running = True
         self.state.was_interrupted = False
         self.state.run_failed = False

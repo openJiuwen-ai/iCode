@@ -19,6 +19,7 @@ from chrys.foundation.events.types import (
     InvocationToolCallResult,
 )
 from chrys.foundation.hosted_tools import HostedToolStatus
+from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.failures import FailureFacts
 from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.foundation.retry import (
@@ -582,6 +583,7 @@ class KernelSubAgentPolicy:
         if token is None:
             if options is not None:
                 options.pop("continuation_token", None)
+            self._session.clear_response_continuation()
             return
         if options is None:
             options = {}
@@ -662,6 +664,7 @@ class KernelSubAgentPolicy:
         """
         message = Message("user", [self._prompt])
         ensure_analytics_item_id(message.additional_properties, item_id=self._seed_item_id)
+        stamp_message_source(message.additional_properties, "parent_delegation")
         return [message]
 
     async def _interruptible_sleep(self, seconds: int) -> bool:

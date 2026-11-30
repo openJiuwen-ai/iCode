@@ -35,6 +35,11 @@ _APPROVAL_ATTEMPT_KEY = "_chrys_approval_attempt"
 to the innermost execution commit gate (``HookCommitMiddleware`` or ``SleepMiddleware``).
 Removed before the call leaves ``ApprovalMiddleware`` and never persisted."""
 
+_HOST_ASK_USER_EVIDENCE_KEY = "_chrys_host_ask_user_evidence"
+"""Private host-only channel carrying ``(AskUserEvidenceRecord, AskUserEvidenceRegistry | None)``
+from ``AskUserMiddleware`` to result-hook dispatch so hook/extension overrides are tracked
+without trusting tool-writable result metadata. Never persisted."""
+
 _HOOK_CONFIRMATION_KEY = "_hook_confirmation"
 """Metadata key set when a hook's ``ask`` stopped the call (the user did not approve, or nobody could be asked)."""
 

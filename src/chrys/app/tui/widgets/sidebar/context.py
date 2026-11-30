@@ -18,6 +18,8 @@ from textual.widgets import RichLog, Sparkline, Static
 
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.util.formatting import format_token_count
+from chrys.app.tui.util.liveness import composed_live
+from chrys.app.tui.util.visibility import LayoutRefreshWaiter, is_widget_shown
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
@@ -85,13 +87,32 @@ class _CompressedBlocksLog(RichLog):
         self._last_render_width = 0
         self._needs_reflow = False
         self._reflow_scheduled = False
+        self._layout_waiter = LayoutRefreshWaiter(self, self._on_layout_refresh)
+
+    def _is_displayed(self) -> bool:
+        return all(node.display for node in self.ancestors_with_self)
+
+    def on_mount(self) -> None:
+        if self._needs_reflow:
+            self._layout_waiter.wait()
+
+    def on_unmount(self) -> None:
+        self._layout_waiter.cancel()
+
+    def on_show(self) -> None:
+        """Schedule pending reflow when the log becomes visible without a width change."""
+        if self._needs_reflow:
+            self._schedule_reflow()
 
     def write_block(self, block: _CompressedBlock) -> None:
         """Retain and render one block when a usable content width exists."""
         self._blocks.append(block)
+        if not self._size_known or not self._is_displayed() or not is_widget_shown(self):
+            self._mark_needs_reflow()
+            return
         width = self.scrollable_content_region.width
-        if width <= 0 or not self._size_known:
-            self._needs_reflow = True
+        if width <= 0:
+            self._mark_needs_reflow()
             return
         if self._needs_reflow or width != self._last_render_width:
             self._schedule_reflow()
@@ -108,31 +129,70 @@ class _CompressedBlocksLog(RichLog):
         self._blocks.clear()
         self._last_render_width = 0
         self._needs_reflow = False
+        self._layout_waiter.cancel()
         super().clear()
         return self
 
     def on_resize(self, event: Resize) -> None:
         """Rebuild retained blocks when the log becomes visible or changes width."""
+        event.prevent_default()
         super().on_resize(event)
+        if not self._is_displayed() or not is_widget_shown(self):
+            if self._blocks:
+                self._mark_needs_reflow()
+            return
         width = self.scrollable_content_region.width
-        if width > 0 and (self._needs_reflow or width != self._last_render_width):
+        if width <= 0:
+            return
+        if not self._blocks:
+            self._last_render_width = width
+            self._needs_reflow = False
+            self._layout_waiter.cancel()
+            return
+        if self._needs_reflow or width != self._last_render_width:
+            self._schedule_reflow()
+
+    def _mark_needs_reflow(self) -> None:
+        self._needs_reflow = True
+        self._layout_waiter.wait()
+
+    def _on_layout_refresh(self) -> None:
+        if not self._needs_reflow:
+            self._layout_waiter.cancel()
+            return
+        if self._is_displayed() and is_widget_shown(self):
             self._schedule_reflow()
 
     def _schedule_reflow(self) -> None:
-        self._needs_reflow = True
+        self._mark_needs_reflow()
         if not self._reflow_scheduled:
             self._reflow_scheduled = self.call_after_refresh(self._flush_reflow)
 
     def _flush_reflow(self) -> None:
         self._reflow_scheduled = False
+        if not composed_live(self):
+            self._layout_waiter.cancel()
+            return
+        if not self._size_known or not self._is_displayed() or not is_widget_shown(self):
+            if self._needs_reflow:
+                self._layout_waiter.wait()
+            return
         width = self.scrollable_content_region.width
         if width <= 0:
-            self._needs_reflow = True
+            self._mark_needs_reflow()
+            return
+        if not self._blocks:
+            self._last_render_width = width
+            self._needs_reflow = False
+            self._layout_waiter.cancel()
             return
         if self._needs_reflow or width != self._last_render_width:
             self._reflow(width)
+        else:
+            self._layout_waiter.cancel()
 
     def _reflow(self, width: int) -> None:
+        self._layout_waiter.cancel()
         super().clear()
         self._last_render_width = width
         self._needs_reflow = False
