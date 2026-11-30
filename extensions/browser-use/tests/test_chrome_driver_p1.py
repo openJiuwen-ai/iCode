@@ -276,6 +276,148 @@ def test_p1_windows_job_exit_ignores_reused_historical_pid(monkeypatch: pytest.M
     assert child.alive is False
 
 
+def test_p2_windows_job_query_failure_fails_closed_as_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When QueryInformationJobObject fails (None), ChildProcess keeps ownership instead of claiming exited."""
+    monkeypatch.setattr("icode_browser_use.cdp.process.sys.platform", "win32")
+    monkeypatch.setattr("icode_browser_use.cdp.process._win_close_handle", lambda _h: None)
+    monkeypatch.setattr("icode_browser_use.cdp.process._win_job_alive", lambda _job: None)
+
+    popen = _RefusesExitPopen()
+    popen.allow_exit = True
+    child = ChildProcess(pid=popen.pid, start_time=time.time(), _popen=popen, _job=1234)  # type: ignore[arg-type]
+    assert child.alive is True
+
+
+def test_p1_cross_loop_recovery_retains_quota_for_refusing_driver() -> None:
+    """Switching event loops after loop close must never release quota for an unconfirmed-exit driver."""
+
+    class _StubbornDriver:
+        def __init__(self) -> None:
+            self.allow_exit = False
+            self._open = False
+
+        @property
+        def is_open(self) -> bool:
+            return self._open
+
+        def peek_state(self) -> Any:
+            return None
+
+        async def start(self, *, on_disconnect: Any = None) -> None:
+            self._open = True
+
+        async def close(self) -> None:
+            if self.allow_exit:
+                self._open = False
+
+        def terminate_sync(self) -> None:
+            if self.allow_exit:
+                self._open = False
+
+    created: list[_StubbornDriver] = []
+
+    def _factory(_o: Owner, _c: BrowserConfig) -> Any:
+        d = _StubbornDriver()
+        created.append(d)
+        return d
+
+    reg = BrowserRegistry(
+        factory=_factory, config=BrowserConfig(max_instances=1, session_idle_seconds=0.0, close_timeout=0.1)
+    )
+    owner1 = Owner(("loop-1", "session", ""), "session", 0.0)
+    owner2 = Owner(("loop-2", "session", ""), "session", 0.0)
+
+    async def _noop(_d: Any) -> str:
+        return "ok"
+
+    # Start on loop 1, then close loop 1 without closing browser.
+    assert asyncio.run(reg.run(owner1, _noop, lazy_start=True)) == "ok"
+    assert len(created) == 1 and created[0].is_open
+
+    # On loop 2, stubborn driver refuses terminate_sync -> quota stays reserved -> second owner MUST be rejected!
+    async def _try_second() -> None:
+        with pytest.raises(BrowserError) as exc_info:
+            await reg.run(owner2, _noop, lazy_start=True)
+        assert exc_info.value.code == "unavailable"
+        assert len(created) == 1 and len(reg._quota) == 1
+
+        # Once stubborn driver allows exit, closing owner1 releases quota and owner2 succeeds.
+        created[0].allow_exit = True
+        assert await reg.close(owner1.key) is True
+        assert len(reg._quota) == 0
+        assert await reg.run(owner2, _noop, lazy_start=True) == "ok"
+        assert len(created) == 2
+        created[1].allow_exit = True
+        await reg.close(owner2.key)
+
+    asyncio.run(_try_second())
+
+
+@pytest.mark.parametrize("op_timeout", [30.0, 0.0])
+async def test_p1_cancelled_operation_cannot_overlap_with_subsequent_call(op_timeout: float) -> None:
+    """When a cancelled driver ignores cancel past grace, Registry moves it to CLOSING before unlocking."""
+    op1_started = asyncio.Event()
+    op1_release = asyncio.Event()
+    active_ops = 0
+    max_concurrent_ops = 0
+
+    class _SlowCancelDriver:
+        def __init__(self) -> None:
+            self._open = False
+
+        @property
+        def is_open(self) -> bool:
+            return self._open
+
+        def peek_state(self) -> Any:
+            return None
+
+        async def start(self, *, on_disconnect: Any = None) -> None:
+            self._open = True
+
+        async def close(self) -> None:
+            self._open = False
+
+        def terminate_sync(self) -> None:
+            self._open = False
+
+    reg = BrowserRegistry(
+        factory=lambda _o, _c: _SlowCancelDriver(),
+        config=BrowserConfig(max_instances=2, op_timeout=op_timeout, session_idle_seconds=0.0, close_timeout=0.5),
+    )
+    owner = Owner(("cancel-overlap", "session", ""), "session", 0.0)
+    await reg.run(owner, lambda _d: asyncio.sleep(0), lazy_start=True)
+
+    async def _slow_op(_d: Any) -> str:
+        nonlocal active_ops, max_concurrent_ops
+        active_ops += 1
+        max_concurrent_ops = max(max_concurrent_ops, active_ops)
+        op1_started.set()
+        try:
+            try:
+                await op1_release.wait()
+            except asyncio.CancelledError:
+                # Simulate driver delaying cancellation response beyond _CANCEL_GRACE_SECONDS.
+                await asyncio.sleep(0.2)
+                raise
+            return "op1"
+        finally:
+            active_ops -= 1
+
+    t1 = asyncio.create_task(reg.run(owner, _slow_op))
+    await op1_started.wait()
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    # Instance must have been moved to CLOSING so a non-lazy follow-up cannot overlap on the same driver.
+    with pytest.raises(BrowserError) as exc_info:
+        await reg.run(owner, lambda _d: asyncio.sleep(0))
+    assert exc_info.value.code == "not_found"
+    assert max_concurrent_ops == 1
+    await asyncio.sleep(0.25)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows JobObject lifecycle test")
 def test_p1_windows_job_fail_closed_and_tracks_surviving_descendant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

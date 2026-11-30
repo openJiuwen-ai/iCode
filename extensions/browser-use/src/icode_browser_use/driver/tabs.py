@@ -176,25 +176,39 @@ async def call_on_ref(cdp: CDPClient, tab: TabState, refs: RefTable, ref: str, f
     obj_id = str((resolved.get("object") or {}).get("objectId") or "")
     if not obj_id:
         raise BrowserError("stale_ref", f"Element ref {ref!r} could not be resolved; read the latest [VIEW].")
-    res = await await_dialog_interruptible(
-        tab,
-        cdp.send(
-            "Runtime.callFunctionOn",
-            {
-                "objectId": obj_id,
-                "functionDeclaration": f"function(...a) {{ return globalThis.__icodeBrowserV2.{fn}(this, ...a); }}",
-                "arguments": [{"value": a} for a in args],
-                "returnByValue": True,
-            },
-            session_id=tab.session_id,
-            timeout=8.0,
-        ),
-    )
-    if res is None:
-        return None
-    if "exceptionDetails" in res:
-        raise BrowserError("stale_ref", f"Element ref {ref!r} failed evaluation; read the latest [VIEW].")
-    return res.get("result", {}).get("value")
+
+    async def _release_object() -> None:
+        with contextlib.suppress(Exception):
+            await cdp.send("Runtime.releaseObject", {"objectId": obj_id}, session_id=tab.session_id, timeout=1.0)
+
+    try:
+        res = await await_dialog_interruptible(
+            tab,
+            cdp.send(
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": obj_id,
+                    "functionDeclaration": f"function(...a) {{ return globalThis.__icodeBrowserV2.{fn}(this, ...a); }}",
+                    "arguments": [{"value": a} for a in args],
+                    "returnByValue": True,
+                },
+                session_id=tab.session_id,
+                timeout=8.0,
+            ),
+        )
+        if res is None:
+            return None
+        if "exceptionDetails" in res:
+            raise BrowserError("stale_ref", f"Element ref {ref!r} failed evaluation; read the latest [VIEW].")
+        return res.get("result", {}).get("value")
+    finally:
+        if not cdp.closed:
+            cur = asyncio.current_task()
+            if cur is not None and cur.cancelling() > 0:
+                release_task = asyncio.create_task(_release_object())
+                release_task.add_done_callback(_consume_exception)
+            else:
+                await _release_object()
 
 
 async def settle_after_nav(

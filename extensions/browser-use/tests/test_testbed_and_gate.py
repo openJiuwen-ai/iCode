@@ -539,3 +539,145 @@ def test_gate_delivery_window_never_resumes_stale_session_and_validates_budget(
     assert ok2 and used_delivery2 and err2 == ""
     assert payload2["session_id"] == "newsession22" and payload2["result"] == "wrapped answer"
     assert invocations == [(10.0, ""), (50.0, "newsession22")]
+
+
+def test_gate_judge_only_never_runs_executor_and_reuses_delivery_window_trajectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subset_file = tmp_path / "subset8.jsonl"
+    subset_file.write_text(
+        "\n".join(json.dumps({"task_id": tid, "prompt": f"p-{tid}"}) for tid in gate_mod.BU_SUBSET_IDS),
+        encoding="utf-8",
+    )
+    artifacts = tmp_path / "artifacts"
+
+    # 1. Missing artifacts in judge_only mode MUST NOT invoke runner.
+    runner_calls = 0
+
+    def _counting_runner(*_a: Any, **_kw: Any) -> tuple[bool, dict[str, Any], str]:
+        nonlocal runner_calls
+        runner_calls += 1
+        return True, {"session_id": "should-never-run", "result": "bad"}, ""
+
+    rep_missing = gate_mod.run_bu_benchmark(
+        subset_file,
+        subset_only=True,
+        agent="BrowserExtV2Tune",
+        model="dsv4.1",
+        deadline=60.0,
+        judge=lambda _t, _r: 50.0,
+        artifacts_dir=artifacts,
+        judge_only=True,
+        runner=_counting_runner,
+        skip_preflight=True,
+    )
+    assert runner_calls == 0
+    assert all(c.metrics["execution_status"] == "missing_artifact" for c in rep_missing.cases)
+
+    # 2. Delivery-window run writes trajectory into per-task dir under artifacts_dir; judge_only with sessions_dir=None
+    #    must read that exact trajectory via sessions_rel_dir and preserve used_delivery_window=True.
+    def _stub_delivery(
+        prompt: str,
+        agent: str,
+        model: str | None,
+        deadline: float,
+        delivery_window: float,
+        sessions_dir: Path,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[bool, dict[str, Any], str, bool]:
+        sid = f"dw{abs(hash(prompt)) % 10**8:08d}"
+        _write_trajectory(sessions_dir, sid, browser_calls=7)
+        return True, {"session_id": sid, "result": "wrapped deliverable"}, "", True
+
+    monkeypatch.setattr(gate_mod, "_invoke_with_delivery_window", _stub_delivery)
+    first = gate_mod.run_bu_benchmark(
+        subset_file,
+        subset_only=True,
+        agent="BrowserExtV2Tune",
+        model="dsv4.1",
+        deadline=60.0,
+        delivery_window=20.0,
+        judge=lambda task, _run: None if task["task_id"] == "bu2-002" else 65.0,
+        artifacts_dir=artifacts,
+        skip_preflight=True,
+    )
+    assert first.summary["judged"] == 7
+
+    # Re-judge with sessions_dir=None (simulating CLI --judge-only): bu2-002 must find its delivery-window trajectory!
+    rescored: list[str] = []
+
+    def _rescore(task: dict[str, Any], run_info: dict[str, Any]) -> float:
+        rescored.append(task["task_id"])
+        assert run_info["steps"] == 7
+        return 88.0
+
+    second = gate_mod.run_bu_benchmark(
+        subset_file,
+        subset_only=True,
+        agent="BrowserExtV2Tune",
+        model="dsv4.1",
+        deadline=60.0,
+        judge=_rescore,
+        artifacts_dir=artifacts,
+        judge_only=True,
+        sessions_dir=None,
+        skip_preflight=True,
+    )
+    assert rescored == ["bu2-002"]
+    by_id = {c.name: c for c in second.cases}
+    assert by_id["bu2-002"].score == 88.0
+    assert by_id["bu2-002"].metrics["used_delivery_window"] is True
+    assert second.summary["judged"] == 8 and second.summary["evidence_complete"] is True
+
+    # 3. Legacy artifact without sessions_rel_dir: resolves legacy per-task dir, AND if trajectory is missing,
+    #    judge_only reports missing in the returned report WITHOUT overwriting the original artifact's saved result.
+    legacy_art = tmp_path / "legacy-artifacts"
+    legacy_art.mkdir()
+    for tid in gate_mod.BU_SUBSET_IDS:
+        sid = f"leg{tid.replace('-', '')}"
+        if tid != "bu2-004":
+            _write_trajectory(legacy_art / tid / "sessions" / "sessions", sid, browser_calls=5)
+        (legacy_art / f"{tid}.json").write_text(
+            json.dumps(
+                {
+                    "name": tid,
+                    "passed": False,
+                    "status": "judge_timeout",
+                    "detail": "judge timed out",
+                    "steps": 5,
+                    "score": None,
+                    "duration_s": 12.0,
+                    "metrics": {
+                        "session_id": sid,
+                        "result": f"saved-answer-{tid}",
+                        "execution_status": "finished",
+                        "evidence_status": "complete",
+                        "scoring_status": "judge_timeout",
+                        "used_delivery_window": True,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    rep_legacy = gate_mod.run_bu_benchmark(
+        subset_file,
+        subset_only=True,
+        agent="BrowserExtV2Tune",
+        model="dsv4.1",
+        deadline=60.0,
+        judge=lambda _t, _r: 70.0,
+        artifacts_dir=legacy_art,
+        judge_only=True,
+        sessions_dir=None,
+        skip_preflight=True,
+    )
+    leg_map = {c.name: c for c in rep_legacy.cases}
+    # 7 legacy tasks with per-task trajectory directories found and scored cleanly!
+    assert rep_legacy.summary["judged"] == 7
+    assert leg_map["bu2-001"].score == 70.0
+    # bu2-004 had no trajectory -> reported missing in rep_legacy, but original disk artifact's result is preserved!
+    assert leg_map["bu2-004"].metrics["evidence_status"] == "missing"
+    disk_004 = json.loads((legacy_art / "bu2-004.json").read_text(encoding="utf-8"))
+    assert disk_004["metrics"]["result"] == "saved-answer-bu2-004"
+    assert disk_004["status"] == "judge_timeout"

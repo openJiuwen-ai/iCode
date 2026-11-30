@@ -140,7 +140,7 @@ class BrowserRegistry:
                     if not allow_dialog and (state := inst.driver.peek_state()) is not None and state.dialog:
                         raise BrowserError("dialog_open", "A JavaScript dialog is open; call browser_dialog first.")
                     try:
-                        return await self._await_bounded(fn(inst.driver), self.config.op_timeout, inst)
+                        return await self._await_bounded(fn(inst.driver), self.config.op_timeout, inst, slot)
                     except _DeadlineExceeded as exc:
                         logger.warning("Browser operation for %s exceeded %gs; closing it", key, self.config.op_timeout)
                         self._begin_close(slot, inst)
@@ -170,19 +170,23 @@ class BrowserRegistry:
         return bool(tasks)
 
     def terminate_all_sync(self) -> None:
-        """Synchronously kill every instance (for ``atexit``); one failing driver never skips the others."""
+        """Synchronously kill every instance; keep ownership/quota for any driver that refuses to exit."""
         instances = set(self._quota) | {slot.current for slot in self._slots.values() if slot.current is not None}
         for slot in self._slots.values():
             self._cancel_idle(slot)
+        survivors: set[_Instance] = set()
         for inst in instances:
             for pending in list(inst.pending_tasks):
                 with contextlib.suppress(RuntimeError):
                     pending.cancel()
             inst.pending_tasks.clear()
-            inst.state = "CLOSED"
             inst.close_task = None
-            self._terminate(inst)
-        self._quota = set()
+            if self._terminate(inst):
+                inst.state = "CLOSED"
+            else:
+                inst.state = "CLOSING"
+                survivors.add(inst)
+        self._quota = survivors
         self._slots = {}
         self._loop = None
 
@@ -215,16 +219,16 @@ class BrowserRegistry:
     def _usable(inst: _Instance) -> bool:
         return inst.state == "READY" and inst.driver.is_open
 
-    async def _await_bounded[T](self, coro: Awaitable[T], seconds: float, inst: _Instance) -> T:
-        """Await *coro* up to *seconds* without hanging if a driver ignores ``CancelledError``."""
+    async def _await_bounded[T](
+        self, coro: Awaitable[T], seconds: float, inst: _Instance, slot: _Slot | None = None
+    ) -> T:
+        """Await *coro* up to *seconds* without hanging or allowing post-cancel operation overlap."""
         limit = _limit(seconds)
         task = asyncio.ensure_future(coro)
         inst.pending_tasks.add(task)
         task.add_done_callback(_consume_task_exception)
         task.add_done_callback(inst.pending_tasks.discard)
         try:
-            if limit is None:
-                return await task
             done, _ = await asyncio.wait({task}, timeout=limit)
             if task in done:
                 if task.cancelled():
@@ -238,6 +242,16 @@ class BrowserRegistry:
             if current is not None and current.cancelling() == 0 and task.cancelled():
                 raise BrowserError("unavailable", "Browser closed while the call was in flight.") from None
             task.cancel()
+            if not task.done():
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+            if not task.done() and slot is not None:
+                logger.warning(
+                    "Browser operation for %s ignored cancel grace (%gs); moving instance to CLOSING",
+                    inst.owner.key,
+                    _CANCEL_GRACE_SECONDS,
+                )
+                self._begin_close(slot, inst)
             raise
 
     async def _drain_owner_closing(self, key: OwnerKey) -> None:

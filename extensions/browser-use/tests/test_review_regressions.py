@@ -728,3 +728,559 @@ async def test_real_chrome_act_link_click_to_403_matches_goto_warning_and_rich_b
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+
+
+# --- 6. Codex d8dac72c review regressions: targetId binding, releaseObject, partial AX, password/iframe/shadow/fieldset/emoji ---
+
+
+async def test_p1_create_target_binds_exact_target_id_when_extra_popup_attaches() -> None:
+    from icode_browser_use.driver.tabs import TabState
+
+    owner = Owner(("p1-tab-id", "session", ""), "session", 0.0)
+    driver = ChromeDriver(owner, BrowserConfig(session_idle_seconds=0.0))
+
+    class _TabCDP:
+        closed = False
+
+        async def send(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 5.0,
+        ) -> dict[str, Any]:
+            if method == "Target.createTarget":
+                # Simulate /wanted attaching first AND an unrelated /extra popup attaching immediately after.
+                t_wanted = TabState("t2", "target-wanted", "sid-wanted", url="https://a.test/wanted")
+                t_extra = TabState("t3", "target-extra", "sid-extra", url="https://a.test/extra")
+                driver._tabs["t2"] = t_wanted
+                driver._tabs["t3"] = t_extra
+                driver._tab_order.extend(["t2", "t3"])
+                return {"targetId": "target-wanted"}
+            return {}
+
+    driver._cdp = _TabCDP()  # type: ignore[assignment]
+    t1 = TabState("t1", "target-1", "sid-1", url="https://a.test/home")
+    driver._tabs["t1"] = t1
+    driver._tab_order = ["t1"]
+    driver._active_tab_id = "t1"
+    driver._launch = None
+    driver._closed = False
+    driver._closing = False
+
+    async def _fake_capture(tab: TabState) -> PageState:
+        return PageState(url=tab.url)
+
+    driver.capture_state = _fake_capture  # type: ignore[method-assign]
+    out = await driver.tabs(action="new")
+    assert driver._active_tab_id == "t2"
+    assert out.state.url == "https://a.test/wanted"
+
+
+async def test_p2_call_on_ref_releases_cdp_object_on_success_error_and_cancel() -> None:
+    from icode_browser_use.driver.observe import RefTable
+    from icode_browser_use.driver.tabs import TabState, call_on_ref
+
+    released: list[str] = []
+    call_gate = asyncio.Event()
+    mode = "ok"
+
+    class _ObjCDP:
+        closed = False
+
+        async def send(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 5.0,
+        ) -> dict[str, Any]:
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": f"obj-{mode}"}}
+            if method == "Runtime.releaseObject":
+                released.append(str((params or {}).get("objectId") or ""))
+                return {}
+            if method == "Runtime.callFunctionOn":
+                if mode == "error":
+                    return {"exceptionDetails": {"text": "boom"}}
+                if mode == "cancel":
+                    call_gate.set()
+                    await asyncio.Event().wait()
+                return {"result": {"value": {"ok": True}}}
+            return {}
+
+    cdp = _ObjCDP()
+    tab = TabState("t1", "tid-1", "sid-1", isolated_context_id=7)
+    refs = RefTable()
+    ref = refs.ref_for("t1", 1, 99)
+
+    mode = "ok"
+    assert await call_on_ref(cdp, tab, refs, ref, "inspectElement") == {"ok": True}  # type: ignore[arg-type]
+
+    mode = "error"
+    with pytest.raises(BrowserError):
+        await call_on_ref(cdp, tab, refs, ref, "inspectElement")  # type: ignore[arg-type]
+
+    mode = "cancel"
+    task = asyncio.create_task(call_on_ref(cdp, tab, refs, ref, "inspectElement"))  # type: ignore[arg-type]
+    await call_gate.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.02)
+    assert released == ["obj-ok", "obj-error", "obj-cancel"]
+
+
+async def test_p2_observe_surfaces_ax_failure_as_incomplete_view() -> None:
+    from icode_browser_use.driver.observe import RefTable, capture_page_state
+    from icode_browser_use.egress import render_view_section
+
+    class _FailAxCDP:
+        async def send(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 5.0,
+        ) -> dict[str, Any]:
+            if method == "Accessibility.getFullAXTree":
+                raise BrowserError("timeout", "AX timed out")
+            return {}
+
+    state = await capture_page_state(
+        _FailAxCDP(),  # type: ignore[arg-type]
+        "sid-1",
+        RefTable(),
+        tab_id="t1",
+        doc_epoch=1,
+        url="https://site.test/",
+        title="Test",
+        tabs=(),
+        dialog=None,
+    )
+    assert any("accessibility tree capture failed" in n for n in state.observation_notes)
+    rendered = render_view_section(state)
+    assert "incomplete: accessibility tree capture failed" in rendered
+
+
+async def test_p1_snapshot_failure_omits_editable_values_and_frame_tree_failure_and_sandbox_origin() -> None:
+    from icode_browser_use.driver.observe import RefTable, _collect_child_frames, capture_page_state
+    from icode_browser_use.egress import render_view_section
+
+    class _FailSnapAndFrameTreeCDP:
+        async def send(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 5.0,
+        ) -> dict[str, Any]:
+            if method == "Accessibility.getFullAXTree":
+                return {
+                    "nodes": [
+                        {
+                            "nodeId": "1",
+                            "role": {"value": "textbox"},
+                            "name": {"value": "One-Time Code"},
+                            "value": {"value": "SYNTH-OTP-999111"},
+                            "backendDOMNodeId": 42,
+                        },
+                        {
+                            "nodeId": "2",
+                            "role": {"value": "button"},
+                            "name": {"value": "Verify"},
+                            "backendDOMNodeId": 43,
+                        },
+                    ]
+                }
+            if method == "Page.getFrameTree":
+                raise BrowserError("timeout", "getFrameTree timed out")
+            if method == "DOMSnapshot.captureSnapshot":
+                raise BrowserError("timeout", "DOMSnapshot timed out")
+            return {}
+
+    state = await capture_page_state(
+        _FailSnapAndFrameTreeCDP(),  # type: ignore[arg-type]
+        "sid-1",
+        RefTable(),
+        tab_id="t1",
+        doc_epoch=1,
+        url="https://site.test/login",
+        title="Verify",
+        tabs=(),
+        dialog=None,
+    )
+    rendered = render_view_section(state)
+    assert "One-Time Code" in rendered and "Verify" in rendered
+    assert "SYNTH-OTP-999111" not in rendered
+    assert "editable values omitted" in rendered
+    assert "unable to enumerate child frames" in rendered
+
+    # Sandboxed/opaque child frame (securityOrigin='null') and data: URL must NOT be treated as same-origin.
+    same, skipped = _collect_child_frames(
+        {
+            "frameTree": {
+                "frame": {"id": "main", "url": "https://a.test/", "securityOrigin": "https://a.test"},
+                "childFrames": [
+                    {"frame": {"id": "f-same", "url": "https://a.test/sub", "securityOrigin": "https://a.test"}},
+                    {"frame": {"id": "f-sandbox", "url": "https://a.test/sand", "securityOrigin": "null"}},
+                    {"frame": {"id": "f-data", "url": "data:text/html,hi", "securityOrigin": "null"}},
+                ],
+            }
+        }
+    )
+    assert same == ["f-same"] and skipped == 2
+
+    # Opaque/missing main securityOrigin must NOT fall back to URL spelling; all child frames stay uninspected.
+    same_opaque, skipped_opaque = _collect_child_frames(
+        {
+            "frameTree": {
+                "frame": {"id": "main", "url": "https://a.test/", "securityOrigin": "null"},
+                "childFrames": [
+                    {"frame": {"id": "f-child", "url": "https://a.test/sub", "securityOrigin": "https://a.test"}},
+                ],
+            }
+        }
+    )
+    assert same_opaque == [] and skipped_opaque == 1
+
+    # Snapshot succeeds globally, but an AX textbox replaced between captures lacks DOMSnapshot metadata -> omit value!
+    class _PartialNodeMetaCDP:
+        async def send(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 5.0,
+        ) -> dict[str, Any]:
+            if method == "Accessibility.getFullAXTree":
+                return {
+                    "nodes": [
+                        {
+                            "nodeId": "1",
+                            "role": {"value": "textbox"},
+                            "name": {"value": "Replaced Field"},
+                            "value": {"value": "SYNTH-RACE-SECRET"},
+                            "backendDOMNodeId": 999,
+                        },
+                        {
+                            "nodeId": "2",
+                            "role": {"value": "textbox"},
+                            "name": {"value": "Known Plain Field"},
+                            "value": {"value": "plain-ok"},
+                            "backendDOMNodeId": 100,
+                        },
+                    ]
+                }
+            if method == "DOMSnapshot.captureSnapshot":
+                # Only backendNodeId 100 is present; 999 was replaced between AX and snapshot.
+                return {
+                    "strings": ["INPUT", "type", "text"],
+                    "documents": [
+                        {
+                            "nodes": {"backendNodeId": [100], "nodeName": [0], "attributes": [[1, 2]]},
+                            "layout": {"nodeIndex": [0], "bounds": [[0, 0, 100, 20]]},
+                        }
+                    ],
+                }
+            return {}
+
+    race_state = await capture_page_state(
+        _PartialNodeMetaCDP(),  # type: ignore[arg-type]
+        "sid-1",
+        RefTable(),
+        tab_id="t1",
+        doc_epoch=1,
+        url="https://site.test/form",
+        title="Form",
+        tabs=(),
+        dialog=None,
+    )
+    race_view = render_view_section(race_state)
+    assert "Replaced Field" in race_view and "SYNTH-RACE-SECRET" not in race_view
+    assert "Known Plain Field" in race_view and "plain-ok" in race_view
+
+    # Dropdown options: >150 options under sensitive <select> AND options under a parent lacking snapshot metadata
+    # must BOTH be omitted, while options under a confirmed non-sensitive <select> stay visible.
+    many_opt_nodes: list[dict[str, Any]] = [
+        {
+            "nodeId": "sel-sens",
+            "role": {"value": "combobox"},
+            "name": {"value": "Sensitive Select"},
+            "value": {"value": "OPT-140"},
+            "backendDOMNodeId": 200,
+            "childIds": [f"opt-{i}" for i in range(150)],
+        },
+        *[
+            {
+                "nodeId": f"opt-{i}",
+                "role": {"value": "option"},
+                "name": {"value": f"OPT-{i:03d}"},
+                "properties": [{"name": "selected", "value": {"value": i == 140}}],
+                "backendDOMNodeId": 1000 + i,
+            }
+            for i in range(150)
+        ],
+        {
+            "nodeId": "sel-unmapped",
+            "role": {"value": "combobox"},
+            "name": {"value": "Unmapped Select"},
+            "value": {"value": "UNMAPPED-SECRET"},
+            "backendDOMNodeId": 201,
+            "childIds": ["opt-unmapped"],
+        },
+        {
+            "nodeId": "opt-unmapped",
+            "role": {"value": "option"},
+            "name": {"value": "UNMAPPED-OPT-SECRET"},
+            "properties": [{"name": "selected", "value": {"value": True}}],
+            "backendDOMNodeId": 2001,
+        },
+        {
+            "nodeId": "sel-public",
+            "role": {"value": "combobox"},
+            "name": {"value": "Public Select"},
+            "value": {"value": "PublicChoice"},
+            "backendDOMNodeId": 202,
+            "childIds": ["opt-public"],
+        },
+        {
+            "nodeId": "opt-public",
+            "role": {"value": "option"},
+            "name": {"value": "PublicChoice"},
+            "properties": [{"name": "selected", "value": {"value": True}}],
+            "backendDOMNodeId": 2002,
+        },
+        {
+            "nodeId": "opt-orphan",
+            "role": {"value": "option"},
+            "name": {"value": "ORPHAN-OPT-SECRET"},
+            "properties": [{"name": "selected", "value": {"value": True}}],
+            "backendDOMNodeId": 2003,
+        },
+        *[
+            {
+                "nodeId": f"wrap-{i}",
+                "role": {"value": "generic"},
+                "childIds": [f"wrap-{i + 1}" if i < 17 else "opt-deep"],
+            }
+            for i in range(18)
+        ],
+        {
+            "nodeId": "opt-deep",
+            "role": {"value": "option"},
+            "name": {"value": "DEEP-OPT-SECRET"},
+            "properties": [{"name": "selected", "value": {"value": True}}],
+            "backendDOMNodeId": 2004,
+        },
+    ]
+
+    class _SelectOptsCDP:
+        async def send(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 5.0,
+        ) -> dict[str, Any]:
+            if method == "Accessibility.getFullAXTree":
+                return {"nodes": many_opt_nodes}
+            if method == "DOMSnapshot.captureSnapshot":
+                return {
+                    "strings": ["SELECT", "autocomplete", "billing cc-exp-year", "name"],
+                    "documents": [
+                        {
+                            "nodes": {
+                                "backendNodeId": [200, 202],
+                                "nodeName": [0, 0],
+                                "attributes": [[1, 2], [1, 3]],
+                            },
+                            "layout": {"nodeIndex": [0, 1], "bounds": [[0, 0, 100, 20], [0, 30, 100, 20]]},
+                        }
+                    ],
+                }
+            return {}
+
+    opts_state = await capture_page_state(
+        _SelectOptsCDP(),  # type: ignore[arg-type]
+        "sid-1",
+        RefTable(),
+        tab_id="t1",
+        doc_epoch=1,
+        url="https://site.test/pay",
+        title="Pay",
+        tabs=(),
+        dialog=None,
+    )
+    opts_view = render_view_section(opts_state)
+    assert "OPT-140" not in opts_view and "OPT-000" not in opts_view
+    assert "UNMAPPED-SECRET" not in opts_view and "UNMAPPED-OPT-SECRET" not in opts_view
+    assert "ORPHAN-OPT-SECRET" not in opts_view and "DEEP-OPT-SECRET" not in opts_view
+    assert "PublicChoice" in opts_view
+
+
+@pytest.mark.skipif(not _HAS_CHROME, reason="No local Chrome/Chromium/Edge executable found")
+async def test_real_chrome_codex_password_iframe_shadow_fieldset_and_emoji_pagination() -> None:
+    from icode_browser_use.egress import render_read_outcome
+    from icode_browser_use.protocol import QueryFieldSpec
+
+    emoji_text = "😀" * 100 + "END"
+    pages = {
+        "/frame-child": """<!doctype html><html><body>
+            <button id="iframe-btn" onclick="document.getElementById('if-out').textContent='IFRAME_CLICKED'">Frame Action</button>
+            <div id="if-out">IDLE</div>
+        </body></html>""",
+        "/suite": f"""<!doctype html><html><body>
+            <input id="pw" type="password" aria-label="Password" value="super-secret-123" />
+            <input id="card" type="text" aria-label="Card Number" autocomplete="billing cc-number" value="SYNTH-CARD-4111" />
+            <input id="csc" type="text" aria-label="Security Code" autocomplete="section-pay shipping cc-csc" value="SYNTH-CSC-777" />
+            <input id="otp" type="text" aria-label="OTP Code" autocomplete="section-auth one-time-code" value="SYNTH-OTP-987654" />
+            <input id="curpw" type="text" aria-label="Current Pass" autocomplete="section-login current-password" value="SYNTH-CURPW-XYZ" />
+            <div id="pay-container">
+              <p>Public payment notice</p>
+              <select id="cc-exp" aria-label="Expiry Month" autocomplete="billing cc-exp-month">
+                <option value="09" selected>09-SYNTH-MONTH</option>
+                <option value="12">12</option>
+              </select>
+              <textarea id="cc-note" aria-label="Cardholder Notes" autocomplete="section-pay cc-name">SYNTH-CC-HOLDER</textarea>
+              <textarea id="plain-note" aria-label="Public Notes">public-textarea-text</textarea>
+            </div>
+            <input id="plain" type="text" aria-label="Full Name" autocomplete="name" value="public-value" />
+            <fieldset disabled>
+              <input id="fs-in" type="text" value="original" />
+              <select id="fs-sel"><option value="a" selected>Alpha</option><option value="b">Beta</option></select>
+            </fieldset>
+            <iframe id="child" src="/frame-child" width="240" height="80"></iframe>
+            <div id="emoji">{emoji_text}</div>
+        </body></html>""",
+        "/many-shadows": """<!doctype html><html><body>
+            <div id="hosts"></div>
+            <script>
+              const container = document.getElementById('hosts');
+              for (let i = 0; i < 257; i++) {
+                const h = document.createElement('div');
+                const sr = h.attachShadow({ mode: 'open' });
+                sr.innerHTML = i === 256 ? '<span class="tail-needle">FOUND_TAIL</span>' : '<span>x</span>';
+                container.appendChild(h);
+              }
+            </script>
+        </body></html>""",
+    }
+    with _local_pages(pages) as origin:
+        driver = ChromeDriver(
+            Owner(("codex-d8-real", "session", ""), "session", 0.0),
+            BrowserConfig(allowed_origins=frozenset({origin}), session_idle_seconds=0.0),
+        )
+        await driver.start()
+        try:
+            # 1. Password redaction + same-origin iframe in [VIEW] + <fieldset disabled> rejection.
+            out = await driver.goto(url=f"{origin}/suite")
+            names = {el.name for el in out.state.elements}
+            assert "Frame Action" in names, f"Same-origin iframe button missing from [VIEW]: {names}"
+
+            q_vals = await driver.query(
+                QueryRequest(
+                    selector="input, select, textarea",
+                    fields=(QueryFieldSpec("id", "", "attr", "id"), QueryFieldSpec("val", "", "attr", "value")),
+                )
+            )
+            by_id = {row["id"]: row["val"] for row in q_vals.items}
+            for sensitive_id, sentinel in (
+                ("pw", "super-secret-123"),
+                ("card", "SYNTH-CARD-4111"),
+                ("csc", "SYNTH-CSC-777"),
+                ("otp", "SYNTH-OTP-987654"),
+                ("curpw", "SYNTH-CURPW-XYZ"),
+                ("cc-exp", "09"),
+                ("cc-note", "SYNTH-CC-HOLDER"),
+            ):
+                assert by_id[sensitive_id] == "[REDACTED]"
+                assert sentinel not in str(q_vals)
+                if sensitive_id != "cc-exp":
+                    assert sentinel not in str(out.state.elements)
+            assert "09-SYNTH-MONTH" not in str(out.state.elements)
+            assert by_id["plain"] == "public-value"
+            by_name = {el.name: el for el in out.state.elements}
+            for label in (
+                "Card Number",
+                "Security Code",
+                "OTP Code",
+                "Current Pass",
+                "Expiry Month",
+                "Cardholder Notes",
+            ):
+                assert by_name[label].value == "[REDACTED]"
+            assert by_name["Full Name"].value == "public-value"
+
+            # browser_query default text AND @exact on sensitive textarea/select must also redact (normal stays plain).
+            q_default = await driver.query(QueryRequest(selector="#cc-note"))
+            assert q_default.items[0]["text"] == "[REDACTED]" and "SYNTH-CC-HOLDER" not in str(q_default)
+            q_exact = await driver.query(
+                QueryRequest(
+                    selector="body",
+                    fields=(
+                        QueryFieldSpec("cc_txt", "#cc-note", "text"),
+                        QueryFieldSpec("cc_ex", "#cc-note", "exact"),
+                        QueryFieldSpec("sel_txt", "#cc-exp", "text"),
+                        QueryFieldSpec("sel_opt", "#cc-exp option", "exact"),
+                        QueryFieldSpec("plain_txt", "#plain-note", "text"),
+                        QueryFieldSpec("plain_ex", "#plain-note", "exact"),
+                    ),
+                )
+            )
+            row0 = q_exact.items[0]
+            assert row0["cc_txt"] == "[REDACTED]" and row0["cc_ex"] == "[REDACTED]"
+            assert row0["sel_txt"] == "[REDACTED]" and row0["sel_opt"] == "[REDACTED]"
+            assert row0["plain_txt"] == "public-textarea-text" and row0["plain_ex"] == "public-textarea-text"
+            assert "SYNTH-CC-HOLDER" not in str(q_exact) and "09-SYNTH-MONTH" not in str(q_exact)
+
+            # Aggregate container queries (default text + @exact) must keep public prose while stripping sensitive subtrees.
+            q_container_def = await driver.query(QueryRequest(selector="#pay-container"))
+            c_def = q_container_def.items[0]["text"]
+            assert "Public payment notice" in c_def and "public-textarea-text" in c_def
+            assert "SYNTH-CC-HOLDER" not in c_def and "09-SYNTH-MONTH" not in c_def
+            q_container_ex = await driver.query(
+                QueryRequest(selector="#pay-container", fields=(QueryFieldSpec("raw", "", "exact"),))
+            )
+            c_raw = q_container_ex.items[0]["raw"]
+            assert "Public payment notice" in c_raw and "public-textarea-text" in c_raw
+            assert "SYNTH-CC-HOLDER" not in c_raw and "09-SYNTH-MONTH" not in c_raw
+
+            fs_fill = await driver.act([NormalizedStep("fill", selector="#fs-in", value="changed")])
+            assert fs_fill.stop_reason == "step_failed" and fs_fill.steps[0].error_code == "bad_request"
+            fs_sel = await driver.act([NormalizedStep("select", selector="#fs-sel", value="Beta")])
+            assert fs_sel.stop_reason == "step_failed" and fs_sel.steps[0].error_code == "bad_request"
+            q_fs = await driver.query(
+                QueryRequest(
+                    selector="#fs-in",
+                    fields=(QueryFieldSpec("val", "", "attr", "value"), QueryFieldSpec("dis", "", "attr", "disabled")),
+                )
+            )
+            assert q_fs.items[0]["val"] == "original" and q_fs.items[0]["dis"] is True
+
+            # 2. Emoji pagination: following rendered next_offset must stitch back exact original text.
+            stitched: list[str] = []
+            offset = 0
+            for _ in range(10):
+                ro = await driver.read(ReadRequest(mode="text", selector="#emoji", offset=offset, max_chars=220))
+                rendered = render_read_outcome(ro, max_tokens=2000)
+                lines = rendered.splitlines()
+                meta_line = lines[1]
+                stitched.append("\n".join(lines[2:]))
+                if "next_offset=" not in meta_line:
+                    break
+                offset = int(meta_line.split("next_offset=", 1)[1].split(")", 1)[0])
+            assert "".join(stitched) == emoji_text
+
+            # 3. 257 open Shadow Roots: tail element missed by 256-root cap MUST report scan_capped=True.
+            await driver.goto(url=f"{origin}/many-shadows")
+            q_sh = await driver.query(QueryRequest(selector=".tail-needle"))
+            assert q_sh.total_matched == 0 and q_sh.scan_capped is True
+        finally:
+            await driver.close()

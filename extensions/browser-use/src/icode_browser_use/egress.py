@@ -173,7 +173,8 @@ def render_view_section(state: p.PageState, *, max_chars: int = p.DEFAULT_VIEW_C
     lines = [f"## {_one(h, 100)}" for h in state.headings[:12] if h.strip()]
     lines.extend(_render_element(el) for el in state.elements)
     off = f", {state.offscreen_count} offscreen" if state.offscreen_count > 0 else ""
-    header = f"[VIEW] ({len(state.elements)} elements{off}, * = new/changed)"
+    notes = "; " + "; ".join(_one(n, 80) for n in state.observation_notes if n) if state.observation_notes else ""
+    header = f"[VIEW] ({len(state.elements)} elements{off}, * = new/changed{notes})"
     if not lines:
         return f"{header}\n(empty)"
     return f"{header}\n{truncate_head_tail(lines, max(120, max_chars - len(header) - 1))}"

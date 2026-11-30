@@ -13,11 +13,48 @@
     return rect.width > 0 || rect.height > 0;
   }
 
+  function isEffectivelyDisabled(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true") return true;
+    try {
+      if (typeof el.matches === "function" && el.matches(":disabled")) return true;
+    } catch (_e) {
+      // Ignore selector edge cases on exotic nodes.
+    }
+    return false;
+  }
+
+  function isSensitiveAutocomplete(raw) {
+    const tokens = String(raw || "").trim().toLowerCase().split(/\s+/);
+    for (const tok of tokens) {
+      if (!tok) continue;
+      if (tok === "one-time-code" || tok.startsWith("cc-") || tok.includes("password")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isSensitiveInput(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "input" && (el.type || "").toLowerCase() === "password") return true;
+    if (tag === "input" || tag === "select" || tag === "textarea") {
+      return isSensitiveAutocomplete(el.getAttribute("autocomplete"));
+    }
+    return false;
+  }
+
   function collectRoots(startRoot) {
     const roots = [];
     const seen = new Set();
     const queue = [startRoot || document];
-    while (queue.length > 0 && roots.length < 256) {
+    let capped = false;
+    while (queue.length > 0) {
+      if (roots.length >= 256) {
+        capped = true;
+        break;
+      }
       const root = queue.shift();
       if (!root || seen.has(root)) continue;
       seen.add(root);
@@ -43,13 +80,14 @@
         }
       }
     }
-    return roots;
+    return { roots, capped };
   }
 
-  function queryAllDeep(selector, rootEl) {
+  function queryAllDeepTracked(selector, rootEl) {
     const out = [];
     const seen = new Set();
-    for (const root of collectRoots(rootEl || document)) {
+    const collected = collectRoots(rootEl || document);
+    for (const root of collected.roots) {
       let matches;
       try {
         matches = root.querySelectorAll(selector);
@@ -63,7 +101,11 @@
         }
       }
     }
-    return out;
+    return { nodes: out, rootsCapped: collected.capped };
+  }
+
+  function queryAllDeep(selector, rootEl) {
+    return queryAllDeepTracked(selector, rootEl).nodes;
   }
 
   function findFirst(selector) {
@@ -159,7 +201,7 @@
     }
     const pt = viewportPoint(el);
     const visible = isVisible(el);
-    const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+    const disabled = isEffectivelyDisabled(el);
     const tag = (el.tagName || "").toLowerCase();
     const editable =
       !disabled &&
@@ -243,7 +285,7 @@
 
   function fillElement(el, value, clear) {
     if (!el || !el.isConnected) return { ok: false, error: "not_found", message: "Element is no longer connected." };
-    if (Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true") {
+    if (isEffectivelyDisabled(el)) {
       return { ok: false, error: "bad_request", message: "Target element is disabled." };
     }
     if (Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true") {
@@ -303,7 +345,7 @@
     if ((el.tagName || "").toLowerCase() !== "select") {
       return { ok: false, error: "bad_request", message: "Target element is not a <select>." };
     }
-    if (Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true") {
+    if (isEffectivelyDisabled(el)) {
       return { ok: false, error: "bad_request", message: "Target <select> is disabled." };
     }
     try {
@@ -375,9 +417,10 @@
     }
     const raw = String((target.innerText || target.textContent) || "");
     const clean = raw.replace(/\r\n/g, "\n").trim();
+    const chars = Array.from(clean);
     const start = Math.max(0, Number(offset) || 0);
     const limit = Math.max(1, Number(maxChars) || 3500);
-    return { ok: true, text: clean.slice(start, start + limit), totalChars: clean.length };
+    return { ok: true, text: chars.slice(start, start + limit).join(""), totalChars: chars.length };
   }
 
   function readText(selector, offset, maxChars) {
@@ -424,19 +467,81 @@
     return false;
   }
 
+  function isSensitiveControlOrOption(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (isSensitiveInput(el)) return true;
+    if ((el.tagName || "").toLowerCase() === "option") {
+      try {
+        return isSensitiveInput(el.closest("select"));
+      } catch (_e) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  const SENSITIVE_SELECTOR = "input[type='password'], input[autocomplete], select[autocomplete], textarea[autocomplete]";
+
+  function hasSensitiveDescendant(node) {
+    if (!node || node.nodeType !== 1 || typeof node.querySelectorAll !== "function") return false;
+    const candidates = node.querySelectorAll(SENSITIVE_SELECTOR);
+    for (const c of candidates) {
+      if (isSensitiveInput(c)) return true;
+    }
+    return false;
+  }
+
+  function collectSafeText(node, exact) {
+    if (!node) return "";
+    if (node.nodeType === 3) return String(node.nodeValue || "");
+    if (node.nodeType !== 1) return "";
+    if (isSensitiveControlOrOption(node)) {
+      const hasVal = Boolean(("value" in node && node.value) || node.textContent);
+      return hasVal ? "[REDACTED]" : "";
+    }
+    const tag = (node.tagName || "").toLowerCase();
+    if (!exact && (tag === "script" || tag === "style" || tag === "noscript" || tag === "template")) return "";
+    if (!exact && !hasSensitiveDescendant(node)) {
+      return String(node.innerText || node.textContent || "");
+    }
+    let out = "";
+    for (const child of node.childNodes || []) {
+      const piece = collectSafeText(child, exact);
+      if (!piece) continue;
+      out += exact ? piece : out && !/\s$/.test(out) && !/^\s/.test(piece) ? " " + piece : piece;
+    }
+    return out;
+  }
+
+  function readSafeText(node, exact) {
+    if (isSensitiveControlOrOption(node)) {
+      const hasVal = Boolean(("value" in node && node.value) || node.textContent);
+      return hasVal ? "[REDACTED]" : "";
+    }
+    if (!hasSensitiveDescendant(node)) {
+      if (exact) return String(node.textContent || "");
+      return String(node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+    }
+    const text = collectSafeText(node, exact);
+    return exact ? text : text.replace(/\s+/g, " ").trim();
+  }
+
   function extractField(itemEl, spec) {
     const targets = spec.selector ? queryAllDeep(spec.selector, itemEl) : [itemEl];
     const readOne = (node) => {
-      if (spec.mode === "exact") return String(node.textContent || "");
+      if (spec.mode === "exact") return readSafeText(node, true);
       if (spec.mode === "attr") {
         const attr = spec.attr;
-        if (attr === "value" && "value" in node) return String(node.value || "");
+        if (attr === "value") {
+          const val = "value" in node ? String(node.value || "") : String(node.getAttribute("value") || "");
+          return isSensitiveControlOrOption(node) ? (val ? "[REDACTED]" : "") : val;
+        }
         if (attr === "checked" && "checked" in node) return Boolean(node.checked);
-        if (attr === "disabled" && "disabled" in node) return Boolean(node.disabled);
+        if (attr === "disabled") return isEffectivelyDisabled(node);
         const raw = node.getAttribute(attr);
         return raw === null ? "" : raw;
       }
-      return String(node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+      return readSafeText(node, false);
     };
     if (spec.multi) return targets.map(readOne);
     return targets.length > 0 ? readOne(targets[0]) : "";
@@ -446,16 +551,17 @@
     if (!rootEl || (rootEl !== document && !rootEl.isConnected)) {
       return { ok: false, error: "not_found", message: "Root element is no longer connected." };
     }
-    let matched = queryAllDeep(selector, rootEl);
+    const tracked = queryAllDeepTracked(selector, rootEl);
+    let matched = tracked.nodes;
     if (visibleOnly) matched = matched.filter(isVisible);
     const total = matched.length;
     const scanCap = 2000;
-    const scanCapped = total > scanCap;
+    const scanCapped = total > scanCap || tracked.rootsCapped;
     const slice = matched.slice(offset, offset + limit);
     const items = slice.map((el, idx) => {
       const row = { index: offset + idx };
       if (!fields || fields.length === 0) {
-        row.text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+        row.text = readSafeText(el, false);
         return row;
       }
       for (const spec of fields) {

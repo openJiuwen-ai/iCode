@@ -283,7 +283,8 @@ class ChildProcess:
             if self._popen.poll() is None:
                 return True
             job = self._take_job()
-            if job is not None and _win_job_alive(job):
+            if job is not None and _win_job_alive(job) is not False:
+                # True = active members; None = QueryInformationJobObject failed (fail-closed: keep ownership).
                 return True
             return self._poll_win_rundown_handles()
         return self._popen.poll() is None or _posix_group_alive(self.pid)

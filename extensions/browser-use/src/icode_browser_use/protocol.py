@@ -126,6 +126,7 @@ class PageState:
     headings: tuple[str, ...] = ()
     offscreen_count: int = 0
     http_status: int | None = None
+    observation_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

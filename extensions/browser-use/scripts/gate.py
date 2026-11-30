@@ -1128,10 +1128,39 @@ def run_bu_benchmark(
         used_delivery_window = False
         task_sessions_dir = sessions_dir
         before_sessions: frozenset[str] = frozenset()
-        if judge_only and existing is not None:
+        if judge_only:
+            if existing is None:
+                results.append(
+                    CaseResult(
+                        tid,
+                        False,
+                        "failed",
+                        f"missing task artifact for {tid!r} in judge-only mode",
+                        steps=None,
+                        score=None,
+                        duration_s=0.0,
+                        metrics={
+                            "execution_status": "missing_artifact",
+                            "evidence_status": "missing",
+                            "scoring_status": "skipped_no_evidence",
+                            "evidence_missing": True,
+                            "v1_score": base.get("v1_score"),
+                            "v1_steps": base.get("v1_steps"),
+                            "cluster": base.get("cluster"),
+                        },
+                    )
+                )
+                continue
             execution_status = str(
                 existing.metrics.get("execution_status") or ("finished" if existing.passed else "error")
             )
+            used_delivery_window = bool(existing.metrics.get("used_delivery_window", False))
+            if (rel_dir := str(existing.metrics.get("sessions_rel_dir") or "")) and artifacts_dir is not None:
+                task_sessions_dir = (artifacts_dir / rel_dir).resolve()
+            elif abs_dir := str(existing.metrics.get("sessions_dir") or ""):
+                task_sessions_dir = Path(abs_dir)
+            elif artifacts_dir is not None and (legacy_dir := artifacts_dir / tid / "sessions" / "sessions").is_dir():
+                task_sessions_dir = legacy_dir
             ok_run = execution_status == "finished"
             err = "" if ok_run else existing.detail
             payload = {
@@ -1162,6 +1191,17 @@ def run_bu_benchmark(
         if not session_id and not judge_only and task_sessions_dir is not None:
             session_id = _discover_latest_session_id(task_sessions_dir, exclude=before_sessions)
         evidence = read_session_browser_evidence(session_id, sessions_dir=task_sessions_dir)
+        sessions_meta: dict[str, Any] = {}
+        if task_sessions_dir is not None:
+            if artifacts_dir is not None:
+                try:
+                    sessions_meta["sessions_rel_dir"] = str(
+                        task_sessions_dir.resolve().relative_to(artifacts_dir.resolve())
+                    )
+                except ValueError:
+                    sessions_meta["sessions_dir"] = str(task_sessions_dir)
+            else:
+                sessions_meta["sessions_dir"] = str(task_sessions_dir)
         if evidence is None:
             case = CaseResult(
                 tid,
@@ -1173,17 +1213,20 @@ def run_bu_benchmark(
                 duration_s=dur,
                 metrics={
                     "session_id": session_id,
+                    "result": str(payload.get("result") or ""),
                     "execution_status": execution_status,
                     "evidence_status": "missing",
                     "scoring_status": "skipped_no_evidence",
                     "evidence_missing": True,
                     "used_delivery_window": used_delivery_window,
+                    **sessions_meta,
                     "v1_score": base.get("v1_score"),
                     "v1_steps": base.get("v1_steps"),
                     "cluster": base.get("cluster"),
                 },
             )
-            _write_task_artifact(artifacts_dir, tid, case)
+            if not judge_only:
+                _write_task_artifact(artifacts_dir, tid, case)
             results.append(case)
             continue
 
@@ -1201,6 +1244,7 @@ def run_bu_benchmark(
             "evidence_status": "complete",
             "scoring_status": outcome.status,
             "used_delivery_window": used_delivery_window,
+            **sessions_meta,
             "v1_score": base.get("v1_score"),
             "v1_steps": base.get("v1_steps"),
             "cluster": base.get("cluster"),

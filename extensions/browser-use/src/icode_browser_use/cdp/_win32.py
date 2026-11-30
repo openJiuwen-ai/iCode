@@ -187,15 +187,15 @@ def win_job_pids(job: int | None) -> tuple[int, ...]:
     return tuple(int(struct.unpack_from(_WIN_PTR_FMT, buf, 8 + i * _WIN_PTR_BYTES)[0]) for i in range(count))
 
 
-def win_job_alive(job: int | None) -> bool:
-    """Return True while *job* still has at least one active member process."""
+def win_job_alive(job: int | None) -> bool | None:
+    """Return True if *job* has active processes, False if confirmed 0, or None when the query fails."""
     if sys.platform != "win32" or job is None:
         return False
     dll = _kernel32()
     buf = ctypes.create_string_buffer(_WIN_BASIC_ACCOUNTING_BYTES)
     returned = ctypes.c_uint32(0)
     if not dll.QueryInformationJobObject(job, _WIN_BASIC_ACCOUNTING_CLASS, buf, len(buf), ctypes.byref(returned)):
-        return False
+        return None
     active = struct.unpack_from("<I", buf, _WIN_ACTIVE_PROCESSES_OFFSET)[0]
     return int(active) > 0
 

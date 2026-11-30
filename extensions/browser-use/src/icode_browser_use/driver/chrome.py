@@ -548,14 +548,15 @@ class ChromeDriver:
             return ActionOutcome(state=await self.capture_state(self._require_active_tab()))
         if url:
             await check_url_and_dns(url, self._config.allowed_origins)
-        before = set(self._tabs)
-        await cdp.send("Target.createTarget", {"url": url or "about:blank"}, timeout=10.0)
+        created = await cdp.send("Target.createTarget", {"url": url or "about:blank"}, timeout=10.0)
+        target_id = str(created.get("targetId") or "")
+        if not target_id:
+            raise BrowserError("unavailable", "Chrome did not return a targetId for the new tab.")
         deadline = time.monotonic() + 5.0
         new_id = ""
         while time.monotonic() < deadline:
-            added = [tid for tid in self._tab_order if tid not in before]
-            if added:
-                new_id = added[-1]
+            if matched := next((t.tab_id for t in self._tabs.values() if t.target_id == target_id), ""):
+                new_id = matched
                 break
             await self.sleep_interruptible(0.03)
         if not new_id:

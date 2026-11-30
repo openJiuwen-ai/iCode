@@ -135,7 +135,7 @@ def _ax_states(node: dict[str, Any]) -> tuple[str, ...]:
     return tuple(states)
 
 
-def _compute_regions(by_id: dict[str, dict[str, Any]]) -> dict[str, str]:
+def _compute_regions(by_id: dict[str, dict[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
     parent_of = {str(child): nid for nid, node in by_id.items() for child in node.get("childIds") or ()}
 
     regions: dict[str, str] = {}
@@ -154,7 +154,35 @@ def _compute_regions(by_id: dict[str, dict[str, Any]]) -> dict[str, str]:
                     break
             cur = parent_of.get(cur)
             hops += 1
-    return regions
+    return regions, parent_of
+
+
+def _option_parent_public(
+    node_id: str,
+    by_id: dict[str, dict[str, Any]],
+    parent_of: dict[str, str],
+    *,
+    snapshot_ok: bool,
+    tags: dict[int, str],
+    password_ids: set[int],
+) -> bool:
+    """Allow rendering an AX ``option`` only when its owning select/combobox/listbox is verified non-sensitive."""
+    if not snapshot_ok:
+        return False
+    cur = parent_of.get(node_id)
+    for _ in range(16):
+        if not cur:
+            return False
+        if (pnode := by_id.get(cur)) is not None:
+            pbid = pnode.get("backendDOMNodeId")
+            if (
+                isinstance(pbid, int)
+                and pbid > 0
+                and (_ax_str(pnode.get("role")).lower() in {"combobox", "listbox"} or tags.get(pbid) == "select")
+            ):
+                return pbid in tags and pbid not in password_ids
+        cur = parent_of.get(cur)
+    return False
 
 
 def _ax_descendants(by_id: dict[str, dict[str, Any]], node: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -180,13 +208,22 @@ def _status_text(by_id: dict[str, dict[str, Any]], node: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+_SENSITIVE_VALUE_ROLES = frozenset({"textbox", "searchbox", "combobox", "spinbutton", "listbox"})
+
+
+def _is_sensitive_autocomplete(raw: str) -> bool:
+    """Match sensitive HTML Autofill field-name tokens regardless of leading section/billing/shipping hints."""
+    return any(tok == "one-time-code" or tok.startswith("cc-") or "password" in tok for tok in raw.lower().split())
+
+
 def _snapshot_layout(
     snapshot: dict[str, Any],
-) -> tuple[dict[int, tuple[float, float, float, float]], dict[int, str]]:
-    """Return layout bounds and DOM control types keyed by backend node ID."""
+) -> tuple[dict[int, tuple[float, float, float, float]], dict[int, str], set[int]]:
+    """Return layout bounds, DOM control types, and sensitive-control backend node IDs."""
     strings = snapshot.get("strings") or []
     bounds_map: dict[int, tuple[float, float, float, float]] = {}
     tags: dict[int, str] = {}
+    password_ids: set[int] = set()
     for doc in snapshot.get("documents") or ():
         if not isinstance(doc, dict):
             continue
@@ -197,14 +234,18 @@ def _snapshot_layout(
         attrs = nodes.get("attributes") or []
         for index, (backend_id, name_index) in enumerate(zip(backend_ids, names, strict=False)):
             name = strings[name_index].lower()
-            if name == "input" and index < len(attrs):
+            if name in {"input", "select", "textarea"} and index < len(attrs):
                 raw = attrs[index]
                 for key, value in zip(raw[::2], raw[1::2], strict=False):
-                    if strings[key] == "type":
-                        input_type = strings[value].lower()
-                        if input_type in _HTML_PICKERS or input_type == "range":
-                            name = f"input:{input_type}"
-                        break
+                    attr_name = strings[key].lower()
+                    attr_val = strings[value].lower()
+                    if name == "input" and attr_name == "type":
+                        if attr_val == "password":
+                            password_ids.add(backend_id)
+                        elif attr_val in _HTML_PICKERS or attr_val == "range":
+                            name = f"input:{attr_val}"
+                    elif attr_name == "autocomplete" and _is_sensitive_autocomplete(attr_val):
+                        password_ids.add(backend_id)
             tags[backend_id] = name
         node_indices = layout.get("nodeIndex") or []
         bounds_list = layout.get("bounds") or []
@@ -217,7 +258,55 @@ def _snapshot_layout(
                     backend_id = backend_ids[node_idx]
                     if isinstance(backend_id, int):
                         bounds_map[backend_id] = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
-    return bounds_map, tags
+    return bounds_map, tags, password_ids
+
+
+_MAX_CHILD_FRAMES = 8
+
+
+def _valid_security_origin(raw: Any) -> str:
+    origin = str(raw or "").strip().lower()
+    return origin if origin.startswith(("http://", "https://")) and origin not in {"null", "://"} else ""
+
+
+def _collect_child_frames(tree: dict[str, Any]) -> tuple[list[str], int]:
+    """Return same-origin child frame IDs via CDP ``securityOrigin``; opaque/missing main origin skips all children."""
+    same_origin: list[str] = []
+    uninspected = 0
+    if not isinstance(root := tree.get("frameTree"), dict):
+        return same_origin, uninspected
+    main_origin = _valid_security_origin((root.get("frame") or {}).get("securityOrigin"))
+
+    def _walk(node: dict[str, Any], *, is_root: bool) -> None:
+        nonlocal uninspected
+        frame = node.get("frame") or {}
+        if not is_root and isinstance(frame, dict) and (fid := str(frame.get("id") or "")):
+            if main_origin and _valid_security_origin(frame.get("securityOrigin")) == main_origin:
+                same_origin.append(fid)
+            else:
+                uninspected += 1
+                return
+        for child in node.get("childFrames") or ():
+            if isinstance(child, dict):
+                _walk(child, is_root=False)
+
+    _walk(root, is_root=True)
+    return same_origin, uninspected
+
+
+def _prefix_ax_nodes(nodes: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]]:
+    """Namespace AX nodeIds per frame so child-frame nodeIds never collide with the main frame."""
+    out: list[dict[str, Any]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        cloned = dict(node)
+        if nid := cloned.get("nodeId"):
+            cloned["nodeId"] = f"{prefix}:{nid}"
+        if cids := cloned.get("childIds"):
+            cloned["childIds"] = [f"{prefix}:{c}" for c in cids]
+        out.append(cloned)
+    return out
 
 
 async def capture_page_state(
@@ -233,27 +322,61 @@ async def capture_page_state(
     dialog: DialogInfo | None,
     http_status: int | None = None,
 ) -> PageState:
-    """Build a compact :class:`PageState` from CDP Accessibility + DOMSnapshot (viewport-first)."""
+    """Build a compact :class:`PageState` from CDP Accessibility (main + same-origin iframes) + DOMSnapshot."""
     ax_nodes: list[dict[str, Any]] = []
     bounds_map: dict[int, tuple[float, float, float, float]] = {}
     tags: dict[int, str] = {}
+    password_ids: set[int] = set()
+    notes: list[str] = []
     viewport_h = 900.0
     scroll_y = 0.0
 
-    with contextlib.suppress(BrowserError):
+    try:
         ax_resp = await cdp.send("Accessibility.getFullAXTree", session_id=session_id, timeout=8.0)
         raw_nodes = ax_resp.get("nodes")
         if isinstance(raw_nodes, list):
-            ax_nodes = [n for n in raw_nodes if isinstance(n, dict)]
+            ax_nodes.extend(_prefix_ax_nodes(raw_nodes, "main"))
+    except BrowserError:
+        notes.append("incomplete: accessibility tree capture failed")
 
-    with contextlib.suppress(BrowserError):
+    # Collect same-origin child iframe AX trees so elements inside same-origin iframes appear in [VIEW].
+    try:
+        frame_tree = await cdp.send("Page.getFrameTree", session_id=session_id, timeout=3.0)
+    except BrowserError:
+        frame_tree = None
+        notes.append("partial: unable to enumerate child frames")
+    if isinstance(frame_tree, dict):
+        same_origin_ids, cross_origin_count = _collect_child_frames(frame_tree)
+        if cross_origin_count:
+            notes.append(f"partial: {cross_origin_count} cross-origin/opaque iframe(s) not inspected")
+        if len(same_origin_ids) > _MAX_CHILD_FRAMES:
+            notes.append(f"partial: {len(same_origin_ids) - _MAX_CHILD_FRAMES} child frame(s) skipped by cap")
+        failed_frames = 0
+        for fid in same_origin_ids[:_MAX_CHILD_FRAMES]:
+            try:
+                child_ax = await cdp.send(
+                    "Accessibility.getFullAXTree", {"frameId": fid}, session_id=session_id, timeout=5.0
+                )
+                raw_child = child_ax.get("nodes")
+                if isinstance(raw_child, list):
+                    ax_nodes.extend(_prefix_ax_nodes(raw_child, fid))
+            except BrowserError:
+                failed_frames += 1
+        if failed_frames:
+            notes.append(f"partial: {failed_frames} child frame AX capture(s) failed")
+
+    snapshot_ok = False
+    try:
         snap_resp = await cdp.send(
             "DOMSnapshot.captureSnapshot",
             {"computedStyles": [], "includeDOMRects": True},
             session_id=session_id,
             timeout=8.0,
         )
-        bounds_map, tags = _snapshot_layout(snap_resp)
+        bounds_map, tags, password_ids = _snapshot_layout(snap_resp)
+        snapshot_ok = True
+    except BrowserError:
+        notes.append("partial: layout snapshot unavailable; editable values omitted")
 
     with contextlib.suppress(BrowserError):
         metrics = await cdp.send("Page.getLayoutMetrics", session_id=session_id, timeout=3.0)
@@ -263,7 +386,7 @@ async def capture_page_state(
             scroll_y = float(vp.get("pageY") or 0.0)
 
     ax_by_id = {str(node["nodeId"]): node for node in ax_nodes if node.get("nodeId")}
-    regions = _compute_regions(ax_by_id)
+    regions, parent_of = _compute_regions(ax_by_id)
     # Chrome exposes private picker fields as AX descendants of the native input.
     picker_children = {
         str(child.get("nodeId"))
@@ -308,12 +431,21 @@ async def capture_page_state(
             continue
         if role not in _INTERACTIVE_ROLES and not tag.startswith("input:"):
             continue
+        if role == "option" and not _option_parent_public(
+            node_id, ax_by_id, parent_of, snapshot_ok=snapshot_ok, tags=tags, password_ids=password_ids
+        ):
+            continue
         control = ""
         if tag == "select" or tag.startswith("input:"):
             control = tag
         elif role == "combobox" and tag:
             control = "custom"
         value = _ax_str(node.get("value")).strip()
+        if value:
+            if backend_id in password_ids:
+                value = "[REDACTED]"
+            elif not (snapshot_ok and backend_id in tags) and role in _SENSITIVE_VALUE_ROLES:
+                value = ""
         states = _ax_states(node)
         elem = ViewElement(
             ref=refs.ref_for(tab_id, doc_epoch, backend_id),
@@ -346,6 +478,7 @@ async def capture_page_state(
         headings=tuple(headings[:20]),
         offscreen_count=len(off_viewport),
         http_status=http_status,
+        observation_notes=tuple(notes),
     )
 
 
