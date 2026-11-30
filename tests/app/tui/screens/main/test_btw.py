@@ -398,6 +398,56 @@ async def test_clicking_chat_text_still_returns_the_keyboard_to_the_main_input(
         )
 
 
+async def test_a_finished_main_turn_takes_the_keyboard_back_from_the_card(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The main bar outranks the card: a finished main turn takes the keyboard back.
+
+    The handback is a turn-end event, not a lock — afterwards a click on the card's
+    text returns to the card's composer again.
+    """
+    side = SideAnswer()
+    monkeypatch.setattr(side_questions, "answer_side_question", side)
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 36)) as session:
+        panel = session.main.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
+        hold = session.hold()
+        session.model.hold = hold
+        session.chat.load_text("Fix retries.")
+        await session.pilot.press("enter")
+        session.chat.load_text("/btw Why bounded?")
+        await wait_for(
+            lambda: session.bar.query_one("#running-send-btn", Button).display,
+            pilot=session.pilot,
+            description="send button targets the side question",
+        )
+        await click_when_settled(session.pilot, "#running-send-btn")
+        await wait_for(side.entered.is_set, pilot=session.pilot, description="side request started")
+        await wait_for(
+            lambda: session.app.focused is composer,
+            pilot=session.pilot,
+            description="the card took the keyboard while the main turn ran",
+        )
+
+        hold.release()
+        await turn_finished(session)
+        await wait_for(
+            lambda: session.chat.has_focus,
+            pilot=session.pilot,
+            description="the finished main turn takes the keyboard back",
+        )
+        assert panel.running
+
+        await click_when_settled(
+            session.pilot, panel.query_one(BtwQuestion).query_one(VirtualizedMarkdown), offset=(3, 0)
+        )
+        await wait_for(
+            lambda: session.app.focused is composer,
+            pilot=session.pilot,
+            description="a click on the card's text returns to its composer",
+        )
+
+
 @pytest.mark.parametrize("long_answer", [False, True])
 async def test_final_answer_stays_in_card_and_scrolls_without_shortening_sidebar(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, long_answer: bool

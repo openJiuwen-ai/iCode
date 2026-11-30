@@ -131,6 +131,7 @@ def _make_screen_for_running_toggle() -> SimpleNamespace:
         _view_adapter=SimpleNamespace(current_chat_session_id=lambda: "session-1"),
         query_one=query_one,
         refresh_bindings=lambda: None,
+        focused=None,
     )
 
 

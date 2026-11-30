@@ -3184,6 +3184,11 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._state.pending_injection.clear()
             if input_bar.locked:
                 input_bar.unlock_and_keep()
+            elif isinstance(self.focused, BtwFollowUpInput):
+                # The main bar outranks the side question card: a finished turn takes
+                # the keyboard back from the card's composer — the user's next word
+                # goes to the main bar.
+                input_bar.focus_input()
         self.refresh_bindings()
         # Auto-dismiss interrupt confirmation when agent stops
         if not running and self._state.overlays.interrupt_confirm_active:
