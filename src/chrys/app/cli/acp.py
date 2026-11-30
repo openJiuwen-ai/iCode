@@ -16,6 +16,7 @@ from acp.agent.connection import AgentSideConnection
 from acp.core import DEFAULT_STDIO_BUFFER_LIMIT_BYTES
 from acp.stdio import stdio_streams
 
+from chrys.app.acp.fork_wire import configure_fork_wire
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionManager
 from chrys.app.acp.transport import AbortableMessageSender
@@ -192,6 +193,7 @@ async def _serve_agent(server: ChrysAcpServer) -> None:
         use_unstable_protocol=True,
         sender_factory=AbortableMessageSender,
     )
+    configure_fork_wire(connection, cast(acp_sdk.Agent, server))
     try:
         await connection.listen()
     finally:

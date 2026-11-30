@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from acp import PROTOCOL_VERSION, RequestError
 from acp import schema as acp_schema
+from acp.agent.connection import AgentSideConnection
 from acp.interfaces import Client
 
 from chrys import __version__
@@ -32,6 +33,7 @@ from chrys.app.acp.bridge import (
 )
 from chrys.app.acp.content import AcpContentError, ContentBlock, convert_prompt_blocks
 from chrys.app.acp.errors import failure_fields, internal_error, invalid_params, turn_failed
+from chrys.app.acp.fork_wire import CursorClientCapabilities, send_fork_cursor
 from chrys.app.acp.history import compressed_context_payload, replay_session_history, session_history_payload
 from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
 from chrys.app.acp.json_values import JsonValue, to_json_object
@@ -104,6 +106,8 @@ from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
 from chrys.service.mutations.types import FileMutationTextSnapshot
+from chrys.service.state._session_files import SessionForkError
+from chrys.service.state.fork_cursor import reply_anchor, reply_cursor_id
 
 if TYPE_CHECKING:
     from chrys.service.mutations.types import FileHashDiff
@@ -351,6 +355,7 @@ class ChrysAcpServer:
         self._initial_vision = initial_vision
         self._permission_timeout_seconds = permission_timeout_seconds
         self._client: Client | None = None
+        self._supports_fork_cursors = False
         self._pending_input_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
@@ -375,6 +380,9 @@ class ChrysAcpServer:
     ) -> acp_schema.InitializeResponse:
         """Return Chrys ACP capabilities."""
         _ = client_info, kwargs
+        self._supports_fork_cursors = isinstance(client_capabilities, CursorClientCapabilities) and isinstance(
+            (client_capabilities.session or {}).get("cursors"), dict
+        )
         # Only a client that answers a paused sub-agent's sub_agent/retry or
         # sub_agent/abort may be left waiting on one; any other would wait forever.
         self._manager.pause_failed_sub_agents = _declares_sub_agent_pause(client_capabilities)
@@ -400,6 +408,9 @@ class ChrysAcpServer:
                 mcpCapabilities=acp_schema.McpCapabilities(http=True, sse=False),
                 sessionCapabilities=acp_schema.SessionCapabilities(
                     close=acp_schema.SessionCloseCapabilities(),
+                    fork=acp_schema.SessionForkCapabilities(
+                        _meta={"io.openjiuwen.icode/forkAtCursor": True} if self._supports_fork_cursors else None
+                    ),
                     list=acp_schema.SessionListCapabilities(),
                     additionalDirectories=acp_schema.SessionAdditionalDirectoriesCapabilities(),
                 ),
@@ -520,6 +531,17 @@ class ChrysAcpServer:
     ) -> acp_schema.LoadSessionResponse:
         """Load a saved Chrys session."""
         _ = kwargs
+        return await self._activate_saved_session(session_id, cwd, additional_directories, mcp_servers, replay=True)
+
+    async def _activate_saved_session(
+        self,
+        session_id: str,
+        cwd: str | None,
+        additional_directories: list[str] | None,
+        mcp_servers: list[acp_schema.HttpMcpServer | acp_schema.SseMcpServer | acp_schema.McpServerStdio] | None,
+        *,
+        replay: bool,
+    ) -> acp_schema.LoadSessionResponse:
         # Same gap as ``new_session``: the load happens outside any prompt
         # turn, so its settings warnings are only delivered if collected here.
         warnings: list[Warning] = []
@@ -554,18 +576,20 @@ class ChrysAcpServer:
                     check_active()
                     await self._send_warning(session.session_id, warning)
                 check_active()
-                await self._send_session_restored(session.session_id)
-                check_active()
-                answer_message_ids = await replay_session_history(
-                    self._client,
-                    self._manager.state_store,
-                    session.session_id,
-                    prefer_recovery=result.recovered_from_sidecar,
-                    tool_kind_resolver=session.host.engine.tool_kind_for_name,
-                    check_active=check_active,
-                )
-                check_active()
-                session.answer_message_ids = answer_message_ids
+                if replay:
+                    await self._send_session_restored(session.session_id)
+                    check_active()
+                    answer_message_ids = await replay_session_history(
+                        self._client,
+                        self._manager.state_store,
+                        session.session_id,
+                        prefer_recovery=result.recovered_from_sidecar,
+                        tool_kind_resolver=session.host.engine.tool_kind_for_name,
+                        check_active=check_active,
+                    )
+                    check_active()
+                    session.answer_message_ids = answer_message_ids
+                    await self._send_reply_cursors(session, answer_message_ids)
                 await self._send_runtime_update(session.session_id)
                 check_active()
                 await self._send_plan_update(session.session_id)
@@ -583,6 +607,48 @@ class ChrysAcpServer:
             if isinstance(exc, Exception):
                 raise _request_error(exc) from exc
             raise
+
+    async def fork_session(
+        self,
+        session_id: str,
+        cwd: str | None = None,
+        mcp_servers: list[acp_schema.HttpMcpServer | acp_schema.SseMcpServer | acp_schema.McpServerStdio] | None = None,
+        additional_directories: list[str] | None = None,
+        cursor_id: str | None = None,
+        **kwargs: Any,
+    ) -> acp_schema.ForkSessionResponse:
+        _ = kwargs
+        if cursor_id is not None and not self._supports_fork_cursors:
+            raise invalid_params({"details": "A fork cursor must be announced on this connection."})
+        try:
+            fork_id = await self._manager.fork_session(cwd=cwd, session_id=session_id, cursor_id=cursor_id)
+        except SessionForkError as exc:
+            if cursor_id is not None:
+                raise invalid_params({"details": str(exc)}) from exc
+            raise _request_error(exc) from exc
+        except Exception as exc:
+            raise _request_error(exc) from exc
+        loaded = await self._activate_saved_session(fork_id, cwd, additional_directories, mcp_servers, replay=False)
+        return acp_schema.ForkSessionResponse(sessionId=fork_id, models=loaded.models, modes=loaded.modes)
+
+    async def _send_reply_cursors(
+        self, session: ManagedSession, answer_ids: Mapping[str, Sequence[str]], *, latest_only: bool = False
+    ) -> None:
+        if not self._supports_fork_cursors or not isinstance(self._client, AgentSideConnection) or not answer_ids:
+            return
+        messages = session.host.engine.history_messages
+        candidates = reversed(messages) if latest_only else iter(messages)
+        for message in candidates:
+            anchor = reply_anchor(message.to_dict())
+            if anchor is None:
+                continue
+            item_id, segment = anchor
+            ids = answer_ids.get(segment)
+            if ids and len(ids) == 1:
+                cursor_id = reply_cursor_id(session.session_id, item_id)
+                await send_fork_cursor(self._client, session.session_id, cursor_id, ids[-1])
+                if latest_only:
+                    return
 
     async def list_sessions(
         self,
@@ -861,6 +927,15 @@ class ChrysAcpServer:
                                 session.answer_message_ids[segment] = (
                                     *session.answer_message_ids.get(segment, ()),
                                     message_id,
+                                )
+                            if isinstance(outcome, EndTurn):
+                                await self._send_reply_cursors(
+                                    session,
+                                    {
+                                        segment: (message_id,)
+                                        for segment, message_id in bridge.answer_message_ids.items()
+                                    },
+                                    latest_only=True,
                                 )
                         # This snapshot stays under prompt_lock: a queued turn must
                         # not mutate cumulative session usage before this response

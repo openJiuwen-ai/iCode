@@ -1321,6 +1321,30 @@ class AcpSessionManager:
                 failure_message="Model switch failed.",
             )
 
+    async def fork_session(self, *, cwd: str | None, session_id: str, cursor_id: str | None) -> str:
+        """Copy a saved chat while excluding any in-flight source turn."""
+        resolved_cwd = await run_abandonable("icode-acp-workspace", self._resolve_requested_cwd, cwd)
+        async with self._saved_session_lock(session_id):
+            existing = self._resolve_active_session(session_id)
+            if existing is not None:
+                await self._validate_active_cwd(existing, resolved_cwd)
+                if existing.closing or not existing.reserve_turn():
+                    raise AcpSessionError("Wait for the current turn to finish before forking.")
+                canonical_id = existing.session_id
+            else:
+                canonical_id, meta = await self._resolve_session_meta(session_id)
+                await run_abandonable("icode-acp-workspace", self._validate_saved_cwd, meta, resolved_cwd)
+            try:
+                return await asyncio.to_thread(
+                    self._state_store.fork_session,
+                    canonical_id,
+                    last_surface=SessionSurface.ACP,
+                    cursor_id=cursor_id,
+                )
+            finally:
+                if existing is not None:
+                    existing.release_turn()
+
     async def session_history(self, *, cwd: str | None, session_id: str) -> tuple[str, SessionTranscript | None]:
         """Return persisted messages, folds and turn records, scoped to the requesting workspace cwd.
 

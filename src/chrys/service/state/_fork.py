@@ -48,7 +48,6 @@ from chrys.service.state._session_files import (
     SessionNotFoundError,
     _atomic_write_text,
     _is_string_keyed_dict,
-    _session_short_id,
     atomic_copy_file,
     make_junction_dropping_ignore,
     session_active_lock_path,
@@ -56,6 +55,7 @@ from chrys.service.state._session_files import (
     session_write_lock_path,
 )
 from chrys.service.state._session_meta import resolve_session_kind
+from chrys.service.state.fork_cursor import cut_fork_state
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
 from chrys.service.tools.session_artifacts import reharden_document_image_artifacts
 from chrys.service.trajectory.state import fork_turn_registry
@@ -87,6 +87,7 @@ class SessionForkMixin:
         *,
         last_surface: SessionSurface | None = None,
         check_cancelled: Callable[[], None] | None = None,
+        cursor_id: str | None = None,
     ) -> str:
         """Create an independent copy of *parent_session_id* with a new canonical id.
 
@@ -95,7 +96,7 @@ class SessionForkMixin:
         """
         try:
             return self._fork_session_sync(
-                parent_session_id, last_surface=last_surface, check_cancelled=check_cancelled
+                parent_session_id, last_surface=last_surface, check_cancelled=check_cancelled, cursor_id=cursor_id
             )
         except SessionNotFoundError:
             raise
@@ -105,7 +106,12 @@ class SessionForkMixin:
             raise SessionForkError(f"Failed to fork session {parent_session_id}") from exc
 
     def _fork_session_sync(
-        self, parent_session_id: str, *, last_surface: SessionSurface | None, check_cancelled: Callable[[], None] | None
+        self,
+        parent_session_id: str,
+        *,
+        last_surface: SessionSurface | None,
+        check_cancelled: Callable[[], None] | None,
+        cursor_id: str | None = None,
     ) -> str:
         """Sync implementation of session fork."""
         with FileLock(self._write_lock_path(parent_session_id), timeout=SESSION_WRITE_LOCK_TIMEOUT_SECONDS):
@@ -117,6 +123,10 @@ class SessionForkMixin:
             parent = self._read_json_file(self._session_file(parent_session_id))
             if parent is not None and resolve_session_kind(parent.get("meta", {})) != "chat":
                 raise SessionForkError("Only Chat sessions can be forked. Start a new Workflow session instead.")
+            if cursor_id is not None:
+                if parent is None:
+                    raise SessionForkError("The source checkpoint could not be read.")
+                parent["state"] = cut_fork_state(parent.get("state", {}), parent_session_id, cursor_id)
 
             last_collision: SessionForkError | None = None
             for _attempt in range(SESSION_FORK_MAX_ID_ATTEMPTS):
@@ -130,14 +140,22 @@ class SessionForkMixin:
                     except SessionForkError as exc:
                         last_collision = exc
                         continue
-                    tmp_dir = self._new_fork_temp_dir(new_session_id)
+                    tmp_dir = self._new_fork_temp_dir()
                     try:
                         shutil.copytree(
                             parent_dir, tmp_dir, symlinks=True, ignore=self._make_fork_copy_ignore(parent_dir)
                         )
+                        if cursor_id is not None and parent is not None:
+                            _atomic_write_text(
+                                tmp_dir / SESSION_FILE_NAME, json.dumps(parent, indent=2, ensure_ascii=False)
+                            )
+                            (tmp_dir / SESSION_BACKUP_FILE_NAME).unlink(missing_ok=True)
+                            (tmp_dir / BTW_FILE_NAME).unlink(missing_ok=True)
                         reharden_document_image_artifacts(parent_dir, tmp_dir)
                         self._sanitize_fork_sub_agent_layout(tmp_dir)
-                        copied_sub_agent_artifacts = self._secure_copy_sub_agent_artifacts(parent_dir, tmp_dir)
+                        copied_sub_agent_artifacts = self._secure_copy_sub_agent_artifacts(
+                            parent_dir, tmp_dir, referenced_only=cursor_id is not None
+                        )
                         fork_updated_at = self._prepare_fork_directory(
                             tmp_dir,
                             dest_dir=dest_dir,
@@ -191,9 +209,10 @@ class SessionForkMixin:
             if os.path.lexists(path):
                 raise SessionForkError(f"Fork destination collision at {path}")
 
-    def _new_fork_temp_dir(self, session_id: str) -> Path:
+    def _new_fork_temp_dir(self) -> Path:
         for _attempt in range(SESSION_FORK_MAX_ID_ATTEMPTS):
-            path = self._dir / f".{_session_short_id(session_id)}.fork.{uuid4().hex}.tmp"
+            # Keep space for nested artifact paths and their atomic writes on Windows.
+            path = self._dir / f".fork.{uuid4().hex[:16]}.tmp"
             if not path.exists():
                 return path
         raise SessionForkError("Could not allocate a temporary fork directory")
@@ -267,6 +286,9 @@ class SessionForkMixin:
                 atomic_copy_file(primary, backup)
 
         for snapshot in rollback_snapshot_paths(tmp_dir):
+            if last_surface == SessionSurface.ACP:
+                snapshot.unlink()
+                continue
             rewritten = self._try_rewrite_auxiliary_fork_envelope_file(
                 snapshot,
                 parent_session_id=parent_session_id,
@@ -355,7 +377,9 @@ class SessionForkMixin:
                 logger.warning("Failed to sanitize fork sub-agent layout entry: %s", candidate.name, exc_info=True)
 
     @classmethod
-    def _secure_copy_sub_agent_artifacts(cls, parent_dir: Path, tmp_dir: Path) -> list[str]:
+    def _secure_copy_sub_agent_artifacts(
+        cls, parent_dir: Path, tmp_dir: Path, *, referenced_only: bool = False
+    ) -> list[str]:
         """Rebuild the fork's sub_agents/sessions dir; return the copied names.
 
         The returned basenames are the EXACT set the rewrite pass must process
@@ -394,16 +418,19 @@ class SessionForkMixin:
         # the shared scandir scanner. This best-effort pass carries UNREFERENCED
         # artifacts (e.g. reconcile orphans) forward up to the caps; the
         # referenced pass below guarantees the ones the forked history links.
-        sources, truncated = scan_bounded_json_files(
-            source_dir,
-            max_files=MAX_SCANNED_AUDIT_FILES,
-            max_total_bytes=MAX_AUDIT_SCAN_TOTAL_BYTES,
-            suffixes=(".json", ".stderr.log"),
-        )
-        if truncated:
-            logger.warning("Fork sub-agent artifact scan truncated; unreferenced artifacts beyond the cap are omitted")
-        for source in sources:
-            _copy_artifact(source.name)
+        if not referenced_only:
+            sources, truncated = scan_bounded_json_files(
+                source_dir,
+                max_files=MAX_SCANNED_AUDIT_FILES,
+                max_total_bytes=MAX_AUDIT_SCAN_TOTAL_BYTES,
+                suffixes=(".json", ".stderr.log"),
+            )
+            if truncated:
+                logger.warning(
+                    "Fork sub-agent artifact scan truncated; unreferenced artifacts beyond the cap are omitted"
+                )
+            for source in sources:
+                _copy_artifact(source.name)
 
         # Guarantee every audit the forked history references is carried forward
         # even when the bounded scan truncated before reaching it. The reference
@@ -626,6 +653,9 @@ class SessionForkMixin:
 
         state = envelope.get("state")
         if isinstance(state, dict):
+            if last_surface == SessionSurface.ACP:
+                state.pop("chrys_mutations", None)
+                state.pop("chrys_workspace_baseline", None)
             # The fork records into a log of its own, numbered from one: the
             # registry's sequences point into the parent's log and would make a
             # rollback here name a range that never existed, so they are
