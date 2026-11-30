@@ -593,7 +593,7 @@ def test_a_narrowed_directory_keeps_whole_graphemes_within_its_cells(text, width
 
 
 async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_path):
-    """The 24-cell search text can end in half a flag; the narrowed cell starts from the folder name."""
+    """The 24-cell directory keeps whole graphemes; the narrowed cell starts from the folder name."""
     registry.create("Team", str(tmp_path))
     store = FakeSessionStore(1)
     store.sessions[0].primary_cwd = "/work/workbench-data-🇨🇳-build2026"
@@ -602,7 +602,10 @@ async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_pat
         await pilot.app.push_screen(screen)
         await wait_for_load_idle(screen, pilot)
         row = screen._rows[0]
-        assert row.cells["directory"].count("🇨") != row.cells["directory"].count("🇳")
+        directory = row.cells["directory"]
+        # The flag is one grapheme, so the cell holds it whole or not at all.
+        assert cell_len(directory) <= 24
+        assert directory.count("🇨") == directory.count("🇳"), f"{directory!r} kept half a flag"
         screen._column_widths["directory"] = 23
         cell = screen._cell_text(row, column_by_key("directory"), "", screen._match_style()).plain
         assert cell == "workbench-d…-build2026"
@@ -620,6 +623,17 @@ async def test_a_directory_fragment_still_finds_its_session(registry, tmp_path, 
         await pilot.app.push_screen(screen)
         table = screen.query_one("#sessions", _SessionTable)
         await wait_for_row_count(table, pilot, 2)
-        screen.query_one("#search", Input).value = "☀️x"
+        search = screen.query_one("#search", Input)
+        search.value = "☀️"
+        await wait_for_row_count(table, pilot, 1)
+        assert list(table.rows) == ["session-0"]
+        # Squeeze the column well below the 24-cell text the search reads: the shown
+        # cell no longer holds "☀️" at all, and the query must still find the row.
+        screen._column_widths["directory"] = 12
+        shown = screen._cell_text(screen._rows[0], column_by_key("directory"), "", screen._match_style()).plain
+        assert "☀️" not in shown, f"{shown!r} still shows the fragment the search is meant to find"
+        assert cell_len(shown) <= 12
+        search.value = ""
+        search.value = "☀️"
         await wait_for_row_count(table, pilot, 1)
         assert list(table.rows) == ["session-0"]

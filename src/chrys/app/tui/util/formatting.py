@@ -450,13 +450,31 @@ def _side_text(text: str, clusters: list[tuple[int, int, int]], indices: list[in
     """Join *indices* into one end, stripping only the edge that meets the ellipsis.
 
     The ellipsis sits on the head's right and the tail's left, where a
-    zero-width format character joins nothing.  The outer edge is part of the
-    source text and may carry glyph meaning -- a Malayalam Chillu N ends in a
-    ZWJ that shapes the letter -- so it is kept.  Measuring and rendering share
-    this one string, so a width taken here is the width that is finally printed.
+    zero-width format character usually joins nothing.  The outer edge is part
+    of the source text and may carry glyph meaning, so it is kept.
+
+    The cut edge is not always meaningless, either: a ZWJ directly after a
+    virama shapes the letter before it (a Malayalam Chillu N is ``NA + VIRAMA +
+    ZWJ``), so stripping it would render a dead consonant with a visible virama.
+    Only a ZWJ that follows a virama is spared; any other joiner at the cut is
+    genuinely dangling and still goes.  Keeping it costs nothing measurable
+    either -- ``Text.cell_len`` skips the code point after a ZWJ, so the width
+    taken here can only come out a cell short, never over.
+
+    Measuring and rendering share this one string, so a width taken here is the
+    width that is finally printed.
     """
     side = "".join(text[clusters[index][0] : clusters[index][1]] for index in indices)
-    return side.rstrip(_ZERO_WIDTH_FORMAT_CHARS) if keep_left else side.lstrip(_ZERO_WIDTH_FORMAT_CHARS)
+    if keep_left:
+        end = len(side)
+        while end and side[end - 1] in _ZERO_WIDTH_FORMAT_CHARS:
+            # A ZWJ right after a virama shapes the letter before it (Malayalam
+            # Chillu N), so it is not dangling at the cut: keep it.
+            if side[end - 1] == "\u200d" and end >= 2 and unicodedata.combining(side[end - 2]) == 9:
+                break
+            end -= 1
+        return side[:end]
+    return side.lstrip(_ZERO_WIDTH_FORMAT_CHARS)
 
 
 def _fit_side(
@@ -515,10 +533,26 @@ def elide_middle(text: str, max_width: int) -> str:
     rechecks each side because Rich counts some presentation sequences a cell
     wider; a side that overflows its own share is shrunk on that side alone, so
     an overrun in the head never eats the tail.
+
+    Printable ASCII spends exactly one cell per character, so it is sliced
+    directly instead of being measured and clustered first; that is the shape of
+    most directory paths and hook ids, which this is called on every frame.  A
+    tab, newline, DEL or NUL is ASCII but zero cells wide, so it stays on the
+    measured path where its width is counted correctly.
     """
     if max_width <= 0:
         # Not even the ellipsis fits.
         return ""
+    if text.isascii() and text.isprintable():
+        # One cell per printable ASCII character: slice without scanning for
+        # clusters.  ``isprintable`` keeps tabs, newlines and DEL on the slow
+        # path, where their zero cells are handled.
+        if len(text) <= max_width:
+            return text
+        budget = max_width - 1  # the ellipsis cell
+        tail_budget = budget // 2
+        head_budget = budget - tail_budget
+        return f"{text[:head_budget]}…{text[len(text) - tail_budget :]}"
     if _cell_width(text) <= max_width and Text(text).cell_len <= max_width:
         return text
     budget = max_width - 1  # the ellipsis cell
@@ -537,6 +571,13 @@ def elide_middle(text: str, max_width: int) -> str:
     # ellipsis to nothing; drop it rather than spend the head's slot on it.
     if head_used == 0:
         head_indices = []
+    # Fit the head before choosing the tail.  Rich can measure a presentational
+    # sequence a cell above _cell_width, so _fit_side may drop clusters off the
+    # head's cut edge; deciding the tail first would have taken those clusters
+    # out of its candidate range already, losing them from both ends at once.
+    # Only the head's own indices are read here, so the kept clusters are
+    # unchanged -- but the tail now chooses from everything they freed.
+    _fit_side(text, clusters, head_indices, head_budget, keep_left=True)
 
     tail_indices: list[int] = []
     tail_used = 0
@@ -552,11 +593,9 @@ def elide_middle(text: str, max_width: int) -> str:
     if tail_used == 0:
         tail_indices = []
 
-    # Rich can measure a presentational sequence one cell above _cell_width, so
-    # shrink each side to its own Rich share rather than draining the tail.
-    # After this Text(head) <= head_budget, Text(tail) <= tail_budget, and the
+    # The head already fits its Rich share, so only the tail is shrunk here.
+    # After it Text(head) <= head_budget and Text(tail) <= tail_budget, and the
     # ellipsis is one cell, so the result renders at most
     # head_budget + 1 + tail_budget == max_width -- no second pass needed.
-    _fit_side(text, clusters, head_indices, head_budget, keep_left=True)
     _fit_side(text, clusters, tail_indices, tail_budget, keep_left=False)
     return _render_elision(text, clusters, head_indices, tail_indices)

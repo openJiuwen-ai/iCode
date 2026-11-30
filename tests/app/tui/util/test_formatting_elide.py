@@ -402,6 +402,107 @@ def test_a_trailing_zwj_that_shapes_the_last_glyph_is_kept() -> None:
     assert Text(result).cell_len <= 10, f"{result!r} renders at {Text(result).cell_len} cells"
 
 
+HEART_SEQUENCE = "\u2764\u0301\ufe0f"
+"""A heart Rich renders at two cells but ``_cell_width`` measures at one."""
+
+
+def test_an_all_overweight_head_hands_the_clusters_it_drops_back_to_the_tail() -> None:
+    """Clusters the head loses to Rich's measure must return to the tail's range.
+
+    Every cluster here measures one cell by ``_cell_width`` and two by Rich, so a
+    head built to twelve cells holds twelve clusters and ``_fit_side`` then cuts
+    it to six.  Choosing the tail first would have stopped its range at the
+    twelfth cluster, leaving the six the trim freed owned by neither end: six
+    hearts, an ellipsis and a single heart against twenty-four columns.
+    """
+    text = HEART_SEQUENCE * 13
+
+    result = elide_middle(text, 24)
+
+    head, _, tail = result.partition(ELLIPSIS)
+    assert Text(result).cell_len == 23, f"{result!r} renders at {Text(result).cell_len} cells, not 23"
+    assert len(_clusters(head)) == 6, f"{head!r} does not keep six whole heart sequences"
+    assert len(_clusters(tail)) == 5, f"{tail!r} does not keep five whole heart sequences"
+
+
+def test_a_shaping_zwj_survives_at_the_ellipsis_edge() -> None:
+    """A ZWJ after a virama shapes the letter before it, even against the ellipsis.
+
+    A Malayalam Chillu N is ``NA + VIRAMA + ZWJ`` and it is the head's last
+    cluster here, so its joiner meets the ellipsis.  It is not dangling, though:
+    stripping it renders a dead consonant carrying a visible virama.  Only a
+    joiner that joins nothing at the cut is still removed.
+    """
+    text = "x" * 11 + "\u0d28\u0d4d\u200d" + FLAG_CHINA + "y" * 20
+
+    result = elide_middle(text, 24)
+
+    head, _, _tail = result.partition(ELLIPSIS)
+    assert head.endswith("\u0d28\u0d4d\u200d"), f"{head!r} dropped the shaping ZWJ"
+    assert _cell_width(result) == 24, f"{result!r} is really {_cell_width(result)} cells"
+    # Rich's ``cell_len`` skips the code point after a ZWJ, so it does not see the
+    # ellipsis: the measure below can only come out short of the cap, never over.
+    assert Text(result).cell_len <= 24, f"{result!r} renders at {Text(result).cell_len} cells"
+
+
+def test_a_shaping_zwj_is_only_spared_after_a_virama() -> None:
+    """The exemption is narrow: a joiner with no virama behind it still goes."""
+    text = "x" * 11 + f"a{ZWJ}" + "y" * 20
+
+    result = elide_middle(text, 24)
+
+    head, _, _tail = result.partition(ELLIPSIS)
+    assert not head.endswith(ZWJ), f"{head!r} left a dangling joiner against the ellipsis"
+
+
+PRINTABLE_ASCII_CASES = [
+    # (text, max_width, expected)
+    ("", 0, ""),
+    ("abcdef", 0, ""),
+    ("abcdef", 1, ELLIPSIS),
+    ("abcdef", 2, f"a{ELLIPSIS}"),
+    ("abcdef", 5, f"ab{ELLIPSIS}ef"),
+    ("abcdef", 6, "abcdef"),
+    ("abcdef", 7, "abcdef"),
+    ("a" * 30, 24, f"{'a' * 12}{ELLIPSIS}{'a' * 11}"),
+    (" " * 10, 4, f"  {ELLIPSIS} "),
+    ("x", 1, "x"),
+]
+"""Boundary widths for the printable-ASCII fast path, where one character is one cell."""
+
+
+@pytest.mark.parametrize(("text", "max_width", "expected"), PRINTABLE_ASCII_CASES)
+def test_a_printable_ascii_string_is_sliced_without_looking_for_clusters(
+    text: str, max_width: int, expected: str
+) -> None:
+    """Printable ASCII spends exactly one cell per character, so the cut is a plain slice.
+
+    ``len(text) == max_width`` keeps the text whole, ``max_width == 0`` leaves no
+    room even for the ellipsis, and ``max_width == 1`` is the ellipsis alone --
+    the tail slice must then be empty rather than the whole string.
+    """
+    assert text.isascii() and text.isprintable()
+
+    assert elide_middle(text, max_width) == expected
+
+
+@pytest.mark.parametrize("char", ["\t", "\n", "\x7f", "\x00"])
+def test_a_control_character_stays_on_the_measured_path(char: str) -> None:
+    """Tabs, newlines, DEL and NUL are ASCII yet spend no cell, so they are measured, not sliced.
+
+    A plain slice would count each of them as the character it is and drop the
+    four letters that do fit; the measurement spends nothing on them and keeps
+    ``ab`` in the head.
+    """
+    assert char.isascii() and not char.isprintable()
+    text = f"{char * 3}abcdef"
+
+    result = elide_middle(text, 4)
+
+    assert result == f"{char * 3}ab{ELLIPSIS}f", f"{result!r} did not keep the free cells of {char!r}"
+    assert _cell_width(result) <= 4, f"{result!r} is {_cell_width(result)} cells against a cap of 4"
+
+
 WIDTH_CONSISTENCY_CORPUS = [
     "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466" * 4,  # ZWJ family
     "\u2764\u0301\ufe0f" * 12 + "x" * 30,  # VS16 after a combining mark
@@ -410,6 +511,8 @@ WIDTH_CONSISTENCY_CORPUS = [
     "a\u200d" * 6,  # interior ZWJ run
     "中文名字很长" * 3,  # CJK
     "e\u0301" * 9,  # combining acute
+    "a" * 40,  # printable ASCII, the fast path
+    " /usr/local/bin/" * 3,  # printable ASCII with spaces
 ]
 
 
