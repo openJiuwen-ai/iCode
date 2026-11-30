@@ -343,6 +343,12 @@ class MainScreenViewAdapter:
     def apply_retry_started(self, note_message_id: str | None, opening_item_id: str | None) -> None:
         self._screen.query_one(ChatPanel).apply_retry_started(note_message_id, opening_item_id)
 
+    def capture_settled_status(self) -> None:
+        self._screen.query_one(ChatPanel).capture_settled_status()
+
+    async def clear_settled_status(self) -> None:
+        await self._screen.query_one(ChatPanel).clear_settled_status()
+
     def hide_trailing_status_action(self) -> None:
         self._screen.query_one(ChatPanel).hide_trailing_status_action()
 
@@ -656,13 +662,30 @@ class MainScreenViewAdapter:
                 workflow_mode=workflow_mode,
                 surfaces=self._session_surfaces.get(workflow_mode),
                 on_surfaces_changed=remember,
+                workspaces=state_store.workspace_registry,
+                current_workspace_name=membership.name if (membership := self._state.workspace.membership) else None,
+                on_session_deleted=None if workflow_mode else self._screen._workspace_sessions_changed,
             ),
             on_result,
         )
 
-    async def restore_workflow_session(self, session_id: str) -> None:
-        if self._screen._workflow.workflow_mode:
-            await self._screen._workflow.session_view.restore_session(session_id)
+    async def restore_workflow_session(self, session_id: str, *, open_from_chat: bool = False) -> None:
+        from chrys.app.tui.session_lookup import RESUME_TITLE, SESSION_NOT_FOUND
+        from chrys.app.tui.widgets.workflow import text
+
+        screen = self._screen
+        if open_from_chat:
+            screen._set_workflow_mode(True)
+        if not screen._workflow.workflow_mode:
+            if open_from_chat and (notice := screen._app_mode_busy_notice()) is not None:
+                self.notify(notice, title=text.MODE_BUSY_TITLE.bind(), severity="warning")
+            return
+
+        def missing() -> None:
+            screen._set_workflow_mode(False)
+            self.notify(SESSION_NOT_FOUND.bind(session_id=session_id), title=RESUME_TITLE.bind(), severity="warning")
+
+        await screen._workflow.session_view.restore_session(session_id, on_missing=missing if open_from_chat else None)
 
     def toggle_sidebar(self) -> None:
         self._screen.query_one(SidebarPanel).toggle()
@@ -868,6 +891,7 @@ class MainScreenViewAdapter:
         panel.update_welcome(profile=profile, cwd=cwd)
         self.update_toc()
         self.clear_todos()
+        self._screen._workspace_sessions_changed()
         with contextlib.suppress(Exception):
             self._screen.query_one(SidebarPanel).context_panel.reset()
 
@@ -877,6 +901,9 @@ class MainScreenViewAdapter:
 
     async def add_error(self, message: str, *, action_label: MessageRef | str | None = ERROR_RETRY_ACTION) -> None:
         await self._screen.query_one(ChatPanel).add_error(message, action_label=action_label)
+
+    async def add_error_notice(self, message: str, *, action_label: MessageRef | str | None = None) -> None:
+        await self._screen.query_one(ChatPanel).add_error_notice(message, action_label=action_label)
 
     async def add_system(self, text: str, *, key: str | None = None) -> None:
         await self._screen.query_one(ChatPanel).add_system(text, key=key)
@@ -929,12 +956,14 @@ class MainScreenViewAdapter:
         text: str,
         *,
         structured_output_completed: bool = False,
+        answer_segment_id: str | None = None,
         created_at: datetime | None = None,
         turn_started_at: datetime | None = None,
     ) -> None:
         await self._screen.query_one(ChatPanel).add_agent_message(
             text,
             structured_output_completed=structured_output_completed,
+            answer_segment_id=answer_segment_id,
             created_at=created_at,
             turn_started_at=turn_started_at,
         )
@@ -1623,7 +1652,9 @@ class MainScreenViewAdapter:
     ) -> None:
         from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 
-        self._screen.query_one(SuggestionList).show("subcommands", list(items), initial=initial)
+        with contextlib.suppress(NoMatches):
+            self._screen.query_one(SuggestionList).show("subcommands", list(items), initial=initial)
+            self._screen.query_one(InputBar).set_suggestions_active(True, mode="subcommands")
 
     def input_value(self) -> str:
         return str(self._screen.query_one(InputBar).value)

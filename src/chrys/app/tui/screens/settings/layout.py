@@ -99,10 +99,7 @@ _HINT_LLM_CREDENTIAL_COMMAND_TTL_SECONDS = msg(
 )
 _HINT_APPROVAL_DEFAULT_MODE = msg(
     "tui.settings.hint.approval.default_mode",
-    fallback=(
-        "Approval mode at the next launch; /approval changes both the current session and this default. "
-        "/approval bypass applies to the current launch only and saves auto."
-    ),
+    fallback="Approval mode for the next launch. Use /approval to change both the current mode and this default.",
 )
 _HINT_APPROVAL_AUTO_REVIEW = msg(
     "tui.settings.hint.approval.auto_review",
@@ -136,7 +133,7 @@ _HINT_WORKDIR_HOOKS_ENABLED = msg(
 )
 _HINT_WORKDIR_SKILLS_ENABLED = msg(
     "tui.settings.hint.workdir.skills_enabled",
-    fallback="Allow agents to load skills from .agents/skills in each session's primary working directory.",
+    fallback="Allow agents to load skills from .agents/skills in the working directory and workspace folders.",
 )
 HINT_WORKDIR_CONFIG_DORMANT = msg(
     "tui.settings.hint.workdir.config_dormant",

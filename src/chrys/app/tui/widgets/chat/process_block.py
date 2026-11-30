@@ -30,6 +30,7 @@ from chrys.foundation.i18n import msg
 
 if TYPE_CHECKING:
     from rich.text import Text
+    from textual.geometry import Size
     from textual.widget import Widget
 
 _CALLS = msg("tui.chat.process.tool_calls", fallback="{count} tool call: ", plural_fallback="{count} tool calls: ")
@@ -67,7 +68,7 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
 
     DEFAULT_CSS = """
     ProcessBlock {
-        height: 1;
+        height: auto;
         padding: 0 1 0 0;
         color: $text-muted;
         overflow: hidden;
@@ -92,6 +93,10 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
         self.collapsed = False
         self.requested_collapsed = True
 
+    def _size_updated(self, size: Size, virtual_size: Size, container_size: Size, layout: bool = True) -> bool:
+        # This fixed-height header paints at the size its parent just gave it.
+        return super()._size_updated(size, virtual_size, container_size, layout=False)
+
     def focus_on_click(self) -> bool:
         """Keep transcript clicks in the composer, as tool and thinking headers do."""
         return False
@@ -102,6 +107,9 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
     def ends_folded(self) -> bool:
         # Its one row heads the rows it opens to: a gap parts the first of them from it.
         return True
+
+    def _content_rows(self, container: Size, viewport: Size, width: int) -> int:
+        return 1
 
     @property
     def tool_count(self) -> int:

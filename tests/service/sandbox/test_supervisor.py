@@ -32,16 +32,6 @@ _REAL_POLICY = supervisor._bundled_policy_path
 _REAL_SPAWN = supervisor._spawn_launcher
 _REPO = Path(__file__).resolve().parents[3]
 _SRC = _REPO / "src" / "chrys"
-# Project dependencies that are ranges on purpose. Everything else stays an exact == pin.
-_RANGE_PINS = frozenset(
-    {
-        "opentelemetry-api",
-        "opentelemetry-sdk",
-        "opentelemetry-exporter-otlp-proto-grpc",
-        "opentelemetry-instrumentation-logging",
-        "pyjwt",
-    }
-)
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
 
@@ -1414,12 +1404,8 @@ def test_jiuwenbox_is_vendored_and_other_pins_stay_exact() -> None:
     assert parsed["uvicorn"] == "==0.51.0"
     # No [standard] extras: uvloop would take SIGCHLD from the engine's zombie reaper.
     assert "uvicorn==0.51.0" in project["project"]["dependencies"]
-    loosened = sorted(
-        name for name, specifier in parsed.items() if name not in _RANGE_PINS and not _is_exact_pin(specifier)
-    )
+    loosened = sorted(name for name, specifier in parsed.items() if not _is_exact_pin(specifier))
     assert loosened == []
-    unbounded = sorted(name for name, specifier in parsed.items() if name in _RANGE_PINS and "<" not in specifier)
-    assert unbounded == []
 
     lock = tomllib.loads((_REPO / "uv.lock").read_text(encoding="utf-8"))
     assert [package for package in lock["package"] if package["name"] == "jiuwenbox"] == []

@@ -50,6 +50,9 @@ class MainScreenPresenter:
     def apply_retry_started(self, note_message_id: str | None, opening_item_id: str | None) -> None:
         self._view.apply_retry_started(note_message_id, opening_item_id)
 
+    async def clear_settled_status(self) -> None:
+        await self._view.clear_settled_status()
+
     def set_tool_info(self, trail: StatusTrail) -> None:
         self._view.set_tool_info(trail)
 
@@ -180,6 +183,9 @@ class MainScreenPresenter:
 
     async def add_error(self, message: str, *, action_label: MessageRef | str | None = ERROR_RETRY_ACTION) -> None:
         await self._view.add_error(message, action_label=action_label)
+
+    async def add_error_notice(self, message: str, *, action_label: MessageRef | str | None = None) -> None:
+        await self._view.add_error_notice(message, action_label=action_label)
 
     async def add_system(self, text: str, *, key: str | None = None) -> None:
         await self._view.add_system(text, key=key)

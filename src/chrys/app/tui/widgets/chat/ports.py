@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from fractions import Fraction
 from typing import Any, Protocol, Self
 
 from rich.text import Text
@@ -73,7 +74,12 @@ class TranscriptUiPort(Protocol):
 class StatusCleanupPort(Protocol):
     """Mounted-child status cleanup operations."""
 
-    async def remove_trailing_status(self) -> None: ...
+    async def remove_trailing_status(self, *, replacing: bool = False) -> None:
+        """Remove the active status card; *replacing* when a new status card takes its place, not new output.
+
+        A retry notice is not a replacement: the turn goes on after it, and output that follows sees only the notice.
+        """
+        ...
 
     def failed_turn_status(self) -> Widget | None:
         """Find a trailing failure past context notices, but never newer user input."""
@@ -105,8 +111,8 @@ class TranscriptReadPort(ChatWidgetQueryPort, Protocol):
         """Replayed entries not mounted yet, in document order."""
         ...
 
-    def transcript_entry_after(self, widget: Widget) -> Widget | None:
-        """The oldest mounted entry newer than a pending ``widget``; None when none is."""
+    def transcript_seq(self, widget: Widget) -> Fraction | None:
+        """The document order of a mounted or pending transcript entry."""
         ...
 
 
@@ -184,6 +190,10 @@ class ChatScrollHost(Protocol):
     def scrollbar_size_horizontal(self) -> int: ...
 
     def call_super_arrange(self, size: Size, *, optimal: bool = False) -> DockArrangeResult: ...
+
+    def history_layout_is_held(self) -> bool: ...
+
+    def history_layout_is_windowed(self) -> bool: ...
 
     def call_super_scroll_to_region(self, region: Region, **kwargs: Any) -> Offset: ...
 

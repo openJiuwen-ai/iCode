@@ -32,7 +32,7 @@ Direction principles:
 4. Some UI stays frontend-native even with a shared backend: editor diff rendering,
    terminal integration, file pickers, notifications, settings UI.
 5. Extensions use the `chrys/*`, `session/*`, `sub_agent/*`, `profiles/*`,
-   `settings/*`, or `mcp/*` namespaces and are documented here.
+   `providers/*`, `settings/*`, or `mcp/*` namespaces and are documented here.
 
 ## Transport
 
@@ -118,15 +118,14 @@ For Unspecified sessions, on `session/load` of an inactive session, supplied `ad
 **authoritative** and replace the saved additional roots, with the primary cwd kept
 first so an unchanged scope still reuses an OpenAI Responses service session. A
 non-empty list narrows/swaps scope; an explicit empty list `[]` clears the saved roots
-entirely; omitting the field (`null`/absent) keeps the saved roots. A moved cwd also
-drops them. Reloading an already-active session with `additionalDirectories` at all
-(any list, including `[]`, or MCP overlays) is rejected — roots can't be rebuilt on a
-running host, so the session must be closed first rather than silently keeping the old
-scope. `session/list` treats a non-empty `additionalDirectories` list as an exact,
-ordered additional-root filter (roots validated absolute like new/load): only
-sessions whose saved extra roots match exactly are returned. When omitted or empty,
-all sessions for the `cwd` are returned (each session reports its own roots via
-`additionalDirectories` in the response).
+entirely. Unspecified chat sessions save their installed roots with the conversation.
+Omitting the field (`null`/absent) restores those roots for an inactive session.
+When a load reuses an active Unspecified session, omit the field to keep its
+installed roots: any explicit list, including `[]`, or MCP overlays is rejected,
+so close the session first. For Unspecified sessions, `session/list` treats a non-empty
+`additionalDirectories` list as an exact, ordered filter on the saved extra roots.
+Omitting the filter or sending an empty list includes all sessions for the `cwd`.
+Each session reports its own roots via `additionalDirectories` in the response.
 
 For Unspecified sessions, list and delete use the saved cwd. Load, history and
 turn details for an active Unspecified session check its current cwd.
@@ -150,8 +149,48 @@ workspace and the directory stays the same, it keeps the workspace and skips
 the soft restart. For an Unspecified session, the agent soft-restarts on every
 call. The returned `primaryCwd` uses the installed path spelling.
 The returned `workingDirs` lists the session's installed reference folders.
+Once an Unspecified session's current scope is saved, `session/list`
+reports the same folders in `additionalDirectories`.
 After a move makes the session Unspecified, reload the active session under
-its new cwd. List and delete use the cwd from its latest save.
+its new cwd. List and delete continue to use the saved cwd until the next save.
+
+### Workspace slash commands (standard)
+
+`session/new` and `session/load` publish an
+`available_commands_update` with `workspace` and its action hint.
+
+A prompt that is one text block whose only line of text starts with `/workspace` is handled as a workspace command and is not sent to the model. Whitespace and blank lines around the command are ignored. Path arguments keep their spaces as typed. Any other prompt, such as one with text before the command, a second line of text or more blocks, goes to the model as usual.
+
+A `session/cancel` notification can abandon a workspace command's pending reads or runtime build. The prompt ends with `stopReason: "cancelled"` for an abandoned switch. A selection written before a cancelled build is kept for the next open, and the client receives a warning while the current runtime keeps its previous workspace. A newly created workspace definition stays available if cancellation abandons the join.
+
+Send a workspace command as one text block in `session/prompt`. iCode replies
+with an `agent_message_chunk` and returns `end_turn`. The reply explains errors.
+These requests carry no turn usage or turn metadata. History replay omits the
+command and its reply. During a turn, the command replies immediately that the
+agent is busy.
+
+| Command | Effect |
+| --- | --- |
+| `/workspace` | Show usage and available actions. |
+| `/workspace switch` | List workspaces with their primary folders, include Unspecified, and mark the current selection. |
+| `/workspace switch <name>` | Join the named workspace if its primary folder is the current cwd. |
+| `/workspace switch Unspecified` | Switch the current session to Unspecified and keep its cwd. |
+| `/workspace new <name>` | Create a workspace at the current cwd and join it. |
+| `/workspace rename <new name>` | Rename the current workspace and retain the session's installed directories. |
+| `/workspace add-folder <path>` | Add a reference folder to the current workspace. |
+| `/workspace remove-folder <path>` | Remove a reference folder from the current workspace. |
+| `/workspace delete <name>` | Delete the named workspace. |
+
+If a workspace's primary folder is missing, the switch reply names the workspace
+and its primary folder. If the folder exists at a different cwd, the reply identifies
+the folder to open in the editor and gives the command to use in a new conversation.
+Editor-supplied directories apply when creating or loading a session. As in the
+TUI, joining a workspace or editing its folders through a workspace command
+installs the workspace definition. Switching to Unspecified keeps only the current
+folder. Missing-reference-folder warnings cover the folders checked for that open
+or change. Reopening an active session keeps its installed folders. A cold load
+checks the editor-supplied folders when present; an edit with the same missing-folder
+set does not repeat the warning.
 
 ### Session modes — approval mode (standard)
 
@@ -358,12 +397,57 @@ A sub-agent pauses only for a client that declared `subAgentPause` (see
 | `profiles/agents/write` | `profile` | Persist user settings. Built-in system and compaction prompts remain package-owned; create a custom agent with a new name and ID to change them. If explicitly submitted prompts differ from the built-in values, the response includes `ignored_fields` (using `instructions` and/or `compaction.last_words_template`); other settings are still saved. Unchanged or omitted prompt fields produce no warning. Masked `"***"` MCP secrets are restored from the stored profile. |
 | `profiles/agents/delete` | `name` | Delete a user agent profile. Built-in profiles are rejected; clients should migrate the previous "delete shadow to restore built-in" behavior to `profiles/agents/reset`. |
 | `profiles/agents/reset` | `name` | Reset a built-in profile while retaining Skills, MCP, Memory, and Extensions settings. System and compaction prompts remain package-owned and are excluded from reset comparisons. Returns `changed: false` when no shadow or resettable changes exist. |
-| `profiles/models/list` | — | Model profile summaries (no secrets). |
+| `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. |
 | `profiles/models/read` | `id` | Full model profile. **`api_key` masked as `"***"`.** |
 | `profiles/models/write` | `profile` | Persist. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
 | `profiles/models/delete` | `id` | Delete a model profile. |
+| `providers/models/list` | `connection`, optional `profileId` | Fetch model IDs from an unsaved provider connection. See [Model discovery](#model-discovery). |
 | `settings/reload` | `sessionId`, optional `scope` | Reload registries + soft-restart. Awaits the rebuild: a failed reload returns an error, success pushes `chrys/runtime_update`. Without `scope` (also what `session/set_config_option` runs) it returns `{}`, and an MCP server whose configuration is unchanged keeps its connection. `scope: "full"` is described below; any other `scope` is an invalid-params error. |
 | `mcp/test` | `server` | One-shot HTTP MCP connection test. Client-supplied stdio is rejected. |
+
+### Model discovery
+
+Call `_providers/models/list` on the wire when `initialize` advertises
+`providers/models/list`. A client can query a local service with this request.
+
+```json
+{"connection":{"provider":"openai","baseUrl":"http://localhost:11434/v1"}}
+```
+
+The request works before creating a session or saving a profile. The required
+`provider` is one of `openai`, `anthropic`, `deepseek-openai`, or `glm-openai`.
+A blank or omitted `baseUrl` uses the provider's configured address. A configured
+address containing only whitespace is invalid.
+Optional fields inside `connection` are `apiKey` (default empty),
+`httpHeaders` and `extraHeaders` (string-to-string objects, the latter overrides
+the former), `verifySsl` (true), `bypassProxy` (false), and `connectTimeout`
+(positive seconds, default 10). Use the current form values for all fields.
+
+Draft keys and headers are literal. A blank key sends no implicit provider key.
+A client editing a saved profile may send `apiKey: "***"` and its top-level
+`profileId` to use the stored key at the same provider and base URL.
+Preserve TLS verification and proxy bypass if enabled in the saved profile, and
+omit custom Host headers to reuse the key. Only the saved key can resolve environment templates. Credential commands
+and invalid connection parameters return JSON-RPC `-32602`.
+Requests carrying credentials or headers probe only the requested origin. Include
+`http://` for a local plain HTTP service when sending a key or custom headers.
+Clients editing a profile convert its JSON-encoded `http_headers` and
+`chat_options.extra_headers` to the two header objects in the draft.
+
+```json
+{"models":[{"id":"example-model"}],"authRejected":false,"unreachable":false,"correctedBaseUrl":null,"urlCorrections":[]}
+```
+
+An empty list can carry `authRejected` or `unreachable` when the provider
+rejects credentials or an address could not be checked. On success, a suggested
+`correctedBaseUrl` and its `urlCorrections` can be shown in the draft. Only an
+explicit profile write saves the user's selection.
+
+A single JSON-RPC response can contain up to 5,000 model IDs. When starting
+iCode with the Python ACP SDK's `spawn_agent_process`, pass
+`transport_kwargs={"limit": DEFAULT_STDIO_BUFFER_LIMIT_BYTES}` (import the
+constant from `acp.core`). Its default 64 KiB subprocess reader can be too
+small for the complete catalog.
 
 ### Full reload
 
@@ -807,8 +891,7 @@ ACP has a native config mechanism (`config_options` on `session/new`,
 - **Defaults vs. live state.** Keys like `default_agent` / `default_approval_mode`
   are defaults for the next TUI launch, not live controls: an ACP server's new
   sessions start with the `--agent` and `--approval` it was launched with.
-  `default_approval_mode=bypass` is downgraded to `auto` by the settings store's
-  own `persist` so a later launch never starts in unattended approval.
+  A TUI launched in `bypass` mode shows a warning.
 - **Type.** ACP config options are `select` / `boolean` only;
   `rollback_snapshots_keep` is an integer and several keys are free identifiers.
   Values are judged by the same coercer that will read them back, *before* the
@@ -850,8 +933,7 @@ Standard client capabilities Chrys does **not** use (server → client):
 - Terminal suite (`create_terminal`, `terminal_output`, `release_terminal`,
   `wait_for_terminal_exit`, `kill_terminal`) — no shell/terminal delegation yet.
 
-Standard `session/update` variants Chrys does **not** emit:
-`available_commands_update`, `current_config_option_update`.
+Standard `session/update` variant Chrys does **not** emit: `current_config_option_update`.
 
 ## Remaining feature gaps / TODO
 
