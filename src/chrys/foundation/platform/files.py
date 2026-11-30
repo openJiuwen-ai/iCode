@@ -1376,10 +1376,18 @@ def replace_blocker(path: Path) -> str | None:
     link-free, the ancestors must be openable the way
     :func:`atomic_write_owner_only_bytes` opens them, and the parent directory must
     accept a new entry.  Callers use it to decide whether the repair command they are
-    about to suggest can possibly work.  The leaf's content and mode are not checked
-    beyond a read-only attribute, because a malformed or too-permissive store is exactly
-    what such a repair exists to fix; a special leaf is left to the caller, which knows
-    which file kinds it may replace.
+    about to suggest can possibly work.  The leaf's content is not checked, because a
+    malformed or too-permissive store is exactly what such a repair exists to fix; a
+    special leaf is left to the caller, which knows which file kinds it may replace.
+
+    Only a platform that really blocks the replacement reports a blocker.  On POSIX the
+    leaf's mode cannot block it: :func:`atomic_write_owner_only_bytes` publishes with
+    ``rename(2)``, which needs a writable and searchable *parent* and never opens the
+    target inode for writing, so a ``0400`` store is replaced just as easily as a
+    ``0600`` one.  Reporting it read-only would name a working repair as impossible.
+    (:func:`require_writable_file` does respect the read-only bit, but that is a
+    different write path *choosing* to, not a precondition of the replace.)  On Windows
+    the read-only attribute really does block the rename, so it is reported there.
 
     The POSIX answer is exact.  On Windows it is a lower bound: entry creation is probed
     through the parent's handle, which sees a missing or traversally denied directory but
@@ -1407,13 +1415,13 @@ def replace_blocker(path: Path) -> str | None:
     finally:
         os.close(directory_fd)
     try:
-        info = path.lstat()
+        # Probe the leaf only: absent means it can be created, and a leaf whose parent
+        # just became unreachable is reported here. The reported mode is not a blocker.
+        path.lstat()
     except FileNotFoundError:
         return None
     except OSError as error:
         return f"Approval store cannot be inspected: {path} ({error})"
-    if stat.S_ISREG(info.st_mode) and not info.st_mode & stat.S_IWUSR:
-        return f"File is read-only: {path}"
     return None
 
 

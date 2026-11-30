@@ -405,6 +405,28 @@ def test_cli_keeps_session_grants_when_a_shared_store_holds_a_directory(grants, 
     assert stored_scopes(healthy) == ["SESSION"]
 
 
+def test_cli_does_not_suggest_a_clear_when_the_lock_leaf_is_a_directory(grants, capsys):
+    """The sidecar blocks every clear, so the hint must name the path instead."""
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    leftover = shared.with_name(shared.name + ".lock")
+    leftover.unlink(missing_ok=True)
+    leftover.mkdir()
+    try:
+        assert approvals.main(["list"]) == 1
+        err = capsys.readouterr().err
+        assert str(shared) in err
+        assert "Fix or remove" in err
+        assert "clear --all" not in err
+
+        # And the command it declined to suggest really would have failed.
+        assert approvals.main(["clear", "--all"]) == 1
+        assert "could not be cleared" in capsys.readouterr().err
+    finally:
+        leftover.rmdir()
+
+
 def test_cli_json_diagnostics_stay_parseable_when_a_store_is_unreadable(grants, capsys):
     binding, _ = grants
     shared = binding.runtime.platform.config_dir / GRANTS_FILE
@@ -476,10 +498,38 @@ def test_cli_keeps_a_hostile_session_folder_name_on_one_line(grants, capsys):
     atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
 
     assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
     # The log line the library writes itself is not part of the diagnostic block.
-    lines = [line for line in capsys.readouterr().err.splitlines() if line.strip() and "no grants reused" not in line]
+    lines = [line for line in err.splitlines() if line.strip() and "no grants reused" not in line]
     assert len(lines) == 3
     assert all("evil" in line for line in lines[1:])
+    # Flattening the name changes it, so `--session` would address some other store.
+    assert "clear --session" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
+def test_cli_does_not_name_a_session_whose_flattened_name_is_another_store(grants, capsys):
+    """``evil\\nfolder`` prints as ``evil\\ufffdfolder``: that is a different session."""
+    from chrys.app.cli.display import one_line
+
+    binding, _ = grants
+    # A healthy session whose folder is exactly what the broken name flattens to.
+    healthy = remember_session_grant(grants, "evil\ufffdfolder")
+    broken = session_folder(binding, "evil\nfolder")
+    broken.mkdir(parents=True)
+    atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
+    before = healthy.path.read_bytes()
+    assert one_line("evil\nfolder") == healthy.path.parent.name
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    # The printed command would have repaired the healthy session and left the
+    # broken one alone, so it must not be offered at all.
+    assert "clear --session" not in err
+    assert "cannot be written on one line" in err
+    assert one_line(str(broken / GRANTS_FILE)) in err
+    assert healthy.path.read_bytes() == before
+    assert stored_scopes(healthy) == ["SESSION"]
 
 
 def test_windows_clear_target_verifies_the_owner_sid(grants, monkeypatch):

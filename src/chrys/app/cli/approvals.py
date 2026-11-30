@@ -50,6 +50,10 @@ def _stores(config_dir: Path, session: str | None, *, shared_only: bool) -> list
 
 def _session_hint_round_trips(config_dir: Path, name: str, path: Path) -> bool:
     """A ``--session`` hint is only safe when the CLI maps this name back to *path*."""
+    if one_line(name) != name:
+        # The hint is printed on one line, so a control character would reach the
+        # shell as a different name and could select another session's store.
+        return False
     if session_short_id(name) != name:
         return False
     try:
@@ -206,12 +210,18 @@ def main(argv: list[str] | None = None) -> int:
                     + "\n"
                 )
             else:
-                # The directory name is not a session ID: `--session` would project it
-                # to some other store, so naming the path is the only safe advice.
+                # Either the name is not a session ID, or it cannot be printed on one
+                # line: `--session` would project it to some other store, so naming
+                # the path is the only safe advice.
+                reason = (
+                    "the directory name is not a session ID"
+                    if one_line(name) == name
+                    else "the directory name cannot be written on one line"
+                )
                 sys.stderr.write(
                     one_line(
-                        f"Repair {shlex.quote(str(store.path))} by hand: the directory name is not a "
-                        "session ID, so `clear --session` would pick a different store."
+                        f"Repair {shlex.quote(str(store.path))} by hand: {reason}, so "
+                        "`clear --session` would pick a different store."
                     )
                     + "\n"
                 )

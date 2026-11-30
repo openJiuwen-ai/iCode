@@ -19,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from chrys.foundation.platform import files
+from tests.support.secure_files import plant_owner_only_bytes
 from tests.support.windows_replace import briefly_held_unlink, briefly_locked_rename
 
 
@@ -1170,7 +1171,11 @@ def test_verify_owner_identity_path_accepts_an_owned_file(tmp_path) -> None:
     """On Windows this also proves the minimal access mask suffices for the owner SID:
     a missing READ_CONTROL would fail the security lookup with an access denial."""
     target = tmp_path / "store.json"
-    target.write_text("{}", encoding="utf-8")
+    # Not ``write_text``: under an elevated Windows token a plain create is owned by
+    # the Administrators group, so the owner check below would reject the runner's
+    # own file. Planting through the product's append helper reproduces the owner
+    # and DACL the product writes itself on every platform.
+    plant_owner_only_bytes(target, b"{}")
 
     files.verify_owner_identity_path(target)
 
@@ -1190,9 +1195,9 @@ def test_replace_blocker_allows_a_new_file_in_a_writable_directory(tmp_path) -> 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
-def test_replace_blocker_reports_a_read_only_parent_and_file(tmp_path) -> None:
+def test_replace_blocker_reports_a_read_only_parent(tmp_path) -> None:
     if os.geteuid() == 0:
-        pytest.skip("root ignores directory and file permissions")
+        pytest.skip("root ignores directory permissions")
     target = tmp_path / "store.json"
     target.write_text("{}", encoding="utf-8")
     tmp_path.chmod(0o500)
@@ -1200,10 +1205,57 @@ def test_replace_blocker_reports_a_read_only_parent_and_file(tmp_path) -> None:
         assert "not writable" in (files.replace_blocker(target) or "")
     finally:
         tmp_path.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+def test_replace_blocker_accepts_a_read_only_file_on_posix(tmp_path) -> None:
+    """``rename(2)`` needs a writable parent only, so the leaf mode cannot block it."""
+    target = tmp_path / "store.json"
+    target.write_text("{}", encoding="utf-8")
     target.chmod(0o400)
     try:
-        assert "read-only" in (files.replace_blocker(target) or "")
+        assert files.replace_blocker(target) is None
+        # The blocker must be a platform fact, not a stale answer: the write path
+        # really does replace the read-only leaf.
+        files.atomic_write_owner_only_bytes(target, b'{"version": 1, "rules": []}\n')
+        assert target.read_text(encoding="utf-8") == '{"version": 1, "rules": []}\n'
+        assert target.stat().st_mode & 0o777 == 0o600
+        assert files.replace_blocker(target) is None
+    finally:
         target.chmod(0o600)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only attribute")
+def test_replace_blocker_reports_a_read_only_file_on_windows(tmp_path) -> None:
+    target = tmp_path / "store.json"
+    target.write_text("{}", encoding="utf-8")
+    os.chmod(target, 0o400)
+    try:
+        assert "read-only" in (files.replace_blocker(target) or "")
+    finally:
+        # The read-only attribute outlives the test and makes tmp_path cleanup fail.
+        os.chmod(target, 0o600)
+
+
+def test_replace_blocker_posix_branch_ignores_the_leaf_mode(tmp_path, monkeypatch) -> None:
+    """The POSIX branch must not turn the leaf mode into a blocker, on any host.
+
+    The POSIX half of the rule is asserted here as well as in the POSIX-only test
+    above, so a Windows machine can still prove that a ``0400`` leaf is accepted.
+    """
+    target = tmp_path / "store.json"
+    target.write_text("{}", encoding="utf-8")
+    target.chmod(0o400)
+    # Any handle will do: the branch under test only closes it.
+    directory_fd = os.open(os.devnull, os.O_RDONLY)
+    monkeypatch.setattr(files, "_is_windows", lambda: False)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_open_posix_parent", lambda _path: (directory_fd, target.name))
+    # ``os.access(..., dir_fd=..., effective_ids=...)`` is POSIX-only; the parent is
+    # writable by premise, so only the leaf decision is left under test.
+    monkeypatch.setattr(os, "access", lambda *_args, **_kwargs: True)
+    try:
+        # replace_blocker closes the directory handle it was handed.
         assert files.replace_blocker(target) is None
     finally:
         target.chmod(0o600)
