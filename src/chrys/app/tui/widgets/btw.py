@@ -269,7 +269,8 @@ class BtwInputRow(Vertical):
     def compose(self) -> ComposeResult:
         with Horizontal(id="btw-input-box"):
             yield BtwFollowUpInput(id="btw-follow-up-input")
-            yield BtwButton("Ask", id="btw-follow-up-send", compact=True)
+            with Horizontal(id="btw-follow-up-group"):
+                yield BtwButton("Ask", id="btw-follow-up-send", compact=True)
         yield Static("", id="btw-queued", markup=False)
 
     def on_mount(self) -> None:
@@ -375,12 +376,12 @@ class BtwPanel(Vertical):
     BtwPanel BtwThinking { margin: 1 0 0 1; }
     BtwPanel #btw-error { height: auto; margin: 1 0 0 0; padding: 0 1; }
     /* The follow-up composer under the thread: one bordered input box like the main bar's,
-       its action button inside the same border, the queue note below it. The box wears the
-       app's inner-box border, not the card's accent frame. */
+       its action button inside the same border, the queue note below it. The box frames in
+       the card's accent family, at the inner-box opacity. */
     BtwPanel #btw-input-row { height: auto; margin: 1 0 0 0; }
     BtwPanel #btw-input-box {
         height: auto; max-height: 6;
-        border: round $tui-border-primary-darken-3 $inner-border-opacity;
+        border: round $tui-border-accent $inner-border-opacity;
     }
     BtwPanel #btw-input-box > BtwFollowUpInput,
     BtwPanel #btw-input-box > BtwFollowUpInput:focus {
@@ -393,18 +394,23 @@ class BtwPanel(Vertical):
         scrollbar-background-hover: $foreground 16%;
         scrollbar-background-active: $foreground 20%;
     }
-    BtwPanel #btw-input-box > #btw-follow-up-send {
+    BtwPanel #btw-input-box > #btw-follow-up-group {
+        width: auto; height: 1;
+        padding: 0 1;
+    }
+    BtwPanel #btw-input-box > #btw-follow-up-group > #btw-follow-up-send {
         width: auto; min-width: 0; height: 1;
-        border: none; padding: 0;
-        margin: 0 1;
+        border: none; padding: 0 1;
         background: $accent; color: $button-color-foreground;
     }
-    BtwPanel #btw-input-box > #btw-follow-up-send:hover,
-    BtwPanel #btw-input-box > #btw-follow-up-send:focus {
+    BtwPanel #btw-input-box > #btw-follow-up-group > #btw-follow-up-send:hover,
+    BtwPanel #btw-input-box > #btw-follow-up-group > #btw-follow-up-send:focus {
         background: $foreground; color: $background;
     }
-    BtwPanel #btw-input-box > #btw-follow-up-send.-stop { background: $error; }
-    BtwPanel #btw-input-box > #btw-follow-up-send:disabled { background: $foreground 25%; color: $text-muted; }
+    BtwPanel #btw-input-box > #btw-follow-up-group > #btw-follow-up-send.-stop { background: $error; }
+    BtwPanel #btw-input-box > #btw-follow-up-group > #btw-follow-up-send:disabled {
+        background: $foreground 25%; color: $text-muted;
+    }
     BtwPanel #btw-queued { height: 1; margin: 0; padding: 0 1; color: $text-muted; }
     """
 
