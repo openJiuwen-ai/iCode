@@ -749,6 +749,7 @@ class WorkflowCoordinator:
             mcp_cache=self._mcp_cache,
             agent_registry=self._agent_registry,
             model_registry=self._model_registry,
+            parent_validity=self._session.execution_validity,
         )
         if owner.trajectory is None:
             raise RuntimeError("Preparing a workflow runner requires a session trajectory.")

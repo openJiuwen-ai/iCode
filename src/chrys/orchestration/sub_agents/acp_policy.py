@@ -119,6 +119,7 @@ class AcpSubAgentPolicy:
             backoff_schedule=backoff_schedule,
             trajectory_context=trajectory_context,
             trajectory_boundary_operation_id=trajectory_boundary_operation_id,
+            parent_validity=shell.validity,
         )
 
     def _persist_path(self) -> Path | None:
@@ -212,11 +213,11 @@ class AcpSubAgentPolicy:
         )
 
     def resolve_late_cascade(self, decision: asyncio.Future[str]) -> None:
-        if self._shell.cascade_requested and not decision.done():
+        if (self._shell.cascade_requested or not self._shell.validity.is_valid) and not decision.done():
             decision.set_result("cascade_abort")
 
     def check_terminal_race(self) -> None:
-        if self._shell.cascade_requested:
+        if self._shell.cascade_requested or not self._shell.validity.is_valid:
             raise asyncio.CancelledError
 
     def prepare_retry(self) -> tuple[str, ...]:

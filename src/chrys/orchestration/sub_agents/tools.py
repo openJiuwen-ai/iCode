@@ -35,6 +35,7 @@ from chrys.foundation.events.types import (
     InvocationStarted,
     Warning,
 )
+from chrys.foundation.models.execution_validity import current_execution_validity
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.files import (
     secure_unlink_owner_verified,
@@ -89,6 +90,7 @@ from chrys.orchestration.invoker.runtime import (
 from chrys.orchestration.sub_agents.kernel_policy import KernelSubAgentPolicy
 from chrys.service.agent_middleware import (
     ApprovalMiddleware,
+    AskUserMiddleware,
     SleepMiddleware,
     SubAgentEventMiddleware,
     SubAgentStatsMiddleware,
@@ -1194,6 +1196,7 @@ class SubAgentTools:
                     details={"tool_name": tool_name, "active": per_active, "limit": per_max},
                 )
 
+            parent_validity = current_execution_validity.get()
             invocation_id = uuid4().hex[:12]
             origin = InvocationOrigin(
                 "sub_agent", self._session_id or "", invocation_id, current_invocation_origin.get()
@@ -1247,6 +1250,7 @@ class SubAgentTools:
                 event_bus=self._bus,
                 operation=operation,
                 human_failure_decisions=self._human_failure_decisions,
+                parent_validity=parent_validity,
             )
 
             def _audit_update_trail() -> list[Any]:
@@ -1359,6 +1363,7 @@ class SubAgentTools:
                     trajectory_boundary_operation_id=(
                         sub_agent_trace.operation_id if sub_agent_trace is not None else None
                     ),
+                    validity=controller.validity,
                 )
 
                 async def _adopt_translator(translator: Any) -> None:
@@ -1705,6 +1710,8 @@ class SubAgentTools:
             hook_result_summary = ""
             sub_agent_hook_started = False
             approval_mw: ApprovalMiddleware | None = None
+            ask_user_mw: AskUserMiddleware | None = None
+            hook_commit_mw: HookCommitMiddleware | None = None
             controller: SubAgentToolShell | None = None
             policy: KernelSubAgentPolicy | None = None
             sub_event_mw: SubAgentEventMiddleware | None = None
@@ -1720,6 +1727,7 @@ class SubAgentTools:
             background_tasks = self._background_tasks
             stopped: list[BackgroundTask] = []
             try:
+                parent_validity = current_execution_validity.get()
                 self._total_active += 1
                 total_counter_incremented = True
                 self._agent_active[tool_name] = per_active + 1
@@ -1747,6 +1755,7 @@ class SubAgentTools:
                     event_bus=self._bus,
                     operation=operation,
                     human_failure_decisions=self._human_failure_decisions,
+                    parent_validity=parent_validity,
                 )
                 conversation = await prepared.open(_open_operation)
                 unbind = conversation.bind_operation(controller)
@@ -1856,17 +1865,16 @@ class SubAgentTools:
                     middleware.append(sub_event_mw)
                     # AskUser middleware — sub-agent ask_user calls show the
                     # same dialog as the main agent via the shared EventBus.
-                    middleware.append(
-                        create_ask_user(
-                            conversation,
-                            AskUserInputs(
-                                event_bus=self._bus,
-                                session_id=self._session_id,
-                                caller_name=self._display_names.get(tool_name, tool_name),
-                                timeout_seconds=self._ask_user_timeout_seconds,
-                            ),
-                        )
+                    ask_user_mw = create_ask_user(
+                        conversation,
+                        AskUserInputs(
+                            event_bus=self._bus,
+                            session_id=self._session_id,
+                            caller_name=self._display_names.get(tool_name, tool_name),
+                            timeout_seconds=self._ask_user_timeout_seconds,
+                        ),
                     )
+                    middleware.append(ask_user_mw)
                     # Approval middleware — gates sub-agent tool calls with
                     # user approval via the same EventBus flow as the main agent.
                     # Reads current approval_mode/judge off self so mid-session
@@ -1907,7 +1915,8 @@ class SubAgentTools:
                     )
                     middleware.append(sleep_mw)
                     # Innermost: runs the version the event middleware's hooks checked, or nothing.
-                    middleware.append(HookCommitMiddleware())
+                    hook_commit_mw = HookCommitMiddleware()
+                    middleware.append(hook_commit_mw)
                 if sub_event_mw is None:
                     middleware.append(SubAgentStatsMiddleware(log_stats))
                 # Wire usage callback so token counts flow to TUI via
@@ -2062,7 +2071,10 @@ class SubAgentTools:
                     stream=stream,
                     stream_attempt_timeout=stream_attempt_timeout,
                     shows_answer_text=self._shows_answer_text,
+                    approval_middleware=approval_mw,
+                    ask_user_middleware=ask_user_mw,
                     sleep_middleware=sleep_mw,
+                    hook_commit_middleware=hook_commit_mw,
                     pass_start_hooks=(
                         *((begin_web_pass,) if begin_web_pass is not None else ()),
                         _begin_hosted_pass,

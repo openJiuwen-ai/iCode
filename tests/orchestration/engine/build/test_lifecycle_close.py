@@ -148,6 +148,7 @@ class _BuildSession(SimpleNamespace):
     workspace_id = None
     session_workspace = None
     workspace_plan = None
+    execution_validity = None
 
     def install_workspace(self, plan):
         self.workspace_plan = plan

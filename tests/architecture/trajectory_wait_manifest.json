@@ -60,6 +60,11 @@
         ["queue", "await self._queue.get()", "unresolved"]
       ]
     },
+    "chrys.foundation.models.execution_validity": {
+      "CommitTaskGroup.drain": [
+        ["shield", "await asyncio.shield(task)", "unresolved"]
+      ]
+    },
     "chrys.foundation.patches.textual_callback_cache": {
       "apply_runtime_patch._invoke": [
         ["awaitable", "await result", "unresolved"]
@@ -2332,7 +2337,7 @@
         ["wrapper", "await self._force_close_cancellation_safe(client)", "unresolved", "chrys.orchestration.invoker.acp.AcpConversation._force_close_cancellation_safe"],
         ["wrapper", "await self._flush_interrupted_cancellation_safe(translator)", "unresolved", "chrys.orchestration.invoker.acp.AcpConversation._flush_interrupted_cancellation_safe"],
         ["awaitable", "await retry_trace.scheduled(reason_code=RetryReason.CONNECTION, delay_seconds=retry_delay)", "unresolved"],
-        ["wrapper", "await self._wait_backoff(retry_delay, retry_trace)", "unresolved", "chrys.orchestration.invoker.acp.AcpConversation._wait_backoff"]
+        ["wrapper", "await self._wait_backoff(retry_delay, retry_trace, pass_validity=pass_validity)", "unresolved", "chrys.orchestration.invoker.acp.AcpConversation._wait_backoff"]
       ],
       "AcpConversation._wait_backoff": [
         ["sleep", "asyncio.sleep(delay)", "unresolved"],
@@ -2354,22 +2359,23 @@
         ["awaitable", "await watchdog", "unresolved"]
       ],
       "AcpConversation.run": [
-        ["wrapper", "await self._run_fresh_execution()", "unresolved", "chrys.orchestration.invoker.acp.AcpConversation._run_fresh_execution"]
+        ["wrapper", "await self._run_fresh_execution(pass_validity=pass_latch.validity, handle=handle)", "unresolved", "chrys.orchestration.invoker.acp.AcpConversation._run_fresh_execution"]
       ]
     },
     "chrys.orchestration.invoker.acp_protocol": {
       "AcpPermissionBroker._decide_permission": [
-        ["async_context", "async with OneShotCorrelation(self._bus, ApprovalResponse)", "unresolved"],
+        ["async_context", "async with correlation", "unresolved"],
         ["awaitable", "await self._arbiter.ensure_subscription()", "unresolved"],
         ["awaitable", "await approval_trace.requested(tool_name=f'acp:{presentation_title}', approval_mode=mode.value, approval_level='require')", "unresolved"],
         ["awaitable", "await self._bus.publish(ApprovalRequest(request_id=request_id, caller_name=self._caller_name, tool_name=f'acp:{presentation_title}', tool_kind='', presentation_kind=judge_kind or 'remote', args=published_args, intent_summary=f'Allow remote tool: {presentation_title}', user_message=self._turn_context.user_message, workspace_roots=list(self._workspace_roots), workspace_cwd=self._workspace_cwd, judging=judging, session_id=self._session_id))", "unresolved"],
         ["wrapper", "await self._publish_initial_dialog_cleanup(ApprovalCancelled(request_id=request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
+        ["wrapper", "await self._publish_initial_dialog_cleanup(ApprovalCancelled(request_id=request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
+        ["wrapper", "await self._publish_initial_dialog_cleanup(ApprovalCancelled(request_id=request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
+        ["wrapper", "await self._publish_initial_dialog_cleanup(ApprovalCancelled(request_id=request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
         ["future", "await future", "unresolved"],
         ["future", "await judge_task", "unresolved"],
         ["awaitable", "await self._bus.publish(ApprovalCancelled(request_id=request_id, session_id=self._session_id))", "unresolved"],
-        ["future", "await judge_task", "unresolved"],
-        ["awaitable", "await approval_trace.resolved(approved=True, decider=ApprovalDecider.USER if correlation.resolved_by_event else ApprovalDecider.JUDGE, reason_code='approved', arguments_modified=False, judge_audit=judge_audit)", "unresolved"],
-        ["awaitable", "await approval_trace.resolved(approved=False, decider=ApprovalDecider.USER if correlation.resolved_by_event else ApprovalDecider.JUDGE, reason_code='rejected', arguments_modified=False, judge_audit=judge_audit)", "unresolved"]
+        ["future", "await judge_task", "unresolved"]
       ],
       "AcpPermissionBroker._publish_initial_dialog_cleanup": [
         ["wrapper", "await drain_acp_task(task)", "unresolved", "chrys.orchestration.invoker.acp_protocol.drain_acp_task"]
@@ -2383,20 +2389,20 @@
         ["awaitable", "await self._arbiter.close()", "unresolved"]
       ],
       "AcpPermissionBroker.on_ext_method": [
-        ["async_context", "async with OneShotCorrelation(self._bus, AskUserResponse)", "unresolved"],
+        ["async_context", "async with correlation", "unresolved"],
         ["awaitable", "await wait.started()", "unresolved"],
         ["awaitable", "await self._bus.publish(QuestionToUser(questions=questions, request_id=correlation.request_id, caller_name=caller_name or self._caller_name, session_id=self._session_id))", "unresolved"],
+        ["wrapper", "await self._publish_initial_dialog_cleanup(AskUserTimedOut(request_id=correlation.request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
         ["wrapper", "await self._publish_initial_dialog_cleanup(AskUserTimedOut(request_id=correlation.request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
         ["future", "await correlation.future", "unresolved"],
         ["timeout", "async with asyncio.timeout(self._ask_timeout)", "unresolved"],
         ["future", "await correlation.future", "unresolved"],
         ["awaitable", "await self._bus.publish(AskUserTimedOut(request_id=correlation.request_id, session_id=self._session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(AskUserTimedOut(request_id=correlation.request_id, session_id=self._session_id))", "unresolved"],
-        ["awaitable", "await wait.finished(outcome=WaitOutcome.CANCELLED)", "unresolved"],
         ["awaitable", "await wait.finished()", "unresolved"]
       ],
       "AcpPermissionBroker.on_permission_request": [
-        ["wrapper", "await self._decide_permission(tool_call, options)", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._decide_permission"]
+        ["wrapper", "await self._decide_permission(tool_call, options, binding=resolved)", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._decide_permission"]
       ],
       "AcpPermissionBroker.on_update": [
         ["awaitable", "await translator.on_update(seq, notification)", "unresolved"]
@@ -2444,6 +2450,18 @@
       ],
       "AcpUpdateTranslator.put": [
         ["wrapper", "await self.on_update(seq, notification)", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpUpdateTranslator.on_update"]
+      ],
+      "BoundAcpBroker.cancel_pending_waits": [
+        ["awaitable", "await self._broker.cancel_pending_waits(binding=self._binding)", "unresolved"]
+      ],
+      "BoundAcpBroker.on_ext_method": [
+        ["awaitable", "await self._broker.on_ext_method(method, params, binding=self._binding)", "unresolved"]
+      ],
+      "BoundAcpBroker.on_permission_request": [
+        ["awaitable", "await self._broker.on_permission_request(tool_call, options, binding=self._binding)", "unresolved"]
+      ],
+      "BoundAcpBroker.on_update": [
+        ["awaitable", "await translator.on_update(seq, notification)", "unresolved"]
       ],
       "_structured_tool_content": [
         ["thread_pool", "await asyncio.to_thread(_compressed_tool_image, data)", "unresolved"]
@@ -2584,7 +2602,8 @@
         ["awaitable", "await self._attempts.run(list(request.messages), run_kwargs, stream=self._stream(), service_side=self._service_side())", "unresolved"],
         ["awaitable", "await self._observer.succeeded(response)", "unresolved"],
         ["awaitable", "await self._observer.failed(exc)", "unresolved"],
-        ["awaitable", "await self._observer.finished()", "unresolved"]
+        ["awaitable", "await self._observer.finished()", "unresolved"],
+        ["awaitable", "await active.commit_tasks.drain()", "unresolved"]
       ],
       "KernelConversation.steer": [
         ["awaitable", "await before_abort()", "unresolved"],
@@ -2604,6 +2623,9 @@
         ["awaitable", "await binding.drained", "unresolved"],
         ["awaitable", "await super()._close()", "unresolved"]
       ],
+      "Conversation.aclose": [
+        ["awaitable", "await super().aclose()", "unresolved"]
+      ],
       "OperationLifetime._drain": [
         ["sync_primitive", "await self._done.wait()", "unresolved"],
         ["wrapper", "await finish_close(self._close_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
@@ -2618,6 +2640,9 @@
         ["gather", "await asyncio.gather(*(drained.wait() for _task, drained in opening))", "unresolved"],
         ["awaitable", "await conversation.aclose()", "unresolved"],
         ["awaitable", "await super()._close()", "unresolved"]
+      ],
+      "PreparedAgent.aclose": [
+        ["awaitable", "await super().aclose()", "unresolved"]
       ],
       "PreparedAgent.open": [
         ["awaitable", "await factory(conversation)", "unresolved"],
@@ -3977,6 +4002,8 @@
         ["awaitable", "await self._bus.publish(Warning(session_id=self._session_id, code='approval_reuse_save_failed', message=_REMEMBER_FAILED.fallback, display_message=_REMEMBER_FAILED.bind()))", "unresolved"]
       ],
       "ApprovalMiddleware.close": [
+        ["awaitable", "await self._pass_binding.commit_tasks.drain()", "unresolved"],
+        ["awaitable", "await self._fallback_commit_tasks.drain()", "unresolved"],
         ["awaitable", "await self._approval_arbiter.close()", "unresolved"]
       ],
       "ApprovalMiddleware.process": [
@@ -3987,20 +4014,19 @@
         ["awaitable", "await call_next()", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(binding.prepare, context, reusable=not sensitive)", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
-        ["async_context", "async with OneShotCorrelation(self._bus, ApprovalResponse, request_id=request_id)", "unresolved"],
+        ["async_context", "async with correlation", "unresolved"],
         ["wrapper", "await self._ensure_auto_fulfill_block_subscription()", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._ensure_auto_fulfill_block_subscription"],
         ["awaitable", "await self._bus.publish(ApprovalRequest(request_id=request_id, call_id=call_id, tool_name=tool_name, tool_kind=tool_kind, args=parsed_args, session_id=self._session_id, caller_name=self._caller_name, user_message=self._user_message, workspace_roots=list(self._workspace_roots), workspace_cwd=self._workspace_cwd or '', judging=judging, may_fail_unasked=writer is not None, reuse_offer=reuse.candidate.offer() if reuse is not None and reuse.candidate else None))", "unresolved"],
         ["awaitable", "await approval_trace.requested(tool_name=tool_name, approval_mode=self._approval_mode.value, approval_level=_approval_level(policy=policy_requires_approval, dev_sub_agent_review=dev_sub_agent_review, sensitive=sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write))", "unresolved"],
-        ["wrapper", "await await_approval_with_hooks(future=future, judge_task=judge_task, manager=self._hook_manager, session_id=self._session_id, profile_name=self._profile_name, workspace_cwd=self._workspace_cwd or '', caller_name=self._caller_name, request_id=request_id, tool_name=tool_name, tool_kind=tool_kind, call_id=call_id, args=parsed_args, target_operation_id=approval_trace.request_id if approval_trace is not None else None, origin=publisher.origin if publisher is not None else None)", "unresolved", "chrys.service.agent_middleware.control.approval_hooks.await_approval_with_hooks"],
+        ["wrapper", "await await_approval_with_hooks(future=future, judge_task=judge_task, manager=self._hook_manager, session_id=self._session_id, profile_name=self._profile_name, workspace_cwd=self._workspace_cwd or '', caller_name=self._caller_name, request_id=request_id, tool_name=tool_name, tool_kind=tool_kind, call_id=call_id, args=parsed_args, target_operation_id=approval_trace.request_id if approval_trace is not None else None, origin=publisher.origin if publisher is not None else None, attempt=attempt)", "unresolved", "chrys.service.agent_middleware.control.approval_hooks.await_approval_with_hooks"],
         ["future", "await judge_task", "unresolved"],
         ["wrapper", "await run_abandonable('icode-write-check', contextvars.copy_context().run, writer.failure_without_writing, context.function, parsed_args)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
-        ["awaitable", "await approval_trace.resolved(approved=approved, decider=ApprovalDecider.USER if correlation.resolved_by_event else ApprovalDecider.JUDGE, reason_code='user_reason' if reason else '', arguments_modified=bool(modified_args), judge_audit=judge_audit)", "unresolved"],
-        ["wrapper", "await self._publish_abandoned(request_id, ended_by=exc)", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._publish_abandoned"],
         ["wrapper", "await apply_before_tool_hooks(manager=self._hook_manager, context=context, session_id=self._session_id, profile_name=self._profile_name, tool_name=tool_name, kind=tool_kind, call_id=call_id, args=context.arguments, workspace_cwd=self._workspace_cwd or '', target_operation_id=tool_operation_id(context.metadata), origin=publisher.origin if publisher is not None else None, extension_hooks=self._extension_hooks)", "unresolved", "chrys.service.agent_middleware.events.hook_dispatch.apply_before_tool_hooks"],
         ["awaitable", "await publisher.publish(InvocationToolCallArgsUpdated(origin=publisher.origin, agent_name=self._caller_name, tool_name=tool_name, tool_kind=tool_kind, call_id=call_id, args=final_args, session_id=self._session_id))", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(binding.targets, context)", "unresolved"],
-        ["wrapper", "await self._remember(binding, reuse.candidate, remember_choice)", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._remember"],
-        ["awaitable", "await call_next()", "unresolved"]
+        ["shield", "await asyncio.shield(write_task)", "unresolved"],
+        ["awaitable", "await call_next()", "unresolved"],
+        ["wrapper", "await self._publish_abandoned(request_id, ended_by=ended_by if ended_by is not None else asyncio.CancelledError())", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._publish_abandoned"]
       ]
     },
     "chrys.service.agent_middleware.control.approval_hooks": {
@@ -4018,14 +4044,14 @@
       ],
       "AskUserMiddleware.process": [
         ["awaitable", "await call_next()", "unresolved"],
-        ["async_context", "async with OneShotCorrelation(self._bus, AskUserResponse, request_id=request_id)", "unresolved"],
+        ["async_context", "async with correlation", "unresolved"],
         ["awaitable", "await self._bus.publish(QuestionToUser(request_id=request_id, questions=questions, session_id=self._session_id, call_id=get_call_id(context), caller_name=self._caller_name))", "unresolved"],
         ["wrapper", "await self._withdraw(request_id)", "unresolved", "chrys.service.agent_middleware.control.ask_user.AskUserMiddleware._withdraw"],
         ["awaitable", "await wait.started()", "unresolved"],
         ["awaitable", "await (future if timeout is None else asyncio.wait_for(future, timeout=timeout))", "unresolved"],
         ["timeout", "asyncio.wait_for(future, timeout=timeout)", "unresolved"],
         ["awaitable", "await wait.finished()", "unresolved"],
-        ["awaitable", "await wait.finished(outcome=WaitOutcome.TIMED_OUT)", "unresolved"],
+        ["awaitable", "await wait.finished(outcome=WaitOutcome.CANCELLED if expired_before_finish else WaitOutcome.TIMED_OUT)", "unresolved"],
         ["wrapper", "await self._withdraw(request_id)", "unresolved", "chrys.service.agent_middleware.control.ask_user.AskUserMiddleware._withdraw"],
         ["wrapper", "await self._withdraw(request_id)", "unresolved", "chrys.service.agent_middleware.control.ask_user.AskUserMiddleware._withdraw"]
       ]

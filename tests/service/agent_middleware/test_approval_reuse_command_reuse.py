@@ -162,7 +162,7 @@ async def test_judge_review_preserves_explicit_human_remember_choice(runtime, mo
         await middleware.process(context, called)
         called.assert_awaited_once()
         judge.evaluate.assert_awaited_once()
-        trace.resolved.assert_awaited_once_with(
+        trace.resolved_soon.assert_called_once_with(
             approved=True,
             decider=ApprovalDecider.USER if human_remembers else ApprovalDecider.JUDGE,
             reason_code="",

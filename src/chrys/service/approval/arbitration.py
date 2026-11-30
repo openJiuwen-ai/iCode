@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from chrys.foundation.events.bus import EventBus
     from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
+    from chrys.service.approval.lifecycle import ApprovalAttempt
 
 
 _log = logging.getLogger(__name__)
@@ -55,13 +56,14 @@ class ApprovalDecisionArbiter:
         approved_value: Any,
         log_dir: Path | None,
         on_verdict: Callable[[JudgeVerdict], None] | None = None,
+        attempt: ApprovalAttempt | None = None,
     ) -> None:
-        """Publish a verdict and fulfil only while no user decision has won."""
+        """Publish a verdict and fulfil only while the attempt is valid and undecided."""
         from chrys.service.approval.judge import FormalEvaluationCancelled, JudgeVerdict
 
-        # A response can win between task creation and its first instruction.
-        # Do not spend a model call or emit a stale review in that case.
-        if decision_future.done():
+        # A response or invalidation can land between task creation and its first
+        # instruction. Do not spend a model call or emit a stale review.
+        if decision_future.done() or (attempt is not None and not attempt.can_judge()):
             return
         try:
             verdict = await judge.evaluate(
@@ -84,11 +86,12 @@ class ApprovalDecisionArbiter:
         except Exception as exc:
             verdict = JudgeVerdict(approved=False, reason=f"Judge evaluation failed: {exc}")
 
-        # Middleware cancels the task when a human responds.  This additional
-        # guard covers a response that wins while a provider cancellation is
-        # being delivered, so no late Judge verdict reaches the UI.
+        # Owner-only audit always records the completed verdict, even if a human
+        # response, cancellation, or execution invalidation won while the provider ran.
         _record_verdict(verdict, on_verdict)
         if decision_future.done():
+            return
+        if attempt is not None and not attempt.try_start_review_publish():
             return
         await self._bus.publish(
             ApprovalReviewed(
@@ -103,7 +106,12 @@ class ApprovalDecisionArbiter:
         if verdict.approved:
             blocked = request_id in self._blocked
             self._blocked.discard(request_id)
-            if not blocked and not decision_future.done():
+            if blocked or decision_future.done():
+                return
+            if attempt is not None:
+                if attempt.try_accept_decision(approved_value, by_user=False) and not decision_future.done():
+                    decision_future.set_result(approved_value)
+            else:
                 decision_future.set_result(approved_value)
 
     async def _on_blocked(self, event: ApprovalAutoFulfillBlocked) -> None:

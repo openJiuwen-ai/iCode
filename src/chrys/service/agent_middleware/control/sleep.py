@@ -19,6 +19,7 @@ from chrys.foundation.events.types import SleepSkip, UserInterrupt
 from chrys.foundation.tool_kinds import KIND_SLEEP, get_tool_kind
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import _SLEEP_INTERRUPTED_KEY, _SLEEP_SKIPPED_KEY
+from chrys.service.agent_middleware.control.hook_commit import commit_tool_execution
 from chrys.service.agent_middleware.events.hook_dispatch import get_call_id
 from chrys.service.tools.background import current_scope
 from chrys.service.tools.builtins.sleep import format_sleep_seconds, parse_sleep_seconds
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.models.execution_validity import ExecutionValidity
     from chrys.kernel.middleware import FunctionInvocationContext
     from chrys.service.tools.background import BackgroundTasks
 
@@ -55,6 +57,11 @@ class SleepMiddleware(FunctionMiddleware):
         self._tasks = background_tasks
         self._user_message_waiting = user_message_waiting
         self._active: dict[str, asyncio.Future[str]] = {}
+        self._validity: ExecutionValidity | None = None
+
+    def bind_validity(self, validity: ExecutionValidity | None) -> None:
+        """Bind the active pass's fixed execution validity; cleared when the pass ends."""
+        self._validity = validity
 
     @property
     def active_call_ids(self) -> tuple[str, ...]:
@@ -77,6 +84,12 @@ class SleepMiddleware(FunctionMiddleware):
     ) -> None:
         if get_tool_kind(context.function) != KIND_SLEEP:
             await call_next()
+            return
+
+        # Sleep short-circuits before HookCommitMiddleware, so commit the
+        # checked hook arguments, execution validity, and any pending approval
+        # right here before starting or returning (including 0-second sleeps).
+        if commit_tool_execution(context, validity=self._validity, require_hook_operation=False) is not None:
             return
 
         args = context.arguments if isinstance(context.arguments, dict) else {}

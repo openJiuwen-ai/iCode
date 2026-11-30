@@ -42,6 +42,9 @@ if TYPE_CHECKING:
 
 
 class _PassThrough(FunctionMiddleware):
+    def bind_validity(self, _validity: Any) -> None:
+        pass
+
     async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
         await call_next()
 
@@ -51,6 +54,9 @@ class _ShortCircuit(FunctionMiddleware):
 
     def __init__(self) -> None:
         self.calls = 0
+
+    def bind_validity(self, _validity: Any) -> None:
+        pass
 
     async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
         self.calls += 1

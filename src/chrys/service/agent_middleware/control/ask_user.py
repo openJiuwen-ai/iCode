@@ -28,6 +28,7 @@ from chrys.foundation.trajectory.event_types import WaitCategory
 from chrys.foundation.util.once_close import finish_close
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import _SHORT_ID_LEN
+from chrys.service.agent_middleware.control.hook_commit import commit_tool_execution
 from chrys.service.agent_middleware.events.hook_dispatch import get_call_id
 from chrys.service.approval.correlation import OneShotCorrelation
 from chrys.service.tools.result_metadata import tool_error
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.models.execution_validity import ExecutionValidity
     from chrys.kernel.middleware import FunctionInvocationContext
 
 
@@ -142,6 +144,11 @@ class AskUserMiddleware(FunctionMiddleware):
         self._session_id = session_id
         self._caller_name = caller_name
         self._timeout_seconds = timeout_seconds
+        self._validity: ExecutionValidity | None = None
+
+    def bind_validity(self, validity: ExecutionValidity | None) -> None:
+        """Bind the active pass's fixed execution validity; cleared when the pass ends."""
+        self._validity = validity
 
     async def process(
         self,
@@ -152,20 +159,41 @@ class AskUserMiddleware(FunctionMiddleware):
             await call_next()
             return
 
+        validity = self._validity
+        if validity is not None:
+            validity.require_valid()
+
         args = context.arguments if isinstance(context.arguments, dict) else {}
         questions = parse_ask_user_questions(args)
         if error := _validate_questions(questions):
             context.result = error
             return
 
+        # AskUser short-circuits before HookCommitMiddleware: synchronously
+        # verify validity and commit hook-checked arguments before opening the
+        # host interaction.
+        if commit_tool_execution(context, validity=validity, require_hook_operation=False) is not None:
+            return
+
         request_id = uuid4().hex[:_SHORT_ID_LEN]
+        correlation: OneShotCorrelation[AskUserResponse] | None = None
+
+        def _accept_response(_event: AskUserResponse) -> bool:
+            if validity is not None and not validity.is_valid:
+                if correlation is not None and not correlation.future.done():
+                    correlation.future.cancel()
+                return False
+            return True
 
         # Subscribe before publishing. Publishing awaits frontend handlers and
         # can be cancelled before the response wait starts, so the subscription
         # is owned across that whole interval.
-        async with OneShotCorrelation(self._bus, AskUserResponse, request_id=request_id) as correlation:
+        correlation = OneShotCorrelation(self._bus, AskUserResponse, request_id=request_id, accept=_accept_response)
+        async with correlation:
             future = correlation.future
             try:
+                if validity is not None:
+                    validity.require_valid()
                 await self._bus.publish(
                     QuestionToUser(
                         request_id=request_id,
@@ -185,12 +213,22 @@ class AskUserMiddleware(FunctionMiddleware):
             timeout = self._timeout_seconds
             wait = WaitTrace.open(WaitCategory.USER_INPUT, target_operation_id=tool_operation_id(context.metadata))
             try:
+                if validity is not None:
+                    validity.require_valid()
                 # Inside the block that closes the wait and drops the subscription:
                 # the start marker awaits its write ack, and an interrupt landing
                 # there is exactly the case the cancellation branch below exists for.
                 if wait is not None:
                     await wait.started()
+                if validity is not None:
+                    validity.require_valid()
                 response = await (future if timeout is None else asyncio.wait_for(future, timeout=timeout))
+                if validity is not None:
+                    validity.require_valid()
+                if wait is not None:
+                    await wait.finished()
+                if validity is not None:
+                    validity.require_valid()
                 if response.cancelled:
                     context.result = tool_error(
                         "ask_user_no_response",
@@ -200,16 +238,19 @@ class AskUserMiddleware(FunctionMiddleware):
                 else:
                     answers = _answers_from_response(response, question_count=len(questions))
                     context.result = format_ask_user_result(questions, answers)
-                if wait is not None:
-                    await wait.finished()
             except TimeoutError:
+                expired_before_finish = validity is not None and not validity.is_valid
                 try:
                     if wait is not None:
-                        await wait.finished(outcome=WaitOutcome.TIMED_OUT)
+                        await wait.finished(
+                            outcome=WaitOutcome.CANCELLED if expired_before_finish else WaitOutcome.TIMED_OUT
+                        )
                 finally:
                     # The finish marker awaits its write ack: a cancel landing
                     # there skips the handler below, so withdraw here.
                     await self._withdraw(request_id)
+                if validity is not None:
+                    validity.require_valid()
                 context.result = tool_error(
                     "ask_user_timeout",
                     f"user did not respond within {_format_timeout(timeout or 0)}.",

@@ -209,27 +209,24 @@ async def test_an_answered_request_is_never_retracted(answer: str) -> None:
     assert recorder.of(ApprovalCancelled) == []
 
 
-class _InterruptedResolutionSink(FakeSink):
-    """A sink whose resolution marker is interrupted, as an Esc on its write ack would be."""
-
-    async def emit(self, draft, *, payload_factory=None):  # type: ignore[no-untyped-def]
-        if draft.event_type == EventType.APPROVAL_RESOLVED:
-            raise asyncio.CancelledError
-        return await super().emit(draft, payload_factory=payload_factory)
-
-
 async def test_an_interrupt_after_the_answer_does_not_retract() -> None:
     """The frontend already closed an answered request; a retraction would contradict it."""
+    from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
+
     bus = EventBus()
     recorder = await _Recorder.attach(bus)
+    latch = ExecutionValidityLatch()
 
-    async def _answer(event: ApprovalRequest) -> None:
+    async def _answer_then_expire(event: ApprovalRequest) -> None:
         await bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+        # Execution invalidates after the user answered, before the tool launches.
+        latch.invalidate("steer")
 
-    await bus.subscribe(ApprovalRequest, _answer)
+    await bus.subscribe(ApprovalRequest, _answer_then_expire)
     mw = _middleware(bus)
+    mw.bind_pass(PassExecutionBinding(validity=latch.validity))
     try:
-        with trajectory_scope(make_context(_InterruptedResolutionSink())), pytest.raises(asyncio.CancelledError):
+        with trajectory_scope(make_context(FakeSink())), pytest.raises(asyncio.CancelledError):
             await mw.process(_write_call(), _tool_must_not_run)
     finally:
         await mw.close()

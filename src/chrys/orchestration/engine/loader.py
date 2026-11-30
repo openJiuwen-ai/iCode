@@ -1072,6 +1072,9 @@ class AgentLoader:
                     exc.display_hint = profiles.changes_hint()
                 await self.discard_candidate(completed)
             raise
+        if replaced.loaded is not None:
+            replaced.loaded.prepared.invalidate_conversations("rebuild")
+        completed.loaded.conversation.attach_parent_validity(self._session.execution_validity)
         if not profiles_before_install and profiles is not None and launch_agent is not None:
             self._install_candidate_profiles(profiles, launch_agent)
         return replaced
@@ -1110,6 +1113,8 @@ class AgentLoader:
 
     async def release(self, replaced: ReplacedBuild) -> None:
         old_prepared = replaced.loaded.prepared if replaced.loaded is not None else None
+        if old_prepared is not None:
+            old_prepared.invalidate_conversations("rebuild")
         old_coordinator = replaced.coordinator
         cancelled: asyncio.CancelledError | None = None
         if old_coordinator is not None:

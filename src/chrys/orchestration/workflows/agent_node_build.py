@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import Warning
+from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.retry import TRANSIENT_RETRY_BACKOFF_SECONDS, StreamStall
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_SHELL, get_tool_kind
@@ -94,6 +95,7 @@ if TYPE_CHECKING:
     from chrys.orchestration.session_usage import SessionUsagePublisher
     from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
     from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
+    from chrys.service.agent_middleware.control.ask_user import AskUserMiddleware
     from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
     from chrys.service.approval.judge import ApprovalJudge
     from chrys.service.approval.policy import ApprovalMode
@@ -140,6 +142,8 @@ class AgentNodeResources:
     """Resolves the sub-agent profiles a node's agent references; none registers no sub-agent tools."""
     model_registry: ModelProfileRegistry | None
     """Resolves a sub-agent's own model binding; the node's model is the fallback."""
+    parent_validity: ExecutionValidity | None = None
+    """Optional session-level validity inherited by the workflow run."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +183,9 @@ class KernelNodeParts:
     keep with that request's landed response: a resumed pass would send that request again."""
     reminder: SystemReminderMiddleware
     """The node's reminders; each attempt asks its extension contexts through it before its pass starts."""
+    ask_user: AskUserMiddleware | None = None
+    sleep: SleepMiddleware | None = None
+    hook_commit: HookCommitMiddleware | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,18 +450,18 @@ async def _build_kernel_node(
         extension_hooks=extensions.tool_hooks,
     )
     middleware: list[Any] = [sub_event_mw]
+    ask_user: AskUserMiddleware | None = None
     if res.allow_user_interaction:
-        middleware.append(
-            create_ask_user(
-                conversation,
-                AskUserInputs(
-                    event_bus=res.bus,
-                    session_id=session_id,
-                    caller_name=display_name,
-                    timeout_seconds=res.settings.ask_user_timeout_seconds,
-                ),
-            )
+        ask_user = create_ask_user(
+            conversation,
+            AskUserInputs(
+                event_bus=res.bus,
+                session_id=session_id,
+                caller_name=display_name,
+                timeout_seconds=res.settings.ask_user_timeout_seconds,
+            ),
         )
+        middleware.append(ask_user)
     approval = await create_approval(
         conversation,
         ApprovalInputs(
@@ -479,9 +486,11 @@ async def _build_kernel_node(
     )
     approval.bind_publisher(callbacks.emitter())
     middleware.append(approval)
-    middleware.append(SleepMiddleware(res.bus, session_id=session_id, background_tasks=res.background_tasks))
+    sleep = SleepMiddleware(res.bus, session_id=session_id, background_tasks=res.background_tasks)
+    middleware.append(sleep)
     # Innermost function middleware: runs the version the event middleware's hooks checked, or nothing.
-    middleware.append(HookCommitMiddleware())
+    hook_commit = HookCommitMiddleware()
+    middleware.append(hook_commit)
     # Innermost last: validation judges each landed response; usage, under it, counts every one first.
     validation = create_validation(conversation)
     middleware.append(validation)
@@ -612,6 +621,9 @@ async def _build_kernel_node(
         sub_agent_tools,
         lambda kept: validation.hosted_commits_in_flight_unkept(kept, loop_recorder.landed_response),
         runtime.reminder,
+        ask_user=ask_user,
+        sleep=sleep,
+        hook_commit=hook_commit,
     )
 
 
@@ -700,6 +712,7 @@ def build_acp_node(
     res: AgentNodeResources,
     archive: AgentNodeArchive,
     callbacks: AgentNodeCallbacks,
+    parent_validity: ExecutionValidity | None = None,
 ) -> AcpNodeParts:
     session_id = res.session_id
     display_name = binding.agent.display_name or binding.agent.name
@@ -713,6 +726,7 @@ def build_acp_node(
     roots = [environment.cwd, *(directory.path for directory in environment.working_dirs)]
     turn_context = TurnContextHolder()
     turn_context.replace([res.approval_anchor])
+    effective_validity = parent_validity if parent_validity is not None else conversation.validity
     broker = AcpPermissionBroker(
         event_bus=res.bus,
         session_id=session_id,
@@ -724,6 +738,7 @@ def build_acp_node(
         approval_judge=res.approval_judge_for(binding.model),
         ask_user_timeout_seconds=res.settings.ask_user_timeout_seconds,
         allow_user_interaction=res.allow_user_interaction,
+        validity=effective_validity or ALWAYS_VALID,
     )
     stderr_path = archive.stderr_path
     backend = AcpConversation(
@@ -742,6 +757,7 @@ def build_acp_node(
         translator_callback=callbacks.adopt_translator,
         counters=callbacks.acp_counters,
         backoff_schedule=RETRY_BACKOFF_SCHEDULE,
+        parent_validity=effective_validity,
     )
     conversation.own(backend.aclose)
     return AcpNodeParts(backend)
