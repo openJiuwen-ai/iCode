@@ -307,6 +307,8 @@ class BtwInputRow(Vertical):
         self._refresh_button()
 
     def set_queued(self, queued: bool) -> None:
+        if self._queued == queued:
+            return
         self._queued = queued
         note = self.query_one("#btw-queued", Static)
         note.update(render_text(widget_localizer(self), _QUEUED.bind()) if queued else "")
@@ -319,7 +321,9 @@ class BtwInputRow(Vertical):
     def refresh_localization(self) -> None:
         self.query_one(BtwFollowUpInput).placeholder = render_str(widget_localizer(self), _FOLLOW_UP_PLACEHOLDER.bind())
         self._refresh_button()
-        self.set_queued(self._queued)
+        if self._queued:
+            # Repaint the queued note in the new locale; the idempotent setter would skip it.
+            self.query_one("#btw-queued", Static).update(render_text(widget_localizer(self), _QUEUED.bind()))
 
 
 async def _await_update(task: asyncio.Task[None]) -> None:
@@ -661,6 +665,9 @@ class BtwPanel(Vertical):
         self.query_one(BtwInputRow).set_queued(queued)
 
     def set_composer_enabled(self, enabled: bool) -> None:
+        """Workflow mode and agent rebuilds refuse follow-ups; the composer says so visually."""
+        if not composed_live(self) or not self.children:
+            return
         self.query_one(BtwInputRow).set_enabled(enabled)
 
     def composer_has_draft(self) -> bool:

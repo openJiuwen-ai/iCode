@@ -2886,6 +2886,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             input_bar.unlock_and_keep()
         # Loading hides the trajectory key; nothing else refreshes the footer when it ends.
         self._sync_main_bindings()
+        self._sync_btw_composer()
 
     def _set_has_messages(self, has: bool) -> None:
         if MainScreen._reactive_state_ready(self):
@@ -3507,6 +3508,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # The approval badge is the same in both app modes: one mode is chosen per launch.
         self.query_one(AppHeader).set_workflow_mode(self._workflow.workflow_mode)
         self._sync_main_bindings()
+        self._sync_btw_composer()
+
+    def _sync_btw_composer(self) -> None:
+        """The card's composer follows the chat's usability: no follow-ups in workflow mode
+        or while the agent is rebuilding (their submits are refused; this says so visually)."""
+        self._btw.panel.set_composer_enabled(not self._workflow.workflow_mode and not self._state.run.agent_loading)
 
     async def _on_execution_changed(self, _event: ExecutionChanged) -> None:
         if not composed_live(self):

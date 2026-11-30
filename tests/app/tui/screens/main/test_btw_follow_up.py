@@ -186,15 +186,18 @@ async def test_the_round_that_starts_unannounced_takes_over_the_card(tmp_path: A
         await controller.on_delta(
             InvocationContentDelta(origin=origin, agent_name="", segment_id="s1", channel="answer", text="part")
         )
-        await _settle(app, pilot)
+        await wait_for(
+            lambda: (
+                [message.text for message in panel.query("BtwQuestion") if not message._pruning]
+                == ["First?", "Queued question?"]
+            ),
+            pilot=pilot,
+            description="the queued round's question appends to the thread",
+        )
 
         assert panel.request_id == "q2"
         assert controller._pending_id == ""
         assert not _queued_note(panel).display
-        assert [message.text for message in panel.query("BtwQuestion") if not message._pruning] == [
-            "First?",
-            "Queued question?",
-        ]
 
 
 async def test_drafts_stay_with_their_own_thread(tmp_path: Any) -> None:
