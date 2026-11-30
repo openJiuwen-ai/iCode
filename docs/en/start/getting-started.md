@@ -2,7 +2,7 @@
 
 This tutorial shows how to install iCode, configure a model, and use agents to complete a development task in a project.
 
-Enter `/workspace new <name>` to create a workspace for related folders and conversations. The bottom status bar shows the current workspace, and the sidebar **Workspace** page groups conversations by workspace.
+Enter `/workspace new <name>` to create a workspace for related folders and conversations. The bottom status bar shows the current workspace, and the sidebar **Workspace** page groups conversations by workspace. Its conversation list refreshes when you reopen the sidebar or return from a workflow.
 
 ## 1. Install iCode
 
@@ -198,6 +198,10 @@ You can ask the agent about iCode in the input field, for example:
 The agent looks up the answer in the user guide that comes with your installed version and tells you which pages it used. If a feature described in the guide is not turned on for the current agent, the answer says so. If the agent cannot read files, it tells you that it could not check the guide.
 
 To read the guide yourself, type `/help` or press **F8**.
+
+### Run commands in the built-in terminal
+
+Type `!` in an empty message box to open the terminal in the current working directory. Commands you type there run directly in your shell. Outside full-screen programs such as vim, press **Escape** twice to return to chat while the shell keeps running. Exit a full-screen program first to use this shortcut, or run `exit` at the shell prompt to end the shell.
 
 ### Write multi-line messages
 

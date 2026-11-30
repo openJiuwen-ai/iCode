@@ -20,6 +20,7 @@ from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.app.tui.widgets.diff_view.inline import InlineUnifiedDiffLines
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.foundation.tool_kinds import KIND_ASK_USER, KIND_FILESYSTEM_WRITE
+from tests.app.tui.widgets.chat.replay_fixtures import _wait_native_drain
 from tests.support.tui_helpers import ChatPanelApp, chat_content_children
 from tests.support.waiting import wait_for
 
@@ -656,6 +657,7 @@ async def test_removing_a_mounted_archive_root_drains_cold_history_without_paint
             panel.scroll_to_turn("oldest-turn")
         finally:
             release.set()
+        await _wait_native_drain(panel, pilot)
         await wait_for(
             lambda: panel._history_viewport is None and oldest.region.overlaps(panel.content_region),
             pilot=pilot,
