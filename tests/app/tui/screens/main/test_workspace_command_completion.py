@@ -18,7 +18,7 @@ from chrys.app.tui.screens.workspaces.picker import WorkspacesScreen
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.chrome.status_bar import StatusBar
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
-from chrys.foundation.events.types import WorkspaceChange
+from chrys.foundation.events.types import WorkspaceChange, WorkspaceChangeFinished
 from tests.support.event_capture import capture_events
 from tests.support.rollback_spec import drain
 from tests.support.tui_helpers import click_when_settled
@@ -526,13 +526,17 @@ async def test_workspace_remove_folder_completion_removes_only_the_reference_fol
     suggestions = main.query_one(SuggestionList)
     await wait_for(lambda: suggestions.is_visible and suggestions.mode == "subcommands", pilot=pilot)
     assert suggestions.render().plain.splitlines() == [reference.path]
+    finished = await capture_events(engine.event_bus, WorkspaceChangeFinished)
     await pilot.press("enter")
     if not exact:
         assert composer.value == command + reference.path
         assert registry.snapshot().workspace(current.id) == current
         await pilot.press("enter")
     assert composer.value == ""
-    await wait_for(lambda: not engine.workspace.working_dirs, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT)
+    await wait_for(lambda: bool(finished), pilot=pilot, timeout=ENGINE_TURN_TIMEOUT)
+    (change,) = finished
+    assert change.error is None
+    assert not engine.workspace.working_dirs
     saved = registry.snapshot().workspace(current.id)
     assert saved is not None and saved.working_dirs == []
     assert saved.primary_cwd == current.primary_cwd
