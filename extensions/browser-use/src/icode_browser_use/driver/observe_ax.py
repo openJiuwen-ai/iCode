@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from ..protocol import BrowserError
@@ -168,32 +169,98 @@ def _compute_regions(by_id: dict[str, dict[str, Any]]) -> tuple[dict[str, str], 
     return regions, parent_of
 
 
-def _option_parent_public(
-    node_id: str,
+@dataclass(frozen=True)
+class AxRedaction:
+    """Single-source AX subtree redaction policy computed once per snapshot (fail-closed, unbounded depth)."""
+
+    redacted_roots: frozenset[str]
+    unverified_roots: frozenset[str]
+    redacted_subtrees: frozenset[str]
+    control_subtrees: frozenset[str]
+    public_option_ids: frozenset[str]
+
+
+def _classify_ax_subtrees(
     by_id: dict[str, dict[str, Any]],
     parent_of: dict[str, str],
     *,
     snapshot_ok: bool,
     tags: dict[int, str],
     password_ids: set[int],
-) -> bool:
-    """Allow rendering an AX ``option`` only when its owning select/combobox/listbox is verified non-sensitive."""
-    if not snapshot_ok:
-        return False
-    cur = parent_of.get(node_id)
-    for _ in range(16):
-        if not cur:
-            return False
-        if (pnode := by_id.get(cur)) is not None:
-            pbid = pnode.get("backendDOMNodeId")
-            if (
-                isinstance(pbid, int)
-                and pbid > 0
-                and (_ax_str(pnode.get("role")).lower() in {"combobox", "listbox"} or tags.get(pbid) == "select")
-            ):
-                return pbid in tags and pbid not in password_ids
-        cur = parent_of.get(cur)
-    return False
+) -> AxRedaction:
+    """Propagate sensitivity, control boundaries, and verified-public select ownership in one top-down AX pass."""
+    redacted_roots: set[str] = set()
+    unverified_roots: set[str] = set()
+    redacted_subtrees: set[str] = set()
+    control_subtrees: set[str] = set()
+    public_option_ids: set[str] = set()
+    visited: set[str] = set()
+
+    roots = [nid for nid in by_id if nid not in parent_of]
+    # Also seed any disconnected cycle nodes so every node in by_id is visited exactly once.
+    stack: list[tuple[str, bool, bool, bool]] = [(nid, False, False, False) for nid in reversed(roots)]
+
+    def _drain() -> None:
+        while stack:
+            nid, in_redacted, in_control, owner_select_public = stack.pop()
+            if nid in visited:
+                continue
+            visited.add(nid)
+            node = by_id.get(nid)
+            if node is None:
+                continue
+            role = _ax_str(node.get("role")).lower()
+            raw_bid = node.get("backendDOMNodeId")
+            bid = raw_bid if isinstance(raw_bid, int) and raw_bid > 0 else None
+            tag = tags.get(bid, "") if bid is not None else ""
+            verified_public = bool(snapshot_ok and bid is not None and bid in tags and bid not in password_ids)
+
+            is_redacted_root = bool(bid is not None and bid in password_ids)
+            is_unverified_root = bool(not is_redacted_root and role in _SENSITIVE_VALUE_ROLES and not verified_public)
+            is_control = bool(
+                is_redacted_root
+                or is_unverified_root
+                or role in _SENSITIVE_VALUE_ROLES
+                or role == "option"
+                or tag in {"input", "textarea", "select"}
+            )
+            node_redacted = in_redacted or is_redacted_root or is_unverified_root
+            node_control = in_control or is_control
+
+            if is_redacted_root:
+                redacted_roots.add(nid)
+            elif is_unverified_root:
+                unverified_roots.add(nid)
+            if node_redacted:
+                redacted_subtrees.add(nid)
+            if node_control:
+                control_subtrees.add(nid)
+            if role == "option" and owner_select_public and not node_redacted:
+                public_option_ids.add(nid)
+
+            if role in {"combobox", "listbox"} or tag == "select":
+                child_select_public = (not node_redacted) and verified_public
+            else:
+                child_select_public = owner_select_public and not node_redacted
+
+            for child_id in reversed(node.get("childIds") or ()):
+                cid = str(child_id)
+                if cid not in visited:
+                    stack.append((cid, node_redacted, node_control, child_select_public))
+
+    _drain()
+    for nid in by_id:
+        if nid not in visited:
+            stack.append((nid, False, False, False))
+            _drain()
+
+    return AxRedaction(
+        redacted_roots=frozenset(redacted_roots),
+        unverified_roots=frozenset(unverified_roots),
+        redacted_subtrees=frozenset(redacted_subtrees),
+        control_subtrees=frozenset(control_subtrees),
+        public_option_ids=frozenset(public_option_ids),
+    )
 
 
 def _ax_descendants(by_id: dict[str, dict[str, Any]], node: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -209,26 +276,23 @@ def _status_text(
     by_id: dict[str, dict[str, Any]],
     node: dict[str, Any],
     *,
-    tags: dict[int, str] | None = None,
-    password_ids: set[int] | None = None,
+    skip_ids: frozenset[str] = frozenset(),
 ) -> str:
-    """Collect status/alert summary text without descending into editable or sensitive form controls."""
+    """Collect status/alert summary text while skipping all control subtrees flagged by ``_classify_ax_subtrees``."""
     parts: list[str] = []
     length = 0
     seen = 0
     pending = list(reversed(node.get("childIds") or ()))
     while pending and seen < 48:
-        child = by_id.get(str(pending.pop()))
+        cid = str(pending.pop())
+        if cid in skip_ids:
+            continue
+        child = by_id.get(cid)
         if child is None:
             continue
         seen += 1
         role = _ax_str(child.get("role")).lower()
-        bid = child.get("backendDOMNodeId")
         if role in _SENSITIVE_VALUE_ROLES or role == "option":
-            continue
-        if isinstance(bid, int) and (
-            (password_ids and bid in password_ids) or (tags and tags.get(bid) in {"input", "textarea", "select"})
-        ):
             continue
         if not child.get("ignored") and role == "statictext" and (text := _ax_str(child.get("name")).strip()):
             parts.append(text[: 120 - length])

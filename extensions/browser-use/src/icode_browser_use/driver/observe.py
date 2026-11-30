@@ -28,15 +28,15 @@ from ..protocol import (
 from .observe_ax import (
     _HTML_PICKERS,
     _INTERACTIVE_ROLES,
-    _SENSITIVE_VALUE_ROLES,
+    AxRedaction,
     RefTable,
     _ax_descendants,
     _ax_states,
     _ax_str,
+    _classify_ax_subtrees,
     _collect_child_frames,
     _compute_regions,
     _is_sensitive_autocomplete,
-    _option_parent_public,
     _prefix_ax_nodes,
     _snapshot_layout,
     _status_text,
@@ -45,10 +45,11 @@ from .observe_ax import (
 _MAX_CHILD_FRAMES = 8
 
 __all__ = [
+    "AxRedaction",
     "RefTable",
+    "_classify_ax_subtrees",
     "_collect_child_frames",
     "_is_sensitive_autocomplete",
-    "_option_parent_public",
     "_snapshot_layout",
     "capture_page_state",
     "capture_screenshot",
@@ -135,6 +136,9 @@ async def capture_page_state(
 
     ax_by_id = {str(node["nodeId"]): node for node in ax_nodes if node.get("nodeId")}
     regions, parent_of = _compute_regions(ax_by_id)
+    ax_policy = _classify_ax_subtrees(
+        ax_by_id, parent_of, snapshot_ok=snapshot_ok, tags=tags, password_ids=password_ids
+    )
     # Chrome exposes private picker fields as AX descendants of the native input.
     picker_children = {
         str(child.get("nodeId"))
@@ -156,7 +160,7 @@ async def capture_page_state(
             continue
         role = _ax_str(node.get("role")).lower()
         name = _ax_str(node.get("name")).strip()
-        if role == "heading" and name:
+        if role == "heading" and name and node_id not in ax_policy.redacted_subtrees:
             headings.append(name)
             continue
         backend_id = node.get("backendDOMNodeId")
@@ -171,7 +175,7 @@ async def capture_page_state(
                 (w > 0 or h > 0)
                 and y + h >= scroll_y
                 and y <= scroll_y + viewport_h
-                and (message := _status_text(ax_by_id, node, tags=tags, password_ids=password_ids))
+                and (message := _status_text(ax_by_id, node, skip_ids=ax_policy.control_subtrees))
             ):
                 statuses.append((backend_id, role, message, "", (), "", ""))
             continue
@@ -181,9 +185,7 @@ async def capture_page_state(
             continue
         if role not in _INTERACTIVE_ROLES and not tag.startswith("input:"):
             continue
-        if role == "option" and not _option_parent_public(
-            node_id, ax_by_id, parent_of, snapshot_ok=snapshot_ok, tags=tags, password_ids=password_ids
-        ):
+        if role == "option" and node_id not in ax_policy.public_option_ids:
             continue
         control = ""
         if tag == "select" or tag.startswith("input:"):
@@ -191,11 +193,8 @@ async def capture_page_state(
         elif role == "combobox" and tag:
             control = "custom"
         value = _ax_str(node.get("value")).strip()
-        if value:
-            if backend_id in password_ids:
-                value = "[REDACTED]"
-            elif not (snapshot_ok and backend_id in tags) and role in _SENSITIVE_VALUE_ROLES:
-                value = ""
+        if value and node_id in ax_policy.redacted_subtrees:
+            value = "[REDACTED]" if node_id in ax_policy.redacted_roots else ""
         states = _ax_states(node)
         cand: Candidate = (backend_id, role, name, value, states, region, control)
         if rect is None:

@@ -70,23 +70,29 @@ const mkEl = (tag, attrs = {{}}, extra = {{}}) => ({{
 }});
 const pwdInput = mkEl("input", {{ type: "password" }});
 const ccSelect = mkEl("select", {{ autocomplete: "section-pay billing cc-exp-year" }});
-const ccOption = mkEl("option", {{}}, {{ closest: () => ccSelect }});
+const ccOptgroup = mkEl("optgroup", {{ label: "Years" }}, {{ parentElement: ccSelect }});
+const ccOption = mkEl("option", {{}}, {{ parentElement: ccOptgroup }});
+const ccNestedSpan = mkEl("span", {{}}, {{ parentElement: ccOption }});
 const otpArea = mkEl("textarea", {{ autocomplete: "section-otp one-time-code" }});
 const normalInput = mkEl("input", {{ type: "text", autocomplete: "email" }});
 console.log(JSON.stringify({{
   acResults,
-  pwd: api.isSensitiveControlOrOption(pwdInput),
-  ccSelect: api.isSensitiveControlOrOption(ccSelect),
-  ccOption: api.isSensitiveControlOrOption(ccOption),
-  otpArea: api.isSensitiveControlOrOption(otpArea),
-  normal: api.isSensitiveControlOrOption(normalInput),
+  pwd: api.isInsideSensitiveControl(pwdInput),
+  ccSelect: api.isInsideSensitiveControl(ccSelect),
+  ccOptgroup: api.isInsideSensitiveControl(ccOptgroup),
+  ccOption: api.isInsideSensitiveControl(ccOption),
+  ccNestedSpan: api.isInsideSensitiveControl(ccNestedSpan),
+  otpArea: api.isInsideSensitiveControl(otpArea),
+  normal: api.isInsideSensitiveControl(normalInput),
 }}));
 """
     res = _run_node(script)
     assert res["acResults"] == [expected for _, expected in samples]
     assert res["pwd"] is True
     assert res["ccSelect"] is True
+    assert res["ccOptgroup"] is True
     assert res["ccOption"] is True
+    assert res["ccNestedSpan"] is True
     assert res["otpArea"] is True
     assert res["normal"] is False
 

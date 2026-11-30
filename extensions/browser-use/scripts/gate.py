@@ -281,6 +281,8 @@ async def _tier1_l4(ctx: Any, tb: tb_mod.TestbedServer) -> tuple[bool, str, int]
     from icode_browser_use.protocol import ActionStep
 
     steps = 0
+    # Warm up the owned Chrome process before timing /l4-slow-asset so cold OS boot time does not pollute nav latency.
+    await adapter.browser_goto(ctx, url=tb.url("/api/state"))
     t0 = time.monotonic()
     out = await adapter.browser_goto(ctx, url=tb.url("/l4-slow-asset"))
     steps += 1

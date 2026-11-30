@@ -20,7 +20,7 @@ from icode_browser_use import adapter
 from icode_browser_use import runtime as runtime_mod
 from icode_browser_use.cdp import discover_chrome
 from icode_browser_use.driver.observe import RefTable, capture_page_state
-from icode_browser_use.driver.observe_ax import _status_text
+from icode_browser_use.driver.observe_ax import _classify_ax_subtrees, _compute_regions, _status_text
 from icode_browser_use.policy import BrowserConfig
 from icode_browser_use.protocol import TabInfo
 
@@ -344,17 +344,82 @@ async def test_review3_and_4_real_chrome_read_redaction_and_slotted_shadow_butto
         th.join(timeout=2.0)
 
 
-def test_followup2_status_text_skips_editable_and_sensitive_descendants() -> None:
-    """Follow-up #2: AX _status_text never pulls text out of textbox/textarea/select controls even without snapshot tags."""
+def test_followup2_ax_subtree_redaction_policy_unbounded_depth_and_status() -> None:
+    """Unified _classify_ax_subtrees protects options at >20 depth, nested sensitive controls, and status summaries."""
     by_id: dict[str, dict[str, Any]] = {
+        "root": {
+            "nodeId": "root",
+            "role": {"value": "RootWebArea"},
+            "childIds": ["st", "pub_lb", "sens_sel", "orphan_opt"],
+        },
         "st": {"nodeId": "st", "role": {"value": "status"}, "childIds": ["txt1", "ta"]},
         "txt1": {"nodeId": "txt1", "role": {"value": "StaticText"}, "name": {"value": "Verification sent"}},
         "ta": {"nodeId": "ta", "role": {"value": "textbox"}, "backendDOMNodeId": 42, "childIds": ["ta_txt"]},
         "ta_txt": {"nodeId": "ta_txt", "role": {"value": "StaticText"}, "name": {"value": "SECRET-OTP-888"}},
+        # Public listbox containing a public option AND a nested sensitive select.
+        "pub_lb": {
+            "nodeId": "pub_lb",
+            "role": {"value": "listbox"},
+            "backendDOMNodeId": 100,
+            "childIds": ["pub_w0", "nested_sens"],
+        },
+        "nested_sens": {
+            "nodeId": "nested_sens",
+            "role": {"value": "combobox"},
+            "backendDOMNodeId": 200,
+            "childIds": ["nested_opt"],
+        },
+        "nested_opt": {"nodeId": "nested_opt", "role": {"value": "option"}, "backendDOMNodeId": 201},
+        # Sensitive select with an option nested 20 levels deep (exceeding old 16-hop limit).
+        "sens_sel": {
+            "nodeId": "sens_sel",
+            "role": {"value": "combobox"},
+            "backendDOMNodeId": 300,
+            "childIds": ["sens_w0"],
+        },
+        # Orphan option with no owning select/listbox.
+        "orphan_opt": {"nodeId": "orphan_opt", "role": {"value": "option"}, "backendDOMNodeId": 400},
     }
-    summary = _status_text(by_id, by_id["st"])
-    assert "Verification sent" in summary
-    assert "SECRET-OTP-888" not in summary
+    for i in range(20):
+        by_id[f"pub_w{i}"] = {
+            "nodeId": f"pub_w{i}",
+            "role": {"value": "generic"},
+            "childIds": [f"pub_w{i + 1}" if i < 19 else "pub_deep_opt"],
+        }
+        by_id[f"sens_w{i}"] = {
+            "nodeId": f"sens_w{i}",
+            "role": {"value": "generic"},
+            "childIds": [f"sens_w{i + 1}" if i < 19 else "sens_deep_opt"],
+        }
+    by_id["pub_deep_opt"] = {"nodeId": "pub_deep_opt", "role": {"value": "option"}, "backendDOMNodeId": 101}
+    by_id["sens_deep_opt"] = {"nodeId": "sens_deep_opt", "role": {"value": "option"}, "backendDOMNodeId": 301}
+
+    _, parent_of = _compute_regions(by_id)
+    tags = {
+        42: "textarea",
+        100: "div",
+        101: "div",
+        200: "select",
+        201: "option",
+        300: "select",
+        301: "option",
+        400: "option",
+    }
+    policy = _classify_ax_subtrees(by_id, parent_of, snapshot_ok=True, tags=tags, password_ids={200, 300})
+
+    assert "pub_deep_opt" in policy.public_option_ids
+    assert "sens_deep_opt" not in policy.public_option_ids
+    assert "nested_opt" not in policy.public_option_ids
+    assert "orphan_opt" not in policy.public_option_ids
+    assert "sens_deep_opt" in policy.redacted_subtrees and "nested_opt" in policy.redacted_subtrees
+
+    summary = _status_text(by_id, by_id["st"], skip_ids=policy.control_subtrees)
+    assert "Verification sent" in summary and "SECRET-OTP-888" not in summary
+
+    # Fail-closed when DOMSnapshot fails: zero public options and all editable controls redacted/omitted.
+    fail_policy = _classify_ax_subtrees(by_id, parent_of, snapshot_ok=False, tags={}, password_ids=set())
+    assert fail_policy.public_option_ids == frozenset()
+    assert "ta" in fail_policy.unverified_roots and "ta" in fail_policy.redacted_subtrees
 
 
 @pytest.mark.skipif(discover_chrome() is None, reason="No local Chrome/Chromium/Edge installed")
@@ -370,6 +435,8 @@ async def test_followup_real_chrome_hidden_text_optgroup_status_and_window_open_
     <style>.hidden-css-marker { color: red; }</style>
   </div>
   <div style="visibility:hidden">VISIBILITY-HIDDEN-TEXT</div>
+  <details><summary>Details Summary</summary>CLOSED-DETAILS-TEXT<input type="password" value="DETAIL-PWD"></details>
+  <div hidden>HIDDEN-ATTR-TEXT</div>
   <div style="display:none">
     HIDDEN-SENSITIVE-WRAP
     <textarea autocomplete="one-time-code">HIDDEN-OTP-999</textarea>
@@ -410,15 +477,18 @@ async def test_followup_real_chrome_hidden_text_optgroup_status_and_window_open_
         assert "Status Ready" in view
         assert "STATUS-SECRET-TEXTAREA-777" not in view
 
-        # Follow-up #1: browser_read(text) on page with password box must NOT leak hidden text, JS, or CSS.
+        # Follow-up #1: browser_read(text) on page with password box must NOT leak hidden text, JS, CSS, or closed <details>.
         page_text = await adapter.browser_read(ctx, mode="text")
-        assert "Visible Heading" in page_text and "Status Ready" in page_text
+        assert "Visible Heading" in page_text and "Status Ready" in page_text and "Details Summary" in page_text
         for forbidden in (
             "HIDDEN-DIV-TEXT",
             "hiddenJsMarker",
             "SECRET_JS_CODE",
             "hidden-css-marker",
             "VISIBILITY-HIDDEN-TEXT",
+            "CLOSED-DETAILS-TEXT",
+            "DETAIL-PWD",
+            "HIDDEN-ATTR-TEXT",
             "HIDDEN-SENSITIVE-WRAP",
             "HIDDEN-OTP-999",
             "SECRET-PWD-555",
