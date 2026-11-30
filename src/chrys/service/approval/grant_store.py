@@ -222,16 +222,20 @@ class ApprovalGrantStore:
             return str(error) or error.__class__.__name__
         lock = self.lock_path
         try:
-            lock_info = lock.lstat()
+            # On Windows the lock is opened without O_NOFOLLOW, so a link to a regular
+            # file is a usable lock and must not be reported. On POSIX the open itself
+            # refuses a link, so the link is exactly what fails.
+            lock_info = lock.stat() if os.name == "nt" else lock.lstat()
         except FileNotFoundError:
             lock_info = None
         except OSError as error:
             return f"Approval lock cannot be inspected: {lock} ({error})"
         if lock_info is not None and not stat.S_ISREG(lock_info.st_mode):
-            # A directory, FIFO or link where the lock file belongs makes every clear
-            # fail at `os.open`, before a single rule is read or written. Only the leaf
-            # kind is checked: opening an existing `.lock` for read/write creates no
-            # new entry, so the parent's writability is not a precondition here.
+            # A directory or FIFO — and on POSIX a link — where the lock file belongs
+            # makes every clear fail at `os.open`, before a single rule is read or
+            # written. Only the leaf kind is checked: opening an existing `.lock` for
+            # read/write creates no new entry, so the parent's writability is not a
+            # precondition here.
             return f"Approval lock is not a regular file: {lock}"
         return replace_blocker(self.path)
 

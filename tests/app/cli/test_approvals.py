@@ -17,6 +17,7 @@ import pytest
 
 import chrys.service.approval.grant_store as grant_store
 from chrys.app.cli import app, approvals
+from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
@@ -81,6 +82,15 @@ def stored_scopes(store: ApprovalGrantStore) -> list[str]:
 def session_folder(binding, name: str) -> Path:
     """The on-disk session folder called *name*, which need not be a session ID."""
     return resolve_sessions_dir(binding.runtime.platform.config_dir, create=False) / name
+
+
+def no_session_clear_command(err: str) -> bool:
+    """True when *err* offers no runnable ``clear --session`` command.
+
+    The path-only branch names ``clear --session`` in prose, to say why it is not
+    offered, so only the runnable form — program name included — can be a hint.
+    """
+    return f"{APP_COMMAND} approval clear --session" not in err
 
 
 def test_cli_lists_and_revokes_grants(grants, capsys, monkeypatch):
@@ -504,7 +514,7 @@ def test_cli_keeps_a_hostile_session_folder_name_on_one_line(grants, capsys):
     assert len(lines) == 3
     assert all("evil" in line for line in lines[1:])
     # Flattening the name changes it, so `--session` would address some other store.
-    assert "clear --session" not in err
+    assert no_session_clear_command(err)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
@@ -525,9 +535,43 @@ def test_cli_does_not_name_a_session_whose_flattened_name_is_another_store(grant
     err = capsys.readouterr().err
     # The printed command would have repaired the healthy session and left the
     # broken one alone, so it must not be offered at all.
-    assert "clear --session" not in err
+    assert no_session_clear_command(err)
     assert "cannot be written on one line" in err
     assert one_line(str(broken / GRANTS_FILE)) in err
+    assert healthy.path.read_bytes() == before
+    assert stored_scopes(healthy) == ["SESSION"]
+
+
+def test_cli_does_not_name_a_session_whose_name_flattens_on_this_platform(grants, capsys):
+    """``U+0085`` is legal in a Windows file name and still flattens onto another session.
+
+    The newline tests above only run on POSIX, so without this case the guard that
+    refuses a name ``one_line`` would change is never reached on Windows.
+    """
+    from chrys.app.cli.display import one_line
+
+    binding, _ = grants
+    broken_name = "evil\u0085folder"
+    healthy = remember_session_grant(grants, "evil\ufffdfolder")
+    broken = session_folder(binding, broken_name)
+    try:
+        broken.mkdir(parents=True)
+    except OSError as error:
+        pytest.skip(f"this platform rejects the control character in a file name: {error}")
+    atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
+    before = healthy.path.read_bytes()
+    # The premise: the printed name is the healthy session's folder.
+    assert one_line(broken_name) == healthy.path.parent.name
+    assert (
+        approvals._session_hint_round_trips(binding.runtime.platform.config_dir, broken_name, broken / GRANTS_FILE)
+        is False
+    )
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert no_session_clear_command(err)
+    assert "cannot be written on one line" in err
+    assert "not a session ID" not in err
     assert healthy.path.read_bytes() == before
     assert stored_scopes(healthy) == ["SESSION"]
 
