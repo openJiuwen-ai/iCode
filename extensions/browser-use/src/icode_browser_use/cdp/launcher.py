@@ -130,6 +130,40 @@ def chrome_argv(exe: str, profile: Path, *, headless: bool) -> list[str]:
     return argv
 
 
+_STALE_PROFILE_MAX_AGE_SECONDS = 86400.0
+_stale_sweep_done = False
+
+
+def sweep_stale_profiles(
+    *,
+    base_dir: Path | None = None,
+    exclude: Path | None = None,
+    max_age_seconds: float = _STALE_PROFILE_MAX_AGE_SECONDS,
+) -> int:
+    """Best-effort sweep of crashed ``icode-chrome-*`` temp profiles older than *max_age_seconds* (no lockfiles)."""
+    root = base_dir if base_dir is not None else Path(tempfile.gettempdir())
+    cutoff = time.time() - max(0.0, max_age_seconds)
+    removed = 0
+    try:
+        entries = list(root.glob("icode-chrome-*"))
+    except OSError:
+        return 0
+    for entry in entries:
+        if exclude is not None and entry == exclude:
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.stat().st_mtime > cutoff:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def cleanup_profile(profile_dir: Path, *, retries: int = 12, delay: float = 0.08) -> None:
     """Best-effort recursive deletion of a temporary Chrome profile (retries brief Windows file locks)."""
     for attempt in range(max(1, retries)):
@@ -249,6 +283,11 @@ async def launch_chrome(
     if sys.platform != "win32":
         with contextlib.suppress(OSError):
             os.chmod(profile_dir, 0o700)
+    global _stale_sweep_done
+    if not _stale_sweep_done:
+        _stale_sweep_done = True
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(sweep_stale_profiles, exclude=profile_dir)
     child: ChildProcess | None = None
     try:
         argv = chrome_argv(exe, profile_dir, headless=headless)

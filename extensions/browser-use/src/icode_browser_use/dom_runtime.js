@@ -192,13 +192,21 @@
     return { x, y, width: rect.width, height: rect.height };
   }
 
-  function inspectElement(el) {
-    if (!el || !el.isConnected) return { found: false };
+  function scrollCentered(el) {
     try {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     } catch (_e) {
       el.scrollIntoView();
     }
+  }
+
+  function fail(error, message) {
+    return { ok: false, error, message };
+  }
+
+  function inspectElement(el) {
+    if (!el || !el.isConnected) return { found: false };
+    scrollCentered(el);
     const pt = viewportPoint(el);
     const visible = isVisible(el);
     const disabled = isEffectivelyDisabled(el);
@@ -284,21 +292,13 @@
   }
 
   function fillElement(el, value, clear) {
-    if (!el || !el.isConnected) return { ok: false, error: "not_found", message: "Element is no longer connected." };
-    if (isEffectivelyDisabled(el)) {
-      return { ok: false, error: "bad_request", message: "Target element is disabled." };
-    }
+    if (!el || !el.isConnected) return fail("not_found", "Element is no longer connected.");
+    if (isEffectivelyDisabled(el)) return fail("bad_request", "Target element is disabled.");
     if (Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true") {
-      return { ok: false, error: "bad_request", message: "Target element is read-only." };
+      return fail("bad_request", "Target element is read-only.");
     }
-    try {
-      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    } catch (_e) {
-      el.scrollIntoView();
-    }
-    if (!isVisible(el)) {
-      return { ok: false, error: "not_visible", message: "Target element is not visible." };
-    }
+    scrollCentered(el);
+    if (!isVisible(el)) return fail("not_visible", "Target element is not visible.");
     const tag = (el.tagName || "").toLowerCase();
     if (el.isContentEditable) {
       el.focus();
@@ -312,7 +312,7 @@
     if (tag === "input" || tag === "textarea") {
       const inputType = tag === "input" ? (el.type || "text").toLowerCase() : "textarea";
       if (["hidden", "button", "submit", "reset", "checkbox", "radio", "file", "image"].includes(inputType)) {
-        return { ok: false, error: "bad_request", message: "Target <input type=" + inputType + "> does not support fill." };
+        return fail("bad_request", "Target <input type=" + inputType + "> does not support fill.");
       }
       el.focus();
       const prev = String(el.value || "");
@@ -321,62 +321,48 @@
       const actual = String(el.value || "");
       if (!valuesMatchInput(inputType, next, actual)) {
         setFormValue(el, tag, prev);
-        return {
-          ok: false,
-          error: "bad_request",
-          message: "Control rejected or clamped value " + JSON.stringify(next) + " (got " + JSON.stringify(actual) + ").",
-        };
+        return fail(
+          "bad_request",
+          "Control rejected or clamped value " + JSON.stringify(next) + " (got " + JSON.stringify(actual) + ").",
+        );
       }
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return { ok: true };
     }
-    return { ok: false, error: "bad_request", message: "Target element <" + tag + "> does not support fill." };
+    return fail("bad_request", "Target element <" + tag + "> does not support fill.");
   }
 
   function fillSelector(selector, value, clear) {
     const el = findFirst(selector);
-    if (!el) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
-    return fillElement(el, value, clear);
+    return el ? fillElement(el, value, clear) : fail("not_found", "No element matches selector: " + selector);
   }
 
   function selectElement(el, value) {
-    if (!el || !el.isConnected) return { ok: false, error: "not_found", message: "Element is no longer connected." };
-    if ((el.tagName || "").toLowerCase() !== "select") {
-      return { ok: false, error: "bad_request", message: "Target element is not a <select>." };
-    }
-    if (isEffectivelyDisabled(el)) {
-      return { ok: false, error: "bad_request", message: "Target <select> is disabled." };
-    }
-    try {
-      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    } catch (_e) {
-      el.scrollIntoView();
-    }
-    if (!isVisible(el)) {
-      return { ok: false, error: "not_visible", message: "Target <select> is not visible." };
-    }
+    if (!el || !el.isConnected) return fail("not_found", "Element is no longer connected.");
+    if ((el.tagName || "").toLowerCase() !== "select") return fail("bad_request", "Target element is not a <select>.");
+    if (isEffectivelyDisabled(el)) return fail("bad_request", "Target <select> is disabled.");
+    scrollCentered(el);
+    if (!isVisible(el)) return fail("not_visible", "Target <select> is not visible.");
     const want = String(value);
     const options = Array.from(el.options || []);
     const match =
       options.find((o) => o.value === want) ||
       options.find((o) => (o.textContent || "").trim() === want) ||
       options.find((o) => (o.textContent || "").trim().toLowerCase() === want.toLowerCase());
-    if (!match) {
-      return { ok: false, error: "not_found", message: "No <option> matches " + JSON.stringify(want) };
-    }
+    if (!match) return fail("not_found", "No <option> matches " + JSON.stringify(want));
     if (
       Boolean(match.disabled) ||
       Boolean(match.parentElement && (match.parentElement.tagName || "").toLowerCase() === "optgroup" && match.parentElement.disabled)
     ) {
-      return { ok: false, error: "bad_request", message: "Matched <option> is disabled." };
+      return fail("bad_request", "Matched <option> is disabled.");
     }
     const prev = el.value;
     el.focus();
     el.value = match.value;
     if (el.value !== match.value) {
       el.value = prev;
-      return { ok: false, error: "bad_request", message: "Target <select> rejected value " + JSON.stringify(match.value) };
+      return fail("bad_request", "Target <select> rejected value " + JSON.stringify(match.value));
     }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -385,25 +371,19 @@
 
   function selectSelector(selector, value) {
     const el = findFirst(selector);
-    if (!el) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
-    return selectElement(el, value);
+    return el ? selectElement(el, value) : fail("not_found", "No element matches selector: " + selector);
   }
 
   function scrollElement(el) {
-    if (!el || !el.isConnected) return { ok: false, error: "not_found", message: "Element is no longer connected." };
-    try {
-      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    } catch (_e) {
-      el.scrollIntoView();
-    }
+    if (!el || !el.isConnected) return fail("not_found", "Element is no longer connected.");
+    scrollCentered(el);
     return { ok: true };
   }
 
   function scrollTarget(selector, direction) {
     if (selector) {
       const el = findFirst(selector);
-      if (!el) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
-      return scrollElement(el);
+      return el ? scrollElement(el) : fail("not_found", "No element matches selector: " + selector);
     }
     const dx = direction === "left" ? -Math.round(window.innerWidth * 0.75) : direction === "right" ? Math.round(window.innerWidth * 0.75) : 0;
     const dy = direction === "up" ? -Math.round(window.innerHeight * 0.75) : direction === "down" ? Math.round(window.innerHeight * 0.75) : 0;
@@ -412,11 +392,8 @@
   }
 
   function readTextOn(target, offset, maxChars) {
-    if (!target || !target.isConnected) {
-      return { ok: false, error: "not_found", message: "Element is no longer connected." };
-    }
-    const raw = String((target.innerText || target.textContent) || "");
-    const clean = raw.replace(/\r\n/g, "\n").trim();
+    if (!target || !target.isConnected) return fail("not_found", "Element is no longer connected.");
+    const clean = String((target.innerText || target.textContent) || "").replace(/\r\n/g, "\n").trim();
     const chars = Array.from(clean);
     const start = Math.max(0, Number(offset) || 0);
     const limit = Math.max(1, Number(maxChars) || 3500);
@@ -427,40 +404,24 @@
     let target = document.body || document.documentElement;
     if (selector) {
       target = findFirst(selector);
-      if (!target) return { ok: false, error: "not_found", message: "No element matches selector: " + selector };
+      if (!target) return fail("not_found", "No element matches selector: " + selector);
     }
     return readTextOn(target, offset, maxChars);
   }
 
   function checkWaitOn(el, until, value) {
-    if (until === "gone") {
-      return !el || !el.isConnected || !isVisible(el);
-    }
+    if (until === "gone") return !el || !el.isConnected || !isVisible(el);
     if (!el || !el.isConnected) return false;
-    if (until === "visible") {
-      return isVisible(el);
-    }
-    if (until === "editable") {
-      if (!isVisible(el)) return false;
-      return Boolean(inspectElement(el).editable);
-    }
-    if (until === "text") {
-      const txt = String((el.innerText || el.textContent) || "");
-      return txt.includes(String(value || ""));
-    }
-    if (until === "stable") {
-      return document.readyState === "interactive" || document.readyState === "complete";
-    }
+    if (until === "visible") return isVisible(el);
+    if (until === "editable") return isVisible(el) && Boolean(inspectElement(el).editable);
+    if (until === "text") return String((el.innerText || el.textContent) || "").includes(String(value || ""));
+    if (until === "stable") return document.readyState === "interactive" || document.readyState === "complete";
     return false;
   }
 
   function checkWait(until, selector, value) {
-    if (until === "url") {
-      return window.location.href.includes(String(value || ""));
-    }
-    if (until === "stable") {
-      return document.readyState === "interactive" || document.readyState === "complete";
-    }
+    if (until === "url") return window.location.href.includes(String(value || ""));
+    if (until === "stable") return document.readyState === "interactive" || document.readyState === "complete";
     if (selector) return checkWaitOn(findFirst(selector), until, value);
     if (until === "text") return checkWaitOn(document.body, "text", value);
     if (until === "gone") return !checkWaitOn(document.body, "text", value);
@@ -491,19 +452,18 @@
     return false;
   }
 
+  function redactSensitive(node) {
+    return ("value" in node && node.value) || node.textContent ? "[REDACTED]" : "";
+  }
+
   function collectSafeText(node, exact) {
     if (!node) return "";
     if (node.nodeType === 3) return String(node.nodeValue || "");
     if (node.nodeType !== 1) return "";
-    if (isSensitiveControlOrOption(node)) {
-      const hasVal = Boolean(("value" in node && node.value) || node.textContent);
-      return hasVal ? "[REDACTED]" : "";
-    }
+    if (isSensitiveControlOrOption(node)) return redactSensitive(node);
     const tag = (node.tagName || "").toLowerCase();
     if (!exact && (tag === "script" || tag === "style" || tag === "noscript" || tag === "template")) return "";
-    if (!exact && !hasSensitiveDescendant(node)) {
-      return String(node.innerText || node.textContent || "");
-    }
+    if (!exact && !hasSensitiveDescendant(node)) return String(node.innerText || node.textContent || "");
     let out = "";
     for (const child of node.childNodes || []) {
       const piece = collectSafeText(child, exact);
@@ -514,10 +474,7 @@
   }
 
   function readSafeText(node, exact) {
-    if (isSensitiveControlOrOption(node)) {
-      const hasVal = Boolean(("value" in node && node.value) || node.textContent);
-      return hasVal ? "[REDACTED]" : "";
-    }
+    if (isSensitiveControlOrOption(node)) return redactSensitive(node);
     if (!hasSensitiveDescendant(node)) {
       if (exact) return String(node.textContent || "");
       return String(node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
@@ -619,5 +576,13 @@
     queryDom,
     navReadiness,
     pageMeta,
+    _test: {
+      isSensitiveAutocomplete,
+      isSensitiveInput,
+      isSensitiveControlOrOption,
+      readSafeText,
+      valuesMatchInput,
+      extractField,
+    },
   };
 })();

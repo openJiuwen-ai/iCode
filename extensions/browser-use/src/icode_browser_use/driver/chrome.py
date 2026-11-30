@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -29,9 +28,10 @@ from ..protocol import (
     TabAction,
     TabInfo,
 )
+from .navigation import handle_dialog, manage_tabs, navigate_tab
 from .observe import RefTable, capture_page_state, capture_screenshot, query_dom_outcome, read_text_outcome
 from .pipeline import execute_batch
-from .security import check_url_and_dns, classify_navigation_warning, handle_fetch_paused
+from .security import handle_fetch_paused
 from .tabs import (
     TabState,
     await_dialog_interruptible,
@@ -144,6 +144,8 @@ class ChromeDriver:
             cdp.on("Page.navigatedWithinDocument", self._on_same_doc_nav)
             cdp.on("Page.javascriptDialogOpening", self._on_dialog_opening)
             cdp.on("Page.javascriptDialogClosed", self._on_dialog_closed)
+            cdp.on("Inspector.targetCrashed", self._on_target_crashed)
+            cdp.on("Target.targetCrashed", self._on_target_crashed)
 
             await cdp.send("Browser.setDownloadBehavior", {"behavior": "deny"}, timeout=5.0)
             await cdp.send(
@@ -374,6 +376,18 @@ class ChromeDriver:
             tab.dialog = None
             tab.dialog_event.clear()
 
+    async def _on_target_crashed(self, params: dict[str, Any], session_id: str | None) -> None:
+        tab = self._session_to_tab.get(session_id) if session_id else None
+        if tab is None and (target_id := str(params.get("targetId") or "")):
+            tab = next((t for t in self._tabs.values() if t.target_id == target_id), None)
+        if tab is None:
+            return
+        tab.crashed = True
+        tab.crash_reason = str(params.get("status") or "crashed")
+        tab.invalidate_context()
+        tab.dom_ready.set()
+        logger.warning("Browser tab %s crashed (%s)", tab.tab_id, tab.crash_reason)
+
     # --- PipelineHost & shared helpers --------------------------------------------------------------------
 
     def require_cdp(self) -> CDPClient:
@@ -381,10 +395,15 @@ class ChromeDriver:
             raise BrowserError("unavailable", "Browser is closed or disconnected.")
         return self._cdp
 
-    def _require_active_tab(self) -> TabState:
+    def _require_active_tab(self, *, allow_crashed: bool = False) -> TabState:
         tab = self._tabs.get(self._active_tab_id)
         if tab is None:
             raise BrowserError("unavailable", "No active browser tab is attached.")
+        if tab.crashed and not allow_crashed:
+            raise BrowserError(
+                "unavailable",
+                f"Active tab {tab.tab_id} crashed ({tab.crash_reason}); recover with browser_goto or switch/close tabs.",
+            )
         return tab
 
     def _tab_infos(self) -> tuple[TabInfo, ...]:
@@ -477,39 +496,19 @@ class ChromeDriver:
 
     # --- BrowserDriver methods ----------------------------------------------------------------------------
 
+    def _set_active_tab(self, tab_id: str) -> None:
+        self._active_tab_id = tab_id
+
     async def goto(self, *, url: str = "", action: GotoAction = "goto") -> ActionOutcome:
-        cdp = self.require_cdp()
-        tab = self._require_active_tab()
-        tab.consume_nav_error()
-        tab.http_status = None
-        tab.dom_ready.clear()
-        if action == "goto":
-            await check_url_and_dns(url, self._config.allowed_origins)
-            res = await cdp.send("Page.navigate", {"url": url}, session_id=tab.session_id, timeout=15.0)
-            err_text = str(res.get("errorText") or "")
-            if nav_err := tab.consume_nav_error():
-                raise BrowserError(nav_err[0], nav_err[1])
-            if "ERR_BLOCKED_BY_CLIENT" in err_text:
-                raise BrowserError("blocked", f"Navigation blocked ({err_text}).")
-            if err_text:
-                raise BrowserError("unavailable", f"Navigation failed: {err_text}")
-            await self._settle_after_nav(tab, wait_dom_event=True)
-        elif action == "reload":
-            await cdp.send("Page.reload", {}, session_id=tab.session_id, timeout=15.0)
-            await self._settle_after_nav(tab, wait_dom_event=True)
-        else:
-            hist = await cdp.send("Page.getNavigationHistory", session_id=tab.session_id, timeout=5.0)
-            idx = int(hist.get("currentIndex") or 0)
-            entries = hist.get("entries") or []
-            target_idx = idx - 1 if action == "back" else idx + 1
-            if not (0 <= target_idx < len(entries)):
-                raise BrowserError("bad_request", f"Cannot navigate {action}: no history entry.")
-            await cdp.send(
-                "Page.navigateToHistoryEntry", {"entryId": entries[target_idx]["id"]}, session_id=tab.session_id
-            )
-            await self._settle_after_nav(tab, wait_dom_event=True)
-        state = await self.capture_state(tab)
-        return ActionOutcome(state=state, warning=classify_navigation_warning(state))
+        return await navigate_tab(
+            self.require_cdp(),
+            self._require_active_tab(allow_crashed=(action in {"goto", "reload"})),
+            url=url,
+            action=action,
+            allowed_origins=self._config.allowed_origins,
+            settle=lambda t, wait_dom: self._settle_after_nav(t, wait_dom_event=wait_dom),
+            capture=self.capture_state,
+        )
 
     async def act(self, steps: Sequence[NormalizedStep]) -> ActionOutcome:
         return await execute_batch(self, self._require_active_tab(), steps)
@@ -534,59 +533,29 @@ class ChromeDriver:
         )
 
     async def tabs(self, *, action: TabAction, tab_id: str = "", url: str = "") -> ActionOutcome:
-        cdp = self.require_cdp()
-        if action == "switch":
-            target = self._tabs.get(tab_id)
-            if target is None:
-                raise BrowserError("not_found", f"Unknown tab_id {tab_id!r}.")
-            await cdp.send("Target.activateTarget", {"targetId": target.target_id}, timeout=5.0)
-            self._active_tab_id = target.tab_id
-            await self._settle_after_nav(target, wait_dom_event=False)
-            return ActionOutcome(state=await self.capture_state(target))
-        if action == "close":
-            target = self._tabs.get(tab_id)
-            if target is None:
-                raise BrowserError("not_found", f"Unknown tab_id {tab_id!r}.")
-            if len(self._tabs) <= 1:
-                raise BrowserError("bad_request", "Cannot close the last open tab; call browser_close instead.")
-            await cdp.send("Target.closeTarget", {"targetId": target.target_id}, timeout=5.0)
-            await self.sleep_interruptible(0.05)
-            return ActionOutcome(state=await self.capture_state(self._require_active_tab()))
-        if url:
-            await check_url_and_dns(url, self._config.allowed_origins)
-        created = await cdp.send("Target.createTarget", {"url": url or "about:blank"}, timeout=10.0)
-        target_id = str(created.get("targetId") or "")
-        if not target_id:
-            raise BrowserError("unavailable", "Chrome did not return a targetId for the new tab.")
-        deadline = time.monotonic() + 5.0
-        new_id = ""
-        while time.monotonic() < deadline:
-            if matched := next((t.tab_id for t in self._tabs.values() if t.target_id == target_id), ""):
-                new_id = matched
-                break
-            await self.sleep_interruptible(0.03)
-        if not new_id:
-            raise BrowserError("timeout", "New tab did not attach in time.")
-        self._active_tab_id = new_id
-        tab = self._tabs[new_id]
-        if url:
-            await self._settle_after_nav(tab, wait_dom_event=False)
-        state = await self.capture_state(tab)
-        return ActionOutcome(state=state, warning=classify_navigation_warning(state))
+        return await manage_tabs(
+            self.require_cdp(),
+            self._tabs,
+            action=action,
+            tab_id=tab_id,
+            url=url,
+            allowed_origins=self._config.allowed_origins,
+            set_active=self._set_active_tab,
+            require_active=self._require_active_tab,
+            settle=lambda t, wait_dom: self._settle_after_nav(t, wait_dom_event=wait_dom),
+            capture=self.capture_state,
+            sleep=self.sleep_interruptible,
+        )
 
     async def dialog(self, *, accept: bool, prompt_text: str = "") -> ActionOutcome:
-        cdp = self.require_cdp()
-        tab = self._require_active_tab()
-        if tab.dialog is None:
-            raise BrowserError("not_found", "No JavaScript dialog is currently open.")
-        params: dict[str, Any] = {"accept": accept}
-        if prompt_text:
-            params["promptText"] = prompt_text
-        await cdp.send("Page.handleJavaScriptDialog", params, session_id=tab.session_id, timeout=5.0)
-        tab.dialog = None
-        tab.dialog_event.clear()
-        await self.sleep_interruptible(0.08)
-        return ActionOutcome(state=await self.capture_state(tab))
+        return await handle_dialog(
+            self.require_cdp(),
+            self._require_active_tab(),
+            accept=accept,
+            prompt_text=prompt_text,
+            sleep=self.sleep_interruptible,
+            capture=self.capture_state,
+        )
 
     async def screenshot(self, *, ref: str = "", full_page: bool = False) -> ScreenshotOutcome:
         tab = self._require_active_tab()

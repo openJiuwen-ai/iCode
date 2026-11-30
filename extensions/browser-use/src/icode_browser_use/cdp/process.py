@@ -253,6 +253,8 @@ class ChildProcess:
     _watchdog_fd: int | None = field(default=None, compare=False, repr=False)
     _watchdog_proc: subprocess.Popen[Any] | None = field(default=None, compare=False, repr=False)
     _win_rundown_handles: list[int] = field(default_factory=list, compare=False, repr=False)
+    _win_rundown_captured: bool = field(default=False, compare=False, repr=False)
+    _win_job_query_failures: int = field(default=0, compare=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     def _poll_win_rundown_handles(self) -> bool:
@@ -283,9 +285,21 @@ class ChildProcess:
             if self._popen.poll() is None:
                 return True
             job = self._take_job()
-            if job is not None and _win_job_alive(job) is not False:
-                # True = active members; None = QueryInformationJobObject failed (fail-closed: keep ownership).
-                return True
+            if job is not None:
+                job_alive = _win_job_alive(job)
+                if job_alive is True:
+                    self._win_job_query_failures = 0
+                    return True
+                if job_alive is None:
+                    self._win_job_query_failures += 1
+                    if not (self._win_rundown_captured and self._win_job_query_failures >= 3):
+                        # Fail-closed when Job query fails and we lack captured rundown handles.
+                        return True
+                    logger.warning(
+                        "Win32 Job query failed %d times for pid=%d; falling back to captured rundown handles",
+                        self._win_job_query_failures,
+                        self.pid,
+                    )
             return self._poll_win_rundown_handles()
         return self._popen.poll() is None or _posix_group_alive(self.pid)
 
@@ -366,6 +380,7 @@ class ChildProcess:
             if handles:
                 with self._lock:
                     self._win_rundown_handles.extend(handles)
+                    self._win_rundown_captured = True
             _terminate_windows(self.pid, job)
         else:
             _posix_kill_group(self.pid)

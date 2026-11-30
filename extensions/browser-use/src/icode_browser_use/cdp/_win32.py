@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import struct
 import subprocess
@@ -12,9 +13,12 @@ import sys
 from pathlib import Path
 from typing import Any, Final, cast
 
+logger = logging.getLogger(__name__)
+
 _CREATE_NEW_CONSOLE: Final = 0x00000010
 _SYNCHRONIZE_ACCESS: Final = 0x00100000
 _ERROR_ACCESS_DENIED: Final = 5
+_ERROR_MORE_DATA: Final = 234
 _WAIT_TIMEOUT: Final = 0x00000102
 
 # Win32 ABI constants: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes on 64-bit Windows (112 on 32-bit),
@@ -174,17 +178,31 @@ def win_handle_alive(handle: int) -> bool:
 
 
 def win_job_pids(job: int | None) -> tuple[int, ...]:
-    """Return PIDs currently listed in *job* via ``JobObjectBasicProcessIdList``."""
+    """Return PIDs currently listed in *job* via ``JobObjectBasicProcessIdList``, growing past 64 if needed."""
     if sys.platform != "win32" or job is None:
         return ()
     dll = _kernel32()
-    buf = ctypes.create_string_buffer(8 + 64 * _WIN_PTR_BYTES)
-    returned = ctypes.c_uint32(0)
-    if not dll.QueryInformationJobObject(job, _WIN_PROCESS_ID_LIST_CLASS, buf, len(buf), ctypes.byref(returned)):
+    cap = 64
+    for _ in range(3):
+        buf = ctypes.create_string_buffer(8 + cap * _WIN_PTR_BYTES)
+        returned = ctypes.c_uint32(0)
+        ok = dll.QueryInformationJobObject(job, _WIN_PROCESS_ID_LIST_CLASS, buf, len(buf), ctypes.byref(returned))
+        assigned, in_list = struct.unpack_from("<II", buf, 0)
+        if ok:
+            count = min(int(in_list), cap)
+            if int(assigned) <= count or cap >= 4096:
+                return tuple(
+                    int(struct.unpack_from(_WIN_PTR_FMT, buf, 8 + i * _WIN_PTR_BYTES)[0]) for i in range(count)
+                )
+            cap = min(4096, max(int(assigned), cap * 2))
+            continue
+        err = int(ctypes.get_last_error()) if hasattr(ctypes, "get_last_error") else 0
+        if err == _ERROR_MORE_DATA or int(assigned) > cap:
+            cap = min(4096, max(int(assigned), cap * 2))
+            continue
+        logger.warning("QueryInformationJobObject(BasicProcessIdList) failed (err=%d)", err)
         return ()
-    _assigned, in_list = struct.unpack_from("<II", buf, 0)
-    count = min(int(in_list), 64)
-    return tuple(int(struct.unpack_from(_WIN_PTR_FMT, buf, 8 + i * _WIN_PTR_BYTES)[0]) for i in range(count))
+    return ()
 
 
 def win_job_alive(job: int | None) -> bool | None:
@@ -195,6 +213,8 @@ def win_job_alive(job: int | None) -> bool | None:
     buf = ctypes.create_string_buffer(_WIN_BASIC_ACCOUNTING_BYTES)
     returned = ctypes.c_uint32(0)
     if not dll.QueryInformationJobObject(job, _WIN_BASIC_ACCOUNTING_CLASS, buf, len(buf), ctypes.byref(returned)):
+        err = int(ctypes.get_last_error()) if hasattr(ctypes, "get_last_error") else 0
+        logger.warning("QueryInformationJobObject(BasicAccounting) failed (err=%d)", err)
         return None
     active = struct.unpack_from("<I", buf, _WIN_ACTIVE_PROCESSES_OFFSET)[0]
     return int(active) > 0

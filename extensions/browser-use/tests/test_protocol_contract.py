@@ -151,6 +151,10 @@ def test_architecture_circuit_breakers_and_chrys_isolation() -> None:
     fstring_sample = 'x = f"""\n' + "const a = document.querySelector('{sel}');\n" * 11 + '"""\n'
     assert _find_inline_js_violations(fstring_sample), "AST guard must reject >10-line f-string JS"
 
+    for js_file in sorted(SRC_ROOT.rglob("*.js")):
+        js_lines = js_file.read_text(encoding="utf-8").splitlines()
+        assert len(js_lines) <= 600, f"{js_file.name} exceeded the 600-line circuit breaker ({len(js_lines)} lines)"
+
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
         source = py_file.read_text(encoding="utf-8")
         assert len(source.splitlines()) <= 600, f"{py_file.name} exceeded the 600-line circuit breaker"

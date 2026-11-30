@@ -38,6 +38,8 @@ class TabState:
     http_status: int | None = None
     dialog: DialogInfo | None = None
     dialog_event: asyncio.Event = field(default_factory=asyncio.Event)
+    crashed: bool = False
+    crash_reason: str = ""
 
     def __post_init__(self) -> None:
         if not self.main_frame_id:
@@ -268,17 +270,19 @@ async def install_navigation_fetch_guard(cdp: CDPClient, target_id: str, session
 
 
 async def enable_page_session(cdp: CDPClient, target_id: str, session_id: str, *, waiting_for_debugger: bool) -> None:
-    """Resume a debugger-paused target and enable Page/Network domains for navigation tracking."""
+    """Resume a debugger-paused target and concurrently enable Page/Network domains to minimize queue stalls."""
     if waiting_for_debugger:
         try:
-            await cdp.send("Runtime.runIfWaitingForDebugger", session_id=session_id, timeout=5.0)
+            await cdp.send("Runtime.runIfWaitingForDebugger", session_id=session_id, timeout=3.0)
         except BrowserError as exc:
             logger.warning("Failed to resume attached target %s: %s", target_id, exc.message)
-    with contextlib.suppress(BrowserError):
-        await cdp.send("Page.enable", {}, session_id=session_id, timeout=5.0)
-        await cdp.send(
+    await asyncio.gather(
+        cdp.send("Page.enable", {}, session_id=session_id, timeout=2.5),
+        cdp.send(
             "Network.enable",
             {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0},
             session_id=session_id,
-            timeout=5.0,
-        )
+            timeout=2.5,
+        ),
+        return_exceptions=True,
+    )
