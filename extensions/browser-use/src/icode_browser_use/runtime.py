@@ -13,7 +13,9 @@ Invariants (each pinned by a contract test):
 - Per-owner generational boundary: one owner never holds a CLOSING and a READY browser simultaneously, and
   a ``lazy_start`` call queued before an explicit ``close()`` does not resurrect a browser after close.
 - The quota covers STARTING, READY and CLOSING. Invocation-scoped owners (sub-agents, workflow nodes)
-  hold at most ``max_instances - 1`` slots, so one always stays free for a session's main chat.
+  hold at most ``max_instances - 1`` slots, so one always stays free for a session's main chat. When
+  full, idle READY instances belonging to other owners (``admitted == 0``) are closed and confirmed
+  exited before starting a new browser; active or non-idle saturation fails fast with ``unavailable``.
 - One event loop per registry; drivers get settings only from this registry's ``BrowserConfig``.
 """
 
@@ -43,7 +45,8 @@ def _consume_task_exception(task: asyncio.Future[Any]) -> None:
 DriverFactory = Callable[[Owner, BrowserConfig], BrowserDriver]
 """Builds one driver for *owner*; the driver takes every setting it needs from the given config."""
 _State = Literal["STARTING", "READY", "CLOSING", "CLOSED"]
-_CANCEL_GRACE_SECONDS = 0.05
+_DEADLINE_CANCEL_GRACE_SECONDS = 0.05
+_CALLER_CANCEL_GRACE_SECONDS = 1.0
 
 
 class _DeadlineExceeded(Exception):
@@ -165,8 +168,11 @@ class BrowserRegistry:
             if slot.current is not None:
                 targets.add(slot.current)
         tasks = {task for inst in targets if (task := self._begin_close(slot, inst)) is not None}
-        for task in tasks:
-            await asyncio.shield(task)
+        if tasks:
+            results = await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
         return bool(tasks)
 
     def terminate_all_sync(self) -> None:
@@ -235,7 +241,7 @@ class BrowserRegistry:
                     raise BrowserError("unavailable", "Browser closed while the call was in flight.")
                 return task.result()
             task.cancel()
-            await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+            await asyncio.wait({task}, timeout=_DEADLINE_CANCEL_GRACE_SECONDS)
             raise _DeadlineExceeded
         except asyncio.CancelledError:
             current = asyncio.current_task()
@@ -244,12 +250,12 @@ class BrowserRegistry:
             task.cancel()
             if not task.done():
                 with contextlib.suppress(BaseException):
-                    await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+                    await asyncio.wait({task}, timeout=_CALLER_CANCEL_GRACE_SECONDS)
             if not task.done() and slot is not None:
                 logger.warning(
                     "Browser operation for %s ignored cancel grace (%gs); moving instance to CLOSING",
                     inst.owner.key,
-                    _CANCEL_GRACE_SECONDS,
+                    _CALLER_CANCEL_GRACE_SECONDS,
                 )
                 self._begin_close(slot, inst)
             raise
@@ -276,10 +282,12 @@ class BrowserRegistry:
         await self._drain_owner_closing(owner.key)
         if slot.close_epoch != seen_epoch:
             raise BrowserError("not_found", "Browser was closed while waiting; call browser_goto again.")
-        return await self._start(slot, owner)
+        return await self._start(slot, owner, seen_epoch)
 
-    async def _start(self, slot: _Slot, owner: Owner) -> _Instance:
-        self._check_capacity(owner)
+    async def _start(self, slot: _Slot, owner: Owner, seen_epoch: int) -> _Instance:
+        await self._ensure_capacity(owner)
+        if slot.close_epoch != seen_epoch:
+            raise BrowserError("not_found", "Browser was closed while waiting; call browser_goto again.")
         inst = _Instance(owner, self._factory(owner, self.config))
         self._quota.add(inst)
         slot.current = inst
@@ -302,18 +310,60 @@ class BrowserRegistry:
         inst.state = "READY"
         return inst
 
-    def _check_capacity(self, owner: Owner) -> None:
+    def _capacity_pressure(self, owner: Owner) -> Literal["ok", "invocation", "total"]:
         limit = self.config.max_instances
-        if len(self._quota) >= limit:
-            raise BrowserError("unavailable", f"All {limit} browsers are in use; close one with browser_close first.")
         if owner.scope == "invocation" and limit > 1:
             held = sum(1 for inst in self._quota if inst.owner.scope == "invocation")
             if held >= limit - 1:
+                return "invocation"
+        if len(self._quota) >= limit:
+            return "total"
+        return "ok"
+
+    def _pick_idle_victim(self, owner: Owner, *, invocation_only: bool) -> tuple[_Slot, _Instance] | None:
+        candidates: list[tuple[int, float, _Slot, _Instance]] = []
+        for inst in self._quota:
+            if inst.owner.key == owner.key or inst.state != "READY":
+                continue
+            if invocation_only and inst.owner.scope != "invocation":
+                continue
+            slot = self._slots.get(inst.owner.key)
+            if slot is None or slot.current is not inst or slot.admitted > 0 or slot.lock.locked():
+                continue
+            # Evict idle invocation-scoped browsers before idle user sessions, oldest last_used first.
+            scope_rank = 0 if inst.owner.scope == "invocation" else 1
+            candidates.append((scope_rank, inst.last_used, slot, inst))
+        if not candidates:
+            return None
+        _, _, victim_slot, victim = min(candidates, key=lambda item: (item[0], item[1]))
+        return victim_slot, victim
+
+    async def _ensure_capacity(self, owner: Owner) -> None:
+        limit = self.config.max_instances
+        while (pressure := self._capacity_pressure(owner)) != "ok":
+            picked = self._pick_idle_victim(owner, invocation_only=(pressure == "invocation"))
+            if picked is None:
+                if pressure == "invocation":
+                    raise BrowserError(
+                        "unavailable",
+                        f"Sub-agents and workflow nodes may hold {limit - 1} of {limit} browsers; "
+                        "one stays reserved for the main chat.",
+                    )
                 raise BrowserError(
                     "unavailable",
-                    f"Sub-agents and workflow nodes may hold {limit - 1} of {limit} browsers; "
-                    "one stays reserved for the main chat.",
+                    f"All {limit} browsers are currently active or closing; wait for one to finish or close an active browser.",
                 )
+            victim_slot, victim = picked
+            logger.info(
+                "Browser quota (%d) full for %s; reclaiming idle browser owned by %s",
+                limit,
+                owner.key,
+                victim.owner.key,
+            )
+            task = self._begin_close(victim_slot, victim)
+            if task is not None:
+                with contextlib.suppress(BrowserError):
+                    await asyncio.shield(task)
 
     def _settle(self, slot: _Slot, inst: _Instance) -> None:
         inst.last_used = time.monotonic()
@@ -359,7 +409,12 @@ class BrowserRegistry:
             reason = repr(exc)
         except BaseException as exc:
             logger.warning("Graceful close of browser %s interrupted (%r); killing it", inst.owner.key, exc)
-            if self._terminate(inst):
+            try:
+                terminated = await asyncio.to_thread(self._terminate, inst)
+            except asyncio.CancelledError:
+                inst.close_task = None
+                raise
+            if terminated:
                 self._finish(inst)
             else:
                 inst.close_task = None
@@ -370,7 +425,7 @@ class BrowserRegistry:
             return
 
         logger.warning("Graceful close of browser %s failed (%s); killing it", inst.owner.key, reason)
-        if self._terminate(inst):
+        if await asyncio.to_thread(self._terminate, inst):
             self._finish(inst)
             return
 

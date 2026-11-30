@@ -354,8 +354,13 @@ def test_p1_cross_loop_recovery_retains_quota_for_refusing_driver() -> None:
 
 
 @pytest.mark.parametrize("op_timeout", [30.0, 0.0])
-async def test_p1_cancelled_operation_cannot_overlap_with_subsequent_call(op_timeout: float) -> None:
+async def test_p1_cancelled_operation_cannot_overlap_with_subsequent_call(
+    op_timeout: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """When a cancelled driver ignores cancel past grace, Registry moves it to CLOSING before unlocking."""
+    import icode_browser_use.runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_CALLER_CANCEL_GRACE_SECONDS", 0.05)
     op1_started = asyncio.Event()
     op1_release = asyncio.Event()
     active_ops = 0

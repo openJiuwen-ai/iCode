@@ -766,17 +766,17 @@ async def test_idle_reclaim_follows_owner_scope_and_atexit_calls_terminate_sync(
     assert drv2.terminated_sync == 1 and not drv2.is_open
 
 
-async def test_quota_enforced_across_starting_ready_closing_and_no_lru_eviction(
+async def test_quota_enforced_for_starting_active_closing_and_evicts_idle_ready(
     tmp_path: Path, _clean_runtime: list[FakeDriver]
 ) -> None:
     _configure(max_instances=1)
-    start_gate, close_gate = asyncio.Event(), asyncio.Event()
+    start_gate, act_gate, close_gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
     created: list[FakeDriver] = []
 
     def _factory(owner: Owner, config: BrowserConfig) -> FakeDriver:
         drv = FakeDriver(owner.key)
         if not created:
-            drv.start_gate, drv.close_gate = start_gate, close_gate
+            drv.start_gate, drv.act_gate, drv.close_gate = start_gate, act_gate, close_gate
         created.append(drv)
         return drv
 
@@ -784,19 +784,26 @@ async def test_quota_enforced_across_starting_ready_closing_and_no_lru_eviction(
     s1 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-1")
     s2 = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-2")
 
+    # 1. STARTING holds quota: s2 must fail fast without evicting.
     task_a = asyncio.create_task(adapter.browser_goto(s1, url="https://a.example"))
     await _wait_first_start(created)
     with pytest.raises(ToolError) as exc_starting:
         await adapter.browser_goto(s2, url="https://b.example")
     assert exc_starting.value.code == "unavailable" and len(created) == 1
 
+    # 2. READY with an in-flight operation (admitted > 0) holds quota: s2 must fail fast.
     start_gate.set()
     await task_a
-    with pytest.raises(ToolError) as exc_ready:
+    act_task = asyncio.create_task(adapter.browser_act(s1, [{"op": "scroll"}]))
+    await created[0].act_started.wait()
+    with pytest.raises(ToolError) as exc_active:
         await adapter.browser_goto(s2, url="https://b.example")
-    assert exc_ready.value.code == "unavailable"
+    assert exc_active.value.code == "unavailable"
     assert created[0].is_open and created[0].closed_async == 0
+    act_gate.set()
+    await act_task
 
+    # 3. CLOSING holds quota until exit is confirmed: s2 must fail fast.
     close_task = asyncio.create_task(adapter.browser_close(s1))
     await created[0].close_started.wait()
     with pytest.raises(ToolError) as exc_closing:
@@ -806,6 +813,10 @@ async def test_quota_enforced_across_starting_ready_closing_and_no_lru_eviction(
     close_gate.set()
     assert await close_task == "Browser closed."
     assert "[STATE] url=https://b.example" in await adapter.browser_goto(s2, url="https://b.example")
+
+    # 4. Once s2 is READY and idle (admitted == 0), s1 may evict s2 cleanly and reuse the slot.
+    assert "[STATE] url=https://c.example" in await adapter.browser_goto(s1, url="https://c.example")
+    assert not created[1].is_open and created[1].closed_async == 1 and created[2].is_open
 
 
 async def _wait_first_start(created: list[FakeDriver]) -> None:
@@ -818,16 +829,42 @@ async def test_quota_keeps_one_browser_reserved_for_the_main_chat(
     tmp_path: Path, _clean_runtime: list[FakeDriver]
 ) -> None:
     _configure(max_instances=2)
-    await adapter.browser_goto(_ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-1"), url="https://a.test")
-    with pytest.raises(ToolError) as exc_sub:
-        await adapter.browser_goto(
-            _ctx(tmp_path, invocation_type="workflow_node", invocation_id="wf-1"), url="https://b.test"
-        )
-    assert exc_sub.value.code == "unavailable" and "reserved for the main chat" in exc_sub.value.message
-    assert "[STATE]" in await adapter.browser_goto(_ctx(tmp_path), url="https://main.test")
-    with pytest.raises(ToolError) as exc_full:
-        await adapter.browser_goto(_ctx(tmp_path, session_id="sess-2"), url="https://other.test")
-    assert exc_full.value.code == "unavailable"
+    sub1_ctx = _ctx(tmp_path, invocation_type="sub_agent", invocation_id="sub-1")
+    wf1_ctx = _ctx(tmp_path, invocation_type="workflow_node", invocation_id="wf-1")
+    main_ctx = _ctx(tmp_path)
+
+    await adapter.browser_goto(sub1_ctx, url="https://a.test")
+    sub1_drv = _clean_runtime[0]
+    sub1_drv.act_gate = asyncio.Event()
+    sub1_op = asyncio.create_task(adapter.browser_act(sub1_ctx, [{"op": "scroll"}]))
+    await sub1_drv.act_started.wait()
+    try:
+        # While sub-1 is active, wf-1 cannot steal the main chat's reserved slot.
+        with pytest.raises(ToolError) as exc_sub:
+            await adapter.browser_goto(wf1_ctx, url="https://b.test")
+        assert exc_sub.value.code == "unavailable" and "reserved for the main chat" in exc_sub.value.message
+
+        # Main chat still gets its reserved slot.
+        assert "[STATE]" in await adapter.browser_goto(main_ctx, url="https://main.test")
+        main_drv = _clean_runtime[1]
+        main_drv.act_gate = asyncio.Event()
+        main_op = asyncio.create_task(adapter.browser_act(main_ctx, [{"op": "scroll"}]))
+        await main_drv.act_started.wait()
+        try:
+            # When all 2 browsers are active, another session fails fast.
+            with pytest.raises(ToolError) as exc_full:
+                await adapter.browser_goto(_ctx(tmp_path, session_id="sess-2"), url="https://other.test")
+            assert exc_full.value.code == "unavailable"
+        finally:
+            main_drv.act_gate.set()
+            await main_op
+    finally:
+        sub1_drv.act_gate.set()
+        await sub1_op
+
+    # Once sub-1 is idle, wf-1 reclaims sub-1 without touching main chat's browser.
+    assert "[STATE] url=https://b.test" in await adapter.browser_goto(wf1_ctx, url="https://b.test")
+    assert not sub1_drv.is_open and _clean_runtime[1].is_open
 
 
 async def test_start_failure_and_start_deadline_reclaim_quota_and_shared_close(
@@ -1220,10 +1257,12 @@ async def test_uncooperative_cancel_still_escalates_and_reclaims_on_deadline(
 
     drv.close = _wedged_close  # type: ignore[method-assign]
     t0 = asyncio.get_running_loop().time()
-    assert await adapter.browser_close(ctx) == "Browser closed."
-    assert asyncio.get_running_loop().time() - t0 < 1.0
-    assert drv.terminated_sync == 1 and not drv.is_open and not runtime_mod.registry._quota
-    unblock.set()
+    try:
+        assert await adapter.browser_close(ctx) == "Browser closed."
+        assert asyncio.get_running_loop().time() - t0 < 1.0
+        assert drv.terminated_sync == 1 and not drv.is_open and not runtime_mod.registry._quota
+    finally:
+        unblock.set()
 
 
 async def test_per_owner_close_boundary_and_stale_read_keeps_new_idle_timer(

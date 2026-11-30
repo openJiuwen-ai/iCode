@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from ..cdp import CDPClient
 from ..protocol import BrowserError, DialogInfo, ErrorCode
 from .observe import RefTable
 
+logger = logging.getLogger(__name__)
 _DOM_RUNTIME_JS = (Path(__file__).resolve().parent.parent / "dom_runtime.js").read_text(encoding="utf-8")
 _ISOLATED_WORLD_NAME = "icode_browser_v2"
 
@@ -246,3 +248,37 @@ async def settle_after_nav(
                 last_res = res_count
                 quiet_ticks = 0
         await sleep(0.06)
+
+
+async def install_navigation_fetch_guard(cdp: CDPClient, target_id: str, session_id: str) -> str | None:
+    """Install Document-level Fetch interception fail-closed; returns an error string if setup failed."""
+    try:
+        await cdp.send(
+            "Fetch.enable",
+            {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]},
+            session_id=session_id,
+            timeout=5.0,
+        )
+    except BrowserError as exc:
+        logger.error("Failed to install Document Fetch guard on target %s: %s", target_id, exc.message)
+        with contextlib.suppress(BrowserError):
+            await cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=2.0)
+        return f"Failed to install navigation guard: {exc.message}"
+    return None
+
+
+async def enable_page_session(cdp: CDPClient, target_id: str, session_id: str, *, waiting_for_debugger: bool) -> None:
+    """Resume a debugger-paused target and enable Page/Network domains for navigation tracking."""
+    if waiting_for_debugger:
+        try:
+            await cdp.send("Runtime.runIfWaitingForDebugger", session_id=session_id, timeout=5.0)
+        except BrowserError as exc:
+            logger.warning("Failed to resume attached target %s: %s", target_id, exc.message)
+    with contextlib.suppress(BrowserError):
+        await cdp.send("Page.enable", {}, session_id=session_id, timeout=5.0)
+        await cdp.send(
+            "Network.enable",
+            {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0},
+            session_id=session_id,
+            timeout=5.0,
+        )

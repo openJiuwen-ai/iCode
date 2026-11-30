@@ -5,12 +5,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import socket
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from ..policy import check_navigation_url, normalize_origin
-from ..protocol import BrowserError, PageState
+from ..protocol import BrowserError, ErrorCode, PageState
+
+if TYPE_CHECKING:
+    from ..cdp import CDPClient
+    from .tabs import TabState
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _CHALLENGE_INTERSTITIAL_MAX_ELEMENTS = 25
@@ -109,3 +115,40 @@ async def check_url_and_dns(url: str, allowed_origins: frozenset[str]) -> None:
             addr = addr.ipv4_mapped
         if not addr.is_global:
             raise BrowserError("blocked", f"Navigation to host {host!r} resolving to private IP {addr} is blocked.")
+
+
+async def handle_fetch_paused(
+    cdp: CDPClient,
+    params: dict[str, Any],
+    session_id: str,
+    tab: TabState | None,
+    allowed_origins: frozenset[str],
+) -> None:
+    """Enforce URL/DNS SSRF policy on paused Document navigations and fail or continue the request."""
+    request_id = str(params.get("requestId") or "")
+    if not request_id:
+        return
+    url = str((params.get("request") or {}).get("url") or "")
+    nav_error: tuple[ErrorCode, str] | None = None
+    if url and url != "about:blank":
+        try:
+            await check_url_and_dns(url, allowed_origins)
+        except BrowserError as exc:
+            nav_error = (exc.code, exc.message)
+    frame_id = str(params.get("frameId") or "")
+    is_main = tab is not None and (not frame_id or frame_id == tab.main_frame_id)
+    if nav_error is not None:
+        if is_main and tab is not None:
+            tab.nav_error = nav_error
+        with contextlib.suppress(BrowserError):
+            await cdp.send(
+                "Fetch.failRequest",
+                {"requestId": request_id, "errorReason": "BlockedByClient"},
+                session_id=session_id,
+                timeout=5.0,
+            )
+        return
+    if is_main and tab is not None:
+        tab.http_status = None
+    with contextlib.suppress(BrowserError):
+        await cdp.send("Fetch.continueRequest", {"requestId": request_id}, session_id=session_id, timeout=5.0)

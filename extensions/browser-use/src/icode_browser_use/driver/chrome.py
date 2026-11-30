@@ -18,7 +18,6 @@ from ..protocol import (
     ActionOutcome,
     BrowserError,
     DialogInfo,
-    ErrorCode,
     GotoAction,
     NormalizedStep,
     PageState,
@@ -32,8 +31,16 @@ from ..protocol import (
 )
 from .observe import RefTable, capture_page_state, capture_screenshot, query_dom_outcome, read_text_outcome
 from .pipeline import execute_batch
-from .security import check_url_and_dns, classify_navigation_warning
-from .tabs import TabState, await_dialog_interruptible, call_on_ref, call_runtime, settle_after_nav
+from .security import check_url_and_dns, classify_navigation_warning, handle_fetch_paused
+from .tabs import (
+    TabState,
+    await_dialog_interruptible,
+    call_on_ref,
+    call_runtime,
+    enable_page_session,
+    install_navigation_fetch_guard,
+    settle_after_nav,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +63,7 @@ class ChromeDriver:
         self._last_state: PageState | None = None
         self._closing = False
         self._closed = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._close_event = asyncio.Event()
         self._start_task: asyncio.Task[Any] | None = None
         self._tracking_popups = False
@@ -106,6 +114,7 @@ class ChromeDriver:
 
     async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
         self._on_disconnect = on_disconnect
+        self._loop = asyncio.get_running_loop()
         self._start_task = asyncio.current_task()
         ready_timeout = min(20.0, self._config.start_timeout) if self._config.start_timeout > 0 else 20.0
         try:
@@ -136,6 +145,7 @@ class ChromeDriver:
             cdp.on("Page.javascriptDialogOpening", self._on_dialog_opening)
             cdp.on("Page.javascriptDialogClosed", self._on_dialog_closed)
 
+            await cdp.send("Browser.setDownloadBehavior", {"behavior": "deny"}, timeout=5.0)
             await cdp.send(
                 "Target.setAutoAttach",
                 {
@@ -193,9 +203,26 @@ class ChromeDriver:
             await asyncio.to_thread(cleanup_profile, launch.profile_dir)
             self._closed = True
 
+    def _signal_close_event(self) -> None:
+        if self._close_event.is_set():
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            self._close_event.set()
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._close_event.set()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._close_event.set)
+
     def terminate_sync(self) -> None:
         self._closing = True
-        self._close_event.set()
+        self._signal_close_event()
         if (launch := self._launch) is None:
             self._closed = True
             return
@@ -223,18 +250,8 @@ class ChromeDriver:
         try:
             # Fail-closed: Document-level Fetch interception (browser-side) MUST succeed BEFORE releasing
             # the debugger pause. Page.enable runs in the renderer and must follow runIfWaitingForDebugger.
-            try:
-                await cdp.send(
-                    "Fetch.enable",
-                    {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]},
-                    session_id=session_id,
-                    timeout=5.0,
-                )
-            except BrowserError as exc:
-                logger.error("Failed to install Document Fetch guard on target %s: %s", target_id, exc.message)
-                self._attach_error = f"Failed to install navigation guard: {exc.message}"
-                with contextlib.suppress(BrowserError):
-                    await cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=2.0)
+            if err := await install_navigation_fetch_guard(cdp, target_id, session_id):
+                self._attach_error = err
                 self._first_tab_event.set()
                 return
 
@@ -253,19 +270,9 @@ class ChromeDriver:
             if not self._active_tab_id:
                 self._active_tab_id = tab_id
 
-            if params.get("waitingForDebugger"):
-                try:
-                    await cdp.send("Runtime.runIfWaitingForDebugger", session_id=session_id, timeout=5.0)
-                except BrowserError as exc:
-                    logger.warning("Failed to resume attached target %s: %s", target_id, exc.message)
-            with contextlib.suppress(BrowserError):
-                await cdp.send("Page.enable", {}, session_id=session_id, timeout=5.0)
-                await cdp.send(
-                    "Network.enable",
-                    {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0},
-                    session_id=session_id,
-                    timeout=5.0,
-                )
+            await enable_page_session(
+                cdp, target_id, session_id, waiting_for_debugger=bool(params.get("waitingForDebugger"))
+            )
             if self._tracking_popups:
                 self._popup_opened = True
             self._first_tab_event.set()
@@ -283,8 +290,28 @@ class ChromeDriver:
         self._refs.prune_tab(tab.tab_id)
         with contextlib.suppress(ValueError):
             self._tab_order.remove(tab.tab_id)
-        if self._active_tab_id == tab.tab_id:
+        was_active = self._active_tab_id == tab.tab_id
+        if was_active:
             self._active_tab_id = self._tab_order[-1] if self._tab_order else ""
+        active = self._tabs.get(self._active_tab_id)
+        if active is None:
+            self._last_state = None
+        elif was_active:
+            self._last_state = PageState(
+                url=active.url, title=active.title, tabs=self._tab_infos(), dialog=active.dialog
+            )
+        elif self._last_state is not None:
+            self._last_state = PageState(
+                url=self._last_state.url,
+                title=self._last_state.title,
+                tabs=self._tab_infos(),
+                dialog=self._last_state.dialog,
+                elements=self._last_state.elements,
+                headings=self._last_state.headings,
+                offscreen_count=self._last_state.offscreen_count,
+                http_status=self._last_state.http_status,
+                observation_notes=self._last_state.observation_notes,
+            )
 
     async def _on_target_info_changed(self, params: dict[str, Any], _sid: str | None) -> None:
         info = params.get("targetInfo") or {}
@@ -298,33 +325,12 @@ class ChromeDriver:
                 break
 
     async def _on_fetch_paused(self, params: dict[str, Any], session_id: str | None) -> None:
-        cdp, request_id = self._cdp, str(params.get("requestId") or "")
-        if cdp is None or cdp.closed or not request_id or not session_id:
+        cdp = self._cdp
+        if cdp is None or cdp.closed or not session_id:
             return
-        url = str((params.get("request") or {}).get("url") or "")
-        nav_error: tuple[ErrorCode, str] | None = None
-        if url and url != "about:blank":
-            try:
-                await check_url_and_dns(url, self._config.allowed_origins)
-            except BrowserError as exc:
-                nav_error = (exc.code, exc.message)
-        tab, frame_id = self._session_to_tab.get(session_id), str(params.get("frameId") or "")
-        is_main = tab is not None and (not frame_id or frame_id == tab.main_frame_id)
-        if nav_error is not None:
-            if is_main and tab is not None:
-                tab.nav_error = nav_error
-            with contextlib.suppress(BrowserError):
-                await cdp.send(
-                    "Fetch.failRequest",
-                    {"requestId": request_id, "errorReason": "BlockedByClient"},
-                    session_id=session_id,
-                    timeout=5.0,
-                )
-            return
-        if is_main and tab is not None:
-            tab.http_status = None
-        with contextlib.suppress(BrowserError):
-            await cdp.send("Fetch.continueRequest", {"requestId": request_id}, session_id=session_id, timeout=5.0)
+        await handle_fetch_paused(
+            cdp, params, session_id, self._session_to_tab.get(session_id), self._config.allowed_origins
+        )
 
     async def _on_response_received(self, params: dict[str, Any], session_id: str | None) -> None:
         if not session_id or params.get("type") != "Document":
@@ -533,8 +539,8 @@ class ChromeDriver:
             target = self._tabs.get(tab_id)
             if target is None:
                 raise BrowserError("not_found", f"Unknown tab_id {tab_id!r}.")
-            self._active_tab_id = target.tab_id
             await cdp.send("Target.activateTarget", {"targetId": target.target_id}, timeout=5.0)
+            self._active_tab_id = target.tab_id
             await self._settle_after_nav(target, wait_dom_event=False)
             return ActionOutcome(state=await self.capture_state(target))
         if action == "close":

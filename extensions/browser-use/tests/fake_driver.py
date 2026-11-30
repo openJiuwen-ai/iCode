@@ -35,6 +35,7 @@ class FakeDriver:
     def __init__(self, key: OwnerKey = ("fake", "session", "")) -> None:
         self.key = key
         self._open = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = asyncio.Event()
         self.state = PageState(url="about:blank", title="")
         self.calls: list[tuple[str, Any]] = []
@@ -81,6 +82,7 @@ class FakeDriver:
             raise BrowserError("unavailable", "Browser closed during the operation.")
 
     async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
+        self._loop = asyncio.get_running_loop()
         self.started_async += 1
         self.on_disconnect = on_disconnect
         self.partial_acquired = True
@@ -238,6 +240,18 @@ class FakeDriver:
 
     def terminate_sync(self) -> None:
         self.terminated_sync += 1
-        self._closed.set()
+        if not self._closed.is_set():
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                self._closed.set()
+            else:
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is loop:
+                    self._closed.set()
+                else:
+                    loop.call_soon_threadsafe(self._closed.set)
         self._open = False
         self.partial_acquired = False

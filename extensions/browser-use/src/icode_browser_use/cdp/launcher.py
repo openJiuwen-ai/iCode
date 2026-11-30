@@ -268,7 +268,17 @@ async def launch_chrome(
         return result
     except BaseException:
         if child is not None:
-            child.terminate_tree_sync(timeout=2.0)
+            try:
+                await child.terminate_tree(timeout=2.0)
+            except asyncio.CancelledError:
+                child.terminate_tree_sync(timeout=2.0)
+                if not child.alive:
+                    cleanup_profile(profile_dir)
+                raise
         if child is None or not child.alive:
-            cleanup_profile(profile_dir)
+            try:
+                await asyncio.to_thread(cleanup_profile, profile_dir)
+            except asyncio.CancelledError:
+                cleanup_profile(profile_dir)
+                raise
         raise
