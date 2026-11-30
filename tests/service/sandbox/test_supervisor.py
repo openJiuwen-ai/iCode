@@ -22,10 +22,10 @@ from types import ModuleType
 import httpx
 import pytest
 
-from chrys.service.sandbox import client, runtime_hold, supervisor
+from chrys.service.sandbox import backend, client, runtime_hold, supervisor
 from chrys.service.sandbox.backend import SandboxError, run_shell
 from chrys.service.sandbox.runtime_hold import RuntimeHold
-from tests.support.waiting import wait_for, wait_until
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for, wait_until
 
 _REAL_CHOOSE = supervisor._choose_listen_url
 _REAL_POLICY = supervisor._bundled_policy_path
@@ -681,6 +681,45 @@ async def test_shutdown_stops_a_still_leased_child_after_the_drain(monkeypatch: 
         await _settle(holder)
 
 
+async def test_shutdown_checks_its_condition_once_it_holds_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A runtime that starts while shutdown waits for the gate keeps the server it then leases."""
+    events: list[str] = []
+    _patch_recording_spawn(monkeypatch, events)
+
+    async def healthy(_base_url: str, _token: str) -> bool:
+        return True
+
+    monkeypatch.setattr(supervisor, "_health_ok", healthy)
+    await supervisor.ensure_started()
+    started = supervisor._server
+    live_runtime = False
+    gate = supervisor._gate()
+    await gate.acquire()
+    held = True
+    stopping = asyncio.create_task(supervisor.shutdown(unless=lambda: live_runtime))
+    try:
+        await wait_for(lambda: bool(gate._waiters) or stopping.done(), description="shutdown waits for the gate")
+        assert not stopping.done()
+        live_runtime = True
+        gate.release()
+        held = False
+        await stopping
+        assert events == ["spawn:0"]
+        assert supervisor._server is started
+        holder, release = await _start_lease_holder("guarded")
+        release.set()
+        await holder
+        assert events == ["spawn:0"]
+        live_runtime = False
+        await supervisor.shutdown(unless=lambda: live_runtime)
+        assert events == ["spawn:0", "close:0"]
+        assert supervisor._server is None
+    finally:
+        if held:
+            gate.release()
+        await _settle(stopping)
+
+
 async def test_a_cancelled_lease_release_still_stops_its_retired_child(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cancelling a command while its release waits for the gate does not strand the lease."""
     tokens = iter(["first-token", "second-token"])
@@ -893,6 +932,51 @@ async def test_the_last_runtime_release_deletes_the_sandboxes_on_each_configured
     ]
     # Nothing deleted stays cached: the next command creates a new sandbox.
     assert await _run_in(_UrlSettings("http://a.test"), one) == "a.test-box2"
+
+
+def _hold_external_sandboxes(monkeypatch: pytest.MonkeyPatch, count: int) -> tuple[list[str], asyncio.Event]:
+    """``count`` sandboxes cached for ``http://a.test``, whose DELETEs wait for the returned event."""
+    backend._external_servers["http://a.test"] = "token"
+    backend._server_key = "http://a.test"
+    backend._writable_by_root.update({f"/work/{index}": f"box-{index}" for index in range(count)})
+    arrived: list[str] = []
+    answer = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        arrived.append(request.url.path.removeprefix("/api/v1/sandboxes/"))
+        await answer.wait()
+        return httpx.Response(200, json={})
+
+    def new_client(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(**{**kwargs, "transport": httpx.MockTransport(handler)})
+
+    monkeypatch.setattr(client, "_new_client", new_client)
+    return arrived, answer
+
+
+async def test_exit_deletes_on_one_service_run_side_by_side_up_to_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow answer does not hold back the ids after it, and no more than the cap are in flight."""
+    arrived, answer = _hold_external_sandboxes(monkeypatch, 7)
+    monkeypatch.setattr(backend, "_EXIT_DELETE_CONCURRENCY", 3)
+    releasing = asyncio.create_task(backend.release_external_sandboxes())
+    try:
+        await wait_for(lambda: len(arrived) == 3 or releasing.done(), description="three deletes are in flight")
+        assert not releasing.done()
+        assert not await wait_until(lambda: len(arrived) > 3, timeout=0.2)
+        answer.set()
+        await releasing
+        assert sorted(arrived) == [f"box-{index}" for index in range(7)]
+    finally:
+        answer.set()
+        await _settle(releasing)
+
+
+async def test_exit_deletes_stop_at_the_exit_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    arrived, _answer = _hold_external_sandboxes(monkeypatch, 2)
+    monkeypatch.setattr(backend, "_EXIT_DELETE_SECONDS", 0.05)
+    await asyncio.wait_for(backend.release_external_sandboxes(), ENGINE_TURN_TIMEOUT)
+    assert sorted(arrived) == ["box-0", "box-1"]
+    assert backend._writable_by_root == {}
 
 
 async def test_a_configured_url_retires_the_bundled_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

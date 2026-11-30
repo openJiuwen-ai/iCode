@@ -5542,6 +5542,10 @@
       ],
       "release_external_sandboxes.delete_on": [
         ["wrapper", "async with connect(url, servers[url], _STOP_TIMEOUT_SECONDS, trust_env=True)", "unresolved", "chrys.service.sandbox.client.connect"],
+        ["gather", "await asyncio.gather(*(delete_one(client, sandbox_id) for sandbox_id in ids))", "unresolved"]
+      ],
+      "release_external_sandboxes.delete_on.delete_one": [
+        ["async_context", "async with slots", "unresolved"],
         ["wrapper", "await _delete_quietly(client, sandbox_id)", "unresolved", "chrys.service.sandbox.backend._delete_quietly"]
       ],
       "run_shell": [
@@ -5562,7 +5566,7 @@
     "chrys.service.sandbox.runtime_hold": {
       "RuntimeHold.release": [
         ["wrapper", "await release_external_sandboxes()", "unresolved", "chrys.service.sandbox.backend.release_external_sandboxes"],
-        ["wrapper", "await shutdown()", "unresolved", "chrys.service.sandbox.supervisor.shutdown"]
+        ["wrapper", "await shutdown(unless=_runtime_live)", "unresolved", "chrys.service.sandbox.supervisor.shutdown"]
       ],
       "retire_bundled_server": [
         ["wrapper", "await retire()", "unresolved", "chrys.service.sandbox.supervisor.retire"]
@@ -5620,7 +5624,7 @@
         ["wrapper", "await finish_close(asyncio.create_task(_stop_server(running)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "_shutdown": [
-        ["wrapper", "await finish_close(asyncio.create_task(_shutdown_retained()))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+        ["wrapper", "await finish_close(asyncio.create_task(_shutdown_retained(unless)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "_shutdown_retained": [
         ["async_context", "async with _gate()", "unresolved"],
@@ -5657,7 +5661,7 @@
         ["wrapper", "await _retire_current()", "unresolved", "chrys.service.sandbox.supervisor._retire_current"]
       ],
       "shutdown": [
-        ["wrapper", "await _shutdown()", "unresolved", "chrys.service.sandbox.supervisor._shutdown"]
+        ["wrapper", "await _shutdown(unless)", "unresolved", "chrys.service.sandbox.supervisor._shutdown"]
       ]
     },
     "chrys.service.session.persistence": {

@@ -49,7 +49,9 @@ class RuntimeHold:
     was never acquired releases nothing. When the last held runtime releases,
     this process has no runtime left to run sandboxed commands: the sandboxes
     it created on a configured ``sandbox.url`` are deleted there, and
-    ``supervisor.shutdown`` stops every bundled server.
+    ``supervisor.shutdown`` stops every bundled server. A runtime acquired
+    while those deletes run keeps the bundled server: shutdown checks for a
+    live runtime where it chooses what to stop.
     """
 
     def __init__(self) -> None:
@@ -78,4 +80,8 @@ class RuntimeHold:
         finally:
             from chrys.service.sandbox.supervisor import shutdown
 
-            await shutdown()
+            await shutdown(unless=_runtime_live)
+
+
+def _runtime_live() -> bool:
+    return _runtimes > 0

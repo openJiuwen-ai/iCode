@@ -188,6 +188,7 @@ _HTTP_TIMEOUT_SLACK_SECONDS = 15.0
 _STOP_TIMEOUT_SECONDS = 2.0
 # Process exit waits at most this long for configured services to delete their sandboxes.
 _EXIT_DELETE_SECONDS = 5.0
+_EXIT_DELETE_CONCURRENCY = 8
 _MAX_READY_ERROR_CHARS = 200
 # Scheme, "://", and the rest of the token, userinfo and path included.
 _READY_ERROR_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
@@ -303,6 +304,8 @@ async def release_external_sandboxes() -> None:
     for good. The bundled server is stopped instead, which removes its own.
     The whole release is bounded by ``_EXIT_DELETE_SECONDS``; a service that
     does not answer keeps its sandboxes, and nothing here fails the exit.
+    Up to ``_EXIT_DELETE_CONCURRENCY`` DELETEs run at once on each service,
+    so one slow answer does not use up the budget of the ids after it.
     """
     servers = dict(_external_servers)
     _external_servers.clear()
@@ -312,9 +315,14 @@ async def release_external_sandboxes() -> None:
     from chrys.service.sandbox.client import connect
 
     async def delete_on(url: str, ids: tuple[str, ...]) -> None:
-        async with connect(url, servers[url], _STOP_TIMEOUT_SECONDS, trust_env=True) as client:
-            for sandbox_id in ids:
+        slots = asyncio.Semaphore(_EXIT_DELETE_CONCURRENCY)
+
+        async def delete_one(client: httpx.AsyncClient, sandbox_id: str) -> None:
+            async with slots:
                 await _delete_quietly(client, sandbox_id)
+
+        async with connect(url, servers[url], _STOP_TIMEOUT_SECONDS, trust_env=True) as client:
+            await asyncio.gather(*(delete_one(client, sandbox_id) for sandbox_id in ids))
 
     async def delete_all() -> None:
         with contextlib.suppress(TimeoutError):
@@ -1079,17 +1087,26 @@ def _hidden_host_paths() -> tuple[str, ...]:
 def _sensitive_readonly_binds(mounts: Sequence[str]) -> list[dict[str, str]]:
     """Read-only covers for account paths that exist inside ``mounts``.
 
-    Relative names are covered at the mount root. The real iCode config
-    directory is covered as well when an ancestor of it is the mount, which
-    keeps ``~/.chrys`` unwritable when the writable mount is the parent of the
-    account home, even on a server that cannot hide it.
+    Relative names are covered at the mount root, and under the real path of
+    this account's home when the mount is an ancestor of it (``/home`` holds
+    ``/home/user/.ssh``). The real iCode config directory is covered as well
+    when an ancestor of it is the mount, which keeps ``~/.chrys`` unwritable
+    when the writable mount is the parent of the account home, even on a
+    server that cannot hide it. Other accounts' homes are not covered.
     """
     covers: list[dict[str, str]] = []
     seen: set[str] = set()
+    homes = tuple(dict.fromkeys(os.path.realpath(home) for home in _account_homes()))
     for mount in mounts:
         physical_mount = os.path.realpath(mount)
         for parts in _SENSITIVE_RELATIVE_PARTS:
             _append_cover(covers, seen, _sensitive_cover_path(mount, physical_mount, parts))
+        for home in homes:
+            if home == physical_mount or not _same_or_inside_physical(physical_mount, home):
+                continue
+            for parts in _SENSITIVE_RELATIVE_PARTS:
+                absolute = os.path.join(home, *parts)
+                _append_cover(covers, seen, _account_control_cover(mount, physical_mount, absolute))
         for absolute in _account_control_dirs():
             _append_cover(covers, seen, _account_control_cover(mount, physical_mount, absolute))
     return covers

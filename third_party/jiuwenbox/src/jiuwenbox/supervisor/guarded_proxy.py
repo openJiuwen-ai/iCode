@@ -28,10 +28,17 @@ client sees the cut instead of a later response spliced into the body.
 ends after ``_IDLE_TIMEOUT_SECONDS`` with no bytes moving in either
 direction; a slow transfer that keeps moving is not cut. :meth:`GuardedProxy.close`
 stops accepting and shuts down every open connection.
+
+Each connection is served by a host thread, outside the sandbox's process
+limit, so connections are admitted against ``_MAX_CONNECTIONS`` per proxy
+and ``_MAX_PROCESS_CONNECTIONS`` across every proxy in the process. A
+connection over either limit, or one whose thread cannot start, gets ``503``
+and is closed; the proxy keeps accepting.
 """
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import logging
 import re
@@ -60,6 +67,12 @@ _CONTINUE_WAIT_SECONDS = 1.0
 # How long the rest of a request body is read and dropped after an early
 # response, so that closing does not reset the connection under it.
 _LINGER_SECONDS = 2.0
+# Connections served at once by one proxy, and by every proxy in the process.
+_MAX_CONNECTIONS = 128
+_MAX_PROCESS_CONNECTIONS = 512
+# Pause after ``accept`` fails for lack of descriptors or memory, so a full
+# table does not spin the accept thread.
+_ACCEPT_BACKOFF_SECONDS = 0.1
 
 # Ranges a sandboxed command must not reach through the proxy, on top of
 # every address ``ipaddress`` does not call global.
@@ -213,6 +226,29 @@ class _Connections:
             self.close(sock)
 
 
+class _Slots:
+    """A count of connections in service, up to ``limit``."""
+
+    def __init__(self, limit: int) -> None:
+        self._lock = threading.Lock()
+        self._limit = limit
+        self.active = 0
+
+    def take(self) -> bool:
+        with self._lock:
+            if self.active >= self._limit:
+                return False
+            self.active += 1
+            return True
+
+    def give(self) -> None:
+        with self._lock:
+            self.active -= 1
+
+
+_process_slots = _Slots(_MAX_PROCESS_CONNECTIONS)
+
+
 class GuardedProxy:
     """One unix-socket HTTP proxy for a single sandbox."""
 
@@ -221,6 +257,7 @@ class GuardedProxy:
         self._listener: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._connections = _Connections()
+        self._slots = _Slots(_MAX_CONNECTIONS)
 
     def serve(self, path: Path) -> None:
         """Bind ``path`` and accept connections until :meth:`close`."""
@@ -266,14 +303,64 @@ class GuardedProxy:
         while True:
             try:
                 client, _ = listener.accept()
-            except OSError:
+            except OSError as exc:
+                if self._listener is not listener:
+                    return
+                if exc.errno in _ACCEPT_RETRY_ERRNOS:
+                    logger.warning("guarded proxy: accept failed, retrying: %s", exc)
+                    time.sleep(_ACCEPT_BACKOFF_SECONDS)
+                    continue
+                if exc.errno == errno.ECONNABORTED:
+                    continue
+                logger.exception("guarded proxy: accept failed; the proxy stops accepting")
                 return
+            self._admit(client)
+
+    def _admit(self, client: socket.socket) -> None:
+        if not self._slots.take():
+            _refuse(client)
+            return
+        if not _process_slots.take():
+            self._slots.give()
+            _refuse(client)
+            return
+        try:
             threading.Thread(
-                target=_handle_client,
-                args=(client, self._connections),
+                target=self._serve_admitted,
+                args=(client,),
                 name="jiuwenbox-guarded-proxy-conn",
                 daemon=True,
             ).start()
+        except RuntimeError:
+            logger.warning(
+                "guarded proxy: cannot start a connection thread; refusing the connection"
+            )
+            self._release_slot()
+            _refuse(client)
+
+    def _serve_admitted(self, client: socket.socket) -> None:
+        try:
+            _handle_client(client, self._connections)
+        finally:
+            self._release_slot()
+
+    def _release_slot(self) -> None:
+        _process_slots.give()
+        self._slots.give()
+
+
+_ACCEPT_RETRY_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
+_UNAVAILABLE = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+
+def _refuse(client: socket.socket) -> None:
+    """Answer ``503`` without waiting on the client, then close."""
+    try:
+        client.setblocking(False)
+        client.send(_UNAVAILABLE)
+    except OSError:
+        pass
+    _close_quietly(client)
 
 
 _REJECTED = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

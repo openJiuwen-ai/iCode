@@ -59,7 +59,7 @@ iCode 不会以 root 启动这个沙箱。如果以 root 启动 iCode，沙箱�
 
 工作区会以可写方式挂载到沙箱内，命令可以读取和修改其中的文件。这些修改写在你计算机上的工作区里。停止沙箱不会撤销命令已经写在那里的文件。
 
-可写范围是本次会话的工作区，也就是启动 iCode 时所在的目录。在主目录中启动 iCode 时，主目录里其余的文件仍然可写。下面这些路径如果是工作区里的真实文件或目录，会保持只读：`.ssh`、`.bashrc`、`.bash_profile`、`.profile`、`.zshrc`、`.zprofile`、`.zshenv`、`.zlogin`、`.gitconfig`、`.git-credentials`、`.gnupg`、`.pypirc`、`.npmrc`、`.wgetrc`、`.curlrc`、`.azure`、`.config/gh`、`.config/git`、`.config/gcloud`、`.config/glab`、`.config/configstore`、`.local/share/keyrings`、`.aws`、`.kube`、`.docker`、`.netrc`。同名的符号链接不会被盖住。沙箱限制的是命令能写入的位置。
+可写范围是本次会话的工作区，也就是启动 iCode 时所在的目录。在主目录中启动 iCode 时，主目录里其余的文件仍然可写。下面这些路径如果是工作区里的真实文件或目录，会保持只读：`.ssh`、`.bashrc`、`.bash_profile`、`.profile`、`.zshrc`、`.zprofile`、`.zshenv`、`.zlogin`、`.gitconfig`、`.git-credentials`、`.gnupg`、`.pypirc`、`.npmrc`、`.wgetrc`、`.curlrc`、`.azure`、`.config/gh`、`.config/git`、`.config/gcloud`、`.config/glab`、`.config/configstore`、`.local/share/keyrings`、`.aws`、`.kube`、`.docker`、`.netrc`。工作区包含你的主目录时（例如在 `/home` 中启动 iCode），主目录里的这些路径同样保持只读；其他账户的主目录没有这层保护。同名的符号链接不会被盖住。沙箱限制的是命令能写入的位置。
 
 沙箱中的命令看不到 iCode 自己的设置文件夹（`~/.chrys`），也看不到保存会话的文件夹。如果工作区包含它们（例如你在主目录中启动了 iCode），它们在沙箱里是空的只读目录。Shell 命令所在的目录如果位于其中，命令会被拒绝并报错。在 `~/.chrys` 内部的某个文件夹中启动 iCode 仍然可以正常使用，那个文件夹照常可见。如果 `sandbox.url` 上是不能隐藏这些文件夹的旧版沙箱服务，只要工作区包含其中之一，命令就会被拒绝并报错：请升级该服务，或在不包含它们的文件夹中启动 iCode。
 
@@ -75,7 +75,7 @@ iCode 不会以 root 启动这个沙箱。如果以 root 启动 iCode，沙箱�
 
 `sandbox.network` 决定命令有没有网络。
 
-- `guarded`，默认值：命令不在这台计算机的网络上。使用 `HTTP_PROXY` 的程序可以访问公网地址，所以安装软件包仍然可以。代理拒绝这台计算机、私有网络，以及云元数据地址 `169.254.169.254`。代理连接如果五分钟内两个方向都没有数据传输，就会被关闭；仍在传输的慢速下载不会被中断。不使用代理的程序没有网络。
+- `guarded`，默认值：命令不在这台计算机的网络上。使用 `HTTP_PROXY` 的程序可以访问公网地址，所以安装软件包仍然可以。代理拒绝这台计算机、私有网络，以及云元数据地址 `169.254.169.254`。代理连接如果五分钟内两个方向都没有数据传输，就会被关闭；仍在传输的慢速下载不会被中断。代理每个沙箱最多同时处理 128 个连接，同一个沙箱服务的所有沙箱合计最多 512 个；超出的连接会收到错误（`503`），直到有连接关闭。不使用代理的程序没有网络。
 - `host`：命令使用这台计算机的网络。它可以访问这台计算机上的服务，也可以访问互联网，包括云实例的元数据地址。
 - `offline`：命令没有网络。它不能访问这台计算机上的服务、互联网或代理。
 

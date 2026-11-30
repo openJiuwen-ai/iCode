@@ -388,6 +388,50 @@ async def test_account_control_dirs_under_an_ancestor_mount_are_covered(
     ]
 
 
+async def test_account_files_under_an_ancestor_mount_of_the_home_are_covered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A writable ``/home`` covers ``/home/user/.ssh`` and the rest; another account's files are left alone."""
+    home = tmp_path / "home"
+    user = home / "user"
+    (user / ".ssh").mkdir(parents=True)
+    (user / ".aws").mkdir()
+    (user / ".config" / "gh").mkdir(parents=True)
+    (user / ".bashrc").write_text("", encoding="utf-8")
+    (home / "other" / ".ssh").mkdir(parents=True)
+    monkeypatch.setattr(backend, "_account_homes", lambda: (str(user),))
+    monkeypatch.setattr(backend, "_icode_config_dir", lambda: str(tmp_path / "missing-chrys"))
+    physical = _physical(home)
+    script = _Script()
+    await _run(script, monkeypatch, cwd=str(home), workspace_root=str(home))
+    covered = os.path.join(physical, "user")
+    assert _bind_mounts(script) == [
+        _bind(physical, "rw"),
+        _bind(os.path.join(covered, ".ssh"), "ro"),
+        _bind(os.path.join(covered, ".bashrc"), "ro"),
+        _bind(os.path.join(covered, ".config", "gh"), "ro"),
+        _bind(os.path.join(covered, ".aws"), "ro"),
+    ]
+
+
+async def test_an_account_file_symlinked_out_of_an_ancestor_mount_is_not_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    user = home / "user"
+    user.mkdir(parents=True)
+    outside = tmp_path / "outside-ssh"
+    outside.mkdir()
+    symlink_or_skip(user / ".ssh", outside, target_is_directory=True)
+    monkeypatch.setattr(backend, "_account_homes", lambda: (str(user),))
+    monkeypatch.setattr(backend, "_icode_config_dir", lambda: str(tmp_path / "missing-chrys"))
+    script = _Script()
+    await _run(script, monkeypatch, cwd=str(home), workspace_root=str(home))
+    assert _bind_mounts(script) == [_bind(_physical(home), "rw")]
+
+
 def test_icode_config_dir_is_the_platform_config_dir() -> None:
     """Not ``Path.home() / ".chrys"``: the config directory can live elsewhere."""
     from chrys.foundation.platform import get_platform

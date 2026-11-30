@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 import pytest
 
@@ -23,8 +24,9 @@ async def test_a_shutdown_cancelled_in_the_workflow_drain_still_returns_the_sand
     monkeypatch.setattr(runtime_hold, "_runtimes", 0)
     stops: list[str] = []
 
-    async def shutdown() -> None:
-        stops.append("shutdown")
+    async def shutdown(*, unless: Callable[[], bool] | None = None) -> None:
+        if unless is None or not unless():
+            stops.append("shutdown")
 
     monkeypatch.setattr(supervisor, "shutdown", shutdown)
     first, _main, _child = await build_recipe_engine(

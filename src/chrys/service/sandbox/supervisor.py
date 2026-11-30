@@ -51,7 +51,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -559,24 +559,31 @@ async def retire() -> None:
         await _retire_current()
 
 
-async def shutdown() -> None:
+async def shutdown(*, unless: Callable[[], bool] | None = None) -> None:
     """Stop every bundled server; this process has no runtime left to use one.
 
     Unleased servers stop at once. A server a command still leases is given
     ``_LEASE_DRAIN_SECONDS`` for that lease to end and stop it, then is stopped
     anyway, so no server outlives the process that started it. Each server is
     closed exactly once, by SIGTERM and then close.
+
+    ``unless`` is checked under the gate, where the servers to stop are chosen;
+    when it returns True nothing is stopped. A runtime that started after the
+    caller decided to shut down can then keep the server it leases. Once the
+    servers are chosen, a new command gets a new server.
     """
-    await _shutdown()
+    await _shutdown(unless)
 
 
-async def _shutdown() -> None:
-    await finish_close(asyncio.create_task(_shutdown_retained()))
+async def _shutdown(unless: Callable[[], bool] | None = None) -> None:
+    await finish_close(asyncio.create_task(_shutdown_retained(unless)))
 
 
-async def _shutdown_retained() -> None:
+async def _shutdown_retained(unless: Callable[[], bool] | None = None) -> None:
     global _server
     async with _gate():
+        if unless is not None and unless():
+            return
         children = [child for child in (_server, *_retired) if child is not None]
         _server = None
         leased = [child for child in children if child.leases > 0]

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import json
 import logging
 import os
@@ -226,6 +227,10 @@ class SandboxManager:
         # and finishes once it ends. A later delete of that id waits for it
         # instead of cleaning up a second time.
         self._deferred_deletes: dict[str, asyncio.Task[None]] = {}
+        # At most one per registered ref: its cleanup. Every delete of that ref
+        # waits for it, so a second delete cannot clean up after the id was
+        # freed and taken by a new sandbox.
+        self._finishing: dict[str, tuple[SandboxRef, asyncio.Task[None]]] = {}
         # 空闲沙箱淘汰: 后台 reaper task 句柄 + stop event。``None`` 表示当前没有
         # reaper 在跑 (idle_timeout 未配置 / 已被禁用 / 服务尚未 startup)。
         self._idle_reaper_task: asyncio.Task | None = None
@@ -968,6 +973,10 @@ class SandboxManager:
         the start ends and this call returns (or reraises) without it. A
         delete of an id that already has such a task waits, within the same
         bound, for that task instead.
+
+        The cleanup runs once per ref, in its own task: concurrent deletes of
+        one sandbox all wait for the same cleanup, and a cancelled caller
+        stops waiting while the cleanup goes on.
         """
         async with self._lock:
             ref = self._get_sandbox(sandbox_id)
@@ -996,7 +1005,31 @@ class SandboxManager:
                     DELETE_START_WAIT_SECONDS,
                 )
                 return
-        await self._finish_delete(ref, runtime)
+        await self._finish_delete_once(ref, runtime)
+
+    async def _finish_delete_once(self, ref: SandboxRef, runtime: RuntimeAdapter) -> None:
+        sandbox_id = ref.id
+        entry = self._finishing.get(sandbox_id)
+        if entry is not None and entry[0] is ref:
+            finish = entry[1]
+        else:
+            finish = asyncio.get_running_loop().create_task(self._finish_delete(ref, runtime))
+            self._finishing[sandbox_id] = (ref, finish)
+
+            def _forget(done: asyncio.Task[None]) -> None:
+                current = self._finishing.get(sandbox_id)
+                if current is not None and current[1] is done:
+                    del self._finishing[sandbox_id]
+                if not done.cancelled() and done.exception() is not None:
+                    logger.warning(
+                        "Cleanup of sandbox %s failed",
+                        sandbox_id,
+                        exc_info=done.exception(),
+                    )
+
+            finish.add_done_callback(_forget)
+        await asyncio.wait({finish})
+        finish.result()
 
     def _defer_delete(
         self,
@@ -1007,9 +1040,7 @@ class SandboxManager:
         sandbox_id = ref.id
         if sandbox_id in self._deferred_deletes:
             return
-        task = asyncio.get_running_loop().create_task(
-            self._delete_after_start(start, ref, runtime)
-        )
+        task = asyncio.get_running_loop().create_task(self._delete_after_start(start, ref, runtime))
         self._deferred_deletes[sandbox_id] = task
 
         def _forget(done: asyncio.Task[None]) -> None:
@@ -1025,10 +1056,9 @@ class SandboxManager:
         runtime: RuntimeAdapter,
     ) -> None:
         await asyncio.wait({start})
-        try:
-            await self._finish_delete(ref, runtime)
-        except Exception:
-            logger.exception("Deferred delete of sandbox %s failed", ref.id)
+        # The cleanup task logs its own failure.
+        with contextlib.suppress(Exception):
+            await self._finish_delete_once(ref, runtime)
 
     async def _finish_delete(self, ref: SandboxRef, runtime: RuntimeAdapter) -> None:
         sandbox_id = ref.id

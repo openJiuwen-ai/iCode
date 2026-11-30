@@ -884,6 +884,41 @@ async def test_shutdown_deletes_sandboxes_concurrently(
     assert await manager.list_sandboxes() == []
 
 
+async def test_concurrent_deletes_of_one_sandbox_share_one_cleanup(
+    jiuwenbox_importable: None,
+    tmp_path: Path,
+) -> None:
+    """The second delete waits for the first one's cleanup; a cancelled first caller does not stop it."""
+    from jiuwenbox.models.sandbox import SandboxSpec
+
+    from tests.support.waiting import wait_for, wait_until
+
+    runtime = _GatedCleanupRuntime()
+    manager = _route_manager(tmp_path, runtime)
+    await manager.create_sandbox(SandboxSpec(env={}, sandbox_id="held"))
+    first = asyncio.create_task(manager.delete_sandbox("held"))
+    try:
+        await wait_for(lambda: runtime.cleaned == ["held"] or first.done(), description="the first cleanup is held")
+        assert not first.done()
+        second = asyncio.create_task(manager.delete_sandbox("held"))
+        assert not await wait_until(lambda: len(runtime.cleaned) > 1 or second.done(), timeout=0.2)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        assert not second.done()
+        runtime.release.set()
+        await second
+        assert runtime.cleaned == ["held"]
+        assert await manager.list_sandboxes() == []
+        assert manager._finishing == {}
+        # The id is free again; the new sandbox keeps running.
+        await manager.create_sandbox(SandboxSpec(env={}, sandbox_id="held"))
+        assert runtime.cleaned == ["held"]
+        assert [item.id for item in await manager.list_sandboxes()] == ["held"]
+    finally:
+        runtime.release.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+
 async def test_shutdown_lets_an_earlier_deferred_delete_finish_instead_of_cleaning_up_twice(
     jiuwenbox_importable: None,
     tmp_path: Path,

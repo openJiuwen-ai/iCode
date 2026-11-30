@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -91,8 +92,9 @@ async def test_the_last_live_engine_to_shut_down_stops_the_bundled_sandbox(
     monkeypatch.setattr(runtime_hold, "_runtimes", 0)
     stops: list[str] = []
 
-    async def shutdown() -> None:
-        stops.append("shutdown")
+    async def shutdown(*, unless: Callable[[], bool] | None = None) -> None:
+        if unless is None or not unless():
+            stops.append("shutdown")
 
     monkeypatch.setattr(supervisor, "shutdown", shutdown)
     first = agent_engine(EventBus(), settings=Settings())

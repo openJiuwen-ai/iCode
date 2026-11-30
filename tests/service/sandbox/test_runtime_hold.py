@@ -4,10 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+
 import pytest
 
-from chrys.service.sandbox import runtime_hold, supervisor
+from chrys.service.sandbox import backend, runtime_hold, supervisor
 from chrys.service.sandbox.runtime_hold import RuntimeHold
+from tests.support.waiting import wait_for
 
 
 @pytest.fixture
@@ -16,8 +20,9 @@ def stops(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(runtime_hold, "_runtimes", 0)
     recorded: list[str] = []
 
-    async def shutdown() -> None:
-        recorded.append("shutdown")
+    async def shutdown(*, unless: Callable[[], bool] | None = None) -> None:
+        if unless is None or not unless():
+            recorded.append("shutdown")
 
     monkeypatch.setattr(supervisor, "shutdown", shutdown)
     return recorded
@@ -52,3 +57,33 @@ async def test_a_hold_never_acquired_releases_nothing(stops: list[str]) -> None:
     assert stops == []
     await live.release()
     assert stops == ["shutdown"]
+
+
+async def test_a_runtime_acquired_while_the_last_release_deletes_keeps_the_server(
+    stops: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The release decided to shut down before the new runtime came; the new runtime still keeps the server."""
+    deleting = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def release_external_sandboxes() -> None:
+        deleting.set()
+        await finish.wait()
+
+    monkeypatch.setattr(runtime_hold, "_external_used", True)
+    monkeypatch.setattr(backend, "release_external_sandboxes", release_external_sandboxes)
+    old, new = RuntimeHold(), RuntimeHold()
+    old.acquire()
+    releasing = asyncio.create_task(old.release())
+    try:
+        await wait_for(lambda: deleting.is_set() or releasing.done(), description="the release deletes")
+        assert not releasing.done()
+        new.acquire()
+        finish.set()
+        await releasing
+        assert stops == []
+        await new.release()
+        assert stops == ["shutdown"]
+    finally:
+        finish.set()
+        await asyncio.gather(releasing, return_exceptions=True)
