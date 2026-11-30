@@ -134,6 +134,18 @@
   function isSameOrLabelFor(hit, target) {
     if (!hit || !target) return false;
     if (hit === target || target.contains(hit)) return true;
+    for (let n = hit, hops = 0; n && hops < 16; hops += 1) {
+      if (n === target || target.contains(n)) return true;
+      n = n.assignedSlot || n.parentNode || n.host || null;
+    }
+    if (typeof target.querySelectorAll === "function") {
+      for (const slot of target.querySelectorAll("slot")) {
+        if (typeof slot.assignedNodes !== "function") continue;
+        for (const node of slot.assignedNodes({ flatten: true })) {
+          if (node === hit || (node.nodeType === 1 && node.contains(hit))) return true;
+        }
+      }
+    }
     if (hit.tagName === "LABEL" && (hit.control === target || hit.contains(target))) return true;
     if (target.labels) {
       for (const lbl of target.labels) {
@@ -393,7 +405,7 @@
 
   function readTextOn(target, offset, maxChars) {
     if (!target || !target.isConnected) return fail("not_found", "Element is no longer connected.");
-    const clean = String((target.innerText || target.textContent) || "").replace(/\r\n/g, "\n").trim();
+    const clean = readSafeText(target, false, true).replace(/\r\n/g, "\n").trim();
     const chars = Array.from(clean);
     const start = Math.max(0, Number(offset) || 0);
     const limit = Math.max(1, Number(maxChars) || 3500);
@@ -456,31 +468,47 @@
     return ("value" in node && node.value) || node.textContent ? "[REDACTED]" : "";
   }
 
-  function collectSafeText(node, exact) {
+  const BLOCK_TAGS = new Set([
+    "address", "article", "aside", "blockquote", "dd", "div", "dl", "dt", "fieldset", "figcaption",
+    "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main",
+    "nav", "ol", "p", "pre", "section", "table", "tr", "ul",
+  ]);
+
+  function collectSafeText(node, exact, multiline) {
     if (!node) return "";
     if (node.nodeType === 3) return String(node.nodeValue || "");
     if (node.nodeType !== 1) return "";
     if (isSensitiveControlOrOption(node)) return redactSensitive(node);
     const tag = (node.tagName || "").toLowerCase();
+    if (!exact && tag === "br") return "\n";
     if (!exact && (tag === "script" || tag === "style" || tag === "noscript" || tag === "template")) return "";
     if (!exact && !hasSensitiveDescendant(node)) return String(node.innerText || node.textContent || "");
     let out = "";
     for (const child of node.childNodes || []) {
-      const piece = collectSafeText(child, exact);
+      const piece = collectSafeText(child, exact, multiline);
       if (!piece) continue;
-      out += exact ? piece : out && !/\s$/.test(out) && !/^\s/.test(piece) ? " " + piece : piece;
+      if (exact) {
+        out += piece;
+      } else {
+        const isBlock = Boolean(multiline && child.nodeType === 1 && BLOCK_TAGS.has((child.tagName || "").toLowerCase()));
+        const sep = !out ? "" : isBlock ? (out.endsWith("\n") ? "" : "\n") : !/\s$/.test(out) && !/^\s/.test(piece) ? " " : "";
+        out += sep + piece + (isBlock && !piece.endsWith("\n") ? "\n" : "");
+      }
     }
     return out;
   }
 
-  function readSafeText(node, exact) {
+  function readSafeText(node, exact, multiline) {
     if (isSensitiveControlOrOption(node)) return redactSensitive(node);
     if (!hasSensitiveDescendant(node)) {
       if (exact) return String(node.textContent || "");
-      return String(node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+      const raw = String(node.innerText || node.textContent || "");
+      return multiline ? raw.replace(/\r\n/g, "\n").trim() : raw.replace(/\s+/g, " ").trim();
     }
-    const text = collectSafeText(node, exact);
-    return exact ? text : text.replace(/\s+/g, " ").trim();
+    const text = collectSafeText(node, exact, multiline);
+    if (exact) return text;
+    if (multiline) return text.replace(/\r\n/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    return text.replace(/\s+/g, " ").trim();
   }
 
   function extractField(itemEl, spec) {
@@ -557,32 +585,12 @@
   }
 
   globalThis.__icodeBrowserV2 = {
-    inspectElement,
-    inspectSelector,
-    bindSelector,
-    reinspectBound,
-    releaseBound,
-    fillElement,
-    fillSelector,
-    selectElement,
-    selectSelector,
-    scrollElement,
-    scrollTarget,
-    readTextOn,
-    readText,
-    checkWaitOn,
-    checkWait,
-    queryDomOn,
-    queryDom,
-    navReadiness,
-    pageMeta,
+    inspectElement, inspectSelector, bindSelector, reinspectBound, releaseBound,
+    fillElement, fillSelector, selectElement, selectSelector, scrollElement, scrollTarget,
+    readTextOn, readText, checkWaitOn, checkWait, queryDomOn, queryDom, navReadiness, pageMeta,
     _test: {
-      isSensitiveAutocomplete,
-      isSensitiveInput,
-      isSensitiveControlOrOption,
-      readSafeText,
-      valuesMatchInput,
-      extractField,
+      isSameOrLabelFor, isSensitiveAutocomplete, isSensitiveInput,
+      isSensitiveControlOrOption, readSafeText, valuesMatchInput, extractField,
     },
   };
 })();

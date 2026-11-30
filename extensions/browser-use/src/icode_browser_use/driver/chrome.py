@@ -37,6 +37,7 @@ from .tabs import (
     await_dialog_interruptible,
     call_on_ref,
     call_runtime,
+    enable_iframe_session,
     enable_page_session,
     install_navigation_fetch_guard,
     settle_after_nav,
@@ -57,6 +58,7 @@ class ChromeDriver:
         self._refs = RefTable()
         self._tabs: dict[str, TabState] = {}
         self._session_to_tab: dict[str, TabState] = {}
+        self._iframe_sessions: set[str] = set()
         self._tab_order: list[str] = []
         self._next_tab_num = 1
         self._active_tab_id = ""
@@ -154,7 +156,7 @@ class ChromeDriver:
                     "autoAttach": True,
                     "waitForDebuggerOnStart": True,
                     "flatten": True,
-                    "filter": [{"type": "page"}],
+                    "filter": [{"type": "page"}, {"type": "iframe"}],
                 },
             )
             try:
@@ -237,21 +239,37 @@ class ChromeDriver:
 
     async def _on_target_attached(self, params: dict[str, Any], _sid: str | None) -> None:
         info = params.get("targetInfo") or {}
-        if not isinstance(info, dict) or info.get("type") != "page":
+        if not isinstance(info, dict):
+            return
+        target_type = str(info.get("type") or "")
+        if target_type not in {"page", "iframe"}:
             return
         session_id = str(params.get("sessionId") or "")
         target_id = str(info.get("targetId") or "")
-        if not session_id or not target_id or session_id in self._session_to_tab:
+        if not session_id or not target_id:
             return
         cdp = self._cdp
         if cdp is None or cdp.closed:
             return
 
+        if target_type == "iframe":
+            if session_id in self._iframe_sessions:
+                return
+            self._iframe_sessions.add(session_id)
+            if await install_navigation_fetch_guard(cdp, target_id, session_id, close_on_fail=False):
+                self._iframe_sessions.discard(session_id)
+                return
+            await enable_iframe_session(
+                cdp, target_id, session_id, waiting_for_debugger=bool(params.get("waitingForDebugger"))
+            )
+            return
+
+        if session_id in self._session_to_tab:
+            return
         self._pending_attaches += 1
         self._attach_idle_event.clear()
         try:
-            # Fail-closed: Document-level Fetch interception (browser-side) MUST succeed BEFORE releasing
-            # the debugger pause. Page.enable runs in the renderer and must follow runIfWaitingForDebugger.
+            # Fail-closed: Document-level Fetch guard and Page/Network enable MUST run BEFORE resuming debugger.
             if err := await install_navigation_fetch_guard(cdp, target_id, session_id):
                 self._attach_error = err
                 self._first_tab_event.set()
@@ -285,6 +303,7 @@ class ChromeDriver:
 
     async def _on_target_detached(self, params: dict[str, Any], _sid: str | None) -> None:
         session_id = str(params.get("sessionId") or "")
+        self._iframe_sessions.discard(session_id)
         tab = self._session_to_tab.pop(session_id, None)
         if tab is None:
             return
@@ -459,6 +478,8 @@ class ChromeDriver:
                     tab.title = str(meta.get("title") or "")
 
     async def capture_state(self, tab: TabState) -> PageState:
+        if tab.dialog is not None:
+            return self.dialog_state(tab)
         cdp = self.require_cdp()
         await self.refresh_tab_meta(tab)
         state = await capture_page_state(
@@ -542,6 +563,7 @@ class ChromeDriver:
             allowed_origins=self._config.allowed_origins,
             set_active=self._set_active_tab,
             require_active=self._require_active_tab,
+            wait_attaches=self.wait_pending_attaches,
             settle=lambda t, wait_dom: self._settle_after_nav(t, wait_dom_event=wait_dom),
             capture=self.capture_state,
             sleep=self.sleep_interruptible,

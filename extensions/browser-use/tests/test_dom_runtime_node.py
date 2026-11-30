@@ -138,9 +138,50 @@ const emojiNode = {
 const page1 = rt.readTextOn(emojiNode, 0, 2);
 const page2 = rt.readTextOn(emojiNode, 2, 3);
 
+// readTextOn must also redact sensitive textarea/select subtrees while preserving public text.
+const readContainer = { ...container, isConnected: true };
+const readSecret = rt.readTextOn(readContainer, 0, 500);
+
+// Slotted Shadow DOM hit-test: open slot (assignedSlot) and closed slot (slot.assignedNodes).
+const openSlot = { nodeType: 1, tagName: "SLOT", contains: () => false };
+const openBtn = {
+  nodeType: 1,
+  tagName: "BUTTON",
+  contains: (x) => x === openSlot,
+  querySelectorAll: () => [openSlot],
+};
+const openSpan = { nodeType: 1, tagName: "SPAN", assignedSlot: openSlot, parentNode: null };
+const openNested = { nodeType: 1, tagName: "B", parentNode: openSpan };
+
+const closedNested = { nodeType: 1, tagName: "B", parentNode: null };
+const closedSpan = {
+  nodeType: 1,
+  tagName: "SPAN",
+  assignedSlot: null,
+  parentNode: null,
+  contains: (x) => x === closedNested,
+};
+closedNested.parentNode = closedSpan;
+const closedSlot = {
+  nodeType: 1,
+  tagName: "SLOT",
+  assignedNodes: () => [closedSpan],
+};
+const closedBtn = {
+  nodeType: 1,
+  tagName: "BUTTON",
+  contains: () => false,
+  querySelectorAll: (sel) => (sel === "slot" ? [closedSlot] : []),
+};
+const overlayDiv = { nodeType: 1, tagName: "DIV", parentNode: null };
+
 console.log(JSON.stringify({
   safeNorm: api.readSafeText(container, false),
   safeExact: api.readSafeText(container, true),
+  readSecretText: readSecret.text,
+  openSlotHit: api.isSameOrLabelFor(openNested, openBtn),
+  closedSlotHit: api.isSameOrLabelFor(closedNested, closedBtn),
+  overlayHit: api.isSameOrLabelFor(overlayDiv, closedBtn),
   numOk: api.valuesMatchInput("number", " 42.0 ", "42"),
   numBad: api.valuesMatchInput("number", "abc", ""),
   colorOk: api.valuesMatchInput("color", "#AABBCC", "#aabbcc"),
@@ -153,6 +194,11 @@ console.log(JSON.stringify({
     assert res["safeExact"] == "Public notice[REDACTED]end"
     assert "SECRET-OTP-991" not in str(res["safeNorm"])
     assert "SECRET-OTP-991" not in str(res["safeExact"])
+    assert "SECRET-OTP-991" not in str(res["readSecretText"])
+    assert "Public notice" in str(res["readSecretText"]) and "[REDACTED]" in str(res["readSecretText"])
+    assert res["openSlotHit"] is True
+    assert res["closedSlotHit"] is True
+    assert res["overlayHit"] is False
     assert res["numOk"] is True
     assert res["numBad"] is False
     assert res["colorOk"] is True

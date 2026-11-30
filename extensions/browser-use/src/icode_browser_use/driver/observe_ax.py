@@ -63,6 +63,10 @@ class RefTable:
         self._ref_to_key: dict[str, tuple[str, int, int]] = {}
         self._tab_lru: dict[str, dict[str, None]] = {}
 
+    @property
+    def max_per_tab(self) -> int:
+        return self._max_per_tab
+
     def ref_for(self, tab_id: str, doc_epoch: int, backend_node_id: int) -> str:
         key = (tab_id, doc_epoch, backend_node_id)
         tab_lru = self._tab_lru.setdefault(tab_id, {})

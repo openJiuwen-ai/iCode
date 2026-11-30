@@ -143,10 +143,12 @@ async def capture_page_state(
         for child in itertools.islice(_ax_descendants(ax_by_id, node), 64)
     }
     headings: list[str] = []
-    statuses: list[ViewElement] = []
-    tables: list[ViewElement] = []
-    in_viewport: list[ViewElement] = []
-    off_viewport: list[ViewElement] = []
+    # Collect prioritized candidates before minting refs so capping to refs.max_per_tab prevents same-snapshot eviction.
+    Candidate = tuple[int, str, str, str, tuple[str, ...], str, str]
+    statuses: list[Candidate] = []
+    tables: list[Candidate] = []
+    in_viewport: list[Candidate] = []
+    off_viewport: list[Candidate] = []
 
     for node in ax_nodes:
         node_id = str(node.get("nodeId") or "")
@@ -171,11 +173,11 @@ async def capture_page_state(
                 and y <= scroll_y + viewport_h
                 and (message := _status_text(ax_by_id, node))
             ):
-                statuses.append(ViewElement(refs.ref_for(tab_id, doc_epoch, backend_id), role, message))
+                statuses.append((backend_id, role, message, "", (), "", ""))
             continue
         if tag == "table" and role in {"table", "grid", "treegrid"} and len(tables) < 3 and rect is not None:
             if rect[2] > 0 and rect[3] > 0:
-                tables.append(ViewElement(refs.ref_for(tab_id, doc_epoch, backend_id), "table", name, region=region))
+                tables.append((backend_id, "table", name, "", (), region, ""))
             continue
         if role not in _INTERACTIVE_ROLES and not tag.startswith("input:"):
             continue
@@ -195,8 +197,23 @@ async def capture_page_state(
             elif not (snapshot_ok and backend_id in tags) and role in _SENSITIVE_VALUE_ROLES:
                 value = ""
         states = _ax_states(node)
-        elem = ViewElement(
-            ref=refs.ref_for(tab_id, doc_epoch, backend_id),
+        cand: Candidate = (backend_id, role, name, value, states, region, control)
+        if rect is None:
+            in_viewport.append(cand)
+            continue
+        _x, y, w, h = rect
+        if w <= 0 and h <= 0:
+            off_viewport.append(cand)
+        elif y + h >= scroll_y - 40 and y <= scroll_y + viewport_h + 40:
+            in_viewport.append(cand)
+        else:
+            off_viewport.append(cand)
+
+    # Keep viewport elements first, then append offscreen tail capped to refs.max_per_tab before minting refs.
+    ordered = (statuses + tables + in_viewport + off_viewport)[: refs.max_per_tab]
+    combined = tuple(
+        ViewElement(
+            ref=refs.ref_for(tab_id, doc_epoch, bid),
             role=role,
             name=name,
             value=value,
@@ -204,19 +221,8 @@ async def capture_page_state(
             region=region,
             control=control,
         )
-        if rect is None:
-            in_viewport.append(elem)
-            continue
-        _x, y, w, h = rect
-        if w <= 0 and h <= 0:
-            off_viewport.append(elem)
-        elif y + h >= scroll_y - 40 and y <= scroll_y + viewport_h + 40:
-            in_viewport.append(elem)
-        else:
-            off_viewport.append(elem)
-
-    # Keep viewport elements first, then append offscreen tail so landmarks/footer buttons remain discoverable.
-    combined = tuple(statuses + tables + in_viewport + off_viewport)
+        for bid, role, name, value, states, region, control in ordered
+    )
     return PageState(
         url=url,
         title=title,

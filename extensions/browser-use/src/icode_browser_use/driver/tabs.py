@@ -224,19 +224,25 @@ async def settle_after_nav(
     sleep: Callable[[float], Awaitable[None]],
 ) -> None:
     """Wait for DOM ready and quiet resource ticks after navigation, raising any captured nav error."""
+    if tab.dialog is not None:
+        return
     if wait_dom_event:
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(tab.dom_ready.wait(), timeout=5.0)
+            await await_dialog_interruptible(tab, asyncio.wait_for(tab.dom_ready.wait(), timeout=5.0))
+        if tab.dialog is not None:
+            return
     if nav_err := tab.consume_nav_error():
         raise BrowserError(nav_err[0], nav_err[1])
     deadline = time.monotonic() + (1.2 if wait_dom_event else 0.8)
     last_res = -1
     quiet_ticks = 0
-    while time.monotonic() < deadline and not is_closing():
+    while time.monotonic() < deadline and not is_closing() and tab.dialog is None:
         try:
-            probe = await call_runtime(cdp, tab, "navReadiness", timeout=2.0)
+            probe = await await_dialog_interruptible(tab, call_runtime(cdp, tab, "navReadiness", timeout=2.0))
         except BrowserError:
             probe = None
+        if tab.dialog is not None:
+            return
         if isinstance(probe, dict) and probe.get("ready"):
             if not wait_dom_event:
                 await sleep(0.05)
@@ -252,7 +258,17 @@ async def settle_after_nav(
         await sleep(0.06)
 
 
-async def install_navigation_fetch_guard(cdp: CDPClient, target_id: str, session_id: str) -> str | None:
+_IFRAME_AUTO_ATTACH_PARAMS: dict[str, Any] = {
+    "autoAttach": True,
+    "waitForDebuggerOnStart": True,
+    "flatten": True,
+    "filter": [{"type": "iframe"}],
+}
+
+
+async def install_navigation_fetch_guard(
+    cdp: CDPClient, target_id: str, session_id: str, *, close_on_fail: bool = True
+) -> str | None:
     """Install Document-level Fetch interception fail-closed; returns an error string if setup failed."""
     try:
         await cdp.send(
@@ -263,20 +279,33 @@ async def install_navigation_fetch_guard(cdp: CDPClient, target_id: str, session
         )
     except BrowserError as exc:
         logger.error("Failed to install Document Fetch guard on target %s: %s", target_id, exc.message)
-        with contextlib.suppress(BrowserError):
-            await cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=2.0)
+        if close_on_fail:
+            with contextlib.suppress(BrowserError):
+                await cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=2.0)
         return f"Failed to install navigation guard: {exc.message}"
     return None
 
 
-async def enable_page_session(cdp: CDPClient, target_id: str, session_id: str, *, waiting_for_debugger: bool) -> None:
-    """Resume a debugger-paused target and concurrently enable Page/Network domains to minimize queue stalls."""
+async def enable_iframe_session(cdp: CDPClient, target_id: str, session_id: str, *, waiting_for_debugger: bool) -> None:
+    """Pipeline recursive OOPIF auto-attach before resuming an attached iframe target."""
+    calls: list[Awaitable[Any]] = [
+        cdp.send("Target.setAutoAttach", _IFRAME_AUTO_ATTACH_PARAMS, session_id=session_id, timeout=2.5),
+    ]
     if waiting_for_debugger:
-        try:
-            await cdp.send("Runtime.runIfWaitingForDebugger", session_id=session_id, timeout=3.0)
-        except BrowserError as exc:
-            logger.warning("Failed to resume attached target %s: %s", target_id, exc.message)
-    await asyncio.gather(
+        calls.append(cdp.send("Runtime.runIfWaitingForDebugger", session_id=session_id, timeout=3.0))
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    if waiting_for_debugger and isinstance(results[-1], BrowserError):
+        logger.warning("Failed to resume attached iframe target %s: %s", target_id, results[-1].message)
+
+
+async def enable_page_session(cdp: CDPClient, target_id: str, session_id: str, *, waiting_for_debugger: bool) -> None:
+    """Pipeline Page/Network/OOPIF enables ahead of runIfWaitingForDebugger in FIFO wire order.
+
+    Chromium processes session CDP commands in arrival order while requiring ``runIfWaitingForDebugger``
+    to unblock renderer-side agents like ``Network.enable``; pipelining them in one gather avoids
+    deadlocking ``Network.enable`` while ensuring Page/Network are armed before page scripts run.
+    """
+    calls: list[Awaitable[Any]] = [
         cdp.send("Page.enable", {}, session_id=session_id, timeout=2.5),
         cdp.send(
             "Network.enable",
@@ -284,5 +313,10 @@ async def enable_page_session(cdp: CDPClient, target_id: str, session_id: str, *
             session_id=session_id,
             timeout=2.5,
         ),
-        return_exceptions=True,
-    )
+        cdp.send("Target.setAutoAttach", _IFRAME_AUTO_ATTACH_PARAMS, session_id=session_id, timeout=2.5),
+    ]
+    if waiting_for_debugger:
+        calls.append(cdp.send("Runtime.runIfWaitingForDebugger", session_id=session_id, timeout=3.0))
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    if waiting_for_debugger and isinstance(results[-1], BrowserError):
+        logger.warning("Failed to resume attached target %s: %s", target_id, results[-1].message)

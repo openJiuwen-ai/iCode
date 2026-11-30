@@ -11,7 +11,7 @@ from typing import Any
 from ..cdp import CDPClient
 from ..protocol import ActionOutcome, BrowserError, GotoAction, PageState, TabAction
 from .security import check_url_and_dns, classify_navigation_warning
-from .tabs import TabState
+from .tabs import TabState, await_dialog_interruptible
 
 
 async def navigate_tab(
@@ -30,7 +30,11 @@ async def navigate_tab(
     tab.dom_ready.clear()
     if action == "goto":
         await check_url_and_dns(url, allowed_origins)
-        res = await cdp.send("Page.navigate", {"url": url}, session_id=tab.session_id, timeout=15.0)
+        res = await await_dialog_interruptible(
+            tab, cdp.send("Page.navigate", {"url": url}, session_id=tab.session_id, timeout=15.0)
+        )
+        if res is None:
+            return ActionOutcome(state=await capture(tab))
         err_text = str(res.get("errorText") or "")
         if nav_err := tab.consume_nav_error():
             raise BrowserError(nav_err[0], nav_err[1])
@@ -42,7 +46,11 @@ async def navigate_tab(
         tab.crash_reason = ""
         await settle(tab, True)
     elif action == "reload":
-        await cdp.send("Page.reload", {}, session_id=tab.session_id, timeout=15.0)
+        res = await await_dialog_interruptible(
+            tab, cdp.send("Page.reload", {}, session_id=tab.session_id, timeout=15.0)
+        )
+        if res is None:
+            return ActionOutcome(state=await capture(tab))
         tab.crashed = False
         tab.crash_reason = ""
         await settle(tab, True)
@@ -69,6 +77,7 @@ async def manage_tabs(
     allowed_origins: frozenset[str],
     set_active: Callable[[str], None],
     require_active: Callable[[], TabState],
+    wait_attaches: Callable[[], Awaitable[None]],
     settle: Callable[[TabState, bool], Awaitable[None]],
     capture: Callable[[TabState], Awaitable[PageState]],
     sleep: Callable[[float], Awaitable[None]],
@@ -98,7 +107,8 @@ async def manage_tabs(
         return ActionOutcome(state=await capture(require_active()))
     if url:
         await check_url_and_dns(url, allowed_origins)
-    created = await cdp.send("Target.createTarget", {"url": url or "about:blank"}, timeout=10.0)
+    # Create about:blank first so Fetch/Page/Network are fully armed before navigating to *url*.
+    created = await cdp.send("Target.createTarget", {"url": "about:blank"}, timeout=10.0)
     target_id = str(created.get("targetId") or "")
     if not target_id:
         raise BrowserError("unavailable", "Chrome did not return a targetId for the new tab.")
@@ -111,10 +121,19 @@ async def manage_tabs(
         await sleep(0.03)
     if not new_id:
         raise BrowserError("timeout", "New tab did not attach in time.")
+    await wait_attaches()
     set_active(new_id)
     tab = tabs[new_id]
     if url:
-        await settle(tab, False)
+        return await navigate_tab(
+            cdp,
+            tab,
+            url=url,
+            action="goto",
+            allowed_origins=allowed_origins,
+            settle=settle,
+            capture=capture,
+        )
     state = await capture(tab)
     return ActionOutcome(state=state, warning=classify_navigation_warning(state))
 
