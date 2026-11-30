@@ -448,6 +448,48 @@ async def test_a_finished_main_turn_takes_the_keyboard_back_from_the_card(
         )
 
 
+async def test_a_completed_follow_up_keeps_the_pager_on_its_thread(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A follow-up adds a round to its thread: the pager stays on the page it shows."""
+    side = SideAnswer()
+    side.release.set()
+    monkeypatch.setattr(side_questions, "answer_side_question", side)
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        counter = panel.query_one("#btw-position", Static)
+        for index, question in enumerate(("One?", "Two?", "Three?"), 1):
+            side.answer = f"Answer {index}."
+            session.chat.load_text(f"/btw {question}")
+            session.bar.submit_input()
+            await wait_for(
+                lambda index=index: str(counter.content) == f"{index}/{index}",
+                pilot=session.pilot,
+                description="thread saved",
+            )
+            owner = session.engine._side_questions
+            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+
+        session.bar.focus_input()
+        await click_when_settled(session.pilot, "#btw-previous")
+        await wait_for(
+            lambda: str(counter.content) == "2/3", pilot=session.pilot, description="the middle thread shows"
+        )
+        assert shown_question(panel) == "Two?"
+
+        # A follow-up on this thread completes: the pager stays on the thread the card shows.
+        side.answer = "The second answer."
+        composer = panel.query_one(BtwFollowUpInput)
+        composer.load_text("More on two?")
+        await session.pilot.press("enter")
+        await wait_for(
+            lambda: not panel.running and shown_answer(panel) == "The second answer." and str(counter.content) == "2/3",
+            pilot=session.pilot,
+            description="the follow-up lands with the pager on its thread",
+        )
+        assert [message.text for message in panel.query(BtwQuestion)] == ["Two?", "More on two?"]
+
+
 @pytest.mark.parametrize("long_answer", [False, True])
 async def test_final_answer_stays_in_card_and_scrolls_without_shortening_sidebar(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, long_answer: bool
@@ -1515,14 +1557,15 @@ async def test_side_prompt_hooks_block_provider_and_keep_reminders_local(
             error = panel.query_one("#btw-error")
             await wait_for(lambda: screen_is_settled(session.app, session.main), pilot=session.pilot)
             assert output.max_scroll_y > 0
-            assert "side rejected line 30" not in "\n".join(
+            # The notice lands on its own end: its last line is what the reader sees first.
+            assert "side rejected line 30" in "\n".join(
                 strip.text for strip in session.main._compositor.render_strips()
             )
-            # Wheel events on the text bubble to the output scroll container.
+            # Wheel events on the text bubble to the output scroll container, back to its start.
             for _ in range(20):
-                error.post_message(make_wheel(error, up=False))
-            await wait_for(lambda: output.scroll_y == output.max_scroll_y, pilot=session.pilot)
-            assert "side rejected line 30" in "\n".join(
+                error.post_message(make_wheel(error, up=True))
+            await wait_for(lambda: output.scroll_y == 0, pilot=session.pilot)
+            assert "side rejected line 30" not in "\n".join(
                 strip.text for strip in session.main._compositor.render_strips()
             )
             # The keys reach the output's scroll actions; Textual's scroll animation (50 rows a

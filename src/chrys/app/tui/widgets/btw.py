@@ -101,12 +101,14 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         self.content_generation = 0
         self._reveal_target: Widget | None = None
         self._reveal_row: Widget | None = None
+        self._pull_target: Widget | None = None
         self._reveal_scroll_y = 0.0
 
     def replace_content(self) -> None:
         """Retire selections and positioning belonging to the previous record."""
         self.content_generation += 1
         self._reveal_target = self._reveal_row = None
+        self._pull_target = None
         self.clear_selection_in([self])
 
     def clear_selection_in(self, roots: list[Widget]) -> None:
@@ -135,6 +137,10 @@ class BtwPage(VerticalScroll, can_focus_children=False):
 
     def watch_virtual_size(self, _old: Size, _new: Size) -> None:
         self.call_later(self._reveal_output)
+        if self._pull_target is not None:
+            # The pending bottom pull rides the same reflow: the target has laid out once
+            # its rows are in the content, and that is the moment its distance is final.
+            self.call_later(self._pull_to_bottom)
 
     def _reveal_output(self) -> None:
         target, row = self._reveal_target, self._reveal_row
@@ -152,6 +158,40 @@ class BtwPage(VerticalScroll, can_focus_children=False):
             # Its first row in view, under the output's header when both fit.
             self._reveal_scroll_y = min(max(top.y, first - height + 1), self.max_scroll_y)
             self.scroll_to(y=self._reveal_scroll_y, animate=False, immediate=True)
+
+    def pull_to_bottom(self, target: Widget) -> None:
+        """Land the page on *target*'s end: terminal content shows its last row at the window's bottom.
+
+        One-shot, unlike ``reveal``: a reader who scrolls up afterwards keeps their place, and the
+        reveal's following is dropped so no later reflow drags the page back. The distance is read
+        once *target* has laid out, the way reveal reads its rows.
+        """
+        self._reveal_target = self._reveal_row = None
+        self._pull_target = target
+        self.call_later(self._pull_to_bottom)
+
+    def _pull_to_bottom(self) -> None:
+        target = self._pull_target
+        if target is None:
+            # Unarmed between the arming and this callback: the pull already landed, or a newer
+            # record retired it (replace_content). Nothing to bring in.
+            return
+        if not composed_live(self) or not composed_live(target) or not target.display:
+            self._pull_target = None
+            return
+        if not target.virtual_region.height or target.virtual_region.bottom > self.virtual_size.height:
+            # The target's rows are not in the page's own measure yet — its box lands before the
+            # page's virtual size does, and the distance is final only once it has. The content's
+            # growth re-invokes this (watch_virtual_size); the refresh below is the second chance.
+            if self.region.width:
+                self.call_after_refresh(self._pull_to_bottom)
+            return
+        self._pull_target = None
+        # The target's last row fills the window's bottom, never overshooting into the blank rows a
+        # trailing margin leaves below it: a cramped card keeps the newest text in view.
+        height = self.scrollable_content_region.height
+        bottom = min(max(target.virtual_region.bottom - height, 0), self.max_scroll_y)
+        self.scroll_to(y=bottom, animate=False, immediate=True)
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
@@ -629,7 +669,7 @@ class BtwPanel(Vertical):
                     reply.display = True
                     # An earlier completion of this record may have failed: this one stands.
                     self.query_one("#btw-error").display = False
-                    page.reveal(reply, reply.query_one(VirtualizedMarkdown))
+                    page.pull_to_bottom(reply)
                 elif (append and question is not None) or self.query_one(BtwThinking).display:
                     page.reveal(self.query_one(BtwThinking))
                 elif self.query_one("#btw-error").display:
@@ -753,7 +793,7 @@ class BtwPanel(Vertical):
         self._notice = _FAILED.bind() if blocked_reason is None else _BLOCKED.bind(reason=DisplayBlock(blocked_reason))
         self._refresh_notice()
         self.query_one("#btw-error").display = True
-        self.query_one(BtwPage).reveal(self.query_one("#btw-error"))
+        self.query_one(BtwPage).pull_to_bottom(self.query_one("#btw-error"))
 
     def interrupted(self, request_id: str) -> None:
         """The running round was stopped: the card stays open, its question kept."""
@@ -765,7 +805,7 @@ class BtwPanel(Vertical):
         self._notice = _INTERRUPTED.bind()
         self._refresh_notice()
         self.query_one("#btw-error").display = True
-        self.query_one(BtwPage).reveal(self.query_one("#btw-error"))
+        self.query_one(BtwPage).pull_to_bottom(self.query_one("#btw-error"))
 
     def unavailable(self, request_id: str) -> None:
         """Admission refused the round (the engine busy, an unknown thread): it never ran."""
@@ -777,7 +817,7 @@ class BtwPanel(Vertical):
         self._notice = _UNAVAILABLE.bind()
         self._refresh_notice()
         self.query_one("#btw-error").display = True
-        self.query_one(BtwPage).reveal(self.query_one("#btw-error"))
+        self.query_one(BtwPage).pull_to_bottom(self.query_one("#btw-error"))
 
     def show_history_notice(self, request_id: str, *, loading: bool = False, reveal: bool = True) -> None:
         self.request_id = request_id
@@ -874,7 +914,7 @@ class BtwPanel(Vertical):
                         return
                     reply.display = True
                 if replies and composed_live(replies[-1]):
-                    page.reveal(replies[-1], replies[-1].query_one(VirtualizedMarkdown))
+                    page.pull_to_bottom(replies[-1])
             except asyncio.CancelledError:
                 # Cancelled only as the card closes or leaves: whoever waits on it just stops waiting.
                 return

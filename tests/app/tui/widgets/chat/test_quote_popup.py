@@ -1417,10 +1417,12 @@ async def test_scrolling_the_side_card_withdraws_the_pill_and_keeps_the_selectio
         answer = "\n\n".join(f"paragraph {index}" for index in range(40))
         card = await _side_card(app, pilot, "a long answer?", answer)
         page = card.query_one(BtwPage)
-        await wait_for(lambda: page.max_scroll_y > page.scroll_y + 3, pilot=pilot, description="the answer overflows")
+        # The card lands on the answer's end: the pill's withdrawal needs a real scroll, so there
+        # must be rows above to pull back to.
+        await wait_for(lambda: page.scroll_y > 3, pilot=pilot, description="the answer overflows")
         popup = await _finish_drag_over(app, _side_body(card, "question"), "a long answer?")
 
-        page.scroll_to(y=page.scroll_y + 3, animate=False)
+        page.scroll_to(y=page.scroll_y - 3, animate=False)
 
         await wait_for(lambda: not popup.is_shown, pilot=pilot, description="the scroll withdrew the pill")
         assert app.main_screen.get_selected_text() == "a long answer?"

@@ -297,9 +297,19 @@ class BtwController:
                 await self.panel.finish(request_id, self._text)
                 self._text = ""
                 if await self._read_entries(request_id) is not None and self._threads:
-                    self._index = len(self._threads) - 1
-                    thread = self._threads[self._index]
-                    self.panel.set_history_position(self._index, len(self._threads), thread[0].created_at)
+                    # The pager follows the thread the card shows. A follow-up adds a round to it
+                    # without moving it; a new question's thread joins wherever its first question
+                    # sorts it — the newest is last. A save still in flight hides the thread from
+                    # this read: keep the page the pager has, the next read catches up.
+                    shown = self.panel.thread_id
+                    position = next(
+                        (where for where, thread in enumerate(self._threads) if entry_thread_id(thread[0]) == shown),
+                        None,
+                    )
+                    if position is not None:
+                        self._index = position
+                        thread = self._threads[position]
+                        self.panel.set_history_position(position, len(self._threads), thread[0].created_at)
             else:
                 self.panel.fail(event.origin.invocation_id)
 

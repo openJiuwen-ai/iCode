@@ -17,6 +17,7 @@ from chrys.foundation.events.types import (
     InvocationContentFinished,
     InvocationSideQuestionEnded,
     SideQuestionCancelled,
+    SideQuestionHistoryRequested,
     SideQuestionRequested,
 )
 from chrys.foundation.models.invocations import InvocationOrigin
@@ -27,17 +28,23 @@ from tests.support.waiting import wait_for
 
 
 class _AdmittingBus:
-    """The engine-side receipts a test steers: every request is admitted, queued on demand."""
+    """The engine-side receipts a test steers: every request is admitted, queued on demand;
+    the saved entries a read returns are whatever the test last staged."""
 
-    def __init__(self, *, queue_follow_ups: bool = False) -> None:
+    def __init__(self, *, queue_follow_ups: bool = False, entries: tuple[Any, ...] = ()) -> None:
         self.published: list[Any] = []
         self.queue_follow_ups = queue_follow_ups
+        self.entries = entries
 
     async def publish(self, event: Any) -> None:
         self.published.append(event)
         if isinstance(event, SideQuestionRequested):
             event.accepted = True
             event.queued = self.queue_follow_ups and bool(event.thread_id)
+        elif isinstance(event, SideQuestionHistoryRequested):
+            event.accepted = True
+            event.failed = False
+            event.entries = self.entries
 
     async def subscribe(self, *_args: Any, **_kwargs: Any) -> None:
         return None
@@ -495,3 +502,63 @@ async def test_the_card_takes_the_keyboard_when_it_opens_and_esc_walks_the_ladde
 
         await pilot.press("escape")
         await wait_for(lambda: not panel.display, pilot=pilot, description="the third Esc closes the card")
+
+
+def _finished(session_id: str, request_id: str) -> InvocationContentFinished:
+    return InvocationContentFinished(
+        origin=InvocationOrigin(kind="side_question", session_id=session_id, invocation_id=request_id, parent=None),
+        agent_name="",
+        segment_id="s1",
+        channel="answer",
+        status="completed",
+    )
+
+
+def _entries(*threads: str) -> tuple[SideQuestionEntry, ...]:
+    """One completed first question per thread, ordered by their distinct creation times."""
+    return tuple(
+        SideQuestionEntry(f"2026-11-{10 + index:02d}T10:00:00+00:00", f"Q{index}?", f"A{index}.", thread)
+        for index, thread in enumerate(threads, 1)
+    )
+
+
+async def test_a_completed_round_keeps_the_pager_on_the_thread_it_shows(tmp_path: Any) -> None:
+    """A follow-up adds a round to its thread without moving it: the pager keeps its page."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        _swap_bus(controller, _AdmittingBus(entries=_entries("t-1", "t-2", "t-3")))
+
+        panel.begin("run", "More on two?", thread_id="t-2", append=True)
+        controller._text = "The follow-up answer."
+        await controller.on_finished(_finished("s1", "run"))
+        await _settle(app, pilot)
+
+        assert str(panel.query_one("#btw-position", Static).content) == "2/3"
+
+
+async def test_a_new_thread_lands_on_its_own_page_and_a_late_save_keeps_the_pager(tmp_path: Any) -> None:
+    """A first question's thread sorts last; a read that misses the shown thread keeps the pager."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus(entries=_entries("t-1", "t-2", "t-3"))
+        _swap_bus(controller, bus)
+
+        panel.begin("new", "A new thread?", thread_id="t-3")
+        controller._text = "The new answer."
+        await controller.on_finished(_finished("s1", "new"))
+        await _settle(app, pilot)
+        assert str(panel.query_one("#btw-position", Static).content) == "3/3"
+
+        # A read that cannot see the shown thread (its save still in flight) keeps the pager's page.
+        bus.entries = _entries("t-1", "t-2")
+        panel.begin("again", "More?", thread_id="t-3", append=True)
+        controller._text = "Another answer."
+        await controller.on_finished(_finished("s1", "again"))
+        await _settle(app, pilot)
+        assert str(panel.query_one("#btw-position", Static).content) == "3/3"

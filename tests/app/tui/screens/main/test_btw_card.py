@@ -94,6 +94,12 @@ def _in_view(page: BtwPage, widget: Widget) -> bool:
     return page.scroll_y <= widget.virtual_region.y < page.scroll_y + page.scrollable_content_region.height
 
 
+def _lands_on_its_bottom(page: BtwPage, target: Widget) -> bool:
+    """Whether the terminal landing shows *target*'s last row as the window's last visible row."""
+    height = page.scrollable_content_region.height
+    return page.scroll_y == min(max(target.virtual_region.bottom - height, 0), page.max_scroll_y)
+
+
 @pytest.mark.parametrize("size", [(60, 30), (120, 42)])
 async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_close_visible(
     tmp_path: Path, size: tuple[int, int]
@@ -194,9 +200,7 @@ async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_cl
 
 
 @pytest.mark.parametrize("long_question", [False, True])
-async def test_reopened_side_question_starts_at_its_top_unless_the_question_hides_its_answer(
-    tmp_path: Path, long_question: bool
-) -> None:
+async def test_reopened_side_question_lands_on_its_latest_round(tmp_path: Path, long_question: bool) -> None:
     app = make_chrys_app(tmp_path)
     async with app.run_test(size=(120, 36)) as pilot:
         panel = app.screen.query_one(BtwPanel)
@@ -712,16 +716,23 @@ async def test_wrapped_chinese_question_reveals_output_after_layout_settles(
                 lambda: shown_question(panel) == question and screen_is_settled(app, app.screen), pilot=pilot
             )
             if outcome == "failed":
-                panel.fail("shown")
+                # The notice lands on the geometry a resize leaves, as it would after one.
                 await resize_when_settled(pilot, *size)
+                panel.fail("shown")
             elif outcome == "answer":
                 await panel.finish("shown", "完整回答。")
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         target = panel.query_one(
             BtwThinking if outcome == "waiting" else "#btw-error" if outcome == "failed" else BtwAnswer
         )
-        assert _in_view(page, target), (page.scroll_y, target.virtual_region, page.scrollable_content_region)
-        assert (page.scroll_y > 0) == long_question
+        if outcome == "waiting":
+            # The interim row keeps reveal's anchoring: its first row stays in view.
+            assert _in_view(page, target), (page.scroll_y, target.virtual_region, page.scrollable_content_region)
+            assert (page.scroll_y > 0) == long_question
+        else:
+            # Terminal content lands on its own end, wherever its reader was.
+            assert target.display
+            assert _lands_on_its_bottom(page, target)
 
 
 async def test_a_repeated_completion_shows_one_answer(tmp_path: Path) -> None:
@@ -773,7 +784,7 @@ async def test_copying_the_answer_gives_it_as_written(tmp_path: Path, monkeypatc
         "chrys.app.tui.widgets.chat.messages.copy_text_to_clipboards", lambda _app, text: copied.append(text)
     )
     app = make_chrys_app(tmp_path)
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with app.run_test(size=(120, 44)) as pilot:
         panel = app.screen.query_one(BtwPanel)
         written = "```make\nall:\n\t@echo ok\n```\n"
         await panel.show_record("tabs", SideQuestionEntry("2026-11-10T10:00:00+00:00", "How?", written))
@@ -787,8 +798,10 @@ async def test_copying_the_answer_gives_it_as_written(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.parametrize("outcome", ["answer", "failed"])
-async def test_what_lands_after_the_reader_scrolled_up_is_brought_into_view(tmp_path: Path, outcome: str) -> None:
-    """Scrolled back up to the question while it waited, the reader still sees the answer or the failure land."""
+async def test_what_lands_after_the_reader_scrolled_up_pulls_the_page_to_its_bottom(
+    tmp_path: Path, outcome: str
+) -> None:
+    """Scrolled back up to the question while it waited, the landing still reaches the page's bottom once."""
     app = make_chrys_app(tmp_path, settings=Settings(locale="zh-Hans"))
     async with app.run_test(size=(80, 24)) as pilot:
         panel = app.screen.query_one(BtwPanel)
@@ -805,11 +818,62 @@ async def test_what_lands_after_the_reader_scrolled_up_is_brought_into_view(tmp_
             panel.fail("waiting")
 
         target = panel.query_one(BtwAnswer if outcome == "answer" else "#btw-error")
-        await wait_for(lambda: _in_view(page, target) and screen_is_settled(app, app.screen), pilot=pilot)
-        # Brought in once: scrolling away afterwards is left alone.
+        # The landing shows the target's end, even after the reader scrolled up.
+        await wait_for(
+            lambda: target.display and _lands_on_its_bottom(page, target) and page.scroll_y > 0,
+            pilot=pilot,
+            description="the landing shows the target's end at the page's bottom",
+        )
+        # One-shot: scrolling away afterwards is the reader's own.
         page.scroll_to(y=0, animate=False)
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         assert page.scroll_y == 0
+
+
+async def test_terminal_content_lands_on_the_newest_rounds_end(tmp_path: Path) -> None:
+    """Answers, notices and reopened threads land on their own end, once, wherever the reader was."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(80, 24)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        tall = "\n\n".join(f"Paragraph {index} of a tall turn." for index in range(30))
+        entries = (
+            SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", tall, "t-1"),
+            SideQuestionEntry("2026-11-11T10:00:00+00:00", "Second?", "A short second answer.", "t-1"),
+        )
+        await panel.show_thread("shown", entries, "t-1")
+        await wait_for(
+            lambda: screen_is_settled(app, app.screen) and page.max_scroll_y > 0,
+            pilot=pilot,
+            description="the tall thread is laid out",
+        )
+        # Reopened on its latest round, the page lands on that round's end.
+        assert _lands_on_its_bottom(page, panel.query(BtwAnswer)[-1])
+
+        # The reader scrolled back up; a follow-up round's answer still lands on its end.
+        page.scroll_to(y=0, animate=False)
+        await wait_for(lambda: page.scroll_y == 0 and screen_is_settled(app, app.screen), pilot=pilot)
+        panel.begin("round", "Third?", thread_id="t-1", append=True)
+        await panel.finish("round", f"A third answer.\n\n{tall}")
+        await wait_for(
+            lambda: _lands_on_its_bottom(page, panel.query(BtwAnswer)[-1]) and page.scroll_y > 0,
+            pilot=pilot,
+            description="the landed answer fills the page's bottom",
+        )
+        # One-shot: the reader who scrolls away afterwards keeps their place.
+        page.scroll_to(y=0, animate=False)
+        await wait_for(lambda: page.scroll_y == 0 and screen_is_settled(app, app.screen), pilot=pilot)
+
+        # A landing notice is terminal content too: it lands on its own end.
+        panel.begin("again", "Fourth?", thread_id="t-1", append=True)
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        panel.fail("again")
+        notice = panel.query_one("#btw-error", Static)
+        await wait_for(
+            lambda: _lands_on_its_bottom(page, notice) and page.scroll_y > 0,
+            pilot=pilot,
+            description="the landing notice fills the page's bottom",
+        )
 
 
 async def test_labels_switched_to_a_wider_language_paint_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -819,6 +883,9 @@ async def test_labels_switched_to_a_wider_language_paint_whole(tmp_path: Path, m
     async with app.run_test(size=(80, 30)) as pilot:
         panel = app.screen.query_one(BtwPanel)
         await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "为什么?", "因为。"))
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        # The record lands on its answer's end; this test paints both headers, so read from the top.
+        panel.query_one(BtwPage).scroll_home(animate=False)
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         # Chinese first, so the switch below is a real one.
         assert rich_plain(panel.query_one(BtwQuestion).query_one(".message-header", Static).render()) == "问题"
@@ -849,6 +916,9 @@ async def test_the_question_header_paints_whole_under_the_controls(
         panel = app.screen.query_one(BtwPanel)
         await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "Why?", "Because."))
         panel.set_history_position(*position, "2026-11-10T10:00:00+00:00")
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        # The record lands on its answer's end; this test paints the question's header, so read from the top.
+        panel.query_one(BtwPage).scroll_home(animate=False)
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         strips = app.screen._compositor.render_strips()
         y = panel.query_one(BtwQuestion).region.y
