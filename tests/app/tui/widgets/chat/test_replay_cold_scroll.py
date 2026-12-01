@@ -25,7 +25,14 @@ from chrys.app.tui.widgets.chat.process_block import ProcessBlock
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.kernel import Content
-from tests.app.tui.widgets.chat.replay_fixtures import _SIZE, _PrependGate, _settle, _turns, _wait_complete
+from tests.app.tui.widgets.chat.replay_fixtures import (
+    _SIZE,
+    _PrependGate,
+    _settle,
+    _turns,
+    _wait_complete,
+    _wait_native_drain,
+)
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_helpers import ChatPanelApp, delay_resize_dispatch, resize_when_settled
 from tests.support.waiting import wait_for
@@ -333,6 +340,7 @@ async def test_navigation_waits_for_native_fallback(monkeypatch: pytest.MonkeyPa
             finally:
                 release.set()
 
+        await _wait_native_drain(panel, pilot)
         await wait_for(
             lambda: panel._history_viewport is None and panel._history_scroll.relative is None,
             pilot=pilot,
@@ -486,6 +494,7 @@ async def test_native_drain_failure_waits_for_an_explicit_retry(monkeypatch: pyt
         assert attempts == 1
 
         panel.action_scroll_home()
+        await _wait_native_drain(panel, pilot)
         await wait_for(
             lambda: panel._history_viewport is None and panel.scroll_y == 0,
             pilot=pilot,
@@ -536,6 +545,7 @@ async def test_native_fallback_retires_scroll_animation_in_the_old_coordinates(
             panel.action_page_up()
             assert panel._history_scroll.relative is not None
 
+        await _wait_native_drain(panel, pilot)
         await wait_for(lambda: panel._history_viewport is None, pilot=pilot, description="native layout accepted")
         await _settle(panel, pilot)
         expected = anchor.widget.virtual_region.y + (row - anchor.region.y) - distance
@@ -1292,23 +1302,24 @@ async def test_widening_near_bottom_preserves_an_animated_page_up(monkeypatch: p
 def _history_with_wrapped_pages(count: int) -> list[dict[str, object]]:
     messages = _turns(count)
     replies = [message for message in messages if message["role"] == "assistant"]
-    # One long reply per archive page makes its height width-dependent.
-    # Other replies still create pages without parsing another long Markdown block.
+    # A short wrapped reply per page is enough to change its height at the two test widths.
+    # Keep the preload small: these tests exercise remeasurement, not bulk Markdown parsing.
     for reply in replies[::4]:
-        reply["contents"] = [{"type": "text", "text": "wrapped prose " * 120}]
+        reply["contents"] = [{"type": "text", "text": "wrapped prose " * 24}]
     return messages
 
 
 async def test_animated_home_reaches_the_top_after_widening() -> None:
     async with ChatPanelApp().run_test(size=(45, 24)) as pilot:
         cp = pilot.app.query_one(ChatPanel)
-        await cp.replay_history(_history_with_wrapped_pages(36))
+        await cp.replay_history(_history_with_wrapped_pages(24))
         await _wait_complete(cp)
         await _settle(cp, pilot)
         narrow_extent = cp.max_scroll_y
         await pilot.resize_terminal(140, 24)
         await _settle(cp, pilot)
         assert cp._history_window is not None
+        assert cp._history_window[0] > 0, "the first page must still need remeasurement after widening"
         assert 0 < cp.scroll_y <= cp.max_scroll_y < narrow_extent
         cp.action_scroll_home()
         await pilot.pause()
@@ -1688,7 +1699,7 @@ async def test_thumb_overshoot_stays_at_the_top_when_cold_rows_shrink() -> None:
 async def test_replay_viewport_rebases_thumb_during_cold_width_drag() -> None:
     async with ChatPanelApp().run_test(size=(45, 24)) as pilot:
         cp = pilot.app.query_one(ChatPanel)
-        await cp.replay_history(_history_with_wrapped_pages(36))
+        await cp.replay_history(_history_with_wrapped_pages(24))
         await _wait_complete(cp)
         await _settle(cp, pilot)
         cp.refresh(layout=True)
@@ -1696,6 +1707,7 @@ async def test_replay_viewport_rebases_thumb_during_cold_width_drag() -> None:
         await pilot.resize_terminal(140, 24)
         await _settle(cp, pilot)
         assert cp._history_window is not None
+        assert cp._history_window[0] > 0, "the drag must start outside the first page"
         estimated_extent = cp.max_scroll_y
 
         bar = cp.vertical_scrollbar

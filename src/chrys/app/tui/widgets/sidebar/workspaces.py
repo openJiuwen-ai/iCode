@@ -380,6 +380,7 @@ class WorkspacePanel(Widget, can_focus=False):
         """The resolved colours the rows were drawn in, so a theme change repaints only when they differ."""
         self._ordered: tuple[Workspace, ...] = ()
         self._refresh_pending = False
+        self._layout_refresh_screen: Screen | None = None
         self._stale = False
         self._queued: Literal["read", "regroup"] | None = None
         self._refresh_running: Literal["read", "regroup"] | None = None
@@ -522,7 +523,8 @@ class WorkspacePanel(Widget, can_focus=False):
             self._clock.pause()
         if self._registry is not None:
             # Tab activation or restoring the sidebar can happen without a Show event.
-            self._queued = "read"
+            # A previous frame's Hide may arrive after that activation already ran.
+            self._request_refresh("read")
 
     def _tick(self) -> None:
         """Relabel only the rows whose relative time now reads differently."""
@@ -539,6 +541,7 @@ class WorkspacePanel(Widget, can_focus=False):
                 node.set_label(self._row_label(row))
 
     def on_unmount(self) -> None:
+        self._stop_waiting_for_layout()
         self.app.theme_changed_signal.unsubscribe(self)
         self.app.screen_change_signal.unsubscribe(self)
         self._queued = None
@@ -663,19 +666,45 @@ class WorkspacePanel(Widget, can_focus=False):
 
     def _start_refresh(self) -> None:
         self._refresh_pending = False
-        if (
-            self._refresh_running is not None
-            or self._registry is None
-            or not composed_live(self)
-            or not self._page_readable()
-        ):
+        if self._refresh_running is not None or self._registry is None or not composed_live(self):
             return
+        if not self._page_readable():
+            self._wait_for_layout()
+            return
+        self._stop_waiting_for_layout()
         if self._queued is not None:
             self._refresh_running = self._queued
             self.run_worker(self._refresh(), group="workspace-sessions", exit_on_error=False)
         elif self._stale:
             self._stale = False
             self._render_rows()
+
+    def _wait_for_layout(self) -> None:
+        """Retry once if an activation callback beat the newly displayed page's layout."""
+        if self._layout_refresh_screen is not None or not self.visible:
+            return
+        if not all(node.display for node in self.ancestors_with_self):
+            return
+        try:
+            screen = self.screen
+            if screen is not self.app.screen:
+                return
+        except NoScreen, ScreenStackError:
+            return
+        self._layout_refresh_screen = screen
+        screen.screen_layout_refresh_signal.subscribe(self, self._layout_refreshed, immediate=True)
+
+    def _stop_waiting_for_layout(self) -> None:
+        if (screen := self._layout_refresh_screen) is not None:
+            self._layout_refresh_screen = None
+            screen.screen_layout_refresh_signal.unsubscribe(self)
+
+    def _layout_refreshed(self, screen: Screen) -> None:
+        if screen is not self._layout_refresh_screen:
+            return
+        self._stop_waiting_for_layout()
+        if composed_live(self) and self._page_readable():
+            self.screen_resumed()
 
     async def _refresh(self) -> None:
         """One worker drains coalesced samples and regroup requests while the page is readable."""

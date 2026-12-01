@@ -342,8 +342,10 @@ async def test_builtin_demo_runs_from_selection_to_persisted_outputs(
                     isinstance(app.screen, WorkflowResultDialog)
                     and app.screen.is_mounted
                     and bool(app.screen.query(VirtualizedMarkdown))
+                    and tour_text in app.screen.query_one(VirtualizedMarkdown).source
                 ),
                 pilot=pilot,
+                description="the result dialog shows the stored tour",
             )
             assert str(app.screen.query_one("#workflow-result-frame").border_title) == "Result · render_tour"
             assert tour_text in app.screen.query_one(VirtualizedMarkdown).source

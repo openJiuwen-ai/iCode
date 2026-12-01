@@ -8,7 +8,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from tests.support.waiting import DEFAULT_WAIT_TIMEOUT, wait_for, wait_until_quiet
+from tests.support.waiting import wait_for, wait_until_quiet
 
 if TYPE_CHECKING:
     import pytest
@@ -87,7 +87,33 @@ class _PrependGate:
 
 
 async def _wait_complete(panel: ChatPanel) -> None:
-    await asyncio.wait_for(panel.wait_replay_complete(), timeout=DEFAULT_WAIT_TIMEOUT)
+    # Mounting the whole archive scales with its widget count. Await its completion directly,
+    # as replay tests outside this helper do; pytest's per-test deadline still catches a hang.
+    await panel.wait_replay_complete()
+
+
+async def _wait_native_drain(panel: ChatPanel, pilot: object) -> None:
+    """Await only the production workers draining the archive for native layout."""
+    names = {"drain history for native layout", "prepare expanded restored history scroll"}
+
+    def draining_workers():
+        return [
+            worker
+            for worker in panel.workers
+            if worker.node is panel and worker.name in names and not worker.is_finished
+        ]
+
+    while panel._history_viewport is not None:
+        # Do not drive replay from the test: a missing fallback must fail to start.
+        await wait_for(
+            lambda: draining_workers() or panel._history_viewport is None,
+            pilot=pilot,
+            description="the native history drain worker started or its layout completed",
+        )
+        for worker in draining_workers():
+            # A full archive mount scales with its roots; keep the normal short budget
+            # for starting the worker and for layout after it, not for the bulk work.
+            await worker.wait()
 
 
 async def _settle(panel: ChatPanel, pilot: object) -> None:

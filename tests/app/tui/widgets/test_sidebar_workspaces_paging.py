@@ -15,6 +15,7 @@ from chrys.app.tui.util.workspace_order import sorted_workspaces
 from chrys.app.tui.widgets.sidebar.workspaces import SavedWorkspaceSession, WorkspacePanel
 from chrys.service.state.store import ChatSessionMeta
 from chrys.service.workspaces.registry import RegistrySnapshot, Workspace, WorkspaceRegistry
+from tests.support.pilot_barrier import screen_is_settled
 from tests.support.sessions_browser import FakeSessionStore
 from tests.support.tui_helpers import (
     WidgetApp,
@@ -204,6 +205,15 @@ async def test_show_more_adds_five_and_show_less_returns_each_level_to_five(tmp_
         if level != "workspaces":
             assert panel.can_restore_session(rows[_PAGE - 1])
             assert not panel.can_restore_session(hidden)
+        # Rows can exist before the first resize finishes fitting their labels. Only count paging.
+        await wait_for(
+            lambda: (
+                screen_is_settled(pilot.app, pilot.app.screen)
+                and panel._rows_width == tree.scrollable_content_region.width
+            ),
+            pilot=pilot,
+            description="initial workspace layout settles before counting labels",
+        )
         kept_nodes = [(node, node.label) for node in tree.root.children if node.data != page]
         kept = [(node.data, label) for node, label in kept_nodes]
         built: list[str] = []
