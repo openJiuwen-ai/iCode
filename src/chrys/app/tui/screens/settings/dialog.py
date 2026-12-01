@@ -220,6 +220,8 @@ class SettingsDialog(BaseDialog[None]):
 
     def reproject(self) -> None:
         """Re-read every value/badge from the ports; controls are not rebuilt."""
+        if not self._is_open():
+            return  # A save can finish while the app is taking this dialog down.
         for row in self.rows():
             row.project()
         for pane in self._notification_panes():

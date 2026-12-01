@@ -59,6 +59,8 @@ async def await_approval_with_hooks(
     # These are observer events. Ignore every decision returned by the manager.
     await manager.fire(HookEvent.APPROVAL_REQUESTED, payload, target_operation_id=target_operation_id, origin=origin)
     result = await future
+    if result.no_preview:  # nobody approved or rejected it
+        return result
     await manager.fire(
         HookEvent.APPROVAL_RESOLVED,
         {**payload, "approved": result.approved},

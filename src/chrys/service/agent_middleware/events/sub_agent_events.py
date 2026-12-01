@@ -762,9 +762,10 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                     # arguments the tool actually ran with, same as the main
                     # ToolEventMiddleware.
                     args = final_tool_args(context, args)
-                    skipped = rejected or (terminated and not tool_may_have_run(context))
+                    writes_file = mut_ctx is not None and mut_ctx.file_mutation is not None
+                    skipped = rejected or ((terminated or writes_file) and not tool_may_have_run(context))
                     if skipped and mut_ctx is not None:
-                        # Rejected at approval, post-prepare: finalize is
+                        # Ended post-prepare, before the tool ran: finalize is
                         # deliberately skipped (the tool never executed), so
                         # release the trace wrapper and close the observation
                         # window here.

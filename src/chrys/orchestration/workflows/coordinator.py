@@ -166,6 +166,7 @@ class WorkflowCoordinator:
         self._build_hooks = build_hooks
         self._turn_state = turn_state
         self._settings_handle = settings_handle
+        self._allow_git_writes = lambda: settings_handle.settings.approval_allow_git_writes
         self._startup_settings = settings_handle.loaded
         self._agent_registry = agent_registry
         self._model_registry = model_registry
@@ -737,6 +738,7 @@ class WorkflowCoordinator:
             workspace=workspace,
             settings=settings,
             approval_mode=lambda: self._session.approval_mode,
+            allow_git_writes=self._allow_git_writes,
             approval_judge_for=owner.judge_for,
             hook_manager=session.hook_manager,
             mutation_tracker=session.mutation_tracker,

@@ -70,6 +70,7 @@ class SettingsCoordinatorCallbacks:
     turn_lifecycle_task: Callable[[], asyncio.Task[None] | None]
     turn_in_progress: Callable[[], bool]
     apply_approval_defer_while_judging: Callable[[bool], None]
+    apply_approval_allow_git_writes: Callable[[bool], None]
 
 
 def _values_by_key(loaded: LoadedSettings) -> dict[str, Any]:
@@ -223,6 +224,9 @@ class SettingsCoordinator:
         elif key == "ui.approval.defer_while_judging":
             self._queue.schedule({key: bool(value)})
             self._callbacks.apply_approval_defer_while_judging(bool(value))
+        elif key == "approval.allow_git_writes":
+            self._queue.schedule({key: bool(value)})
+            self._callbacks.apply_approval_allow_git_writes(bool(value))
         else:
             msg_text = f"{key}: no live writer registered"
             raise ValueError(msg_text)
@@ -363,7 +367,7 @@ class SettingsCoordinator:
 
     async def _flush(self) -> None:
         try:
-            await self._queue.flush(notify_on_failure=True)
+            await self._queue.flush()
         except Exception:
             logger.debug("Settings flush failed", exc_info=True)
 

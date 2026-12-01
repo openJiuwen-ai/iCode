@@ -210,6 +210,7 @@ def _make_request(
     tool_kind: str = "shell",
     args: dict | None = None,
     call_id: str = "",
+    may_fail_unasked: bool = False,
 ):
     return ApprovalRequest(
         request_id=request_id,
@@ -219,6 +220,7 @@ def _make_request(
         args=args or {"command": "ls"},
         judging=judging,
         caller_name="Explore Agent",
+        may_fail_unasked=may_fail_unasked,
     )
 
 
@@ -626,12 +628,15 @@ def test_unappliable_filesystem_write_skips_approval_dialog(
                 judging=False,
                 tool_kind=KIND_FILESYSTEM_WRITE,
                 args=build_args(str(target)),
+                may_fail_unasked=True,
             )
         )
     )
 
     assert app.pushed == []
-    assert response_log == [("req-1", True, "")]
+    assert response_log == []
+    (response,) = handler._services.bus.published
+    assert (response.request_id, response.approved, response.no_preview) == ("req-1", False, True)
     assert len(handler._approval_queue) == 0
     assert target.read_text(encoding="utf-8") == existing_text
     assert any(expected_reason in detail for event, detail in debug_log if event == "ApprovalRequest")

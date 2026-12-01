@@ -1346,6 +1346,12 @@ msgstr ""
 msgid "settings.app.update_check.label"
 msgstr ""
 
+#. English: Allow file edits in Git repositories
+#. chrys-meta={"fingerprint":"5990514a57209dc47ab451afbbb20e98b67021f3a65403e2bbe69df3d904f535","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.approval.allow_git_writes.label"
+msgstr ""
+
 #. English: Automatic review strategy
 #. chrys-meta={"fingerprint":"e900839e0cb419651c36d199a1ebc7efea285ff567afcfb709d7d57cb54a1ff6","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -4394,6 +4400,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"25eba2808048ae2f15a33de1c8c64cbcd2f9165ffac7a955f4ad30b0a4278859","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/app.py
 msgid "tui.app.quit_help_title"
+msgstr ""
+
+#. English: Saving settings failed: {reason}
+#. chrys-meta={"fingerprint":"1ffb5ad4a0b9cf77b6048109150322425f59f22f511ff8086ef09fa96a4eeb9b","multiline":false,"placeholders":["reason"]}
+#: src/chrys/app/tui/app.py
+msgid "tui.app.settings_save_failed"
 msgstr ""
 
 #. English: Approve (Y)
@@ -11838,6 +11850,14 @@ msgstr ""
 #. chrys-meta={"fingerprint":"4664a03299f05cf4eba84a768e8af328d4ac74381e485614890aa575faa295ce","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.app.update_check"
+msgstr ""
+
+#. English: Non-sensitive files inside a Git repository in the session's
+#. folders are written and edited without approval. When off, the current
+#. approval mode applies.
+#. chrys-meta={"fingerprint":"1cbd1f9d462d998b61d9adca121c3b65f96ece20c83b7e18af76047f95fdd0cf","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.approval.allow_git_writes"
 msgstr ""
 
 #. English: Only used in auto mode. Defaults to direct review. Direct review

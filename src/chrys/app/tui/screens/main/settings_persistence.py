@@ -82,23 +82,18 @@ class SettingsPersistenceQueue:
         self.save_task = task
         task.add_done_callback(self._on_save_done)
 
-    async def flush(self, *, notify_on_failure: bool = False) -> bool:
+    async def flush(self) -> bool:
         """Join concurrent flushes, including their disk write, and report failure."""
         failures = self.failures
         async with self._flush_lock:
-            await self._flush_pending(notify_on_failure=notify_on_failure)
+            await self._flush_pending()
             # An immediate write may already own the batch while the debounce
             # task is idle. A reload must wait for that write and its receipt.
             async with self._write_lock:
                 return failures == self.failures
 
-    async def _flush_pending(self, *, notify_on_failure: bool) -> None:
-        """Force any pending debounced write to complete immediately.
-
-        ``notify_on_failure`` surfaces an environmental failure (lock, I/O)
-        the way the debounced path does; the teardown flushes keep it off
-        because there is no screen left to show the toast on.
-        """
+    async def _flush_pending(self) -> None:
+        """Force any pending debounced write to complete immediately."""
         task = self.save_task
         if not self._pending_values and not self._pending_removals:
             if task is not None and not task.done():
@@ -120,11 +115,7 @@ class SettingsPersistenceQueue:
         if patch is None:
             return
         self.flush_requested = False
-        await self._write_in_order(
-            patch,
-            lock_timeout=self._flush_lock_timeout_seconds,
-            notify_on_failure=notify_on_failure,
-        )
+        await self._write_in_order(patch, lock_timeout=self._flush_lock_timeout_seconds)
 
     async def persist_immediately(self, values: Mapping[str, Any]) -> None:
         """Write a confirmed choice after older edits, in its own transaction."""
@@ -137,12 +128,11 @@ class SettingsPersistenceQueue:
         *,
         immediate_values: Mapping[str, Any] | None = None,
         lock_timeout: float | None = None,
-        notify_on_failure: bool = True,
     ) -> None:
         async def commit() -> None:
             async with self._write_lock:
                 if patch is not None:
-                    await self._persist_patch(*patch, lock_timeout=lock_timeout, notify_on_failure=notify_on_failure)
+                    await self._persist_patch(*patch, lock_timeout=lock_timeout)
                 if immediate_values is not None:
                     await self._persist_patch(immediate_values, ())
 
@@ -156,7 +146,6 @@ class SettingsPersistenceQueue:
         removals: Iterable[str],
         *,
         lock_timeout: float | None = None,
-        notify_on_failure: bool = True,
     ) -> None:
         """Write one merged patch to the user settings document."""
         try:
@@ -167,8 +156,7 @@ class SettingsPersistenceQueue:
         except Exception as exc:
             self.failures += 1
             self._logger.warning("Failed to save settings", exc_info=True)
-            if notify_on_failure:
-                self._notify_failure(exc)
+            self._notify_failure(exc)
             return
         if not result.ok:
             # Not an environmental failure: the panel handed over a value the

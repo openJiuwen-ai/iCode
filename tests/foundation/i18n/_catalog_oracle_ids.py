@@ -1212,6 +1212,7 @@ _message_ids.update(
         "tui.chat.thinking_summary_label",
         "tui.app.quit_help",
         "tui.app.quit_help_title",
+        "tui.app.settings_save_failed",
         "tui.compaction.copy.summary_tooltip",
         "tui.compaction.label_failed",
         "tui.compaction.label_failed_reason",

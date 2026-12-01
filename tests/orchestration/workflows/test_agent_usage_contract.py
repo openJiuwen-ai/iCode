@@ -48,6 +48,7 @@ async def test_middleware_usage_fields_reach_session_events_and_extra_args_do_no
             workspace=Workspace.from_cwd(str(tmp_path)),
             settings=Settings(),
             approval_mode=lambda: ApprovalMode.BYPASS,
+            allow_git_writes=lambda: True,
             approval_judge_for=lambda _model: None,
             hook_manager=None,
             mutation_tracker=None,

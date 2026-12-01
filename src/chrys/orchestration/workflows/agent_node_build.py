@@ -127,6 +127,7 @@ class AgentNodeResources:
     workspace: Workspace
     settings: Settings
     approval_mode: Callable[[], ApprovalMode]
+    allow_git_writes: Callable[[], bool]
     approval_judge_for: Callable[[ModelProfile | None], ApprovalJudge | None]
     hook_manager: HookManager | None
     mutation_tracker: MutationTracker | None
@@ -464,6 +465,7 @@ async def _build_kernel_node(
             caller_name=display_name,
             workspace_roots=workspace_roots,
             approval_mode=res.approval_mode(),
+            allow_git_writes=res.allow_git_writes,
             approval_judge=res.approval_judge_for(model),
             approval_log_dir=res.session_dir / "approvals",
             workspace_cwd=res.workspace.primary_cwd,
@@ -644,6 +646,7 @@ async def _register_sub_agents(
         mutation_tracker=res.mutation_tracker,
         mutation_coordinator=res.mutation_coordinator,
         approval_mode=res.approval_mode(),
+        allow_git_writes=res.allow_git_writes,
         approval_judge=res.approval_judge_for(model),
         workspace_roots=workspace_roots,
         approval_log_dir=res.session_dir / "approvals",
