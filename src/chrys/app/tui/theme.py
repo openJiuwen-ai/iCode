@@ -269,6 +269,7 @@ def with_tui_css_variables(theme: Theme, variables: dict[str, str]) -> dict[str,
     # Native ANSI colors ignore alpha; opaque neutral fills keep turn text readable.
     resolved["tui-ansi-turn-background"] = "#303030" if theme.dark else "#DADADA"
     resolved["tui-ansi-turn-focus-background"] = "#444444" if theme.dark else "#C6C6C6"
+    resolved["tui-ansi-hover-background"] = "#4E4E4E" if theme.dark else "#B2B2B2"
     border_override = theme.variables.get("border-color")
     for alias, source in _BORDER_COLOR_VARIABLE_SOURCES.items():
         resolved[alias] = border_override or resolved[source]
