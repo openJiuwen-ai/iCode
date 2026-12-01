@@ -353,8 +353,9 @@ class BtwController:
         if self._matches(event):
             if event.status == "completed":
                 request_id = event.origin.invocation_id
-                await self.panel.finish(request_id, self._text)
+                answer = self._text
                 self._text = ""
+                await self.panel.finish(request_id, answer)
                 if await self._read_entries(request_id) is not None and self._threads:
                     # The pager follows the thread the card shows. A follow-up adds a round to it
                     # without moving it; a new question's thread joins wherever its first question

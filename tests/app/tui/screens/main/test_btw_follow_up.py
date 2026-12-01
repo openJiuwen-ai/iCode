@@ -12,7 +12,7 @@ from rich.text import Text
 from textual import events
 from textual.widgets import Button, Static
 
-from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPanel
+from chrys.app.tui.widgets.btw import BtwAnswer, BtwFollowUpInput, BtwInputRow, BtwPage, BtwPanel, BtwThinking
 from chrys.foundation.events.types import (
     InvocationContentDelta,
     InvocationContentFinished,
@@ -1136,3 +1136,215 @@ async def test_raced_second_follow_up_refusal_keeps_existing_queued_indicator(tm
         assert _composer(panel).read_only is True
         assert _composer(panel).has_class("-locked")
         assert "t-1" not in panel._drafts
+
+
+async def test_follow_up_started_while_prior_answer_parses_keeps_thinking_and_stop_state(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T1: R1 finishing markdown parse after R2 started reveals A1 without clearing R2's thinking/running state."""
+    r1_parse_entered = asyncio.Event()
+    r1_parse_release = asyncio.Event()
+    original_show_text = BtwAnswer.show_text
+
+    async def gated_show_text(self: BtwAnswer, text: str) -> None:
+        if text == "Answer 1.":
+            r1_parse_entered.set()
+            await r1_parse_release.wait()
+        await original_show_text(self, text)
+
+    monkeypatch.setattr(BtwAnswer, "show_text", gated_show_text)
+
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus(entries=_entries("t-1", "t-2"))
+        _swap_bus(controller, bus)
+
+        controller._entries = bus.entries
+        controller._rebuild_threads()
+        controller._index = 0
+        await controller._show_current("open")
+        await _settle(app, pilot)
+
+        # Start R1 and begin finishing it while its markdown parse pauses.
+        panel.begin("r1", "First?", thread_id="t-1", append=True)
+        controller._text = "Answer 1."
+        finish_r1 = asyncio.create_task(controller.on_finished(_finished("s1", "r1")))
+        await wait_for(r1_parse_entered.is_set, pilot=pilot, description="R1 answer entered markdown parse")
+
+        # User submits R2 right as R1 is finishing; engine admits immediately (queued=False).
+        _composer(panel).load_text("Second?")
+        controller.submit_follow_up("t-1", "Second?")
+        await wait_for(
+            lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published),
+            pilot=pilot,
+        )
+        (r2_req,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        await wait_for(lambda: panel.request_id == r2_req.request_id, pilot=pilot)
+
+        # Let R1 finish parsing and exit on_finished(R1).
+        r1_parse_release.set()
+        await finish_r1
+        await _settle(app, pilot)
+
+        thinking = panel.query_one(BtwThinking)
+        input_row = panel.query_one(BtwInputRow)
+        prev_btn = panel.query_one("#btw-previous", Button)
+        next_btn = panel.query_one("#btw-next", Button)
+
+        # R1's answer appeared, while R2's running state, thinking indicator, Stop button and pager lock survive.
+        assert _shown_answers(panel) == ["A1.", "Answer 1."]
+        assert _shown_questions(panel) == ["Q1?", "First?", "Second?"]
+        dom_order = [
+            (type(child).__name__, getattr(child, "text", ""))
+            for child in panel.query_one(BtwPage).children
+            if type(child).__name__ in {"BtwQuestion", "BtwAnswer"} and not child._pruning
+        ]
+        assert dom_order == [
+            ("BtwQuestion", "Q1?"),
+            ("BtwAnswer", "A1."),
+            ("BtwQuestion", "First?"),
+            ("BtwAnswer", "Answer 1."),
+            ("BtwQuestion", "Second?"),
+        ]
+        assert thinking.display is True
+        assert thinking._running is True
+        assert panel.running is True
+        assert panel.request_id == r2_req.request_id
+        assert controller.busy is True
+        assert input_row._sending is True
+        assert prev_btn.disabled is True
+        assert next_btn.disabled is True
+
+        # Completing R2 later lands cleanly and clears the running state.
+        r2_origin = _side_origin("s1", r2_req.request_id, thread_id="t-1")
+        await controller.on_delta(
+            InvocationContentDelta(origin=r2_origin, agent_name="", segment_id="s2", channel="answer", text="Answer 2.")
+        )
+        await controller.on_finished(
+            InvocationContentFinished(
+                origin=r2_origin, agent_name="", segment_id="s2", channel="answer", status="completed"
+            )
+        )
+        await _settle(app, pilot)
+        assert _shown_answers(panel) == ["A1.", "Answer 1.", "Answer 2."]
+        assert thinking.display is False
+        assert panel.running is False
+        assert input_row._sending is False
+        assert next_btn.disabled is False
+
+
+async def test_prior_finish_returning_after_next_delta_does_not_wipe_next_answer_text(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T2: on_finished(R1) clears controller._text before awaiting finish() so R2's early delta is preserved."""
+    r1_parse_entered = asyncio.Event()
+    r1_parse_release = asyncio.Event()
+    original_show_text = BtwAnswer.show_text
+
+    async def gated_show_text(self: BtwAnswer, text: str) -> None:
+        if text == "Answer 1.":
+            r1_parse_entered.set()
+            await r1_parse_release.wait()
+        await original_show_text(self, text)
+
+    monkeypatch.setattr(BtwAnswer, "show_text", gated_show_text)
+
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        panel.begin("r1", "First?", thread_id="t-1")
+        controller._text = "Answer 1."
+        finish_r1 = asyncio.create_task(controller.on_finished(_finished("s1", "r1")))
+        await wait_for(r1_parse_entered.is_set, pilot=pilot)
+
+        controller.submit_follow_up("t-1", "Second?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        (r2_req,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        await wait_for(lambda: panel.request_id == r2_req.request_id, pilot=pilot)
+
+        # R2 receives its answer delta BEFORE R1 finishes parsing.
+        r2_origin = _side_origin("s1", r2_req.request_id, thread_id="t-1")
+        await controller.on_delta(
+            InvocationContentDelta(origin=r2_origin, agent_name="", segment_id="s2", channel="answer", text="Answer 2.")
+        )
+
+        # Now R1 finishes parsing and on_finished(R1) returns.
+        r1_parse_release.set()
+        await finish_r1
+
+        await controller.on_finished(
+            InvocationContentFinished(
+                origin=r2_origin, agent_name="", segment_id="s2", channel="answer", status="completed"
+            )
+        )
+        await _settle(app, pilot)
+        assert _shown_answers(panel) == ["Answer 1.", "Answer 2."]
+        assert not panel.running
+        assert not panel.query_one(BtwThinking).display
+
+
+async def test_slow_first_answer_still_reveals_even_when_follow_up_completes_first(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T3: if first-question R1 (append=False) finishes parsing after R2 already finished, A1 still displays."""
+    r1_parse_entered = asyncio.Event()
+    r1_parse_release = asyncio.Event()
+    original_show_text = BtwAnswer.show_text
+
+    async def gated_show_text(self: BtwAnswer, text: str) -> None:
+        if text == "Slow first answer.":
+            r1_parse_entered.set()
+            await r1_parse_release.wait()
+        await original_show_text(self, text)
+
+    monkeypatch.setattr(BtwAnswer, "show_text", gated_show_text)
+
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        # R1 is a first question (append=False).
+        panel.begin("r1", "First?", thread_id="t-1", append=False)
+        controller._text = "Slow first answer."
+        finish_r1 = asyncio.create_task(controller.on_finished(_finished("s1", "r1")))
+        await wait_for(r1_parse_entered.is_set, pilot=pilot)
+
+        # R2 starts AND finishes completely while R1 is still parsing.
+        controller.submit_follow_up("t-1", "Second?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        (r2_req,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        await wait_for(lambda: panel.request_id == r2_req.request_id, pilot=pilot)
+        r2_origin = _side_origin("s1", r2_req.request_id, thread_id="t-1")
+        await controller.on_delta(
+            InvocationContentDelta(
+                origin=r2_origin, agent_name="", segment_id="s2", channel="answer", text="Fast second answer."
+            )
+        )
+        await controller.on_finished(
+            InvocationContentFinished(
+                origin=r2_origin, agent_name="", segment_id="s2", channel="answer", status="completed"
+            )
+        )
+        await _settle(app, pilot)
+        assert _shown_answers(panel) == ["Fast second answer."]
+
+        # Now R1 finishes parsing: A1 reveals cleanly without disturbing R2's settled state.
+        r1_parse_release.set()
+        await finish_r1
+        await _settle(app, pilot)
+        assert _shown_questions(panel) == ["First?", "Second?"]
+        assert _shown_answers(panel) == ["Slow first answer.", "Fast second answer."]
+        assert not panel.running
+        assert not panel.query_one(BtwThinking).display

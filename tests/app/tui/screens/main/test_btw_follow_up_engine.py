@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 from textual.widgets import Button, Static
 
-from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPanel, BtwQuestion
+from chrys.app.tui.widgets.btw import BtwAnswer, BtwFollowUpInput, BtwInputRow, BtwPanel, BtwQuestion, BtwThinking
 from chrys.orchestration.engine import side_questions
 from chrys.service.hooks.schema import HookDecision
 from chrys.service.session.side_questions import BTW_FILE_NAME, load_side_questions
@@ -417,3 +417,93 @@ async def test_queued_follow_up_on_older_thread_keeps_pager_locked_and_on_thread
         assert prev_btn.disabled is True
         assert next_btn.disabled is False
         assert [message.text for message in panel.query(BtwQuestion)] == ["Thread A?", "Follow A1?", "Follow A2?"]
+
+
+async def test_follow_up_submitted_while_prior_answer_renders_keeps_thinking_in_real_session(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T4: real-engine race where R2 is submitted after engine clears _active but while R1 parses markdown."""
+    r1_parse_entered = asyncio.Event()
+    r1_parse_release = asyncio.Event()
+    r2_model_entered = asyncio.Event()
+    r2_model_release = asyncio.Event()
+    original_show_text = BtwAnswer.show_text
+
+    async def gated_show_text(self: BtwAnswer, text: str) -> None:
+        if text == "First answer.":
+            r1_parse_entered.set()
+            await r1_parse_release.wait()
+        await original_show_text(self, text)
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        if question == "First?":
+            return "First answer."
+        if question == "Follow up?":
+            r2_model_entered.set()
+            await r2_model_release.wait()
+            return "Second answer."
+        return f"Answer to {question}"
+
+    monkeypatch.setattr(BtwAnswer, "show_text", gated_show_text)
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        controller = session.main._btw
+        composer = panel.query_one(BtwFollowUpInput)
+        thinking = panel.query_one(BtwThinking)
+        input_row = panel.query_one(BtwInputRow)
+        owner = session.engine._side_questions
+
+        session.chat.load_text("/btw First?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: r1_parse_entered.is_set() and owner._active is None,
+            pilot=session.pilot,
+            description="R1 finished on engine and paused during markdown render",
+        )
+
+        # Submit R2 in the exact window where engine is idle but R1's answer has not displayed yet.
+        composer.load_text("Follow up?")
+        await session.pilot.press("enter")
+        await wait_for(r2_model_entered.is_set, pilot=session.pilot, description="R2 admitted and running on engine")
+
+        # Let R1 finish rendering while R2 is still running on the model.
+        r1_parse_release.set()
+        await wait_for(
+            lambda: any(a.display and a.text == "First answer." for a in panel.query(BtwAnswer)),
+            pilot=session.pilot,
+            description="R1 answer displays",
+        )
+        await session.pilot.pause()
+
+        # R2 must still show Thinking..., running=True, Stop button, and busy=True.
+        assert thinking.display is True
+        assert thinking._running is True
+        assert panel.running is True
+        assert controller.busy is True
+        assert input_row._sending is True
+        assert [message.text for message in panel.query(BtwQuestion)] == ["First?", "Follow up?"]
+
+        # Release R2 and verify both rounds complete and persist.
+        r2_model_release.set()
+        await wait_for(
+            lambda: not panel.running and not controller.busy and shown_answer(panel) == "Second answer.",
+            pilot=session.pilot,
+            description="R2 completes and renders",
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+        assert thinking.display is False
+        assert input_row._sending is False
+        directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
+        saved = load_side_questions(directory, session.session_id())
+        assert [entry.question for entry in saved] == ["First?", "Follow up?"]

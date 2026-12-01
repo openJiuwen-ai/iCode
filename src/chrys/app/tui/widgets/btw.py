@@ -679,14 +679,20 @@ class BtwPanel(Vertical):
                 if reply is not None and answer is not None:
                     await reply.show_text(answer)
                     # Not once its removal begins: a newer update may be taking it off the page.
-                    if not decides() or not composed_live(reply):
+                    if not current() or not composed_live(reply):
                         return
-                    self.running = False
-                    self._stop_thinking()
+                    if self.request_id == request_id and not decides():
+                        # A newer completion for this same round already superseded this answer.
+                        return
+                    # Reveal this round's completed answer even if a follow-up already started
+                    # on the same thread while markdown parsing was in flight.
                     reply.display = True
-                    # An earlier completion of this record may have failed: this one stands.
-                    self.query_one("#btw-error").display = False
-                    page.pull_to_bottom(reply)
+                    if self.request_id == request_id:
+                        self.running = False
+                        self._stop_thinking()
+                        # An earlier completion of this record may have failed: this one stands.
+                        self.query_one("#btw-error").display = False
+                        page.pull_to_bottom(reply)
                 elif (append and question is not None) or self.query_one(BtwThinking).display:
                     page.reveal(self.query_one(BtwThinking))
                 elif self.query_one("#btw-error").display:
@@ -708,7 +714,7 @@ class BtwPanel(Vertical):
                     _log.exception("Could not remove side question answer")
                 finally:
                     # A newer answer to the record may have shown while this one was taken away.
-                    if decides():
+                    if self.request_id == request_id and decides():
                         self.fail(request_id)
 
         task = asyncio.create_task(present())
@@ -838,6 +844,8 @@ class BtwPanel(Vertical):
         # The thinking row stays until the answer takes its place: with neither, the page would jump to its top.
         if (task := self._show(None, answer, request_id, append=self._round_appends)) is not None:
             await _await_update(task)
+        if self.request_id != request_id:
+            return
         self.set_composer_sending(False)
         self._sync_pager_buttons()
 
