@@ -5588,6 +5588,7 @@
       ],
       "_current_server": [
         ["wrapper", "await _retire_current()", "unresolved", "chrys.service.sandbox.supervisor._retire_current"],
+        ["thread_pool", "await asyncio.to_thread(_new_listen_dir)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(_new_engine_home)", "unresolved"],
         ["awaitable", "await stack.enter_async_context(_spawn_launcher(env))", "unresolved"],
         ["wrapper", "await _wait_until_healthy(listen, token, proc, health_timeout=health_timeout)", "unresolved", "chrys.service.sandbox.supervisor._wait_until_healthy"],

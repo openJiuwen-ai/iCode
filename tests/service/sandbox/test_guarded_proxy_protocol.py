@@ -1043,3 +1043,127 @@ async def test_accept_keeps_going_after_running_out_of_descriptors(monkeypatch: 
 
     assert listener.calls == 3
     assert served.startswith(b"HTTP/1.1 400 "), served
+
+
+class _ScriptedListener:
+    """Plays ``script`` to ``accept``: an ``OSError`` is raised, anything else is accepted."""
+
+    def __init__(self, script: list[object]) -> None:
+        self._script = list(script)
+        self.calls = 0
+        self.closed = False
+
+    def accept(self) -> tuple[object, object]:
+        self.calls += 1
+        step = self._script.pop(0)
+        if isinstance(step, OSError):
+            raise step
+        return step, None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _Client:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _record_bridges(
+    monkeypatch: pytest.MonkeyPatch, *, failing_starts: int = 0
+) -> tuple[list[object], list[threading.Thread]]:
+    """Bridge into a list on threads the test can join; the first ``failing_starts`` bridge threads cannot start."""
+    bridged: list[object] = []
+    started: list[threading.Thread] = []
+    failures = [failing_starts]
+
+    class _Thread(threading.Thread):
+        def start(self) -> None:
+            if self.name == "jiuwenbox-guarded-forward" and failures[0]:
+                failures[0] -= 1
+                raise RuntimeError("can't start new thread")
+            super().start()
+            started.append(self)
+
+    shadow = types.ModuleType("threading")
+    shadow.__dict__.update(vars(threading), Thread=_Thread)
+    monkeypatch.setattr(sandbox_daemon, "threading", shadow)
+    monkeypatch.setattr(sandbox_daemon, "_bridge_guarded_client", bridged.append)
+    monkeypatch.setattr(sandbox_daemon, "_GUARDED_FORWARD_BACKOFF_SECONDS", 0.0)
+    return bridged, started
+
+
+def _join(threads: list[threading.Thread]) -> None:
+    for thread in threads:
+        thread.join(_READ_SECONDS)
+        assert not thread.is_alive()
+
+
+def test_the_sandbox_forwarder_keeps_accepting_after_transient_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    bridged, started = _record_bridges(monkeypatch)
+    first, second = _Client("first"), _Client("second")
+    listener = _ScriptedListener(
+        [
+            OSError(errno.EMFILE, "Too many open files"),
+            first,
+            OSError(errno.ECONNABORTED, "Software caused connection abort"),
+            OSError(errno.ENOBUFS, "No buffer space available"),
+            second,
+            OSError(errno.EBADF, "Bad file descriptor"),
+        ]
+    )
+    sandbox_daemon._accept_guarded_clients(listener)  # type: ignore[arg-type]
+    _join(started)
+    assert listener.calls == 6
+    assert bridged == [first, second]
+    assert not first.closed and not second.closed
+
+
+def test_a_bridge_thread_that_cannot_start_closes_its_client_and_accepting_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridged, started = _record_bridges(monkeypatch, failing_starts=1)
+    refused, served = _Client("refused"), _Client("served")
+    listener = _ScriptedListener([refused, served, OSError(errno.EBADF, "Bad file descriptor")])
+    sandbox_daemon._accept_guarded_clients(listener)  # type: ignore[arg-type]
+    _join(started)
+    assert listener.calls == 3
+    assert refused.closed
+    assert bridged == [served]
+    assert not served.closed
+
+
+class _StopForwarding(Exception):
+    pass
+
+
+def test_a_listener_that_stops_accepting_is_listened_on_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox_daemon, "_GUARDED_FORWARD_BACKOFF_SECONDS", 0.0)
+    broken = _ScriptedListener([])
+    replacement = _ScriptedListener([])
+    listens: list[str] = []
+    served: list[_ScriptedListener] = []
+
+    def listen() -> _ScriptedListener:
+        listens.append("listen")
+        if len(listens) == 1:
+            raise OSError(errno.EADDRINUSE, "Address already in use")
+        return replacement
+
+    def accept(listener: _ScriptedListener) -> None:
+        served.append(listener)
+        if listener is replacement:
+            raise _StopForwarding
+
+    monkeypatch.setattr(sandbox_daemon, "_listen_guarded_forwarder", listen)
+    monkeypatch.setattr(sandbox_daemon, "_accept_guarded_clients", accept)
+    with pytest.raises(_StopForwarding):
+        sandbox_daemon._run_guarded_forwarder(broken)  # type: ignore[arg-type]
+    assert served == [broken, replacement]
+    assert broken.closed
+    assert not replacement.closed
+    assert listens == ["listen", "listen"]

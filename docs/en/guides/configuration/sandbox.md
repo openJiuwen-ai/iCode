@@ -79,7 +79,9 @@ The sandbox limits the command's process. It is not a restore point for the work
 - `host`: the command uses this computer's network. It can reach services on this computer and addresses on the internet, including a cloud instance's metadata address.
 - `offline`: the command has no network. It cannot reach services on this computer, the internet, or the proxy.
 
-With `host`, this is not a read-isolated sandbox. The sandbox does not mount the rest of your home directory or `/root`. A command can still read other files this account can already read, such as files under `/usr` and `/etc`, and send what it read out over this computer's network.
+With `guarded` and `offline`, a command also cannot connect to a socket file that a program on this computer listens on, such as Docker's control socket, where the sandbox can see that file, for example in the workspace. The sandbox covers each such file when it starts. When a program on this computer starts listening on such a file later, the next Shell command gets a new sandbox, and commands still running in the old one, background commands included, are stopped; until that next command, the commands already running can reach the new socket. Socket files that a program in another container listens on are not covered.
+
+With `host`, this is not a read-isolated sandbox. The sandbox does not mount the rest of your home directory or `/root`, also when they are somewhere else, such as under `/var/home` on Fedora Silverblue. A command can still read other files this account can already read, such as files under `/usr` and `/etc`, and send what it read out over this computer's network.
 
 `sandbox.network` applies only to the sandbox iCode starts itself. When `sandbox.url` is set, the service at that URL decides what network the command has.
 

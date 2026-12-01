@@ -55,6 +55,10 @@ class _Runtime:
         self._results = list(results)
         self.calls: list[tuple[str, object]] = []
 
+    async def exposed_host_socket(self, sandbox_id: str) -> str | None:
+        del sandbox_id
+        return None
+
     async def exec(self, sandbox_id: str, request: object) -> object:
         self.calls.append((sandbox_id, request))
         if not self._results:
@@ -201,6 +205,10 @@ class _RestartingRuntime:
         self.stops = 0
         self.creates = 0
         self.create_error: Exception | None = None
+
+    async def exposed_host_socket(self, sandbox_id: str) -> str | None:
+        del sandbox_id
+        return None
 
     async def exec(self, sandbox_id: str, request: object) -> object:
         from jiuwenbox.models.sandbox import ExecResult

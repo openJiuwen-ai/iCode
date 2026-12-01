@@ -80,7 +80,11 @@ filesystem_policy:
       # covered by that later tmpfs.
       # /home and /root are not mounted by this bind. The session workspace
       # is a separate read-write bind. Leaving /home mounted read-only
-      # exposed ~/.ssh, ~/.aws, and the rest of the account.
+      # exposed ~/.ssh, ~/.aws, and the rest of the account. An excluded
+      # entry that is a symlink (/home -> var/home on Fedora Silverblue)
+      # would still show its target through /var, so the runtime covers
+      # that target, and this account's home wherever it lives, with an
+      # empty read-only tmpfs; the workspace is mounted again on top.
       exclude:
         - run
         - tmp

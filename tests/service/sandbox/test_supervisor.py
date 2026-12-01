@@ -8,12 +8,14 @@ import ast
 import asyncio
 import contextlib
 import os
+import shutil
 import signal
-import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +30,7 @@ from chrys.service.sandbox.runtime_hold import RuntimeHold
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for, wait_until
 
 _REAL_CHOOSE = supervisor._choose_listen_url
+_REAL_LISTEN_DIR = supervisor._new_listen_dir
 _REAL_POLICY = supervisor._bundled_policy_path
 _REAL_SPAWN = supervisor._spawn_launcher
 _REPO = Path(__file__).resolve().parents[3]
@@ -55,8 +58,11 @@ class _FakeProcess:
 
 
 @pytest.fixture(autouse=True)
-def _block_real_launcher(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(supervisor, "_choose_listen_url", lambda: "http://127.0.0.1:9")
+def _block_real_launcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    listen_dirs = tmp_path / "listen"
+    listen_dirs.mkdir()
+    monkeypatch.setattr(supervisor, "_new_listen_dir", lambda: tempfile.mkdtemp(dir=listen_dirs))
+    monkeypatch.setattr(supervisor, "_choose_listen_url", lambda _directory: "http://127.0.0.1:9")
     monkeypatch.setattr(supervisor, "_bundled_policy_path", lambda: "policy.yaml")
 
     @asynccontextmanager
@@ -296,48 +302,119 @@ async def test_startup_failure_keeps_one_short_line(monkeypatch: pytest.MonkeyPa
     assert len(message) - len(prefix) == supervisor._FAILURE_LINE_CHARS
 
 
-def test_listen_address_is_loopback_on_an_ephemeral_port(monkeypatch: pytest.MonkeyPatch):
-    opened: list[_FakeSocket] = []
-
-    class _FakeSocket:
-        def __init__(self, family: int, sock_type: int, *_args: object, **_kwargs: object) -> None:
-            self.family = family
-            self.sock_type = sock_type
-            self.bound: tuple[str, int] | None = None
-            self.closed = False
-            opened.append(self)
-
-        def bind(self, address: tuple[str, int]) -> None:
-            self.bound = address
-
-        def getsockname(self) -> tuple[str, int]:
-            return ("127.0.0.1", 43210)
-
-        def close(self) -> None:
-            self.closed = True
-
-    monkeypatch.setattr(supervisor.socket, "socket", _FakeSocket)
-    assert _REAL_CHOOSE() == "http://127.0.0.1:43210"
-    assert opened[0].family == socket.AF_INET
-    assert opened[0].sock_type == socket.SOCK_STREAM
-    assert opened[0].bound == ("127.0.0.1", 0)
-    assert opened[0].closed is True
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="the bundled server listens on a Unix socket")
 
 
-def test_listen_failure_is_sandbox_error(monkeypatch: pytest.MonkeyPatch):
-    class _BadSocket:
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            self.closed = False
+@pytest.fixture
+def short_base() -> Iterator[Path]:
+    """A directory whose paths stay well inside ``sun_path``; pytest's ``tmp_path`` may not."""
+    base = Path(tempfile.mkdtemp(prefix="sv-", dir="/tmp"))
+    try:
+        yield base
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
-        def bind(self, _address: tuple[str, int]) -> None:
-            raise OSError("denied")
 
-        def close(self) -> None:
-            self.closed = True
+@_POSIX_ONLY
+def test_the_server_listens_on_a_socket_in_a_fresh_owner_only_directory():
+    made = [_REAL_LISTEN_DIR()]
+    try:
+        directory = made[0]
+        assert Path(directory).is_dir()
+        assert list(Path(directory).iterdir()) == []
+        if sys.platform != "win32":
+            assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+        url = _REAL_CHOOSE(directory)
+        assert url == "unix://" + os.path.join(directory, "server.sock")
+        assert url.startswith("unix:///") or sys.platform == "win32"
+        made.append(_REAL_LISTEN_DIR())
+        assert made[1] != directory
+    finally:
+        for directory in made:
+            os.rmdir(directory)
 
-    monkeypatch.setattr(supervisor.socket, "socket", _BadSocket)
-    with pytest.raises(SandboxError, match="local port"):
-        _REAL_CHOOSE()
+
+def _shadow_tempfile(made: list[tuple[str | None, str]], paths: dict[str | None, Path]) -> ModuleType:
+    def mkdtemp(*, prefix: str, dir: str | None) -> str:
+        assert prefix == "icode-sandbox-"
+        target = paths[dir]
+        target.mkdir(parents=True)
+        made.append((dir, str(target)))
+        return str(target)
+
+    shadow = ModuleType("tempfile")
+    shadow.__dict__.update(vars(tempfile), mkdtemp=mkdtemp)
+    return shadow
+
+
+@_POSIX_ONLY
+def test_a_temp_dir_too_long_for_a_socket_path_falls_back_to_tmp(monkeypatch: pytest.MonkeyPatch, short_base: Path):
+    long_dir = short_base / ("d" * 120)
+    short_dir = short_base / "s"
+    made: list[tuple[str | None, str]] = []
+    monkeypatch.setattr(supervisor, "tempfile", _shadow_tempfile(made, {None: long_dir, "/tmp": short_dir}))
+    assert _REAL_LISTEN_DIR() == str(short_dir)
+    assert [parent for parent, _ in made] == [None, "/tmp"]
+    assert not long_dir.exists()
+
+
+@_POSIX_ONLY
+def test_a_temp_dir_the_url_cannot_carry_falls_back_to_tmp(monkeypatch: pytest.MonkeyPatch, short_base: Path):
+    odd_dir = short_base / "a#b"
+    short_dir = short_base / "s"
+    made: list[tuple[str | None, str]] = []
+    monkeypatch.setattr(supervisor, "tempfile", _shadow_tempfile(made, {None: odd_dir, "/tmp": short_dir}))
+    assert _REAL_LISTEN_DIR() == str(short_dir)
+    assert not odd_dir.exists()
+
+
+@_POSIX_ONLY
+def test_no_usable_socket_directory_is_sandbox_error(monkeypatch: pytest.MonkeyPatch, short_base: Path):
+    made: list[tuple[str | None, str]] = []
+    paths = {None: short_base / ("d" * 120), "/tmp": short_base / ("e" * 120)}
+    monkeypatch.setattr(supervisor, "tempfile", _shadow_tempfile(made, paths))
+    with pytest.raises(SandboxError, match="socket directory"):
+        _REAL_LISTEN_DIR()
+    assert len(made) == 2
+    assert not any(path.exists() for path in paths.values())
+
+
+async def test_the_socket_directory_goes_with_the_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    made: list[str] = []
+
+    def new_dir() -> str:
+        made.append(tempfile.mkdtemp(dir=tmp_path))
+        return made[-1]
+
+    monkeypatch.setattr(supervisor, "_new_listen_dir", new_dir)
+    monkeypatch.setattr(supervisor, "_choose_listen_url", _REAL_CHOOSE)
+    seen = _patch_spawn(monkeypatch, _FakeProcess())
+
+    async def healthy(_base_url: str, _token: str) -> bool:
+        return True
+
+    monkeypatch.setattr(supervisor, "_health_ok", healthy)
+    url, _token = await supervisor.ensure_started()
+    assert url == "unix://" + os.path.join(made[0], "server.sock")
+    assert seen[0]["JIUWENBOX_LISTEN"] == url
+    assert Path(made[0]).is_dir()
+    await supervisor.shutdown()
+    assert not Path(made[0]).exists()
+
+
+async def test_a_failed_start_removes_its_socket_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    made: list[str] = []
+
+    def new_dir() -> str:
+        made.append(tempfile.mkdtemp(dir=tmp_path))
+        return made[-1]
+
+    monkeypatch.setattr(supervisor, "_new_listen_dir", new_dir)
+    _patch_spawn(monkeypatch, _FakeProcess(returncode=1))
+    with pytest.raises(SandboxError, match="exited before"):
+        await supervisor.ensure_started()
+    assert len(made) == 1
+    assert not Path(made[0]).exists()
 
 
 def test_child_env_sets_policy_listen_and_token(monkeypatch: pytest.MonkeyPatch):

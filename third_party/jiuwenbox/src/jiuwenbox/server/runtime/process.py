@@ -14,6 +14,7 @@ import base64
 import contextlib
 import dataclasses
 import errno
+import fnmatch
 import grp
 import json
 import logging
@@ -23,6 +24,7 @@ import pwd
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,7 +57,7 @@ from jiuwenbox.server.runtime.errors import BackgroundJobNotFoundError
 from jiuwenbox.server.workspace import JIUWENBOX_HOME, SANDBOX_WORKSPACE
 from jiuwenbox.supervisor import cgroup as cgroup_module
 from jiuwenbox.supervisor import network as network_module
-from jiuwenbox.supervisor.bwrap import BwrapConfig
+from jiuwenbox.supervisor.bwrap import BwrapConfig, MountView
 from jiuwenbox.supervisor.daemon_ipc import (
     LISTENER_FD_ENV,
     MAX_FILE_BYTES,
@@ -123,6 +125,7 @@ _SANDBOX_HIDDEN_ENV_KEYS = (*_HOST_SESSION_ENV_KEYS, LISTEN_URI_ENV)
 # on many hosts ``/var/run`` is a symlink to ``/run`` and the target has to
 # exist before bubblewrap mounts over it.
 _PRIVATE_RUNTIME_DIRS = ("/run", "/tmp", "/var/run")
+_PROC_NET_UNIX = "/proc/net/unix"
 # Host directories the sandbox replaces with a private tmpfs. A control
 # socket has to live under one of these. ``/home`` is not mounted by the
 # bundled policy. The rest of ``/var`` stays mounted, so a socket there
@@ -310,6 +313,112 @@ def _hidden_host_dirs(policy: SecurityPolicy) -> list[str]:
         if real not in found:
             found.append(real)
     return found
+
+
+def _withheld_host_dirs(policy: SecurityPolicy) -> list[str]:
+    """Real directories that ``bind_root_entries`` would show though their name is excluded.
+
+    The exclusion matches entry names, so an excluded entry that is a
+    symlink, like ``/home -> var/home`` on Fedora Silverblue and other
+    ostree systems, still has its target shown by the entry that holds it
+    (``/var``). This account's home is withheld wherever it lives, for the
+    same reason. Only the enumerated root entries are covered there; the
+    workspace and policy binds below one stay visible.
+    """
+    found: list[str] = []
+
+    def add(path: str) -> None:
+        real = os.path.realpath(path)
+        if real != "/" and os.path.isdir(real) and real not in found:
+            found.append(real)
+
+    for spec in policy.filesystem_policy.bind_root_entries:
+        try:
+            children = sorted(Path(spec.host_root).iterdir(), key=lambda child: child.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink() and any(
+                fnmatch.fnmatch(child.name, pattern) for pattern in spec.exclude
+            ):
+                add(str(child))
+    add(str(_control_socket_user_home()))
+    return found
+
+
+def _host_unix_sockets() -> list[tuple[str, str]]:
+    """``(socket inode, path)`` of each pathname socket bound in this network namespace.
+
+    A sandbox with its own network namespace cannot reach abstract sockets
+    (``@name``), only the socket files its mounts show. A relative path
+    cannot be placed and is left out, as is any socket bound in another
+    network namespace: this table does not list them.
+    """
+    try:
+        with open(_PROC_NET_UNIX, encoding="utf-8", errors="surrogateescape") as table:
+            lines = table.read().splitlines()[1:]
+    except OSError:
+        logger.warning(
+            "Cannot read %s; host sockets are not covered", _PROC_NET_UNIX, exc_info=True
+        )
+        return []
+    found: list[tuple[str, str]] = []
+    for line in lines:
+        fields = line.split(None, 7)
+        if len(fields) == 8 and fields[7].startswith("/"):
+            found.append((fields[6], fields[7]))
+    return found
+
+
+def _socket_identity(path: str) -> tuple[int, int, int] | None:
+    """Device, inode and change time of the socket file at ``path``, or None when there is none.
+
+    A freed inode number can be given to the next file, so the change time
+    tells a socket bound again at the same path from the one covered.
+    """
+    try:
+        result = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISSOCK(result.st_mode):
+        return None
+    return (result.st_dev, result.st_ino, result.st_ctime_ns)
+
+
+@dataclass
+class _SocketGuard:
+    """The host sockets an offline or guarded sandbox could connect to.
+
+    Its ``/dev/null`` covers are fixed when it starts. A socket bound later
+    where the mounts show it, or a covered one replaced by a new file (an
+    unlinked mount point detaches its cover), is reachable until the
+    sandbox is replaced; :meth:`exposed` reports the first such socket.
+    """
+
+    view: MountView
+    covered: dict[str, tuple[int, int, int] | None]
+    unreachable: set[tuple[str, str]] = field(default_factory=set)
+
+    @classmethod
+    def covering(cls, view: MountView) -> _SocketGuard:
+        return cls(view, {path: _socket_identity(path) for path in view.covered_sockets})
+
+    def exposed(self, sockets: list[tuple[str, str]]) -> str | None:
+        for entry in sockets:
+            if entry in self.unreachable:
+                continue
+            path = os.path.realpath(entry[1])
+            if path in self.covered:
+                identity = _socket_identity(path)
+                if identity is None or identity == self.covered[path]:
+                    continue
+                return path
+            if not self.view.exposed_at(path):
+                self.unreachable.add(entry)
+                continue
+            if _socket_identity(path) is not None:
+                return path
+        return None
 
 
 def _reject_binds_onto_private_tmpfs(policy: SecurityPolicy) -> None:
@@ -1290,6 +1399,7 @@ class ProcessRuntime(RuntimeAdapter):
         self._sandbox_host_firewall_rules: dict[str, list[tuple[int, int]]] = {}
         self._cgroup_handles: dict[str, cgroup_module.CgroupHandle] = {}
         self._guarded_proxies: dict[str, GuardedProxy] = {}
+        self._socket_guards: dict[str, _SocketGuard] = {}
         self._disk_stop = threading.Event()
         self._disk_thread: threading.Thread | None = None
         # Background commands only. Foreground cgroups live on the exec call
@@ -1727,6 +1837,7 @@ class ProcessRuntime(RuntimeAdapter):
                 config.extra_args.extend(("--bind", str(proxy.path), "/run/guarded-proxy.sock"))
         _drop_host_session_env(config)
         config.hidden_host_dirs = _hidden_host_dirs(policy)
+        config.withheld_host_dirs = _withheld_host_dirs(policy)
         if self._needs_privdrop_for_process_identity(
             process_uid,
             use_user_namespace=policy.namespace.user,
@@ -1745,7 +1856,17 @@ class ProcessRuntime(RuntimeAdapter):
                 process_uid,
                 process_gid,
             )
-        return config.to_args()
+        restricted = policy.network.mode in {NetworkMode.OFFLINE, NetworkMode.GUARDED}
+        if restricted:
+            config.host_sockets = sorted(
+                {os.path.realpath(path) for _inode, path in _host_unix_sockets()}
+            )
+        argv, view = config.to_args_with_view()
+        if restricted:
+            self._socket_guards[sandbox_id] = _SocketGuard.covering(view)
+        else:
+            self._socket_guards.pop(sandbox_id, None)
+        return argv
 
     def _get_netns_name(self, sandbox_id: str) -> str:
         return self._netns_names.setdefault(
@@ -2624,6 +2745,12 @@ class ProcessRuntime(RuntimeAdapter):
                 sandbox_id,
                 job,
             )
+
+    async def exposed_host_socket(self, sandbox_id: str) -> str | None:
+        guard = self._socket_guards.get(sandbox_id)
+        if guard is None:
+            return None
+        return await asyncio.to_thread(lambda: guard.exposed(_host_unix_sockets()))
 
     async def get_sandbox_ip_address(self, sandbox_id: str) -> str | None:
         """Return the IPv4 snapshot injected for the current lifecycle."""
@@ -4455,6 +4582,7 @@ class ProcessRuntime(RuntimeAdapter):
         self._close_guarded_proxy(sandbox_id)
         await self.stop(sandbox_id)
         self._processes.pop(sandbox_id, None)
+        self._socket_guards.pop(sandbox_id, None)
         policy_path = self._policy_paths.pop(sandbox_id, None)
         network_mode = self._network_modes.pop(sandbox_id, None)
         self._sandbox_ip_addresses.pop(sandbox_id, None)

@@ -28,6 +28,10 @@ from pathlib import Path
 # be cheap to ``tail -f``). 4 KiB is enough to keep error messages /
 # tracebacks intact while keeping the audit file bounded.
 _AUDIT_OUTPUT_LIMIT = 4096
+_HOST_SOCKET_EXPOSED = (
+    "A host Unix socket appeared where this sandbox could connect to it; "
+    "the sandbox was stopped and has to be replaced"
+)
 
 
 def _truncate_for_audit(text: str | None, *, limit: int = _AUDIT_OUTPUT_LIMIT) -> str:
@@ -636,6 +640,25 @@ class SandboxManager:
             raise SandboxNotFoundError(f"Sandbox '{sandbox_id}' not found")
         return ref
 
+    async def _retire_if_socket_exposed(self, ref: SandboxRef, runtime: RuntimeAdapter) -> None:
+        """Stop a READY ``ref`` that can now connect to a host socket it could not reach at start.
+
+        Caller holds ``self._lock``. Its covers cannot change while it runs,
+        so it stops, taking every process in it, and is left in ERROR: the
+        client then creates a replacement, covered as it starts.
+        """
+        exposed = await runtime.exposed_host_socket(ref.id)
+        if exposed is None:
+            return
+        logger.warning(
+            "Stopping sandbox %s: host socket %s is reachable from it", ref.id, exposed,
+        )
+        await runtime.stop(ref.id)
+        ref.phase = SandboxPhase.ERROR
+        ref.pid = None
+        ref.error_message = _HOST_SOCKET_EXPOSED
+        self._save_state(ref)
+
     @staticmethod
     def _mark_active(ref: SandboxRef) -> None:
         """Stamp ``ref.last_active_at`` with the current UTC time.
@@ -800,6 +823,8 @@ class SandboxManager:
                     if diagnostics is not None:
                         ref.error_message = diagnostics(sandbox_id)
                     self._save_state(ref)
+                else:
+                    await self._retire_if_socket_exposed(ref, runtime)
             return ref
 
     async def list_sandboxes(self) -> list[SandboxRef]:
@@ -1082,12 +1107,14 @@ class SandboxManager:
     ) -> ExecResult:
         async with self._lock:
             ref = self._get_sandbox(sandbox_id)
+            runtime = self._runtime_for(ref)
+            if ref.phase == SandboxPhase.READY:
+                await self._retire_if_socket_exposed(ref, runtime)
             if ref.phase != SandboxPhase.READY:
                 raise SandboxStateError(
                     f"Cannot exec in sandbox '{sandbox_id}': state is {ref.phase.value}"
                 )
             self._mark_active(ref)
-            runtime = self._runtime_for(ref)
             runtime_name = ref.runtime
             epoch = _start_epoch(ref)
 
@@ -1160,12 +1187,14 @@ class SandboxManager:
     ) -> BackgroundExecResult:
         async with self._lock:
             ref = self._get_sandbox(sandbox_id)
+            runtime = self._runtime_for(ref)
+            if ref.phase == SandboxPhase.READY:
+                await self._retire_if_socket_exposed(ref, runtime)
             if ref.phase != SandboxPhase.READY:
                 raise SandboxStateError(
                     f"Cannot exec in sandbox '{sandbox_id}': state is {ref.phase.value}"
                 )
             self._mark_active(ref)
-            runtime = self._runtime_for(ref)
 
         job_id = (
             generate_job_id()

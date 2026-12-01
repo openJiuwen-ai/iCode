@@ -16,6 +16,7 @@ import posixpath
 import stat as stat_module
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 from jiuwenbox.logging_config import configure_logging
@@ -74,19 +75,29 @@ def _same_or_inside(root: str, path: str) -> bool:
     return root == "/" or path == root or path.startswith(root + "/")
 
 
-def _mask_destinations(binds: list[tuple[str, str]], hidden_dirs: list[str]) -> list[str]:
-    """Sandbox locations at which ``binds`` show one of ``hidden_dirs``.
+def _strictly_inside(root: str, path: str) -> bool:
+    return path != root and _same_or_inside(root, path)
+
+
+def _mask_targets(
+    binds: list[tuple[str, str]],
+    hidden_dirs: list[str],
+    *,
+    shown_by: set[tuple[str, str]] | None = None,
+) -> list[tuple[str, str]]:
+    """``(location, destination of the bind showing it)`` for each place ``binds`` show one of ``hidden_dirs``.
 
     ``binds`` are in emission order and ``hidden_dirs`` are real host paths.
     A bind whose real source is a hidden directory or one of its ancestors
-    shows it at the destination plus the remaining components. A later bind
-    whose destination holds that location decides what is there, so the
-    earlier bind's location is dropped. A location inside another one is
-    dropped too: the outer tmpfs already hides it, and bwrap could not create
-    the inner mount point on a read-only tmpfs.
+    shows it at the destination plus the remaining components; with
+    ``shown_by``, only the binds in it count. A later bind whose destination
+    holds that location decides what is there, so the earlier bind's
+    location is dropped.
     """
-    found: list[str] = []
+    found: list[tuple[str, str]] = []
     for index, (src, dst) in enumerate(binds):
+        if shown_by is not None and (src, dst) not in shown_by:
+            continue
         real_src = os.path.realpath(src)
         for hidden in hidden_dirs:
             if not _same_or_inside(real_src, hidden):
@@ -98,12 +109,140 @@ def _mask_destinations(binds: list[tuple[str, str]], hidden_dirs: list[str]) -> 
                 for _later_src, later in binds[index + 1 :]
             ):
                 continue
-            _append_unique(found, target)
-    kept: list[str] = []
-    for target in sorted(found, key=_path_depth):
-        if not any(_same_or_inside(outer, target) for outer in kept):
-            kept.append(target)
-    return kept
+            mask = (target, _exact_destination(dst))
+            if mask not in found:
+                found.append(mask)
+    return found
+
+
+def _cover_args(
+    masks: list[tuple[str, str]],
+    binds: list[tuple[str, str, str]],
+    remounted: list[str],
+) -> list[str]:
+    """Put an empty read-only tmpfs on each location of ``masks`` (see ``_mask_targets``).
+
+    A location inside another is hidden by the outer tmpfs, unless the bind
+    showing it lies strictly inside the outer location. Every bind of
+    ``binds`` and every remount of ``remounted`` strictly inside the outer
+    location is applied again on its tmpfs, so a workspace below a covered
+    directory stays usable; the inner locations those binds show are then
+    covered in turn. bwrap creates the mount points before the tmpfs is
+    made read-only.
+    """
+    args: list[str] = []
+    outermost: list[str] = []
+    for target, _shown_at in sorted(masks, key=lambda mask: _path_depth(mask[0])):
+        if not any(_same_or_inside(outer, target) for outer in outermost):
+            outermost.append(target)
+    for outer in outermost:
+        args.extend(["--tmpfs", outer])
+        for src, dst, flag in binds:
+            if _strictly_inside(outer, _exact_destination(dst)):
+                args.extend([flag, src, dst])
+        for path in remounted:
+            if _strictly_inside(outer, _exact_destination(path)):
+                args.extend(["--remount-ro", path])
+        inner = [
+            (target, shown_at)
+            for target, shown_at in masks
+            if _strictly_inside(outer, target) and _strictly_inside(outer, shown_at)
+        ]
+        args.extend(_cover_args(inner, binds, remounted))
+        args.extend(["--remount-ro", outer])
+    return args
+
+
+# Option arity of the arguments ``extra_args`` and ``_cover_args`` produce.
+_OPTION_ARITY = {
+    "--bind": 2,
+    "--ro-bind": 2,
+    "--dev-bind": 2,
+    "--tmpfs": 1,
+    "--dir": 1,
+    "--remount-ro": 1,
+    "--perms": 1,
+    "--setenv": 2,
+    "--unsetenv": 1,
+}
+_BIND_OPTIONS = frozenset({"--bind", "--ro-bind", "--dev-bind"})
+# A mount: ("bind", real source, destination) or ("cover", destination, "").
+_Mount = tuple[str, str, str]
+
+
+def _mounts_in(args: list[str]) -> list[_Mount]:
+    """The mounts ``args`` make, in order. An option it does not know is refused."""
+    mounts: list[_Mount] = []
+    index = 0
+    while index < len(args):
+        option = args[index]
+        arity = _OPTION_ARITY.get(option)
+        if arity is None or index + arity >= len(args):
+            raise ValueError(f"cannot follow the mounts of bwrap option {option!r}")
+        if option in _BIND_OPTIONS:
+            mounts.append(_bind_mount(args[index + 1], args[index + 2]))
+        elif option == "--tmpfs":
+            mounts.append(("cover", _exact_destination(args[index + 1]), ""))
+        index += arity + 1
+    return mounts
+
+
+def _bind_mount(src: str, dst: str) -> _Mount:
+    return ("bind", os.path.realpath(src), _exact_destination(dst))
+
+
+def _has_ancestor_in(path: str, sources: set[str]) -> bool:
+    """Whether ``path`` or a directory above it is in ``sources``."""
+    current = path
+    while True:
+        if current in sources:
+            return True
+        parent = posixpath.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+
+@dataclass(frozen=True)
+class MountView:
+    """Where a sandbox's mounts make a host path reachable, replayed in bwrap's order.
+
+    ``covered_sockets`` are the host sockets whose locations got ``/dev/null``.
+    """
+
+    mounts: tuple[_Mount, ...] = ()
+    covered_sockets: tuple[str, ...] = ()
+
+    @cached_property
+    def _sources(self) -> set[str]:
+        return {source for kind, source, _destination in self.mounts if kind == "bind"}
+
+    def exposed_at(self, real_path: str) -> list[str]:
+        """Sandbox locations of ``real_path``, except where a bind names exactly that path."""
+        if not _has_ancestor_in(real_path, self._sources):
+            return []
+        return sorted(
+            location for location, named in _shown_at(self.mounts, real_path).items() if not named
+        )
+
+
+def _shown_at(mounts: tuple[_Mount, ...] | list[_Mount], real_path: str) -> dict[str, bool]:
+    """Each sandbox location of ``real_path`` after ``mounts``, and whether its bind names that path.
+
+    A mount over a location, or over one of its ancestors, replaces what
+    was there, so a later bind or tmpfs ends the earlier location.
+    """
+    shown: dict[str, bool] = {}
+    for kind, first, second in mounts:
+        destination = second if kind == "bind" else first
+        for location in [location for location in shown if _same_or_inside(destination, location)]:
+            del shown[location]
+        if kind == "bind" and _same_or_inside(first, real_path):
+            location = posixpath.normpath(
+                posixpath.join(destination, posixpath.relpath(real_path, first))
+            )
+            shown[location] = first == real_path
+    return shown
 
 
 def _bind_parent_dirs(binds: list[tuple[str, str]], existing_dirs: set[str]) -> list[str]:
@@ -176,6 +315,16 @@ class BwrapConfig:
     # Real host directories. Each place a path bind shows one gets an empty
     # read-only tmpfs, mounted after everything else.
     hidden_host_dirs: list[str] = field(default_factory=list)
+    # Real host directories that only an excluded ``bind_root_entries`` name
+    # leads to, such as the target of a ``/home`` symlink. Each place an
+    # enumerated bind shows one is covered the same way; a workspace or
+    # policy bind of one stays visible.
+    withheld_host_dirs: list[str] = field(default_factory=list)
+    # Real paths of sockets bound on the host. Read-only mounts and Landlock
+    # do not stop ``connect()``, so each place the mounts show one gets
+    # ``/dev/null`` bound over it, last of all. A bind of the socket itself
+    # is deliberate and stays.
+    host_sockets: list[str] = field(default_factory=list)
     dev_path: str = "/dev"
     proc_path: str = "/proc"
 
@@ -387,7 +536,11 @@ class BwrapConfig:
         return kept
 
     def to_args(self) -> list[str]:
-        """Convert this config into a bwrap argument list.
+        """Convert this config into a bwrap argument list (see :meth:`to_args_with_view`)."""
+        return self.to_args_with_view()[0]
+
+    def to_args_with_view(self) -> tuple[list[str], MountView]:
+        """Convert this config into a bwrap argument list and the view of its mounts.
 
         ``to_args`` is side-effect free: ``self.ro_binds`` / ``self.rw_binds``
         are read-only inside this method so the same ``BwrapConfig`` instance
@@ -403,7 +556,9 @@ class BwrapConfig:
         the read-write bind, and keeps its ``--remount-ro``; a root bind of
         ``/`` does not drop it either. Root binds stay before ``--proc`` and
         ``--dev``. Device binds stay after the path
-        binds. The tmpfs covers of ``hidden_host_dirs`` follow ``extra_args``.
+        binds. The tmpfs covers of ``hidden_host_dirs`` and
+        ``withheld_host_dirs`` follow ``extra_args``; the ``/dev/null``
+        covers of ``host_sockets`` come last.
         """
         args: list[str] = [BWRAP_BINARY]
         bwrap_managed_mounts: set[str] = {
@@ -503,14 +658,19 @@ class BwrapConfig:
 
         # A root bind must be applied before more specific mounts. Otherwise a
         # policy entry for "/" hides bwrap-created /proc, /dev, /tmp, /run, etc.
+        mounts: list[_Mount] = []
         for src, dst in root_ro_binds:
             args.extend(["--ro-bind", src, dst])
+            mounts.append(_bind_mount(src, dst))
         for src, dst in root_rw_binds:
             args.extend(["--bind", src, dst])
+            mounts.append(_bind_mount(src, dst))
 
         # mount /proc and /dev
         args.extend(["--proc", self.proc_path])
         args.extend(["--dev", self.dev_path])
+        mounts.append(("cover", _exact_destination(self.proc_path), ""))
+        mounts.append(("cover", _exact_destination(self.dev_path), ""))
 
         explicit_dir_paths = {
             self.proc_path,
@@ -558,6 +718,7 @@ class BwrapConfig:
                 args.extend(["--dir", path])
             else:
                 args.extend(["--tmpfs", path])
+                mounts.append(("cover", _exact_destination(path), ""))
 
         # Shallower destinations first. A later mount hides an earlier one,
         # so a parent --bind has to precede a child --ro-bind or the read-only
@@ -567,16 +728,20 @@ class BwrapConfig:
         ordered_binds.sort(key=_non_root_bind_key)
         for src, dst, flag in ordered_binds:
             args.extend([flag, src, dst])
+            mounts.append(_bind_mount(src, dst))
 
         for src, dst in self.device_binds:
             args.extend(["--dev-bind", src, dst])
+            mounts.append(_bind_mount(src, dst))
 
+        remounted: list[str] = []
         for path in sorted(self.remount_ro, key=_path_depth, reverse=True):
             if _exact_destination(path) in explicit_rw:
                 continue
             if path not in created_paths:
                 continue
             args.extend(["--remount-ro", path])
+            remounted.append(path)
 
         if self.seccomp_fd is not None:
             args.extend(["--seccomp", str(self.seccomp_fd)])
@@ -585,6 +750,7 @@ class BwrapConfig:
             args.extend(["--chdir", self.workdir])
 
         args.extend(self.extra_args)
+        mounts.extend(_mounts_in(self.extra_args))
 
         # Last of the mounts, after the private runtime tmpfs and its rebinds
         # in ``extra_args``, so no later mount shows a hidden directory again.
@@ -593,8 +759,32 @@ class BwrapConfig:
             *root_rw_binds,
             *[(src, dst) for src, dst, _flag in ordered_binds],
         ]
-        for path in _mask_destinations(emitted_binds, self.hidden_host_dirs):
-            args.extend(["--tmpfs", path, "--remount-ro", path])
+        masks = _mask_targets(emitted_binds, self.hidden_host_dirs)
+        masks.extend(
+            _mask_targets(
+                emitted_binds,
+                self.withheld_host_dirs,
+                shown_by=set(self.enumerated_ro_binds),
+            )
+        )
+        covers = _cover_args(masks, ordered_binds, remounted)
+        args.extend(covers)
+        mounts.extend(_mounts_in(covers))
+
+        # After every other mount, so nothing shows the socket again.
+        covered_sockets: list[str] = []
+        sources = {source for kind, source, _destination in mounts if kind == "bind"}
+        for socket_path in self.host_sockets:
+            if not _has_ancestor_in(socket_path, sources):
+                continue
+            locations = [
+                location for location, named in _shown_at(mounts, socket_path).items() if not named
+            ]
+            for location in sorted(locations):
+                args.extend(["--ro-bind", "/dev/null", location])
+                mounts.append(("bind", "/dev/null", location))
+            if locations:
+                covered_sockets.append(socket_path)
 
         # environment variables
         for key, value in self.env.items():
@@ -609,4 +799,4 @@ class BwrapConfig:
         # the command to run inside the sandbox
         args.extend(self.command)
 
-        return args
+        return args, MountView(tuple(mounts), tuple(covered_sockets))

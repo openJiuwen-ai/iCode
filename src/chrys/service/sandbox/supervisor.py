@@ -50,12 +50,14 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn, Protocol
+from urllib.parse import urlsplit
 
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.once_close import finish_close
@@ -84,6 +86,9 @@ _STOP_GRACE_SECONDS = 5.0
 _LEASE_DRAIN_SECONDS = 5.0
 # Under the config directory, which the backend hides from every sandbox.
 _ENGINE_HOMES_DIRNAME = "sandbox-engine"
+_LISTEN_SOCKET_NAME = "server.sock"
+# ``sun_path`` holds 108 bytes on Linux and 104 on macOS, the terminating NUL included.
+_UNIX_PATH_BYTES = 104
 
 
 class _ReturnCode(Protocol):
@@ -257,25 +262,43 @@ def _bundled_policy_path() -> str:
     return resolved
 
 
-def _choose_listen_url() -> str:
-    """Reserve an ephemeral port on 127.0.0.1 and return its http URL.
+def _new_listen_dir() -> str:
+    """Create the directory the child's Unix socket goes in; removed with the child.
 
-    The launcher rejects port 0, so the port is chosen here. The socket is
-    closed before the child binds it. If something else takes the port in
-    that gap, startup fails closed instead of running the command on the host.
+    ``mkdtemp`` makes it owner-only under an unguessable name, so no other
+    account can bind the socket path first and be sent the health probe's
+    token, as it could take a loopback port in the gap between choosing it
+    and the child binding it. The system temp directory is tried first and
+    ``/tmp`` second, for a ``TMPDIR`` whose socket path would be too long or
+    would not survive the URL.
     """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    port: object = None
-    try:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    except OSError:
-        raise SandboxError("Sandbox server could not reserve a local port.") from None
-    finally:
-        sock.close()
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        raise SandboxError("Sandbox server could not reserve a local port.")
-    return f"http://127.0.0.1:{port}"
+    for parent in (None, "/tmp"):
+        try:
+            directory = tempfile.mkdtemp(prefix="icode-sandbox-", dir=parent)
+        except OSError:
+            continue
+        if _socket_path_fits(directory):
+            return directory
+        with contextlib.suppress(OSError):
+            os.rmdir(directory)
+    raise SandboxError("Sandbox server could not create its socket directory.")
+
+
+def _socket_path_fits(directory: str) -> bool:
+    path = os.path.join(directory, _LISTEN_SOCKET_NAME)
+    if len(os.fsencode(path)) >= _UNIX_PATH_BYTES:
+        return False
+    parsed = urlsplit(_unix_url(path))
+    return not parsed.netloc and parsed.path == path and not parsed.query and not parsed.fragment
+
+
+def _choose_listen_url(directory: str) -> str:
+    """``unix://`` URL of the child's socket in ``directory``."""
+    return _unix_url(os.path.join(directory, _LISTEN_SOCKET_NAME))
+
+
+def _unix_url(path: str) -> str:
+    return "unix://" + path
 
 
 class _OutputTail:
@@ -675,7 +698,6 @@ async def _current_server(network_mode: str, health_timeout: float) -> _RunningS
     if running is not None and running.proc.returncode is None and running.network_mode == network_mode:
         return running
     await _retire_current()
-    listen = _choose_listen_url()
     # Fresh credential for this child. Not the user's sandbox.token, and
     # not placed in argv, a policy file, or the listen URL.
     token = secrets.token_urlsafe()
@@ -683,6 +705,9 @@ async def _current_server(network_mode: str, health_timeout: float) -> _RunningS
     proc: _LauncherProcess | None = None
     stack = contextlib.AsyncExitStack()
     try:
+        listen_dir = await asyncio.to_thread(_new_listen_dir)
+        stack.callback(shutil.rmtree, listen_dir, ignore_errors=True)
+        listen = _choose_listen_url(listen_dir)
         home = await asyncio.to_thread(_new_engine_home)
         # Registered first, so it runs after the child's close.
         stack.push_async_callback(_remove_engine_home, home)

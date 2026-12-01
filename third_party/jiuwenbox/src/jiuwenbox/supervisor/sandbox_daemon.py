@@ -638,6 +638,24 @@ _GUARDED_PROXY_PORT = 3128
 # Longer than the host proxy's idle limit, so the host side ends an idle
 # connection first and this relay only reclaims one the host never closed.
 _GUARDED_BRIDGE_IDLE_SECONDS = 330.0
+_GUARDED_FORWARD_BACKOFF_SECONDS = 0.1
+# Out of descriptors or memory: the next accept can work once some are freed.
+_GUARDED_ACCEPT_RETRY_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
+# One connection failed before it was accepted; accept(2) says to retry these at once.
+_GUARDED_ACCEPT_SKIP_ERRNOS = frozenset(
+    {
+        errno.ECONNABORTED,
+        errno.EINTR,
+        errno.EPROTO,
+        errno.EPERM,
+        errno.ENETDOWN,
+        errno.ENETUNREACH,
+        errno.EHOSTDOWN,
+        errno.EHOSTUNREACH,
+        errno.ENOPROTOOPT,
+        errno.EOPNOTSUPP,
+    }
+)
 # The relay below is ``guarded_proxy._tunnel`` copied verbatim, with its
 # buffer size, because this script imports nothing from the package.
 _RELAY_BYTES = 65536
@@ -783,32 +801,77 @@ def _start_guarded_forwarder() -> None:
         logger.error("guarded proxy socket is missing")
         return
     try:
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", _GUARDED_PROXY_PORT))
-        listener.listen(128)
+        listener = _listen_guarded_forwarder()
     except OSError:
         logger.error("guarded proxy forwarder failed to listen", exc_info=True)
         return
+    threading.Thread(
+        target=_run_guarded_forwarder,
+        args=(listener,),
+        name="jiuwenbox-guarded-forward-accept",
+        daemon=True,
+    ).start()
 
-    def accept_loop() -> None:
+
+def _listen_guarded_forwarder() -> socket.socket:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", _GUARDED_PROXY_PORT))
+        listener.listen(128)
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
+def _run_guarded_forwarder(listener: socket.socket) -> None:
+    """Forward for as long as the daemon lives.
+
+    The daemon reports READY whether or not this forwarder runs, and every
+    later command of the sandbox reuses it, so no failure ends forwarding:
+    a listener that stops accepting is closed and listened on again.
+    """
+    while True:
+        _accept_guarded_clients(listener)
+        listener.close()
         while True:
+            time.sleep(_GUARDED_FORWARD_BACKOFF_SECONDS)
             try:
-                client, _addr = listener.accept()
-            except OSError:
-                return
+                listener = _listen_guarded_forwarder()
+            except OSError as exc:
+                logger.warning("guarded proxy forwarder cannot listen again, retrying: %s", exc)
+                continue
+            break
+
+
+def _accept_guarded_clients(listener: socket.socket) -> None:
+    """Hand each client to a bridge thread; return once ``listener`` cannot accept any more."""
+    while True:
+        try:
+            client, _addr = listener.accept()
+        except OSError as exc:
+            if exc.errno in _GUARDED_ACCEPT_RETRY_ERRNOS:
+                logger.warning("guarded proxy forwarder: accept failed, retrying: %s", exc)
+                time.sleep(_GUARDED_FORWARD_BACKOFF_SECONDS)
+                continue
+            if exc.errno in _GUARDED_ACCEPT_SKIP_ERRNOS:
+                continue
+            logger.exception("guarded proxy forwarder: accept failed; listening again")
+            return
+        try:
             threading.Thread(
                 target=_bridge_guarded_client,
                 args=(client,),
                 name="jiuwenbox-guarded-forward",
                 daemon=True,
             ).start()
-
-    threading.Thread(
-        target=accept_loop,
-        name="jiuwenbox-guarded-forward-accept",
-        daemon=True,
-    ).start()
+        except RuntimeError:
+            logger.warning(
+                "guarded proxy forwarder: cannot start a bridge thread; closing the connection"
+            )
+            client.close()
+            time.sleep(_GUARDED_FORWARD_BACKOFF_SECONDS)
 
 
 def _kill_command_cgroup(procs_paths: list[str]) -> None:
