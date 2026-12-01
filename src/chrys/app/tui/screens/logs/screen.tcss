@@ -16,6 +16,11 @@ LogViewerScreen {
     padding: 0;
 }
 
+LogViewerScreen.-narrow #lv-container {
+    width: 100%;
+    min-width: 0;
+}
+
 #lv-tabs {
     height: 1fr;
 }

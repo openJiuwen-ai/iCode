@@ -13,7 +13,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.content import Content
 from textual.geometry import Region, Size
-from textual.widgets import Button, Static, TabPane
+from textual.widgets import Button, Static, TabPane, Tabs
 
 from chrys.app.tui.widgets import AskUserPrompt, AskUserSubmitted, AskUserTabbedContent, PromptDraft
 from chrys.app.tui.widgets import ask_user_prompt as ask_user_prompt_module
@@ -25,8 +25,9 @@ from chrys.app.tui.widgets.ask_user_controls import (
 )
 from chrys.app.tui.widgets.ask_user_prompt import AskUserActiveQuestionChanged, AskUserReviewPane, ask_user_pane_id
 from chrys.app.tui.widgets.chat.renderers.ask_user import AskUserToolCall
+from chrys.app.tui.widgets.tab_overflow import TabOverflowMark
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserOption, AskUserQuestion
-from tests.support.tui_helpers import rich_plain, rich_segment_lines
+from tests.support.tui_helpers import rich_plain, rich_segment_lines, wheel_step
 from tests.support.waiting import wait_for, wait_until
 
 
@@ -205,6 +206,8 @@ async def test_single_multi_select_hides_tabs_preserves_click_order_and_dedupes(
         tabbed = pilot.app.query_one(AskUserTabbedContent)
         assert tabbed.has_class("-single")
         assert tabbed.query_one("ContentTabs").display is False
+        marks = list(tabbed.query(TabOverflowMark))
+        assert len(marks) == 2 and not any(mark.shown for mark in marks)
         _toggle(pilot.app, 0, 2)
         _toggle(pilot.app, 0, 0)
         _toggle(pilot.app, 0, 0)
@@ -631,6 +634,43 @@ async def test_narrow_prompt_keeps_the_active_tab_visible_in_the_strip() -> None
         prompt._switch(0)
         assert await wait_until(_active_tab_visible, pilot=pilot)
         assert _tab(pilot.app, 0, 3).region.x < _tab(pilot.app, 3, 3).region.x
+
+
+@pytest.mark.asyncio
+async def test_a_narrow_question_strip_slides_sideways_without_scrolling_the_body() -> None:
+    class NarrowPromptApp(_PromptApp):
+        CSS = "AskUserPrompt { width: 20; height: 14; } #askuser-inner { max-height: 1fr; }"
+
+    questions = (
+        AskUserQuestion(
+            "Pick many?",
+            "Many",
+            tuple(AskUserOption(f"Option {index}", f"Description {index}") for index in range(10)),
+            multi_select=True,
+        ),
+        AskUserQuestion("Which targets?", "Targets", (AskUserOption("macOS"), AskUserOption("Linux"))),
+        AskUserQuestion("Rollout plan?", "Rollout"),
+    )
+    async with NarrowPromptApp(questions).run_test(size=(100, 35)) as pilot:
+        tabbed = pilot.app.query_one(AskUserTabbedContent)
+        tabs = tabbed.query_one(Tabs)
+        strip = tabs.query_one("#tabs-scroll")
+        marks = {mark.direction: mark for mark in tabbed.query(TabOverflowMark)}
+        await wait_for(
+            lambda: marks["right"].shown and strip.max_scroll_x > 0,
+            pilot=pilot,
+            description="the question tabs overflow",
+        )
+        body_scroll = tabbed.scroll_y
+
+        pilot.app.post_message(wheel_step(events.MouseScrollDown, strip))
+        await wait_for(lambda: strip.scroll_x > 0, pilot=pilot, description="the wheel slides the question tabs")
+        assert tabbed.scroll_y == body_scroll, "the wheel over the tab strip must not scroll the body"
+
+        # Over the question body the same wheel scrolls the shared region as usual.
+        options = _options(pilot.app, 0)
+        pilot.app.post_message(wheel_step(events.MouseScrollDown, options))
+        await wait_for(lambda: tabbed.scroll_y > body_scroll, pilot=pilot, description="the body scrolls as usual")
 
 
 @pytest.mark.asyncio

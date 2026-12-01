@@ -37,6 +37,7 @@ from chrys.app.tui.support.gc_freeze import (
 from chrys.app.tui.widgets.chat.session_json import SessionJsonPanel
 from chrys.app.tui.widgets.hatch import hatch_text_style, hatched_text_line
 from chrys.app.tui.widgets.loading import ChrysLoadingIndicator
+from chrys.app.tui.widgets.tab_overflow import OverflowTabs
 from chrys.app.tui.widgets.trajectory.insights import has_diagnostic_content, insights_lines
 from chrys.app.tui.widgets.trajectory.overview import overview_lines
 from chrys.app.tui.widgets.trajectory.presentation import (
@@ -236,7 +237,7 @@ class TrajectoryDashboard(Container):
         return ResponsiveTier.for_width(self._available_width())
 
     def compose(self) -> ComposeResult:
-        yield Tabs(
+        yield OverflowTabs(
             Tab(Text(self._render_message(_OVERVIEW_TAB.bind())), id=DashboardTab.OVERVIEW),
             Tab(Text(self._render_message(_TIMELINE_TAB.bind())), id=DashboardTab.TIMELINE),
             Tab(Text(self._render_message(_INSIGHTS_TAB.bind())), id=DashboardTab.INSIGHTS),
@@ -244,7 +245,7 @@ class TrajectoryDashboard(Container):
             active=self.active_tab,
             id="trajectory-tabs",
         )
-        yield Tabs(id="timeline-turn-tabs")
+        yield OverflowTabs(id="timeline-turn-tabs")
         with VerticalGroup(id="trajectory-loading-state"):
             yield ChrysLoadingIndicator(id="trajectory-loading")
         yield TrajectoryTextView(
@@ -504,7 +505,7 @@ class TrajectoryDashboard(Container):
     async def _replace_turn_tabs(self) -> None:
         old = self.query_one("#timeline-turn-tabs", Tabs)
         anchor = self.query_one("#trajectory-tabs", Tabs)
-        replacement = Tabs(
+        replacement = OverflowTabs(
             *(Tab(Text(tab.label), id=f"turn-{index}") for index, tab in enumerate(self._turn_tab_key)),
             active=self._active_turn_tab_id(),
             id="timeline-turn-tabs",

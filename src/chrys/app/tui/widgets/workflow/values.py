@@ -27,6 +27,7 @@ from chrys.app.tui.widgets.chat.tool_view_builders import (
 )
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.app.tui.widgets.markdown.parser import create_line_break_markdown_parser
+from chrys.app.tui.widgets.tab_overflow import OverflowTabs
 from chrys.app.tui.widgets.workflow import text
 
 if TYPE_CHECKING:
@@ -259,7 +260,7 @@ class WorkflowValueView(Vertical):
             ]
             # A bar posts an activation for its first tab when it mounts; that is not the reader's choice.
             with self.prevent(Tabs.TabActivated):
-                self._tabs = Tabs(*tabs, active=_TAB_ID_PREFIX + tab, classes="workflow-value-tabs")
+                self._tabs = OverflowTabs(*tabs, active=_TAB_ID_PREFIX + tab, classes="workflow-value-tabs")
             widgets.append(self._tabs)
         return widgets
 
