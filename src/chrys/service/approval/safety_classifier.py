@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
 from collections.abc import Iterable, Sequence
@@ -86,8 +87,15 @@ _WINDOWS_ENV_REFERENCE_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
 _POSIX_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _POSIX_COMMAND_OPERATORS = frozenset({";", "&", "&&", "|", "|&", "||", "\n"})
 POSIX_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "tcsh", "csh"})
+# Keep the expanded shell recognition exclusive to Structured Pre-Judge.
+BUSYBOX_SHELL_APPLETS = frozenset({"ash", "hush", "sh"})
+PREJUDGE_SHELL_NAMES = POSIX_SHELL_NAMES | BUSYBOX_SHELL_APPLETS | frozenset({"mksh", "yash", "rbash"})
 _POSIX_SHELL_LONG_OPTIONS_WITH_VALUES = frozenset({"--init-file", "--rcfile"})
 _POSIX_SHELL_SHORT_OPTIONS_WITH_VALUES = frozenset({"-O", "-o", "+O", "+o"})
+_PREJUDGE_BASH_LONG_FLAGS = frozenset({"--noprofile", "--norc", "--posix", "--login", "--restricted", "--verbose"})
+_PREJUDGE_COMMON_SHELL_FLAGS = frozenset("cefilnsuvx")
+_PREJUDGE_BASH_FLAGS = _PREJUDGE_COMMON_SHELL_FLAGS | frozenset("aBCEHhprPtT")
+_STDIN_SCRIPT_PREFIXES = ("/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/")
 _SUDO_OPTIONS_WITH_VALUES = frozenset(
     {
         "-C",
@@ -572,7 +580,7 @@ def normalize_executable_name(word: str) -> str:
 
 
 def _is_potential_carrier(head: str) -> bool:
-    return head in _CARRIER_OPTIONS or head in POSIX_SHELL_NAMES or head in {"coproc", "eval", "printenv"}
+    return head in _CARRIER_OPTIONS or head in PREJUDGE_SHELL_NAMES or head in {"busybox", "coproc", "eval", "printenv"}
 
 
 def _is_shell_builtin(segment: Sequence[str], index: int, name: str) -> bool:
@@ -648,6 +656,94 @@ def _posix_unwrapped_command_index(segment: Sequence[str], *, decoded_carriers: 
 type _SourcePayload = tuple[str, str] | Literal[True] | None
 
 
+def busybox_applet_name(args: Sequence[str], *, complete: bool = True) -> str | None:
+    """Recognize an explicit applet or a standalone listing request."""
+    if not args:
+        return None
+    word = args[0]
+    if complete and len(args) == 1 and word in {"--help", "--list", "--list-full"}:
+        return word
+    if (
+        not word
+        or word.startswith(("-", "+", "<", ">", "("))
+        or any(char in word for char in ("$", chr(96), "*", "?", "{", "}"))
+        or ("[" in word and word not in {"[", "[["})
+    ):
+        return None
+    return normalize_executable_name(word) or None
+
+
+def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePayload]:
+    """Locate explicit child source, or preserve approval if it may come from stdin."""
+    if len(args) == 1 and args[0] in {"--help", "--version"}:
+        return []
+    bash = shell in {"bash", "rbash"}
+    # Fish and (t)csh have different option grammars. Only inspect a small,
+    # unambiguous subset; an unknown option is not evidence of a script file.
+    flags = (
+        _PREJUDGE_BASH_FLAGS
+        if bash
+        else frozenset("cs")
+        if shell in {"fish", "csh", "tcsh"}
+        else _PREJUDGE_COMMON_SHELL_FLAGS
+    )
+    command_mode = False
+    stdin_mode = False
+    index = 0
+    while index < len(args):
+        option = args[index]
+        if option == "--":
+            index += 1
+            break
+        if option == "-" or not option.startswith(("-", "+")):
+            break
+        if bash and option in _PREJUDGE_BASH_LONG_FLAGS:
+            index += 1
+            continue
+        if bash and option.partition("=")[0] in _POSIX_SHELL_LONG_OPTIONS_WITH_VALUES:
+            if "=" in option:
+                if not option.partition("=")[2]:
+                    return [None]
+                index += 1
+            else:
+                if index + 1 >= len(args) or args[index + 1].startswith(("-", "+")):
+                    return [None]
+                index += 2
+            continue
+        if (shell not in {"fish", "csh", "tcsh"} and option in {"-o", "+o"}) or (bash and option in {"-O", "+O"}):
+            if index + 1 >= len(args) or args[index + 1].startswith(("-", "+")):
+                return [None]
+            index += 2
+            continue
+        if not option.startswith("-") or not option[1:] or any(char not in flags for char in option[1:]):
+            return [None]
+        command_mode |= "c" in option[1:]
+        stdin_mode |= "s" in option[1:]
+        index += 1
+
+    if index >= len(args):
+        return [None]
+    operand = args[index]
+    if command_mode:
+        # Keep a confirmed positive even when a competing stdin mode is present.
+        payloads: list[_SourcePayload] = [(shell, operand)]
+        if stdin_mode:
+            payloads.append(None)
+        return payloads
+    path = "/" + posixpath.normpath(operand).lstrip("/") if operand.startswith("/") else operand
+    if (
+        stdin_mode
+        or not operand
+        or operand == "-"
+        or path == "/dev/stdin"
+        or path.startswith(_STDIN_SCRIPT_PREFIXES)
+        or operand.startswith(("<", ">", "$", chr(96), "(", "-", "+"))
+    ):
+        return [None]
+    # An explicit ordinary script file is an external-program boundary.
+    return []
+
+
 def _posix_shell_payloads(
     segments: Iterable[Sequence[str]], *, shell_name: str, decoded_carriers: bool, nested_source: bool = False
 ) -> list[_SourcePayload]:
@@ -681,6 +777,20 @@ def _posix_shell_payloads(
             if args:
                 # The Bash eval builtin explicitly joins its arguments as source.
                 payloads.append((shell_name, " ".join(args)))
+            continue
+
+        if decoded_carriers:
+            if nested_shell == "busybox":
+                applet = busybox_applet_name(segment[index + 1 :])
+                if applet is None:
+                    payloads.append(None)
+                    continue
+                if applet not in BUSYBOX_SHELL_APPLETS:
+                    continue
+                nested_shell = applet
+                index += 1
+            if nested_shell in PREJUDGE_SHELL_NAMES:
+                payloads.extend(_prejudge_shell_payloads(nested_shell, segment[index + 1 :]))
             continue
 
         if nested_shell not in POSIX_SHELL_NAMES:
@@ -815,7 +925,11 @@ def _shell_command_may_access_sensitive_data(
 ) -> bool | None:
     """Recursive implementation for shell sensitive-data classification."""
     powershell_env_access = shell_name in ("pwsh", "powershell") and _POWERSHELL_ENV_ACCESS_RE.search(command)
-    posix_env_access = shell_name in ("", "bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "git_bash")
+    posix_env_access = (
+        shell_name in ("", "git_bash")
+        or shell_name in POSIX_SHELL_NAMES
+        or (decoded_carriers and shell_name in PREJUDGE_SHELL_NAMES)
+    )
     windows_env_access = shell_name in ("", "cmd")
     if (
         _ENV_DUMP_RE.search(command)
@@ -857,6 +971,10 @@ def _decoded_argv_may_access_sensitive_data(
     """Share the recursion budget with inspection of certified child commands."""
     head = normalize_executable_name(argv[0]) if argv and shell_name in {"bash", "git_bash"} else ""
     if not complete:
+        # A certified non-shell BusyBox applet is not a shell carrier.
+        if head == "busybox":
+            applet = busybox_applet_name(argv[1:], complete=False)
+            return False if applet is not None and applet not in BUSYBOX_SHELL_APPLETS else None
         if _is_potential_carrier(head):
             return None
         return False

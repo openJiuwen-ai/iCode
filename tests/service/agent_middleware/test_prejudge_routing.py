@@ -610,6 +610,55 @@ async def test_plain_arithmetic_does_not_require_approval(monkeypatch, caplog, m
     )
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("matches", [False, True], ids=["empty", "matching"])
+@pytest.mark.parametrize(
+    ("command", "head", "detected"),
+    [
+        pytest.param("sh <<'EOF'\nprintf fixture\nEOF", "sh", "unresolved", id="sh-heredoc"),
+        pytest.param("bash <<'EOF'\nprintf fixture\nEOF", "bash", "unresolved", id="bash-heredoc"),
+        pytest.param("sh <<< 'printf fixture'", "sh", "unresolved", id="sh-here-string"),
+        pytest.param("bash <<< 'printf fixture'", "bash", "unresolved", id="bash-here-string"),
+        pytest.param("printf fixture | sh", "sh", "unresolved", id="sh-pipe"),
+        pytest.param("printf fixture | bash", "bash", "unresolved", id="bash-pipe"),
+        pytest.param("bash < ./fixture.sh", "bash", "unresolved", id="stdin-redirect"),
+        pytest.param("sh -s -- ./fixture.sh", "sh", "unresolved", id="explicit-stdin"),
+        pytest.param("bash", "bash", "unresolved", id="no-operand"),
+        pytest.param("bash --unknown ./fixture.sh", "bash", "unresolved", id="unknown-option"),
+        pytest.param("timeout 5 ash", "timeout", "unresolved", id="wrapped-stdin"),
+        pytest.param('echo "$(printf fixture | sh)"', "echo", "unresolved", id="nested-pipe"),
+        pytest.param("rbash -c 'printf fixture'", "rbash", "unresolved", id="additional-shell"),
+        pytest.param("BusyBox.EXE ASH.EXE", "BusyBox.EXE", "unresolved", id="busybox-ash"),
+        pytest.param("busybox --", "busybox", "unresolved", id="unknown-applet"),
+        pytest.param('busybox "$FIXTURE_APPLET"', "busybox", "unresolved", id="dynamic-applet"),
+        pytest.param("sh ./fixture.sh", "sh", "clear", id="script-file"),
+        pytest.param("bash --help", "bash", "clear", id="help"),
+        pytest.param("bash -c 'printf fixture'", "bash", "clear", id="bash-ast-positive-control"),
+    ],
+)
+async def test_child_source_input_preserves_approval(monkeypatch, caplog, mode, matches, command, head, detected):
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, matches, command, head, detected)
+
+
+def test_child_source_input_keeps_confirmed_sensitivity():
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    result = route('sh -s; echo "$DEMO_TOKEN"', "bash", Policy("enforce", "fixture", ()))
+    assert result.route is Route.DEFER
+    assert result.reason_code == "sensitive_target"
+    assert result.sensitive
+    assert result.unresolved_carrier
+
+
+@pytest.mark.parametrize("command", ["busybox cat fixture.txt", "printf '%s' 'busybox sh'"])
+def test_child_source_input_keeps_non_shell_matching(command):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    rule = Rule("fixture", Route.ALLOW, Matcher("argv_first", (command.split()[0],)))
+    result = route(command, "bash", Policy("enforce", "fixture", (rule,)))
+    assert result.route is Route.ALLOW
+    assert not result.sensitive
+    assert not result.unresolved_carrier
+
+
 @pytest.mark.parametrize("command", ["(printf fixture)", "{ printf fixture; }"])
 def test_top_level_compound_with_certified_commands_still_matches_policy(command):
     require_grammars("tree_sitter", "tree_sitter_bash")
@@ -693,7 +742,8 @@ async def _assert_carrier_sensitivity(
     assert observed.unresolved_carrier is (mode != "off" and detected == "unresolved")
 
 
-async def test_bypass_skips_invalid_policy_loading_and_shadow(monkeypatch, caplog):
+@pytest.mark.parametrize("command", ["rm x", "printf fixture | sh"], ids=["existing", "child_source_input"])
+async def test_bypass_skips_invalid_policy_loading_and_shadow(monkeypatch, caplog, command):
     def forbidden_loader(_):
         pytest.fail("BYPASS must not load a policy it will never evaluate")
 
@@ -719,7 +769,7 @@ async def test_bypass_skips_invalid_policy_loading_and_shadow(monkeypatch, caplo
 
     try:
         with caplog.at_level(logging.INFO, logger=approval_module._prejudge_logger.name):
-            await middleware.process(FunctionInvocationContext(tool, {"command": "rm x"}), execute)
+            await middleware.process(FunctionInvocationContext(tool, {"command": command}), execute)
         assert executed
         assert "shadow route=" not in caplog.text
     finally:

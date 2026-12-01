@@ -121,6 +121,97 @@ def test_incomplete_argv_preserves_potential_carrier_identity(shell_name, head):
     assert shell_argv_may_access_sensitive_data((head, "-c"), shell_name=shell_name, complete=False) is None
 
 
+@pytest.mark.parametrize(
+    ("argv", "sensitive"),
+    [
+        (("bash",), None),
+        (("bash", "-s", "--", "fixture.sh"), None),
+        (("sh", "-s", "fixture.sh"), None),
+        (("sh", "--", "-"), None),
+        (("bash", "/dev//stdin"), None),
+        (("bash", "--", "/dev/fd/0"), None),
+        (("bash", "--unknown", "fixture.sh"), None),
+        (("bash", "-o"), None),
+        (("bash", "-ce", "printf fixture"), False),
+        (("bash", "-cs", "echo $DEMO_TOKEN"), True),
+        (("bash", "--noprofile", "--", "./fixture.sh"), False),
+        (("sh", "./fixture.sh"), False),
+        (("bash", "--help"), False),
+        (("bash", "--version"), False),
+        (("timeout", "5", "ash"), None),
+        (("busybox",), None),
+        (("busybox", "--"), None),
+        (("busybox", "--help"), False),
+        (("busybox", "cat", "fixture.txt"), False),
+        (("busybox", "sh", "fixture.sh"), False),
+        (("busybox", "sh", "-s", "fixture.sh"), None),
+        (("busybox", "ash", "-c", "printf fixture"), None),
+        (("busybox", "hush", "-c", "printf fixture"), None),
+        ((r"C:\Tools\BusyBox.EXE", "ASh.EXE", "-c", "echo $DEMO_TOKEN"), True),
+        (("printf", "%s", "bash", "busybox", "sh"), False),
+    ],
+)
+def test_child_source_input_from_argv(argv, sensitive):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    assert shell_argv_may_access_sensitive_data(argv, shell_name="bash") is sensitive
+
+
+@pytest.mark.parametrize(
+    ("argv", "sensitive"),
+    [
+        (("/bin/ASH.EXE",), None),
+        (("mksh",), None),
+        (("yash",), None),
+        (("rbash",), None),
+        (("hush",), None),
+        (("BUSYBOX.EXE",), None),
+        (("BUSYBOX.EXE", "sh"), None),
+        (("busybox", "--"), None),
+        (("busybox", "cat"), False),
+    ],
+)
+def test_child_source_input_from_incomplete_argv(argv, sensitive):
+    assert shell_argv_may_access_sensitive_data(argv, shell_name="git_bash", complete=False) is sensitive
+
+
+@pytest.mark.parametrize("shell", ["ash", "mksh", "yash", "rbash", "hush"])
+def test_child_source_input_preserves_legacy_shell_names(shell):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    command = f"{shell} -c 'printf fixture'"
+    assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is None
+    assert shell_command_may_access_sensitive_data(command, shell_name="bash") is False
+
+
+@pytest.mark.parametrize("dialect", ["bash", "git_bash"])
+@pytest.mark.parametrize(
+    ("command", "sensitive"),
+    [
+        ("sh <<'EOF'\nprintf fixture\nEOF", None),
+        ("bash <<'EOF'\nprintf fixture\nEOF", None),
+        ("sh <<< 'printf fixture'", None),
+        ("bash <<< 'printf fixture'", None),
+        ("printf fixture | sh", None),
+        ("printf fixture | bash", None),
+        ("sh < fixture.sh", None),
+        ("sh -s ./fixture.sh", None),
+        ("bash -s -- ./fixture.sh", None),
+        ("timeout 5 busybox hush", None),
+        ('echo "$(printf fixture | /bin/ASH.EXE)"', None),
+        ('busybox "$FIXTURE_APPLET"', None),
+        ('busybox s"$FIXTURE_SUFFIX"', None),
+        ('sh -s; echo "$DEMO_TOKEN"', True),
+        ("printf '%s' 'bash' 'busybox sh'", False),
+        ("bash -c 'printf fixture'", False),
+        ("bash --help", False),
+        ("busybox cat fixture.txt", False),
+    ],
+)
+def test_child_source_input_from_source(command, sensitive, dialect):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    assert prejudge_source_may_access_sensitive_data(command, shell_name=dialect) is sensitive
+    assert shell_command_may_access_sensitive_data(command, shell_name=dialect) is (sensitive is True)
+
+
 def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> None:
     """Large malformed substitution input is conservatively judged instead of rescanned quadratically."""
     command = "$(" * 5000

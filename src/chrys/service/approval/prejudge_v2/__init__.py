@@ -20,7 +20,9 @@ import yaml
 from yaml.resolver import BaseResolver
 
 from chrys.service.approval.safety_classifier import (
-    POSIX_SHELL_NAMES,
+    BUSYBOX_SHELL_APPLETS,
+    PREJUDGE_SHELL_NAMES,
+    busybox_applet_name,
     normalize_executable_name,
     prejudge_source_may_access_sensitive_data,
     shell_argv_may_access_sensitive_data,
@@ -112,7 +114,7 @@ def _warn_unsupported_dialect(dialect: str) -> None:
 
 
 _BASH_DIALECTS = frozenset({"bash", "git_bash"})
-_OPAQUE = POSIX_SHELL_NAMES | frozenset(
+_OPAQUE = PREJUDGE_SHELL_NAMES | frozenset(
     {
         ".",
         "[",
@@ -558,6 +560,9 @@ def _opaque(argv: tuple[str, ...]) -> bool:
     if not argv:
         return False
     head = normalize_executable_name(argv[0])
+    if head == "busybox":
+        applet = busybox_applet_name(argv[1:])
+        return applet is None or applet in BUSYBOX_SHELL_APPLETS
     return head in _OPAQUE or (
         head == "printf"
         and (
