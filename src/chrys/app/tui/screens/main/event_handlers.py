@@ -74,6 +74,7 @@ from chrys.foundation.events.types import (
     ApprovalCancelled,
     ApprovalModeUpdated,
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     AskUserTimedOut,
     BackgroundTasksChanged,
@@ -336,6 +337,7 @@ class BackendEventHandler:
                 debug=callbacks.debug,
                 handle_approval_response=callbacks.handle_approval_response,
                 publish_auto_fulfill_blocked=self._publish_auto_fulfill_blocked,
+                publish_no_preview=self._publish_no_preview,
                 handle_ask_user_response=callbacks.handle_ask_user_response,
                 publish_hook_confirmation_answer=callbacks.publish_hook_confirmation_answer,
                 question_inline_preferred=callbacks.question_inline_preferred,
@@ -793,6 +795,11 @@ class BackendEventHandler:
     async def _publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None:
         await self._services.bus.publish(
             ApprovalAutoFulfillBlocked(request_id=event.request_id, session_id=event.session_id)
+        )
+
+    async def _publish_no_preview(self, event: ApprovalRequest) -> None:
+        await self._services.bus.publish(
+            ApprovalResponse(request_id=event.request_id, session_id=event.session_id, approved=False, no_preview=True)
         )
 
     def format_tool_info(

@@ -226,6 +226,35 @@ async def _click_workspace_symbol(pilot, panel, group: str, symbol: str) -> None
     )
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
+async def test_a_wider_terminal_drops_the_hover_of_the_sidebar_it_moves(workspace_main):
+    app, pilot, main = workspace_main
+    panel = main.query_one(WorkspacePanel)
+    tree = panel.query_one(Tree)
+    await wait_for(
+        lambda: screen_is_settled(app, main) and panel._rows_width == tree.scrollable_content_region.width, pilot=pilot
+    )
+    region = tree.region
+    column, _ = dict(panel._link_spans[f"__workspace__:{main._services.workspaces.snapshot().workspaces[0].id}"])[
+        "edit"
+    ]
+    await pilot.hover(tree, offset=(tree.content_region.x - region.x + column, 0))
+    band = panel.get_component_rich_style("workspace--hover").bgcolor
+
+    def lit() -> bool:
+        area = tree.content_region
+        strips = main._compositor.render_strips()[area.y : area.bottom]
+        return any(style and style.bgcolor == band for s in strips for _, style, _ in s.crop(area.x, area.right))
+
+    await wait_for(lit, pilot=pilot)
+    assert str(tree.tooltip) == "Edit"
+    await resize_when_settled(pilot, 123, 36)
+    # The page keeps its size, so no row is drawn again, but "+" is now under the mouse.
+    assert tree.region == region.translate((3, 0))
+    await wait_for(lambda: not lit(), pilot=pilot)
+    assert tree.tooltip is None
+
+
 @pytest.mark.parametrize("width", [80, 120])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_workspace_sidebar_group_actions_hit_rendered_cells(live_workspace_chat, tmp_path, width):

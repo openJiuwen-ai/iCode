@@ -159,6 +159,7 @@ _WORKSPACE_RESTART = msg(
     "tui.startup.workspace.restart",
     fallback="Restore the workspace's primary folder, then start again with --workspace.",
 )
+_SETTINGS_SAVE_FAILED = msg("tui.app.settings_save_failed", fallback="Saving settings failed: {reason}")
 _QUIT_HELP = msg("tui.app.quit_help", fallback="Press {key} to quit the app")
 _QUIT_HELP_TITLE = msg("tui.app.quit_help_title", fallback="Do you want to quit?")
 
@@ -254,6 +255,19 @@ def _restore_terminal_after_run(app: ChrysApp) -> None:
 def _reset_terminal_title_after_run() -> None:
     """Leave the host shell with a cwd title instead of the last prompt preview."""
     set_terminal_title_for_current_cwd()
+
+
+def _print_settings_save_failure(app: ChrysApp) -> None:
+    """Tell, where the user is now, a save failure the screen did not have the time to show."""
+    if app.settings_save_failure is None:
+        return
+
+    import sys
+
+    message = render_str(app.localizer, _SETTINGS_SAVE_FAILED.bind(reason=app.settings_save_failure))
+    with contextlib.suppress(OSError, ValueError):  # A closed terminal, or a closed stderr, shows nothing.
+        sys.stderr.write(f"{message}\n")
+        sys.stderr.flush()
 
 
 class ChrysApp(TuiVariableDefaultsMixin, App):
@@ -373,6 +387,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         self._left_behind_task: asyncio.Task[None] | None = None
         self._terminal_graphics: TerminalGraphics | None = None
         self._main_screen: MainScreen | None = None
+        self.settings_save_failure: str | MessageRef | None = None
         self._gc_freeze_watchdog: Timer | None = None
         self._gc_pointer_buttons_down: set[int] = set()
         self._gc_effective_theme = ""
@@ -1164,7 +1179,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 return
             # Importing is most of the wait; off the event loop, the loading dots keep moving.
             await asyncio.to_thread(import_module, "chrys.app.tui.screens.main")
-            if not self._startup_still_wanted():
+            if self.exiting:
                 return
             indicator = self._startup_loading_indicator
             if indicator is not None:
@@ -1253,12 +1268,13 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         if not self.call_after_refresh(on_painted):
             return False
         await painted
-        return self._startup_still_wanted()
+        return not self.exiting
 
-    def _startup_still_wanted(self) -> bool:
-        """Whether deferred startup may go on: no exit requested and the pump still open."""
+    @property
+    def exiting(self) -> bool:
+        """Whether the app is ending: an exit was requested, or the pump is closing after a crash."""
         # exit() records its request before ExitApp closes the message pump.
-        return not self._exit and self.is_running and not self._closing
+        return self._exit or self._closing or not self.is_running
 
     async def _run_update_check(self, check: UpdateCheck, screen: MainScreen) -> None:
         # A check that fails in any way just leaves the welcome screen as it is.
@@ -1753,6 +1769,8 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             # race with cleanup, leaving mouse tracking, focus reports, or alt screen on.
             _restore_terminal_after_run(app)
             _reset_terminal_title_after_run()
+            if isinstance(app, ChrysApp):
+                _print_settings_save_failure(app)
     finally:
         stop_debug_logging(debug_log)
 

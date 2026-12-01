@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
@@ -37,6 +38,7 @@ from chrys.foundation.tool_kinds import (
 )
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import (
@@ -65,7 +67,9 @@ from chrys.service.approval.safety_classifier import (
     target_may_access_sensitive_data,
 )
 from chrys.service.tools.approval_targets import approved_targets
+from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
+from chrys.service.tools.result_metadata import tool_error
 from chrys.service.trajectory.approvals import ApprovalDecider, ApprovalTrace
 from chrys.service.trajectory.tools import tool_operation_id
 
@@ -106,7 +110,7 @@ def _session_prejudge_policy(
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable
     from pathlib import Path
 
     from pydantic import BaseModel
@@ -288,6 +292,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         caller_name: str = "",
         workspace_roots: list[str] | None = None,
         approval_mode: ApprovalMode = ApprovalMode.MANUAL,
+        allow_git_writes: Callable[[], bool] = lambda: True,
         approval_judge: ApprovalJudge | None = None,
         approval_log_dir: Path | None = None,
         workspace_cwd: str | None = None,
@@ -315,6 +320,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._decisions: list[dict[str, str]] = []
         self._turn_context = turn_context or TurnContextHolder()
         self._approval_mode = approval_mode
+        self._allow_git_writes = allow_git_writes
         self._approval_judge = approval_judge
         self._approval_log_dir = approval_log_dir
         self._workspace_cwd = workspace_cwd
@@ -543,7 +549,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                     return
 
         # Auto-approve file writes inside workspace git repos.
-        if tool_kind == KIND_FILESYSTEM_WRITE and self._workspace_roots:
+        if tool_kind == KIND_FILESYSTEM_WRITE and self._workspace_roots and self._allow_git_writes():
             raw = context.arguments
             file_path = raw.get("path", "") if isinstance(raw, dict) else ""
             if (
@@ -642,6 +648,16 @@ class ApprovalMiddleware(FunctionMiddleware):
                     await call_next()
                 return
 
+        # The error of a write that cannot succeed tells what is in the file, so it goes back unasked
+        # only where the agent may read that file without asking.
+        writer = None
+        if (
+            not sensitive_filesystem_write
+            and self._tool_kinds.get("read_file") == KIND_FILESYSTEM_READ
+            and not self._policy.should_require_approval("read_file", KIND_FILESYSTEM_READ)
+        ):
+            writer = FilesystemTools.writer_of(context.function)
+
         request_id = uuid4().hex[:_SHORT_ID_LEN]
         decision = _decision(
             request_id=request_id,
@@ -705,6 +721,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                             workspace_roots=list(self._workspace_roots),
                             workspace_cwd=self._workspace_cwd or "",
                             judging=judging,
+                            may_fail_unasked=writer is not None,
                             reuse_offer=reuse.candidate.offer() if reuse is not None and reuse.candidate else None,
                         )
                     )
@@ -773,6 +790,24 @@ class ApprovalMiddleware(FunctionMiddleware):
                         judge_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await judge_task
+
+            if response.no_preview and writer is not None:
+                # Nobody decided, so the decision stays pending (unrecorded) and the tool is not run:
+                # it only says, for the confirmed targets, which error it would end in.
+                with approved_targets(reuse.targets if reuse is not None else None):
+                    failure = await run_abandonable(
+                        "icode-write-check",
+                        contextvars.copy_context().run,
+                        writer.failure_without_writing,
+                        context.function,
+                        parsed_args,
+                    )
+                if approval_trace is not None:
+                    approval_trace.interrupted_soon(reason_code="call_failed", judge_audit=judge_audit)
+                context.result = failure or tool_error(
+                    "not_previewed", "the changes could not be previewed, so nothing was written. Try again."
+                )
+                return
 
             approved = response.approved
             # Only a person's own answer can remember an approval, never the judge's.

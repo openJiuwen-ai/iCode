@@ -11,10 +11,11 @@ from rich.text import Text
 from textual import work
 from textual.containers import Vertical
 from textual.content import Content
-from textual.widgets import TabbedContent, TabPane
+from textual.widgets import TabPane
 
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.screens.dialogs.base import BaseDialog
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.widgets.workflow.records import stored_output_value
 from chrys.app.tui.widgets.workflow.values import ShownValue, ValueDocument, WorkflowValueView, shown_value
@@ -69,7 +70,7 @@ class WorkflowResultDialog(BaseDialog[None]):
             if len(names) == 1:
                 yield self._view(0)
                 return
-            with TabbedContent():
+            with OverflowTabbedContent():
                 for index, name in enumerate(names):
                     # Node ids may hold characters a widget id rejects.
                     with TabPane(Content.from_text(name, markup=False), id=f"workflow-result-tab-{index}"):

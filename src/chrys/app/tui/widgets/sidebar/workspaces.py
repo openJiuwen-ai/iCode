@@ -12,6 +12,7 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from rich.cells import cell_len
+from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 from textual import events, on
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from textual.app import ComposeResult
+    from textual.geometry import Offset
     from textual.screen import Screen
     from textual.timer import Timer
     from textual.widgets.tree import TreeNode
@@ -277,7 +279,39 @@ class _WorkspaceTree(_TocTree):
             # The tree's own base style, as Tree draws the lines past its last node.
             return Strip.blank(self.size.width, self.rich_style)
         strip = super().render_line(y)
-        return strip if node is None else strip.apply_meta({"workspace_row": node.data})
+        if node is None:
+            return strip
+        # The scrollbar's gutter past the rows is none of them: nothing there is drawn, lit or takes a click.
+        width = self.scrollable_content_region.width
+        row = strip.crop(0, width).apply_meta({"workspace_row": node.data})
+        action = self.hover_style.meta.get("workspace_action")
+        # The style under the mouse changes before the line does: between the two, the line is another row's.
+        hovered = self.hover_line == node.line and self.hover_style.meta.get("workspace_row") == node.data
+        if hovered and self._page.acts(node.data, action):
+            # Where the other pages light the whole row, a row here can hold several things to click.
+            band = self._page.hover_band()
+            row = Strip(
+                Segment(text, style + band if style and style.meta.get("workspace_action") == action else style)
+                for text, style, _ in row
+            )
+        gutter = Strip(
+            Segment(" " * cell_len(text), style and style.clear_meta_and_links())
+            for text, style, _ in strip.crop(width)
+        )
+        return Strip.join((row, gutter))
+
+    def watch_hover_style(self, previous_hover_style: Style, hover_style: Style) -> None:
+        # The tree itself repaints as the mouse changes lines; this is for another action on one.
+        # Textual's own watcher is for links: it would repaint every row here, as each has a style of its own.
+        before, after = (style.meta.get("workspace_action") for style in (previous_hover_style, hover_style))
+        if self.hover_line >= 0 and before != after:
+            self.refresh_line(self.hover_line)
+
+    def on_leave(self, event: events.Leave) -> None:
+        # The scrollbar's bubbles here, and the tree's own can come late, after the mouse is back on a row.
+        if self.app.mouse_over is self:
+            event.prevent_default()
+            event.stop()
 
     @staticmethod
     def _mouse_target(event: events.MouseEvent) -> tuple[int, str | None, str | None]:
@@ -306,7 +340,7 @@ class WorkspacePanel(Widget, can_focus=False):
         margin-left: 1;
         overflow-x: hidden; scrollbar-size: 1 1; scrollbar-gutter: stable;
     }
-    /* No row background for the mouse: a click opens a row without focusing the tree. */
+    /* No row background for the mouse: ``render_line`` lights only what a click acts on. */
     WorkspacePanel Tree > .tree--highlight-line { background: transparent; }
     WorkspacePanel Tree:focus > .tree--cursor { color: $foreground; background: $primary 28%; }
     WorkspacePanel Tree:ansi:focus > .tree--cursor { background: $tui-ansi-turn-focus-background; }
@@ -314,11 +348,15 @@ class WorkspacePanel(Widget, can_focus=False):
     WorkspacePanel > .workspace--current { color: $warning; }
     WorkspacePanel > .workspace--group { background: $foreground 15%; }
     WorkspacePanel:ansi > .workspace--group { background: $tui-ansi-turn-background; }
+    /* The Chat page's grey in the default theme, and stronger than the group band in all of them;
+       a terminal without true colour can draw some of them alike. */
+    WorkspacePanel > .workspace--hover { background: $foreground 24%; }
+    WorkspacePanel:ansi > .workspace--hover { background: $tui-ansi-hover-background; }
     """
-    COMPONENT_CLASSES: ClassVar[set[str]] = {"workspace--current", "workspace--group"}
+    COMPONENT_CLASSES: ClassVar[set[str]] = {"workspace--current", "workspace--group", "workspace--hover"}
     """The theme's own yellow for the current session's workspace name and its own row;
     the grey band under each group's own row, the status bar labels' own, so the purple
-    keyboard cursor stays the only purple row."""
+    keyboard cursor stays the only purple row; the lighter grey under what the mouse is on."""
 
     class OrderWanted(Message):
         """Ask the main screen, the sole physical-path ordering owner, for a fresh order."""
@@ -380,6 +418,7 @@ class WorkspacePanel(Widget, can_focus=False):
         """The resolved colours the rows were drawn in, so a theme change repaints only when they differ."""
         self._ordered: tuple[Workspace, ...] = ()
         self._refresh_pending = False
+        self._layout_refresh_screen: Screen | None = None
         self._stale = False
         self._queued: Literal["read", "regroup"] | None = None
         self._refresh_running: Literal["read", "regroup"] | None = None
@@ -514,6 +553,7 @@ class WorkspacePanel(Widget, can_focus=False):
         # The row colours are resolved into the labels, so a theme change redraws them.
         self.app.theme_changed_signal.subscribe(self, self._theme_changed)
         self.app.screen_change_signal.subscribe(self, self._screen_changed)
+        self.watch(self.query_one(_WorkspaceTree), "scroll_y", self.unhover, init=False)
         # Moves the relative times on; it runs only while the page is drawn.
         self._clock = self.set_interval(_CLOCK_SECONDS, self._tick, pause=True)
 
@@ -522,7 +562,8 @@ class WorkspacePanel(Widget, can_focus=False):
             self._clock.pause()
         if self._registry is not None:
             # Tab activation or restoring the sidebar can happen without a Show event.
-            self._queued = "read"
+            # A previous frame's Hide may arrive after that activation already ran.
+            self._request_refresh("read")
 
     def _tick(self) -> None:
         """Relabel only the rows whose relative time now reads differently."""
@@ -539,6 +580,7 @@ class WorkspacePanel(Widget, can_focus=False):
                 node.set_label(self._row_label(row))
 
     def on_unmount(self) -> None:
+        self._stop_waiting_for_layout()
         self.app.theme_changed_signal.unsubscribe(self)
         self.app.screen_change_signal.unsubscribe(self)
         self._queued = None
@@ -663,19 +705,45 @@ class WorkspacePanel(Widget, can_focus=False):
 
     def _start_refresh(self) -> None:
         self._refresh_pending = False
-        if (
-            self._refresh_running is not None
-            or self._registry is None
-            or not composed_live(self)
-            or not self._page_readable()
-        ):
+        if self._refresh_running is not None or self._registry is None or not composed_live(self):
             return
+        if not self._page_readable():
+            self._wait_for_layout()
+            return
+        self._stop_waiting_for_layout()
         if self._queued is not None:
             self._refresh_running = self._queued
             self.run_worker(self._refresh(), group="workspace-sessions", exit_on_error=False)
         elif self._stale:
             self._stale = False
             self._render_rows()
+
+    def _wait_for_layout(self) -> None:
+        """Retry once if an activation callback beat the newly displayed page's layout."""
+        if self._layout_refresh_screen is not None or not self.visible:
+            return
+        if not all(node.display for node in self.ancestors_with_self):
+            return
+        try:
+            screen = self.screen
+            if screen is not self.app.screen:
+                return
+        except NoScreen, ScreenStackError:
+            return
+        self._layout_refresh_screen = screen
+        screen.screen_layout_refresh_signal.subscribe(self, self._layout_refreshed, immediate=True)
+
+    def _stop_waiting_for_layout(self) -> None:
+        if (screen := self._layout_refresh_screen) is not None:
+            self._layout_refresh_screen = None
+            screen.screen_layout_refresh_signal.unsubscribe(self)
+
+    def _layout_refreshed(self, screen: Screen) -> None:
+        if screen is not self._layout_refresh_screen:
+            return
+        self._stop_waiting_for_layout()
+        if composed_live(self) and self._page_readable():
+            self.screen_resumed()
 
     async def _refresh(self) -> None:
         """One worker drains coalesced samples and regroup requests while the page is readable."""
@@ -908,9 +976,12 @@ class WorkspacePanel(Widget, can_focus=False):
             planned.append((self._error_label(), ""))
         # Compare what the page actually displays, including localized relative
         # times. Reads may return identical records after "just now" became "1m ago".
-        if not self._apply_rows(tree, list(tree.root.children), planned, 0):
+        moved = self._apply_rows(tree, list(tree.root.children), planned, 0)
+        if moved:
+            tree.root.expand()
+        self._recheck_hover(tree)
+        if not moved:
             return
-        tree.root.expand()
         self._restore_cursor(tree, spot)
         # The tree may only now be shown and measured.
         self.call_after_refresh(self._fit_rows)
@@ -950,7 +1021,6 @@ class WorkspacePanel(Widget, can_focus=False):
             node.set_label(label)
         if not moved:
             return False
-        self._clear_tooltip(tree)
         for node in old[len(planned) :]:
             node.remove()
         for index, (label, data) in enumerate(planned[len(old) :], start + len(old)):
@@ -1001,7 +1071,9 @@ class WorkspacePanel(Widget, can_focus=False):
         rows = self._group_rows[key] = self._page_rows(key)
         planned: list[tuple[Text, str]] = []
         self._add_rows(planned, key, rows, labels_by_row)
-        if self._apply_rows(tree, old, planned, start + 1):
+        moved = self._apply_rows(tree, old, planned, start + 1)
+        self._recheck_hover(tree)
+        if moved:
             self._restore_cursor(tree, spot)
         return True
 
@@ -1274,8 +1346,8 @@ class WorkspacePanel(Widget, can_focus=False):
             return
         self._rows_width = width
         tree.disabled = self._too_narrow(width)
-        # A hint names what was under the pointer before the rows moved.
-        self._clear_tooltip(tree)
+        # The hint and the highlight are for what was under the pointer before the rows moved.
+        self.unhover()
         for data, (key, more, less) in self._page_nodes.items():
             split = f"{data}:less" in self._page_nodes
             if more and (less or split) and split != self._page_links_split(key):
@@ -1320,7 +1392,7 @@ class WorkspacePanel(Widget, can_focus=False):
             return True
         if data not in self._page_nodes and data not in self._group_nodes:
             return False
-        action = next((hit for hit, (start, end) in self._link_spans.get(data, ()) if start <= offset.x < end), None)
+        action = self._action_at(data, offset.x)
         if action != meta.get("workspace_action"):
             return True
         if data in self._group_nodes:
@@ -1342,27 +1414,7 @@ class WorkspacePanel(Widget, can_focus=False):
         tree = self.query_one(Tree)
         # A hidden tree has no region yet; asking for one would arrange the screen.
         offset = event.get_content_offset(tree) if tree.display else None
-        # The hovered link or error row, and the text that explains it.
-        hint: tuple[str, str, str] | None = None
-        if offset is not None:
-            node = tree.get_node_at_line(offset.y + tree.scroll_offset.y)
-            data = "" if node is None or node.data is None else str(node.data)
-            for action, (start, end) in self._link_spans.get(data, ()):
-                if start <= offset.x < end:
-                    message = {"new_session": labels.NEW_SESSION, "edit": labels.EDIT}.get(action)
-                    if message is not None:
-                        hint = (data, action, self._render_message(message.bind()))
-                    break
-            if (
-                hint is None
-                and self._registry_error is not None
-                and node is not None
-                and node is tree.root.children[-1]
-                and not data
-            ):
-                full = self._render_message(self._registry_error)
-                if str(node.label) != full or cell_len(full) > max(0, self._rows_width - 1):
-                    hint = (data, "error", full)
+        hint = None if offset is None else self._hint_at(tree, offset)
         if hint == self._tooltip_hint:
             return
         moving_between_hints = self._tooltip_hint is not None and hint is not None
@@ -1372,8 +1424,62 @@ class WorkspacePanel(Widget, can_focus=False):
             # Textual hides a visible tooltip on motion within a widget without rearming its timer.
             self.screen._handle_tooltip_timer(tree)
 
+    def _hint_at(self, tree: Tree[str], offset: Offset) -> tuple[str, str, str] | None:
+        """The link or error row at a point of the tree, and the text that explains it."""
+        # Every row is a line; the tree itself would lay all of them out to find this one.
+        rows = tree.root.children
+        line = offset.y + tree.scroll_offset.y
+        if not 0 <= line < len(rows):
+            return None
+        node = rows[line]
+        data = str(node.data or "")
+        action = self._action_at(data, offset.x)
+        message = {"new_session": labels.NEW_SESSION, "edit": labels.EDIT}.get(action or "")
+        if action is not None and message is not None:
+            return data, action, self._render_message(message.bind())
+        if self._registry_error is not None and line == len(rows) - 1 and not data:
+            full = self._render_message(self._registry_error)
+            if str(node.label) != full or cell_len(full) > max(0, self._rows_width - 1):
+                return data, "error", full
+        return None
+
     def on_leave(self, _event: events.Leave) -> None:
         self._clear_tooltip(self.query_one(Tree))
+
+    def _recheck_hover(self, tree: Tree[str]) -> None:
+        """Drop the highlight and the hint once a redraw is done, unless a still mouse is on the same thing."""
+        if self._tooltip_hint is None and tree.hover_line < 0:
+            return
+        mouse = self.app.mouse_position - tree.content_region.offset
+        if self._tooltip_hint is not None and self._hint_at(tree, mouse) != self._tooltip_hint:
+            self._clear_tooltip(tree)
+        if tree.hover_line < 0:
+            return
+        # The line can have another row, or the row another action there: a rename moves its symbols.
+        rows = tree.root.children
+        data = str(rows[tree.hover_line].data) if tree.hover_line < len(rows) else ""
+        meta = tree.hover_style.meta
+        action = self._action_at(data, mouse.x)
+        if (data, action) != (meta.get("workspace_row"), meta.get("workspace_action")):
+            tree.hover_line = -1
+
+    def _action_at(self, data: str, x: int) -> str | None:
+        """The symbol or link a row draws at a column."""
+        return next((action for action, (start, end) in self._link_spans.get(data, ()) if start <= x < end), None)
+
+    def acts(self, data: str | None, action: str | None) -> bool:
+        """Whether a click on one of a row's actions, or on the rest of the row, does anything."""
+        return action is not None or data in self._group_nodes or self.can_restore_session(data or "")
+
+    def hover_band(self) -> Style:
+        """The band under what a click at the mouse acts on."""
+        return Style(bgcolor=self.get_component_rich_style("workspace--hover").bgcolor)
+
+    def unhover(self) -> None:
+        """Drop the highlight and the hint, as the rows moved under the mouse: its next move finds the row there."""
+        tree = self.query_one(_WorkspaceTree)
+        tree.hover_line = -1
+        self._clear_tooltip(tree)
 
     def inert(self, data: object) -> bool:
         """A row with nothing to act on."""

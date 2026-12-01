@@ -11,13 +11,14 @@ Shell execution tools are in shell.py as instance tools.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
 import stat
 import tempfile
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import Field
 
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.models.session_env import SessionEnvironment
+    from chrys.kernel import FunctionTool
 
 _DEFAULT_MAX_TOKENS = 10000
 _DEFAULT_READ_OFFSET = 1
@@ -646,6 +648,7 @@ def _write_file_impl(
     overwrite: bool = False,
     *,
     base_cwd: str | None = None,
+    dry_run: bool = False,
 ) -> str:
     # Checked first: a relative write would otherwise recreate the deleted
     # working directory through ``os.makedirs`` below.
@@ -654,10 +657,12 @@ def _write_file_impl(
         return missing_base
     try:
         path = approved_write_path(path, base_cwd=base_cwd)
-        with _fs_write_lock(path, base_cwd):
+        with contextlib.nullcontext() if dry_run else _fs_write_lock(path, base_cwd):
             plan = plan_write_file(path, content, overwrite=overwrite, base_cwd=base_cwd)
             if isinstance(plan, FileToolPreviewError):
                 return plan.message
+            if dry_run:
+                return ""
 
             # Ensure parent directory exists
             parent = os.path.dirname(plan.resolved_path)
@@ -900,16 +905,19 @@ def _edit_file_impl(
     replace_all: bool = False,
     *,
     base_cwd: str | None = None,
+    dry_run: bool = False,
 ) -> str:
     missing_base = missing_base_cwd_error(path, base_cwd)
     if missing_base is not None:
         return missing_base
     try:
         path = approved_write_path(path, base_cwd=base_cwd)
-        with _fs_write_lock(path, base_cwd):
+        with contextlib.nullcontext() if dry_run else _fs_write_lock(path, base_cwd):
             plan = plan_edit_file(path, old_string, new_string, replace_all=replace_all, base_cwd=base_cwd)
             if isinstance(plan, FileToolPreviewError):
                 return plan.message
+            if dry_run:
+                return ""
 
             _atomic_write(plan.resolved_path, plan.write_content, encoding=plan.encoding, errors=plan.decode_errors)
 
@@ -976,6 +984,21 @@ class FilesystemTools:
     def tools(self) -> list:
         """Return filesystem tools for this runtime context."""
         return [self.read_file, self.view_image, self.write_file, self.edit_file]
+
+    @classmethod
+    def writer_of(cls, function: FunctionTool) -> FilesystemTools | None:
+        """The instance *function* writes with, when it is a built-in write or edit tool."""
+        owner = function.bound_instance
+        own = isinstance(owner, cls) and function.func in (cls.write_file.func, cls.edit_file.func)
+        return owner if own else None
+
+    def failure_without_writing(self, function: FunctionTool, arguments: dict[str, Any]) -> str:
+        """The error a write or edit call would end in right now; empty when it would succeed.
+
+        Like every read it takes no write lock: abandoned while it hangs, it must not hold up the next write.
+        """
+        impl = _edit_file_impl if function.func is FilesystemTools.edit_file.func else _write_file_impl
+        return impl(**arguments, base_cwd=self._runtime.cwd, dry_run=True)
 
     def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
         """The entries a write/edit replaces; an unresolved path authorizes no write."""

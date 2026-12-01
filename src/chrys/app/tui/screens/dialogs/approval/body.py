@@ -20,22 +20,14 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
-class ApprovalBypass:
-    """Immediate approval response for requests that should not show a dialog."""
-
-    approved: bool = True
-    reason: str = ""
-    debug_reason: str = ""
-
-
-@dataclass(slots=True)
 class ApprovalBody:
     """Custom body content for an approval dialog."""
 
     detail: MessageRef | str | None = None
     widgets: list[Widget] = field(default_factory=list)
     hidden_arg_keys: frozenset[str] = field(default_factory=frozenset)
-    bypass: ApprovalBypass | None = None
+    no_preview: str = ""
+    """Why there is nothing to show: the kind of error the call would end in right now."""
     modified_args: Callable[[], dict[str, Any] | None] | None = None
 
 

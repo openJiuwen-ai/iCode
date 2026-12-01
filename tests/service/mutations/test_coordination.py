@@ -17,6 +17,7 @@ import time
 import pytest
 
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.mutations.coordination import (
     ATTRIBUTION_DIR_NAME,
     PEER_ACTIVE_WINDOW_WARNING,
@@ -962,11 +963,16 @@ class TestMiddlewareClaimGating:
         tracker.start_turn(1)
         coord = make_coordinator(tmp_path, session_id="s1")
 
+        ctx = self._write_ctx(f)
+
         async def failing_next() -> None:
             record_tool_failure("write_failed", "refused")
             f.write_text("peer bytes")  # the delta exists; our authorship doesn't
 
-        await self._middleware(tracker, coord, root).process(self._write_ctx(f), failing_next)
+        async def committed() -> None:
+            await HookCommitMiddleware().process(ctx, failing_next)
+
+        await self._middleware(tracker, coord, root).process(ctx, committed)
 
         own = tmp_path / ATTRIBUTION_DIR_NAME / repo_key_for_root(str(root)) / "s1.json"
         assert not own.exists()
@@ -979,10 +985,15 @@ class TestMiddlewareClaimGating:
         tracker.start_turn(1)
         coord = make_coordinator(tmp_path, session_id="s1")
 
+        ctx = self._write_ctx(f)
+
         async def ok_next() -> None:
             f.write_text("new")
 
-        await self._middleware(tracker, coord, root).process(self._write_ctx(f), ok_next)
+        async def committed() -> None:
+            await HookCommitMiddleware().process(ctx, ok_next)
+
+        await self._middleware(tracker, coord, root).process(ctx, committed)
 
         data = read_own_file(tmp_path / ATTRIBUTION_DIR_NAME, root, "s1")
         assert len(data["claims"]) == 1

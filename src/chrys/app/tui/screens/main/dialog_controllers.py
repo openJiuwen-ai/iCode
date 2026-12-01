@@ -99,15 +99,6 @@ _LOAD_TITLES = {
 }
 
 
-@dataclass(frozen=True)
-class ApprovalBypassDecision:
-    """Immediate approval response produced by a dialog body builder."""
-
-    approved: bool
-    reason: str = ""
-    debug_reason: str = ""
-
-
 class ApprovalResponseWorker(Protocol):
     """Worker handle returned by the approval response publisher."""
 
@@ -139,7 +130,7 @@ class ApprovalDialogPort(Protocol):
 
     async def build_approval_body(self, event: ApprovalRequest) -> object | None: ...
 
-    def approval_body_bypass(self, body: object | None) -> ApprovalBypassDecision | None: ...
+    def approval_body_no_preview(self, body: object | None) -> str: ...
 
     def show_approval_dialog(
         self,
@@ -180,6 +171,8 @@ class ApprovalDialogPort(Protocol):
     def set_timer(self, delay: float, callback: Callable[[], None]) -> ApprovalTimer: ...
 
     async def publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None: ...
+
+    async def publish_no_preview(self, event: ApprovalRequest) -> None: ...
 
 
 class ApprovalQueueController:
@@ -302,12 +295,14 @@ class ApprovalQueueController:
         """Queue an approval request and show it when the queue is idle."""
         async with self.request_lock:
             approval_body = await self._port.build_approval_body(event)
-            bypass = self._port.approval_body_bypass(approval_body)
-            if bypass is not None:
-                self._port.handle_approval_response(event.request_id, bypass.approved, bypass.reason)
-                suffix = f": {bypass.debug_reason}" if bypass.debug_reason else ""
-                self._port.debug("ApprovalRequest", f"{event.tool_name} (skipped dialog{suffix})")
-                return
+            no_preview = self._port.approval_body_no_preview(approval_body)
+            if no_preview:
+                if event.may_fail_unasked:
+                    # The producer starts its judge only after this returns, so the judge finds it answered.
+                    await self._port.publish_no_preview(event)
+                    self._port.debug("ApprovalRequest", f"{event.tool_name} (skipped dialog: {no_preview})")
+                    return
+                approval_body = None
 
             if approval_body is not None:
                 self.bodies[event.request_id] = approval_body

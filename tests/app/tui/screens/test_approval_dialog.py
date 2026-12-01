@@ -994,6 +994,22 @@ async def test_file_approval_body_resolves_relative_paths_against_workspace_cwd(
     assert edit_preview._after == "new\ncontent\n"
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "args"),
+    [
+        ("write_file", {"content": "new", "overwrite": "true"}),
+        ("edit_file", {"old_string": "a", "new_string": "b", "replace_all": "true"}),
+        ("edit_file", {"old_string": "a"}),
+    ],
+)
+async def test_file_approval_body_is_left_out_where_the_arguments_are_not_the_tools_types(
+    tmp_path: Path, tool_name: str, args: dict[str, object]
+) -> None:
+    target = tmp_path / "notes.txt"
+    target.write_text("a a", encoding="utf-8")
+    assert await create_approval_body(tool_name, KIND_FILESYSTEM_WRITE, {"path": str(target), **args}) is None
+
+
 @pytest.mark.asyncio
 async def test_write_file_approval_body_scoped_to_filesystem_write(tmp_path: Path) -> None:
     write_body = await create_approval_body(

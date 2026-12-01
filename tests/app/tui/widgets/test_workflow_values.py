@@ -14,10 +14,12 @@ from rich.table import Table
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
-from textual.widgets import Static, Tab, Tabs
+from textual.widgets import Static, Tab, TabPane, Tabs
 
+from chrys.app.tui.theme import TuiVariableDefaultsMixin
 from chrys.app.tui.widgets.chat.tool_view_builders import ToolViewContent
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent, OverflowTabs, TabOverflowMark
 from chrys.app.tui.widgets.workflow import values
 from chrys.app.tui.widgets.workflow.values import (
     ShownValue,
@@ -214,6 +216,56 @@ async def test_join_sources_render_in_boxes_titled_by_node_on_every_tab() -> Non
         assert [str(box.border_title) for box in boxes] == ["left", "right"]
         assert str(boxes[0].query_one(Static).content) == "(empty)"
         assert isinstance(boxes[1].query_one(Static).content, Syntax)
+
+
+class _NestedValueApp(TuiVariableDefaultsMixin, App[None]):
+    CSS = """
+    #outer { width: 40; height: 30; }
+    WorkflowValueView { width: 20; }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.view = WorkflowValueView(None)
+
+    def compose(self) -> ComposeResult:
+        with OverflowTabbedContent(id="outer", initial="outer-5"):
+            for number in range(1, 6):
+                with TabPane(f"Outer {number}", id=f"outer-{number}"):
+                    if number == 5:
+                        yield self.view
+
+
+async def test_an_inner_value_tab_strip_pages_without_moving_the_outer_strip() -> None:
+    app = _NestedValueApp()
+    async with app.run_test(size=(60, 32)) as pilot:
+        outer = app.query_one(OverflowTabbedContent)
+        outer_strip = outer.query_one(Tabs).query_one("#tabs-scroll")
+        await wait_for(
+            lambda: outer_strip.max_scroll_x > 0 and outer_strip.scroll_x > 0,
+            pilot=pilot,
+            description="the outer strip opens at its last tab",
+        )
+        await app.view.show(
+            ValueDocument((ShownValue("text", {"count": 2}),), emits=((1, "started"),)),
+        )
+        inner = app.view.query_one(OverflowTabs)
+        inner_strip = inner.query_one("#tabs-scroll")
+        marks = {mark.direction: mark for mark in inner.query(TabOverflowMark)}
+        await wait_for(
+            lambda: marks["right"].shown and inner_strip.max_scroll_x > 0,
+            pilot=pilot,
+            description="the inner value tabs overflow",
+        )
+        outer_scroll = outer_strip.scroll_x
+
+        await click_when_settled(pilot, marks["right"])
+        await wait_for(
+            lambda: inner_strip.scroll_x > 0,
+            pilot=pilot,
+            description="the inner mark pages only the inner strip",
+        )
+        assert outer_strip.scroll_x == outer_scroll
 
 
 async def test_a_pane_keeps_its_tab_across_documents_and_rebuilds_only_what_changed() -> None:

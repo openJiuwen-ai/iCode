@@ -4,7 +4,7 @@ AgentsConfigScreen {
 
 #ac-container {
     width: 95%;
-    min-width: 60;
+    min-width: 68;
     max-width: 120;
     height: 85%;
     max-height: 60;
@@ -165,4 +165,29 @@ AgentsConfigScreen {
 #ac-buttons #ac-cancel {
     margin: 0;
     min-width: 13;
+}
+
+/* On narrow screens, take the whole width and leave the tabs a share of it. */
+AgentsConfigScreen.-narrow #ac-container {
+    width: 100%;
+    min-width: 0;
+}
+
+AgentsConfigScreen.-narrow #ac-sidebar {
+    max-width: 61%;
+}
+
+/* On narrow screens, drop the profile buttons' side edges while keeping their labels and gaps. */
+AgentsConfigScreen.-narrow #ac-buttons #ac-new,
+AgentsConfigScreen.-narrow #ac-buttons #ac-clone,
+AgentsConfigScreen.-narrow #ac-buttons #ac-delete {
+    min-width: 0;
+    border-left: none;
+    border-right: none;
+}
+
+AgentsConfigScreen.-narrow #ac-buttons #ac-save,
+AgentsConfigScreen.-narrow #ac-buttons #ac-cancel {
+    min-width: 9;
+    width: 9;
 }

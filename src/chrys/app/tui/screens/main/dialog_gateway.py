@@ -10,7 +10,6 @@ from typing import Any
 
 from chrys.app.tui.screens.main.dialog_controllers import (
     AgentLoadDialogHandle,
-    ApprovalBypassDecision,
     ApprovalDialogHandle,
     ApprovalResponseWorker,
     ApprovalTimer,
@@ -35,6 +34,7 @@ class UiGatewayCallbacks:
         [str, bool, str, dict[str, Any] | None, ReuseChoice], ApprovalResponseWorker | None
     ]
     publish_auto_fulfill_blocked: Callable[[ApprovalReviewed], Awaitable[None]]
+    publish_no_preview: Callable[[ApprovalRequest], Awaitable[None]]
     handle_ask_user_response: Callable[[str, tuple[AskUserAnswer, ...]], object]
     publish_hook_confirmation_answer: Callable[[str | None, str, HookConfirmationAnswer], object]
     question_inline_preferred: Callable[[], bool]
@@ -55,8 +55,8 @@ class UiGateway:
     async def build_approval_body(self, event: ApprovalRequest) -> object | None:
         return await self._view.build_approval_body(event)
 
-    def approval_body_bypass(self, body: object | None) -> ApprovalBypassDecision | None:
-        return self._view.approval_body_bypass(body)
+    def approval_body_no_preview(self, body: object | None) -> str:
+        return self._view.approval_body_no_preview(body)
 
     def show_approval_dialog(
         self,
@@ -120,6 +120,9 @@ class UiGateway:
 
     async def publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None:
         await self._callbacks.publish_auto_fulfill_blocked(event)
+
+    async def publish_no_preview(self, event: ApprovalRequest) -> None:
+        await self._callbacks.publish_no_preview(event)
 
     def show_question_dialog(
         self,

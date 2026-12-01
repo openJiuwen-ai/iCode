@@ -8,16 +8,22 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
-from textual.widgets import Static
+from textual.widgets import Checkbox, Static
 
 from chrys.app.tui.screens.dialogs.approval.dialog import ApprovalDialog
 from chrys.app.tui.screens.main import screen as screen_module
 from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
+from chrys.app.tui.screens.settings import SettingsDialog
+from chrys.app.tui.screens.settings.rows import SettingRow
 from chrys.app.tui.widgets.chrome.app_header import AppHeader
-from chrys.foundation.config.settings_store import PersistResult
+from chrys.foundation.config.process_env import freeze_process_env
+from chrys.foundation.config.settings import Settings
+from chrys.foundation.config.settings_store import PersistResult, load_settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest
+from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from tests.support.tui_app_harness import make_chrys_app
+from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, wait_for, with_wait_deadline
 
 if TYPE_CHECKING:
@@ -70,7 +76,9 @@ def test_write_and_reload_feedback_reach_only_an_existing_coordinator(monkeypatc
     assert confirmed == [result.written, result.written]
 
 
-def test_save_failures_toast_and_snap_the_panel_back() -> None:
+def test_save_failures_toast_and_snap_the_panel_back(monkeypatch) -> None:
+    app = SimpleNamespace(exiting=False)
+    monkeypatch.setattr(screen_module.MainScreen, "app", property(lambda _self: app))
     notifications: list[tuple[str, str]] = []
     screen = object.__new__(screen_module.MainScreen)
     screen.__dict__["_view_adapter"] = SimpleNamespace(
@@ -80,6 +88,9 @@ def test_save_failures_toast_and_snap_the_panel_back() -> None:
     )
     coordinator = _Coordinator()
     screen.__dict__["_settings_coordinator_instance"] = coordinator
+    screen._quitting = False
+    screen._settings_failures_reported = 0
+    monkeypatch.setattr(screen, "set_timer", lambda _seconds, _callback: None)
 
     screen._notify_settings_failure(RuntimeError("disk full"))
     screen._notify_settings_rejected(PersistResult(written={}, rejected={"ui.theme": object()}))  # type: ignore[dict-item]
@@ -195,6 +206,47 @@ async def test_unticking_the_auto_review_deferral_opens_the_next_judged_call_at_
         )
         assert sum(isinstance(screen, ApprovalDialog) for screen in app.screen_stack) == 1
         assert reviewing.render().plain.rstrip().endswith(" Reviewing")
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+@pytest.mark.parametrize("width,locale", [(60, "zh-Hans"), (100, "en")])
+async def test_git_write_checkbox_persists_live_and_reprojects_on_reopen(
+    tmp_path: Path, frozen_earlier_heap, width: int, locale: str
+) -> None:
+    freeze_process_env()
+    app = make_chrys_app(tmp_path, settings=Settings(locale=locale), agent_registry=AgentProfileRegistry())
+    key = "approval.allow_git_writes"
+    async with app.run_test(size=(width, 46)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        for desired in (False, True):
+            main._open_settings("safety")
+            await wait_for(
+                lambda: isinstance(app.screen, SettingsDialog) and app.screen.is_mounted,
+                pilot=pilot,
+                description="settings dialog mounted",
+            )
+            dialog = app.screen
+            await wait_for(
+                lambda dialog=dialog: any(row.spec.key == key for row in dialog.rows()),
+                pilot=pilot,
+                description="Git write row projected",
+            )
+            row = next(row for row in dialog.query(SettingRow) if row.spec.key == key)
+            checkbox = row.query_one(Checkbox)
+            assert checkbox.value is not desired
+            await click_when_settled(pilot, checkbox)
+            await wait_for(
+                lambda desired=desired: app.settings_handle.settings.approval_allow_git_writes is desired, pilot=pilot
+            )
+            assert app.screen is dialog
+            await main._settings_persistence().flush()
+            assert load_settings().settings.approval_allow_git_writes is desired
+            assert "approval_allow_git_writes" in app.settings_handle.confirmed_overrides()
+            dialog.reproject()
+            assert checkbox.value is desired
+            await pilot.press("escape")
+            await wait_for(lambda: app.screen is main, pilot=pilot, description="settings closed")
 
 
 async def test_human_approval_timeout_from_settings_rejects_and_closes_the_real_dialog(tmp_path: Path) -> None:

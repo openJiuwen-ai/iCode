@@ -234,6 +234,7 @@ class AgentLoader:
         self._agent_registry = agent_registry
         self._model_registry = model_registry
         self._settings_handle = settings_handle
+        self._allow_git_writes = lambda: settings_handle.settings.approval_allow_git_writes
         self._session = session
         self._current = current
         self._permits = permits
@@ -352,6 +353,7 @@ class AgentLoader:
             turn_context=self._turn_context,
             mcp_cache=self._mcp_cache,
             allow_user_interaction=self._allow_user_interaction,
+            allow_git_writes=self._allow_git_writes,
             checkpoints=self._checkpoints,
             usage_publisher=self._usage_publisher,
             fire_pre_compact=self._hooks.fire_pre_compact,

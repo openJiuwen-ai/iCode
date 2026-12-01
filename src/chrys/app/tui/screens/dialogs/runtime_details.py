@@ -10,13 +10,14 @@ from typing import TYPE_CHECKING, ClassVar
 from rich.cells import cell_len
 from rich.text import Text
 from textual.containers import ScrollableContainer, VerticalGroup
-from textual.widgets import Static, TabbedContent, TabPane
+from textual.widgets import Static, TabPane
 
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.util.formatting import format_compact_count
 from chrys.app.tui.util.removal import remove_children_shielded
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeModelDetails
 from chrys.foundation.i18n import MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_block, sanitize_legacy_scalar
@@ -222,7 +223,7 @@ class RuntimeDetailsDialog(BaseDialog[None]):
         localizer = widget_localizer(self)
         with VerticalGroup(id="runtime-details-container") as container:
             container.border_title = Text(render_str(localizer, _RUNTIME_DETAILS.bind()))
-            with TabbedContent(id="runtime-details-tabs", initial=self._initial_tab or ""):
+            with OverflowTabbedContent(id="runtime-details-tabs", initial=self._initial_tab or ""):
                 with (
                     TabPane(render_str(localizer, _MODEL.bind()), id="runtime-model"),
                     ScrollableContainer(classes="runtime-detail-scroll"),

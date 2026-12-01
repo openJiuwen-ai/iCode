@@ -140,6 +140,7 @@ class _Harness:
                 switch_locale=self.locales.append,
                 apply_trajectory_verify_commands=self.verify_commands.append,
                 apply_approval_defer_while_judging=self.defer_while_judging.append,
+                apply_approval_allow_git_writes=lambda value: self.handle.override(approval_allow_git_writes=value),
                 list_themes=lambda: ["textual-dark", "chrys", "chrys-legacy"],
                 save_notifications=self.saved_notifications.append,
                 notification_service=lambda: self.notification_service,

@@ -344,6 +344,8 @@ class ApprovalResponse(Event):
     reason: str = ""
     modified_args: dict[str, Any] | None = None
     remember_choice: ReuseChoice = ""
+    no_preview: bool = False
+    """Nobody was asked: the frontend could not work out what the write would change (``ApprovalRequest.may_fail_unasked``)."""
 
 
 @dataclass
@@ -988,6 +990,11 @@ class ApprovalRequest(Event):
     hold the request out of sight until then and ask the user only when the
     verdict flags it (the ACP server always does; the TUI does by default), or
     show it at once with an "Evaluating" spinner.
+    """
+    may_fail_unasked: bool = False
+    """A frontend that cannot work out what the write would change may answer ``no_preview`` instead of asking.
+
+    Only where the agent may read that file without asking: the call's error tells what is in it.
     """
 
 

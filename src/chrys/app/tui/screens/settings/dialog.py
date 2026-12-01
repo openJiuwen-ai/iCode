@@ -26,6 +26,7 @@ from chrys.app.tui.screens.settings.layout import (
 from chrys.app.tui.screens.settings.panes.notifications import NotificationsPane
 from chrys.app.tui.screens.settings.panes.sessions import SessionRootRow
 from chrys.app.tui.screens.settings.rows import SettingRow, row_class_for
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.spec import specs_by_key
 from chrys.foundation.i18n import msg
@@ -103,7 +104,7 @@ class SettingsDialog(BaseDialog[None]):
         localizer = widget_localizer(self)
         with VerticalGroup(id="settings-container") as container:
             container.border_title = Text(render_str(localizer, _TITLE.bind()))
-            with TabbedContent(id="settings-tabs", initial=pane_id(self._initial_tab)):
+            with OverflowTabbedContent(id="settings-tabs", initial=pane_id(self._initial_tab)):
                 for tab in TABS:
                     with (
                         TabPane(render_str(localizer, tab.title.bind()), id=pane_id(tab.id)),
@@ -220,6 +221,8 @@ class SettingsDialog(BaseDialog[None]):
 
     def reproject(self) -> None:
         """Re-read every value/badge from the ports; controls are not rebuilt."""
+        if not self._is_open():
+            return  # A save can finish while the app is taking this dialog down.
         for row in self.rows():
             row.project()
         for pane in self._notification_panes():

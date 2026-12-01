@@ -358,7 +358,7 @@ A tool call is processed as follows:
 2. iCode adjusts the result using safety rules:
 
    * Shell commands and file reads or writes that access sensitive targets are changed to require approval.
-   * Operations such as known-safe read-only shell commands and writes to non-sensitive files in the working directory's Git repository can run directly.
+   * Operations such as known-safe read-only shell commands and writes to non-sensitive files inside a Git repository in the session's folders can run directly; disable **Allow file edits in Git repositories** in Settings to apply the current approval mode to those writes.
 3. If the call still requires approval, the current session's approval mode determines how to handle it: user confirmation, a decision by the approval judge model, or bypass approval. For details, see [Configure approval modes](../guides/configuration/approval.md).
 
 ### Override rules
