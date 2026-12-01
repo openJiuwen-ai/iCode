@@ -83,6 +83,36 @@ On Windows, include the slash after a drive letter in both Working Directory and
 
 Working Directory can use `{{ENV_VAR}}` to reference environment variables set before starting iCode, for example `{{MCP_HOME}}/weather`. A missing or empty variable fails that server's connection. `{{!command}}` and shell syntaxes such as `$HOME` or `%APPDATA%` are not supported; use `~/` for your home folder.
 
+## Import from other apps
+
+1. Open `/agents mcp`, choose an agent, and click **Import from Other Apps**.
+2. Expand a server card to review its settings and look for **⚠** notes in **Description**. A server marked **Can't import** explains why in **Notes**. Select the servers to import, click **Import**, and confirm. The new cards open at the top of the list as drafts with **Enabled** unchecked.
+3. Review each draft and its source file in **Description**. Click **Test** to check the connection, check **Enabled** for any server the agent should use, then click **Save**. Drafts are not kept until you save: closing the window discards them.
+
+Import copies basic user-level connection settings such as commands, URLs, working directories, environment variables, and headers. Project-level configurations, source permissions and approvals, OAuth settings, timeouts, and tool filters are skipped. **Tool Name Prefix** starts blank.
+
+Before clicking **Test**, check the server's **Working Directory** if one was imported. Relative paths start at the current session directory. A blank field uses the session directory.
+
+Follow the notes in **Description** to fix unsupported references. Use `{{VAR}}` in fields that accept environment variables, and make sure any referenced variable is set and non-empty in iCode's environment. Enter an actual HTTP or HTTPS address before saving or testing if the imported URL uses a variable.
+
+A server that can't be selected shows why next to its name:
+
+- **Already added**: the agent already has this server with the same settings.
+- **Name in use**: the agent already has a server with this name but different settings.
+- **Connection in use**: the agent already has another server using the same command and arguments or URL (with the same **Tool Name Prefix**).
+- **Duplicate**: a server you already selected, possibly from another app, has the same name or the same connection. Only one of them can be imported.
+
+Hover over **Connection in use** or **Duplicate** to see which server it conflicts with. To keep both servers of a connection conflict, import one, set its **Tool Name Prefix** and click **Save**, then open the import window again for the other.
+
+| App | User configuration file | Notes |
+| --- | --- | --- |
+| Antigravity | `~/.gemini/config/mcp_config.json` | Workspace and plugin configurations are skipped. Change `${VAR}` references to `{{VAR}}` if you want iCode to expand environment variables. |
+| ChatGPT (Codex) | `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) | Project `.codex/config.toml` files are skipped. |
+| Claude Code | `~/.claude/.config.json` (if non-empty) or `~/.claude.json`; with `$CLAUDE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR/.config.json` (if non-empty) or `$CLAUDE_CONFIG_DIR/.claude.json` | Reads user-scope servers (`claude mcp add -s user`); local and project scopes are skipped. |
+| OpenCode | `~/.config/opencode/` or `$XDG_CONFIG_HOME/opencode/` (`config.json`, `opencode.json`, `opencode.jsonc`), followed by `$OPENCODE_CONFIG` if set, then `$OPENCODE_CONFIG_DIR` (`opencode.json`, `opencode.jsonc`) if set | When multiple files define the same server name, the later file takes precedence. |
+| Pi | `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`) | Pi's `!command` values are kept with a warning. Replace them with `{{!command}}`, an environment variable, or a fixed value. |
+| ZCode | `~/.zcode/cli/config.json` (`mcp.servers`) | Workspace `.zcode` configurations and `~/.agents/mcp.json` are skipped. Change `${VAR}` references to `{{VAR}}` if you want iCode to expand environment variables. |
+
 ## Configure instructions, tools, and request options
 
 The following settings apply to both HTTP and STDIO servers.
@@ -121,7 +151,7 @@ With Claude Opus 5.5, Fable 5.1 and Sonnet 5.5, on-demand loading has a cost. Th
 2. **Test the server connection**: Click "Test" at the bottom right of the server configuration card. iCode attempts to connect and displays the server's identity, advertised capabilities, and usage instructions in a connection report, along with the tools and prompt templates available under the current configuration.
 3. **Save the configuration**: Click "Save". If you are editing the agent used by the current session, the saved MCP configuration applies to subsequent requests.
 
-For STDIO servers, a successful report shows "Working directory" below the connection command: the start folder the test passed to the server process. With a blank "Working Directory" field, this is the current session's working directory. Environment variables and `~` are already expanded and relative paths are joined to the session's working directory, so the path can be compared directly with the intended folder; symbolic links are not resolved, and `..` may remain. HTTP reports show no working directory.
+For STDIO servers, a successful report shows **Working directory** below the connection command—the expanded folder path passed to the server process (or the current session's working directory if **Working Directory** is blank), so you can verify it matches the intended folder.
 
 If the test fails:
 

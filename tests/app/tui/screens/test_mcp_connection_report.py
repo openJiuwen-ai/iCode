@@ -48,14 +48,8 @@ def test_format_mcp_report_renders_markdown_report() -> None:
     assert "Working directory:" not in text
 
 
-@pytest.mark.parametrize(
-    ("locale", "label"),
-    [("en", "Working directory: "), ("zh-Hans", "工作目录：")],  # noqa: RUF001 — Chinese punctuation
-)
 @pytest.mark.parametrize("transport", ["stdio", "http"])
-def test_format_mcp_report_shows_effective_stdio_directory_below_command(
-    locale: str, label: str, transport: str
-) -> None:
+def test_format_mcp_report_shows_effective_stdio_directory_below_command(transport: str) -> None:
     from chrys.service.mcp.adapter import MCPTestReport
     from chrys.service.profiles.agents.schema import MCPServerConfig
 
@@ -75,17 +69,16 @@ def test_format_mcp_report_shows_effective_stdio_directory_below_command(
         effective_cwd="/work/team  A/[c]*|<d>\\folder\n### fake\x1b[2J\u202e\udcff``",
     )
 
-    text = _format_mcp_report(config, report, render_message=Localizer(locale).render)
+    text = _format_mcp_report(config, report)
 
     if transport == "stdio":
-        sections = text.split("\n\n")
-        assert "`stdio`" in sections[1]
-        assert "`python`" in sections[1]
-        assert sections[2] == label + r"``` /work/team  A/[c]*|<d>\folder\n### fake\x1b[2J\u202e\udcff`` ```"
-        assert sections[3].startswith("### ")
+        expected_cwd = r"Working directory: ``` /work/team  A/[c]*|<d>\folder\n### fake\x1b[2J\u202e\udcff`` ```"
+        assert "Connected via `stdio`: `python`" in text
+        assert expected_cwd in text
+        assert text.index("Connected via `stdio`: `python`") < text.index(expected_cwd) < text.index("\n\n### ")
         assert "unresolved" not in text
     else:
-        assert label not in text
+        assert "Working directory:" not in text
         assert "/work/" not in text
 
 

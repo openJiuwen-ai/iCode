@@ -37,6 +37,7 @@ from chrys.app.tui.screens.agents.panels.markdown_report import (
     md_table,
 )
 from chrys.app.tui.screens.agents.validation_messages import (
+    AGENT_SETTINGS_TITLE,
     CONTEXT_ERROR,
     DUPLICATE_KEY_ROW,
     FIELD_REQUIRED,
@@ -107,6 +108,15 @@ _MCP_SERVER_SUBJECT = msg("tui.mcp.connection_test.subject", fallback="MCP Serve
 _WAIT_BEFORE_ADDING = msg(
     "tui.mcp.wait_before_adding",
     fallback="Wait for MCP connection tests to finish before adding servers.",
+)
+_WAIT_BEFORE_IMPORTING = msg(
+    "tui.mcp.wait_before_importing",
+    fallback="Wait for MCP connection tests to finish before importing servers.",
+)
+_IMPORTED = msg(
+    "tui.mcp.imported",
+    fallback="Imported 1 MCP server (disabled and unsaved)",
+    plural_fallback="Imported {count} MCP servers (disabled and unsaved)",
 )
 _WAIT_BEFORE_REMOVING = msg(
     "tui.mcp.wait_before_removing",
@@ -238,6 +248,7 @@ _WORKING_DIRECTORY_PLACEHOLDER = msg(
 _HTTP_OPTIONS = msg("tui.mcp.http_options", fallback="HTTP Options")
 _STDIO_OPTIONS = msg("tui.mcp.stdio_options", fallback="STDIO Options")
 _ADD = msg("tui.mcp.add", fallback="+ Add")
+_IMPORT = msg("tui.mcp.import", fallback="Import from Other Apps")
 _SERVERS = msg("tui.mcp.servers", fallback="MCP Servers")
 _SERVERS_DESCRIPTION = msg(
     "tui.mcp.servers_description",
@@ -336,6 +347,7 @@ _PROGRESSIVE_ENABLED = msg(
 if TYPE_CHECKING:
     from textual.app import ComposeResult
 
+    from chrys.app.tui.screens.agents.import_mcp_dialog import _ImportSessionLoader
     from chrys.service.mcp.adapter import MCPTestReport
     from chrys.service.profiles.agents.schema import MCPServerConfig
 
@@ -815,14 +827,21 @@ class MCPConnectionCard(CollapsibleConfigCard):
         return parsed
 
     def compose(self) -> ComposeResult:
-        cfg = self._config
-        localizer = widget_localizer(self)
+        yield from self.compose_title_row()
+        yield from self.compose_fields()
+
+    def compose_title_row(self) -> ComposeResult:
+        """The header row: all a folded card shows."""
         yield from self.compose_header(
-            self._header_title(cfg.name),
+            self._header_title(self._config.name),
             row_class="mcp-header-row",
             title_class="mcp-title",
         )
 
+    def compose_fields(self) -> ComposeResult:
+        """The foldable body with every field of the server."""
+        cfg = self._config
+        localizer = widget_localizer(self)
         with self.card_body():
             with Vertical(classes="mcp-field"):
                 yield Label(render_str(localizer, _TRANSPORT.bind()), classes="mcp-label")
@@ -1744,10 +1763,16 @@ class MCPConfigPanel(VerticalScroll):
         height: auto;
         margin: 0 1 0 0;
     }
-    MCPConfigPanel #mcp-add-btn {
+    MCPConfigPanel #mcp-add-btn, MCPConfigPanel #mcp-import-btn {
         min-width: 10;
         height: 1;
         margin: 0;
+    }
+    MCPConfigPanel #mcp-import-btn {
+        margin: 0 0 0 2;
+    }
+    MCPConfigPanel .mcp-header-actions {
+        height: auto;
     }
     MCPConfigPanel .mcp-header-bar {
         height: auto;
@@ -1779,9 +1804,11 @@ class MCPConfigPanel(VerticalScroll):
             for index, server in enumerate(servers)
         ]
         self._read_only = read_only
+        self._workspace_cwd = workspace_cwd or None
         self._additional_reserved_tool_names = additional_reserved_tool_names
         self._reuse_choices = reuse_choices
         self._testing: set[int] = set()
+        self._opening_import_loader: _ImportSessionLoader | None = None
         self._adapter = MCPAdapter(
             stdio_cwd=workspace_cwd or None,
             reserved_tool_names=self._current_reserved_tool_names(),
@@ -1807,10 +1834,14 @@ class MCPConfigPanel(VerticalScroll):
         with Vertical(classes="mcp-header-bar"), Vertical(classes="mcp-field"):
             yield Label(render_str(localizer, _SERVERS.bind()), classes="mcp-section-title")
             yield Label(render_str(localizer, _SERVERS_DESCRIPTION.bind()), classes="mcp-section-desc")
-            add_button = ConfigAddButton(render_str(localizer, _ADD.bind()), id="mcp-add-btn")
-            add_button.disabled = self._read_only
-            add_button.display = not self._read_only
-            yield add_button
+            with Horizontal(classes="mcp-header-actions"):
+                for button in (
+                    ConfigAddButton(render_str(localizer, _ADD.bind()), id="mcp-add-btn"),
+                    ConfigAddButton(render_str(localizer, _IMPORT.bind()), id="mcp-import-btn"),
+                ):
+                    button.disabled = self._read_only
+                    button.display = not self._read_only
+                    yield button
         yield Vertical(id="mcp-cards")
 
     async def on_mount(self) -> None:
@@ -1892,6 +1923,82 @@ class MCPConfigPanel(VerticalScroll):
         await self._rebuild_cards()
         self.scroll_home(animate=False)
         self.post_message(CardListChanged())
+
+    @on(Button.Pressed, "#mcp-import-btn")
+    def _on_import(self, _event: Button.Pressed) -> None:
+        if self._read_only or self._refuse_while_testing(_WAIT_BEFORE_IMPORTING):
+            return
+        if self._opening_import_loader is not None or self.screen is not self.app.screen:
+            return
+        from chrys.app.tui.screens.agents.import_mcp_dialog import start_import_loader
+
+        loader = self._opening_import_loader = start_import_loader(self._workspace_cwd)
+        self._open_import(loader)
+
+    @work(group="mcp-import-open", exclusive=True, exit_on_error=False)
+    async def _open_import(self, loader: _ImportSessionLoader) -> None:
+        from chrys.app.tui.screens.agents.import_mcp_dialog import OPEN_GRACE_SECONDS, ImportMcpServersDialog
+
+        try:
+            await asyncio.wait({loader.initial_task}, timeout=OPEN_GRACE_SECONDS)
+            if not self.is_attached or self._pruning or self._closing or self._testing or self._read_only:
+                return
+            if not composed_live(self.screen) or self.screen is not self.app.screen:
+                return
+            existing = [row.config for row in self._snapshot_rows(preserve_blank_names=True)]
+            dialog = ImportMcpServersDialog(
+                workspace_cwd=self._workspace_cwd,
+                existing=existing,
+                locale_controller=widget_locale_controller(self),
+                loader=loader,
+            )
+            self.app.push_screen(dialog, callback=self._import_selected)
+            self._opening_import_loader = None
+        except Exception:
+            logger.exception("Opening MCP import dialog failed")
+        finally:
+            self._close_pending_import()
+
+    def _close_pending_import(self) -> None:
+        if self._opening_import_loader is not None:
+            self._opening_import_loader.close()
+            self._opening_import_loader = None
+
+    def on_unmount(self) -> None:
+        self._close_pending_import()
+
+    async def _import_selected(self, configs: list[MCPServerConfig] | None) -> None:
+        if not configs or self._read_only:
+            return
+        if not self.is_attached or self._pruning or self._closing:
+            return
+        if not composed_live(self.screen) or self.screen is not self.app.screen:
+            return
+        if self._refuse_while_testing(_WAIT_BEFORE_IMPORTING):
+            return
+        rows = self._snapshot_rows(preserve_blank_names=True)
+        current = [row.config for row in rows]
+        added: list[MCPServerConfig] = []
+        for config in configs:
+            if mcp_choice_conflict(config, current) is not None:
+                continue
+            copy = deepcopy(config)
+            added.append(copy)
+            current.append(copy)
+        if not added:
+            return
+        self._rows = rows
+        self._rows[0:0] = [_MCPServerRow(config, collapsed=False) for config in added]
+        await self._rebuild_cards()
+        self.scroll_home(animate=False)
+        self.post_message(CardListChanged())
+        # Closing the window discards unsaved servers, imported ones included.
+        localizer = widget_localizer(self)
+        self.notify(
+            render_str(localizer, _IMPORTED.bind(count=len(added))),
+            title=render_str(localizer, AGENT_SETTINGS_TITLE.bind()),
+            markup=False,
+        )
 
     def _refuse_while_testing(self, reason: MessageDef) -> bool:
         """Tell the user why the card list can't change yet; tests hold card indexes until they finish."""

@@ -304,6 +304,22 @@ def test_create_http_tool_carries_bypass_proxy() -> None:
             {"name": "s", "transport": "stdio", "command": "   "}, "requires 'command'", id="stdio-blank-command"
         ),
         pytest.param({"name": "h", "transport": "http"}, "requires 'url'", id="http-without-url"),
+        pytest.param({"name": "h", "transport": "http", "url": "   "}, "requires 'url'", id="http-blank-url"),
+        pytest.param(
+            {"name": "h", "transport": "http", "url": "ftp://example.test/mcp"},
+            "http:// or https://",
+            id="http-invalid-scheme",
+        ),
+        pytest.param(
+            {"name": "h", "transport": "http", "url": "https://"},
+            "must include a host",
+            id="http-missing-host",
+        ),
+        pytest.param(
+            {"name": "h", "transport": "http", "url": "https://example.test:99999/mcp"},
+            "between 1 and 65535",
+            id="http-invalid-port",
+        ),
         pytest.param({"name": "", "transport": "stdio", "command": "python"}, "non-empty 'name'", id="without-name"),
     ],
 )

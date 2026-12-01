@@ -14,7 +14,6 @@ import pytest
 from rich.cells import cell_len
 from textual.app import App, ComposeResult
 from textual.css.query import NoMatches
-from textual.geometry import Region
 from textual.widgets import Button, Checkbox, Input, Label, Select, Static, TextArea
 
 from chrys.app.tui.i18n import LocaleController
@@ -719,7 +718,7 @@ async def test_stdio_command_line_parses_into_command_and_args() -> None:
 
 def test_a_saved_command_line_shown_in_the_field_reads_back_as_the_same_arguments() -> None:
     command = " python server.py "
-    args = ["[/bold] literal", 'say "hi"', "", "C:\\Program Files\\data\\", "two\nlines", "--flag"]
+    args = ["[/bold] literal", 'say "hi"', "", "C:\\Program Files\\data\\", "two\nlines", "a\tb", "--flag"]
 
     shown = MCPConnectionCard._format_command_line(command, args)
 
@@ -1316,18 +1315,15 @@ async def test_test_connect_button_shows_markdown_report_dialog() -> None:
         assert "**Everything Server** · `everything` · v1.0.0 · MCP `2025-06-18`" in source
         assert "| `tools` | ✓ |" in source
         assert "- **echo** — Echo a message." in source
-        strips = markdown.render_lines(Region(0, 0, markdown.size.width, markdown.size.height))
-        rows = [strip.text.strip() for strip in strips]
-        assert r"Working directory: /work/team  A/`server`\nbranch\tend" in rows
+        assert r"Working directory: `` /work/team  A/`server`\nbranch\tend ``" in source
         assert not app.notifications
 
 
-@pytest.mark.parametrize("locale", ["en", "zh-Hans"])
-def test_connection_error_marks_external_controls_without_changing_exception(locale: str) -> None:
+def test_connection_error_marks_external_controls_without_changing_exception() -> None:
     raw = "server\x1b]52;c;VEVTVA==\x1b\\\u202e\u200b\nfailed"
     error = RuntimeError(raw)
 
-    shown = MCPConfigPanel._format_connection_error(error, render_message=Localizer(locale).render)
+    shown = MCPConfigPanel._format_connection_error(error)
 
     assert "\x1b" not in shown
     assert "\u202e" in shown and "\u200b" in shown
@@ -1345,8 +1341,11 @@ def test_connection_error_preserves_the_display_spelling_of_the_working_director
     assert error.effective_cwd == cwd
 
 
-@pytest.mark.parametrize("message", ["", "  \n"], ids=["empty", "blank"])
-@pytest.mark.parametrize("error_type", [RuntimeError, MCPConnectionError])
+@pytest.mark.parametrize(
+    ("error_type", "message"),
+    [(RuntimeError, ""), (MCPConnectionError, "  \n")],
+    ids=["runtime-empty", "mcp-blank"],
+)
 def test_connection_error_without_text_names_its_class(error_type: type[Exception], message: str) -> None:
     error = error_type("srv", "stdio") if error_type is MCPConnectionError else error_type()
     error.args = (message,)

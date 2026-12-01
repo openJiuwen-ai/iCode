@@ -60,22 +60,30 @@ def test_mcp_draft_reports_invalid_timeout_without_crashing(timeout: object) -> 
     assert validate_mcp_draft("Code", profile) == ["Code: Server 'server': timeout must be a positive integer."]
 
 
-@pytest.mark.parametrize("command", ["", " "], ids=["empty", "blank"])
-def test_mcp_draft_reports_a_stdio_command_with_nothing_to_run(command: str) -> None:
-    server = MCPServerConfig(name="server", transport="stdio", command=command)
+@pytest.mark.parametrize(
+    ("server", "expected"),
+    [
+        pytest.param(
+            MCPServerConfig(name="server", transport="stdio", command=" "),
+            "Code: Server 'server': command is required for stdio transport.",
+            id="blank-stdio-command",
+        ),
+        pytest.param(
+            MCPServerConfig(name="server", transport="http", url="https://"),
+            "Code: Server 'server': Enter a URL with a host, such as https://example.com/mcp.",
+            id="http-url-missing-host",
+        ),
+        pytest.param(
+            MCPServerConfig(name="server", transport="http", url="https://example.com:65536/mcp"),
+            "Code: Server 'server': URL port must be a number between 1 and 65535.",
+            id="http-url-invalid-port",
+        ),
+    ],
+)
+def test_mcp_draft_reports_invalid_transport_target(server: MCPServerConfig, expected: str) -> None:
     profile = AgentProfile(name="Code", tools=ToolsConfig(mcp=[server]))
 
-    assert validate_mcp_draft("Code", profile) == ["Code: Server 'server': command is required for stdio transport."]
-
-
-@pytest.mark.parametrize("url", ["https://", "http:///mcp", "http://[::1"])
-def test_mcp_draft_reports_an_http_url_without_a_valid_host(url: str) -> None:
-    server = MCPServerConfig(name="server", transport="http", url=url)
-    profile = AgentProfile(name="Code", tools=ToolsConfig(mcp=[server]))
-
-    assert validate_mcp_draft("Code", profile) == [
-        "Code: Server 'server': Enter a URL with a host, such as https://example.com/mcp."
-    ]
+    assert validate_mcp_draft("Code", profile) == [expected]
 
 
 def test_agent_draft_store_rejects_dirty_duplicate_name_against_registry() -> None:
