@@ -9,16 +9,19 @@ from typing import Any
 
 import pytest
 from rich.text import Text
-from textual.widgets import Static
+from textual.widgets import Button, Static
 
 from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPanel
 from chrys.foundation.events.types import (
     InvocationContentDelta,
     InvocationContentFinished,
     InvocationSideQuestionEnded,
+    InvocationSideQuestionFailed,
+    InvocationSideQuestionStarted,
     SideQuestionCancelled,
     SideQuestionHistoryRequested,
     SideQuestionRequested,
+    SideQuestionsReset,
 )
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.side_questions import SideQuestionEntry
@@ -562,3 +565,541 @@ async def test_a_new_thread_lands_on_its_own_page_and_a_late_save_keeps_the_page
         await controller.on_finished(_finished("s1", "again"))
         await _settle(app, pilot)
         assert str(panel.query_one("#btw-position", Static).content) == "3/3"
+
+
+def _side_origin(session_id: str, request_id: str, *, thread_id: str = "") -> InvocationOrigin:
+    parent = (
+        InvocationOrigin(kind="side_question", session_id=session_id, invocation_id=thread_id, parent=None)
+        if thread_id
+        else None
+    )
+    return InvocationOrigin(kind="side_question", session_id=session_id, invocation_id=request_id, parent=parent)
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason", "expected"), [("blocked", "no secrets", "no secrets"), ("answer", "", "could not finish")]
+)
+async def test_queued_follow_up_promoted_by_started_shows_failure_and_clears_busy(
+    tmp_path: Any, kind: Any, reason: str, expected: str
+) -> None:
+    """T1.3: a dequeued follow-up promoted via Started surfaces its failure and unlocks future asks."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        panel.begin("r1", "First?", thread_id="t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Queued?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        await controller.on_started(InvocationSideQuestionStarted(origin=_side_origin("s1", "r2", thread_id="t-1")))
+        await _settle(app, pilot)
+        assert panel.request_id == "r2"
+        assert panel.running
+        assert controller._pending_id == ""
+        assert not _queued_note(panel).display
+        assert _shown_questions(panel) == ["First?", "Queued?"]
+
+        await controller.on_failed(
+            InvocationSideQuestionFailed(origin=_side_origin("s1", "r2", thread_id="t-1"), kind=kind, reason=reason)
+        )
+        await _settle(app, pilot)
+        error = panel.query_one("#btw-error", Static)
+        assert error.display
+        assert expected in str(error.content)
+        assert not panel.running
+        assert not controller.busy
+
+        controller.submit_follow_up("t-1", "Retry follow-up?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason", "expected"), [("blocked", "hook refused", "hook refused"), ("answer", "", "could not finish")]
+)
+async def test_pending_follow_up_failed_without_started_or_delta_clears_queue(
+    tmp_path: Any, kind: Any, reason: str, expected: str
+) -> None:
+    """T1.4: even without Started or Delta, a Failed event for the pending id clears queue state and shows reason."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer.", "t-1")
+        await panel.show_thread("r1", (first,), "t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Queued?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        await controller.on_failed(
+            InvocationSideQuestionFailed(origin=_side_origin("s1", "r2", thread_id="t-1"), kind=kind, reason=reason)
+        )
+        await _settle(app, pilot)
+        error = panel.query_one("#btw-error", Static)
+        assert error.display
+        assert expected in str(error.content)
+        assert _shown_questions(panel) == ["First?", "Queued?"]
+        assert controller._pending_id == ""
+        assert not _queued_note(panel).display
+        assert not controller.busy
+
+        controller.submit_follow_up("t-1", "Another follow-up?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+
+
+async def test_pending_follow_up_ended_before_start_clears_queue_and_returns_draft(tmp_path: Any) -> None:
+    """T1.5: an Ended event for an unstarted pending round clears the queue and restores its text to draft."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer.", "t-1")
+        await panel.show_thread("r1", (first,), "t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Dropped by gate?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        await controller.on_ended(InvocationSideQuestionEnded(origin=_side_origin("s1", "r2", thread_id="t-1")))
+        await _settle(app, pilot)
+        assert controller._pending_id == ""
+        assert not _queued_note(panel).display
+        assert not controller.busy
+        assert _composer(panel).text == "Dropped by gate?"
+
+
+async def test_pending_follow_up_finished_with_failed_status_clears_queue(tmp_path: Any) -> None:
+    """T1.6: a non-completed Finished event for the pending id promotes, fails, and clears busy."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer.", "t-1")
+        await panel.show_thread("r1", (first,), "t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Queued?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        await controller.on_finished(
+            InvocationContentFinished(
+                origin=_side_origin("s1", "r2", thread_id="t-1"),
+                agent_name="",
+                segment_id="s1",
+                channel="answer",
+                status="failed",
+            )
+        )
+        await _settle(app, pilot)
+        assert controller._pending_id == ""
+        assert not _queued_note(panel).display
+        assert not controller.busy
+        assert panel.query_one("#btw-error", Static).display
+
+
+async def test_close_question_cancels_pending_before_active_and_preserves_draft(tmp_path: Any) -> None:
+    """T2.3: closing a card with a queued follow-up cancels pending before active and saves its draft."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        panel.begin("r1", "First?", thread_id="t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Queued text?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        assert controller.close_question() is True
+        await wait_for(
+            lambda: len([e for e in bus.published if isinstance(e, SideQuestionCancelled)]) == 2,
+            pilot=pilot,
+        )
+        cancelled_ids = [e.request_id for e in bus.published if isinstance(e, SideQuestionCancelled)]
+        assert cancelled_ids == ["r2", "r1"]
+        assert controller._pending_id == ""
+        assert not controller.busy
+        assert panel._drafts.get("t-1") == "Queued text?"
+
+
+async def test_escape_from_main_bar_interrupts_dequeued_round_after_started(tmp_path: Any) -> None:
+    """T2.4: once Started promotes a dequeued round, main-bar Esc interrupts it before closing."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer.", "t-1")
+        await panel.show_thread("r1", (first,), "t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Second?"
+        panel.set_composer_queued(True)
+        await controller.on_started(InvocationSideQuestionStarted(origin=_side_origin("s1", "r2", thread_id="t-1")))
+        await _settle(app, pilot)
+
+        assert controller.handle_escape(composer_focused=False) is True
+        await wait_for(lambda: any(isinstance(e, SideQuestionCancelled) for e in bus.published), pilot=pilot)
+        assert [e.request_id for e in bus.published if isinstance(e, SideQuestionCancelled)] == ["r2"]
+        assert panel.display and not panel.running
+        assert _shown_questions(panel) == ["First?", "Second?"]
+
+        assert controller.handle_escape(composer_focused=False) is True
+        await _settle(app, pilot)
+        assert not panel.display
+        assert not controller.busy
+
+
+async def test_close_and_main_bar_escape_cancel_pending_even_before_started(tmp_path: Any) -> None:
+    """T2.5: if R1 finished and Started(R2) has not landed yet, main-bar Esc still cancels R2 and clears busy."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer.", "t-1")
+        await panel.show_thread("r1", (first,), "t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Queued?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        assert controller.handle_escape(composer_focused=False) is True
+        await wait_for(
+            lambda: len([e for e in bus.published if isinstance(e, SideQuestionCancelled)]) == 2,
+            pilot=pilot,
+        )
+        assert [e.request_id for e in bus.published if isinstance(e, SideQuestionCancelled)] == ["r2", "r1"]
+        assert not panel.display
+        assert not controller.busy
+
+
+async def test_interrupt_running_cancels_pending_strictly_before_active(tmp_path: Any) -> None:
+    """T2.6: interrupting a running round with a queued follow-up cancels pending before active."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        panel.begin("r1", "Running?", thread_id="t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Queued?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        assert controller.interrupt_running() is True
+        await wait_for(
+            lambda: len([e for e in bus.published if isinstance(e, SideQuestionCancelled)]) == 2,
+            pilot=pilot,
+        )
+        assert [e.request_id for e in bus.published if isinstance(e, SideQuestionCancelled)] == ["r2", "r1"]
+        assert controller._pending_id == ""
+        assert _composer(panel).text == "Queued?"
+
+
+async def test_pending_only_busy_blocks_open_history_navigate_and_takeover(tmp_path: Any) -> None:
+    """T2.7: a pending follow-up blocks history reads, navigation, and session takeover even while not running."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus(entries=_entries("t-1", "t-2"))
+        _swap_bus(controller, bus)
+
+        controller._entries = bus.entries
+        controller._rebuild_threads()
+        controller._index = 0
+        await controller._show_current("r1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Queued?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        assert not panel.running
+        assert controller.busy
+        assert not app.screen.idle_for_takeover()
+
+        await controller.navigate(1)
+        assert controller._index == 0
+        assert panel.thread_id == "t-1"
+
+        controller.open_history("s1")
+        await _settle(app, pilot)
+        assert not any(isinstance(e, SideQuestionHistoryRequested) for e in bus.published)
+
+
+async def test_draft_survives_card_close_and_reopen_including_edits(tmp_path: Any) -> None:
+    """T4.1: a draft typed in a thread survives closing and reopening the card, including later edits."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer.", "t-1")
+        await panel.show_thread("open-1", (first,), "t-1")
+        await _settle(app, pilot)
+
+        _composer(panel).load_text("initial draft")
+        panel.close_question()
+        await _settle(app, pilot)
+        assert panel._drafts.get("t-1") == "initial draft"
+
+        await panel.show_thread("open-2", (first,), "t-1")
+        await _settle(app, pilot)
+        assert _composer(panel).text == "initial draft"
+
+        _composer(panel).load_text("edited draft")
+        panel.close_question()
+        await _settle(app, pilot)
+
+        other = SideQuestionEntry("2026-11-10T11:00:00+00:00", "Other?", "Answer 2.", "t-2")
+        await panel.show_thread("open-other", (other,), "t-2")
+        await _settle(app, pilot)
+        assert _composer(panel).text == ""
+
+        await panel.show_thread("open-3", (first,), "t-1")
+        await _settle(app, pilot)
+        assert _composer(panel).text == "edited draft"
+
+
+@pytest.mark.parametrize("queue_follow_ups", [False, True])
+async def test_submitted_draft_does_not_reappear_after_thread_switch_or_reopen(
+    tmp_path: Any, queue_follow_ups: bool
+) -> None:
+    """T4.2: once a cached draft is sent (immediately or queued), switching threads or reopening never resurrects it."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus(queue_follow_ups=queue_follow_ups)
+        _swap_bus(controller, bus)
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer 1.", "t-1")
+        second = SideQuestionEntry("2026-11-10T11:00:00+00:00", "Second?", "Answer 2.", "t-2")
+        await panel.show_thread("open-1", (first,), "t-1")
+        await _settle(app, pilot)
+        _composer(panel).load_text("cached draft")
+        # Switch away and back so _drafts["t-1"] is populated.
+        await panel.show_thread("open-2", (second,), "t-2")
+        await panel.show_thread("open-3", (first,), "t-1")
+        await _settle(app, pilot)
+        assert panel._drafts.get("t-1") == "cached draft"
+
+        if queue_follow_ups:
+            panel.begin("running", "Running?", thread_id="t-1", append=True)
+        controller.submit_follow_up("t-1", "cached draft")
+        await wait_for(lambda: _composer(panel).text == "", pilot=pilot)
+        assert "t-1" not in panel._drafts
+
+        if queue_follow_ups:
+            controller._take_pending()
+            panel.running = False
+        await panel.show_thread("open-4", (second,), "t-2")
+        await panel.show_thread("open-5", (first,), "t-1")
+        await _settle(app, pilot)
+        assert _composer(panel).text == ""
+
+        panel.close_question()
+        await panel.show_thread("open-6", (first,), "t-1")
+        await _settle(app, pilot)
+        assert _composer(panel).text == ""
+
+
+@pytest.mark.parametrize("clear_mode", ["escape", "manual_empty", "manual_whitespace"])
+async def test_cleared_draft_does_not_reappear_after_thread_switch_or_reopen(tmp_path: Any, clear_mode: str) -> None:
+    """T4.3 & T4.4: clearing a cached draft via Esc or manual deletion removes it from _drafts."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer 1.", "t-1")
+        second = SideQuestionEntry("2026-11-10T11:00:00+00:00", "Second?", "Answer 2.", "t-2")
+
+        await panel.show_thread("open-1", (first,), "t-1")
+        _composer(panel).load_text("stale draft")
+        await panel.show_thread("open-2", (second,), "t-2")
+        await panel.show_thread("open-3", (first,), "t-1")
+        await _settle(app, pilot)
+        assert panel._drafts.get("t-1") == "stale draft"
+
+        if clear_mode == "escape":
+            assert controller.handle_escape(composer_focused=True) is True
+        elif clear_mode == "manual_empty":
+            _composer(panel).load_text("")
+        else:
+            _composer(panel).load_text("   \n ")
+
+        await panel.show_thread("open-4", (second,), "t-2")
+        await panel.show_thread("open-5", (first,), "t-1")
+        await _settle(app, pilot)
+        assert _composer(panel).text == ""
+        assert "t-1" not in panel._drafts
+
+        panel.close_question()
+        await panel.show_thread("open-6", (first,), "t-1")
+        await _settle(app, pilot)
+        assert _composer(panel).text == ""
+
+
+async def test_reset_discards_drafts_and_pending_without_saving_on_close(tmp_path: Any) -> None:
+    """T4.5: SideQuestionsReset clears both cached drafts and pending text rather than preserving them."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer.", "t-1")
+        await panel.show_thread("r1", (first,), "t-1")
+        _composer(panel).load_text("unsent draft")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "queued text"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        await controller.on_reset(SideQuestionsReset(session_id="s1"))
+        await _settle(app, pilot)
+        assert not panel.display
+        assert panel._drafts == {}
+        assert controller._pending_id == ""
+        assert not controller.busy
+
+        await panel.show_thread("r3", (first,), "t-1")
+        await _settle(app, pilot)
+        assert _composer(panel).text == ""
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "interrupted"])
+async def test_follow_up_locks_pager_buttons_while_running_and_restores_on_end(tmp_path: Any, outcome: str) -> None:
+    """T5.1: an appended follow-up visually disables prev/next while running and restores them on end."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus(entries=_entries("t-1", "t-2"))
+        _swap_bus(controller, bus)
+
+        controller._entries = bus.entries
+        controller._rebuild_threads()
+        controller._index = 0
+        await controller._show_current("open")
+        await _settle(app, pilot)
+
+        prev_btn = panel.query_one("#btw-previous", Button)
+        next_btn = panel.query_one("#btw-next", Button)
+        counter = panel.query_one("#btw-position", Static)
+        initial_tooltip = counter.tooltip
+        assert str(counter.content) == "1/2"
+        assert prev_btn.disabled is True
+        assert next_btn.disabled is False
+
+        panel.begin("run-1", "Follow up on one?", thread_id="t-1", append=True)
+        await _settle(app, pilot)
+        assert prev_btn.disabled is True
+        assert next_btn.disabled is True
+
+        if outcome == "completed":
+            controller._text = "Done."
+            await controller.on_finished(_finished("s1", "run-1"))
+        elif outcome == "failed":
+            panel.fail("run-1")
+        else:
+            panel.interrupted("run-1")
+        await _settle(app, pilot)
+
+        assert str(counter.content) == "1/2"
+        assert counter.tooltip == initial_tooltip
+        assert prev_btn.disabled is True
+        assert next_btn.disabled is False
+
+
+async def test_follow_up_submitted_while_running_that_starts_immediately_takes_over_card(tmp_path: Any) -> None:
+    """Audit: if R1 finishes between submit and admission so R2 starts immediately, the card moves onto R2."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus(queue_follow_ups=False)
+        _swap_bus(controller, bus)
+
+        panel.begin("r1", "First?", thread_id="t-1")
+        await _settle(app, pilot)
+        _composer(panel).load_text("Second?")
+        # Submit while panel.running is True; the bus admits immediately (queued=False), simulating
+        # R1 completing right before admission.
+        controller.submit_follow_up("t-1", "Second?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        (request,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        await wait_for(lambda: panel.request_id == request.request_id, pilot=pilot)
+        assert panel.running
+        assert _composer(panel).text == ""
+        assert _shown_questions(panel) == ["First?", "Second?"]
+
+
+async def test_raced_second_follow_up_refusal_keeps_existing_queued_indicator(tmp_path: Any) -> None:
+    """Audit: a refused second submit while a slot is already queued must not hide the queued indicator."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+
+        class _RejectingBus(_AdmittingBus):
+            async def publish(self, event: Any) -> None:
+                self.published.append(event)
+                if isinstance(event, SideQuestionRequested):
+                    event.accepted = False
+
+        bus = _RejectingBus()
+        _swap_bus(controller, bus)
+
+        panel.begin("r1", "First?", thread_id="t-1")
+        controller._pending_id = "r2"
+        controller._pending_thread = "t-1"
+        controller._pending_text = "Already queued?"
+        panel.set_composer_queued(True)
+        await _settle(app, pilot)
+
+        raced = SideQuestionRequested(session_id="s1", request_id="r3", question="Too late?", thread_id="t-1")
+        await controller._request(raced)
+        await _settle(app, pilot)
+
+        assert controller._pending_id == "r2"
+        assert _queued_note(panel).display
+        assert _composer(panel).text == "Too late?"

@@ -13,8 +13,10 @@ import pytest
 
 from chrys.foundation.events.types import (
     InvocationContentDelta,
+    InvocationContentFinished,
     InvocationSideQuestionEnded,
     InvocationSideQuestionFailed,
+    InvocationSideQuestionStarted,
     SideQuestionCancelled,
     SideQuestionRequested,
 )
@@ -388,3 +390,108 @@ async def test_a_dequeued_round_blocked_by_a_hook_fails_without_persisting(
     ]
     assert failed and failed[0].kind == "blocked"
     assert failed[0].reason == "blocked by a test hook"
+
+
+async def test_dequeue_publishes_started_event_with_thread_parent_before_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T1.1: a dequeued follow-up announces its start after the prior round finishes."""
+    harness = _Harness(monkeypatch)
+    harness.hold_first = True
+    await harness.submit("q1", "First?")
+    await harness.wait_running()
+    await harness.submit("q2", "Second?", thread_id="q1")
+
+    harness.release.set()
+    await harness.settle()
+
+    finished_idx = next(
+        index
+        for index, event in enumerate(harness.bus.events)
+        if isinstance(event, InvocationContentFinished) and event.origin.invocation_id == "q1"
+    )
+    started_idx = next(
+        index
+        for index, event in enumerate(harness.bus.events)
+        if isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
+    )
+    delta_idx = next(
+        index
+        for index, event in enumerate(harness.bus.events)
+        if isinstance(event, InvocationContentDelta) and event.origin.invocation_id == "q2"
+    )
+    assert finished_idx < started_idx < delta_idx
+    started = harness.bus.events[started_idx]
+    assert started.origin.parent is not None
+    assert started.origin.parent.invocation_id == "q1"
+
+
+async def test_dequeue_gate_refusal_emits_ended_without_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T1.2: a pending round dropped by a dequeue gate never announces Started or calls the model."""
+    harness = _Harness(monkeypatch)
+    harness.hold_first = True
+    await harness.submit("q1", "First?")
+    await harness.wait_running()
+    await harness.submit("q2", "Second?", thread_id="q1")
+
+    harness.permits.agent_loading = True
+    harness.release.set()
+    await harness.settle()
+
+    assert len(harness.captured) == 1
+    assert not any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
+        for event in harness.bus.events
+    )
+    assert harness.ended_for("q2")
+    assert harness.side._pending is None
+
+
+async def test_cancelling_pending_then_active_never_dequeues_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T2.1: cancelling pending before active prevents active's finally from starting the queued round."""
+    harness = _Harness(monkeypatch)
+    harness.hold_first = True
+    await harness.submit("q1", "First?")
+    await harness.wait_running()
+    await harness.submit("q2", "Second?", thread_id="q1")
+
+    await harness.cancel("q2")
+    await harness.cancel("q1")
+    await harness.settle()
+
+    assert len(harness.captured) == 1
+    assert not any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
+        for event in harness.bus.events
+    )
+    assert harness.side._memory_entries == ()
+
+
+async def test_cancelling_dequeued_active_round_stops_it_without_saving(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T2.2: cancelling a follow-up after it dequeued stops its model call and keeps memory empty."""
+    harness = _Harness(monkeypatch)
+    second_entered = asyncio.Event()
+    second_release = asyncio.Event()
+    original_answer = side_questions.answer_side_question
+
+    async def gated_answer(profile: Any, **kwargs: Any) -> str:
+        if kwargs["question"] == "Second?":
+            second_entered.set()
+            await second_release.wait()
+        return await original_answer(profile, **kwargs)
+
+    monkeypatch.setattr(side_questions, "answer_side_question", gated_answer)
+    harness.hold_first = True
+    await harness.submit("q1", "First?")
+    await harness.wait_running()
+    await harness.submit("q2", "Second?", thread_id="q1")
+
+    harness.release.set()
+    await wait_for(second_entered.is_set, description="dequeued round reached model call")
+
+    await harness.cancel("q2")
+    await harness.settle()
+
+    assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [("First?", "q1")]
+    assert harness.side._active is None
+    assert harness.side._pending is None

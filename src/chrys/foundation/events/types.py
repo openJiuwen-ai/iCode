@@ -208,6 +208,11 @@ class SideQuestionHistoryRequested(Event):
 
 
 @dataclass(kw_only=True)
+class InvocationSideQuestionStarted(InvocationEvent):
+    """A queued side question dequeued and began running on the backend."""
+
+
+@dataclass(kw_only=True)
 class InvocationSideQuestionFailed(InvocationEvent):
     """A side question could not answer or persist; exception details stay in logs."""
 

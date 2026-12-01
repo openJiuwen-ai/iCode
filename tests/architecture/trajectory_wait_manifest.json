@@ -1956,7 +1956,8 @@
     },
     "chrys.orchestration.engine.side_questions": {
       "SideQuestions._dequeue_pending": [
-        ["wrapper", "await self._drop_pending(notify=True)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"]
+        ["wrapper", "await self._drop_pending(notify=True)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"],
+        ["awaitable", "await pending.emitter.publish(InvocationSideQuestionStarted(origin=pending.emitter.origin))", "execution-state-notification"]
       ],
       "SideQuestions._drop_pending": [
         ["awaitable", "await pending.emitter.publish(InvocationSideQuestionEnded(origin=pending.emitter.origin))", "execution-state-notification"]

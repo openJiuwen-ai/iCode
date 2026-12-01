@@ -3755,7 +3755,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             and not shell.has_live_shell
             and self._can_switch_app_mode()
             and not self._workflow.workflow_mode
-            and not self._btw.panel.running
+            and not self._btw.busy
             and not self._suggestions.buddy_command.busy
             and not any(
                 not worker.is_finished and (worker.node is self or isinstance(worker.node, BuddyPanel))

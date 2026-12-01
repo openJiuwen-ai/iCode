@@ -173,6 +173,37 @@ def _bounded_answer(text: str, budget: int) -> str:
     return text[:head] + _ANSWER_TRUNCATION_MARKER + (text[-(low - head) :] if low > head else "")
 
 
+def _water_fill_shares(room: int, turn_totals: Sequence[int]) -> list[int]:
+    """Split *room* across turns, redistributing short turns' unused quota to longer ones.
+
+    Turns whose natural size fits under the current water level keep their exact size and
+    release the remainder back to the pool; the division remainder goes to the newest
+    still-active turns (P2).
+    """
+    count = len(turn_totals)
+    shares = [0] * count
+    active = list(range(count))
+    remaining = room
+    while active:
+        active_count = len(active)
+        per_turn = remaining // active_count
+        remainder = remaining % active_count
+        settled: list[int] = []
+        for pos, index in enumerate(active):
+            provisional = per_turn + (1 if pos >= active_count - remainder else 0)
+            if turn_totals[index] <= provisional:
+                shares[index] = turn_totals[index]
+                remaining -= turn_totals[index]
+                settled.append(index)
+        if not settled:
+            for pos, index in enumerate(active):
+                shares[index] = per_turn + (1 if pos >= active_count - remainder else 0)
+            break
+        settled_set = set(settled)
+        active = [index for index in active if index not in settled_set]
+    return shares
+
+
 def _allocate_thread(
     budget: int,
     context: str,
@@ -181,37 +212,52 @@ def _allocate_thread(
     """Split the message budget between the snapshot and the thread's turns.
 
     Ladder (design §5.5.2): the snapshot yields in-band first, down to a floor
-    of ``FLOOR_SHARE`` of the budget; the thread then shares what remains
-    evenly across its turns — questions verbatim, answers thinned head+tail —
-    dropping oldest turns only when a turn's share falls under ``TURN_MIN``,
-    and failing outright only when even the newest turn's question cannot fit.
+    of ``FLOOR_SHARE`` of the budget. If the full thread fits in the remaining
+    room (L0), every turn rides verbatim without dropping or truncation. Only
+    when over budget do oldest turns drop below ``TURN_MIN`` (L3) and remaining
+    turns thin by water-filling (L2 — questions verbatim, short turns lending
+    their unused share to longer ones), failing outright (L4) only when even
+    the newest turn's question cannot fit alone.
     Returns ``(reference, carried_turns, dropped_turns_note)``.
     """
     tokenizer = MixedLanguageTokenizer()
     turns = tuple(thread_history)
+    turn_costs = [(tokenizer.count_tokens(entry.question), tokenizer.count_tokens(entry.answer)) for entry in turns]
     s_nat = tokenizer.count_tokens(context)
-    t_nat = sum(tokenizer.count_tokens(entry.question) + tokenizer.count_tokens(entry.answer) for entry in turns)
+    prefix_tokens = tokenizer.count_tokens(_REFERENCE_PREFIX)
+    t_nat = sum(question_tokens + answer_tokens for question_tokens, answer_tokens in turn_costs)
     floor = min(budget, max(FLOOR_MIN_ABS, int(FLOOR_SHARE * budget)))
-    snapshot_room = min(s_nat, max(floor, budget - t_nat))
+    snapshot_room = min(s_nat, max(floor, budget - prefix_tokens - t_nat))
     reference = _bounded_context(context, snapshot_room)
-    room = budget - tokenizer.count_tokens(_REFERENCE_PREFIX + reference)
-    if room < 0:
-        room = 0
-    # L3: drop the oldest turns while the smallest share cannot hold a viable turn.
-    while len(turns) > 1 and room // len(turns) < TURN_MIN:
+    room = max(0, budget - tokenizer.count_tokens(_REFERENCE_PREFIX + reference))
+    # L0: the whole thread fits alongside the reference — keep every turn verbatim.
+    if t_nat <= room:
+        return reference, tuple((entry.question, entry.answer) for entry in turns), ""
+    # L3: drop the oldest turns while over budget and the average share falls under TURN_MIN.
+    while len(turns) > 1 and t_nat > room and room // len(turns) < TURN_MIN:
+        t_nat -= turn_costs[0][0] + turn_costs[0][1]
         turns = turns[1:]
-    per_turn = room // len(turns)
-    remainder = room % len(turns)
-    # L4: the newest turn holds its question verbatim or the request cannot be built.
-    newest_share = per_turn + (1 if remainder else 0)
-    if tokenizer.count_tokens(turns[-1].question) > newest_share:
+        turn_costs = turn_costs[1:]
+    if t_nat <= room:
+        return reference, tuple((entry.question, entry.answer) for entry in turns), _DROPPED_TURNS_NOTE
+    if turn_costs[-1][0] > room:
         raise ValueError("The side question thread no longer fits the model context allowance")
+    # L2 + L3 rescue: redistribute short turns' unused shares before thinning; if the newest
+    # question still exceeds its share while older turns remain, drop oldest turns first.
+    while True:
+        shares = _water_fill_shares(room, [q + a for q, a in turn_costs])
+        if turn_costs[-1][0] <= shares[-1]:
+            break
+        if len(turns) == 1:
+            raise ValueError("The side question thread no longer fits the model context allowance")
+        t_nat -= turn_costs[0][0] + turn_costs[0][1]
+        turns = turns[1:]
+        turn_costs = turn_costs[1:]
+        if t_nat <= room:
+            return reference, tuple((entry.question, entry.answer) for entry in turns), _DROPPED_TURNS_NOTE
     carried: list[tuple[str, str]] = []
-    count = len(turns)
-    for index, entry in enumerate(turns):
-        # P2: the division remainder goes to the newest turns, one token each.
-        share = per_turn + (1 if index >= count - remainder else 0)
-        answer_room = share - tokenizer.count_tokens(entry.question)
+    for entry, (question_tokens, _answer_tokens), share in zip(turns, turn_costs, shares, strict=True):
+        answer_room = share - question_tokens
         carried.append(
             (entry.question, _bounded_answer(entry.answer, answer_room) if answer_room > 0 else _ANSWER_OMITTED)
         )

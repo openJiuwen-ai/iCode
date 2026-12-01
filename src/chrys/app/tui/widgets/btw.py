@@ -343,7 +343,10 @@ class BtwInputRow(Vertical):
 
     def load_draft(self, text: str) -> None:
         """Set the composer's whole text; switching threads owns it, editing does not."""
-        self.query_one(BtwFollowUpInput).load_text(text)
+        input = self.query_one(BtwFollowUpInput)
+        if input.text == text:
+            return
+        input.load_text(text)
 
     def clear_draft(self) -> bool:
         """Erase a non-empty draft; False when there was nothing to erase."""
@@ -359,6 +362,10 @@ class BtwInputRow(Vertical):
             return
         self._sending = sending
         self._refresh_button()
+
+    @property
+    def queued(self) -> bool:
+        return self._queued
 
     def set_queued(self, queued: bool) -> None:
         if self._queued == queued:
@@ -509,6 +516,8 @@ class BtwPanel(Vertical):
         """Per-thread follow-up drafts (P1): they survive the card closing, not the session."""
         self._round_appends = False
         """Whether the running round appends after this thread's turns (a follow-up) or replaces."""
+        self._history_index: int | None = None
+        self._history_total = 0
 
     def compose(self) -> ComposeResult:
         with _BtwControls(id="btw-history-controls"):
@@ -704,14 +713,23 @@ class BtwPanel(Vertical):
         if composed_live(self) and messages:
             self.post_message(GcReclaimRequested(GcReclaimReason.STABLE_CONTENT_REMOVED, prompt=False))
 
+    def _save_current_draft(self) -> None:
+        """Persist or drop the shown thread's draft so cache and composer stay in sync."""
+        if not self.thread_id or not composed_live(self) or not self.children:
+            return
+        draft = self.query_one(BtwInputRow).draft
+        if draft.strip():
+            self._drafts[self.thread_id] = draft
+        else:
+            self._drafts.pop(self.thread_id, None)
+
     def _swap_thread(self, thread_id: str) -> None:
         """Keep each thread's draft its own (P1): the composer swaps with the thread shown."""
         row = self.query_one(BtwInputRow)
         if self.thread_id == thread_id:
             # Same thread: whatever the composer holds now is that thread's live draft.
             return
-        if self.thread_id and row.draft.strip():
-            self._drafts[self.thread_id] = row.draft
+        self._save_current_draft()
         self.thread_id = thread_id
         row.load_draft(self._drafts.get(thread_id, ""))
 
@@ -724,7 +742,10 @@ class BtwPanel(Vertical):
         self.query_one(BtwInputRow).set_sending(sending)
 
     def set_composer_queued(self, queued: bool) -> None:
+        if not composed_live(self) or not self.children:
+            return
         self.query_one(BtwInputRow).set_queued(queued)
+        self._sync_pager_buttons()
 
     def set_composer_enabled(self, enabled: bool) -> None:
         """Workflow mode and agent rebuilds refuse follow-ups; the composer says so visually."""
@@ -736,16 +757,35 @@ class BtwPanel(Vertical):
         return bool(self.query_one(BtwInputRow).draft.strip())
 
     def clear_composer_draft(self) -> bool:
+        if self.thread_id:
+            self._drafts.pop(self.thread_id, None)
         return self.query_one(BtwInputRow).clear_draft()
 
     def clear_composer_text(self) -> None:
+        if self.thread_id:
+            self._drafts.pop(self.thread_id, None)
         self.query_one(BtwInputRow).load_draft("")
+
+    def restore_composer_draft(self, text: str) -> None:
+        """Put a refused submit's text back in the composer without altering any queued indicator."""
+        self.query_one(BtwInputRow).load_draft(text)
+        if self.thread_id:
+            if text.strip():
+                self._drafts[self.thread_id] = text
+            else:
+                self._drafts.pop(self.thread_id, None)
 
     def return_pending_to_draft(self, text: str) -> None:
         """A cancelled pending round comes back to the composer it left."""
         row = self.query_one(BtwInputRow)
         row.load_draft(text)
         row.set_queued(False)
+        if self.thread_id:
+            if text.strip():
+                self._drafts[self.thread_id] = text
+            else:
+                self._drafts.pop(self.thread_id, None)
+        self._sync_pager_buttons()
 
     def focus_composer(self) -> bool:
         """Hand the keyboard to the follow-up composer; False leaves focus wherever it is.
@@ -768,6 +808,8 @@ class BtwPanel(Vertical):
         self._swap_thread(thread_id or request_id)
         if not append:
             self.set_history_position(None, 0)
+        else:
+            self._sync_pager_buttons()
         self.query_one("#btw-error").display = False
         thinking = self.query_one(BtwThinking)
         thinking.display = True
@@ -783,6 +825,7 @@ class BtwPanel(Vertical):
         if (task := self._show(None, answer, request_id, append=self._round_appends)) is not None:
             await _await_update(task)
         self.set_composer_sending(False)
+        self._sync_pager_buttons()
 
     def fail(self, request_id: str, *, blocked_reason: str | None = None) -> None:
         if self.request_id != request_id:
@@ -790,6 +833,7 @@ class BtwPanel(Vertical):
         self.running = False
         self._stop_thinking()
         self.set_composer_sending(False)
+        self._sync_pager_buttons()
         self._notice = _FAILED.bind() if blocked_reason is None else _BLOCKED.bind(reason=DisplayBlock(blocked_reason))
         self._refresh_notice()
         self.query_one("#btw-error").display = True
@@ -802,6 +846,7 @@ class BtwPanel(Vertical):
         self.running = False
         self._stop_thinking()
         self.set_composer_sending(False)
+        self._sync_pager_buttons()
         self._notice = _INTERRUPTED.bind()
         self._refresh_notice()
         self.query_one("#btw-error").display = True
@@ -814,6 +859,7 @@ class BtwPanel(Vertical):
         self.running = False
         self._stop_thinking()
         self.set_composer_sending(False)
+        self._sync_pager_buttons()
         self._notice = _UNAVAILABLE.bind()
         self._refresh_notice()
         self.query_one("#btw-error").display = True
@@ -929,8 +975,20 @@ class BtwPanel(Vertical):
         task.add_done_callback(self._content_tasks.discard)
         return task
 
+    def _sync_pager_buttons(self) -> None:
+        """Keep previous/next locked while a round runs or a follow-up waits in the queue."""
+        if not composed_live(self) or not self.children:
+            return
+        locked = self.running or self.query_one(BtwInputRow).queued
+        index = self._history_index
+        total = self._history_total
+        self.query_one("#btw-previous", Button).disabled = locked or index is None or index <= 0
+        self.query_one("#btw-next", Button).disabled = locked or index is None or index >= total - 1
+
     def set_history_position(self, index: int | None, total: int, created_at: str = "") -> None:
         """Show which saved record the card shows; with none (a question still on its way, a notice), no pager."""
+        self._history_index = index
+        self._history_total = total
         for pager in self.query("#btw-previous, #btw-position, #btw-next"):
             pager.display = index is not None
         counter = self.query_one("#btw-position", Static)
@@ -938,8 +996,7 @@ class BtwPanel(Vertical):
         counter.tooltip = (
             datetime.fromisoformat(created_at).astimezone().strftime("%Y-%m-%d %H:%M:%S") if created_at else None
         )
-        self.query_one("#btw-previous", Button).disabled = self.running or index is None or index <= 0
-        self.query_one("#btw-next", Button).disabled = self.running or index is None or index >= total - 1
+        self._sync_pager_buttons()
 
     def warn_unsaved(self) -> None:
         self.notify(render_str(widget_localizer(self), _SAVE_FAILED.bind()), severity="warning")
@@ -953,6 +1010,7 @@ class BtwPanel(Vertical):
         thinking.display = False
 
     def close_question(self) -> None:
+        self._save_current_draft()
         self.request_id = ""
         self.thread_id = ""
         self.running = False

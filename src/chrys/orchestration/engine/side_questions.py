@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from chrys.foundation.events.types import (
     InvocationSideQuestionEnded,
     InvocationSideQuestionFailed,
+    InvocationSideQuestionStarted,
     RollbackResult,
     SessionSaved,
     SideQuestionCancelled,
@@ -312,6 +313,7 @@ class SideQuestions:
             return
         self._pending = None
         self._start(pending, profile)
+        await pending.emitter.publish(InvocationSideQuestionStarted(origin=pending.emitter.origin))
 
     def _is_current(self, active: _Question) -> bool:
         return (
