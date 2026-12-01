@@ -19,6 +19,7 @@ from chrys.service.agent_middleware.system_reminder import (
     CurrentRunReminderTarget,
     SystemReminderMiddleware,
 )
+from tests.architecture._hygiene_core import _SWEEP_SHARDS, _test_sources
 from tests.support.ci import CI_LINUX_ONLY
 from tests.support.paths import REPO_ROOT, SRC_ROOT
 
@@ -1226,12 +1227,13 @@ def test_current_record_guard_rejects_unowned_assignment(receiver: str, field: s
     assert _current_record_assignment_lines(f"{receiver}.{field} = None", module="other.py") == [1]
 
 
-def test_test_build_installation_has_one_writer() -> None:
+@pytest.mark.parametrize("shard", range(_SWEEP_SHARDS))
+def test_test_build_installation_has_one_writer(shard: int) -> None:
     violations = [
-        f"{path.relative_to(ROOT)}:{line}"
-        for path in sorted((ROOT / "tests").rglob("*.py"))
-        if path.relative_to(ROOT).as_posix() != "tests/support/loaded_agents.py"
-        for line in _current_record_assignment_lines(path.read_text(encoding="utf-8"), module="test")
+        f"{path}:{line}"
+        for path, source in _test_sources(shard).items()
+        if path.as_posix() != "tests/support/loaded_agents.py"
+        for line in _current_record_assignment_lines(source, module="test")
     ]
     assert violations == []
 
