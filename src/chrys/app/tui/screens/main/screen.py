@@ -1425,6 +1425,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._fit_sidebar()
         # The quote pill sits where its drag ended; a new layout moves the text away from it. The selection stays.
         self._hide_quote_popup()
+        # A wider terminal moves the sidebar under the mouse, also where its page keeps its size.
+        self._workspace_page().unhover()
 
     def _set_theme_editor_compact(self, compact: bool) -> None:
         if self.has_class("--theme-editor-compact") == compact:
