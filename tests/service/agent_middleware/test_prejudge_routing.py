@@ -569,7 +569,7 @@ async def test_carrier_source_sensitivity_is_enforce_only(monkeypatch, caplog, m
     ("command", "head", "detected"),
     [
         pytest.param('echo "$(bash -c printenv)"', "echo", "legacy", id="canonical"),
-        pytest.param('echo "$(/bin/sh -c \'printf fixture\')"', "echo", "unresolved", id="sh-substitution"),
+        pytest.param("echo \"$(/bin/sh -c 'printf fixture')\"", "echo", "unresolved", id="sh-substitution"),
         pytest.param('echo "$(BASH -c printenv)"', "echo", "source", id="case-alias"),
         pytest.param("echo `BASH -c printenv`", "echo", "source", id="backticks"),
         pytest.param("cat <(BASH -c printenv)", "cat", "source", id="process-input"),
