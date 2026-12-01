@@ -553,6 +553,9 @@ async def test_literal_dollar_argv_preserves_readonly_approval(tmp_path, monkeyp
         pytest.param("xargs --version", "xargs", "clear", id="xargs-version"),
         pytest.param("xargs -0rn1 grep -F '$DEMO_TOKEN'", "xargs", "clear", id="xargs-literal"),
         pytest.param("exec -a fixture bash -c 'printf fixture'", "exec", "clear", id="exec-benign"),
+        pytest.param("/bin/sh -c 'printf fixture'", "/bin/sh", "unresolved", id="sh-uncertified"),
+        pytest.param("/bin/sh -c '</dev/null printf fixture'", "/bin/sh", "unresolved", id="sh-redirect-before"),
+        pytest.param("timeout 5 /bin/sh -c 'printf fixture'", "timeout", "unresolved", id="sh-wrapped"),
         pytest.param("builtin printenv", "builtin", "clear", id="builtin-no-external-command"),
     ],
 )
@@ -566,6 +569,7 @@ async def test_carrier_source_sensitivity_is_enforce_only(monkeypatch, caplog, m
     ("command", "head", "detected"),
     [
         pytest.param('echo "$(bash -c printenv)"', "echo", "legacy", id="canonical"),
+        pytest.param('echo "$(/bin/sh -c \'printf fixture\')"', "echo", "unresolved", id="sh-substitution"),
         pytest.param('echo "$(BASH -c printenv)"', "echo", "source", id="case-alias"),
         pytest.param("echo `BASH -c printenv`", "echo", "source", id="backticks"),
         pytest.param("cat <(BASH -c printenv)", "cat", "source", id="process-input"),

@@ -800,10 +800,12 @@ def _posix_command_indirection_may_access_sensitive_data(
     classified = _source_payloads_may_access_sensitive_data(
         payloads, depth=depth + 1, decoded_carriers=decoded_carriers
     )
-    if classified is False and decoded_carriers and depth > 0 and shell_name in {"bash", "git_bash"}:
-        # shlex is not Bash: redirects and expansions can conceal the actual
-        # executable or split an argument. Require AST evidence for a negative
-        # result in child source; retain confirmed positives and existing uncertainty.
+    if classified is False and decoded_carriers and depth > 0:
+        # A coarse lexer cannot certify command boundaries or argument expansion.
+        # Only Bash/Git Bash have an AST boundary check in this version. Do not
+        # treat another shell (including sh, which may not be Bash) as certified.
+        if shell_name not in {"bash", "git_bash"}:
+            return None
         return _certified_child_source_may_access_sensitive_data(command, shell_name=shell_name, depth=depth)
     return classified
 
