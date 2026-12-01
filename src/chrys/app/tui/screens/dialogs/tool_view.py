@@ -35,6 +35,7 @@ from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.widgets.chat.agent_transcript_surface import AgentTranscriptSurface
 from chrys.app.tui.widgets.chat.tool_call import ToolViewRequested
 from chrys.app.tui.widgets.chat.tool_view_builders import ToolViewContent
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.i18n import MessageDef, MessageRef, msg
 
 if TYPE_CHECKING:
@@ -164,7 +165,7 @@ class ToolDetailModal(BaseDialog[None]):
             # its own mount, before the per-pane Tab widgets exist, which raised
             # "No Tab with id ..." intermittently on slow CI. Default to the first
             # tab and switch (if needed) after the tabs have mounted.
-            with TabbedContent(id="tool-view-tabs"):
+            with OverflowTabbedContent(id="tool-view-tabs"):
                 with (
                     TabPane(render_str(localizer, _INPUT.bind()), id="tool-view-input"),
                     ScrollableContainer(classes="tool-view-scroll"),

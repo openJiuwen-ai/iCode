@@ -54,6 +54,7 @@ from chrys.app.tui.util.source_text import sanitize_source_text
 from chrys.app.tui.widgets.chat.tool_call import fmt_duration
 from chrys.app.tui.widgets.chat.tool_view_builders import build_code_view
 from chrys.app.tui.widgets.sidebar.hooks import run_duration, run_icon, run_outcome
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -383,7 +384,7 @@ class HookRunModal(BaseDialog[None]):
                     _TITLE.bind(number=str(detail.record.number), hook_id=sanitize_legacy_scalar(detail.record.hook_id))
                 )
             )
-            with TabbedContent(id="hook-run-tabs"):
+            with OverflowTabbedContent(id="hook-run-tabs"):
                 with (
                     TabPane(self._text(_INPUT.bind()), id="hook-run-input"),
                     ScrollableContainer(classes="hook-run-scroll"),

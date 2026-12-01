@@ -28,6 +28,7 @@ from textual.widgets._tabbed_content import ContentTabs
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.base import BaseDialog
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent, OverflowTabs
 from chrys.foundation.i18n import MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -545,7 +546,7 @@ class _ChoiceButton(Button, can_focus=False):
         self.choose = choose
 
 
-class _RangeTabs(Tabs, can_focus=False):
+class _RangeTabs(OverflowTabs, can_focus=False):
     """The date ranges; the arrow keys stay with the dialog, which moves them from there."""
 
 
@@ -764,7 +765,7 @@ class UsageDialog(BaseDialog[None]):
             frame.border_title = Text(render(_TITLE.bind()))
             frame.border_subtitle = Text(render(_KEYS_OVERVIEW.bind()))
             yield Static(id="usage-status")
-            with TabbedContent(id="usage-tabs", initial=_OVERVIEW_TAB):
+            with OverflowTabbedContent(id="usage-tabs", initial=_OVERVIEW_TAB):
                 with (
                     TabPane(render(_TAB_OVERVIEW.bind()), id=_OVERVIEW_TAB),
                     _UsageScroll(classes="usage-pane", id="usage-overview-pane"),

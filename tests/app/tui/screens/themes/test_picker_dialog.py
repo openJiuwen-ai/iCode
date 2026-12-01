@@ -12,6 +12,7 @@ import pytest
 from textual.color import Color
 from textual.containers import VerticalScroll
 from textual.css.stylesheet import Stylesheet, StylesheetParseError
+from textual.events import MouseScrollDown
 from textual.widgets import Button, Input, Tabs
 
 from chrys.app.tui.screens.themes.dialogs import _PickerModal
@@ -23,7 +24,8 @@ from chrys.app.tui.themes.preview import css_error
 from chrys.app.tui.widgets.color_picker import ColorPicker
 from chrys.app.tui.widgets.select import Select
 from chrys.foundation.i18n import Localizer
-from tests.support.tui_helpers import resize_when_settled
+from tests.support.pilot_barrier import screen_is_settled
+from tests.support.tui_helpers import click_when_settled, resize_when_settled, wheel_step
 from tests.support.waiting import wait_for, wait_until
 
 from .helpers import make_app as _app
@@ -185,6 +187,41 @@ async def test_keyboard_palette_selection_scrolls_into_view_in_a_narrow_dialog(t
         await pilot.press("escape")
         assert editor.document.undo_stack == []
         assert app.current_theme.success == source.success
+
+
+async def test_the_mode_tabs_stay_in_view_when_the_palette_scrolls_sideways(tmp_path: Path) -> None:
+    source = copy_theme(CHRYS_ANSI_THEME)
+    source.success = "#FF87AF"
+    app = _app(tmp_path, source, component=True)
+    async with app.run_test(size=(56, 30)) as pilot:
+        editor = await open_editor(app, pilot, tmp_path)
+        modal = _PickerModal(editor, target="color:success", initial=editor.document.draft.success)
+        await app.push_screen(modal)
+        await wait_for_picker(pilot, _Xterm256PalettePicker)
+        body = modal.query_one("#picker-body", VerticalScroll)
+        tabs = modal.query_one("#picker-mode-tabs", Tabs)
+        await wait_for(lambda: body.scroll_x > 0 and screen_is_settled(app, modal), pilot=pilot)
+        max_scroll_x = body.max_scroll_x
+
+        for x in (body.scroll_x, body.max_scroll_x):
+            body.scroll_to(x=x, animate=False)
+            await wait_for(lambda x=x: body.scroll_x == x and screen_is_settled(app, modal), pilot=pilot)
+            for tab in tabs.query("Tab"):
+                assert modal.find_widget(tab).visible_region == tab.region
+            assert body.max_scroll_x == max_scroll_x
+
+        # The tabs all fit, so the wheel over them still scrolls the body they are part of.
+        body.scroll_to(y=0, animate=False)
+        await wait_for(lambda: body.scroll_y == 0 and screen_is_settled(app, modal), pilot=pilot)
+        app.post_message(wheel_step(MouseScrollDown, tabs))
+        await wait_for(lambda: body.scroll_y > 0, pilot=pilot, description="the body scrolls")
+        body.scroll_to(y=0, animate=False)
+        await wait_for(lambda: body.scroll_y == 0 and screen_is_settled(app, modal), pilot=pilot)
+
+        await click_when_settled(pilot, tabs.query_one("#picker-mode-ansi"))
+        await wait_for_picker(pilot, _AnsiTokenPicker)
+        await wait_for(lambda: body.scroll_x == 0 and screen_is_settled(app, modal), pilot=pilot)
+        assert tabs.region.x == body.scrollable_content_region.x
 
 
 async def test_rgb_mode_switch_preserves_original_comparison_and_invalid_confirm_state(tmp_path: Path) -> None:

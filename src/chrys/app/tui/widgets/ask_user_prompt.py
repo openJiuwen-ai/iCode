@@ -34,6 +34,7 @@ from chrys.app.tui.widgets.ask_user_controls import (
     ask_user_hanging_answer,
     ask_user_hanging_grid,
 )
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion
@@ -105,7 +106,7 @@ def _ellipsize_cells(value: str, width: int) -> str:
     return f"{result}…"
 
 
-class AskUserTabbedContent(TabbedContent, can_focus=False):
+class AskUserTabbedContent(OverflowTabbedContent, can_focus=False):
     """Question tabs docked above one shared scroll region.
 
     The tab strip stays fixed while the active pane scrolls beneath it; a
