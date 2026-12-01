@@ -180,8 +180,7 @@ class BtwController:
             if event.thread_id:
                 if self._pending_id:
                     # A second submit raced the queued receipt: keep the queued slot's indicator
-                    # intact and return the refused text to the composer.
-                    self.panel.restore_composer_draft(event.question)
+                    # and read-only queued text untouched; only surface the pending notice.
                     self.panel.notify_follow_up_pending()
                 else:
                     # The follow-up never left: its text returns to the composer it came from.
@@ -193,12 +192,11 @@ class BtwController:
                 self.panel.fail(event.request_id)
             return
         if event.queued:
-            # The single pending slot: the queued round keeps its text; the composer clears.
+            # The single pending slot: keep the queued text visible, muted and read-only.
             self._pending_id = event.request_id
             self._pending_thread = event.thread_id
             self._pending_text = event.question
-            self.panel.set_composer_queued(True)
-            self.panel.clear_composer_text()
+            self.panel.show_queued_text(event.question)
             return
         if event.thread_id:
             self.panel.clear_composer_text()
@@ -225,6 +223,7 @@ class BtwController:
         if not self.panel.display or not pending_thread or pending_thread != self.panel.thread_id:
             return False
         self._text = ""
+        self.panel.clear_composer_text()
         self.panel.begin(invocation_id, pending_text, thread_id=pending_thread, append=True)
         return True
 
@@ -269,11 +268,11 @@ class BtwController:
         if not self.panel.display:
             return False
         if composer_focused:
+            if self._pending_id:
+                return self.cancel_pending()
             if self.panel.composer_has_draft():
                 self.panel.clear_composer_draft()
                 return True
-            if self._pending_id:
-                return self.cancel_pending()
         if self.panel.running:
             return self.interrupt_running()
         if self.panel.request_id or self._pending_id:

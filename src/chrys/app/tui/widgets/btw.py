@@ -272,21 +272,22 @@ class BtwFollowUpInput(EnhancedTextArea):
     """
 
     async def _on_key(self, event: events.Key) -> None:
-        if not self.read_only:
-            if event.key in NEWLINE_SHORTCUT_KEYS:
-                event.stop()
-                event.prevent_default()
+        if event.key in NEWLINE_SHORTCUT_KEYS:
+            event.stop()
+            event.prevent_default()
+            if not self.read_only:
                 start, end = self.selection
                 if self._replace_via_keyboard("\n", start, end):
                     self.scroll_cursor_visible()
-                return
-            if event.key == "enter":
-                event.stop()
-                event.prevent_default()
+            return
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            if not self.read_only:
                 text = self.text.strip()
                 if text:
                     self.post_message(BtwInputRow.Submitted(self, text))
-                return
+            return
         await super()._on_key(event)
 
 
@@ -371,6 +372,9 @@ class BtwInputRow(Vertical):
         if self._queued == queued:
             return
         self._queued = queued
+        input = self.query_one(BtwFollowUpInput)
+        input.read_only = queued
+        input.set_class(queued, "-locked")
         note = self.query_one("#btw-queued", Static)
         note.update(render_text(widget_localizer(self), _QUEUED.bind()) if queued else "")
         note.display = queued
@@ -454,6 +458,10 @@ class BtwPanel(Vertical):
         scrollbar-background: $foreground 12%;
         scrollbar-background-hover: $foreground 16%;
         scrollbar-background-active: $foreground 20%;
+    }
+    BtwPanel #btw-input-box > BtwFollowUpInput.-locked,
+    BtwPanel #btw-input-box > BtwFollowUpInput.-locked:focus {
+        color: $text-muted;
     }
     BtwPanel #btw-input-box > #btw-follow-up-group {
         width: auto; height: 1;
@@ -717,7 +725,10 @@ class BtwPanel(Vertical):
         """Persist or drop the shown thread's draft so cache and composer stay in sync."""
         if not self.thread_id or not composed_live(self) or not self.children:
             return
-        draft = self.query_one(BtwInputRow).draft
+        row = self.query_one(BtwInputRow)
+        if row.queued:
+            return
+        draft = row.draft
         if draft.strip():
             self._drafts[self.thread_id] = draft
         else:
@@ -747,6 +758,17 @@ class BtwPanel(Vertical):
         self.query_one(BtwInputRow).set_queued(queued)
         self._sync_pager_buttons()
 
+    def show_queued_text(self, text: str) -> None:
+        """Keep the queued follow-up visible, muted and read-only; drop its unsaved draft cache."""
+        if self.thread_id:
+            self._drafts.pop(self.thread_id, None)
+        if not composed_live(self) or not self.children:
+            return
+        row = self.query_one(BtwInputRow)
+        row.load_draft(text)
+        row.set_queued(True)
+        self._sync_pager_buttons()
+
     def set_composer_enabled(self, enabled: bool) -> None:
         """Workflow mode and agent rebuilds refuse follow-ups; the composer says so visually."""
         if not composed_live(self) or not self.children:
@@ -754,7 +776,8 @@ class BtwPanel(Vertical):
         self.query_one(BtwInputRow).set_enabled(enabled)
 
     def composer_has_draft(self) -> bool:
-        return bool(self.query_one(BtwInputRow).draft.strip())
+        row = self.query_one(BtwInputRow)
+        return not row.queued and bool(row.draft.strip())
 
     def clear_composer_draft(self) -> bool:
         if self.thread_id:
@@ -765,15 +788,6 @@ class BtwPanel(Vertical):
         if self.thread_id:
             self._drafts.pop(self.thread_id, None)
         self.query_one(BtwInputRow).load_draft("")
-
-    def restore_composer_draft(self, text: str) -> None:
-        """Put a refused submit's text back in the composer without altering any queued indicator."""
-        self.query_one(BtwInputRow).load_draft(text)
-        if self.thread_id:
-            if text.strip():
-                self._drafts[self.thread_id] = text
-            else:
-                self._drafts.pop(self.thread_id, None)
 
     def return_pending_to_draft(self, text: str) -> None:
         """A cancelled pending round comes back to the composer it left."""
@@ -1051,6 +1065,9 @@ class BtwPanel(Vertical):
         if self.running:
             self.post_message(BtwPanel.InterruptRequested())
             return
-        text = self.query_one(BtwInputRow).draft.strip()
+        row = self.query_one(BtwInputRow)
+        if row.queued:
+            return
+        text = row.draft.strip()
         if text:
             self.post_message(BtwPanel.FollowUpSubmitted(self.thread_id, text))

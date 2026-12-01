@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from rich.text import Text
+from textual import events
 from textual.widgets import Button, Static
 
 from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPanel
@@ -133,24 +134,40 @@ async def test_a_queued_follow_up_waits_and_returns_to_the_composer_on_esc(tmp_p
         # A running round holds the card; the composer's submit queues behind it.
         panel.begin("run-1", "Running?", thread_id="t-1")
         await _settle(app, pilot)
-        _composer(panel).load_text("Follow up?")
+        composer = _composer(panel)
+        composer.load_text("Follow up?")
         controller.submit_follow_up("t-1", "Follow up?")
         await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
         (request,) = [event for event in bus.published if isinstance(event, SideQuestionRequested)]
         assert request.queued is True
         await wait_for(lambda: controller._pending_id == request.request_id, pilot=pilot)
         assert _queued_note(panel).display
-        assert _composer(panel).text == ""
+        # Queued text stays visible in muted read-only state; editing and Enter are blocked.
+        assert composer.text == "Follow up?"
+        assert composer.read_only is True
+        assert composer.has_class("-locked")
 
-        # Esc on the focused composer cancels the queue and gives the text back.
-        _composer(panel).focus()
+        composer.focus()
+        await pilot.press("x", "enter")
+        composer.post_message(events.Paste("pasted"))
+        await _settle(app, pilot)
+        assert composer.text == "Follow up?"
+        assert len([event for event in bus.published if isinstance(event, SideQuestionRequested)]) == 1
+
+        # First Esc cancels the queue and unlocks the text for editing; second Esc clears the draft.
         assert controller.handle_escape(composer_focused=True) is True
         await _settle(app, pilot)
         assert controller._pending_id == ""
         assert not _queued_note(panel).display
-        assert _composer(panel).text == "Follow up?"
+        assert composer.read_only is False
+        assert not composer.has_class("-locked")
+        assert composer.text == "Follow up?"
         cancels = [event for event in bus.published if isinstance(event, SideQuestionCancelled)]
         assert any(event.request_id == request.request_id for event in cancels)
+
+        assert controller.handle_escape(composer_focused=True) is True
+        await _settle(app, pilot)
+        assert composer.text == ""
 
 
 async def test_the_esc_ladder_interrupts_before_it_closes(tmp_path: Any) -> None:
@@ -291,8 +308,8 @@ async def test_interrupting_the_running_round_returns_the_queued_follow_up_to_th
         assert _shown_questions(panel) == ["Running?"]
 
 
-async def test_a_follow_up_round_starting_keeps_the_draft_typed_after_it_queued(tmp_path: Any) -> None:
-    """The composer holds the thread's live draft: a round starting never loads an older one over it."""
+async def test_a_follow_up_round_starting_clears_and_unlocks_the_queued_composer(tmp_path: Any) -> None:
+    """While queued the composer displays the queued text read-only; once the round starts it unlocks and clears."""
     app = make_chrys_app(tmp_path)
     async with app.run_test(size=(100, 30)) as pilot:
         panel = app.screen.query_one(BtwPanel)
@@ -303,21 +320,24 @@ async def test_a_follow_up_round_starting_keeps_the_draft_typed_after_it_queued(
         controller._pending_thread = "t-1"
         controller._pending_text = "Queued question?"
         panel.begin("q1", "First?", thread_id="t-1")
+        panel.show_queued_text("Queued question?")
         await _settle(app, pilot)
 
-        # The user types a new draft while the queued round waits.
-        _composer(panel).load_text("typed while waiting")
+        composer = _composer(panel)
+        assert composer.text == "Queued question?"
+        assert composer.read_only is True
+        assert composer.has_class("-locked")
 
         origin = InvocationOrigin(
             kind="side_question", session_id=controller._session_id, invocation_id="q2", parent=None
         )
-        await controller.on_delta(
-            InvocationContentDelta(origin=origin, agent_name="", segment_id="s1", channel="answer", text="part")
-        )
+        await controller.on_started(InvocationSideQuestionStarted(origin=origin))
         await _settle(app, pilot)
 
         assert panel.request_id == "q2"
-        assert _composer(panel).text == "typed while waiting"
+        assert composer.text == ""
+        assert composer.read_only is False
+        assert not composer.has_class("-locked")
 
 
 async def test_newline_shortcuts_insert_line_breaks_and_enter_submits(tmp_path: Any) -> None:
@@ -922,12 +942,22 @@ async def test_submitted_draft_does_not_reappear_after_thread_switch_or_reopen(
         if queue_follow_ups:
             panel.begin("running", "Running?", thread_id="t-1", append=True)
         controller.submit_follow_up("t-1", "cached draft")
-        await wait_for(lambda: _composer(panel).text == "", pilot=pilot)
-        assert "t-1" not in panel._drafts
-
         if queue_follow_ups:
-            controller._take_pending()
+            await wait_for(lambda: bool(controller._pending_id), pilot=pilot)
+            assert _composer(panel).text == "cached draft"
+            assert _composer(panel).read_only is True
+            assert "t-1" not in panel._drafts
+            pending_id = controller._pending_id
+            await controller.on_started(
+                InvocationSideQuestionStarted(origin=_side_origin("s1", pending_id, thread_id="t-1"))
+            )
+            await _settle(app, pilot)
+            assert _composer(panel).text == ""
+            assert _composer(panel).read_only is False
             panel.running = False
+        else:
+            await wait_for(lambda: _composer(panel).text == "", pilot=pilot)
+            assert "t-1" not in panel._drafts
         await panel.show_thread("open-4", (second,), "t-2")
         await panel.show_thread("open-5", (first,), "t-1")
         await _settle(app, pilot)
@@ -1093,7 +1123,7 @@ async def test_raced_second_follow_up_refusal_keeps_existing_queued_indicator(tm
         controller._pending_id = "r2"
         controller._pending_thread = "t-1"
         controller._pending_text = "Already queued?"
-        panel.set_composer_queued(True)
+        panel.show_queued_text("Already queued?")
         await _settle(app, pilot)
 
         raced = SideQuestionRequested(session_id="s1", request_id="r3", question="Too late?", thread_id="t-1")
@@ -1102,4 +1132,7 @@ async def test_raced_second_follow_up_refusal_keeps_existing_queued_indicator(tm
 
         assert controller._pending_id == "r2"
         assert _queued_note(panel).display
-        assert _composer(panel).text == "Too late?"
+        assert _composer(panel).text == "Already queued?"
+        assert _composer(panel).read_only is True
+        assert _composer(panel).has_class("-locked")
+        assert "t-1" not in panel._drafts

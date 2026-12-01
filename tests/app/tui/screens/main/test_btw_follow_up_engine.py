@@ -241,6 +241,9 @@ async def test_dequeued_follow_up_cancels_on_close_or_main_bar_escape(
         composer.load_text("Second?")
         await session.pilot.press("enter")
         await wait_for(lambda: bool(controller._pending_id), pilot=session.pilot)
+        assert composer.text == "Second?"
+        assert composer.read_only is True
+        assert composer.has_class("-locked")
 
         r1_release.set()
         await wait_for(
@@ -248,6 +251,9 @@ async def test_dequeued_follow_up_cancels_on_close_or_main_bar_escape(
             pilot=session.pilot,
             description="dequeued follow-up is running on both engine and card",
         )
+        assert composer.text == ""
+        assert composer.read_only is False
+        assert not composer.has_class("-locked")
 
         if cancel_action == "close_button":
             await click_when_settled(session.pilot, "#btw-close")
