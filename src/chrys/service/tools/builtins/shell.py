@@ -28,6 +28,7 @@ import functools
 import logging
 import os
 import struct
+import subprocess
 import sys
 import time
 from collections import deque
@@ -129,6 +130,11 @@ shell_result_metadata: ContextVar[dict[str, object] | None] = ContextVar("shell_
 
 shell_background_request: ContextVar[asyncio.Event | None] = ContextVar("shell_background_request", default=None)
 """Set by ``ToolEventMiddleware`` for the main agent's shell calls: once set, the command moves to the background."""
+
+shell_approval_source: ContextVar[str] = ContextVar("shell_approval_source", default="")
+"""How the running shell call was admitted: ``auto`` when the approval layer
+auto-approved it without asking, ``user`` when a person (or a remembered grant)
+approved it, and empty when no approval decision was involved."""
 
 
 def _record_shell_exit_code(returncode: int) -> None:
@@ -371,7 +377,33 @@ keep the normal shell environment.
 """
 
 
-def _approval_safe_env() -> dict[str, str]:
+_git_no_lazy_fetch_supported: bool | None = None
+
+
+def git_supports_no_lazy_fetch() -> bool:
+    """Whether PATH's Git understands ``--no-lazy-fetch`` (and its env var).
+
+    Older Git ignores ``GIT_NO_LAZY_FETCH``, so a partial clone can still start
+    an on-demand fetch. The approval layer uses this to decide whether a Git
+    query may be auto-approved without that guarantee.
+    """
+    global _git_no_lazy_fetch_supported
+    if _git_no_lazy_fetch_supported is None:
+        try:
+            completed = subprocess.run(
+                ["git", "--no-lazy-fetch", "--version"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+            _git_no_lazy_fetch_supported = completed.returncode == 0
+        except OSError, subprocess.SubprocessError:
+            _git_no_lazy_fetch_supported = False
+    return _git_no_lazy_fetch_supported
+
+
+def _approval_safe_env(*, no_lazy_fetch: bool = False) -> dict[str, str]:
     """The environment for an approval-safe command, without startup/config hooks."""
     env = build_shell_subprocess_env()
     for name in _APPROVAL_SAFE_ENV_DROP:
@@ -387,9 +419,11 @@ def _approval_safe_env() -> dict[str, str]:
     # config file enables an index-backed mode.
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     env["PIP_NO_INDEX"] = "1"
-    # Auto-approved Git queries must not start on-demand fetches for missing
-    # objects in a partial clone.
-    env["GIT_NO_LAZY_FETCH"] = "1"
+    if no_lazy_fetch:
+        # Auto-approved Git queries must not start on-demand fetches for
+        # missing objects in a partial clone. User-approved queries keep the
+        # normal lazy-fetch behavior.
+        env["GIT_NO_LAZY_FETCH"] = "1"
     # Keep Git's global/system config for read-only semantics (core.excludesFile,
     # safe.directory), including the user's GIT_CONFIG_GLOBAL/SYSTEM/NOSYSTEM,
     # but pin every key that can execute another program. The inherited
@@ -720,6 +754,7 @@ async def _spawn_pty(
     *,
     direct_argv: Sequence[str] | None = None,
     sanitized: bool = False,
+    no_lazy_fetch: bool = False,
 ) -> _Command:
     """Start *command* with its output on a PTY (Unix only).
 
@@ -738,7 +773,7 @@ async def _spawn_pty(
         flags = fcntl.fcntl(master, fcntl.F_GETFL)
         fcntl.fcntl(master, fcntl.F_SETFL, flags | posix_os.O_NONBLOCK)
 
-        env = _approval_safe_env() if sanitized else build_shell_subprocess_env()
+        env = _approval_safe_env(no_lazy_fetch=no_lazy_fetch) if sanitized else build_shell_subprocess_env()
 
         def _setup_pty() -> None:
             posix_os.setsid()
@@ -841,6 +876,7 @@ async def _spawn_pipe(
     *,
     direct_argv: Sequence[str] | None = None,
     sanitized: bool = False,
+    no_lazy_fetch: bool = False,
 ) -> _Command:
     """Start *command* with its output on pipes (the Windows backend).
 
@@ -849,7 +885,7 @@ async def _spawn_pipe(
     stopped with it. *direct_argv* and *sanitized* have the same meaning as in
     :func:`_spawn_pty`.
     """
-    env = _approval_safe_env() if sanitized else build_shell_subprocess_env()
+    env = _approval_safe_env(no_lazy_fetch=no_lazy_fetch) if sanitized else build_shell_subprocess_env()
     prepared = command if direct_argv is not None else _prepare_pipe_command(command, shell)
     argv_variants = (
         _direct_argv_variants(direct_argv) if direct_argv is not None else _shell_argv_variants(shell, prepared)
@@ -1144,13 +1180,36 @@ class ShellTools:
             sanitized = True
             if decision.command.execution == "exec":
                 argv = decision.command.argv
+        # Only an auto-approved Git query loses on-demand fetches; a query the
+        # user approved keeps the terminal's normal lazy-fetch behavior.
+        no_lazy_fetch = sanitized and shell_approval_source.get() == "auto" and git_supports_no_lazy_fetch()
 
         if tasks is None:
-            return await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized)
+            return await self._run(
+                command,
+                reason,
+                cwd,
+                timeout,
+                budget,
+                workdir,
+                argv=argv,
+                sanitized=sanitized,
+                no_lazy_fetch=no_lazy_fetch,
+            )
         # A stop file may come from another tool: stop its task before a new
         # command can reach for the same port or files.
         stopped = await tasks.stop_requested()
-        result = await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized)
+        result = await self._run(
+            command,
+            reason,
+            cwd,
+            timeout,
+            budget,
+            workdir,
+            argv=argv,
+            sanitized=sanitized,
+            no_lazy_fetch=no_lazy_fetch,
+        )
         stopped += [task for task in await tasks.stop_requested() if task not in stopped]
         return _with_stop_notes(result, stopped)
 
@@ -1165,6 +1224,7 @@ class ShellTools:
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
+        no_lazy_fetch: bool = False,
     ) -> str:
         shell = self._shell
         try:
@@ -1175,12 +1235,26 @@ class ShellTools:
                 # See ``preserve_console_mode`` for the full rationale.
                 with preserve_console_mode():
                     stdout, returncode, stderr = await self._execute_pipe(
-                        command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized
+                        command,
+                        shell,
+                        cwd,
+                        timeout,
+                        reason,
+                        argv=argv,
+                        sanitized=sanitized,
+                        no_lazy_fetch=no_lazy_fetch,
                     )
                 captures: tuple[CapturedOutput, ...] = (stdout, stderr)
             else:
                 merged, returncode = await self._execute_pty(
-                    command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized
+                    command,
+                    shell,
+                    cwd,
+                    timeout,
+                    reason,
+                    argv=argv,
+                    sanitized=sanitized,
+                    no_lazy_fetch=no_lazy_fetch,
                 )
                 captures = (merged,)
             _record_shell_exit_code(returncode)
@@ -1320,9 +1394,10 @@ class ShellTools:
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
+        no_lazy_fetch: bool = False,
     ) -> tuple[CapturedOutput, int]:
         """Run *command* in a PTY (Unix only). Returns ``(output, returncode)``."""
-        run = await _spawn_pty(command, shell, cwd, direct_argv=argv, sanitized=sanitized)
+        run = await _spawn_pty(command, shell, cwd, direct_argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)
         returncode = await self._follow(run, command, reason, cwd, timeout)
         (output,) = run.captured()
         return output, returncode
@@ -1337,9 +1412,10 @@ class ShellTools:
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
+        no_lazy_fetch: bool = False,
     ) -> tuple[CapturedOutput, int, CapturedOutput]:
         """Run *command* with pipes (Windows fallback). Returns ``(stdout, returncode, stderr)``."""
-        run = await _spawn_pipe(command, shell, cwd, direct_argv=argv, sanitized=sanitized)
+        run = await _spawn_pipe(command, shell, cwd, direct_argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)
         returncode = await self._follow(run, command, reason, cwd, timeout)
         stdout, stderr = run.captured()
         return stdout, returncode, stderr

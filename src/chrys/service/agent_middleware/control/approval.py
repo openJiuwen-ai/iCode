@@ -352,7 +352,12 @@ class ApprovalMiddleware(FunctionMiddleware):
         approval_safe = None
         shell_identity_unknown = False
         if tool_kind == KIND_SHELL:
-            from chrys.service.tools.builtins.shell import shell_identity_is_renamed, shell_name_for_tool
+            from chrys.service.tools.builtins.shell import (
+                git_supports_no_lazy_fetch,
+                shell_approval_source,
+                shell_identity_is_renamed,
+                shell_name_for_tool,
+            )
             from chrys.service.tools.builtins.shell_filter import classify_shell_for_approval, simple_command_argv
 
             raw = context.arguments
@@ -407,17 +412,23 @@ class ApprovalMiddleware(FunctionMiddleware):
         # best-effort ``read_only`` shell filter.
         if tool_kind == KIND_SHELL and shell_command:
             if approval_safe is not None and approval_safe.safe and not sensitive_shell:
-                self._decisions.append(
-                    _decision(
-                        request_id="",
-                        tool_name=tool_name,
-                        status="auto_approved",
-                        call_id=call_id,
-                        tool_order=tool_order,
+                git_needs_lazy_guard = approval_safe.command is not None and approval_safe.command.argv[:1] == ("git",)
+                if not git_needs_lazy_guard or await asyncio.to_thread(git_supports_no_lazy_fetch):
+                    self._decisions.append(
+                        _decision(
+                            request_id="",
+                            tool_name=tool_name,
+                            status="auto_approved",
+                            call_id=call_id,
+                            tool_order=tool_order,
+                        )
                     )
-                )
-                await call_next()
-                return
+                    token = shell_approval_source.set("auto")
+                    try:
+                        await call_next()
+                    finally:
+                        shell_approval_source.reset(token)
+                    return
             if approval_safe is not None and not approval_safe.safe:
                 logger.debug("Shell command requires approval (%s)", approval_safe.reason)
 
@@ -517,8 +528,14 @@ class ApprovalMiddleware(FunctionMiddleware):
                 )
                 decision["grant_ids"] = json.dumps(reuse.grant_ids)
                 self._decisions.append(decision)
+                from chrys.service.tools.builtins.shell import shell_approval_source as _approval_source
+
                 with approved_targets(reuse.targets):
-                    await call_next()
+                    token = _approval_source.set("user")
+                    try:
+                        await call_next()
+                    finally:
+                        _approval_source.reset(token)
                 return
 
         request_id = uuid4().hex[:_SHORT_ID_LEN]
@@ -742,7 +759,13 @@ class ApprovalMiddleware(FunctionMiddleware):
             elif remember_choice and binding is not None and reuse is not None and reuse.candidate is not None:
                 await self._remember(binding, reuse.candidate, remember_choice)
             with approved_targets(targets):
-                await call_next()
+                from chrys.service.tools.builtins.shell import shell_approval_source as _approval_source
+
+                token = _approval_source.set("user")
+                try:
+                    await call_next()
+                finally:
+                    _approval_source.reset(token)
         else:
             # Return error result — LLM sees rejection and can respond naturally.
             # Set metadata flag so ToolEventMiddleware can detect rejection

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import chrys.service.tools.builtins.shell as shell_module
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
 from chrys.foundation.models.session_env import SessionEnvironment
@@ -263,3 +264,48 @@ async def test_executable_or_expandable_shell_commands_require_the_dialog(comman
 
     assert called.await_count == 0
     assert requests[0].args["command"] == command
+
+
+async def test_git_auto_approval_requires_a_git_that_can_disable_lazy_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Git without GIT_NO_LAZY_FETCH support, auto-approved queries could fetch."""
+    monkeypatch.setattr(shell_module, "git_supports_no_lazy_fetch", lambda: False)
+    bus = EventBus()
+    requests = await _record_requests(bus)
+    middleware = _middleware(bus)
+    called = AsyncMock()
+
+    task = asyncio.create_task(
+        middleware.process(FunctionInvocationContext(_shell_tool(), {"command": "git log --oneline"}), called)
+    )
+    await wait_for(lambda: len(requests) == 1, description="old-git approval request")
+    assert called.await_count == 0
+
+    await bus.publish(ApprovalResponse(request_id=requests[0].request_id, approved=False, reason="test"))
+    await task
+
+    assert called.await_count == 0
+
+
+@pytest.mark.parametrize("approve", [False, True])
+async def test_approval_source_reaches_the_shell_tool(approve: bool) -> None:
+    """Auto-approved runs mark the source; dialog-approved runs mark the user."""
+    bus = EventBus()
+    requests = await _record_requests(bus)
+    middleware = _middleware(bus)
+    seen: dict[str, str] = {}
+    command = "git status --short" if approve else "git log --oneline"
+
+    async def call_next() -> None:
+        seen["source"] = shell_module.shell_approval_source.get()
+
+    task = asyncio.create_task(
+        middleware.process(FunctionInvocationContext(_shell_tool(), {"command": command}), call_next)
+    )
+    if approve:
+        await wait_for(lambda: len(requests) == 1, description="approval request")
+        await bus.publish(ApprovalResponse(request_id=requests[0].request_id, approved=True, reason="test"))
+    await task
+
+    assert seen["source"] == ("user" if approve else "auto")

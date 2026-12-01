@@ -3904,6 +3904,7 @@
       ],
       "ApprovalMiddleware.process": [
         ["awaitable", "await call_next()", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(git_supports_no_lazy_fetch)", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
@@ -5686,11 +5687,11 @@
         ["wrapper", "await bound_process_output(self._session_dir, 'shell', canonical, budget, captures, lead=lead)", "unresolved", "chrys.service.tools.spill.bound_process_output"]
       ],
       "ShellTools._execute_pipe": [
-        ["wrapper", "await _spawn_pipe(command, shell, cwd, direct_argv=argv, sanitized=sanitized)", "unresolved", "chrys.service.tools.builtins.shell._spawn_pipe"],
+        ["wrapper", "await _spawn_pipe(command, shell, cwd, direct_argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)", "unresolved", "chrys.service.tools.builtins.shell._spawn_pipe"],
         ["wrapper", "await self._follow(run, command, reason, cwd, timeout)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._follow"]
       ],
       "ShellTools._execute_pty": [
-        ["wrapper", "await _spawn_pty(command, shell, cwd, direct_argv=argv, sanitized=sanitized)", "unresolved", "chrys.service.tools.builtins.shell._spawn_pty"],
+        ["wrapper", "await _spawn_pty(command, shell, cwd, direct_argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)", "unresolved", "chrys.service.tools.builtins.shell._spawn_pty"],
         ["wrapper", "await self._follow(run, command, reason, cwd, timeout)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._follow"]
       ],
       "ShellTools._follow": [
@@ -5701,8 +5702,8 @@
         ["wrapper", "await self._bound_result('\\n'.join(parts), budget, captures)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._bound_result"]
       ],
       "ShellTools._run": [
-        ["wrapper", "await self._execute_pipe(command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._execute_pipe"],
-        ["wrapper", "await self._execute_pty(command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._execute_pty"],
+        ["wrapper", "await self._execute_pipe(command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._execute_pipe"],
+        ["wrapper", "await self._execute_pty(command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._execute_pty"],
         ["wrapper", "await self._bound_result('\\n'.join(parts), budget, captures)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._bound_result"],
         ["wrapper", "await self._output_then(exc.run.captured(), budget, f'[{stopped}]', f'[exit_code: {exc.run.returncode}]')", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._output_then"],
         ["wrapper", "await self._backgrounded_result(exc.task, exc.captures, timeout, budget)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._backgrounded_result"],
@@ -5710,9 +5711,9 @@
       ],
       "ShellTools.execute": [
         ["thread_pool", "await asyncio.to_thread(physical_dir, cwd)", "unresolved"],
-        ["wrapper", "await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._run"],
+        ["wrapper", "await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._run"],
         ["awaitable", "await tasks.stop_requested()", "unresolved"],
-        ["wrapper", "await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._run"],
+        ["wrapper", "await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._run"],
         ["awaitable", "await tasks.stop_requested()", "unresolved"]
       ],
       "_Command._close": [
