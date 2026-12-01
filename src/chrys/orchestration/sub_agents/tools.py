@@ -334,6 +334,7 @@ class SubAgentTools:
         mutation_tracker: MutationTracker | None = None,
         mutation_coordinator: MutationCoordinator | None = None,
         approval_mode: ApprovalMode = ApprovalMode.MANUAL,
+        allow_git_writes: Callable[[], bool] = lambda: True,
         approval_judge: ApprovalJudge | None = None,
         workspace_roots: list[str] | None = None,
         approval_log_dir: Path | None = None,
@@ -371,6 +372,7 @@ class SubAgentTools:
         self._mutation_tracker = mutation_tracker
         self._mutation_coordinator = mutation_coordinator
         self._approval_mode = approval_mode
+        self._allow_git_writes = allow_git_writes
         self._approval_judge = approval_judge
         self._workspace_roots = list(workspace_roots or [])
         self._approval_log_dir = approval_log_dir
@@ -1882,6 +1884,7 @@ class SubAgentTools:
                                 caller_name=self._display_names.get(tool_name, tool_name),
                                 workspace_roots=self._workspace_roots,
                                 approval_mode=self._approval_mode,
+                                allow_git_writes=self._allow_git_writes,
                                 approval_judge=self._approval_judge,
                                 approval_log_dir=self._approval_log_dir,
                                 workspace_cwd=self._workspace_cwd,

@@ -36,7 +36,6 @@ if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.screens.main.dialog_controllers import (
         AgentLoadDialogHandle,
-        ApprovalBypassDecision,
         ApprovalDialogHandle,
         ApprovalResponseWorker,
         ApprovalTimer,
@@ -427,7 +426,7 @@ class DialogGatewayView(Protocol):
     """UI operations required by dialog queue controllers."""
 
     async def build_approval_body(self, event: ApprovalRequest) -> object | None: ...
-    def approval_body_bypass(self, body: object | None) -> ApprovalBypassDecision | None: ...
+    def approval_body_no_preview(self, body: object | None) -> str: ...
     def show_approval_dialog(
         self,
         event: ApprovalRequest,
@@ -493,6 +492,7 @@ class DialogGatewayCallbacks(Protocol):
         remember_choice: ReuseChoice = "",
     ) -> ApprovalResponseWorker | None: ...
     async def publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None: ...
+    async def publish_no_preview(self, event: ApprovalRequest) -> None: ...
     def handle_ask_user_response(self, request_id: str, answers: tuple[AskUserAnswer, ...]) -> None: ...
     def publish_hook_confirmation_answer(
         self, session_id: str | None, request_id: str, answer: HookConfirmationAnswer
