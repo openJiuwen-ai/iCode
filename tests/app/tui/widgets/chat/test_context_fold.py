@@ -16,6 +16,7 @@ from chrys.app.tui.widgets.chat.live_process_row import LiveProcessRow
 from chrys.app.tui.widgets.chat.messages import AgentMessage, MessageCopyButton
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
+from chrys.app.tui.widgets.chat.waiting_row import WaitingRow
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.service.context.providers.history import CompressedBlock
 from chrys.service.state.folds import FoldItem
@@ -223,6 +224,13 @@ async def test_opening_a_long_summary_at_the_bottom_keeps_its_title_and_first_li
         await panel.add_system("\n".join(f"Earlier line {index}" for index in range(earlier_lines)))
         await panel.add_context_fold("ctx", "\n".join(f"Summary line {index}" for index in range(95)))
         panel.agent_running = running
+        if running:
+            # Its delayed appearance moves the anchored title, including between a mouse press and click.
+            await wait_for(
+                lambda: panel.query_one(WaitingRow).display,
+                pilot=pilot,
+                description="the running turn's waiting row is shown",
+            )
         title, body = panel.query_one(ContextFoldWidget).query(Static)
         await wait_for(
             lambda: screen_is_settled(pilot.app, pilot.app.screen), pilot=pilot, description="the marker is laid out"

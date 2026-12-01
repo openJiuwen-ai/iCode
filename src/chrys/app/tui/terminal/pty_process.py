@@ -19,7 +19,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from functools import partial
-from time import monotonic, sleep
+from time import monotonic
 from typing import Final, Protocol
 
 from chrys.app.tui.terminal._pty_backend import (
@@ -40,6 +40,8 @@ from chrys.foundation.platform.pty_output import PtyOutputProtocol
 _BURST_GAP: Final = 1 / 100
 _BURST_WINDOW: Final = 1 / 60
 _READ_SIZE: Final = 64 * 1024
+_EXIT_DRAIN_WINDOW: Final = 1.0
+_INPUT_CHUNK_SIZE: Final = 4096
 
 
 # pywinpty loads with this module, which only a starting shell imports.
@@ -293,11 +295,12 @@ class _ConPtyProcess:
         self._output: asyncio.Queue[str] = asyncio.Queue()
         self._ended = False
         self._write_lock = asyncio.Lock()
+        self._reader_stop = threading.Event()
         self.size: tuple[int, int] | None = size
         # One thread for the life of the program. A thread per read costs more than the read.
         threading.Thread(
             target=_pump_conpty_output,
-            args=(pty, self._output, asyncio.get_running_loop()),
+            args=(pty, self._output, asyncio.get_running_loop(), self._reader_stop),
             daemon=True,
             name="chrys-winpty-reader",
         ).start()
@@ -309,7 +312,8 @@ class _ConPtyProcess:
         pty = WINPTY_FACTORY(columns, lines)
         # CreateProcess takes the environment as one block: NUL after each entry, NUL at the end.
         environment = "\0".join(f"{name}={value}" for name, value in env.items()) + "\0\0"
-        pty.spawn(subprocess.list2cmdline(argv), cwd=cwd, env=environment)
+        # appname is an executable, not a command line: pywinpty quotes it as one path.
+        pty.spawn(argv[0], cmdline=subprocess.list2cmdline(argv[1:]) or None, cwd=cwd, env=environment)
         return cls(pty, (columns, lines))
 
     async def read(self) -> str:
@@ -326,14 +330,19 @@ class _ConPtyProcess:
 
     async def write(self, data: str) -> bool:
         async with self._write_lock:
-            if (pty := self._pty) is None:
+            if self._pty is None:
                 return False
             # A ConPTY is typed into in text. What is not text cannot be said to it at all.
             text = data if data.isascii() else data.encode("utf-8", "ignore").decode("utf-8")
-            try:
-                await asyncio.to_thread(pty.write, text)
-            except _CONPTY_ERRORS:
-                return False
+            # pywinpty bounds each native write to ten seconds. Keep a large paste from sharing
+            # that single deadline, and let shutdown stop it between whole Unicode characters.
+            for offset in range(0, len(text), _INPUT_CHUNK_SIZE):
+                if (pty := self._pty) is None:
+                    return False
+                try:
+                    await asyncio.to_thread(pty.write, text[offset : offset + _INPUT_CHUNK_SIZE])
+                except _CONPTY_ERRORS:
+                    return False
         return True
 
     async def resize(self, columns: int, lines: int) -> bool:
@@ -348,10 +357,13 @@ class _ConPtyProcess:
         return True
 
     def kill(self) -> None:
+        # Keep the process handle alive until its PID has been signalled.
         if self._pid is not None:
             with suppress(OSError):
                 os.kill(self._pid, signal.SIGTERM)
         self._release()
+        # Forced shutdown must not keep draining a noisy descendant after its shell has died.
+        self._reader_stop.set()
         # The pump may not have said goodbye yet, and a reader must not wait for it.
         self._output.put_nowait("")
 
@@ -363,12 +375,15 @@ class _ConPtyProcess:
         self._pid = None
 
 
-def _pump_conpty_output(pty: WinPTYProtocol, output: asyncio.Queue[str], loop: asyncio.AbstractEventLoop) -> None:
+def _pump_conpty_output(
+    pty: WinPTYProtocol, output: asyncio.Queue[str], loop: asyncio.AbstractEventLoop, stop: threading.Event
+) -> None:
     """Move a ConPTY's output to ``output``, a burst at a time, ending with an empty string.
 
-    Runs in a thread of its own. The reads poll instead of blocking because the pipe outlives the
-    program: the PTY object holds it open, so a blocking read would never return after the program
-    exits, and nothing would get to ask whether it is still alive.
+    Runs in a thread of its own. pywinpty closes its reader channel after draining the output;
+    that EOF, rather than the child process's exit, marks the end of the stream. Blocking on the
+    channel also lets an idle terminal sleep instead of polling it. Once the shell has exited,
+    bound the drain so a descendant that keeps writing cannot hold the terminal open.
     """
 
     def deliver(text: str) -> None:
@@ -376,34 +391,54 @@ def _pump_conpty_output(pty: WinPTYProtocol, output: asyncio.Queue[str], loop: a
         with suppress(RuntimeError):
             loop.call_soon_threadsafe(output.put_nowait, text)
 
-    while pty.isalive():
-        try:
-            first = pty.read(blocking=False)
-        except (EOFError, *_CONPTY_ERRORS):
-            break
-        if not first:
-            sleep(_BURST_GAP)
-            continue
-        chunks = [first]
-        deadline = monotonic() + _BURST_WINDOW
-        paused = False
-        while monotonic() < deadline and pty.isalive():
+    drain_until: float | None = None
+    try:
+        while not stop.is_set():
             try:
-                chunk = pty.read(blocking=False)
-            except Exception:
+                first = pty.read(blocking=True)
+                if stop.is_set():
+                    break
+                if not first and pty.iseof():
+                    break
+                if drain_until is None and not pty.isalive():
+                    drain_until = monotonic() + _EXIT_DRAIN_WINDOW
+                if drain_until is not None and monotonic() >= drain_until:
+                    # End native production, but keep the data already queued before its EOF.
+                    # Retry on later bursts if no I/O was pending at this particular instant.
+                    with suppress(*_CONPTY_ERRORS):
+                        pty.cancel_io()
+                if not first:
+                    continue
+            except (EOFError, *_CONPTY_ERRORS):
                 break
-            if chunk:
-                chunks.append(chunk)
-                paused = False
-            elif paused:
+            chunks = [first]
+            deadline = monotonic() + _BURST_WINDOW
+            paused = False
+            ended = False
+            while not stop.is_set() and monotonic() < deadline:
+                try:
+                    chunk = pty.read(blocking=False)
+                except (EOFError, *_CONPTY_ERRORS):
+                    ended = True
+                    break
+                if chunk:
+                    chunks.append(chunk)
+                    paused = False
+                elif paused:
+                    break
+                else:
+                    # Nothing ready. One pause for more, and the burst is over if none comes.
+                    paused = True
+                    stop.wait(_BURST_GAP)
+            if stop.is_set():
                 break
-            else:
-                # Nothing ready. One pause for more, and the burst is over if none comes.
-                paused = True
-                sleep(_BURST_GAP)
-        deliver("".join(chunks))
-    # What the program wrote on its way out is still in the pipe.
-    with suppress(Exception):
-        while last := pty.read(blocking=False):
-            deliver(last)
-    deliver("")
+            deliver("".join(chunks))
+            if ended:
+                break
+    finally:
+        deliver("")
+        if stop.is_set():
+            # ConPTY shares its input/output pipe. A pending write can otherwise keep the PTY
+            # alive after this reader ends; cancel it here while this thread still owns the PTY.
+            with suppress(*_CONPTY_ERRORS):
+                pty.cancel_io()

@@ -1711,7 +1711,7 @@ async def test_a_withdrawal_mid_prepend_waits_for_the_replay_then_removes_each_a
         await asyncio.sleep(0)
         assert not withdrawal.done()
         gate.release.set()
-        await asyncio.wait_for(withdrawal, timeout=DEFAULT_WAIT_TIMEOUT)
+        await withdrawal
 
         withdrawn = {"answer 0\n\nmore about 0", f"answer {_TURNS - 1}\n\nmore about {_TURNS - 1}"}
         assert _message_texts(cp) == [text for _, text in _expected_messages() if text not in withdrawn]
@@ -1850,7 +1850,7 @@ async def test_retirement_mid_prepend_waits_and_removes_the_whole_failed_turn(
             await asyncio.sleep(0)
             assert not cleanup.done()
             gate.release.set()
-            await asyncio.wait_for(cleanup, timeout=DEFAULT_WAIT_TIMEOUT)
+            await cleanup
             cp.apply_turn_started(1)
             assert [message.text for message in cp.query(UserMessage)] == ["Replacement"]
             assert [(item.summary, item.turn_index) for item in cp.toc_items] == [("Replacement", 1)]
