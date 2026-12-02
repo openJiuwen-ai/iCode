@@ -599,3 +599,30 @@ def elide_middle(text: str, max_width: int) -> str:
     # head_budget + 1 + tail_budget == max_width -- no second pass needed.
     _fit_side(text, clusters, tail_indices, tail_budget, keep_left=False)
     return _render_elision(text, clusters, head_indices, tail_indices)
+
+
+def elide_middle_whole(text: str, max_width: int) -> str:
+    """Narrow *text* to *max_width* cells, eliding the middle at whole clusters.
+
+    Not ``elide_middle``: that one may split a cluster to spend the budget exactly, which
+    is right for the text search reads but wrong for a cell a person has to look at. Both
+    the listing's stored 24-cell text and the narrower column come from here, so a query
+    finds exactly what the narrowed cell can still show a grapheme of.
+    """
+    if max_width <= 0:
+        return ""
+    if text.isascii() and text.isprintable():
+        # Every ASCII character is its own cluster, so cutting at cluster boundaries is
+        # cutting at characters. The listing rebuilds this cell for every search
+        # candidate, and the cluster walk costs about twice as much on long names.
+        if len(text) <= max_width:
+            return text
+        budget = max_width - 1  # the ellipsis cell
+        tail_budget = budget // 2
+        head_budget = budget - tail_budget
+        return f"{text[:head_budget]}…{text[len(text) - tail_budget :]}"
+    if cell_len(text) <= max_width:
+        return text
+    budget = max_width - 1  # the ellipsis cell
+    tail = budget // 2
+    return f"{take_cells(text, budget - tail)}…{take_cells(text, tail, tail=True)}"
