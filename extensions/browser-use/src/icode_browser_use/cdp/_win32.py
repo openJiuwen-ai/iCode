@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import logging
 import os
 import struct
@@ -39,26 +40,20 @@ _WIN_THREAD_ENTRY_BYTES: Final = 28
 _WIN_INVALID_HANDLE: Final = ctypes.c_void_p(-1).value
 _WIN_RESUME_FAILED: Final = 0xFFFFFFFF
 
-_WIN_KERNEL32_SPECS: Final[tuple[tuple[str, list[Any], Any], ...]] = (
-    ("OpenProcess", [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p),
-    ("WaitForSingleObject", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32),
-    ("CreateJobObjectW", [ctypes.c_void_p, ctypes.c_wchar_p], ctypes.c_void_p),
-    ("SetInformationJobObject", [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
-    (
-        "QueryInformationJobObject",
-        [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)],
-        ctypes.c_int,
-    ),
-    ("AssignProcessToJobObject", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
-    ("TerminateJobObject", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
-    ("TerminateProcess", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
-    ("CloseHandle", [ctypes.c_void_p], ctypes.c_int),
-    ("CreateToolhelp32Snapshot", [ctypes.c_uint32, ctypes.c_uint32], ctypes.c_void_p),
-    ("Thread32First", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
-    ("Thread32Next", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
-    ("OpenThread", [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p),
-    ("ResumeThread", [ctypes.c_void_p], ctypes.c_uint32),
-)
+
+def _pin(library: Any, symbol: str, restype: Any, *argtypes: Any) -> None:
+    fn = getattr(library, symbol)
+    fn.restype = restype
+    fn.argtypes = list(argtypes)
+
+
+def _pin_process_exports(dll: Any) -> None:
+    from ctypes import wintypes
+
+    _pin(dll, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    _pin(dll, "TerminateProcess", wintypes.BOOL, wintypes.HANDLE, wintypes.UINT)
+    _pin(dll, "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
+    _pin(dll, "OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 
 
 def windows_system_exe(*parts: str) -> str:
@@ -77,13 +72,17 @@ def windows_hidden_kwargs() -> dict[str, Any]:
     return {"startupinfo": info, "creationflags": _CREATE_NEW_CONSOLE}
 
 
-def _kernel32() -> Any:
+@functools.cache
+def _cached_kernel32() -> Any:
     dll = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
-    for fn_name, argtypes, restype in _WIN_KERNEL32_SPECS:
-        fn = getattr(dll, fn_name)
-        fn.argtypes = argtypes
-        fn.restype = restype
+    _pin_process_exports(dll)
+    _pin_job_exports(dll)
+    _pin_thread_exports(dll)
     return dll
+
+
+def _kernel32() -> Any:
+    return _cached_kernel32()
 
 
 def win_pid_alive(pid: int) -> bool:
@@ -97,6 +96,25 @@ def win_pid_alive(pid: int) -> bool:
         return int(dll.WaitForSingleObject(handle, 0)) == _WAIT_TIMEOUT
     finally:
         dll.CloseHandle(handle)
+
+
+def _pin_job_exports(dll: Any) -> None:
+    from ctypes import wintypes
+
+    _pin(dll, "CreateJobObjectW", wintypes.HANDLE, wintypes.LPVOID, wintypes.LPCWSTR)
+    _pin(dll, "AssignProcessToJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.HANDLE)
+    _pin(dll, "TerminateJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.UINT)
+    _pin(dll, "SetInformationJobObject", wintypes.BOOL, wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    _pin(
+        dll,
+        "QueryInformationJobObject",
+        wintypes.BOOL,
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+    )
 
 
 def win_create_kill_job() -> int | None:
@@ -121,6 +139,16 @@ def win_assign_to_job(job: int, pid: int) -> bool:
         return bool(dll.AssignProcessToJobObject(job, proc_handle))
     finally:
         dll.CloseHandle(proc_handle)
+
+
+def _pin_thread_exports(dll: Any) -> None:
+    from ctypes import wintypes
+
+    _pin(dll, "CreateToolhelp32Snapshot", wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD)
+    _pin(dll, "Thread32First", wintypes.BOOL, wintypes.HANDLE, wintypes.LPVOID)
+    _pin(dll, "Thread32Next", wintypes.BOOL, wintypes.HANDLE, wintypes.LPVOID)
+    _pin(dll, "OpenThread", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _pin(dll, "ResumeThread", wintypes.DWORD, wintypes.HANDLE)
 
 
 def win_resume_main_thread(pid: int) -> bool:
