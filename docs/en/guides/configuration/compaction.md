@@ -38,7 +38,7 @@ Compaction reduces context usage, but summaries cannot guarantee that every orig
 
 1. Enter `/agents compaction` in the input field to open the current agent's "Compaction" tab. To edit another agent, select it from the list on the left.
 2. Adjust "Last Words Max Output Tokens" as needed, entering an integer within the range allowed by the interface. The actual generation limit will not exceed the current model profile's maximum output tokens.
-3. To emphasize certain types of information in Last Words, fill in "Last Words Supplement (Optional emphasis)".
+3. To emphasize certain types of information in Last Words, fill in "Last Words Supplement (Optional emphasis)". For the agents included with iCode this field is read-only, because it is part of their built-in compaction prompt: clone the agent and edit the supplement on the copy. The token value above it stays editable for every agent.
 4. Click "Save". The new settings take effect the next time this agent needs compaction.
 
 "Last Words Supplement (Optional emphasis)" specifies the information that Last Words should prioritize. For example, if you often use this agent to troubleshoot issues, you could enter:
