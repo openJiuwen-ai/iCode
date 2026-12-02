@@ -12,7 +12,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.color import Color
 from textual.containers import VerticalGroup, VerticalScroll
-from textual.geometry import Region
+from textual.geometry import Offset, Region
 from textual.widget import Widget
 from textual.widgets import Button, Label, Tab, Tabs
 
@@ -21,6 +21,7 @@ from chrys.app.tui.widgets.color_picker import ColorEditContext, ColorPicker
 from chrys.app.tui.widgets.color_picker.model import parse_color
 from chrys.app.tui.widgets.dialog_buttons import DialogButtonRow, DialogButtonSpec
 from chrys.app.tui.widgets.input import EnhancedInput as Input
+from chrys.app.tui.widgets.tab_overflow import OverflowTabs
 
 from . import messages as M
 from .palette import PaletteChanged, _ansi_base_token, _AnsiTokenPicker, _DismissableModal, _Xterm256PalettePicker
@@ -99,7 +100,7 @@ class _PickerModal(_DismissableModal):
                     yield Input(self._current_value or "", id="css-value")
                 else:
                     labels = {"ansi": "ANSI", "xterm": M.text(self, M.PALETTE_256), "rgb": "RGB / HSV"}
-                    yield Tabs(
+                    yield OverflowTabs(
                         *(Tab(Text(labels[mode]), id=f"picker-mode-{mode}") for mode in self._picker_modes),
                         active=f"picker-mode-{self._picker_mode}",
                         id="picker-mode-tabs",
@@ -142,13 +143,19 @@ class _PickerModal(_DismissableModal):
         self._update_confirm_state()
         if self._raw:
             self.query_one(Input).focus()
-        elif isinstance(self._picker, ColorPicker):
+            return
+        self.watch(self.query_one("#picker-body"), "scroll_x", self._keep_mode_tabs_in_place)
+        if isinstance(self._picker, ColorPicker):
             self._picker.query_one("#color-sv").focus(scroll_visible=False)
         elif self._picker is not None:
             # The palette owns scrolling to its selected cell. Textual's
             # deferred focus-centering of the whole palette would race it.
             self._picker.focus(scroll_visible=False)
             self.call_after_refresh(self._scroll_palette_selection)
+
+    def _keep_mode_tabs_in_place(self, scroll_x: float) -> None:
+        """The body scrolls sideways to reach the palette's selected cell; its mode tabs do not go along."""
+        self.query_one("#picker-mode-tabs").offset = Offset(round(scroll_x), 0)
 
     def on_resize(self) -> None:
         self.call_after_refresh(self._scroll_palette_selection)

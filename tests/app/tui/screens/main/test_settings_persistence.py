@@ -147,17 +147,13 @@ async def test_settings_queue_reports_each_successful_write(monkeypatch: pytest.
     assert [result.written for result in written] == [{"ui.theme": "dark"}, {"session.title.auto": False}]
 
 
-async def test_settings_queue_flush_can_surface_an_environmental_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_settings_queue_flush_surfaces_an_environmental_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     failures: list[Exception] = []
     recorder = _Recorder(raises=RuntimeError("locked"))
     queue = _queue(monkeypatch, recorder, notify_failure=failures.append, save_delay_seconds=60)
 
-    queue.schedule({"ui.theme": "dark"})
-    await queue.flush()
-    assert failures == []
-
     queue.schedule({"ui.theme": "light"})
-    await queue.flush(notify_on_failure=True)
+    await queue.flush()
     assert [str(exc) for exc in failures] == ["locked"]
 
 

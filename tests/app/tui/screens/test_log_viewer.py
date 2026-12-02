@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 from textual import events
 from textual.app import App, ComposeResult
-from textual.widgets import RichLog, Static, TabbedContent
+from textual.widgets import ContentSwitcher, RichLog, Static, TabbedContent, Tabs
 
 from chrys.app.tui.clipboard import wait_for_clipboard
 from chrys.app.tui.i18n import LocaleController
@@ -26,6 +26,7 @@ from chrys.app.tui.screens.logs.screen import (
     install_log_handler,
 )
 from chrys.app.tui.widgets.hatch import HatchedEmptyState
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent, TabOverflowMark
 from chrys.foundation.config.settings import Settings
 from tests.support.tui_helpers import make_wheel, resize_when_settled
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for, wait_until
@@ -815,3 +816,24 @@ async def test_copy_logs_uses_full_lines_when_display_is_truncated(monkeypatch: 
         assert pilot.app.clipboard == full_line
         await wait_for_clipboard(pilot.app)
         assert copied == [full_line]
+
+
+@pytest.mark.asyncio
+async def test_a_wide_log_viewer_keeps_every_module_tab_without_marks_or_margins() -> None:
+    screen = LogViewerScreen()
+    screen._handler = _TuiLogHandler()
+    async with _LogViewerApp().run_test(size=(120, 20)) as pilot:
+        await pilot.app.push_screen(screen)
+        tabbed = screen.query_one(OverflowTabbedContent)
+        tabs = tabbed.query_one(Tabs)
+        await wait_for(lambda: bool(tabs.query("Tab")), pilot=pilot, description="module tabs mounted")
+        await pilot.pause()
+
+        strip = tabs.query_one("#tabs-scroll")
+        marks = list(tabbed.query(TabOverflowMark))
+        assert len(marks) == 2 and not any(mark.shown for mark in marks)
+        assert strip.styles.margin == (0, 0, 0, 0)
+        assert strip.virtual_size.width <= strip.container_size.width
+        pane = tabbed.query_one(ContentSwitcher)
+        assert pane.region.width == tabbed.content_region.width
+        assert pane.region.x == tabbed.content_region.x

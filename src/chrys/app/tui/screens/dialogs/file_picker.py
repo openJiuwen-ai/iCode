@@ -26,7 +26,7 @@ from textual import on
 from textual.await_complete import AwaitComplete
 from textual.containers import Horizontal, Vertical, VerticalGroup
 from textual.message import Message
-from textual.widgets import Button, DirectoryTree, OptionList, Static, TabbedContent, TabPane
+from textual.widgets import Button, DirectoryTree, OptionList, Static, TabPane
 from textual.widgets._directory_tree import DirEntry
 from textual.widgets.option_list import Option
 from textual.widgets.tree import UnknownNodeID
@@ -37,6 +37,7 @@ from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.screens.dialogs.new_folder import NewFolderDialog
 from chrys.app.tui.support.path_shortcuts import get_default_favorites
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.util.abandonable import run_abandonable
@@ -430,8 +431,9 @@ class FilePicker(BaseDialog[str | None]):
         localized_binding("escape", "dismiss_dialog", CLOSE_BINDING, show=False, priority=True),
     ]
 
-    # Below this width, full-size buttons leave the path bar almost no room.
-    HORIZONTAL_BREAKPOINTS: list[tuple[int, str]] | None = [(0, "-narrow"), (100, "-regular")]  # noqa: RUF012 - Textual declares the base as an instance attribute.
+    # Below 100, full-size buttons leave the path bar almost no room; below its
+    # minimum width, the dialog takes the whole screen.
+    HORIZONTAL_BREAKPOINTS: list[tuple[int, str]] | None = [(0, "-tiny"), (55, "-narrow"), (100, "-regular")]  # noqa: RUF012 - Textual declares the base as an instance attribute.
 
     CSS_PATH = "file_picker.tcss"
 
@@ -476,7 +478,7 @@ class FilePicker(BaseDialog[str | None]):
             title = self._title if isinstance(self._title, str) else render_str(localizer, self._title)
             container.border_title = Text(title)
             with Horizontal(id="fsd-body"):
-                with Vertical(id="fsd-sidebar"), TabbedContent(id="fsd-tabs"):
+                with Vertical(id="fsd-sidebar"), OverflowTabbedContent(id="fsd-tabs"):
                     with TabPane(render_str(localizer, _FAVORITES.bind()), id="fsd-tab-fav"):
                         yield OptionList(
                             *[Option(Text(label), id=path) for label, path in favorites],

@@ -247,9 +247,12 @@ def test_main_restores_terminal_when_app_run_raises(
 
     calls: list[str] = []
 
-    class _App:
+    class _App(tui_app.ChrysApp):
         def __init__(self, *_args: object, **_kwargs: object) -> None:
             self._return_code = 1
+
+        def enable_session_takeover(self) -> None:
+            return
 
         def run(self) -> None:
             calls.append("run")
@@ -276,6 +279,7 @@ def test_main_restores_terminal_when_app_run_raises(
     monkeypatch.setattr(tui_app, "stop_debug_logging", lambda _runtime: calls.append("stop-debug"))
     monkeypatch.setattr(tui_app, "_restore_terminal_after_run", lambda _app: calls.append("restore-terminal"))
     monkeypatch.setattr(tui_app, "_reset_terminal_title_after_run", lambda: calls.append("reset-title"))
+    monkeypatch.setattr(tui_app, "_print_settings_save_failure", lambda _app: calls.append("tell-unsaved"))
     monkeypatch.setattr(tui_app, "ask_terminal", lambda _env, *, enabled: None)
     monkeypatch.setattr(tui_app, "EventBus", object)
     monkeypatch.setattr(tui_app, "AgentProfileRegistry", _Registry)
@@ -286,7 +290,7 @@ def test_main_restores_terminal_when_app_run_raises(
     with pytest.raises(RuntimeError, match="boom"):
         tui_app.main(app_cls=_App)  # type: ignore[arg-type]
 
-    assert calls == ["run", "restore-terminal", "reset-title", "stop-debug"]
+    assert calls == ["run", "restore-terminal", "reset-title", "tell-unsaved", "stop-debug"]
 
 
 @pytest.mark.parametrize("entry", ["workdir", "alias", "junction"])

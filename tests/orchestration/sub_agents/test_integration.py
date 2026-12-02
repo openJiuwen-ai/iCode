@@ -87,7 +87,7 @@ from tests.orchestration.sub_agents._pipeline import (
 from tests.support.extensions import install_file_extension
 from tests.support.pipeline_helpers import fail_nested_before_response_on_nth
 from tests.support.scripted_clients import FrameworkBoom, HostedMockResponse, hosted_image_result
-from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -122,6 +122,83 @@ def fast_sub_agent_controller(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 # Scenario tests
 # ---------------------------------------------------------------------------
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_child_git_write_preference_changes_without_rebuilding(tmp_path, agent_engine, git_repo_factory) -> None:
+    project = await asyncio.to_thread(git_repo_factory, tmp_path / "child-writes")
+    target = project / "notes.txt"
+    ctx = await _make_ctx(
+        project,
+        main_outcomes=[_sub_tool_call("write twice"), MockResponse(text="done")],
+        sub_outcomes=[
+            MockResponse(tool_calls=[("write_file", "blocked", {"path": str(target), "content": "blocked"})]),
+            MockResponse(tool_calls=[("write_file", "allowed", {"path": str(target), "content": "allowed"})]),
+            MockResponse(text="child done"),
+        ],
+        sub_builtins=["filesystem.write"],
+        agent_engine=agent_engine,
+    )
+    loaded = ctx.engine.current.require_loaded()
+    ctx.engine.settings_handle.override(approval_allow_git_writes=False)
+    try:
+        await ctx.bus.publish(UserMessage(text="delegate"))
+        task = ctx.engine.turn_lifecycle_task
+        assert task is not None
+
+        def requests() -> list[ApprovalRequest]:
+            return [event for event in ctx.events if isinstance(event, ApprovalRequest)]
+
+        await wait_for(lambda: bool(requests()) or task.done(), timeout=ENGINE_TURN_TIMEOUT)
+        if task.done():
+            await task
+        (request,) = requests()
+        assert not target.exists()
+        ctx.engine.settings_handle.override(approval_allow_git_writes=True)
+        await ctx.bus.publish(ApprovalResponse(request_id=request.request_id, approved=False))
+        await ctx.wait_for_idle()
+        assert requests() == [request]
+        assert target.read_text(encoding="utf-8") == "allowed"
+        assert ctx.engine.current.require_loaded() is loaded
+        assert ctx.sub_client.call_count == 3
+    finally:
+        await ctx.cleanup()
+
+
+@pytest.mark.parametrize("saved", ["saved elsewhere\n", "now absent\n"], ids=["user-saves", "starts-to-match"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_child_write_without_a_preview_writes_and_tracks_nothing(tmp_path, agent_engine, saved) -> None:
+    target = tmp_path / "notes.txt"
+    target.write_text("original\n", encoding="utf-8")
+    args = {"path": str(target), "old_string": "absent", "new_string": "edited"}
+    ctx = await _make_ctx(
+        tmp_path,
+        main_outcomes=[_sub_tool_call("edit"), MockResponse(text="done")],
+        sub_outcomes=[MockResponse(tool_calls=[("edit_file", "edit", args)]), MockResponse(text="child done")],
+        sub_builtins=["filesystem.write", "filesystem.read"],
+        agent_engine=agent_engine,
+    )
+
+    async def answer(request: ApprovalRequest) -> None:
+        assert request.may_fail_unasked
+        await asyncio.to_thread(target.write_text, saved, encoding="utf-8")
+        await ctx.bus.publish(ApprovalResponse(request_id=request.request_id, approved=False, no_preview=True))
+
+    await ctx.bus.subscribe(ApprovalRequest, answer)
+    try:
+        await ctx.bus.publish(UserMessage(text="delegate"))
+        await ctx.wait_for_idle()
+        (result,) = [
+            event
+            for event in ctx.events
+            if isinstance(event, InvocationToolCallResult) and event.tool_name == "edit_file"
+        ]
+        expected = "could not be previewed" if saved.startswith("now") else "old_string not found"
+        assert result.result.startswith("Error: ") and expected in result.result
+        assert target.read_text(encoding="utf-8") == saved
+        assert ctx.engine.mutation_tracker.get_rollback_plan(1).paths == set()
+    finally:
+        await ctx.cleanup()
 
 
 @pytest.mark.parametrize("respect", [True, False])

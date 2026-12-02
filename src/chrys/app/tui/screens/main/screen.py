@@ -247,6 +247,7 @@ _THEME_EDITOR_RELOAD_BUSY = msg(
     "tui.settings.reload_theme_editor_busy", fallback="Close the theme editor before reloading settings."
 )
 
+_SETTINGS_FAILURE_SECONDS = 5
 _SETTINGS_REJECTED = msg(
     "tui.settings.save_rejected",
     fallback="Could not save settings; the store rejected: {keys}.",
@@ -411,6 +412,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.theme_editor: ThemeEditorPanel | None = None
         self._theme_editor_opening = False
         self._manual_reload_themes: UserThemeScan | None = None
+        self._quitting = False
+        self._settings_failures_reported = 0
         self._manual_reloads_running = 0
         self._shell_requested_after_editor = False
         # Seeded with the engine's launch mode: the startup ApprovalModeUpdated
@@ -750,6 +753,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._trajectory_verify_commands = value
         self.query_one(TrajectoryDashboard).set_verify_commands(value)
 
+    def _apply_approval_allow_git_writes(self, value: bool) -> None:
+        cast("ChrysApp", self.app).settings_handle.override(approval_allow_git_writes=value)
+
     def _apply_approval_defer_while_judging(self, value: bool) -> None:
         """Put the choice in force; requests already waiting keep the choice they arrived under."""
         cast("ChrysApp", self.app).settings_handle.override(approval_defer_while_judging=value)
@@ -786,6 +792,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 apply_theme=app.apply_theme_setting,
                 switch_locale=self._switch_locale_for_panel,
                 apply_trajectory_verify_commands=self._apply_trajectory_verify_commands,
+                apply_approval_allow_git_writes=self._apply_approval_allow_git_writes,
                 apply_approval_defer_while_judging=self._apply_approval_defer_while_judging,
                 list_themes=lambda: sorted(app.available_themes),
                 save_notifications=self._schedule_notification_settings_save,
@@ -836,17 +843,29 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             coordinator.on_reloaded()
 
     def _notify_settings_failure(self, exc: Exception) -> None:
-        self._view_adapter.notify(config_error_display(exc), title=SETTINGS_TITLE.bind(), severity="error", timeout=5)
+        self._report_settings_save_failure(config_error_display(exc))
+
+    def _notify_settings_rejected(self, result: PersistResult) -> None:
+        self._report_settings_save_failure(_SETTINGS_REJECTED.bind(keys=DisplaySequence(tuple(result.rejected))))
+
+    def _report_settings_save_failure(self, reason: str | MessageRef) -> None:
+        seconds = _SETTINGS_FAILURE_SECONDS
+        self._view_adapter.notify(reason, title=SETTINGS_TITLE.bind(), severity="error", timeout=seconds)
+        # The app may end before the toast was up long enough to read, or before it was painted at all.
+        cast("ChrysApp", self.app).settings_save_failure = reason
+        self._settings_failures_reported += 1
+        if not self._app_is_ending():
+            self.set_timer(seconds, partial(self._settings_failure_was_shown, self._settings_failures_reported))
         coordinator = self._existing_settings_coordinator()
         if coordinator is not None:
             coordinator.on_write_failed()
 
-    def _notify_settings_rejected(self, result: PersistResult) -> None:
-        message = _SETTINGS_REJECTED.bind(keys=DisplaySequence(tuple(result.rejected)))
-        self._view_adapter.notify(message, title=SETTINGS_TITLE.bind(), severity="error", timeout=5)
-        coordinator = self._existing_settings_coordinator()
-        if coordinator is not None:
-            coordinator.on_write_failed()
+    def _settings_failure_was_shown(self, number: int) -> None:
+        if number == self._settings_failures_reported and not self._app_is_ending():
+            cast("ChrysApp", self.app).settings_save_failure = None
+
+    def _app_is_ending(self) -> bool:
+        return self._quitting or cast("ChrysApp", self.app).exiting
 
     def _workspace_cwd(self) -> str:
         """Return the TUI-tracked workspace cwd."""
@@ -1444,6 +1463,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._fit_sidebar()
         # The quote pill sits where its drag ended; a new layout moves the text away from it. The selection stays.
         self._hide_quote_popup()
+        # A wider terminal moves the sidebar under the mouse, also where its page keeps its size.
+        self._workspace_page().unhover()
 
     def _set_theme_editor_compact(self, compact: bool) -> None:
         if self.has_class("--theme-editor-compact") == compact:
@@ -2962,7 +2983,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         finalize_failures = coordinator.finalize_failures if coordinator is not None else 0
         while True:
             writes = queue.save_generation
-            if not await queue.flush(notify_on_failure=True):
+            if not await queue.flush():
                 return
             coordinator = self._existing_settings_coordinator()
             if coordinator is not None:
@@ -3077,7 +3098,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._settings_persistence().schedule(settings.to_settings_patch())
 
     async def _flush_settings_save(self) -> None:
-        """Force any debounced settings write to complete now."""
+        """Force any debounced settings write to complete before the app ends."""
+        self._quitting = True
         await self._settings_persistence().flush()
 
     def _open_agent_config(self) -> None:

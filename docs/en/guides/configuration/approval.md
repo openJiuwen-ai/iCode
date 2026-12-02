@@ -125,7 +125,9 @@ Approvals for a session are deleted with that session and are not copied to a br
 The following operations usually run without an approval dialog:
 
 - Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`.
-- File writes within the working directory's Git repository that do not access sensitive targets.
+- File writes inside a Git repository in the session's folders that do not access sensitive targets. Turn off **Allow file edits in Git repositories** in **Settings → Safety → Approval** to use the current approval mode for these writes; `auto` and `skip` rules and remembered approvals still run them directly.
+
+In the TUI, when an edit or write cannot be applied to the file, for example because the text to replace is not in it, there is no diff to ask about: the error goes back to the model without asking, and nothing is written. If the agent may not read that file without asking, the call goes through approval as usual.
 
 Shell commands and file reads or writes that access sensitive targets such as `.env` files, credentials, and private keys still go through approval, even for read-only operations or writes within a Git working directory. This protection applies in manual and automatic modes. Bypass mode skips these approval protections.
 

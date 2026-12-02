@@ -10,11 +10,12 @@ from rich.text import Text
 from textual import on
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
-from textual.widgets import Button, Static, TabbedContent, TabPane
+from textual.widgets import Button, Static, TabPane
 
 from chrys.app.tui.binding_display import CANCEL_BINDING, localized_binding
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.widgets import DialogButtonRow, DialogButtonSpec
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.widgets.workflow.info import INFO_TAB, WorkflowInfo, WorkflowInfoData
 from chrys.app.tui.widgets.workflow.source import WorkflowSourceSyntax
@@ -47,7 +48,7 @@ class WorkflowConfirmDialog(BaseDialog[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(id="workflow-confirm") as container:
             container.border_title = Text(self._label(text.CONFIRM_TITLE))
-            with TabbedContent(id="workflow-confirm-tabs"):
+            with OverflowTabbedContent(id="workflow-confirm-tabs"):
                 with (
                     TabPane(Content.from_text(self._label(INFO_TAB), markup=False), id="workflow-confirm-info-tab"),
                     VerticalScroll(id="workflow-confirm-info-scroll"),

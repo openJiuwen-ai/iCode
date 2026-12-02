@@ -13,7 +13,7 @@ from rich.text import Text
 from textual import on, work
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
-from textual.widgets import Button, Static, Tab, TabbedContent, TabPane, Tabs
+from textual.widgets import Button, Static, Tab, TabPane, Tabs
 
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.screens.dialogs.base import BaseDialog
@@ -29,6 +29,7 @@ from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     TranscriptInterruptedOp,
 )
 from chrys.app.tui.widgets.chat.tool_call import ToolViewRequested
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent, OverflowTabs
 from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.widgets.workflow.values import (
     ShownValue,
@@ -96,9 +97,9 @@ class WorkflowNodeDialog(BaseDialog[None]):
         with Vertical(id="workflow-node") as container:
             container.border_title = Text(self.node["id"])
             container.border_subtitle = Text(text.state_label("pending", self.locale_controller))
-            yield Tabs(id="workflow-iteration-tabs")
-            yield Tabs(id="workflow-attempt-tabs")
-            with TabbedContent():
+            yield OverflowTabs(id="workflow-iteration-tabs")
+            yield OverflowTabs(id="workflow-attempt-tabs")
+            with OverflowTabbedContent():
                 with TabPane(
                     Content.from_text(text.render(text.INPUT.bind(), self.locale_controller), markup=False),
                     id="workflow-input-tab",

@@ -699,6 +699,9 @@ _LABEL_APPROVAL_TIMEOUT_SECONDS = msg(
     "settings.approval.timeout_seconds.label", fallback="Human approval timeout (seconds)"
 )
 _LABEL_APPROVAL_DEFAULT_MODE = msg("settings.approval.default_mode.label", fallback="Default approval mode")
+_LABEL_APPROVAL_ALLOW_GIT_WRITES = msg(
+    "settings.approval.allow_git_writes.label", fallback="Allow file edits in Git repositories"
+)
 _LABEL_APPROVAL_AUTO_REVIEW = msg("settings.approval.auto_review.label", fallback="Automatic review strategy")
 _LABEL_UI_APPROVAL_DEFER_WHILE_JUDGING = msg(
     "settings.ui.approval.defer_while_judging.label",
@@ -1157,6 +1160,19 @@ class Settings:
             risk=Risk.DANGEROUS,
             # Falling through could land on a persisted ``bypass``.
             invalid_policy=InvalidPolicy.SAFE_DEFAULT,
+        ),
+    )
+
+    approval_allow_git_writes: bool = field(
+        default=True,
+        metadata=spec(
+            key="approval.allow_git_writes",
+            label=_LABEL_APPROVAL_ALLOW_GIT_WRITES,
+            env="CHRYS_APPROVAL_ALLOW_GIT_WRITES",
+            coerce=bool_coercer(),
+            apply=Apply.LIVE,
+            group="approval",
+            kind=Kind.BOOL,
         ),
     )
 

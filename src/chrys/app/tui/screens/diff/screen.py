@@ -66,6 +66,7 @@ from chrys.app.tui.widgets.chrome.footer import ChrysFooter
 from chrys.app.tui.widgets.diff_view import CodeColumn
 from chrys.app.tui.widgets.diff_view.quote import build_diff_quote, quote_scope, raw_line
 from chrys.app.tui.widgets.diff_view.rows import line_identity
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.app.tui.widgets.text_area import MESSAGE_EDITOR_PASTE_MAX_TOKENS
 from chrys.foundation.i18n import DisplayPath, MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
@@ -1264,7 +1265,7 @@ class _DiffScreenContent(Widget):
 
     def compose(self) -> ComposeResult:
         render_message = functools.partial(render_str, widget_localizer(self))
-        with TabbedContent(initial=self._initial_tab_id):
+        with OverflowTabbedContent(initial=self._initial_tab_id):
             for turn_id in sorted(self._periods_data):
                 yield TabPane(
                     Content.from_text(

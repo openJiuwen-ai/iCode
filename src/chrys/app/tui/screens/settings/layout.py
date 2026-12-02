@@ -116,6 +116,14 @@ _HINT_APPROVAL_TIMEOUT_SECONDS = msg(
         "Default 0 means no timeout. Restart to apply."
     ),
 )
+_HINT_APPROVAL_ALLOW_GIT_WRITES = msg(
+    "tui.settings.hint.approval.allow_git_writes",
+    fallback=(
+        "Non-sensitive files inside a Git repository in the session's folders are written and edited "
+        "without approval. "
+        "When off, the current approval mode applies."
+    ),
+)
 _HINT_APPROVAL_DEFER_WHILE_JUDGING = msg(
     "tui.settings.hint.approval.defer_while_judging",
     fallback=(
@@ -383,6 +391,7 @@ TABS: tuple[SettingsTab, ...] = (
                 _SECTION_APPROVAL,
                 (
                     SettingRowSpec("approval.default_mode", hint=_HINT_APPROVAL_DEFAULT_MODE),
+                    SettingRowSpec("approval.allow_git_writes", hint=_HINT_APPROVAL_ALLOW_GIT_WRITES),
                     SettingRowSpec("approval.auto_review", hint=_HINT_APPROVAL_AUTO_REVIEW),
                     SettingRowSpec("approval.timeout_seconds", hint=_HINT_APPROVAL_TIMEOUT_SECONDS),
                     SettingRowSpec("ui.approval.defer_while_judging", hint=_HINT_APPROVAL_DEFER_WHILE_JUDGING),

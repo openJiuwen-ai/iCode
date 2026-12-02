@@ -20,7 +20,7 @@ from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.errors import NoWidget
-from textual.events import Click, MouseScrollDown, MouseScrollUp
+from textual.events import Click, MouseEvent, MouseScrollDown, MouseScrollUp
 from textual.message import Message
 from textual.messages import Prune
 from textual.widget import Widget
@@ -50,7 +50,8 @@ from chrys.app.tui.widgets.chrome.file_scanner import WorkdirPathScanResult, Wor
 from chrys.app.tui.widgets.chrome.status_bar import StatusTrail, TrailCount
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionItem
 from chrys.app.tui.widgets.loading import RunningTitle
-from chrys.app.tui.widgets.sidebar.panel import SidebarPanel, TabOverflowMark
+from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
+from chrys.app.tui.widgets.tab_overflow import TabOverflowMark
 from chrys.app.tui.widgets.welcome import WelcomeWidget
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
@@ -944,6 +945,17 @@ def hold_prompt_fields_confirm_window(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(input_bar_module, "monotonic", lambda: 0.0)
 
 
+def wheel_step(event_type: type[MouseEvent], widget: Widget) -> MouseEvent:
+    """A wheel step over *widget* as the terminal sends it: screen coordinates, no widget named."""
+    visible = widget.screen.find_widget(widget).visible_region
+    if not visible:
+        raise AssertionError(f"{widget!r} is out of sight, so the pointer cannot be over it")
+    x, y = visible.x + min(1, visible.width - 1), visible.y
+    return event_type(
+        None, x=x, y=y, delta_x=0, delta_y=1, button=0, shift=False, meta=False, ctrl=False, screen_x=x, screen_y=y
+    )
+
+
 async def click_when_settled(
     pilot: Pilot, target: Widget | str, *, offset: tuple[int, int] = (0, 0), **modifiers: bool
 ) -> None:
@@ -1013,8 +1025,8 @@ async def click_sidebar_tab(pilot: Pilot, sidebar: Widget, tab: Tab) -> None:
             await click_when_settled(pilot, tab, offset=(visible.x - tab.region.x, 0))
             return
         side = "left" if label.x < view.x else "right"
-        mark = sidebar.query_one(f"#sidebar-tabs-overflow-{side}", TabOverflowMark)
-        assert mark.active, f"{tab.label_text} is cut on the {side} but that mark is not lit"
+        mark = sidebar.query_one(f".-{side}", TabOverflowMark)
+        assert mark.shown, f"{tab.label_text} is cut on the {side} but that mark is not lit"
         before = strip.scroll_x
         await click_when_settled(pilot, mark)
         await wait_for(

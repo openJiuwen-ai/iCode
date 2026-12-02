@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
@@ -27,8 +27,17 @@ from chrys.foundation.events.types import (
     InvocationToolCallArgsUpdated,
 )
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.platform import get_platform
 from chrys.foundation.tool_approval import declare_requires_approval
-from chrys.foundation.tool_kinds import KIND_CONTEXT, KIND_SKILL, KIND_SUB_AGENT
+from chrys.foundation.tool_kinds import (
+    KIND_CONTEXT,
+    KIND_FILESYSTEM_READ,
+    KIND_FILESYSTEM_WRITE,
+    KIND_SKILL,
+    KIND_SUB_AGENT,
+)
+from chrys.foundation.tool_result_metadata import TOOL_ERROR_KIND_METADATA_KEY
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
@@ -46,11 +55,15 @@ from chrys.service.agent_middleware.events.hook_dispatch import set_call_id, set
 from chrys.service.approval.judge import JudgeVerdict
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.hooks.events import HookEvent
+from chrys.service.hooks.manager import HookManager
 from chrys.service.hooks.operation import HookOperation
 from chrys.service.hooks.schema import HookDecision
 from chrys.service.profiles.agents.schema import ApprovalConfig
+from chrys.service.tools.builtins.filesystem import FilesystemTools
+from chrys.service.tools.result_metadata import tool_result_metadata
 from chrys.service.trajectory.approvals import ApprovalDecider, ApprovalDecision
 from tests.service.trajectory._fakes import FakeSink, make_context
+from tests.support.event_capture import capture_events
 from tests.support.symlinks import symlink_or_skip
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for, wait_until
 
@@ -65,7 +78,7 @@ def _mock_tool(name: str, kind: str | None = None) -> MagicMock:
 def _ctx(tool_name: str, tool_kind: str, args) -> MagicMock:
     """Make a mock FunctionInvocationContext. *args* may be dict, str, or other."""
     c = MagicMock()
-    c.function = SimpleNamespace(name=tool_name, chrys_kind=tool_kind)
+    c.function = SimpleNamespace(name=tool_name, chrys_kind=tool_kind, bound_instance=None)
     c.arguments = args
     c.metadata = {}
     c.result = None
@@ -1137,6 +1150,104 @@ async def test_user_rejection_includes_reason_in_error_result() -> None:
     assert decisions[0]["reason"] == "Use a safer path"
 
 
+def _write_call(folder: Path, name: str, args: dict[str, Any]) -> MagicMock:
+    files = FilesystemTools(
+        SessionEnvironment(cwd=str(folder), platform=get_platform(), session_id="s"), session_id="s"
+    )
+    ctx = _ctx(name, KIND_FILESYSTEM_WRITE, args)
+    ctx.function = next(tool for tool in files.tools() if tool.name == name)
+    return ctx
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "kind", "error"),
+    [
+        ("write_file", {"content": "new"}, "file_exists", "file already exists"),
+        ("edit_file", {"old_string": "absent", "new_string": "x"}, "old_string_not_found", "old_string not found"),
+        ("edit_file", {"old_string": "saved", "new_string": "x"}, "not_previewed", "nothing was written"),
+    ],
+    ids=["write", "edit", "would-succeed-by-now"],
+)
+async def test_a_no_preview_answer_ends_the_call_with_the_tools_own_error(tmp_path, name, args, kind, error) -> None:
+    target = tmp_path / "notes.txt"
+    target.write_text("saved\n", encoding="utf-8")
+    bus = EventBus()
+    hooks = create_autospec(HookManager, instance=True)
+    hooks.has_hooks_for.return_value = True
+    hooks.fire.return_value = HookDecision()
+    mw = ApprovalMiddleware(
+        approval_policy=_require_all_policy(KIND_FILESYSTEM_WRITE, (name,)),
+        event_bus=bus,
+        hook_manager=hooks,
+        tool_kinds={"read_file": KIND_FILESYSTEM_READ},
+    )
+    h = await _Harness.attach(bus)
+    ctx = _write_call(tmp_path, name, {"path": "notes.txt", **args})
+    ctx.metadata[OPERATION_ID_KEY] = "a" * 32
+    sink = FakeSink()
+    token = tool_result_metadata.set({})
+    try:
+        with trajectory_scope(make_context(sink)):
+            task = h.start(mw, ctx)
+            request = await h.next_request()
+            await bus.publish(ApprovalResponse(request_id=request.request_id, approved=False, no_preview=True))
+            await task
+        recorded = tool_result_metadata.get()
+    finally:
+        tool_result_metadata.reset(token)
+
+    assert not h.called
+    assert target.read_text(encoding="utf-8") == "saved\n"
+    assert ctx.result.startswith("Error: ")
+    assert error in ctx.result
+    assert recorded[TOOL_ERROR_KIND_METADATA_KEY] == kind
+    assert _APPROVAL_REJECTED_KEY not in ctx.metadata
+    assert [decision["status"] for decision in mw.drain_decisions()] == ["approval_pending"]
+    assert [call.args[0] for call in hooks.fire.call_args_list] == [HookEvent.APPROVAL_REQUESTED]
+    (resolved,) = [draft for draft in sink.drafts if draft.event_type == EventType.APPROVAL_RESOLVED]
+    assert resolved.payload["decision"] == ApprovalDecision.INTERRUPTED
+    assert resolved.payload["decider"] == ApprovalDecider.NONE
+
+
+_READ = {"read_file": KIND_FILESYSTEM_READ}
+
+
+@pytest.mark.parametrize(
+    ("name", "path", "overrides", "tool_kinds", "allowed"),
+    [
+        ("write_file", "notes.txt", {}, _READ, True),
+        ("edit_file", "notes.txt", {}, _READ, True),
+        ("write_file", ".env", {}, _READ, False),
+        ("write_file", "notes.txt", {"filesystem.read": "require"}, _READ, False),
+        ("write_file", "notes.txt", {"read_file": "require"}, _READ, False),
+        ("write_file", "notes.txt", {}, {}, False),
+        ("write_file", "notes.txt", {}, {"read_file": "extension.other"}, False),
+        ("other", "notes.txt", {}, _READ, False),
+    ],
+)
+async def test_a_write_may_fail_unasked_only_where_its_file_is_read_unasked(
+    tmp_path, name, path, overrides, tool_kinds, allowed
+) -> None:
+    bus = EventBus()
+    policy = ApprovalPolicy(
+        ApprovalConfig(default="auto", overrides={KIND_FILESYSTEM_WRITE: "require", **overrides}),
+        tools=[_mock_tool(name, KIND_FILESYSTEM_WRITE)],
+    )
+    mw = ApprovalMiddleware(approval_policy=policy, event_bus=bus, tool_kinds=tool_kinds)
+    h = await _Harness.attach(bus)
+    args = {"path": path, "content": "new"}
+    ctx = _ctx(name, KIND_FILESYSTEM_WRITE, args) if name == "other" else _write_call(tmp_path, name, args)
+    task = h.start(mw, ctx)
+    request = await h.next_request()
+    # An answer the request did not allow counts as nothing but the rejection it is.
+    await bus.publish(ApprovalResponse(request_id=request.request_id, approved=False, no_preview=not allowed))
+    await task
+
+    assert request.may_fail_unasked is allowed
+    assert not h.called
+    assert ctx.metadata[_APPROVAL_REJECTED_KEY] is True
+
+
 # ───────────────────────── AUTO + judge ────────────────────────────────
 
 
@@ -1162,6 +1273,68 @@ class _FakeJudge:
             raise self.exc
         assert self.verdict is not None
         return self.verdict
+
+
+@pytest.mark.parametrize("mode", list(ApprovalMode))
+@pytest.mark.parametrize("tool_name", ["write_file", "edit_file"])
+async def test_git_write_exemption_reads_the_preference_for_each_call(tmp_path, mode, tool_name) -> None:
+    root = _git_root(tmp_path)
+    bus = EventBus()
+    judge = _FakeJudge(verdict=JudgeVerdict(approved=True, reason="reviewed"))
+    enabled = True
+    policy = _require_all_policy("filesystem.write", tool_names=(tool_name,))
+    middleware = ApprovalMiddleware(
+        approval_policy=policy,
+        event_bus=bus,
+        workspace_roots=[str(root)],
+        approval_mode=mode,
+        approval_judge=judge,
+        allow_git_writes=lambda: enabled,
+    )
+    requests: list[ApprovalRequest] = []
+
+    async def respond(event: ApprovalRequest) -> None:
+        requests.append(event)
+        if not event.judging:
+            await bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+    await bus.subscribe(ApprovalRequest, respond)
+    harness = await _Harness.attach(bus)
+    try:
+        for enabled in (True, False, False, True):
+            requests.clear()
+            judge.called_with = None
+            harness.called = False
+            await harness.run(middleware, _ctx(tool_name, "filesystem.write", {"path": str(root / "new.txt")}))
+            needs_review = not enabled and mode is not ApprovalMode.BYPASS
+            assert len(requests) == int(needs_review)
+            assert (judge.called_with is not None) is (needs_review and mode is ApprovalMode.AUTO)
+            assert harness.called is True
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, respond)
+
+
+async def test_an_auto_rule_still_allows_git_writes_with_the_exemption_off(tmp_path) -> None:
+    bus = EventBus()
+    policy = ApprovalPolicy(
+        ApprovalConfig(default="require", overrides={"filesystem.write": "auto"}),
+        tools=[_mock_tool("write_file", "filesystem.write")],
+    )
+    middleware = ApprovalMiddleware(
+        approval_policy=policy,
+        event_bus=bus,
+        workspace_roots=[str(_git_root(tmp_path))],
+        allow_git_writes=lambda: False,
+    )
+    requests = await capture_events(bus, ApprovalRequest)
+    harness = await _Harness.attach(bus)
+    try:
+        await harness.run(middleware, _ctx("write_file", "filesystem.write", {"path": str(tmp_path / "new.txt")}))
+        assert harness.called is True
+        assert requests == []
+    finally:
+        await middleware.close()
 
 
 async def _judge_reviews(

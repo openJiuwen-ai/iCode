@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import contextvars
 import os
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
@@ -15,14 +15,17 @@ from textual.message import Message
 from textual.widgets import Static
 
 from chrys.app.tui.i18n import render_str, render_text, widget_localizer
-from chrys.app.tui.screens.dialogs.approval.body import ApprovalBody, ApprovalBypass, register_approval_body
+from chrys.app.tui.screens.dialogs.approval.body import ApprovalBody, register_approval_body
 from chrys.app.tui.util.removal import remove_shielded
 from chrys.foundation.i18n import DisplayBlock, DisplayPath, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.service.tools.builtins.filesystem import FileToolPreviewError, plan_edit_file, plan_write_file
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from textual.app import ComposeResult
 
     from chrys.foundation.i18n import Localizer
@@ -124,19 +127,23 @@ def _render_value(localizer: Localizer, value: LocalizedText) -> str:
     return render_str(localizer, value)
 
 
-def _bool_arg(args: dict[str, Any], key: str, default: bool = False) -> bool:
-    value = args.get(key, default)
-    return value if isinstance(value, bool) else default
+def _bool_arg(args: dict[str, Any], key: str) -> bool | None:
+    value = args.get(key, False)
+    return value if isinstance(value, bool) else None
 
 
-def _bypass(error: FileToolPreviewError) -> ApprovalBody:
-    return ApprovalBody(
-        bypass=ApprovalBypass(
-            approved=True,
-            reason="",
-            debug_reason=error.kind,
-        )
-    )
+async def _plan[Plan](planner: Callable[..., Plan], *args: Any, workspace_cwd: str | None) -> Plan:
+    """Keep preview errors out of the waiting call's result and let exit abandon the read.
+
+    The empty context isolates the call's tool result metadata, which a thread
+    inherits under some interpreter settings. Shutdown does not wait for a read
+    that never returns.
+    """
+
+    def plan() -> Plan:
+        return contextvars.Context().run(planner, *args, base_cwd=workspace_cwd or None)
+
+    return await run_abandonable("icode-write-preview", plan)
 
 
 async def _build_write_file_body(
@@ -149,18 +156,13 @@ async def _build_write_file_body(
 
     path = _string_arg(args, "path")
     content = _string_arg(args, "content")
-    if path is None or content is None:
-        return ApprovalBody(
-            bypass=ApprovalBypass(
-                approved=True,
-                debug_reason="invalid_args",
-            )
-        )
-
     overwrite = _bool_arg(args, "overwrite")
-    plan = await asyncio.to_thread(plan_write_file, path, content, overwrite, base_cwd=workspace_cwd or None)
+    if path is None or content is None or overwrite is None:
+        return None
+
+    plan = await _plan(plan_write_file, path, content, overwrite, workspace_cwd=workspace_cwd)
     if isinstance(plan, FileToolPreviewError):
-        return _bypass(plan)
+        return ApprovalBody(no_preview=plan.kind)
 
     before = "" if plan.content_only_reason else plan.before_display_content
     title = _PLANNED_DIFF.bind() if plan.overwrites_existing and not plan.content_only_reason else _CONTENT.bind()
@@ -189,20 +191,13 @@ async def _build_edit_file_body(
     path = _string_arg(args, "path")
     old_string = _string_arg(args, "old_string")
     new_string = _string_arg(args, "new_string")
-    if path is None or old_string is None or new_string is None:
-        return ApprovalBody(
-            bypass=ApprovalBypass(
-                approved=True,
-                debug_reason="invalid_args",
-            )
-        )
-
     replace_all = _bool_arg(args, "replace_all")
-    plan = await asyncio.to_thread(
-        plan_edit_file, path, old_string, new_string, replace_all, base_cwd=workspace_cwd or None
-    )
+    if path is None or old_string is None or new_string is None or replace_all is None:
+        return None
+
+    plan = await _plan(plan_edit_file, path, old_string, new_string, replace_all, workspace_cwd=workspace_cwd)
     if isinstance(plan, FileToolPreviewError):
-        return _bypass(plan)
+        return ApprovalBody(no_preview=plan.kind)
 
     return ApprovalBody(
         widgets=[

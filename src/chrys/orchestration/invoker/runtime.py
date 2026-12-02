@@ -122,6 +122,7 @@ class ApprovalInputs(TypedDict):
 
     reuse: NotRequired[ApprovalReuseBinding | None]
     approval_policy: ApprovalPolicy
+    allow_git_writes: Callable[[], bool]
     event_bus: EventBus
     session_id: NotRequired[str | None]
     tool_kinds: NotRequired[dict[str, str] | None]

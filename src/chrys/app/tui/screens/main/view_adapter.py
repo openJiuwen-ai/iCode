@@ -21,7 +21,6 @@ from chrys.app.tui.notifications import NotificationEvent
 from chrys.app.tui.screens.main.dialog_controllers import (
     AgentLoadDialogHandle,
     AnswerQuestionDialogResult,
-    ApprovalBypassDecision,
     ApprovalDialogHandle,
     ApprovalTimer,
     ImageCompressionDialogHandle,
@@ -1363,21 +1362,10 @@ class MainScreenViewAdapter:
             workspace_cwd=event.workspace_cwd,
         )
 
-    def approval_body_bypass(self, body: object | None) -> ApprovalBypassDecision | None:
+    def approval_body_no_preview(self, body: object | None) -> str:
         from chrys.app.tui.screens.dialogs.approval import ApprovalBody
 
-        if body is None:
-            return None
-        if not isinstance(body, ApprovalBody):
-            return None
-        bypass = body.bypass
-        if bypass is None:
-            return None
-        return ApprovalBypassDecision(
-            approved=bypass.approved,
-            reason=bypass.reason,
-            debug_reason=bypass.debug_reason,
-        )
+        return body.no_preview if isinstance(body, ApprovalBody) else ""
 
     def show_approval_dialog(
         self,

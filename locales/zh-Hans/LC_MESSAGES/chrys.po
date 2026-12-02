@@ -1379,6 +1379,12 @@ msgstr "开发者模式"
 msgid "settings.app.update_check.label"
 msgstr "检查更新"
 
+#. English: Allow file edits in Git repositories
+#. chrys-meta={"fingerprint":"5990514a57209dc47ab451afbbb20e98b67021f3a65403e2bbe69df3d904f535","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.approval.allow_git_writes.label"
+msgstr "允许直接修改 Git 仓库内的文件"
+
 #. English: Automatic review strategy
 #. chrys-meta={"fingerprint":"e900839e0cb419651c36d199a1ebc7efea285ff567afcfb709d7d57cb54a1ff6","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -4432,6 +4438,12 @@ msgstr "按 {key} 退出应用"
 #: src/chrys/app/tui/app.py
 msgid "tui.app.quit_help_title"
 msgstr "要退出吗？"
+
+#. English: Saving settings failed: {reason}
+#. chrys-meta={"fingerprint":"1ffb5ad4a0b9cf77b6048109150322425f59f22f511ff8086ef09fa96a4eeb9b","multiline":false,"placeholders":["reason"]}
+#: src/chrys/app/tui/app.py
+msgid "tui.app.settings_save_failed"
+msgstr "设置保存失败：{reason}"
 
 #. English: Approve (Y)
 #. chrys-meta={"fingerprint":"3210759baafa358cf94506f698b7399f8c932e96dab9ec41e7870d0700d41e92","multiline":false,"placeholders":[]}
@@ -12095,6 +12107,14 @@ msgstr "下次启动时默认使用的智能体。"
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.app.update_check"
 msgstr "每天启动时最多查询一次最新版本，并显示在欢迎页上。不会发送任何个人数据。"
+
+#. English: Non-sensitive files inside a Git repository in the session's
+#. folders are written and edited without approval. When off, the current
+#. approval mode applies.
+#. chrys-meta={"fingerprint":"1cbd1f9d462d998b61d9adca121c3b65f96ece20c83b7e18af76047f95fdd0cf","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.approval.allow_git_writes"
+msgstr "会话文件夹中、位于 Git 仓库内的非敏感文件无需审批即可写入和编辑。关闭后，按当前审批模式处理。"
 
 #. English: Only used in auto mode. Defaults to direct review. Direct review
 #. judges the action as a whole; individual risk checks use a fixed checklist

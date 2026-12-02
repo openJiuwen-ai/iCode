@@ -32,6 +32,7 @@ from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.widgets import Checkbox
 from chrys.app.tui.widgets import EnhancedInput as Input
 from chrys.app.tui.widgets.config_card import CardListChanged
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.i18n import DisplayBlock, MessageDef, MessageRef, msg
 
@@ -178,6 +179,8 @@ class AgentsConfigScreen(BaseDialog[str]):
     """
 
     CSS_PATH = "config.tcss"
+    # Below this width the full-size footer buttons no longer fit the dialog.
+    HORIZONTAL_BREAKPOINTS: list[tuple[int, str]] | None = [(0, "-narrow"), (69, "-regular")]  # noqa: RUF012 - Textual declares the base as an instance attribute.
     _HYDRATION_RETRY_SECONDS: ClassVar[float] = 0.02
     _HYDRATION_MAX_ATTEMPTS: ClassVar[int] = 25
     _TAB_IDS: ClassVar[tuple[str, ...]] = (
@@ -281,7 +284,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                     yield OptionList(id="ac-list")
 
                 # Right panel
-                with Vertical(id="ac-right"), TabbedContent(initial=self._initial_tab, id="ac-tabs"):
+                with Vertical(id="ac-right"), OverflowTabbedContent(initial=self._initial_tab, id="ac-tabs"):
                     with TabPane(render_str(localizer, _TAB_BASIC.bind()), id="basic"):
                         pass
                     with TabPane(render_str(localizer, _TAB_INSTRUCTIONS.bind()), id="instructions"):

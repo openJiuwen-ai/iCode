@@ -10,6 +10,7 @@ import json
 import os
 import re
 import stat
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from io import BytesIO
@@ -1681,6 +1682,70 @@ def test_posix_write_mode_treats_permission_error_as_new_file(monkeypatch) -> No
     monkeypatch.setattr(fs.os, "stat", Mock(side_effect=PermissionError("target inaccessible")))
 
     assert fs._posix_write_mode("deploy.sh", "echo ok\n") == (0o755, False)
+
+
+def test_a_write_is_tried_without_writing(tmp_path: Path) -> None:
+    files = FilesystemTools(
+        SessionEnvironment(cwd=str(tmp_path), platform=get_platform(), session_id="s"), session_id="s"
+    )
+    assert [FilesystemTools.writer_of(tool) for tool in files.tools()] == [None, None, files, files]
+    assert FilesystemTools.writer_of(write_file) is None
+
+    missing = {"path": "new/notes.txt", "content": "text"}
+    assert files.failure_without_writing(files.write_file, missing) == ""
+    assert list(tmp_path.iterdir()) == []
+    (tmp_path / "notes.txt").write_text("a a", encoding="utf-8")
+    edit = {"path": "notes.txt", "old_string": "a", "new_string": "b"}
+    assert files.failure_without_writing(files.edit_file, {**edit, "replace_all": True}) == ""
+    assert "appears 2 times" in files.failure_without_writing(files.edit_file, edit)
+    assert "already exists" in files.failure_without_writing(files.write_file, {**missing, "path": "notes.txt"})
+    assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "a a"
+
+
+@pytest.mark.parametrize("name", ["edit_file", "write_file"])
+def test_a_hung_check_does_not_hold_up_a_write(name, tmp_path: Path, monkeypatch) -> None:
+    import chrys.service.tools.builtins.filesystem as fs
+
+    files = FilesystemTools(
+        SessionEnvironment(cwd=str(tmp_path), platform=get_platform(), session_id="s"), session_id="s"
+    )
+    target = tmp_path / "notes.txt"
+    target.write_text("a", encoding="utf-8")
+    release = threading.Event()
+    reading = threading.Event()
+    written = threading.Event()
+    plan = getattr(fs, f"plan_{name}")
+
+    def hang_in_the_check(*args, **kwargs):
+        if threading.current_thread() is check:
+            reading.set()
+            release.wait()
+        return plan(*args, **kwargs)
+
+    arguments = {
+        "edit_file": {"path": "notes.txt", "old_string": "a", "new_string": "b"},
+        "write_file": {"path": "notes.txt", "content": "b", "overwrite": True},
+    }[name]
+    tool = getattr(files, name)
+
+    def write() -> None:
+        tool.func(files, **arguments)
+        written.set()
+
+    check = threading.Thread(target=files.failure_without_writing, args=(tool, arguments), daemon=True)
+    monkeypatch.setattr(fs, f"plan_{name}", hang_in_the_check)
+    writer = threading.Thread(target=write, daemon=True)
+    check.start()
+    try:
+        assert reading.wait(10)
+        writer.start()
+        assert written.wait(10)
+        assert target.read_text(encoding="utf-8") == "b"
+    finally:
+        release.set()
+        for thread in (check, writer):
+            if thread.ident is not None:
+                thread.join(10)
 
 
 def test_atomic_write_skips_fchmod_on_windows(tmp_path: Path, monkeypatch) -> None:
