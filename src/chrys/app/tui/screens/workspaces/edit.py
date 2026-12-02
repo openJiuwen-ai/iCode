@@ -213,7 +213,7 @@ class WorkspaceEditDialog(BaseDialog[WorkspaceEdit | None]):
                         id="workspace-save",
                         variant="primary",
                         disabled=True,
-                        focus_on_click=False,
+                        button_type=KeepFocusButton,
                     ),
                     DialogButtonSpec(self._label(labels.CANCEL), id="workspace-cancel", variant="warning"),
                 )

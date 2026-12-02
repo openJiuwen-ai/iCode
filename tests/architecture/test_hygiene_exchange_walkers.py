@@ -73,6 +73,11 @@ _EXCHANGE_WALKER_ALLOWLIST = {
     # group partition_groups already cut from iter_exchanges output; which
     # group's call a result answers comes from pair_results (_result_owners).
     (Path("src/chrys/service/llm/openai_responses/replay.py"), "_plan_group"),
+    # Single-response linear prefix projection: snapshots already-emitted
+    # assistant narration and provider-hosted tool parts before each target
+    # local call by object identity; makes no exchange-boundary or pairing
+    # decision.
+    (Path("src/chrys/kernel/evidence.py"), "project_pending_response_prefixes"),
 }
 
 

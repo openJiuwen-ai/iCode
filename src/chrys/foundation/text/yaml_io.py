@@ -24,17 +24,34 @@ class _BlockStyleDumper(yaml.SafeDumper):
     """SafeDumper variant that emits multi-line strings in block style."""
 
 
+# YAML's reader treats NEL and the Unicode line/paragraph separators as line
+# breaks in every scalar style, so a literal block would silently turn them
+# into "\n" on the next load.  The per-line trim below would also swallow the
+# remaining control characters (vertical tab, form feed, carriage return and
+# U+001C-U+001E) whenever they sit at a line end, losing them the same way.
+# Emit any string containing these double-quoted instead: that style escapes
+# them as ``\v`` / ``\f`` / ``\r`` / ``\x1C`` / ``\N`` / ``\L`` / ``\P``
+# and round-trips faithfully.
+_BLOCK_STYLE_UNSAFE = "\x0b\x0c\r\x1c\x1d\x1e\x85\u2028\u2029"
+
+# Only ASCII spaces and tabs are treated as padding.  Other whitespace such as
+# NBSP or the ideographic space is content and must survive the trim.
+_TRAILING_TRIM = " \t"
+
+
 def _str_representer(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
     """Use ``|`` for multi-line strings; leave single-line strings to the default."""
+    if any(char in data for char in _BLOCK_STYLE_UNSAFE):
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
     if "\n" in data:
         # ``|`` preserves line breaks verbatim and is trivial for users to
-        # edit.  Strip trailing whitespace per line to avoid YAML's
-        # "chomping"-style surprises where trailing spaces change meaning.
-        cleaned = "\n".join(line.rstrip() for line in data.splitlines())
-        # Preserve a final trailing newline if the original had one so
-        # round-tripping stays faithful.
-        if data.endswith("\n"):
-            cleaned += "\n"
+        # edit.  Strip trailing spaces and tabs per line to avoid YAML's
+        # "chomping"-style surprises where trailing whitespace changes meaning.
+        # Split on "\n" alone: ``str.splitlines`` also breaks on vertical
+        # tab, form feed, NEL and the Unicode separators, rewriting them into
+        # real newlines before the emitter ever sees them.  The trailing empty
+        # element keeps a final newline intact, so no extra append is needed.
+        cleaned = "\n".join(line.rstrip(_TRAILING_TRIM) for line in data.split("\n"))
         return dumper.represent_scalar("tag:yaml.org,2002:str", cleaned, style="|")
     return dumper.represent_scalar("tag:yaml.org,2002:str", data)
 

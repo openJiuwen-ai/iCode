@@ -184,6 +184,8 @@ class ApprovalQueueController:
     drops it. The header counts what waits there.
     """
 
+    _MAX_TERMINAL_REQUESTS = 512
+
     def __init__(
         self,
         port: ApprovalDialogPort,
@@ -205,11 +207,18 @@ class ApprovalQueueController:
         self.dismissed_requests: set[str] = set()
         self.reviewed_dismissed_requests: set[str] = set()
         self.cancelled_requests: set[str] = set()
+        self._terminal_requests: dict[str, None] = {}
         self.deferred: dict[str, ApprovalRequest] = {}
         # Requests that need a person: manual, or flagged by the judge. Covers
         # queued requests too — the queue shows them one at a time, and a wait
         # the user cannot see yet is still a wait.
         self._awaiting_user: set[str] = set()
+
+    def _mark_terminal(self, request_id: str) -> None:
+        """Record a bounded cancellation tombstone so late verdicts/callbacks cannot revive *request_id*."""
+        self._terminal_requests[request_id] = None
+        while len(self._terminal_requests) > self._MAX_TERMINAL_REQUESTS:
+            self._terminal_requests.pop(next(iter(self._terminal_requests)))
 
     @property
     def awaiting_user(self) -> bool:
@@ -286,6 +295,7 @@ class ApprovalQueueController:
         # Publish the rejection even if another modal covers this one. Its
         # eventual dismissal callback must not publish a second response.
         self.cancelled_requests.add(request_id)
+        self._mark_terminal(request_id)
         self._port.dismiss_approval_dialog(dialog)
         self._port.handle_approval_response(request_id, False, "Human approval request timed out.")
         self.dialog_open = False
@@ -294,7 +304,11 @@ class ApprovalQueueController:
     async def on_request(self, event: ApprovalRequest) -> None:
         """Queue an approval request and show it when the queue is idle."""
         async with self.request_lock:
+            if event.request_id in self._terminal_requests:
+                return
             approval_body = await self._port.build_approval_body(event)
+            if event.request_id in self._terminal_requests:
+                return
             no_preview = self._port.approval_body_no_preview(approval_body)
             if no_preview:
                 if event.may_fail_unasked:
@@ -349,7 +363,7 @@ class ApprovalQueueController:
                 self._cancel_timeout(_req)
                 dialog = self.open_dialogs.pop(_req, None)
                 self._awaiting_user.discard(_req)
-                if _req in self.cancelled_requests:
+                if _req in self.cancelled_requests or _req in self._terminal_requests:
                     self.cancelled_requests.discard(_req)
                     return
                 if result is None:
@@ -408,6 +422,11 @@ class ApprovalQueueController:
     async def on_cancelled(self, event: ApprovalCancelled) -> None:
         """Dismiss or dequeue an abandoned request without publishing a response."""
         self._cancel_timeout(event.request_id)
+        # Record a bounded terminal marker synchronously before awaiting
+        # request_lock so an in-flight on_request awaiting build_approval_body
+        # observes cancellation on resume and never opens a dialog or publishes
+        # a stale no_preview callback.
+        self._mark_terminal(event.request_id)
         async with self.request_lock:
             # Every path below abandons the request, including the early
             # returns; the wait must not outlive them or the tab keeps its
@@ -443,7 +462,7 @@ class ApprovalQueueController:
 
     async def on_reviewed(self, event: ApprovalReviewed) -> None:
         """Deliver or cache an AUTO judge verdict."""
-        if event.request_id in self.cancelled_requests:
+        if event.request_id in self.cancelled_requests or event.request_id in self._terminal_requests:
             return
         label = self._render_message(
             _APPROVAL_AUTO_APPROVED_JUDGE.bind() if event.approved else _APPROVAL_FLAGGED.bind(reason=event.reason[:60])

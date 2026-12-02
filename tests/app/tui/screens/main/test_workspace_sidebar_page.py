@@ -881,6 +881,8 @@ async def test_workspace_page_drops_a_session_deleted_in_f1(workspace_main, tmp_
     row = sessions._session_ids.index("other")
     table.move_cursor(row=row)
     await wait_for(lambda: table.cursor_row == row, pilot=pilot)
+    table.focus()
+    await wait_for(lambda: table.has_focus, pilot=pilot)
     await pilot.press("delete")
     await wait_for(lambda: isinstance(app.screen, ConfirmDialog) and app.screen.is_mounted, pilot=pilot)
     release = threading.Event()

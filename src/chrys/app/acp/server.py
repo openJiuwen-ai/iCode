@@ -354,6 +354,7 @@ class ChrysAcpServer:
         self._pending_input_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
+        self._session_pending_approvals: dict[str, dict[str, ApprovalRequest]] = {}
         self._input_cancel_tombstones: set[tuple[str, str]] = set()
         self._permission_cancel_tombstones: set[tuple[str, str]] = set()
         # One ``Warning`` object can reach the client from two senders at once:
@@ -442,6 +443,8 @@ class ChrysAcpServer:
         async def _on_approval_cancelled(event: ApprovalCancelled) -> None:
             if event.session_id != session_id:
                 return
+            if (active_pending := self._session_pending_approvals.get(session_id)) is not None:
+                active_pending.pop(event.request_id, None)
             self._deliver_or_record_cancellation(
                 self._pending_permission_cancels,
                 self._permission_cancel_tombstones,
@@ -838,6 +841,7 @@ class ChrysAcpServer:
                         # content and session once its stream is iterated, so an error
                         # from those checks comes later, with nothing spent.
                         execution_started = True
+                        self._session_pending_approvals[session_id] = pending_approvals
                         try:
                             async for event in events:
                                 if isinstance(event, TurnStarted) and turn_id is None:
@@ -854,6 +858,9 @@ class ChrysAcpServer:
                             outcome = session.host.last_turn_outcome
                             if isinstance(outcome, Refused):
                                 await self._show_refusal(session_id, outcome.error)
+                        finally:
+                            if self._session_pending_approvals.get(session_id) is pending_approvals:
+                                self._session_pending_approvals.pop(session_id, None)
                     finally:
                         if turn_id is not None:
                             # What a later bare retry may withdraw: the answer segments this turn sent.
@@ -1313,11 +1320,16 @@ class ChrysAcpServer:
     ) -> None:
         if isinstance(event, ApprovalRequest):
             if event.judging:
-                pending_approvals[event.request_id] = event
+                if (session_id, event.request_id) not in self._permission_cancel_tombstones:
+                    pending_approvals[event.request_id] = event
             else:
                 await self._request_permission(session_id, event)
             return
         if isinstance(event, ApprovalReviewed):
+            cancel_key = (session_id, event.request_id)
+            if cancel_key in self._permission_cancel_tombstones:
+                pending_approvals.pop(event.request_id, None)
+                return
             await self._client_or_error().ext_notification(
                 "chrys/approval_reviewed",
                 {
@@ -1328,7 +1340,7 @@ class ChrysAcpServer:
                 },
             )
             request = pending_approvals.pop(event.request_id, None)
-            if request is not None and not event.approved:
+            if request is not None and not event.approved and cancel_key not in self._permission_cancel_tombstones:
                 await self._request_permission(session_id, request, reason=event.reason)
             return
         if isinstance(event, QuestionToUser):
@@ -2320,6 +2332,7 @@ class ChrysAcpServer:
         return False
 
     def _clear_cancellation_state(self, session_id: str) -> None:
+        self._session_pending_approvals.pop(session_id, None)
         self._cancel_pending_waits(session_id)
         self._drop_session_tombstones(session_id)
 

@@ -722,7 +722,7 @@ class TestStreamStallPerChunk:
                 order.append("restore_for_retry")
 
         executor = _make_executor(
-            session=SimpleNamespace(service_session_id="failed-service-id"), injection=_RecordingInjection()
+            session=AgentSession(service_session_id="failed-service-id"), injection=_RecordingInjection()
         )
         executor.trajectory_context = None
         executor._loop_recorder = None
@@ -932,7 +932,7 @@ class TestStreamStallPerChunk:
         replays: list[str] = []
         executor = _make_executor(
             injection=SimpleNamespace(restore_for_retry=lambda: replays.append("replayed")),
-            session=SimpleNamespace(service_session_id="session-handle"),
+            session=AgentSession(service_session_id="session-handle"),
         )
         executor.trajectory_context = None
         run_kwargs: dict[str, object] = {"options": {"store": True, "continuation_token": {"response_id": "pending"}}}

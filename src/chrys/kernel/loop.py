@@ -42,6 +42,12 @@ from chrys.foundation.errors import (
     is_context_overflow,
     is_thinking_binding_rejection,
 )
+from chrys.foundation.models.approval_evidence import (
+    PendingResponsePrefix,
+    RequestEvidenceSnapshot,
+    ResponseContinuation,
+    ServicePrefixState,
+)
 from chrys.foundation.retry import StreamStall
 from chrys.foundation.tool_invocation_order import TOOL_INVOCATION_ORDER_KEY
 from chrys.foundation.trajectory.context import (
@@ -84,11 +90,19 @@ from ._types import (
 )
 from .client import (
     EXHAUSTION_TAIL_KWARG,
+    PreparedRequestObserver,
     _wire_message_view,
     resolve_storage_mode_and_handles,
     start_with_wire_progress,
 )
 from .compaction import ContextOverflowSink
+from .evidence import (
+    FallbackIdMap,
+    project_pending_response_prefixes,
+    project_prepared_request,
+    project_response_messages,
+    unavailable_request_snapshot,
+)
 from .exchanges import TOOL_CALL_CONTENT_TYPES
 from .identity import WeakIdentityRegistry
 from .middleware import FunctionMiddlewarePipeline, _as_middleware_list, split_middleware
@@ -337,14 +351,10 @@ def _invalidate_service_continuation_state(
     suppressed instead of re-sent alongside that replay.
     """
     if session is not None:
-        for handle in (response.conversation_id, response.response_id, session.service_session_id):
-            if isinstance(handle, str) and handle and not is_local_history_conversation_id(handle):
-                session.invalidated_service_session_ids.add(handle)
+        session.invalidate_service_state((response.conversation_id, response.response_id))
     response.conversation_id = None
     response.response_id = None
     response._chrys_service_state_invalidated = True
-    if session is not None and session.service_session_id is not None:
-        session.service_session_id = None
 
 
 # --------------------------------------------------------------------------- #
@@ -1151,6 +1161,10 @@ class _WireCaller:
         injection_probe: ConsumedInjectionMessageProbe | None,
         continuation_token_observer: Callable[[Any], None] | None,
         trajectory: _LoopTrajectory,
+        session: AgentSession | None = None,
+        fallback_ids: FallbackIdMap | None = None,
+        caller_prepared_request_observer: PreparedRequestObserver | None = None,
+        force_stateless: bool = False,
     ) -> None:
         self._inner = inner
         self._options = options
@@ -1163,11 +1177,23 @@ class _WireCaller:
         self._injection_probe = injection_probe
         self._continuation_token_observer = continuation_token_observer
         self._trajectory = trajectory
+        self._session = session
+        self._fallback_ids: FallbackIdMap = fallback_ids if fallback_ids is not None else FallbackIdMap()
+        self._caller_prepared_request_observer = caller_prepared_request_observer
+        self._force_stateless = force_stateless
         # Sentinel start: the logical call may begin with a retry-owned token
         # already in its options (whole-run retry resuming a background
         # response), so the first tracked value — including a terminal
         # ``None`` — must always be applied, never swallowed by dedupe.
         self._last_tracked_continuation_token: Any = _UNTRACKED
+        self._attempt_snapshot: RequestEvidenceSnapshot | None = None
+        self._active_continuation_snapshot: RequestEvidenceSnapshot | None = None
+        self._last_landed_snapshot: RequestEvidenceSnapshot | None = None
+
+    @property
+    def last_landed_snapshot(self) -> RequestEvidenceSnapshot | None:
+        """The creation request snapshot bound to the most recently landed response."""
+        return self._last_landed_snapshot
 
     def cancel_outcome(self) -> str:
         policy = self._policy
@@ -1175,12 +1201,47 @@ class _WireCaller:
             ExchangeOutcome.INTERRUPTED if policy is not None and policy.is_interrupted() else ExchangeOutcome.CANCELLED
         )
 
-    def _track_continuation_token(self, token: Any) -> None:
+    def _resolve_poll_snapshot(self, token: Any) -> RequestEvidenceSnapshot | None:
+        if self._active_continuation_snapshot is not None:
+            return self._active_continuation_snapshot
+        if self._session is not None:
+            cont = self._session.response_continuation
+            if cont is not None and cont.token == token:
+                return cont.request_snapshot
+        return None
+
+    def _current_call_snapshot(self, *, was_poll: bool) -> RequestEvidenceSnapshot:
+        if was_poll:
+            if self._active_continuation_snapshot is not None:
+                return self._active_continuation_snapshot
+            return unavailable_request_snapshot("pending_continuation_without_snapshot")
+        if self._attempt_snapshot is not None:
+            return self._attempt_snapshot
+        return unavailable_request_snapshot("custom_client_without_post_prepare")
+
+    def _track_continuation_token(
+        self,
+        token: Any,
+        *,
+        snapshot: RequestEvidenceSnapshot | None = None,
+    ) -> None:
         # Mirror the live token into the retry owner's request state: a
         # transient poll failure must resume THIS response on the next
         # attempt (outer whole-run retry included), never re-issue the
         # original create request. Providers re-announce the id on every
         # progress event, so identical repeats are dropped.
+        if token is not None and self._session is not None and snapshot is not None:
+            existing = self._session.response_continuation
+            if existing is None or existing.token != token:
+                self._session.set_response_continuation(
+                    ResponseContinuation(
+                        token=token,
+                        request_snapshot=snapshot,
+                        scope_fingerprint=self._session.scope_fingerprint,
+                    )
+                )
+        elif token is None and self._session is not None:
+            self._session.clear_response_continuation()
         if token == self._last_tracked_continuation_token:
             return
         self._last_tracked_continuation_token = token
@@ -1199,6 +1260,7 @@ class _WireCaller:
         stream_update_filter: Callable[[ChatResponseUpdate], ChatResponseUpdate] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None],
         exhaustion_tail: bool,
+        service_prefix_override: ServicePrefixState | None = None,
     ) -> Any:
         # The recorder keeps the loop's canonical objects (its identity
         # dedup depends on re-recorded history being the SAME objects).
@@ -1215,11 +1277,51 @@ class _WireCaller:
         if exhaustion_tail:
             # Every request of the tail's logical call carries it: its polls, retries and stall fallback too.
             client_kwargs = {**client_kwargs, EXHAUSTION_TAIL_KWARG: True}
+
+        poll_token = self._options.get("continuation_token")
+        prepared_observer: PreparedRequestObserver | None = None
+        if poll_token is not None:
+            # Poll requests send no new user input and never overwrite the
+            # creation snapshot held for the pending background response.
+            if self._active_continuation_snapshot is None:
+                self._active_continuation_snapshot = self._resolve_poll_snapshot(poll_token)
+            if self._caller_prepared_request_observer is not None:
+                prepared_observer = self._caller_prepared_request_observer
+        else:
+            self._attempt_snapshot = None
+            self._active_continuation_snapshot = None
+            session = self._session
+            caller_obs = self._caller_prepared_request_observer
+
+            def _observe_prepared(wire_messages: Sequence[Message], wire_options: Mapping[str, Any]) -> None:
+                effective_prefix = session.service_prefix if session is not None else None
+                if (
+                    effective_prefix is None
+                    and service_prefix_override is not None
+                    and (
+                        session is None or service_prefix_override.handle not in session.invalidated_service_session_ids
+                    )
+                ):
+                    effective_prefix = service_prefix_override
+                self._attempt_snapshot = project_prepared_request(
+                    wire_messages,
+                    wire_options=wire_options,
+                    service_prefix=effective_prefix,
+                    scope_fingerprint=session.scope_fingerprint if session is not None else None,
+                    fallback_ids=self._fallback_ids,
+                    force_stateless=self._force_stateless,
+                )
+                if caller_obs is not None:
+                    caller_obs(wire_messages, wire_options)
+
+            prepared_observer = _observe_prepared
+
         return self._inner.get_response(
             wire_view,
             stream=as_stream,
             stream_update_filter=stream_update_filter,
             request_message_observer=request_message_observer,
+            prepared_request_observer=prepared_observer,
             options=self._options,
             middleware=self._chat_middleware,
             compaction_strategy=self._compaction_strategy,
@@ -1347,6 +1449,7 @@ class _WireCaller:
         overflow_recovered: bool = False,
         blank_resent: bool = False,
         exhaustion_tail: bool = False,
+        service_prefix_override: ServicePrefixState | None = None,
     ) -> ChatResponse:
         retry_attempt = 0
         while True:
@@ -1355,21 +1458,30 @@ class _WireCaller:
                 raise asyncio.CancelledError
             try:
                 while True:
+                    was_poll = self._options.get("continuation_token") is not None
                     response = await _resolve_response(
                         await self._call(
                             prepped,
                             as_stream=False,
                             request_message_observer=request_message_observer,
                             exhaustion_tail=exhaustion_tail,
+                            service_prefix_override=service_prefix_override,
                         )
                     )
                     self._trajectory.close_exchange(ExchangeOutcome.SUCCESS)
+                    call_snapshot = self._current_call_snapshot(was_poll=was_poll)
                     if response.continuation_token is None:
+                        # Bind the creation snapshot to this landed response BEFORE
+                        # clearing the pending continuation token so the upcoming
+                        # tool batch retains the snapshot.
+                        self._last_landed_snapshot = call_snapshot.with_response_id(response.response_id or "")
+                        self._active_continuation_snapshot = None
                         self._track_continuation_token(None)
                         if self._injection_probe is not None:
                             self._injection_probe.commit()
                         return response
-                    self._track_continuation_token(response.continuation_token)
+                    self._active_continuation_snapshot = call_snapshot
+                    self._track_continuation_token(response.continuation_token, snapshot=call_snapshot)
                     await self._pause_between_continuation_polls()
             except asyncio.CancelledError:
                 self._trajectory.close_exchange(self.cancel_outcome())
@@ -1380,6 +1492,7 @@ class _WireCaller:
                     # The failure judged a terminal response: a retry must
                     # issue a fresh request, never re-poll the completed
                     # (immutable) one.
+                    self._active_continuation_snapshot = None
                     self._track_continuation_token(None)
                 noted = self._note_context_overflow(exc)
                 if policy is not None and self._resends_after_overflow(
@@ -1418,6 +1531,7 @@ class _WireCaller:
         stream_update_filter: Callable[[ChatResponseUpdate], ChatResponseUpdate],
         request_message_observer: Callable[[Sequence[Message]], None],
         exhaustion_tail: bool = False,
+        service_prefix_override: ServicePrefixState | None = None,
     ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
         final_response: ChatResponse | None = None
         # The provider stream of the attempt being read; None once it was
@@ -1442,12 +1556,14 @@ class _WireCaller:
                 inner_stream = None
                 try:
                     while True:
+                        was_poll = self._options.get("continuation_token") is not None
                         raw_stream = await self._call(
                             prepped,
                             as_stream=True,
                             stream_update_filter=stream_update_filter,
                             request_message_observer=request_message_observer,
                             exhaustion_tail=exhaustion_tail,
+                            service_prefix_override=service_prefix_override,
                         )
                         if not isinstance(raw_stream, ResponseStream):
                             raise TypeError("Streaming wire call did not return a ResponseStream.")
@@ -1470,7 +1586,9 @@ class _WireCaller:
                                 # immediately so a disconnect before
                                 # finalization retries by retrieval, not
                                 # by a duplicate create.
-                                self._track_continuation_token(update.continuation_token)
+                                stream_snapshot = self._current_call_snapshot(was_poll=was_poll)
+                                self._active_continuation_snapshot = stream_snapshot
+                                self._track_continuation_token(update.continuation_token, snapshot=stream_snapshot)
                             stream_usage_chunks.extend(_stream_usage_chunks(update))
                             delivered_text = delivered_text or _carries_answer_text(update)
                             yield update
@@ -1484,13 +1602,18 @@ class _WireCaller:
                         response.latest_usage_details = normalize_stream_usage(stream_usage_chunks)
                         if response.latest_usage_details is None:
                             response.latest_usage_details = response.usage_details
+                        call_snapshot = self._current_call_snapshot(was_poll=was_poll)
                         if response.continuation_token is None:
+                            # Bind creation snapshot before clearing pending token.
+                            self._last_landed_snapshot = call_snapshot.with_response_id(response.response_id or "")
+                            self._active_continuation_snapshot = None
                             self._track_continuation_token(None)
                             final_response = response
                             if self._injection_probe is not None:
                                 self._injection_probe.commit()
                             return
-                        self._track_continuation_token(response.continuation_token)
+                        self._active_continuation_snapshot = call_snapshot
+                        self._track_continuation_token(response.continuation_token, snapshot=call_snapshot)
                         await self._pause_between_continuation_polls()
                 except asyncio.CancelledError:
                     self._trajectory.close_exchange(self.cancel_outcome())
@@ -1512,6 +1635,7 @@ class _WireCaller:
                         # The failure judged a terminal response: a retry
                         # must issue a fresh request, never re-poll the
                         # completed (immutable) one.
+                        self._active_continuation_snapshot = None
                         self._track_continuation_token(None)
                     noted = self._note_context_overflow(exc)
                     if policy is None:
@@ -1562,6 +1686,7 @@ class _WireCaller:
                                 overflow_recovered=overflow_recovered,
                                 blank_resent=blank_resent,
                                 exhaustion_tail=exhaustion_tail,
+                                service_prefix_override=service_prefix_override,
                             )
                             return
                         stall_retry_attempt += 1
@@ -1657,6 +1782,7 @@ class _LoopRun:
         trajectory: _LoopTrajectory,
         wire: _WireCaller,
         response_ready: ResponseReadyObserver | None,
+        fallback_ids: FallbackIdMap | None = None,
     ) -> None:
         self._messages = messages
         self._options = options
@@ -1674,6 +1800,7 @@ class _LoopRun:
         self._trajectory = trajectory
         self._wire = wire
         self._response_ready_observer = response_ready
+        self._fallback_ids: FallbackIdMap = fallback_ids if fallback_ids is not None else FallbackIdMap()
         self._response_format = options.get("response_format")
         # Per-run identity registry of every content the conversation
         # holds — seeded from caller history so a client echoing a
@@ -1730,6 +1857,35 @@ class _LoopRun:
             session=self._session,
             options=self._options,
         )
+        if (
+            self._session is not None
+            and isinstance(response.conversation_id, str)
+            and response.conversation_id
+            and not is_local_history_conversation_id(response.conversation_id)
+            and not response.has_internal_conversation_id()
+        ):
+            landed = self._wire.last_landed_snapshot
+            if (
+                self._session.scope_fingerprint is not None
+                and landed is not None
+                and landed.completeness != "evidence_unavailable"
+            ):
+                appended_messages, appended_reasons = project_response_messages(
+                    response.messages,
+                    fallback_ids=self._fallback_ids,
+                )
+                self._session.advance_service_prefix(
+                    handle=response.conversation_id,
+                    scope_fingerprint=self._session.scope_fingerprint,
+                    base_snapshot=landed,
+                    appended_messages=appended_messages,
+                    appended_incompleteness_reasons=appended_reasons,
+                )
+            else:
+                # A response landed on this service handle without an observable
+                # snapshot or scope: invalidate any older prefix on the same
+                # handle so later turns cannot stitch across the missing turn.
+                self._session.clear_service_prefix()
         if self._recorder is not None:
             self._recorder.record_response(response)
 
@@ -1769,6 +1925,16 @@ class _LoopRun:
             else None
         )
         response_truncated = response.finish_reason == "length"
+        batch_snapshot = self._wire.last_landed_snapshot
+        pending_prefixes = project_pending_response_prefixes(
+            response.messages,
+            target_calls=function_calls,
+            fallback_ids=self._fallback_ids,
+        )
+        empty_prefix = PendingResponsePrefix()
+        approval_evidence_by_call = {
+            id(fc): (batch_snapshot, pending_prefixes.get(id(fc), empty_prefix)) for fc in function_calls
+        }
         with self._trajectory.exchange_scope():
             results, should_terminate, had_errors = await _execute_function_calls(
                 function_calls=function_calls,
@@ -1784,6 +1950,7 @@ class _LoopRun:
                 ),
                 tool_result_ceiling_tokens=self._tool_result_ceiling_tokens,
                 dispatch_observer=self._trajectory.mark_tool_operations_dispatched,
+                approval_evidence_by_call=approval_evidence_by_call,
             )
         action, self._errors_in_a_row = _handle_function_call_results(
             response=response,
@@ -1973,6 +2140,7 @@ class _LoopRun:
             response: ChatResponse | None = None
             tail_cycle_index = self._max_iterations
             fallback_text = _MAX_ITERATIONS_FALLBACK_TEXT
+            tail_service_prefix: ServicePrefixState | None = None
 
             for cycle_index in range(self._max_iterations):
                 await self._trajectory.cycle_started(cycle_index, tools_offered=bool(self._options.get("tools")))
@@ -2043,9 +2211,12 @@ class _LoopRun:
                     # to the service until the tail request lands.
                     # A consumer closing at that yield must not inherit the
                     # mirrored handle — the service transcript behind it still
-                    # holds this batch's unanswered calls. The finalized tail
-                    # restores the fresh handle via
-                    # ``_update_continuation_state``.
+                    # holds this batch's unanswered calls. Preserve the known
+                    # immutable prefix only inside this run for the upcoming
+                    # exhaustion tail; never write it back to the session on
+                    # abandonment or failure. The finalized tail restores the
+                    # fresh handle and advances prefix via ``_record_response_state``.
+                    tail_service_prefix = self._session.service_prefix
                     self._session.service_session_id = None
                 # Synthesized tool-result update so from_updates can rebuild the
                 # full transcript.
@@ -2078,6 +2249,8 @@ class _LoopRun:
                 # finalization restores the fresh handle via
                 # ``_update_continuation_state`` — or withholds it when the
                 # strip invalidates the service state.
+                if self._session.service_prefix is not None:
+                    tail_service_prefix = self._session.service_prefix
                 self._session.service_session_id = None
             echo_filter = functools.partial(
                 _strip_echoed_update,
@@ -2089,6 +2262,7 @@ class _LoopRun:
                 stream_update_filter=echo_filter,
                 request_message_observer=self._wire_request_observer,
                 exhaustion_tail=True,
+                service_prefix_override=tail_service_prefix,
             )
             tail_stripped_call = False
             self._reading = final_logical_stream
@@ -2285,6 +2459,7 @@ class ToolLoopLayer:
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
         """Build a lazy model/tool run.
 
@@ -2360,6 +2535,7 @@ class ToolLoopLayer:
         )
 
         run_trajectory = _LoopTrajectory(trajectory, retry_policy=wire_retry_policy)
+        fallback_ids = FallbackIdMap()
         wire = _WireCaller(
             self.inner,
             options=mutable_options,
@@ -2372,6 +2548,10 @@ class ToolLoopLayer:
             injection_probe=injection_probe,
             continuation_token_observer=continuation_token_observer,
             trajectory=run_trajectory,
+            session=invocation_session,
+            fallback_ids=fallback_ids,
+            caller_prepared_request_observer=prepared_request_observer,
+            force_stateless=force_stateless,
         )
         run = _LoopRun(
             messages,
@@ -2391,6 +2571,7 @@ class ToolLoopLayer:
             trajectory=run_trajectory,
             wire=wire,
             response_ready=response_ready,
+            fallback_ids=fallback_ids,
         )
         if not stream:
             return run.run_blocking()

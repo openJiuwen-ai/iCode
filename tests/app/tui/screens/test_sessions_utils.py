@@ -7,13 +7,18 @@ from __future__ import annotations
 import errno
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Literal
 
 import pytest
+from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
 from textual.events import MouseMove
+from textual.geometry import Region
+from textual.widget import Widget
 from textual.widgets import Button, DataTable, Static
 
+from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.screens.sessions.presenter import format_size
 from chrys.app.tui.screens.sessions.screen import (
     SessionsScreen,
@@ -22,7 +27,10 @@ from chrys.app.tui.screens.sessions.screen import (
     _SessionTable,
 )
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
+from chrys.app.tui.widgets import HatchedEmptyState, PageNavigator
 from chrys.app.tui.widgets.loading import ChrysLoadingIndicator
+from chrys.foundation.config.settings import Settings
+from chrys.foundation.util.session_ids import session_short_id
 from chrys.service.state.store import ChatSessionMeta
 from tests.support.sessions_browser import (
     FakeSessionStore,
@@ -34,6 +42,7 @@ from tests.support.sessions_browser import (
     wait_for_load_idle,
     wait_for_row_count,
 )
+from tests.support.tui_helpers import resize_when_settled
 from tests.support.waiting import wait_for
 
 
@@ -163,7 +172,11 @@ async def test_initial_load_shows_loading_until_the_page_is_ready() -> None:
         assert not bool(table.display)
         assert bool(screen.query_one("#sessions-loading-state").display)
         assert isinstance(screen.query_one("#sessions-loading"), ChrysLoadingIndicator)
-        assert not bool(screen.query_one("#footer").display)
+        # The search box takes typing while the sessions load; no row is there to resume or delete yet.
+        assert bool(screen.query_one("#footer").display)
+        assert pilot.app.focused is screen.query_one("#search")
+        assert screen.query_one("#resume", Button).disabled
+        assert screen.query_one("#delete", Button).disabled
         assert not bool(screen.query_one("#filters").display)
         assert not bool(screen.query_one("#empty-note").display)
         assert screen.query_one("#container").border_subtitle == "Loading sessions"
@@ -657,22 +670,159 @@ async def test_search_highlights_the_query_only_where_it_searches() -> None:
         assert not [span for span in cells["size"].spans if span.style == match_style]
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize(
+    ("locale", "size"),
+    [
+        ("en", (48, 24)),
+        ("en", (79, 24)),
+        ("en", (48, 10)),
+        ("en", (48, 8)),
+        ("en", (80, 10)),
+        ("en", (80, 7)),
+        ("zh-Hans", (48, 24)),
+        ("zh-Hans", (80, 24)),
+    ],
+)
 @pytest.mark.asyncio
-async def test_search_escape_clears_then_returns_focus_to_table() -> None:
+async def test_the_search_box_stays_in_sight_in_a_small_terminal(
+    locale: Literal["en", "zh-Hans"], size: tuple[int, int]
+) -> None:
+    store = GatedPageStore(3, free_loads=0)
+    # As wide a short ID as real ones have.
+    store.sessions[0].session_id = "0123456789abcdef0123456789abcdef"
+    app = SessionsHostApp()
+    app.locale_controller = LocaleController(Settings(locale=locale))
+    screen = SessionsScreen(store, locale_controller=app.locale_controller)
+
+    # The browser follows the terminal down to this size.
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_blocked_loads(store, pilot, 1)
+        await resize_when_settled(pilot, *size)
+        assert screen.has_class("-narrow" if size[0] < 80 else "-regular")
+        search = screen.query_one("#search")
+        buttons = list(screen.query("#buttons > Button").results(Button))
+        assert str(buttons[0].label) == ("Resume" if locale == "en" else "恢复")
+
+        def in_sight() -> bool:
+            # The dialog clips what its own size, or the terminal's, leaves no room for.
+            shown = screen.region.intersection(screen.query_one("#container").content_region)
+            return (
+                search.content_size.width >= 12
+                and (size[0] < 80 or all(button.region.width >= 10 for button in buttons))
+                and all(button.content_size.width >= cell_len(str(button.label)) for button in buttons)
+                and all(shown.contains_region(control.region) for control in (search, *buttons))
+            )
+
+        await wait_for(in_sight, pilot=pilot, description="in sight while the sessions load")
+        store.release_all()
+        await wait_for_load_idle(screen, pilot)
+        await wait_for(in_sight, pilot=pilot, description="in sight below the rows")
+        row = session_short_id(screen._rows[0].key)
+        assert row == "0123456789ab"
+        await wait_for(
+            lambda: row in _drawn(screen, screen.query_one("#sessions")), pilot=pilot, description="a row is drawn"
+        )
+        # A checkbox out of sight would still take focus, and Space would change it unseen.
+        checkboxes = list(screen.query("#surface-filters Checkbox"))
+        assert len(checkboxes) == 3
+        pager = screen.query_one(PageNavigator)
+        first_page = str(screen.query_one("#page-number", Static).content)
+        pager.show(100, 100)
+
+        def in_sight_each() -> bool:
+            footer = screen.query_one("#footer")
+            shown = screen.region.intersection(screen.query_one("#container").content_region)
+            return all(
+                shown.contains_region(control.region) and not control.region.overlaps(footer.region)
+                for control in (*checkboxes, *pager.children)
+            ) and not any(
+                checkbox.region.overlaps(control.region) for checkbox in checkboxes for control in pager.children
+            )
+
+        await wait_for(
+            lambda: (
+                screen.query_one("#page-number").content_size.width
+                == cell_len(str(screen.query_one("#page-number", Static).content))
+                > cell_len(first_page)
+                and in_sight_each()
+            ),
+            pilot=pilot,
+            description="the pager leaves the checkboxes in sight",
+        )
+        await pilot.press(*"none")
+        await wait_for(lambda: screen._shown_query == "none", pilot=pilot, description="nothing matches")
+        assert screen.query_one("#empty-note").display
+        await wait_for(lambda: in_sight() and in_sight_each(), pilot=pilot, description="all in sight below the note")
+        note = screen.query_one("#empty-note", HatchedEmptyState)
+        await wait_for(lambda: note.label in _drawn(screen, note), pilot=pilot, description="the note's text is drawn")
+
+
+def _drawn(screen: SessionsScreen, widget: Widget) -> str:
+    """The text the terminal shows where *widget* is in sight."""
+    shown = screen.region.intersection(widget.content_region)
+    lines = screen._compositor.render_strips()[shown.y : shown.bottom]
+    return "\n".join(line.crop(shown.x, shown.right).text for line in lines)
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("size", [(80, 24), (80, 12), (80, 8), (48, 7)])
+@pytest.mark.asyncio
+async def test_the_note_for_no_sessions_stays_in_sight_in_a_small_terminal(size: tuple[int, int]) -> None:
+    screen = SessionsScreen(FakeSessionStore(0))
+
+    async with SessionsHostApp().run_test(size=size) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_load_idle(screen, pilot)
+        note = screen.query_one("#empty-note", HatchedEmptyState)
+        await wait_for(lambda: note.label in _drawn(screen, note), pilot=pilot, description="its text shows")
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("size", [(30, 24), (120, 6)])
+@pytest.mark.asyncio
+async def test_the_search_box_that_has_the_keys_is_the_last_to_go_out_of_sight(size: tuple[int, int]) -> None:
+    screen = SessionsScreen(FakeSessionStore(3))
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_load_idle(screen, pilot)
+        await resize_when_settled(pilot, *size)
+        search = screen.query_one("#search")
+        assert pilot.app.focused is search
+
+        def in_sight(widget: Widget) -> Region:
+            shown = screen.region.intersection(screen.query_one("#container").content_region)
+            return shown.intersection(widget.content_region)
+
+        await wait_for(
+            lambda: (
+                (in_sight(search).width >= 4 and in_sight(search).height == 1)
+                # The header and a row above it.
+                and in_sight(screen.query_one("#sessions")).height >= 2
+                and in_sight(screen.query_one("#sessions")).bottom <= screen.query_one("#footer").region.y
+            ),
+            pilot=pilot,
+            description="the search box is in sight",
+        )
+
+
+@pytest.mark.asyncio
+async def test_search_escape_clears_then_closes_the_browser() -> None:
     from textual.widgets import Input
 
     store = FakeSessionStore(2)
     screen = SessionsScreen(store)
+    results: list[object] = []
 
     async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
-        await pilot.app.push_screen(screen)
+        await pilot.app.push_screen(screen, results.append)
         table = screen.query_one("#sessions", _SessionTable)
         await wait_for_row_count(table, pilot, 2)
 
         search = screen.query_one("#search", Input)
-        search.focus()
-        await wait_for(lambda: search.has_focus, pilot=pilot, description="control focus before interaction")
-        await pilot.pause()
+        assert screen.app.focused is search
         search.value = "session"
         await pilot.pause()
 
@@ -682,9 +832,7 @@ async def test_search_escape_clears_then_returns_focus_to_table() -> None:
         assert isinstance(screen.app.screen, SessionsScreen)
 
         await pilot.press("escape")
-        await pilot.pause()
-        assert screen.app.focused is table
-        assert isinstance(screen.app.screen, SessionsScreen)
+        await wait_for(lambda: results == [None], pilot=pilot, description="the browser closes")
 
 
 @pytest.mark.asyncio

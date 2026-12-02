@@ -12,10 +12,13 @@ from textual.css.scalar import Scalar
 from textual.dom import NoScreen
 from textual.widget import Widget
 
+from chrys.app.tui.util.liveness import composed_live
 from chrys.foundation.patches.textual_reflow_reuse import reflow_reusing_records
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
+
+    from textual.screen import Screen
 
 
 def set_widget_visibility_without_layout(widget: Widget, visible: bool) -> bool:
@@ -277,3 +280,51 @@ def _is_widget_shown(widget: Widget, *, active_screen_only: bool) -> bool:
     # those maps is NOT equivalent — they retain entries for widgets scrolled
     # out of view, which would misreport offscreen widgets as shown.
     return widget in compositor.visible_widgets
+
+
+class LayoutRefreshWaiter:
+    """Scoped ``screen_layout_refresh_signal`` watch for deferred hidden-widget work.
+
+    A widget that defers rendering or layout work while hidden cannot rely solely
+    on ``Show`` or ``Resize`` to resume: if it is hidden, updated, and shown again
+    before a full hide reflow commits, the compositor's last reflowed map still
+    contains it at the same size and emits neither event. Subscribe only while
+    work is pending and cancel once it flushes or the widget unmounts.
+    """
+
+    def __init__(self, owner: Widget, callback: Callable[[], None]) -> None:
+        self._owner = owner
+        self._callback = callback
+        self._screen: Screen[object] | None = None
+
+    @property
+    def active(self) -> bool:
+        """Whether this waiter currently holds a screen layout subscription."""
+        return self._screen is not None
+
+    def wait(self) -> None:
+        """Subscribe to the owning screen's layout-refresh signal while the owner is live."""
+        if self._screen is not None or not self._owner.is_running or not composed_live(self._owner):
+            return
+        try:
+            screen = self._owner.screen
+        except NoScreen:
+            return
+        screen.screen_layout_refresh_signal.subscribe(self._owner, self._on_layout, immediate=True)
+        self._screen = screen
+
+    def cancel(self) -> None:
+        """Unsubscribe if currently watching a screen."""
+        screen = self._screen
+        if screen is not None:
+            self._screen = None
+            screen.screen_layout_refresh_signal.unsubscribe(self._owner)
+
+    def _on_layout(self, screen: Screen[object]) -> None:
+        if screen is not self._screen:
+            return
+        if not composed_live(self._owner):
+            self.cancel()
+            return
+        with self._owner._context():
+            self._callback()

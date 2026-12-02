@@ -73,6 +73,9 @@ async def test_interrupt_does_not_target_retry_task_replaced_during_sub_agent_ca
         def __init__(self) -> None:
             self.interrupt_calls = 0
 
+        def invalidate_active(self, _reason: str) -> None:
+            pass
+
         async def interrupt(self) -> None:
             self.interrupt_calls += 1
 

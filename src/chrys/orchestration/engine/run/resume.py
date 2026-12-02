@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind, copy_reminder_record
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.turns import (
@@ -64,6 +65,7 @@ def _make_user_message(
     user_message = Message("user", contents)
     stamp_message_created_at(user_message, created_at)
     ensure_analytics_item_id(user_message.additional_properties, item_id=item_id)
+    stamp_message_source(user_message.additional_properties, "human_user")
     return user_message
 
 
@@ -133,6 +135,7 @@ class TurnResumePolicy:
         self.outcome = None
         self.evidence = InvocationEvidence(self.origin.invocation_id)
         self.pending_continuation_token = None
+        self.backend.clear_response_continuation()
         self.input_properties = {HistoryMarkerKind.TYPED_TEXT_KEY: typed_text} if typed_text else None
 
     def _take_opening_item_id(self) -> str | None:
@@ -152,6 +155,9 @@ class TurnResumePolicy:
         user_message = _make_user_message(contents, created_at, item_id=self._opening_item_id)
         if typed_text is not None and typed_text != user_message.text:
             user_message.additional_properties[HistoryMarkerKind.TYPED_TEXT_KEY] = typed_text
+            # Expanded prompt-shortcut template / shell-command output is not raw
+            # human text; the user's typed shortcut text carries human_user alone.
+            stamp_message_source(user_message.additional_properties, "system_generated")
         request = RunRequest([user_message], RunIntent.FRESH, self.origin)
         self.backend.validate(request)
         self._take_opening_item_id()
@@ -176,6 +182,7 @@ class TurnResumePolicy:
         the next pass creates a fresh one.
         """
         self.pending_continuation_token = None
+        self.backend.clear_response_continuation()
         self.input_properties = None
         return self.continuation_request([])
 
@@ -229,6 +236,7 @@ class TurnResumePolicy:
             # response would silently ignore it. A note history has not
             # stored when the pass fails is kept by the runner.
             self.pending_continuation_token = None
+            self.backend.clear_response_continuation()
             note = _make_injected_message([additional_text], created_at, item_id=self._take_opening_item_id())
             self.input_properties = note.additional_properties
             yield self.continuation_request([note])

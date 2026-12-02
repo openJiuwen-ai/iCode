@@ -41,6 +41,16 @@ _TUI_BINDING_CONSTRUCTION_ALLOWLIST = {
         None,
         False,
     ),
+    # Sessions browser: undisplayed keys from the search box to the rows.
+    (
+        Path("src/chrys/app/tui/screens/sessions/screen.py"),
+        "_SearchInput",
+        "Binding",
+        "up,down,pageup,pagedown",
+        "submit",
+        None,
+        False,
+    ),
     # Workspace editor: the primary folder and add-folder rows open the picker on Enter.
     (
         Path("src/chrys/app/tui/screens/workspaces/edit.py"),
@@ -661,7 +671,7 @@ def test_tui_binding_display_guard_allowlist_entries_are_live_and_unambiguous() 
                 if isinstance(item, ast.Tuple) and len(item.elts) in {2, 3}
             )
 
-    assert len(_TUI_BINDING_CONSTRUCTION_ALLOWLIST) == 56
+    assert len(_TUI_BINDING_CONSTRUCTION_ALLOWLIST) == 57
     assert len(observed) == len(set(observed))
     assert set(observed) == _TUI_BINDING_CONSTRUCTION_ALLOWLIST
 
