@@ -738,6 +738,12 @@ class AgentLoader:
         old_service_session_id = (
             self._current.loaded.bindings.backend.service_session_id if self._current.loaded is not None else ""
         )
+        old_service_prefix = (
+            self._current.loaded.bindings.backend.service_prefix if self._current.loaded is not None else None
+        )
+        old_ask_user_evidence = (
+            self._current.loaded.bindings.backend.ask_user_evidence if self._current.loaded is not None else None
+        )
         old_service_session_storage_enabled = (
             self._current.loaded.bindings.backend.service_session_storage_enabled
             if self._current.loaded is not None
@@ -848,6 +854,10 @@ class AgentLoader:
                 staged,
                 preserved_history=preserved_state,
             )
+            if old_ask_user_evidence is not None:
+                # Populate the candidate's already-wired registry in place before install
+                # so the new ApprovalMiddleware and AskUserMiddleware keep the same instance.
+                old_ask_user_evidence.copy_into(completed.loaded.bindings.backend.ask_user_evidence)
             replaced = await self._install_candidate(completed, owner=owner, commit_workspace=commit_workspace)
             await self._finish_workspace_install(replaced, announce=announce_workspace, commit=commit_workspace)
             if staged_hook_manager is not old_hook_manager:
@@ -868,7 +878,14 @@ class AgentLoader:
                     old_storage_enabled=old_service_session_storage_enabled,
                     new_storage_enabled=self._current.loaded.bindings.backend.service_session_storage_enabled,
                 ):
-                    self._current.loaded.bindings.backend.service_session_id = old_service_session_id
+                    backend = self._current.loaded.bindings.backend
+                    backend.service_session_id = old_service_session_id
+                    if (
+                        old_service_prefix is not None
+                        and old_service_prefix.handle == old_service_session_id
+                        and old_service_prefix.scope_fingerprint == backend.scope_fingerprint
+                    ):
+                        backend.set_service_prefix(old_service_prefix)
                 else:
                     self._current.loaded.bindings.backend.service_session_id = ""
                     await self._bus.publish(
@@ -1072,6 +1089,9 @@ class AgentLoader:
                     exc.display_hint = profiles.changes_hint()
                 await self.discard_candidate(completed)
             raise
+        if replaced.loaded is not None:
+            replaced.loaded.prepared.invalidate_conversations("rebuild")
+        completed.loaded.conversation.attach_parent_validity(self._session.execution_validity)
         if not profiles_before_install and profiles is not None and launch_agent is not None:
             self._install_candidate_profiles(profiles, launch_agent)
         return replaced
@@ -1110,6 +1130,8 @@ class AgentLoader:
 
     async def release(self, replaced: ReplacedBuild) -> None:
         old_prepared = replaced.loaded.prepared if replaced.loaded is not None else None
+        if old_prepared is not None:
+            old_prepared.invalidate_conversations("rebuild")
         old_coordinator = replaced.coordinator
         cancelled: asyncio.CancelledError | None = None
         if old_coordinator is not None:

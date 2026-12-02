@@ -85,9 +85,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
 
+from chrys.foundation.models.approval_evidence import (
+    EvidenceSource,
+    read_message_source,
+    stamp_content_provenance,
+)
 from chrys.foundation.models.history_markers import HistoryMarkerKind, LastWordsRecord, read_last_words_record
-from chrys.foundation.models.turns import opens_turn
-from chrys.kernel import EXCLUDED_KEY, ChatResponse, Message, is_local_history_conversation_id
+from chrys.foundation.models.turns import is_continuation_message, opens_turn
+from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_analytics_item_id
+from chrys.kernel import EXCLUDED_KEY, ChatResponse, Content, Message, is_local_history_conversation_id
 from chrys.kernel.middleware import ChatMiddleware
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 
@@ -781,7 +787,9 @@ class SystemReminderMiddleware(ChatMiddleware):
         message.additional_properties[HistoryMarkerKind.LAST_WORDS_RECORD_KEY] = self._last_words_record(
             text
         ).to_record()
-        messages[idx] = self._rebuild(message, [*kept, wrap_system_reminder(text)])
+        messages[idx] = self._rebuild(
+            message, [*kept, self._stamped_text_content(wrap_system_reminder(text), source="summary")]
+        )
         return idx
 
     @staticmethod
@@ -850,7 +858,15 @@ class SystemReminderMiddleware(ChatMiddleware):
         kept = [c for c in message.contents if not self._is_last_words_reminder_content(c)]
         last_words = [c for c in message.contents if self._is_last_words_reminder_content(c)]
         messages[idx] = self._rebuild(
-            message, [*kept, *(wrap_system_reminder(item.text) for item in missing), *last_words]
+            message,
+            [
+                *kept,
+                *(
+                    self._stamped_text_content(wrap_system_reminder(item.text), source="system_generated")
+                    for item in missing
+                ),
+                *last_words,
+            ],
         )
         _record_reminders(
             message.additional_properties,
@@ -1323,6 +1339,27 @@ class SystemReminderMiddleware(ChatMiddleware):
                 return True
         return False
 
+    @staticmethod
+    def _stamped_text_content(
+        text: str,
+        *,
+        source: EvidenceSource,
+        original_text: str | None = None,
+        transformed: bool = False,
+        item_id: str | None = None,
+    ) -> Content:
+        """Build a fresh per-call text Content carrying non-wire provenance metadata."""
+        props: dict[str, Any] = {}
+        if item_id:
+            props[ANALYTICS_ITEM_ID_KEY] = item_id
+        stamp_content_provenance(
+            props,
+            source=source,
+            original_text=original_text,
+            transformed=transformed,
+        )
+        return Content.from_text(text, additional_properties=props)
+
     @classmethod
     def _create_enriched(
         cls,
@@ -1333,15 +1370,43 @@ class SystemReminderMiddleware(ChatMiddleware):
         """Create a new ``Message`` with user contents first and reminders last.
 
         This keeps the user's message as the first content item while leaving
-        platform context close to the end of the message.
+        platform context close to the end of the message. Per-call text Content
+        objects carry structured provenance without mutating ``original`` or its
+        shared ``additional_properties``.
         """
-        reminder_contents = [wrap_system_reminder(r) for r in [*turn_reminders, *last_words_reminders]]
-        # Extract text from Content objects so Message() can rebuild them.
-        # Non-text Content (images, etc.) is passed through as-is.
+        reminder_contents = [
+            *(cls._stamped_text_content(wrap_system_reminder(r), source="system_generated") for r in turn_reminders),
+            *(cls._stamped_text_content(wrap_system_reminder(r), source="summary") for r in last_words_reminders),
+        ]
+        props = original.additional_properties
+        has_typed_shortcut = isinstance(props.get(HistoryMarkerKind.TYPED_TEXT_KEY), str) and bool(
+            props.get(HistoryMarkerKind.TYPED_TEXT_KEY)
+        )
+        explicit_source = read_message_source(props)
+        if has_typed_shortcut and (explicit_source is None or explicit_source == "human_user"):
+            base_source: EvidenceSource = "system_generated"
+        elif explicit_source is not None:
+            base_source = explicit_source
+        elif is_continuation_message(original):
+            base_source = "system_generated"
+        else:
+            base_source = "human_user"
+        # Build fresh per-call text Content objects with structured provenance;
+        # non-text Content (images, etc.) is passed through as-is.
         original_items: list[Any] = []
         for c in original.contents:
             if c.type == "text" and c.text is not None:
-                original_items.append(escape_system_reminder_tags(c.text))
+                escaped = escape_system_reminder_tags(c.text)
+                transformed = escaped != c.text
+                original_items.append(
+                    cls._stamped_text_content(
+                        escaped,
+                        source=base_source,
+                        original_text=c.text if transformed else None,
+                        transformed=transformed,
+                        item_id=read_analytics_item_id(c.additional_properties),
+                    )
+                )
             else:
                 original_items.append(c)
         return cls._rebuild(original, [*original_items, *reminder_contents])

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Characterize the kernel pause-save window, including its current late pause."""
+"""Kernel cancellation converges while pause persistence is still in flight."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from tests.support.event_capture import capture_event_sequence
 from tests.support.waiting import wait_for
 
 
-async def test_kernel_cascade_during_pause_save_leaves_a_late_decision_until_caller_cancel(
+async def test_kernel_cascade_during_pause_save_finishes_without_a_late_decision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bus = EventBus()
@@ -43,22 +43,14 @@ async def test_kernel_cascade_during_pause_save_leaves_a_late_decision_until_cal
             assert controller.status == SubAgentStatus.CASCADE_ABORTED
             release_save.set()
             await wait_for(
-                lambda: any(
-                    (isinstance(event, InvocationPaused) and event.origin.kind == "sub_agent") for event in events
-                ),
-                description="late pause",
+                lambda: task.done() or any(isinstance(event, InvocationPaused) for event in events),
+                description="cascade convergence after pause save",
             )
-            # Baseline behavior, not the future OperationBinding close contract:
-            # a cascade during the save cannot settle a future created later.
-            assert [type(event) for event in events] == [InvocationCascadeAborted, InvocationPaused]
-            assert controller._pending_decision is not None
-            assert not controller._pending_decision.done()
-            assert not task.done()
-            task.cancel()
+            assert task.done()
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert controller._pending_decision is None
-            assert len(events) == 2
+            assert [type(event) for event in events] == [InvocationCascadeAborted]
         finally:
             release_save.set()
             if not task.done():

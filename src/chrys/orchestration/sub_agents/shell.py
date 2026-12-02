@@ -23,6 +23,7 @@ from chrys.foundation.events.types import (
     InvocationResumed,
 )
 from chrys.foundation.i18n import MessageRef
+from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.models.failures import FailureFacts
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.util.once_close import finish_close
@@ -103,6 +104,7 @@ class SubAgentToolShell:
         event_bus: EventBus | None,
         operation: OperationLifetime | None = None,
         human_failure_decisions: bool = True,
+        parent_validity: ExecutionValidity | None = None,
     ) -> None:
         self.origin = origin
         self._tool_name = tool_name
@@ -113,6 +115,7 @@ class SubAgentToolShell:
         self._operation = operation
         # Without a card that can show a pause, nobody could answer it: a failure then ends the child.
         self._human_failure_decisions = human_failure_decisions
+        self._validity_latch = ExecutionValidityLatch(parent_validity)
         self._status = SubAgentStatus.IDLE
         self._pending_decision: asyncio.Future[str] | None = None
         self._owner_close_cause: AbortCause | None = None
@@ -141,6 +144,11 @@ class SubAgentToolShell:
     @property
     def owner_close_cause(self) -> AbortCause | None:
         return self._owner_close_cause
+
+    @property
+    def validity(self) -> ExecutionValidity:
+        """Read-only validity for this child invocation (chained beneath its parent pass)."""
+        return self._validity_latch.validity
 
     def bind_parent_interrupt_commit(self, callback: Callable[[], None]) -> None:
         """Bind the recipe's parent commit exactly once, before execution."""
@@ -199,6 +207,7 @@ class SubAgentToolShell:
     def request_close(self, cause: AbortCause) -> None:
         operation = self._require_operation()
         self._owner_close_cause = cause
+        self._validity_latch.invalidate(cause.value)
         self._latch_cascade()
         if self._policy is not None:
             self._policy.latch_abort(cause)
@@ -207,6 +216,7 @@ class SubAgentToolShell:
             operation.cancel_preparation()
 
     def _latch_cascade(self) -> None:
+        self._validity_latch.invalidate((self._owner_close_cause or AbortCause.CASCADE).value)
         self._cascade_requested = True
         self._commit_parent_interrupted_result()
         self._resolve_decision("cascade_abort")
@@ -273,16 +283,27 @@ class SubAgentToolShell:
                 )
             )
 
+    def _is_invalidated(self) -> bool:
+        return self._cascade_requested or not self._validity_latch.is_valid
+
     async def await_decision(self) -> str:
         """Persist first, then announce and await a decision on this invocation."""
+        if self._is_invalidated():
+            raise asyncio.CancelledError
         await self.policy.prepare_pause()
+        if self._is_invalidated():
+            raise asyncio.CancelledError
         self._status = SubAgentStatus.PAUSED
         await self.policy.record_pause()
+        if self._is_invalidated():
+            raise asyncio.CancelledError
         self._pending_decision = asyncio.get_running_loop().create_future()
-        self.policy.resolve_late_cascade(self._pending_decision)
-        if self._bus is not None and not self._pending_decision.done():
-            await self._emitter.publish(self.policy.pause_event())
         try:
+            self.policy.resolve_late_cascade(self._pending_decision)
+            if self._bus is not None and not self._pending_decision.done():
+                await self._emitter.publish(self.policy.pause_event())
+            if self._is_invalidated() and not self._pending_decision.done():
+                raise asyncio.CancelledError
             return await self._pending_decision
         finally:
             self._pending_decision = None
@@ -312,7 +333,7 @@ class SubAgentToolShell:
 
         A cascade that landed since the pass converged wins over both, exactly as at the top of the loop.
         """
-        if self._cascade_requested:
+        if self._is_invalidated():
             raise asyncio.CancelledError
         self._status = SubAgentStatus.ABORTED
         result = await self.policy.abort_result(by_user=by_user)
@@ -335,7 +356,7 @@ class SubAgentToolShell:
         """Consume backend tickets and accumulate each pass once across human Retry."""
         try:
             while True:
-                if self._cascade_requested:
+                if self._is_invalidated():
                     raise asyncio.CancelledError
                 ticket = self.outcome.continuation if isinstance(self.outcome, Failed) else None
                 self.outcome = await self.policy.backend.run(self.policy.request(ticket))
@@ -349,6 +370,8 @@ class SubAgentToolShell:
                     self.policy.check_terminal_race()
                     return result
                 if not self._human_failure_decisions:
+                    if self._is_invalidated():
+                        raise asyncio.CancelledError
                     await self.policy.prepare_pause()
                     return await self._end_after_failure(by_user=False)
                 decision = await self.await_decision()
@@ -367,6 +390,8 @@ class SubAgentToolShell:
                     return await self._end_after_failure(by_user=True)
                 raise asyncio.CancelledError
         except asyncio.CancelledError:
+            if not self._validity_latch.is_valid:
+                self._latch_cascade()
             await self.policy.run_cancelled()
             raise
         finally:

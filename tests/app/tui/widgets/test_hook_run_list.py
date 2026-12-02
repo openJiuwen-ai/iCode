@@ -17,12 +17,19 @@ from textual.widgets import Static
 
 from chrys.app.tui.widgets.sidebar import hooks as hooks_module
 from chrys.app.tui.widgets.sidebar.hooks import HookRunList, run_duration, run_label, run_outcome
+from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.hook_runs import HookRunRecord
 from chrys.service.hooks.run_log import HOOK_RUN_LOG_MAX_ENDED
 from chrys.service.trajectory.hooks import HookOutcome
 from tests.support.frozen_clock import freeze_monotonic
-from tests.support.tui_helpers import click_when_settled, resize_when_settled
+from tests.support.pilot_barrier import screen_is_settled
+from tests.support.tui_helpers import (
+    WidgetApp,
+    click_when_settled,
+    hide_sidebar_tab_before_layout,
+    resize_when_settled,
+)
 from tests.support.waiting import wait_for, wait_until
 
 
@@ -706,3 +713,78 @@ async def test_a_theme_change_while_the_list_is_hidden_paints_it_only_once_it_sh
         await wait_for(
             lambda: _row_backgrounds(pilot.app, 0) == {selected()}, pilot=pilot, description="painted once shown"
         )
+
+
+async def test_hook_run_list_reads_update_during_tab_roundtrip_without_show(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hook run logged during a hide/show roundtrip before hide layout still refreshes on re-show."""
+    monkeypatch.setattr("chrys.app.tui.widgets.sidebar.buddy.current_buddy", lambda: None)
+    source = _Source()
+    async with WidgetApp(SidebarPanel).run_test(size=(120, 40)) as pilot:
+        sidebar = pilot.app.query_one(SidebarPanel)
+        hooks = sidebar.hooks_panel
+        hooks.bind_source(source.read, lambda: source.configured, lambda: source.dropped)
+        sidebar.focus_tab("tab-hooks")
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen) and hooks._composited,
+            pilot=pilot,
+            description="hooks tab settled before roundtrip",
+        )
+        reads_before = source.reads
+
+        await hide_sidebar_tab_before_layout(pilot, sidebar, "tab-toc")
+        source.records = (_record("rt-1", hook_id="roundtrip-hook", number=1),)
+        hooks.runs_changed()
+        sidebar.focus_tab("tab-hooks")
+
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen),
+            pilot=pilot,
+            description="hooks tab resettled after roundtrip",
+        )
+        assert source.reads == reads_before + 1
+        assert len(hooks._records) == 1
+        assert hooks._records[0].run_id == "rt-1"
+        assert any("roundtrip-hook" in row for row in _rows(pilot.app))
+
+
+async def test_hook_run_list_resumes_paused_timer_after_tab_roundtrip_without_new_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timer paused by a hidden tick resumes on tab return even with no Show/Resize or new records."""
+    monkeypatch.setattr("chrys.app.tui.widgets.sidebar.buddy.current_buddy", lambda: None)
+    clock = freeze_monotonic(monkeypatch, hooks_module, now=1000.0)
+    source = _Source(_record("run-1", hook_id="running-hook", state="running", ran_for=6.0, number=1, now=clock.now))
+    async with WidgetApp(SidebarPanel).run_test(size=(120, 40)) as pilot:
+        sidebar = pilot.app.query_one(SidebarPanel)
+        hooks = sidebar.hooks_panel
+        hooks.bind_source(source.read, lambda: source.configured, lambda: source.dropped)
+        sidebar.focus_tab("tab-hooks")
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen) and hooks._composited and bool(hooks._records),
+            pilot=pilot,
+            description="hooks tab settled with running record",
+        )
+        assert hooks._timer is not None
+        assert hooks._timer._active.is_set()
+        assert not hooks._stale
+        assert not hooks._layout_waiter.active
+        assert any("running-hook" in row and "6s" in row for row in _rows(pilot.app))
+        reads_before = source.reads
+
+        await hide_sidebar_tab_before_layout(pilot, sidebar, "tab-toc")
+        hooks._tick()
+        assert not hooks._timer._active.is_set()
+
+        clock.now += 7.0
+        sidebar.focus_tab("tab-hooks")
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen),
+            pilot=pilot,
+            description="hooks tab resettled after timer-paused roundtrip",
+        )
+        assert hooks._timer._active.is_set()
+        assert not hooks._layout_waiter.active
+        assert source.reads == reads_before
+        assert any("running-hook" in row and "13s" in row for row in _rows(pilot.app))

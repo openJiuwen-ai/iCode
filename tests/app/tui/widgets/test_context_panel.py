@@ -15,8 +15,10 @@ from chrys.app.tui.theme import TuiVariableDefaultsMixin
 from chrys.app.tui.widgets.sidebar.context import ContextPanel, ContextUsageState, _CompressedBlock
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.foundation.config.settings import Settings
+from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_helpers import (
     WidgetApp,
+    hide_sidebar_tab_before_layout,
 )
 from tests.support.waiting import wait_for
 
@@ -181,23 +183,32 @@ async def test_context_panel_reflows_block_written_while_tab_is_hidden(monkeypat
         log = pilot.app.query_one("#ctx-snapshots", RichLog)
 
         sidebar.focus_tab("tab-context")
-        await pilot.pause()
-        assert log.scrollable_content_region.width > 0
+        await wait_for(
+            lambda: (
+                screen_is_settled(pilot.app, pilot.app.screen)
+                and log._size_known
+                and log.scrollable_content_region.width > 0
+            ),
+            pilot=pilot,
+            description="context tab initial layout",
+        )
 
         sidebar.focus_tab("tab-toc")
-        await pilot.pause()
-        assert log.scrollable_content_region.width == 0
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen) and log.scrollable_content_region.width == 0,
+            pilot=pilot,
+            description="context tab hidden layout",
+        )
 
         sidebar.context_panel.add_compressed_block("ctx_hidden", summary, turn_range=(5, 7))
         assert log.lines == []
 
         sidebar.focus_tab("tab-context")
-        # The re-shown tab needs a full layout/resize/reflow chain; loaded
-        # macOS CI workers have overrun the default window.
         await wait_for(
-            lambda: bool(log.scrollable_content_region.width > 0 and log.lines),
+            lambda: bool(
+                screen_is_settled(pilot.app, pilot.app.screen) and log.scrollable_content_region.width > 0 and log.lines
+            ),
             pilot=pilot,
-            timeout=15.0,
             description="hidden compressed block reflow",
         )
 
@@ -207,6 +218,68 @@ async def test_context_panel_reflows_block_written_while_tab_is_hidden(monkeypat
         assert all(line.cell_length <= visible_width for line in log.lines)
         assert lines[0] == "\u2022 Turn 5-7 (ctx_hidden)"
         assert " ".join(line.strip() for line in lines[1:]) == summary
+
+
+async def test_context_panel_reflows_block_written_during_tab_roundtrip_without_resize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocks written across a hide/show roundtrip before hide layout reflow without Resize/Show."""
+    monkeypatch.setattr("chrys.app.tui.widgets.sidebar.buddy.current_buddy", lambda: None)
+    summary_first = " ".join(f"alpha{index:02d}" for index in range(30))
+    summary_second = " ".join(f"beta{index:02d}" for index in range(20))
+
+    async with SidebarContextPanelApp().run_test(size=(120, 40)) as pilot:
+        sidebar = pilot.app.query_one(SidebarPanel)
+        log = pilot.app.query_one("#ctx-snapshots", RichLog)
+
+        sidebar.focus_tab("tab-context")
+        await wait_for(
+            lambda: (
+                screen_is_settled(pilot.app, pilot.app.screen)
+                and log._size_known
+                and log.scrollable_content_region.width > 0
+            ),
+            pilot=pilot,
+            description="context tab settled before roundtrip",
+        )
+
+        reflow_widths: list[int] = []
+        log_type = type(log)
+        original_reflow = log_type._reflow
+
+        def record_reflow(widget: object, width: int) -> None:
+            reflow_widths.append(width)
+            original_reflow(widget, width)
+
+        monkeypatch.setattr(log_type, "_reflow", record_reflow)
+
+        await hide_sidebar_tab_before_layout(pilot, sidebar, "tab-toc")
+        assert log.scrollable_content_region.width == 0
+
+        sidebar.context_panel.add_compressed_block("ctx_rt_1", summary_first, turn_range=(2, 3))
+        sidebar.context_panel.add_compressed_block("ctx_rt_2", summary_second, turn_range=(4, 4))
+        assert log.lines == []
+
+        sidebar.focus_tab("tab-context")
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen) and log.scrollable_content_region.width > 0,
+            pilot=pilot,
+            description="context tab resettled after roundtrip",
+        )
+
+        visible_width = log.scrollable_content_region.width
+        assert reflow_widths == [visible_width]
+        assert log.lines
+        assert all(line.cell_length <= visible_width for line in log.lines)
+        joined = " ".join(line.text.strip() for line in log.lines)
+        assert f"\u2022 Turn 2-3 (ctx_rt_1) {summary_first}" in joined
+        assert f"\u2022 Turn 4 (ctx_rt_2) {summary_second}" in joined
+
+        # Settling again after reflow must not trigger a redundant render loop,
+        # and the scoped layout waiter must be disarmed once flushed.
+        assert not log._layout_waiter.active
+        await pilot.pause()
+        assert reflow_widths == [visible_width]
 
 
 async def test_context_panel_coalesces_resize_reflows(monkeypatch: pytest.MonkeyPatch) -> None:

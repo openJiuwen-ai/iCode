@@ -23,7 +23,13 @@ from chrys.app.tui.widgets.sidebar.toc import ConversationToc, TocItem
 from chrys.foundation.config.settings import Settings
 from chrys.service.mutations.types import MutationOp
 from tests.support.pilot_barrier import screen_is_settled
-from tests.support.tui_helpers import WidgetApp, click_when_settled, resize_when_settled, show_sidebar_tab
+from tests.support.tui_helpers import (
+    WidgetApp,
+    click_when_settled,
+    hide_sidebar_tab_before_layout,
+    resize_when_settled,
+    show_sidebar_tab,
+)
 from tests.support.waiting import wait_for
 
 
@@ -243,3 +249,34 @@ async def test_chinese_messages_title_switches_live_without_rebuilding_the_tree(
         assert tuple(tree.root.children) == nodes
         assert [node.data for node in tree.root.children] == ["turn-1"]
         assert box.query_one(".toc-empty", Static).content.plain == "你的对话将显示在这里"
+
+
+async def test_sidebar_chat_panel_shows_diff_preview_added_during_tab_roundtrip_without_show(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """File changes added during a hide/show roundtrip before hide layout still open DiffPreview."""
+    monkeypatch.setattr("chrys.app.tui.widgets.sidebar.buddy.current_buddy", lambda: None)
+    async with WidgetApp(SidebarPanel).run_test(size=(120, 40)) as pilot:
+        sidebar = pilot.app.query_one(SidebarPanel)
+        chat = sidebar.query_one(SidebarChatPanel)
+        preview = sidebar.query_one(DiffPreview)
+        sidebar.focus_tab("tab-toc")
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen),
+            pilot=pilot,
+            description="chat tab settled before roundtrip",
+        )
+        assert not preview.display
+        assert preview.rows == 0
+
+        await hide_sidebar_tab_before_layout(pilot, sidebar, "tab-context")
+        chat.set_entries((changed_file("roundtrip.py"),))
+        sidebar.focus_tab("tab-toc")
+
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen),
+            pilot=pilot,
+            description="chat tab resettled after roundtrip",
+        )
+        assert preview.display
+        assert preview.rows == 1

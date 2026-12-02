@@ -77,6 +77,7 @@ from chrys.service.agent_middleware import ResponseBatchCounter
 from chrys.service.agent_middleware.injection import InjectionMiddleware
 from chrys.service.agent_middleware.reminders.workspace import workspace_index_lines
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
+from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.context.compaction.last_words_state import DropRoundBreakerState, LastWordsState
@@ -1023,7 +1024,16 @@ async def build_agent(
         await prepared.own_or_release(partial(agent.__aexit__, None, None, None))
 
         # Create executor
-        session = agent.create_session()
+        session = agent.create_session(
+            scope_fingerprint=compute_scope_fingerprint(
+                provider=active_profile.provider,
+                model=active_profile.model_id,
+                base_url=runtime_details.model.base_url,
+                agent_profile_fingerprint=agent_profile_fingerprint,
+                model_profile_fingerprint=model_profile_fingerprint,
+                workspace_roots=workspace_roots,
+            )
+        )
         approval_policy = ApprovalPolicy(profile.approval, tools=tools)
 
         approval_middleware = await create_approval(
@@ -1053,6 +1063,7 @@ async def build_agent(
                 ),
                 turn_context=turn_context,
                 extension_hooks=extensions.tool_hooks,
+                ask_user_registry=session.ask_user_evidence,
             ),
         )
         ask_user_middleware = create_ask_user(
@@ -1062,6 +1073,7 @@ async def build_agent(
                 session_id=session_id,
                 caller_name=profile.display_name or profile.name,
                 timeout_seconds=settings.ask_user_timeout_seconds,
+                evidence_registry=session.ask_user_evidence,
             ),
         )
         executor = TurnBindings(

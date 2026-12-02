@@ -31,8 +31,18 @@ from __future__ import annotations
 
 import uuid
 from abc import abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
+
+from chrys.foundation.models.approval_evidence import (
+    AskUserEvidenceRegistry,
+    EvidenceMessage,
+    RequestEvidenceSnapshot,
+    ResponseContinuation,
+    ServicePrefixState,
+    merge_completeness,
+)
 
 from .client import collect_conversation_handles
 from .middleware import split_middleware
@@ -479,22 +489,107 @@ class AgentSession:
         *,
         session_id: str | None = None,
         service_session_id: str | None = None,
+        scope_fingerprint: str | None = None,
     ):
         """Initialize the session.
 
         Args:
             session_id: Optional session ID (generated if not provided).
             service_session_id: Optional service-managed session ID.
+            scope_fingerprint: Optional execution scope fingerprint for service-prefix matching.
         """
         self._session_id = session_id or str(uuid.uuid4())
-        self.service_session_id = service_session_id
+        self._service_session_id: str | None = service_session_id
         self.state: dict[str, Any] = {}
         self.invalidated_service_session_ids: set[str] = set()
+        self.scope_fingerprint: str | None = scope_fingerprint
+        self._service_prefix: ServicePrefixState | None = None
+        self._response_continuation: ResponseContinuation | None = None
+        self.ask_user_evidence = AskUserEvidenceRegistry()
 
     @property
     def session_id(self) -> str:
         """The unique identifier for this session."""
         return self._session_id
+
+    @property
+    def service_session_id(self) -> str | None:
+        """Service-managed session ID (if using service-side storage)."""
+        return self._service_session_id
+
+    @service_session_id.setter
+    def service_session_id(self, value: str | None) -> None:
+        normalized = value or None
+        self._service_session_id = normalized
+        if normalized is None or (self._service_prefix is not None and self._service_prefix.handle != normalized):
+            self._service_prefix = None
+
+    @property
+    def service_prefix(self) -> ServicePrefixState | None:
+        """Live confirmed service-side conversation prefix, if known for the current handle."""
+        return self._service_prefix
+
+    def set_service_prefix(self, state: ServicePrefixState | None) -> None:
+        """Install or clear the live confirmed service prefix."""
+        self._service_prefix = state
+
+    def advance_service_prefix(
+        self,
+        *,
+        handle: str,
+        scope_fingerprint: str,
+        base_snapshot: RequestEvidenceSnapshot,
+        appended_messages: Sequence[EvidenceMessage] = (),
+        appended_incompleteness_reasons: Sequence[str] = (),
+    ) -> ServicePrefixState:
+        """Advance the confirmed service prefix after a response lands under *handle*."""
+        completeness = base_snapshot.completeness
+        incompleteness_reasons = base_snapshot.incompleteness_reasons
+        if appended_incompleteness_reasons:
+            completeness, incompleteness_reasons = merge_completeness(
+                (completeness, incompleteness_reasons),
+                ("incomplete", appended_incompleteness_reasons),
+            )
+        confirmed = replace(
+            base_snapshot,
+            messages=(*base_snapshot.messages, *appended_messages) if appended_messages else base_snapshot.messages,
+            completeness=completeness,
+            incompleteness_reasons=incompleteness_reasons,
+            service_handle=handle,
+        )
+        prefix = ServicePrefixState(
+            handle=handle,
+            scope_fingerprint=scope_fingerprint,
+            confirmed_snapshot=confirmed,
+        )
+        self._service_prefix = prefix
+        return prefix
+
+    def clear_service_prefix(self) -> None:
+        """Clear the live confirmed service prefix."""
+        self._service_prefix = None
+
+    @property
+    def response_continuation(self) -> ResponseContinuation | None:
+        """Live background response continuation paired with its creation request snapshot."""
+        return self._response_continuation
+
+    def set_response_continuation(self, continuation: ResponseContinuation | None) -> None:
+        """Set or clear the live background response continuation."""
+        self._response_continuation = continuation
+
+    def clear_response_continuation(self) -> None:
+        """Clear the live background response continuation."""
+        self._response_continuation = None
+
+    def invalidate_service_state(self, handles: Iterable[str | None] = ()) -> None:
+        """Record *handles* as invalidated and clear live service-side handle, prefix, and continuation."""
+        for handle in (*handles, self._service_session_id):
+            if isinstance(handle, str) and handle and not is_local_history_conversation_id(handle):
+                self.invalidated_service_session_ids.add(handle)
+        self._service_session_id = None
+        self._service_prefix = None
+        self._response_continuation = None
 
 
 class InMemoryHistoryProvider(HistoryProvider):

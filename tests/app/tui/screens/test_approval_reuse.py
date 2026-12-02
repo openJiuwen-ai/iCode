@@ -53,7 +53,7 @@ async def test_tui_remember_selection_persists_or_reports_failure(tmp_path, monk
     await bus.subscribe(ApprovalRequest, record_request)
     await bus.subscribe(Warning, record_warning)
     judge = create_autospec(ApprovalJudge, instance=True)
-    judge.evaluate.return_value = JudgeVerdict(approved=False, reason="Human review needed")
+    judge.evaluate_request.return_value = JudgeVerdict(approved=False, reason="Human review needed")
     middleware = ApprovalMiddleware(
         ApprovalPolicy(ApprovalConfig(default="require")), bus, reuse=binding, approval_mode=mode, approval_judge=judge
     )
@@ -86,9 +86,9 @@ async def test_tui_remember_selection_persists_or_reports_failure(tmp_path, monk
             if mode == ApprovalMode.AUTO:
                 assert requests[0].judging is True
                 assert dialog._flagged == JudgeVerdict(approved=False, reason="Human review needed")
-                judge.evaluate.assert_awaited_once()
+                judge.evaluate_request.assert_awaited_once()
             else:
-                judge.evaluate.assert_not_awaited()
+                judge.evaluate_request.assert_not_awaited()
             await click_when_settled(pilot, "#reuse-remember")
             await click_when_settled(pilot, "#reuse-workspace")
             await click_when_settled(pilot, "#approval-yes")
@@ -263,7 +263,7 @@ async def test_deferred_auto_approval_never_saves_a_reuse_grant(tmp_path):
 
     await bus.subscribe(ApprovalRequest, record_request)
     judge = create_autospec(ApprovalJudge, instance=True)
-    judge.evaluate.return_value = JudgeVerdict(approved=True, reason="Safe command")
+    judge.evaluate_request.return_value = JudgeVerdict(approved=True, reason="Safe command")
     middleware = ApprovalMiddleware(
         ApprovalPolicy(ApprovalConfig(default="require")),
         bus,
@@ -285,7 +285,7 @@ async def test_deferred_auto_approval_never_saves_a_reuse_grant(tmp_path):
                 await middleware.process(FunctionInvocationContext(tools[0], {"command": "npm run test"}), called)
                 assert app.screen is screen
                 assert binding.service.rules() == []
-            assert len(requests) == judge.evaluate.await_count == called.await_count == 2
+            assert len(requests) == judge.evaluate_request.await_count == called.await_count == 2
             assert all(request.judging and request.reuse_offer is not None for request in requests)
     finally:
         await middleware.close()

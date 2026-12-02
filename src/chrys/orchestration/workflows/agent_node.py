@@ -43,6 +43,8 @@ from chrys.foundation.events.types import (
     InvocationStarted,
 )
 from chrys.foundation.hosted_tools import HostedToolStatus
+from chrys.foundation.models.approval_evidence import stamp_message_source
+from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
 from chrys.foundation.trajectory.context import TRAJECTORY_CONTEXT_KWARG, TrajectoryContext, workflow_node_actor
 from chrys.foundation.trajectory.ids import new_analytics_id
@@ -136,12 +138,14 @@ class WorkflowAgentShell:
         invocation_id: str,
         resources: AgentNodeResources,
         archive: AgentNodeArchive,
+        run_validity: ExecutionValidity | None = None,
     ) -> None:
         self._binding = binding
         self._node_id = node_id
         self._invocation_id = invocation_id
         self._resources = resources
         self._archive = archive
+        self._activation_latch = ExecutionValidityLatch(run_validity, resources.parent_validity)
         self._archive_attempt = 1
         self._checkpoint: CoalescedCheckpoint | None = None
         self._stats = SubAgentLogStats()
@@ -191,7 +195,11 @@ class WorkflowAgentShell:
 
     def abort_cause(self) -> AbortCause | None:
         """The latched caller cause; also the kernel observer's abort-cause port."""
-        return self._abort_cause
+        if self._abort_cause is not None:
+            return self._abort_cause
+        if not self._activation_latch.is_valid:
+            return AbortCause.CASCADE
+        return None
 
     @property
     def evidence(self) -> InvocationEvidence:
@@ -243,6 +251,9 @@ class WorkflowAgentShell:
 
         A teardown failure is only logged: the attempt's own result stands, and the next attempt opens anew.
         """
+        if self._backend is not None:
+            self._backend.invalidate_active("retire_backend")
+        self._prepared.invalidate_conversations("retire_backend")
         unbind, self._unbind = self._unbind, None
         if unbind is not None:
             unbind()
@@ -261,12 +272,19 @@ class WorkflowAgentShell:
 
         Safe to call more than once. The shared drain keeps session persistence behind usage delivery.
         """
+        self._activation_latch.invalidate(AbortCause.OWNER_CLOSE.value)
+        if self._backend is not None:
+            self._backend.invalidate_active(AbortCause.OWNER_CLOSE.value)
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close(), name="chrys.workflow.agent.close")
         await finish_close(self._close_task)
 
     async def _close(self) -> None:
         _PASS_SHELL.set(self)
+        self._activation_latch.invalidate(AbortCause.OWNER_CLOSE.value)
+        if self._backend is not None:
+            self._backend.invalidate_active(AbortCause.OWNER_CLOSE.value)
+        self._prepared.invalidate_conversations(AbortCause.OWNER_CLOSE.value)
         unbind, self._unbind = self._unbind, None
         if unbind is not None:
             unbind()
@@ -346,7 +364,7 @@ class WorkflowAgentShell:
             raise RuntimeError("WorkflowAgentShell.run before open")
         if self._run_task is not None and not self._run_task.done():
             raise RuntimeError("an agent pass is already running for this activation")
-        if self._abort_cause is not None:
+        if self._abort_cause is not None or not self._activation_latch.is_valid:
             return AgentAttemptResult("cancelled")
         self._prompt = prompt
         if trajectory_context is not None:
@@ -376,7 +394,7 @@ class WorkflowAgentShell:
                 warnings = await self._parts.reminder.refresh_extension_context(prompt, keep=True)
             for warning in warnings:
                 await self._resources.bus.publish(warning)
-            if self._abort_cause is not None:
+            if self._abort_cause is not None or not self._activation_latch.is_valid:
                 return AgentAttemptResult("cancelled")
         # The pass's begin() withdraws what the retry input dropped, once its views carry the transcript on.
         request, self._withdrawn = self._next_request(backend)
@@ -444,9 +462,14 @@ class WorkflowAgentShell:
     async def abort(self, cause: AbortCause) -> None:
         """Latch *cause* and converge the in-flight pass, if any, tearing its live sub-agents down first."""
         self._latch(cause)
+        if cause in _TERMINAL_CAUSES:
+            self._activation_latch.invalidate(cause.value)
         backend = self._backend
         if backend is None:
             return
+        # Synchronously invalidate the active pass BEFORE awaiting sub-agent
+        # cascade so neither the node nor its children can commit during teardown.
+        backend.invalidate_active(cause.value)
         if isinstance(self._parts, KernelNodeParts) and self._parts.sub_agent_tools is not None:
             # Running children cancel their attempt, so long inner tool calls stop before the pass
             # task itself is cancelled.
@@ -460,6 +483,7 @@ class WorkflowAgentShell:
 
     def request_close(self, cause: AbortCause) -> None:
         self._latch(cause)
+        self._activation_latch.invalidate(cause.value)
         if self._backend is not None:
             self._backend.latch_abort(cause)
         if self._run_task is not None and not self._run_task.done():
@@ -488,6 +512,13 @@ class WorkflowAgentShell:
             await finish_close(asyncio.create_task(self._resume_transcript(request.origin, withdrawn)))
         # Bound before the start hooks, which open the pass's hosted presentation under this origin.
         parts.approval.bind_publisher(self._emitter)
+        parts.approval.bind_pass(resources.execution_binding)
+        if parts.ask_user is not None:
+            parts.ask_user.bind_validity(resources.execution_binding.validity)
+        if parts.sleep is not None:
+            parts.sleep.bind_validity(resources.execution_binding.validity)
+        if parts.hook_commit is not None:
+            parts.hook_commit.bind_validity(resources.execution_binding.validity)
         parts.events.bind_origin(request.origin)
         self._projector = ContentProjector(self._emitter, agent_name=self._display_name)
         parts.events.bind_text_segments(self._projector.end_segment)
@@ -510,20 +541,30 @@ class WorkflowAgentShell:
             await parts.events.reject_hosted_attempt(clean_error_message(error), status=HostedToolStatus.FAILED)
 
     async def finished(self) -> None:
-        if isinstance(self._parts, KernelNodeParts) and (
-            self._abort_cause is not None or self._pass_status == "interrupted"
-        ):
-            # A cut-off pass saved no history: keep its completed tool work and the answer it showed, so the
-            # archive shows them and a resumed attempt continues after the work instead of running it again.
-            self._parts.history.repair_after_failure(
-                self._active_run_input, self._pass_start_index, self._take_unlanded_answer()
-            )
-        # The pass's open segment ends with it, keeping the text it showed.
-        if self._projector is not None:
-            await self._projector.finish("interrupted" if self._abort_cause is not None else self._pass_status)
-        if isinstance(self._parts, KernelNodeParts) and self._abort_cause is not None:
-            # An aborted pass settles no hosted card; a resumed attempt would carry it on still running.
-            await self._parts.events.reject_hosted_attempt("Execution interrupted")
+        try:
+            if isinstance(self._parts, KernelNodeParts) and (
+                self._abort_cause is not None or self._pass_status == "interrupted"
+            ):
+                # A cut-off pass saved no history: keep its completed tool work and the answer it showed, so the
+                # archive shows them and a resumed attempt continues after the work instead of running it again.
+                self._parts.history.repair_after_failure(
+                    self._active_run_input, self._pass_start_index, self._take_unlanded_answer()
+                )
+            # The pass's open segment ends with it, keeping the text it showed.
+            if self._projector is not None:
+                await self._projector.finish("interrupted" if self._abort_cause is not None else self._pass_status)
+            if isinstance(self._parts, KernelNodeParts) and self._abort_cause is not None:
+                # An aborted pass settles no hosted card; a resumed attempt would carry it on still running.
+                await self._parts.events.reject_hosted_attempt("Execution interrupted")
+        finally:
+            if isinstance(self._parts, KernelNodeParts):
+                self._parts.approval.bind_pass(None)
+                if self._parts.ask_user is not None:
+                    self._parts.ask_user.bind_validity(None)
+                if self._parts.sleep is not None:
+                    self._parts.sleep.bind_validity(None)
+                if self._parts.hook_commit is not None:
+                    self._parts.hook_commit.bind_validity(None)
 
     async def interrupt(self) -> None:
         pass
@@ -544,6 +585,7 @@ class WorkflowAgentShell:
     # ------------------------------------------------------------------ construction
 
     async def _open_conversation(self, conversation: Conversation) -> Conversation:
+        conversation.attach_parent_validity(self._activation_latch.validity)
         callbacks = AgentNodeCallbacks(
             observer=self,
             content=lambda: self._projector,
@@ -568,6 +610,7 @@ class WorkflowAgentShell:
                 res=self._resources,
                 archive=self._archive,
                 callbacks=callbacks,
+                parent_validity=conversation.validity,
             )
         else:
             self._parts = await build_kernel_node(
@@ -737,14 +780,17 @@ class WorkflowAgentShell:
 
     def _drop_continuation_token(self) -> None:
         if isinstance(self._parts, KernelNodeParts):
-            drop_continuation_token(self._parts.run_kwargs)
+            drop_continuation_token(
+                self._parts.run_kwargs,
+                session=self._backend.session if isinstance(self._backend, KernelConversation) else None,
+            )
 
     async def _interruptible_sleep(self, seconds: int) -> bool:
         for _ in range(max(0, seconds)):
-            if self._abort_cause is not None:
+            if self._abort_cause is not None or not self._activation_latch.is_valid:
                 return True
             await asyncio.sleep(1)
-        return self._abort_cause is not None
+        return self._abort_cause is not None or not self._activation_latch.is_valid
 
     # ------------------------------------------------------------------ history
 
@@ -819,6 +865,7 @@ class WorkflowAgentShell:
     def _seed_input(self) -> list[Any]:
         message = Message("user", [self._user_prompt(self._prompt)])
         ensure_analytics_item_id(message.additional_properties, item_id=self._seed_item_id)
+        stamp_message_source(message.additional_properties, "workflow_generated")
         return [message]
 
     # ------------------------------------------------------------------ events

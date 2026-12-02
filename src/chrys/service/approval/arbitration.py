@@ -10,13 +10,21 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import ApprovalAutoFulfillBlocked, ApprovalReviewed
-from chrys.service.approval.review_types import ApprovalJudgeInput as ApprovalJudgeInput
+from chrys.foundation.models.approval_evidence import ApprovalEvidence
+from chrys.service.approval.review_types import (
+    ApprovalJudgeInput as ApprovalJudgeInput,
+)
+from chrys.service.approval.review_types import (
+    ApprovalReviewRequest,
+    EvidenceApprovalJudge,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.events.bus import EventBus
     from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
+    from chrys.service.approval.lifecycle import ApprovalAttempt
 
 
 _log = logging.getLogger(__name__)
@@ -28,6 +36,36 @@ def _record_verdict(verdict: JudgeVerdict, callback: Callable[[JudgeVerdict], No
             callback(verdict)
         except Exception:
             _log.warning("Approval audit callback failed", exc_info=True)
+
+
+async def _invoke_judge(
+    judge: ApprovalJudge | EvidenceApprovalJudge,
+    *,
+    judge_input: ApprovalJudgeInput,
+    evidence: ApprovalEvidence,
+    request_id: str,
+    log_dir: Path | None,
+) -> JudgeVerdict:
+    """Dispatch explicitly to ``EvidenceApprovalJudge`` or adapt legacy ``evaluate()`` doubles."""
+    if isinstance(judge, EvidenceApprovalJudge):
+        return await judge.evaluate_request(
+            ApprovalReviewRequest(
+                judge_input=judge_input,
+                evidence=evidence,
+                request_id=request_id,
+                log_dir=log_dir,
+            )
+        )
+    return await judge.evaluate(
+        user_message=judge_input.user_message,
+        user_messages=list(judge_input.user_messages),
+        tool_name=judge_input.tool_name,
+        tool_kind=judge_input.tool_kind,
+        args=judge_input.args,
+        workspace_roots=list(judge_input.workspace_roots),
+        request_id=request_id,
+        log_dir=log_dir,
+    )
 
 
 class ApprovalDecisionArbiter:
@@ -49,28 +87,27 @@ class ApprovalDecisionArbiter:
         self,
         *,
         request_id: str,
-        judge: ApprovalJudge,
+        judge: ApprovalJudge | EvidenceApprovalJudge,
         judge_input: ApprovalJudgeInput,
         decision_future: asyncio.Future[Any],
         approved_value: Any,
         log_dir: Path | None,
         on_verdict: Callable[[JudgeVerdict], None] | None = None,
+        attempt: ApprovalAttempt | None = None,
+        evidence: ApprovalEvidence | None = None,
     ) -> None:
-        """Publish a verdict and fulfil only while no user decision has won."""
+        """Publish a verdict and fulfil only while the attempt is valid and undecided."""
         from chrys.service.approval.judge import FormalEvaluationCancelled, JudgeVerdict
 
-        # A response can win between task creation and its first instruction.
-        # Do not spend a model call or emit a stale review in that case.
-        if decision_future.done():
+        # A response or invalidation can land between task creation and its first
+        # instruction. Do not spend a model call or emit a stale review.
+        if decision_future.done() or (attempt is not None and not attempt.can_judge()):
             return
         try:
-            verdict = await judge.evaluate(
-                user_message=judge_input.user_message,
-                user_messages=list(judge_input.user_messages),
-                tool_name=judge_input.tool_name,
-                tool_kind=judge_input.tool_kind,
-                args=judge_input.args,
-                workspace_roots=list(judge_input.workspace_roots),
+            verdict = await _invoke_judge(
+                judge,
+                judge_input=judge_input,
+                evidence=evidence if evidence is not None else ApprovalEvidence(),
                 request_id=request_id,
                 log_dir=log_dir,
             )
@@ -84,11 +121,12 @@ class ApprovalDecisionArbiter:
         except Exception as exc:
             verdict = JudgeVerdict(approved=False, reason=f"Judge evaluation failed: {exc}")
 
-        # Middleware cancels the task when a human responds.  This additional
-        # guard covers a response that wins while a provider cancellation is
-        # being delivered, so no late Judge verdict reaches the UI.
+        # Owner-only audit always records the completed verdict, even if a human
+        # response, cancellation, or execution invalidation won while the provider ran.
         _record_verdict(verdict, on_verdict)
         if decision_future.done():
+            return
+        if attempt is not None and not attempt.try_start_review_publish():
             return
         await self._bus.publish(
             ApprovalReviewed(
@@ -103,7 +141,12 @@ class ApprovalDecisionArbiter:
         if verdict.approved:
             blocked = request_id in self._blocked
             self._blocked.discard(request_id)
-            if not blocked and not decision_future.done():
+            if blocked or decision_future.done():
+                return
+            if attempt is not None:
+                if attempt.try_accept_decision(approved_value, by_user=False) and not decision_future.done():
+                    decision_future.set_result(approved_value)
+            else:
                 decision_future.set_result(approved_value)
 
     async def _on_blocked(self, event: ApprovalAutoFulfillBlocked) -> None:
