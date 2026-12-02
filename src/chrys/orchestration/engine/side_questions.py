@@ -287,12 +287,14 @@ class SideQuestions:
 
         Called from ``_run``'s finally only: the terminal event has been
         published and the slot is still held, so a main-bar submission in
-        between saw the pending round as busy (design D4). Any gate that
-        fails here drops the round with an ``Ended`` receipt instead of
-        stranding a queued indicator no later trigger would clear.
+        between saw the pending round as busy (design D4). If a newer round
+        already took ``_active`` while this round's terminal handler awaited
+        UI/history work, leave ``_pending`` intact for that active round's own
+        finally. Any other gate failing here drops the round with an ``Ended``
+        receipt instead of stranding a queued indicator no later trigger would clear.
         """
         pending = self._pending
-        if pending is None:
+        if pending is None or self._active is not None:
             return
         session_id = self._session.session_id
         profile = self._current.manifest.active_profile
@@ -306,7 +308,6 @@ class SideQuestions:
             or pending.emitter.origin.session_id != session_id
             or profile is None
             or self._current.loaded is None
-            or self._active is not None
             or (self._store is not None and not self._session.guard.owns(session_id))
         ):
             await self._drop_pending(notify=True)

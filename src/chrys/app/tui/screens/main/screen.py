@@ -1029,8 +1029,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """The card's composer submitted a follow-up on the thread it shows."""
         event.stop()
         if self._workflow.workflow_mode or self._state.run.agent_loading:
+            self._btw.panel.finish_follow_up_submit()
             return
         if self._model_unconfigured():
+            self._btw.panel.finish_follow_up_submit()
             self._show_model_unconfigured_dialog()
             return
         self._btw.submit_follow_up(event.thread_id, event.text)

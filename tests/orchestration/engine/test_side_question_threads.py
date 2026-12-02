@@ -495,3 +495,67 @@ async def test_cancelling_dequeued_active_round_stops_it_without_saving(monkeypa
     assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [("First?", "q1")]
     assert harness.side._active is None
     assert harness.side._pending is None
+
+
+async def test_prior_round_finally_keeps_pending_when_newer_round_is_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2: R1's finally must not drop R3 queued behind R2 when R2 already took _active during R1's finish."""
+    harness = _Harness(monkeypatch)
+    r1_finish_entered = asyncio.Event()
+    r1_finish_release = asyncio.Event()
+    r2_entered = asyncio.Event()
+    r2_release = asyncio.Event()
+
+    original_publish = harness.bus.publish
+
+    async def gated_publish(event: Any) -> None:
+        await original_publish(event)
+        if isinstance(event, InvocationContentFinished) and event.origin.invocation_id == "q1":
+            r1_finish_entered.set()
+            await r1_finish_release.wait()
+
+    harness.bus.publish = gated_publish  # type: ignore[method-assign]
+
+    original_answer = side_questions.answer_side_question
+
+    async def gated_answer(profile: Any, **kwargs: Any) -> str:
+        if kwargs["question"] == "Second?":
+            r2_entered.set()
+            await r2_release.wait()
+        return await original_answer(profile, **kwargs)
+
+    monkeypatch.setattr(side_questions, "answer_side_question", gated_answer)
+
+    await harness.submit("q1", "First?")
+    await wait_for(r1_finish_entered.is_set, description="R1 paused inside finish handler before finally")
+    assert harness.side._active is None
+
+    # R2 starts immediately while R1 is still awaiting its completion handler; R3 queues behind R2.
+    r2_receipt = await harness.submit("q2", "Second?", thread_id="q1")
+    assert r2_receipt.accepted and not r2_receipt.queued
+    await wait_for(r2_entered.is_set, description="R2 active and waiting in model call")
+    r3_receipt = await harness.submit("q3", "Third?", thread_id="q1")
+    assert r3_receipt.accepted and r3_receipt.queued
+
+    # Release R1 so its finally runs _dequeue_pending() while R2 is still active.
+    r1_finish_release.set()
+    await wait_for(lambda: len(harness.side._run_tasks) == 1, description="R1 task finished")
+
+    # R3 must remain queued for R2's own finally and must NOT be dropped with Ended.
+    assert harness.side._pending is not None
+    assert harness.side._pending.emitter.origin.invocation_id == "q3"
+    assert not harness.ended_for("q3")
+
+    # Releasing R2 now dequeues and runs R3 cleanly.
+    r2_release.set()
+    await harness.settle()
+    assert any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q3"
+        for event in harness.bus.events
+    )
+    assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [
+        ("First?", "q1"),
+        ("Second?", "q1"),
+        ("Third?", "q1"),
+    ]

@@ -8,6 +8,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
+from textual import events
 from textual.widgets import Button, Static
 
 from chrys.app.tui.widgets.btw import BtwAnswer, BtwFollowUpInput, BtwInputRow, BtwPanel, BtwQuestion, BtwThinking
@@ -504,6 +505,170 @@ async def test_follow_up_submitted_while_prior_answer_renders_keeps_thinking_in_
         await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
         assert thinking.display is False
         assert input_row._sending is False
+        directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
+        saved = load_side_questions(directory, session.session_id())
+        assert [entry.question for entry in saved] == ["First?", "Follow up?"]
+
+
+async def test_prior_round_finishing_does_not_drop_pending_queued_behind_next_round(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 E2E: R1's finally must not drop R3 queued behind R2 while R1 was still rendering its answer."""
+    r1_parse_entered = asyncio.Event()
+    r1_parse_release = asyncio.Event()
+    r2_model_entered = asyncio.Event()
+    r2_model_release = asyncio.Event()
+    original_show_text = BtwAnswer.show_text
+
+    async def gated_show_text(self: BtwAnswer, text: str) -> None:
+        if text == "First answer.":
+            r1_parse_entered.set()
+            await r1_parse_release.wait()
+        await original_show_text(self, text)
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        if question == "First?":
+            return "First answer."
+        if question == "Second?":
+            r2_model_entered.set()
+            await r2_model_release.wait()
+            return "Second answer."
+        if question == "Third?":
+            return "Third answer."
+        return f"Answer to {question}"
+
+    monkeypatch.setattr(BtwAnswer, "show_text", gated_show_text)
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        controller = session.main._btw
+        composer = panel.query_one(BtwFollowUpInput)
+        queued = panel.query_one("#btw-queued", Static)
+        owner = session.engine._side_questions
+
+        session.chat.load_text("/btw First?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: r1_parse_entered.is_set() and owner._active is None,
+            pilot=session.pilot,
+            description="R1 finished on engine and paused during markdown render",
+        )
+
+        # Start R2 while R1 is still awaiting finish/history work, then queue R3 behind R2.
+        composer.load_text("Second?")
+        await session.pilot.press("enter")
+        await wait_for(r2_model_entered.is_set, pilot=session.pilot, description="R2 active on engine")
+
+        composer.load_text("Third?")
+        await session.pilot.press("enter")
+        await wait_for(
+            lambda: bool(controller._pending_id) and owner._pending is not None and queued.display,
+            pilot=session.pilot,
+            description="R3 queued behind R2",
+        )
+
+        # Release R1 so R1 exits on_finished() and executes its finally -> _dequeue_pending().
+        r1_parse_release.set()
+        await wait_for(
+            lambda: (
+                any(a.display and a.text == "First answer." for a in panel.query(BtwAnswer))
+                and len(owner._run_tasks) == 1
+            ),
+            pilot=session.pilot,
+            description="R1 task finished while R2 remains active",
+        )
+        await session.pilot.pause()
+
+        # R3 must remain queued on both engine and card (never dropped back to draft).
+        assert owner._pending is not None
+        assert bool(controller._pending_id)
+        assert queued.display is True
+        assert composer.text == "Third?"
+        assert composer.read_only is True
+
+        # Releasing R2 automatically dequeues and completes R3.
+        r2_model_release.set()
+        await wait_for(
+            lambda: not panel.running and not controller.busy and shown_answer(panel) == "Third answer.",
+            pilot=session.pilot,
+            description="R3 dequeues after R2 and completes",
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+        assert [message.text for message in panel.query(BtwQuestion)] == ["First?", "Second?", "Third?"]
+        directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
+        saved = load_side_questions(directory, session.session_id())
+        assert [entry.question for entry in saved] == ["First?", "Second?", "Third?"]
+
+
+async def test_batched_enter_events_only_run_one_follow_up_in_real_session(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3 E2E: two Enter events in the same batch produce one model call and one saved follow-up."""
+    r2_entered = asyncio.Event()
+    r2_release = asyncio.Event()
+    calls: list[str] = []
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        calls.append(question)
+        if question == "Follow up?":
+            r2_entered.set()
+            await r2_release.wait()
+            return "Follow-up answer."
+        return "First answer."
+
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        controller = session.main._btw
+        composer = panel.query_one(BtwFollowUpInput)
+        owner = session.engine._side_questions
+
+        session.chat.load_text("/btw First?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: not panel.running and shown_answer(panel) == "First answer.",
+            pilot=session.pilot,
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+
+        composer.focus()
+        composer.load_text("Follow up?")
+        composer.post_message(events.Key("enter", "\r"))
+        composer.post_message(events.Key("enter", "\r"))
+        await wait_for(r2_entered.is_set, pilot=session.pilot)
+        await session.pilot.pause()
+
+        # Second batched Enter must not have queued a duplicate follow-up.
+        assert owner._pending is None
+        assert not controller._pending_id
+
+        r2_release.set()
+        await wait_for(
+            lambda: not panel.running and not controller.busy and shown_answer(panel) == "Follow-up answer.",
+            pilot=session.pilot,
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+        assert calls == ["First?", "Follow up?"]
         directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
         saved = load_side_questions(directory, session.session_id())
         assert [entry.question for entry in saved] == ["First?", "Follow up?"]

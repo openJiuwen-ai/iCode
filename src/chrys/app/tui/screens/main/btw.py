@@ -84,8 +84,10 @@ class BtwController:
     def submit_follow_up(self, thread_id: str, text: str) -> None:
         """Submit the composer's text as a follow-up on the thread the card shows."""
         if not text.strip() or not thread_id:
+            self.panel.finish_follow_up_submit()
             return
         if self._pending_id:
+            self.panel.finish_follow_up_submit()
             self.panel.notify_follow_up_pending()
             return
         request_id = uuid4().hex
@@ -166,45 +168,53 @@ class BtwController:
         await self._show_current(uuid4().hex)
 
     async def _request(self, event: SideQuestionRequested) -> None:
-        await self._bus.publish(event)
-        if event.thread_id:
-            # A follow-up belongs to the thread the card shows; the running round's id is not its own.
-            if self.panel.thread_id != event.thread_id:
+        try:
+            await self._bus.publish(event)
+            if event.thread_id:
+                # A follow-up belongs to the thread the card shows; the running round's id is not its own.
+                if self.panel.thread_id != event.thread_id:
+                    await self._bus.publish(
+                        SideQuestionCancelled(session_id=event.session_id, request_id=event.request_id)
+                    )
+                    return
+            elif self.panel.request_id != event.request_id:
+                # Closing before admission returned still cancels the admitted request.
                 await self._bus.publish(SideQuestionCancelled(session_id=event.session_id, request_id=event.request_id))
                 return
-        elif self.panel.request_id != event.request_id:
-            # Closing before admission returned still cancels the admitted request.
-            await self._bus.publish(SideQuestionCancelled(session_id=event.session_id, request_id=event.request_id))
-            return
-        if not event.accepted:
-            if event.thread_id:
-                if self._pending_id:
-                    # A second submit raced the queued receipt: keep the queued slot's indicator
-                    # and read-only queued text untouched; only surface the pending notice.
-                    self.panel.notify_follow_up_pending()
+            if not event.accepted:
+                if event.thread_id:
+                    if self._pending_id:
+                        # A second submit raced the queued receipt: keep the queued slot's indicator
+                        # and read-only queued text untouched; only surface the pending notice.
+                        self.panel.notify_follow_up_pending()
+                    else:
+                        # The follow-up never left: its text returns to the composer it came from.
+                        # The round it would have continued shows why it was refused; while one runs,
+                        # the card keeps showing it, so the refusal lands as its own notice.
+                        self.panel.return_pending_to_draft(event.question)
+                        self.panel.unavailable(event.request_id)
                 else:
-                    # The follow-up never left: its text returns to the composer it came from.
-                    # The round it would have continued shows why it was refused; while one runs,
-                    # the card keeps showing it, so the refusal lands as its own notice.
-                    self.panel.return_pending_to_draft(event.question)
-                    self.panel.unavailable(event.request_id)
-            else:
-                self.panel.fail(event.request_id)
-            return
-        if event.queued:
-            # The single pending slot: keep the queued text visible, muted and read-only.
-            self._pending_id = event.request_id
-            self._pending_thread = event.thread_id
-            self._pending_text = event.question
-            self.panel.show_queued_text(event.question)
-            return
-        if event.thread_id:
-            self.panel.clear_composer_text()
-            if self.panel.request_id != event.request_id:
-                # The prior round finished between submit and admission so this follow-up
-                # started immediately instead of queueing: move the card onto it now.
-                self._text = ""
-                self.panel.begin(event.request_id, event.question, thread_id=event.thread_id, append=self.panel.display)
+                    self.panel.fail(event.request_id)
+                return
+            if event.queued:
+                # The single pending slot: keep the queued text visible, muted and read-only.
+                self._pending_id = event.request_id
+                self._pending_thread = event.thread_id
+                self._pending_text = event.question
+                self.panel.show_queued_text(event.question)
+                return
+            if event.thread_id:
+                self.panel.clear_composer_text()
+                if self.panel.request_id != event.request_id:
+                    # The prior round finished between submit and admission so this follow-up
+                    # started immediately instead of queueing: move the card onto it now.
+                    self._text = ""
+                    self.panel.begin(
+                        event.request_id, event.question, thread_id=event.thread_id, append=self.panel.display
+                    )
+        finally:
+            if event.thread_id:
+                self.panel.finish_follow_up_submit()
 
     def _take_pending(self) -> tuple[str, str, str]:
         """Clear the local pending mirror and hide its indicator, returning the cleared tuple."""

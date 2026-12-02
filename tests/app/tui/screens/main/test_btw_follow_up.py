@@ -1348,3 +1348,56 @@ async def test_slow_first_answer_still_reveals_even_when_follow_up_completes_fir
         assert _shown_answers(panel) == ["Slow first answer.", "Fast second answer."]
         assert not panel.running
         assert not panel.query_one(BtwThinking).display
+
+
+async def test_batched_enter_events_do_not_duplicate_follow_up_submission(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: two Enter events or Ask clicks in the same batch only submit once, and refused submits unlock."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        monkeypatch.setattr(app.screen, "_model_unconfigured", lambda: False)
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Answer 1.", "t-1")
+        await panel.show_thread("open", (first,), "t-1")
+        await _settle(app, pilot)
+
+        composer = _composer(panel)
+        composer.focus()
+        composer.load_text("Same question?")
+        # Post two Enter keys in the exact same message batch before admission runs.
+        composer.post_message(events.Key("enter", "\r"))
+        composer.post_message(events.Key("enter", "\r"))
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        await _settle(app, pilot)
+        requests = [event for event in bus.published if isinstance(event, SideQuestionRequested)]
+        assert len(requests) == 1
+        assert requests[0].question == "Same question?"
+        assert composer.text == ""
+
+        # A submit blocked by MainScreen (e.g. agent_loading) keeps the draft and releases the submit lock.
+        panel.running = False
+        app.screen._state.run.agent_loading = True
+        composer.load_text("Retry after load?")
+        composer.post_message(events.Key("enter", "\r"))
+        await _settle(app, pilot)
+        assert composer.text == "Retry after load?"
+        assert len([event for event in bus.published if isinstance(event, SideQuestionRequested)]) == 1
+
+        app.screen._state.run.agent_loading = False
+        # Batched Ask button presses also collapse to one submission.
+        send_btn = panel.query_one("#btw-follow-up-send", Button)
+        send_btn.post_message(Button.Pressed(send_btn))
+        send_btn.post_message(Button.Pressed(send_btn))
+        await wait_for(
+            lambda: len([event for event in bus.published if isinstance(event, SideQuestionRequested)]) == 2,
+            pilot=pilot,
+        )
+        await _settle(app, pilot)
+        requests = [event for event in bus.published if isinstance(event, SideQuestionRequested)]
+        assert [req.question for req in requests] == ["Same question?", "Retry after load?"]

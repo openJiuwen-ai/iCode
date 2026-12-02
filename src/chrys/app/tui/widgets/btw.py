@@ -284,7 +284,8 @@ class BtwFollowUpInput(EnhancedTextArea):
             event.stop()
             event.prevent_default()
             if not self.read_only:
-                text = self.text.strip()
+                parent_row = self.parent.parent if self.parent is not None else None
+                text = parent_row.begin_submit() if isinstance(parent_row, BtwInputRow) else self.text.strip() or None
                 if text:
                     self.post_message(BtwInputRow.Submitted(self, text))
             return
@@ -307,6 +308,7 @@ class BtwInputRow(Vertical):
         super().__init__(id="btw-input-row")
         self._sending = False
         self._queued = False
+        self._submitting = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="btw-input-box"):
@@ -344,6 +346,7 @@ class BtwInputRow(Vertical):
 
     def load_draft(self, text: str) -> None:
         """Set the composer's whole text; switching threads owns it, editing does not."""
+        self._submitting = False
         input = self.query_one(BtwFollowUpInput)
         if input.text == text:
             return
@@ -351,11 +354,28 @@ class BtwInputRow(Vertical):
 
     def clear_draft(self) -> bool:
         """Erase a non-empty draft; False when there was nothing to erase."""
+        self._submitting = False
         input = self.query_one(BtwFollowUpInput)
         if not input.text.strip():
             return False
         input.load_text("")
         return True
+
+    def begin_submit(self) -> str | None:
+        """Claim one in-flight follow-up submission so batched Enter/clicks cannot duplicate it."""
+        if self._queued or self._submitting:
+            return None
+        input = self.query_one(BtwFollowUpInput)
+        if input.read_only:
+            return None
+        text = input.text.strip()
+        if not text:
+            return None
+        self._submitting = True
+        return text
+
+    def set_submitting(self, submitting: bool) -> None:
+        self._submitting = submitting
 
     def set_sending(self, sending: bool) -> None:
         """The action button follows the card's run state: Stop while a round runs."""
@@ -775,6 +795,11 @@ class BtwPanel(Vertical):
         row.set_queued(True)
         self._sync_pager_buttons()
 
+    def finish_follow_up_submit(self) -> None:
+        """Release the single-flight submit guard once admission or rejection has settled."""
+        if composed_live(self) and self.children:
+            self.query_one(BtwInputRow).set_submitting(False)
+
     def set_composer_enabled(self, enabled: bool) -> None:
         """Workflow mode and agent rebuilds refuse follow-ups; the composer says so visually."""
         if not composed_live(self) or not self.children:
@@ -924,6 +949,7 @@ class BtwPanel(Vertical):
         self._stop_thinking()
         self.set_composer_sending(False)
         self.set_composer_queued(False)
+        self.finish_follow_up_submit()
         self.query_one("#btw-error").display = False
         self.display = True
         self._swap_thread(thread_id)
@@ -1040,6 +1066,7 @@ class BtwPanel(Vertical):
             self._stop_thinking()
             self.set_composer_sending(False)
             self.set_composer_queued(False)
+            self.finish_follow_up_submit()
             self.query_one("#btw-error").display = False
             self.display = False
             # Before the update that empties the page, which must run.
@@ -1073,9 +1100,5 @@ class BtwPanel(Vertical):
         if self.running:
             self.post_message(BtwPanel.InterruptRequested())
             return
-        row = self.query_one(BtwInputRow)
-        if row.queued:
-            return
-        text = row.draft.strip()
-        if text:
+        if text := self.query_one(BtwInputRow).begin_submit():
             self.post_message(BtwPanel.FollowUpSubmitted(self.thread_id, text))
