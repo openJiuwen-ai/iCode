@@ -121,7 +121,7 @@ If iCode cannot save a backup during upgrade, it leaves the older trust keys in 
 | --- | --- | --- |
 | Load working directory settings | Reads `.chrys/settings.yaml` in the current working directory and applies supported settings such as request retries, automatic session titles, and working directory notices. See [Working-directory settings](../../reference/settings.md#working-directory-settings) for allowed keys and override restrictions. | On close |
 | Load working directory hooks | Controls whether iCode loads hooks from `.chrys/hooks` in the current working directory; it does not affect user-level hooks. To create and validate hooks, see [Configure and write hooks](../extensions/hooks.md). For the complete configuration fields, see the [Hooks configuration reference](../../reference/hooks.md). | On close |
-| Load working directory skills | Controls whether iCode loads skills from `.agents/skills` in the current working directory; it does not affect your own skills directories. See [Install and use skills](../extensions/skills.md). | On close |
+| Load working directory skills | Controls whether iCode loads skills from `.agents/skills` in the session's working directory and in each reference folder of its workspace; it does not affect your own skills directories. The agent's own “Load skills from working folder” option must also be on. See [Install and use skills](../extensions/skills.md). | On close |
 
 #### Credentials
 
