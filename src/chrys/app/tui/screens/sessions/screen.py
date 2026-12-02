@@ -2,7 +2,7 @@
 
 """SessionsScreen — modal for browsing and restoring persisted sessions.
 
-Opens as a centered modal overlay (Ctrl+S).  Sessions list newest first, in
+Opens as a centered modal overlay (F1).  Sessions list newest first, in
 pages of at most 100, filtered by where each was last used (TUI, CLI, ACP;
 TUI only by default).  The store snapshots the listing once, so paging never
 reshuffles, and each page loads fresh.  The bottom search box searches every
@@ -22,14 +22,14 @@ import asyncio
 import logging
 import re
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
-from textual import on, work
+from textual import events, on, work
+from textual.binding import Binding
 from textual.containers import HorizontalGroup, VerticalGroup
-from textual.message import Message
 from textual.widgets import Button, DataTable, Input
 
 from chrys.app.tui.binding_display import CLOSE_BINDING, DELETE_BINDING, localized_binding
@@ -81,8 +81,8 @@ from chrys.service.workspaces.registry import UNSPECIFIED
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
 
-    from textual import events
     from textual.app import ComposeResult
+    from textual.message import Message
     from textual.timer import Timer
 
     from chrys.service.state.session_listing import SessionPage
@@ -196,6 +196,28 @@ class _SessionTable(DataTable):
         super().__init__(**kwargs)
         self._row_tooltips: dict[int, Text] = {}
         self._last_hover_row: int = -1
+        self._rebuilds = 0
+        self._press: tuple[int, str | None] = (0, None)
+        """The last press: how often the rows had been rebuilt by then, and the session it was on."""
+
+    def clear(self, columns: bool = False) -> Self:
+        self._rebuilds += 1
+        return super().clear(columns)
+
+    def _session_at(self, row: int) -> str | None:
+        return self.ordered_rows[row].key.value if 0 <= row < self.row_count else None
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        self._press = (self._rebuilds, self._session_at(event.style.meta.get("row", -1)))
+
+    async def _on_click(self, event: events.Click) -> None:
+        """Ignore a click on a row rebuilt since the press, unless the press was on the same session."""
+        # No super() call: Textual dispatches DataTable._on_click after this, unless prevented.
+        rebuilds, pressed = self._press
+        row = event.style.meta.get("row", -1)  # -1 is the header.
+        if row >= 0 and rebuilds != self._rebuilds and self._session_at(row) != pressed:
+            event.prevent_default()
+            event.stop()
 
     def set_row_tooltips(self, tooltips: dict[int, Text]) -> None:
         """Set tooltip text for each row index.
@@ -240,23 +262,43 @@ class _SessionTable(DataTable):
                 self.screen._handle_tooltip_timer(self)
 
 
-class _SearchInput(EnhancedInput):
-    """Filter box: Escape clears the query, then hands focus back."""
+class _SessionButton(Button):
+    """A button for the selected session: does nothing once another one is selected than when it was pressed."""
 
-    class Escaped(Message):
-        """Posted when Escape is pressed on an already-empty search box."""
+    session: str | None = None
+    """The session the last press the button took was for."""
+    _down_on: str | None = None
+
+    def _selected(self) -> str | None:
+        screen = self.screen
+        return screen._get_selected_session_id() if isinstance(screen, SessionsScreen) else None
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        self._down_on = self._selected()
+
+    async def _on_click(self, event: events.Click) -> None:
+        # No super() call: Textual dispatches Button._on_click after this, unless prevented.
+        if self._selected() != self._down_on:
+            event.prevent_default()
+            event.stop()
+
+    def press(self) -> Self:
+        self.session = self._selected()
+        return super().press()
+
+
+class _SearchInput(EnhancedInput):
+    """Search box: Escape clears the query before it closes the browser; the arrows and paging go to the rows, as Enter."""
+
+    BINDINGS: ClassVar[list] = [Binding("up,down,pageup,pagedown", "submit", show=False)]
 
     async def _on_key(self, event: events.Key) -> None:
         # No super() call: Textual dispatches the EnhancedInput/Input base
         # handlers through the MRO on its own.
-        if event.key != "escape":
-            return
-        event.stop()
-        event.prevent_default()
-        if self.value:
+        if event.key == "escape" and self.value:
+            event.stop()
+            event.prevent_default()
             self.value = ""
-        else:
-            self.post_message(self.Escaped())
 
 
 def _notify_deleted(notify: Callable[[], None], deletion: asyncio.Future[None]) -> None:
@@ -295,6 +337,13 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         localized_binding("escape", "dismiss", CLOSE_BINDING),
         localized_binding("delete", "delete_session", DELETE_BINDING),
     ]
+
+    AUTO_FOCUS = "#search"
+
+    # Below this width, full-size buttons leave the search box almost no room.
+    HORIZONTAL_BREAKPOINTS: list[tuple[int, str]] | None = [(0, "-narrow"), (80, "-regular")]  # noqa: RUF012 - Textual declares the base as an instance attribute.
+    # Below this height, a row of the table and all the controls only fit with the controls a row each.
+    VERTICAL_BREAKPOINTS: list[tuple[int, str]] | None = [(0, "-short"), (10, "-tall")]  # noqa: RUF012 - Textual declares the base as an instance attribute.
 
     CSS_PATH = "screen.tcss"
 
@@ -369,7 +418,8 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         # session (or the initial scan finished without finding it).
         self._cursor_initialized = False
         self._search_timer: Timer | None = None
-        super().__init__()
+        # The breakpoints' classes for an ordinary size: adding them once shown would restyle the screen for nothing.
+        super().__init__(classes="-regular -tall")
 
     def compose(self) -> ComposeResult:
         localizer = widget_localizer(self)
@@ -392,8 +442,7 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
                             id=f"surface-{surface.value}",
                         )
                 yield PageNavigator(self._locale_controller, id="session-pages")
-            with HorizontalGroup(id="footer") as footer:
-                footer.display = False
+            with HorizontalGroup(id="footer"):
                 # The themed border lives on the wrapper so the input's
                 # background stays inside it (a border directly on the Input
                 # would share its background; compact=True would strip the
@@ -406,10 +455,18 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
                     )
                 yield DialogButtonRow(
                     DialogButtonSpec(
-                        Text(render_str(localizer, _RESUME.bind())), id="resume", variant="primary", disabled=True
+                        Text(render_str(localizer, _RESUME.bind())),
+                        id="resume",
+                        variant="primary",
+                        disabled=True,
+                        button_type=_SessionButton,
                     ),
                     DialogButtonSpec(
-                        Text(render_str(localizer, _DELETE.bind())), id="delete", variant="error", disabled=True
+                        Text(render_str(localizer, _DELETE.bind())),
+                        id="delete",
+                        variant="error",
+                        disabled=True,
+                        button_type=_SessionButton,
                     ),
                     DialogButtonSpec(Text(render_str(localizer, _CLOSE.bind())), id="cancel", variant="warning"),
                     id="buttons",
@@ -418,9 +475,14 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
     def on_mount(self) -> None:
         if not self._composed_live:
             return
+        # Not watch(): the app would keep this screen, and its listing, until its focus next changes.
+        self.app.message_signal.subscribe(self, self._on_app_message, immediate=True)
+        # As the text changes, not once Input.Changed gets here: results showing in between must find it changed.
+        self.watch(self.query_one("#search", _SearchInput), "value", self._on_search_changed, init=False)
         self._request_page(1)
 
     def on_unmount(self) -> None:
+        self.app.message_signal.unsubscribe(self)
         if self._hydration is not None:
             self._hydration.cancel()
 
@@ -543,7 +605,7 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         self._loading_request = None
         self._page, self._page_count, self._filtered_total = page, page_count, filtered_total
         self._shown_query, self._shown_surfaces, self._match_count = query, surfaces, match_count
-        self._page_loaded = True
+        opening, self._page_loaded = not self._page_loaded, True
         self._render_table(
             preferred_cursor_row=preferred_cursor_row,
             preferred_session_id=preferred_session_id,
@@ -552,10 +614,12 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         self._cursor_initialized = True
         if self._focus_results_of is not None:
             focus_results, self._focus_results_of = self._focus_results_of == query, None
-            search = self.query_one("#search", _SearchInput)
-            # Not once the user went on typing, or moved focus elsewhere.
-            if focus_results and self.focused is search and search.value.strip() == query:
+            # Typing drops the claim; this is for where focus is now.
+            if focus_results and self._search_has_keys():
                 self._focus_table()
+        if opening:
+            # What was typed while the sessions and the page were read.
+            self._apply_search()
 
     async def _load_page(
         self,
@@ -935,14 +999,19 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         if (label := self._render_message(reason.bind())) != note.label:
             note.update_label(label)
         show_controls = not show_loading and has_sessions
-        self.query_one("#filters").display = show_controls
-        self.query_one("#footer").display = show_controls
+        filters, footer = self.query_one("#filters"), self.query_one("#footer")
+        filters.display = show_controls
+        footer.display = show_loading or has_sessions
         navigator = self.query_one(PageNavigator)
         # Focus must not stay on a pager button this disables (a page turned while the search hid
         # the table) or on the table once it hides (a page where the search matches nothing).
-        if (show_table or show_controls) and (
-            navigator.disables_focused(self._page, self._page_count) or (self.focused is table and not show_table)
-        ):
+        move_focus = navigator.disables_focused(self._page, self._page_count) or (
+            self.focused is table and not show_table
+        )
+        # What is hidden must not take focus back when the web host restores it.
+        for part in (table, filters, footer):
+            part.disabled = not part.display
+        if move_focus and (show_table or show_controls):
             self.set_focus(table if show_table else search, scroll_visible=False)
         navigator.show(self._page, self._page_count, view=(self._shown_query, self._shown_surfaces))
 
@@ -981,9 +1050,7 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         # say) must not undo what they did since: where they put focus, or an Enter's claim on its results.
         if event.navigator.has_focus_within:
             self._focus_results_of = None
-            table = self.query_one("#sessions", _SessionTable)
-            if table.display:
-                self.set_focus(table, scroll_visible=False)
+            self._focus_table()
         if event.view != (self._search_query, self._surfaces):
             # Pressed on the pages of a search or selection since replaced, shown or on its way: none is the new one's.
             return
@@ -1009,18 +1076,32 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
             self._sort_reverse = column.default_reverse
         self._render_table()
 
-    @on(Input.Changed, "#search")
-    def _on_search_changed(self, event: Input.Changed) -> None:
+    def _on_search_changed(self) -> None:
         """Debounce searches while the user is still typing."""
+        self._focus_results_of = None
         if self._search_timer is not None:
             self._search_timer.stop()
         self._search_timer = self.set_timer(_SEARCH_DEBOUNCE_SECONDS, self._apply_search)
+
+    def _on_app_message(self, message: Message) -> None:
+        # In a terminal, the box keeps focus while the user is in another window.
+        if isinstance(message, events.AppBlur):
+            self._on_search_left()
+
+    @on(Input.Blurred, "#search")
+    @on(events.ScreenSuspend)
+    def _on_search_left(self) -> None:
+        """The user went on elsewhere: the results show without taking focus, also if they come back first."""
+        self._focus_results_of = None
 
     def _apply_search(self) -> None:
         """Search for what the box holds now: the first result page, or back to the page browsed before."""
         if self._search_timer is not None:
             self._search_timer.stop()
             self._search_timer = None
+        if not self._page_loaded:
+            # The first load searches for it. Replacing that load would put off its rows, again with every key typed.
+            return
         query = self.query_one("#search", _SearchInput).value.strip()
         if query == self._search_query:
             return
@@ -1034,25 +1115,26 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         return self._page if self._loading_request is None else self._loading_request[0]
 
     @on(Input.Submitted, "#search")
-    def _on_search_submitted(self, event: Input.Submitted) -> None:
+    def _on_search_submitted(self) -> None:
         """Enter in the search box — search now, and jump to the results."""
         self._apply_search()
+        if not self._search_has_keys():
+            return  # The user went on elsewhere before the key got here.
         if self._loading_request is None:
             self._focus_table()
-        else:
-            # The results, not the rows they replace: those may give way to an empty note.
+        elif self._page_loaded:
+            # The results, not the rows they replace: those may give way to an empty note. Nothing waits
+            # for the first page: until it shows, the user is only typing.
             self._focus_results_of = self._search_query
 
-    @on(_SearchInput.Escaped)
-    def _on_search_escaped(self, event: _SearchInput.Escaped) -> None:
-        """Escape on an empty search box — return focus to the table."""
-        self._focus_table()
+    def _search_has_keys(self) -> bool:
+        """Whether a key pressed now goes to the search box: focus stays in it behind a dialog or another window."""
+        focused = self.focused is self.query_one("#search", _SearchInput)
+        return focused and self.app.screen is self and self.app.app_focus
 
     def _focus_table(self) -> None:
-        # A hidden table can still take focus, which would leave the keyboard nowhere visible.
-        table = self.query_one("#sessions", _SessionTable)
-        if table.display:
-            table.focus()
+        # Nothing happens while the table is hidden: it is disabled then.
+        self.set_focus(self.query_one("#sessions", _SessionTable), scroll_visible=False)
 
     # ------------------------------------------------------------------
     # Selection & dismissal
@@ -1068,8 +1150,7 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
             return str(row_key.value)
         return None
 
-    def _resume_selected(self) -> None:
-        key = self._get_selected_session_id()
+    def _resume(self, key: str | None) -> None:
         row = next((row for row in self._rows if row.key == key), None)
         if row is not None:
             self.dismiss(WorkflowSessionPick(row.meta.session_id) if row.workflow is not None else row.meta.session_id)
@@ -1083,11 +1164,12 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
     @on(DataTable.RowSelected)
     def _on_row_selected(self, event: DataTable.RowSelected) -> None:
         """Double-click or Enter on a row — resume that session."""
-        self._resume_selected()
+        self._resume(event.row_key.value)
 
     @on(Button.Pressed, "#resume")
     def _on_resume(self, event: Button.Pressed) -> None:
-        self._resume_selected()
+        if self._selected_when_pressed(event.button):
+            self._resume(self._get_selected_session_id())
 
     @on(Button.Pressed, "#cancel")
     def _on_cancel(self, event: Button.Pressed) -> None:
@@ -1095,7 +1177,12 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
 
     @on(Button.Pressed, "#delete")
     def _on_delete_button(self, event: Button.Pressed) -> None:
-        self.action_delete_session()
+        if self._selected_when_pressed(event.button):
+            self.action_delete_session()
+
+    def _selected_when_pressed(self, button: Button) -> bool:
+        """Whether the session now selected is still the one *button* was pressed for."""
+        return isinstance(button, _SessionButton) and button.session == self._get_selected_session_id()
 
     def action_delete_session(self) -> None:
         """Delete key or Delete button — confirm removing the highlighted session."""

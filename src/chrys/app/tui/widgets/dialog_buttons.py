@@ -31,7 +31,7 @@ class DialogButtonSpec:
     variant: Literal["default", "primary", "success", "warning", "error"] = "primary"
     flat: bool = True
     disabled: bool = False
-    focus_on_click: bool = True
+    button_type: type[Button] = Button
 
 
 class DialogButtonRow(HorizontalGroup):
@@ -56,8 +56,7 @@ class DialogButtonRow(HorizontalGroup):
 
     def compose(self) -> ComposeResult:
         for button in self._buttons:
-            button_type = Button if button.focus_on_click else KeepFocusButton
-            yield button_type(
+            yield button.button_type(
                 button.label,
                 id=button.id,
                 variant=button.variant,
