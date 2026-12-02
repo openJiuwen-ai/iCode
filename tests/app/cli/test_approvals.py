@@ -429,12 +429,56 @@ def test_cli_does_not_suggest_a_clear_when_the_lock_leaf_is_a_directory(grants, 
         assert str(shared) in err
         assert "Fix or remove" in err
         assert "clear --all" not in err
+        # The repair line names the sidecar, not the store: deleting the store here
+        # would be harmless but would leave every clear failing.
+        [fix] = [line for line in err.splitlines() if "Fix or remove" in line]
+        assert str(leftover) in fix
+        assert f"{shared} by hand" not in fix
 
         # And the command it declined to suggest really would have failed.
         assert approvals.main(["clear", "--all"]) == 1
         assert "could not be cleared" in capsys.readouterr().err
     finally:
         leftover.rmdir()
+
+
+def test_cli_names_a_read_only_lock_as_the_blocker(grants, capsys):
+    """The lock is opened ``O_RDWR``, so a read-only sidecar fails every clear.
+
+    ``chmod`` sets the read-only attribute on Windows and the mode bits elsewhere,
+    so the same call builds the blocker on every platform. A user who can write a
+    mode-0400 file of their own — root in a container — sees no blocker at all, and
+    the case is skipped rather than asserted against a permission that is not there.
+    """
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    store = ApprovalGrantStore(shared)
+    lock = store.lock_path
+    lock.write_bytes(b"")
+    lock.chmod(0o400)
+    if os.access(lock, os.W_OK):
+        pytest.skip("this user may write a mode-0400 file, so the lock is not read-only")
+    try:
+        blocker = store.target_blocker()
+        assert blocker is not None
+        problem, blocked = blocker
+        assert blocked == lock
+        assert "read-only" in problem
+        assert store.target_problem() == problem
+
+        assert approvals.main(["list"]) == 1
+        err = capsys.readouterr().err
+        [fix] = [line for line in err.splitlines() if "Fix or remove" in line]
+        assert str(lock) in fix
+        assert f"{shared} by hand" not in fix
+
+        # The predicted failure is real: clearing this store reports the lock error.
+        assert approvals.main(["clear", "--all"]) == 1
+        assert store.clear_or_reason() is not None
+    finally:
+        lock.chmod(0o600)
+        lock.unlink(missing_ok=True)
 
 
 def test_cli_json_diagnostics_stay_parseable_when_a_store_is_unreadable(grants, capsys):
@@ -520,7 +564,7 @@ def test_cli_keeps_a_hostile_session_folder_name_on_one_line(grants, capsys):
 @pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
 def test_cli_does_not_name_a_session_whose_flattened_name_is_another_store(grants, capsys):
     """``evil\\nfolder`` prints as ``evil\\ufffdfolder``: that is a different session."""
-    from chrys.app.cli.display import one_line
+    from chrys.app.cli.display import escaped, one_line
 
     binding, _ = grants
     # A healthy session whose folder is exactly what the broken name flattens to.
@@ -537,7 +581,7 @@ def test_cli_does_not_name_a_session_whose_flattened_name_is_another_store(grant
     # broken one alone, so it must not be offered at all.
     assert no_session_clear_command(err)
     assert "cannot be written on one line" in err
-    assert one_line(str(broken / GRANTS_FILE)) in err
+    assert escaped(str(broken / GRANTS_FILE)) in err
     assert healthy.path.read_bytes() == before
     assert stored_scopes(healthy) == ["SESSION"]
 
@@ -563,8 +607,8 @@ def test_cli_does_not_name_a_session_whose_name_flattens_on_this_platform(grants
     # The premise: the printed name is the healthy session's folder.
     assert one_line(broken_name) == healthy.path.parent.name
     assert (
-        approvals._session_hint_round_trips(binding.runtime.platform.config_dir, broken_name, broken / GRANTS_FILE)
-        is False
+        approvals._session_hint_refusal(binding.runtime.platform.config_dir, broken_name, broken / GRANTS_FILE)
+        == "the directory name cannot be written on one line"
     )
 
     assert approvals.main(["list"]) == 1
@@ -572,8 +616,37 @@ def test_cli_does_not_name_a_session_whose_name_flattens_on_this_platform(grants
     assert no_session_clear_command(err)
     assert "cannot be written on one line" in err
     assert "not a session ID" not in err
+    # `one_line` would print the damaged folder exactly like the healthy one, which
+    # is readable and so has no diagnostic of its own. Spelling the character keeps
+    # the two apart: `U+FFFD` then stands for the healthy name and nothing else.
+    assert "evil\\x85folder" in err
+    assert "\ufffd" not in err
     assert healthy.path.read_bytes() == before
     assert stored_scopes(healthy) == ["SESSION"]
+
+
+def test_cli_refuses_a_session_name_that_needs_shell_quoting(grants, capsys):
+    """``shlex.quote`` follows POSIX, so ``'evil b'`` splits in two under ``cmd.exe``."""
+    binding, _ = grants
+    broken = session_folder(binding, "evil b")
+    broken.mkdir(parents=True)
+    atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
+    config_dir = binding.runtime.platform.config_dir
+    assert (
+        approvals._session_hint_refusal(config_dir, "evil b", broken / GRANTS_FILE)
+        == "the directory name would need shell quoting"
+    )
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert no_session_clear_command(err)
+    assert "would need shell quoting" in err
+    assert "Repair" in err
+    assert str(broken / GRANTS_FILE) in err
+
+    # The refusal is the only thing standing between the user and a broken command:
+    # the name does map back to this store, so every older check accepted it.
+    assert session_grants_path(config_dir, "evil b") == broken / GRANTS_FILE
 
 
 def test_windows_clear_target_verifies_the_owner_sid(grants, monkeypatch):

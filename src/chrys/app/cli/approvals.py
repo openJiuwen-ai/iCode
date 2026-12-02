@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 from pathlib import Path
 
-from chrys.app.cli.display import one_line
+from chrys.app.cli.display import escaped, one_line
 from chrys.app.cli.headless import configure_logging, write_error, write_warning
 from chrys.app.cli.launch_cwd import resolve_workspace_selector
 from chrys.foundation.branding import APP_COMMAND
@@ -28,6 +29,14 @@ from chrys.service.approval.grant_store import (
 )
 from chrys.service.approval.reuse import ApprovalGrant, CommandKey, workdir_path
 from chrys.service.workspaces.registry import WorkspaceRegistryError, is_workspace_id
+
+_SESSION_ARGUMENT_SAFE = re.compile(r"[A-Za-z0-9._-]+\Z")
+"""Characters a ``--session`` argument can carry without shell quoting.
+
+``shlex.quote`` follows POSIX rules, so its output is not portable to ``cmd.exe``:
+a quoted name with a space splits into two arguments there. A hint is only
+offered when the name needs no quoting on any shell.
+"""
 
 
 def _stores(config_dir: Path, session: str | None, *, shared_only: bool) -> list[ApprovalGrantStore]:
@@ -48,18 +57,25 @@ def _stores(config_dir: Path, session: str | None, *, shared_only: bool) -> list
     return [ApprovalGrantStore(path) for path in paths]
 
 
-def _session_hint_round_trips(config_dir: Path, name: str, path: Path) -> bool:
-    """A ``--session`` hint is only safe when the CLI maps this name back to *path*."""
+def _session_hint_refusal(config_dir: Path, name: str, path: Path) -> str | None:
+    """Why ``--session`` cannot be offered for this directory name, or None when it can.
+
+    A hint is only safe when the CLI maps this name back to *path* and the name can
+    be typed verbatim: an accepted-but-wrong hint is worse than a longer repair line.
+    """
     if one_line(name) != name:
         # The hint is printed on one line, so a control character would reach the
         # shell as a different name and could select another session's store.
-        return False
+        return "the directory name cannot be written on one line"
     if session_short_id(name) != name:
-        return False
+        return "the directory name is not a session ID"
+    if _SESSION_ARGUMENT_SAFE.fullmatch(name) is None:
+        return "the directory name would need shell quoting"
     try:
-        return session_grants_path(config_dir, name) == path
+        maps_back = session_grants_path(config_dir, name) == path
     except ValueError:
-        return False
+        return "the directory name is not a session ID"
+    return None if maps_back else "the directory name does not resolve to this store"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -149,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         if failed:
             for store, reason in failed:
                 write_error(
-                    f"Approval store could not be cleared: {store.path} ({reason})",
+                    escaped(f"Approval store could not be cleared: {store.path} ({reason})"),
                     as_json=args.json,
                     code="approval_store_not_cleared",
                 )
@@ -177,59 +193,61 @@ def main(argv: list[str] | None = None) -> int:
         # One structured record per store, so a batch runner never has to parse prose.
         for store in ([shared_store] if shared_store is not None else []) + unreadable_sessions:
             write_error(
-                f"Approval store could not be read: {store.path}", as_json=True, code="approval_store_unreadable"
+                escaped(f"Approval store could not be read: {store.path}"),
+                as_json=True,
+                code="approval_store_unreadable",
             )
     elif unreadable:
         # A store that cannot be read must not look like a store that holds nothing,
         # and the suggested repair must match the store that actually failed. Paths and
-        # reasons come from the filesystem, so each line is flattened before it is
-        # written: a control character in a name must not split one diagnostic into two.
-        sys.stderr.write(one_line("Some approval stores could not be read:") + "\n")
+        # reasons come from the filesystem, so each line spells its odd characters out
+        # instead of flattening them: one diagnostic stays one line, and two different
+        # names never print the same.
+        sys.stderr.write(escaped("Some approval stores could not be read:") + "\n")
         if shared_store is not None:
-            sys.stderr.write(one_line(f"  shared store: {shared_store.path}") + "\n")
+            sys.stderr.write(escaped(f"  shared store: {shared_store.path}") + "\n")
         for store in unreadable_sessions:
-            sys.stderr.write(one_line(f"  session store: {store.path.parent.name}") + "\n")
+            sys.stderr.write(escaped(f"  session store: {store.path.parent.name}") + "\n")
         for store in unreadable_sessions:
             name = store.path.parent.name
-            problem = store.target_problem()
-            if problem is not None:
+            blocker = store.target_blocker()
+            if blocker is not None:
                 # Naming the command here would suggest a repair that cannot work.
-                sys.stderr.write(one_line(f"  reason: {problem}") + "\n")
+                problem, blocked = blocker
+                sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
                 sys.stderr.write(
-                    one_line(
-                        f"Fix or remove {shlex.quote(str(store.path))} by hand: it cannot be replaced automatically."
-                    )
-                    + "\n"
-                )
-            elif _session_hint_round_trips(config_dir, name, store.path):
-                sys.stderr.write(
-                    one_line(
-                        f"Run `{APP_COMMAND} approval clear --session {shlex.quote(name)}` "
-                        "to reset this session's approvals."
+                    escaped(
+                        f"Fix or remove {shlex.quote(escaped(str(blocked)))} by hand: "
+                        "it cannot be replaced automatically."
                     )
                     + "\n"
                 )
             else:
-                # Either the name is not a session ID, or it cannot be printed on one
-                # line: `--session` would project it to some other store, so naming
-                # the path is the only safe advice.
-                reason = (
-                    "the directory name is not a session ID"
-                    if one_line(name) == name
-                    else "the directory name cannot be written on one line"
-                )
-                sys.stderr.write(
-                    one_line(
-                        f"Repair {shlex.quote(str(store.path))} by hand: {reason}, so "
-                        "`clear --session` would pick a different store."
+                refusal = _session_hint_refusal(config_dir, name, store.path)
+                if refusal is None:
+                    sys.stderr.write(
+                        escaped(
+                            f"Run `{APP_COMMAND} approval clear --session {shlex.quote(name)}` "
+                            "to reset this session's approvals."
+                        )
+                        + "\n"
                     )
-                    + "\n"
-                )
+                else:
+                    # The name cannot be typed as a `--session` argument: either it does
+                    # not project back to this store, or it cannot survive a shell. Naming
+                    # the path is then the only repair that is certain to hit this store.
+                    sys.stderr.write(
+                        escaped(
+                            f"Repair {shlex.quote(escaped(str(store.path)))} by hand: {refusal}, so "
+                            "`clear --session` would not reach this store."
+                        )
+                        + "\n"
+                    )
         if shared_store is not None:
-            problem = shared_store.target_problem()
-            if problem is None:
+            blocker = shared_store.target_blocker()
+            if blocker is None:
                 sys.stderr.write(
-                    one_line(
+                    escaped(
                         f"Run `{APP_COMMAND} approval clear --all` to reset all workspace, workdir "
                         "and session approvals."
                     )
@@ -237,10 +255,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 # Naming `clear --all` here would suggest a repair that cannot work.
-                sys.stderr.write(one_line(f"  reason: {problem}") + "\n")
+                problem, blocked = blocker
+                sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
                 sys.stderr.write(
-                    one_line(
-                        f"Fix or remove {shlex.quote(str(shared_store.path))} by hand: "
+                    escaped(
+                        f"Fix or remove {shlex.quote(escaped(str(blocked)))} by hand: "
                         "it cannot be replaced automatically."
                     )
                     + "\n"
