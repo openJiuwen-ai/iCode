@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.platform.runtime_paths import build_shell_subprocess_env
 
 if TYPE_CHECKING:
@@ -157,6 +158,7 @@ class ApprovedShell:
     active: bool = True
     claimed: bool = False
     issued: bool = False
+    validity: ExecutionValidity = ALWAYS_VALID
 
     def _matches(self, shell: ShellInfo, source: str) -> bool:
         return (
@@ -173,6 +175,7 @@ class ApprovedShell:
         return True
 
     def require_launch(self, shell: ShellInfo, source: str) -> None:
+        self.validity.require_valid()
         if (
             not self.claimed
             or self.issued
@@ -185,7 +188,12 @@ class ApprovedShell:
 
 
 def prepare_shell(
-    shell: ShellInfo, source: str, executables: tuple[str, ...], roots: tuple[str, ...]
+    shell: ShellInfo,
+    source: str,
+    executables: tuple[str, ...],
+    roots: tuple[str, ...],
+    *,
+    validity: ExecutionValidity = ALWAYS_VALID,
 ) -> ApprovedShell | None:
     """Compute shared Shadow and Enforce eligibility without running a shell."""
     owner = asyncio.current_task()
@@ -213,6 +221,7 @@ def prepare_shell(
         shell_path=shell.path,
         shell_args=tuple(shell.args),
         snapshot=snapshot,
+        validity=validity,
     )
 
 

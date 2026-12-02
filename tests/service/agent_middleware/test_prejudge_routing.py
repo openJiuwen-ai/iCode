@@ -15,6 +15,8 @@ from pydantic import BaseModel
 
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, ApprovalReviewed, InvocationToolCallResult
+from chrys.foundation.models.approval_evidence import current_approval_evidence
+from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
@@ -24,13 +26,17 @@ from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.kernel.tools import FunctionTool
 from chrys.service.agent_middleware.control import approval as approval_module
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
+from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
+from chrys.service.agent_middleware.events.hook_dispatch import apply_before_tool_hooks
 from chrys.service.agent_middleware.events.tool_events import ToolEventMiddleware
 from chrys.service.approval import prejudge_v2
 from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.prejudge_v2 import Matcher, Policy, PreJudgeResult, Route, Rule, load_policy, route
+from chrys.service.approval.prejudge_v2.execution import isolated_shell_call
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.profiles.agents.schema import ApprovalConfig
+from chrys.service.tools.builtins.shell import ShellTools
 from tests.support.event_capture import capture_events
 from tests.support.prejudge import bound_bash_tool, require_grammars, set_fixture_search_path
 
@@ -82,6 +88,88 @@ async def test_shell_allow_and_defer_follow_existing_approval(
     finally:
         await middleware.close()
         await bus.unsubscribe(ApprovalRequest, approve)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["launched", "gate_expired", "args_changed", "launch_expired", "cancelled", "failed"]
+)
+async def test_structured_allow_respects_commit_and_launch_lifetime(tmp_path, monkeypatch, outcome):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    command = "printf fixture"
+    policy = Policy("enforce", "pilot", (Rule("printf", Route.ALLOW, Matcher("argv_exact", ("printf", "fixture"))),))
+    monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
+    await set_fixture_search_path(monkeypatch, tmp_path)
+    tool = bound_bash_tool()
+    shell = tool.bound_instance
+    assert isinstance(shell, ShellTools)
+    bus = EventBus()
+    requests = await capture_events(bus, ApprovalRequest)
+    middleware = ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default="require"), tools=[tool]), bus)
+    latch = ExecutionValidityLatch()
+    middleware.bind_pass(PassExecutionBinding(latch.validity))
+    commit = HookCommitMiddleware()
+    commit.bind_validity(latch.validity)
+    context = FunctionInvocationContext(tool, {"command": command, "reason": "fixture"})
+    assert not await apply_before_tool_hooks(
+        manager=None,
+        context=context,
+        session_id="fixture",
+        profile_name="Code",
+        tool_name=tool.name,
+        kind=KIND_SHELL,
+        call_id="fixture",
+        args=context.arguments,
+        workspace_cwd=str(tmp_path),
+    )
+
+    launch_calls = 0
+    seen_binding = None
+
+    async def issue_launch() -> None:
+        nonlocal launch_calls
+        approved = isolated_shell_call.get()
+        assert approved is not None and approved.claim(shell.shell, command)
+        if outcome == "launch_expired":
+            latch.invalidate("before shell launch")
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        if outcome == "failed":
+            raise RuntimeError("fixture failure")
+        approved.require_launch(shell.shell, command)
+        launch_calls += 1
+
+    async def commit_then_launch() -> None:
+        nonlocal seen_binding
+        seen_binding = isolated_shell_call.get()
+        assert seen_binding is not None
+        assert current_approval_evidence.get() is not None
+        if outcome == "gate_expired":
+            latch.invalidate("before hook commit")
+        if outcome == "args_changed":
+            context.arguments["reason"] = "changed after check"
+        await commit.process(context, issue_launch)
+
+    try:
+        if outcome in {"gate_expired", "launch_expired", "cancelled"}:
+            with pytest.raises(asyncio.CancelledError):
+                await middleware.process(context, commit_then_launch)
+        elif outcome == "failed":
+            with pytest.raises(RuntimeError, match="fixture failure"):
+                await middleware.process(context, commit_then_launch)
+        else:
+            await middleware.process(context, commit_then_launch)
+        assert launch_calls == (1 if outcome == "launched" else 0)
+        if outcome == "args_changed":
+            assert context.metadata[approval_module._REJECTION_SOURCE_KEY] == "hook"
+        assert [entry["status"] for entry in middleware.drain_decisions()] == (
+            ["prejudge_approved"] if outcome == "launched" else []
+        )
+        assert seen_binding is not None and not seen_binding.active
+        assert isolated_shell_call.get() is None
+        assert current_approval_evidence.get() is None
+        assert not requests
+    finally:
+        await middleware.close()
 
 
 async def test_non_shell_tool_never_invokes_prejudge(monkeypatch):
@@ -495,7 +583,15 @@ async def test_literal_dollar_argv_preserves_readonly_approval(tmp_path, monkeyp
 
     await bus.subscribe(ApprovalRequest, reject)
     middleware = ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default="require"), tools=[tool]), bus)
-    execute = AsyncMock(spec=lambda: None)
+
+    async def issue_if_bound() -> None:
+        if (approved := isolated_shell_call.get()) is not None:
+            shell = tool.bound_instance
+            assert isinstance(shell, ShellTools)
+            assert approved.claim(shell.shell, command)
+            approved.require_launch(shell.shell, command)
+
+    execute = AsyncMock(spec=lambda: None, side_effect=issue_if_bound)
     try:
         await middleware.process(FunctionInvocationContext(tool, {"command": command}), execute)
         (decision,) = middleware.drain_decisions()

@@ -516,7 +516,11 @@ class ApprovalMiddleware(FunctionMiddleware):
                             reason = "unsupported_shell_configuration"
                         else:
                             prepared_shell = prepare_shell(
-                                shell_tool.shell, cmd, observed.executables, tuple(self._workspace_roots)
+                                shell_tool.shell,
+                                cmd,
+                                observed.executables,
+                                tuple(self._workspace_roots),
+                                validity=validity,
                             )
                             if prepared_shell is None:
                                 reason = "untrusted_launch_context"
@@ -555,21 +559,24 @@ class ApprovalMiddleware(FunctionMiddleware):
 
         if prepared_shell is not None:
             validity.require_valid()
-            self._decisions.append(
-                _decision(
-                    request_id="",
-                    tool_name=tool_name,
-                    status="prejudge_approved",
-                    call_id=call_id,
-                    tool_order=tool_order,
-                )
-            )
             token = isolated_shell_call.set(prepared_shell)
             try:
                 await call_next()
             finally:
                 prepared_shell.active = False
                 isolated_shell_call.reset(token)
+                # The final hook gate can refuse the call, and a pass can expire
+                # after that gate while the Shell prepares to launch.
+                if prepared_shell.issued:
+                    self._decisions.append(
+                        _decision(
+                            request_id="",
+                            tool_name=tool_name,
+                            status="prejudge_approved",
+                            call_id=call_id,
+                            tool_order=tool_order,
+                        )
+                    )
             return
 
         # Auto-approve safe read-only shell commands (e.g. ls, cat, grep)

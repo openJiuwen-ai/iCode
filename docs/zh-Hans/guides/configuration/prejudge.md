@@ -70,6 +70,7 @@ iCode 检查原始路径及每一跳链接的文件系统身份。工作区路�
 
 - **Pre-Judge 只返回 ALLOW 或 DEFER。** 本层不产生拒绝或 BLOCK 结果；正常审批和执行检查仍可独立拒绝调用。
 - **BYPASS 完全跳过 Structured Pre-Judge，包括 shadow 日志。** `icode run` 与 `icode workflow run` 都使用 BYPASS，`prejudge.yaml` 不改变其审批行为；BYPASS 也不验证这份配置。
+- **结构化 ALLOW 要求工具调用仍然有效。** 最终 Hook 检查可以拒绝发生变化的参数。启动前取消会阻止调用执行。iCode 在签发 Shell 启动许可时记录结构化批准。
 - **用户编辑并批准后的命令不会重新鉴权。** 编辑后的命令不会再次经过 Pre-Judge 或 LLM Judge，但仍须经过 `before_tool_call` Hook 和已配置的 Shell Command Filter。
 - **Shell Command Filter 在审批之后、实际进程启动之前检查最终命令。** BYPASS 或人工批准都不能覆盖这项检查。过滤器匹配可识别的字面量命令名。
 - **审批顺序。** 必须进行的敏感数据检查优先。符合条件的结构化 ALLOW 或原有只读快捷审批可以先于已有授权复用（DAA）、AUTO 审批裁判或人工审批满足 Profile 的 `shell: require`。DEFER 后，原有审批路径仍可能批准调用。参见[配置审批](./approval.md)。

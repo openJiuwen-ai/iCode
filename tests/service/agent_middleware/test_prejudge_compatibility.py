@@ -19,8 +19,10 @@ from chrys.service.agent_middleware.control import approval as approval_module
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval import prejudge_v2
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
+from chrys.service.approval.prejudge_v2.execution import isolated_shell_call
 from chrys.service.profiles.agents.schema import ApprovalConfig
 from chrys.service.tools.builtins import shell_filter
+from chrys.service.tools.builtins.shell import ShellTools
 from tests.support.prejudge import bound_bash_tool, require_grammars, set_fixture_search_path
 
 
@@ -128,6 +130,11 @@ async def test_structured_allow_precedes_legacy_readonly(allow_policy: Path, mon
 
     async def execute() -> None:
         nonlocal executed
+        approved = isolated_shell_call.get()
+        shell = tool.bound_instance
+        assert isinstance(shell, ShellTools)
+        assert approved is not None and approved.claim(shell.shell, "configured_tool --version")
+        approved.require_launch(shell.shell, "configured_tool --version")
         executed = True
 
     try:
