@@ -212,6 +212,127 @@ def test_child_source_input_from_source(command, sensitive, dialect):
     assert shell_command_may_access_sensitive_data(command, shell_name=dialect) is (sensitive is True)
 
 
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (("source", "/dev/stdin"), None),
+        ((".", "--", "/dev/fd/0"), None),
+        (("builtin", "source", "/dev//stdin"), None),
+        (("command", ".", "/proc/1234/fd/7"), None),
+        (("source", "/proc/1234/fd/0"), None),
+        (("source", "/proc/0123//fd/2"), None),
+        (("source", "/proc/12a/fd/0"), False),
+        (("command", "-p", "builtin", "source", "--", "/dev/stdin"), None),
+        (("source", "$FIXTURE_PATH"), None),
+        (("source", "../../../../dev/stdin"), False),
+        (("printf", "%s", "source", "/dev/fd/0"), False),
+        (("bash", "/proc/1234/fd/0"), None),
+        (("source",), None),
+        (("source", "./fixture.sh"), False),
+        ((".", "./fixture.sh"), False),
+        (("nohup", "sh"), None),
+        (("setsid", "-f", "sh", "-c", "printf fixture"), None),
+        (("stdbuf", "-oL", "sh"), None),
+        (("doas", "-u", "fixture", "sh"), None),
+        (("nohup", "--", "bash", "-c", "echo $DEMO_TOKEN"), True),
+        (("setsid", "-fw", "--", "bash", "-c", "echo $DEMO_TOKEN"), True),
+        (("setsid", "--fork", "--wait", "printf", "fixture"), False),
+        (("stdbuf", "--input=0", "--output", "L", "--", "bash", "-c", "echo $DEMO_TOKEN"), True),
+        (("doas", "-nufixture", "--", "bash", "-c", "echo $DEMO_TOKEN"), True),
+        (("su", "--shell", "/bin/sh", "fixture"), None),
+        (("setsid", "--unknown", "printf", "fixture"), None),
+        (("stdbuf", "--output"), None),
+        (("doas", "-u"), None),
+        (("doas", "--help", "printf", "fixture"), None),
+        (("nohup", "--version", "printf", "fixture"), None),
+        (("su", "--version"), False),
+        (("su", "fixture"), None),
+        (("busybox", "env", "sh"), None),
+        (("busybox", "timeout", "5", "sh"), None),
+        (("busybox", "xargs", "sh"), None),
+        (("busybox", "nohup", "sh"), None),
+        (("busybox", "env"), True),
+        (("busybox", "env", "MODE=fixture"), True),
+        (("busybox", "env", "-u", "MODE", "printf", "fixture"), None),
+        ((r"C:\Tools\BuSyBoX.EXE", "TIMEOUT.EXE", "5", "bash"), None),
+        (("nohup", "printf", "fixture"), False),
+        (("setsid", "-f", "printf", "fixture"), False),
+        (("stdbuf", "-oL", "printf", "fixture"), False),
+        (("doas", "-u", "fixture", "printf", "fixture"), False),
+        (("nohup", "--help"), False),
+        (("busybox", "cat", "fixture.txt"), False),
+        (("printf", "%s", "source /dev/stdin"), False),
+    ],
+)
+def test_stream_source_carrier_argv(argv, expected):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    assert shell_argv_may_access_sensitive_data(argv, shell_name="bash") is expected
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (("source",), None),
+        ((".",), None),
+        (("NOHUP.EXE",), None),
+        (("setsid", "-w"), None),
+        (("stdbuf",), None),
+        (("doas",), None),
+        (("su",), None),
+        (("busybox", "nohup"), None),
+        (("busybox", "env"), None),
+        (("busybox", "setsid"), None),
+        (("busybox", "cat"), False),
+    ],
+)
+def test_stream_source_carrier_incomplete_argv(argv, expected):
+    assert shell_argv_may_access_sensitive_data(argv, shell_name="git_bash", complete=False) is expected
+
+
+@pytest.mark.parametrize("dialect", ["bash", "git_bash"])
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("printf fixture | source /dev/stdin", None),
+        ("printf fixture | . /dev/stdin", None),
+        ("printf fixture | source /dev/fd/0", None),
+        ("source <(printf fixture)", None),
+        ("builtin source /dev/stdin", None),
+        ("command . /proc/1234/fd/0", None),
+        ("bash /proc/1234/fd/0", None),
+        ('echo "$(source /dev/stdin)"', None),
+        ("source ./fixture.sh", False),
+        (". ./fixture.sh", False),
+        ("printf fixture | nohup sh", None),
+        ("setsid -f sh -c 'printf fixture'", None),
+        ("stdbuf -oL sh", None),
+        ("doas -u fixture sh", None),
+        ("su fixture", None),
+        ("busybox env sh", None),
+        ("busybox timeout 5 sh", None),
+        ("busybox xargs sh", None),
+        ("busybox nohup sh", None),
+        ("busybox env", True),
+        ("BuSyBoX.EXE NOHUP.EXE bash", None),
+        ("source '/proc/2/f'd/7", None),
+        ('command -p source "$FIXTURE_PATH"', None),
+        ("nohup bash -c 'echo $DEMO_TOKEN'", True),
+        ("setsid --unknown printf fixture", None),
+        ("doas -s", None),
+        ('source /dev/stdin; echo "$DEMO_TOKEN"', True),
+        ("nohup printf fixture", False),
+        ("busybox cat fixture.txt", False),
+        ("printf '%s' 'source /dev/stdin'", False),
+    ],
+)
+def test_stream_source_carrier_source(command, expected, dialect):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    assert prejudge_source_may_access_sensitive_data(command, shell_name=dialect) is expected
+    assert shell_command_may_access_sensitive_data(command, shell_name=dialect) is command.startswith(
+        "source /dev/stdin;"
+    )
+
+
 def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> None:
     """Large malformed substitution input is conservatively judged instead of rescanned quadratically."""
     command = "$(" * 5000

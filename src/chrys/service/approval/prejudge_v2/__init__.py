@@ -20,7 +20,7 @@ import yaml
 from yaml.resolver import BaseResolver
 
 from chrys.service.approval.safety_classifier import (
-    BUSYBOX_SHELL_APPLETS,
+    BUSYBOX_SOURCE_CARRIER_APPLETS,
     PREJUDGE_SHELL_NAMES,
     busybox_applet_name,
     normalize_executable_name,
@@ -148,6 +148,7 @@ _OPAQUE = PREJUDGE_SHELL_NAMES | frozenset(
         "readarray",
         "readonly",
         "set",
+        "setsid",
         "shopt",
         "source",
         "stdbuf",
@@ -279,13 +280,13 @@ def _literal_word(raw: str) -> str | None:
         if ch == '"':
             i += 1
             while i < len(raw) and raw[i] != '"':
-                if raw[i] in ("$", chr(96)):
+                if raw[i] in ("$", "`"):
                     return None
                 if raw[i] == "\\":
                     if i + 1 >= len(raw):
                         return None
                     following = raw[i + 1]
-                    if following in ("$", chr(96), '"', "\\"):
+                    if following in ("$", "`", '"', "\\"):
                         result.append(following)
                         i += 2
                         continue
@@ -308,7 +309,7 @@ def _literal_word(raw: str) -> str | None:
                 result.append(raw[i + 1])
             i += 2
             continue
-        if ch in ("$", chr(96), "*", "?", "[", "{", "}", "~", ";", "&", "|", "(", ")", "<", ">"):
+        if ch in ("$", "`", "*", "?", "[", "{", "}", "~", ";", "&", "|", "(", ")", "<", ">"):
             return None
         if ch in " \t\n#":
             return None
@@ -562,7 +563,7 @@ def _opaque(argv: tuple[str, ...]) -> bool:
     head = normalize_executable_name(argv[0])
     if head == "busybox":
         applet = busybox_applet_name(argv[1:])
-        return applet is None or applet in BUSYBOX_SHELL_APPLETS
+        return applet is None or applet in BUSYBOX_SOURCE_CARRIER_APPLETS
     return head in _OPAQUE or (
         head == "printf"
         and (

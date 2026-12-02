@@ -90,6 +90,10 @@ A recognized child shell that may read commands from standard input (including a
 
 Security checks group executable-name spellings by basename and ignore case and an `.exe` suffix. This covers case aliases and can require extra approval for distinct programs on case-sensitive filesystems. YAML rules still match the exact decoded tokens, including case and path.
 
+The `source` and `.` builtins use the same script-operand check. Standard input, process substitutions, and absolute file-descriptor paths such as `/dev/fd/0` and `/proc/1234/fd/0` retain approval when the source cannot be established. Ordinary script-file operands use the existing approval boundary. Relative paths are checked as written, without resolving them against a runtime working directory or following symlinks.
+
+Pre-Judge inspects supported command operands in `nohup`, `setsid`, `stdbuf`, and `doas`. Unrecognized options and `su` invocations whose command source cannot be identified retain approval. BusyBox carrier applets such as `env`, `timeout`, `xargs`, and `nohup` retain approval when their effective command is uncertain. Known non-carrier applets keep their ordinary behavior.
+
 ### Compatibility and limitations
 
 DEFER delegates to the existing read-only checker; it does not reimplement that checker as a second YAML engine. Its existing capabilities and limitations are retained, including shell-specific handling. This shortcut remains separate from the `shell_filter: read_only` preset, which has different semantics. The AST layer does not certify a glob as a fully resolved `argv_exact` vector, even when the legacy shortcut independently approves the command. Compatibility tests cover representative cases; they are not a proof of safety for every possible command.

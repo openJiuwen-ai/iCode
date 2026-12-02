@@ -89,6 +89,11 @@ _POSIX_COMMAND_OPERATORS = frozenset({";", "&", "&&", "|", "|&", "||", "\n"})
 POSIX_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "tcsh", "csh"})
 # Keep the expanded shell recognition exclusive to Structured Pre-Judge.
 BUSYBOX_SHELL_APPLETS = frozenset({"ash", "hush", "sh"})
+BUSYBOX_OPAQUE_CARRIER_APPLETS = frozenset({"env", "timeout", "xargs", "nohup", "setsid", "stdbuf", "su", "doas"})
+BUSYBOX_SOURCE_CARRIER_APPLETS = BUSYBOX_SHELL_APPLETS | BUSYBOX_OPAQUE_CARRIER_APPLETS
+_COMMAND_REQUIRED_WRAPPERS = frozenset({"nohup", "setsid", "stdbuf", "doas"})
+_PREJUDGE_OPAQUE_WRAPPERS = frozenset({"su"})
+_SOURCE_BUILTINS = frozenset({"source", "."})
 PREJUDGE_SHELL_NAMES = POSIX_SHELL_NAMES | BUSYBOX_SHELL_APPLETS | frozenset({"mksh", "yash", "rbash"})
 _POSIX_SHELL_LONG_OPTIONS_WITH_VALUES = frozenset({"--init-file", "--rcfile"})
 _POSIX_SHELL_SHORT_OPTIONS_WITH_VALUES = frozenset({"-O", "-o", "+O", "+o"})
@@ -156,6 +161,10 @@ _CARRIER_OPTIONS = {
     "time": ({"-p"}, set()),
     "env": ({"-i", "--ignore-environment", "-0", "--null"}, _ENV_OPTIONS_WITH_VALUES),
     "nice": (set(), {"-n", "--adjustment"}),
+    "nohup": (set(), set()),
+    "setsid": ({"-c", "--ctty", "-f", "--fork", "-w", "--wait"}, set()),
+    "stdbuf": (set(), {"-i", "--input", "-o", "--output", "-e", "--error"}),
+    "doas": ({"-n"}, {"-u"}),
     "sudo": (
         {
             "-A",
@@ -518,13 +527,16 @@ def _posix_sudo_target_index(segment: Sequence[str], index: int) -> int:
 def _carrier_target_index(segment: Sequence[str], index: int, carrier: str) -> int | None:
     """Return the command index, len(segment) for a known no-command form, or None."""
     flags, values = _CARRIER_OPTIONS[carrier]
-    index += 1
+    first_argument = index + 1
+    index = first_argument
     while index < len(segment) and segment[index].startswith("-"):
         option = segment[index]
         index += 1
         if option == "--":
             break
         if carrier not in _SHELL_BUILTIN_CARRIERS | {"time"} and option in {"--help", "--version"}:
+            if carrier in _COMMAND_REQUIRED_WRAPPERS and (index != first_argument + 1 or index != len(segment)):
+                return None
             return len(segment)
         if (carrier == "nice" and option[1:].isdecimal()) or (carrier == "env" and option == "-"):
             continue
@@ -570,6 +582,8 @@ def _carrier_target_index(segment: Sequence[str], index: int, carrier: str) -> i
         if index + 1 >= len(segment) or not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?", segment[index]):
             return None
         index += 1
+    if carrier in _COMMAND_REQUIRED_WRAPPERS and index >= len(segment):
+        return None
     # xargs has a fixed default command (echo). nice and command are inert without a command.
     return index
 
@@ -580,7 +594,13 @@ def normalize_executable_name(word: str) -> str:
 
 
 def _is_potential_carrier(head: str) -> bool:
-    return head in _CARRIER_OPTIONS or head in PREJUDGE_SHELL_NAMES or head in {"busybox", "coproc", "eval", "printenv"}
+    return (
+        head in _CARRIER_OPTIONS
+        or head in PREJUDGE_SHELL_NAMES
+        or head in _SOURCE_BUILTINS
+        or head in _PREJUDGE_OPAQUE_WRAPPERS
+        or head in {"busybox", "coproc", "eval", "printenv"}
+    )
 
 
 def _is_shell_builtin(segment: Sequence[str], index: int, name: str) -> bool:
@@ -632,7 +652,7 @@ def _posix_unwrapped_command_index(segment: Sequence[str], *, decoded_carriers: 
             if (
                 wrapper_name == "builtin"
                 and target < len(segment)
-                and segment[target] not in _SHELL_BUILTIN_CARRIERS | {"eval"}
+                and segment[target] not in _SHELL_BUILTIN_CARRIERS | _SOURCE_BUILTINS | {"eval"}
             ):
                 return len(segment)
             # The time keyword allows assignments before the command it times.
@@ -666,11 +686,24 @@ def busybox_applet_name(args: Sequence[str], *, complete: bool = True) -> str | 
     if (
         not word
         or word.startswith(("-", "+", "<", ">", "("))
-        or any(char in word for char in ("$", chr(96), "*", "?", "{", "}"))
+        or any(char in word for char in ("$", "`", "*", "?", "{", "}"))
         or ("[" in word and word not in {"[", "[["})
     ):
         return None
     return normalize_executable_name(word) or None
+
+
+def _uncertain_script_operand(operand: str) -> bool:
+    """Recognize source operands that may refer to a stream rather than a script file."""
+    path = "/" + posixpath.normpath(operand).lstrip("/") if operand.startswith("/") else operand
+    return (
+        not operand
+        or operand == "-"
+        or path == "/dev/stdin"
+        or path.startswith(_STDIN_SCRIPT_PREFIXES)
+        or re.match(r"/proc/[0-9]+/fd/", path) is not None
+        or operand.startswith(("<", ">", "$", "`", "(", "-", "+"))
+    )
 
 
 def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePayload]:
@@ -730,15 +763,7 @@ def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePay
         if stdin_mode:
             payloads.append(None)
         return payloads
-    path = "/" + posixpath.normpath(operand).lstrip("/") if operand.startswith("/") else operand
-    if (
-        stdin_mode
-        or not operand
-        or operand == "-"
-        or path == "/dev/stdin"
-        or path.startswith(_STDIN_SCRIPT_PREFIXES)
-        or operand.startswith(("<", ">", "$", chr(96), "(", "-", "+"))
-    ):
+    if stdin_mode or _uncertain_script_operand(operand):
         return [None]
     # An explicit ordinary script file is an external-program boundary.
     return []
@@ -780,9 +805,28 @@ def _posix_shell_payloads(
             continue
 
         if decoded_carriers:
+            if nested_shell in _SOURCE_BUILTINS:
+                if not _is_shell_builtin(segment, index, nested_shell):
+                    payloads.append(None)
+                    continue
+                args = segment[index + 1 :]
+                if args and args[0] == "--":
+                    args = args[1:]
+                if not args or _uncertain_script_operand(args[0]):
+                    payloads.append(None)
+                continue
+            if nested_shell in _PREJUDGE_OPAQUE_WRAPPERS:
+                args = segment[index + 1 :]
+                if len(args) != 1 or args[0] not in {"--help", "--version"}:
+                    payloads.append(None)
+                continue
             if nested_shell == "busybox":
                 applet = busybox_applet_name(segment[index + 1 :])
-                if applet is None:
+                if applet == "env" and all(_POSIX_ENV_ASSIGNMENT_RE.fullmatch(arg) for arg in segment[index + 2 :]):
+                    payloads.append(True)
+                    continue
+                if applet is None or applet in BUSYBOX_OPAQUE_CARRIER_APPLETS:
+                    # BusyBox applets have their own option grammar; do not assume GNU semantics.
                     payloads.append(None)
                     continue
                 if applet not in BUSYBOX_SHELL_APPLETS:
@@ -974,7 +1018,7 @@ def _decoded_argv_may_access_sensitive_data(
         # A certified non-shell BusyBox applet is not a shell carrier.
         if head == "busybox":
             applet = busybox_applet_name(argv[1:], complete=False)
-            return False if applet is not None and applet not in BUSYBOX_SHELL_APPLETS else None
+            return False if applet is not None and applet not in BUSYBOX_SOURCE_CARRIER_APPLETS else None
         if _is_potential_carrier(head):
             return None
         return False

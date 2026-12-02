@@ -640,6 +640,62 @@ async def test_child_source_input_preserves_approval(monkeypatch, caplog, mode, 
     await _assert_carrier_sensitivity(monkeypatch, caplog, mode, matches, command, head, detected)
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("matches", [False, True], ids=["empty", "matching"])
+@pytest.mark.parametrize(
+    ("command", "head", "detected"),
+    [
+        pytest.param("printf fixture | source /dev/stdin", "source", "unresolved", id="source-stdin"),
+        pytest.param("printf fixture | . /dev/fd/0", ".", "unresolved", id="dot-fd"),
+        pytest.param("source <(printf fixture)", "source", "unresolved", id="source-process"),
+        pytest.param("builtin source /dev/stdin", "builtin", "unresolved", id="builtin-source"),
+        pytest.param("command -p . -- /proc/1234/fd/0", "command", "unresolved", id="command-dot"),
+        pytest.param("bash /proc/1234/fd/0", "bash", "unresolved", id="numeric-fd"),
+        pytest.param('source "$FIXTURE_PATH"', "source", "unresolved", id="source-incomplete"),
+        pytest.param("nohup /bin/sh", "nohup", "unresolved", id="nohup-stdin"),
+        pytest.param("nohup bash -c 'echo $DEMO_TOKEN'", "nohup", "source", id="nohup-positive"),
+        pytest.param("setsid -fw -- bash", "setsid", "unresolved", id="setsid-combined"),
+        pytest.param("setsid --unknown printf fixture", "setsid", "unresolved", id="setsid-unknown"),
+        pytest.param("stdbuf --output=L bash -c 'echo $DEMO_TOKEN'", "stdbuf", "source", id="stdbuf-positive"),
+        pytest.param("doas -nuuser -- sh", "doas", "unresolved", id="doas-user"),
+        pytest.param("su fixture", "su", "unresolved", id="su-opaque"),
+        pytest.param("busybox env sh", "busybox", "unresolved", id="busybox-env"),
+        pytest.param("busybox timeout 5 sh", "busybox", "unresolved", id="busybox-timeout"),
+        pytest.param("BusyBox.EXE XARGS.EXE sh", "BusyBox.EXE", "unresolved", id="busybox-xargs"),
+        pytest.param("busybox nohup sh", "busybox", "unresolved", id="busybox-nohup"),
+        pytest.param('busybox nohup "$FIXTURE_COMMAND"', "busybox", "unresolved", id="busybox-incomplete"),
+        pytest.param("busybox env", "busybox", "source", id="busybox-environment"),
+        pytest.param("source ./fixture.sh", "source", "clear", id="source-file"),
+        pytest.param("builtin . ./fixture.sh", "builtin", "clear", id="builtin-dot-file"),
+        pytest.param("nohup printf fixture", "nohup", "clear", id="nohup-clear"),
+        pytest.param("setsid -fw printf fixture", "setsid", "clear", id="setsid-clear"),
+        pytest.param("stdbuf -oL printf fixture", "stdbuf", "clear", id="stdbuf-clear"),
+        pytest.param("doas -n -u fixture printf fixture", "doas", "clear", id="doas-clear"),
+    ],
+)
+async def test_stream_source_carrier_preserves_approval(monkeypatch, caplog, mode, matches, command, head, detected):
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, matches, command, head, detected)
+
+
+def test_stream_source_carrier_keeps_confirmed_sensitivity():
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    result = route('source /dev/stdin; echo "$DEMO_TOKEN"', "bash", Policy("enforce", "fixture", ()))
+    assert result.route is Route.DEFER
+    assert result.reason_code == "sensitive_target"
+    assert result.sensitive
+    assert result.unresolved_carrier
+
+
+@pytest.mark.parametrize("command", ["busybox cat fixture.txt", "printf '%s' 'source /dev/stdin'"])
+def test_stream_source_carrier_retains_ordinary_policy_match(command):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    rule = Rule("fixture", Route.ALLOW, Matcher("argv_first", (command.split()[0],)))
+    result = route(command, "bash", Policy("enforce", "fixture", (rule,)))
+    assert result.route is Route.ALLOW
+    assert not result.sensitive
+    assert not result.unresolved_carrier
+
+
 def test_child_source_input_keeps_confirmed_sensitivity():
     require_grammars("tree_sitter", "tree_sitter_bash")
     result = route('sh -s; echo "$DEMO_TOKEN"', "bash", Policy("enforce", "fixture", ()))
@@ -742,7 +798,11 @@ async def _assert_carrier_sensitivity(
     assert observed.unresolved_carrier is (mode != "off" and detected == "unresolved")
 
 
-@pytest.mark.parametrize("command", ["rm x", "printf fixture | sh"], ids=["existing", "child_source_input"])
+@pytest.mark.parametrize(
+    "command",
+    ["rm x", "printf fixture | sh", "printf fixture | source /dev/stdin"],
+    ids=["existing", "child_source_input", "stream_source_carrier"],
+)
 async def test_bypass_skips_invalid_policy_loading_and_shadow(monkeypatch, caplog, command):
     def forbidden_loader(_):
         pytest.fail("BYPASS must not load a policy it will never evaluate")
