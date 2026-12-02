@@ -925,7 +925,7 @@ def test_read_model_profile_names_the_unreadable_file(tmp_path: Path) -> None:
 
     assert str(broken) in str(info.value)
     assert "Could not read these profile files" in str(info.value)
-    assert "Model profile not found: broken" in str(info.value)
+    assert 'Model profile not found: "broken"' in str(info.value)
 
 
 def test_read_model_profile_still_lists_the_profiles_a_caller_could_pick(tmp_path: Path) -> None:
@@ -935,7 +935,7 @@ def test_read_model_profile_still_lists_the_profiles_a_caller_could_pick(tmp_pat
     with pytest.raises(AcpSessionError) as info:
         manager.read_model_profile("ghost")
 
-    assert str(info.value) == "Model profile not found: ghost. Available model profiles: Model (m1)."
+    assert str(info.value) == 'Model profile not found: "ghost". Available model profiles: Model (m1).'
 
 
 async def test_profiles_models_read_reports_a_broken_file_as_invalid_params(tmp_path: Path) -> None:

@@ -31,6 +31,18 @@ _INVALID_PARAMS = "Invalid params"
 _MAX_MESSAGE_CHARS = 500
 
 
+def one_line(text: str) -> str:
+    """*text* with every line break folded to a space, so a cut cannot swallow the rest.
+
+    ``details`` for a YAML error quotes the offending source line, so the text really
+    is multiline.  A JSON-RPC ``message`` is one line and is printed as one, so the
+    break has to go before the 500-character cut: cutting at a break would drop the
+    explanation that follows it.  ``splitlines()`` draws the same boundaries
+    :func:`summary` splits on, so a break it would have honoured cannot survive here.
+    """
+    return " ".join(text.splitlines())
+
+
 def summary(text: str) -> str:
     """The first non-blank line of *text*, cut to a length a one-line message can show; empty for blank text.
 
@@ -54,9 +66,9 @@ def _detailed(code: int, generic: str, data: dict[str, Any]) -> RequestError:
     explicit = payload.pop("message", None)
     details = payload.get("details")
     if isinstance(explicit, str):
-        text = summary(explicit)
+        text = summary(one_line(explicit))
     elif isinstance(details, str):
-        text = summary(details)
+        text = summary(one_line(details))
     else:
         text = ""
     return RequestError(code, text or generic, to_json_object(payload))

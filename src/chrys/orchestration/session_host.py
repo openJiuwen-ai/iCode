@@ -1038,9 +1038,13 @@ class ChrysSessionHost:
             if self._workspace_id is not None:
                 self._agent_registry.load_all_readonly()
             else:
-                self._agent_registry.load_all()
+                # Pass the directory the registry was built with: `load_all()` falls
+                # back to the default directory, which would hide every file of a
+                # registry that was given another one. The argument is read before
+                # the call overwrites it, so this keeps the directory it started with.
+                self._agent_registry.load_all(self._agent_registry.user_directory)
         if not self._model_registry.list_ids():
-            self._model_registry.load_all()
+            self._model_registry.load_all(self._model_registry.user_directory)
 
     def _resolve_profile(self, name: str) -> AgentProfile:
         profile = self._agent_registry.resolve_selector(name)

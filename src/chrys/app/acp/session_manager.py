@@ -82,7 +82,7 @@ from chrys.foundation.events.types import (
     WorkspaceOperation,
     WorkspaceUpdated,
 )
-from chrys.foundation.i18n import DisplayPath
+from chrys.foundation.i18n import DisplayPath, DisplaySequence
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.i18n.messages import MessageRef
 from chrys.foundation.models.session_surface import SessionSurface
@@ -108,6 +108,7 @@ from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.profiles.agents.loader import AgentProfileLoadError, is_filename_safe_profile_name
 from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_agent_profile_from_yaml
+from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
 from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
@@ -115,10 +116,12 @@ from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.agents.serializer import profile_to_dict as agent_profile_to_dict
 from chrys.service.profiles.agents.serializer import stored_profile_name as stored_agent_profile_name
 from chrys.service.profiles.diagnostics import (
+    ProfileMissFacts,
     profile_miss_facts,
     profile_miss_sentence,
     selectable_model_labels,
 )
+from chrys.service.profiles.file_scan import unreadable_notes
 from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -196,14 +199,44 @@ class AcpSessionError(RuntimeError):
         super().__init__(message)
 
 
+def _short_profile_miss(kind: str, selector: str, notes: DisplaySequence | None) -> str:
+    """The short wire form: the base clause plus every reason a file could not be read.
+
+    A JSON-RPC ``message`` is cut to 500 characters, and the selector is the one part
+    a caller can make arbitrarily long, so the available list is dropped here and the
+    unreadable files — whose names and reasons the user cannot influence — are kept.
+    A selector that is itself too long is not truncated: the reason must survive.
+    """
+    folded = " ".join(selector.split())
+    # Rendered through the model path's sentence so both kinds fold control
+    # characters out of a file name and end the sentence the same way; a POSIX name
+    # may legally carry a line break, which must not reach a one-line message.
+    facts = ProfileMissFacts(
+        selector=folded,
+        available=(),
+        unreadable=tuple(str(note) for note in notes.values) if notes is not None else (),
+    )
+    # Quoted so ``profile_miss_sentence``'s ``base.rstrip(".")`` cannot eat a period
+    # the user typed: ``"ghost."`` and ``"ghost"`` must not read as the same selector.
+    return profile_miss_sentence(facts, base=f'{kind} not found: "{folded}"', include_available=False)
+
+
 def _agent_profile_not_found(name: str, registry: AgentProfileRegistry) -> AcpSessionError:
     """Share the CLI's diagnostic: name any unreadable file beside the available list.
 
     The wire path still sends ``str(exc)`` via ``invalid_params``; carrying the
-    formatted text means an ACP client finally sees the path and parse reason.
+    formatted text means an ACP client finally sees the path and parse reason.  The
+    short form repeats only the reason, because the available list is what the
+    500-character cut would otherwise spend the whole budget on.
     """
     error = agent_profile_not_found(name, registry)
-    return AcpSessionError(error.args[0], display_message=error.display_message)
+    user_dir = registry.user_directory
+    # A second directory read, on purpose: `agent_profile_not_found` already scanned
+    # the directory, but this is the error path — one extra listing buys a short form
+    # without reshaping the shared host assembly (and the tests that pin its wording).
+    scan = read_agent_profile_dir(user_dir) if user_dir is not None else None
+    short = _short_profile_miss("Agent profile", name, unreadable_notes(scan) if scan is not None else None)
+    return AcpSessionError(error.args[0], display_message=error.display_message, short_message=short)
 
 
 def _model_profile_not_found(profile_id: str, registry: ModelProfileRegistry) -> AcpSessionError:
@@ -217,8 +250,13 @@ def _model_profile_not_found(profile_id: str, registry: ModelProfileRegistry) ->
     """
     user_dir = registry.user_directory
     scan = read_model_profile_dir(user_dir) if user_dir is not None else None
-    facts = profile_miss_facts(profile_id, selectable_model_labels(registry.list_profiles()), scan)
-    base = f"Model profile not found: {profile_id}"
+    # Browsers and Windows serializers turn a long id into a paragraph: it then carries
+    # line breaks into a message that is one line. Collapse them before the budget is
+    # spent, so the parse reason and the file names are not what the 500-character cut
+    # removes.
+    selector = " ".join(profile_id.split())
+    facts = profile_miss_facts(selector, selectable_model_labels(registry.list_profiles()), scan)
+    base = f'Model profile not found: "{selector}"'
     long = profile_miss_sentence(facts, base=base, available_label="Available model profiles")
     short = profile_miss_sentence(
         facts,
@@ -407,13 +445,14 @@ class AcpSessionManager:
 
     def load_registries(self) -> None:
         """Load profile registries once for this ACP process."""
+        # Re-read the directory each registry already owns.  ``load_all()`` with no
+        # argument falls back to the host default directory and overwrites
+        # ``user_directory``, so a directory holding only unreadable files would lose
+        # the path the diagnostic needs to name — and a registry an embedder built on
+        # another directory would lose every file it had.
         if not self._agent_registry.list_names():
-            self._agent_registry.load_all()
+            self._agent_registry.load_all(self._agent_registry.user_directory)
         if not self._model_registry.list_ids():
-            # Re-read the directory this registry already owns.  ``load_all()``
-            # with no argument would fall back to the host default directory and
-            # overwrite ``user_directory``, so a directory holding only unreadable
-            # files would lose the path the diagnostic needs to name.
             self._model_registry.load_all(self._model_registry.user_directory)
 
     def list_agent_profiles(self) -> list[dict[str, object]]:
