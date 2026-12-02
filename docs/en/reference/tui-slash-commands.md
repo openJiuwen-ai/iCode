@@ -38,6 +38,8 @@ Enter `/man` to view help for built-in slash commands:
 
 The following table lists the built-in slash commands in iCode.
 
+While the agent is running a task, most commands are shown dimmed in the `/` list and cannot be run: pressing Enter on one shows a warning instead. Only `/btw`, `/copy`, `/diff`, `/approval`, `/models`, `/agents`, `/runtime`, `/usage`, `/help` and `/man` still work.
+
 In this table:
 
 - `<arg>` denotes a required argument; `[arg]` denotes an optional argument.
@@ -51,7 +53,7 @@ In this table:
 | `/clear` | — | Delete the current session and start a new one. This cannot be undone after confirmation. See [Switch to a new session](../guides/daily-use/sessions.md#switch-to-a-new-session). | — |
 | `/exit` | `/quit` | Exit iCode and return to the terminal. | — |
 | `/resume` | — | Restore the most recent chat session; workflow sessions are skipped. See [Resume an existing session](../guides/daily-use/sessions.md#resume-an-existing-session). | — |
-| `/fork` | — | Create an independent branch of the current session. Stay in the original session, switch to the fork, or copy its full resume command to run in another tab. On macOS, Ghostty 1.4 and Terminal.app versions with targeted tab creation can open the fork in the originating window and working directory. Windows Terminal and WSL users can run the copied command in the same environment. | — |
+| `/fork` | — | Create an independent branch of the current session. Stay in the original session, switch to the fork, open the fork in a new terminal window, or copy its full resume command to run in another tab. On macOS, Ghostty 1.4 and Terminal.app versions with targeted tab creation can open the fork in the originating window and working directory. Windows Terminal and WSL users can run the copied command in the same environment. | — |
 | `/rename [title]` | — | Set or clear the session title. See [Change the session title](../guides/daily-use/sessions.md#change-the-session-title). | `title`: a custom title to apply immediately. Omit it or enter only whitespace to open the title editor. |
 | `/sessions [session_id]` | — | Browse saved sessions or open one by ID. See [Manage and resume sessions](../guides/daily-use/sessions.md). | A 12-character short ID or full UUID. Omit it to open the session browser. |
 | `/theme [theme]` | — | Switch the interface theme. See [Appearance](../guides/configuration/settings.md#appearance). | `theme`: switch directly to the specified theme. With no argument, press **Space** or **Enter** to show available themes. |
