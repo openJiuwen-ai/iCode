@@ -370,6 +370,23 @@ def _host_unix_sockets() -> list[tuple[str, str]]:
     return found
 
 
+def _present_host_sockets() -> list[str]:
+    """Real paths of the host sockets whose socket files exist now.
+
+    A listed path with no socket file there, one unlinked while its socket
+    still listens or bound in another mount namespace, cannot be connected
+    to by name. Its cover would need bwrap to create the mount point, which
+    fails in a read-only mount and keeps every sandbox from starting, and
+    leaves an empty file behind in a writable one.
+    """
+    found: set[str] = set()
+    for _inode, path in _host_unix_sockets():
+        real = os.path.realpath(path)
+        if _socket_identity(real) is not None:
+            found.add(real)
+    return sorted(found)
+
+
 def _socket_identity(path: str) -> tuple[int, int, int] | None:
     """Device, inode and change time of the socket file at ``path``, or None when there is none.
 
@@ -1858,9 +1875,7 @@ class ProcessRuntime(RuntimeAdapter):
             )
         restricted = policy.network.mode in {NetworkMode.OFFLINE, NetworkMode.GUARDED}
         if restricted:
-            config.host_sockets = sorted(
-                {os.path.realpath(path) for _inode, path in _host_unix_sockets()}
-            )
+            config.host_sockets = _present_host_sockets()
         argv, view = config.to_args_with_view()
         if restricted:
             self._socket_guards[sandbox_id] = _SocketGuard.covering(view)

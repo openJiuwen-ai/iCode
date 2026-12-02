@@ -83,20 +83,20 @@ def _mask_targets(
     binds: list[tuple[str, str]],
     hidden_dirs: list[str],
     *,
-    shown_by: set[tuple[str, str]] | None = None,
+    shown_by: set[int] | None = None,
 ) -> list[tuple[str, str]]:
     """``(location, destination of the bind showing it)`` for each place ``binds`` show one of ``hidden_dirs``.
 
     ``binds`` are in emission order and ``hidden_dirs`` are real host paths.
     A bind whose real source is a hidden directory or one of its ancestors
     shows it at the destination plus the remaining components; with
-    ``shown_by``, only the binds in it count. A later bind whose destination
-    holds that location decides what is there, so the earlier bind's
-    location is dropped.
+    ``shown_by``, only the binds at those positions of ``binds`` count. A
+    later bind whose destination holds that location decides what is there,
+    so the earlier bind's location is dropped.
     """
     found: list[tuple[str, str]] = []
     for index, (src, dst) in enumerate(binds):
-        if shown_by is not None and (src, dst) not in shown_by:
+        if shown_by is not None and index not in shown_by:
             continue
         real_src = os.path.realpath(src)
         for hidden in hidden_dirs:
@@ -320,10 +320,11 @@ class BwrapConfig:
     # enumerated bind shows one is covered the same way; a workspace or
     # policy bind of one stays visible.
     withheld_host_dirs: list[str] = field(default_factory=list)
-    # Real paths of sockets bound on the host. Read-only mounts and Landlock
-    # do not stop ``connect()``, so each place the mounts show one gets
-    # ``/dev/null`` bound over it, last of all. A bind of the socket itself
-    # is deliberate and stays.
+    # Real paths of socket files that host programs listen on. Read-only
+    # mounts and Landlock do not stop ``connect()``, so each place the mounts
+    # show one gets ``/dev/null`` bound over it, last of all. Each file must
+    # exist: bwrap cannot create a cover's mount point in a read-only mount.
+    # A bind of the socket itself is deliberate and stays.
     host_sockets: list[str] = field(default_factory=list)
     dev_path: str = "/dev"
     proc_path: str = "/proc"
@@ -645,14 +646,19 @@ class BwrapConfig:
         ]
         protective: list[tuple[str, str]] = []
         kept_ro_binds: list[tuple[str, str]] = []
+        # Parallel to ``kept_ro_binds``. A workspace bind can equal an
+        # enumerated one, so only this mark tells which bind expanded a root.
+        kept_enumerated: list[bool] = []
         for bind in ro_binds:
             if enumerated[bind] > 0:
                 enumerated[bind] -= 1
                 if _exact_destination(bind[1]) not in explicit_rw:
                     kept_ro_binds.append(bind)
+                    kept_enumerated.append(True)
             else:
                 protective.append(bind)
                 kept_ro_binds.append(bind)
+                kept_enumerated.append(False)
         ro_binds = kept_ro_binds
         explicit_rw.difference_update(_exact_destination(dst) for _src, dst in protective)
 
@@ -723,9 +729,15 @@ class BwrapConfig:
         # Shallower destinations first. A later mount hides an earlier one,
         # so a parent --bind has to precede a child --ro-bind or the read-only
         # cover never takes effect. Same depth keeps read-write before read-only.
-        ordered_binds: list[tuple[str, str, str]] = [(src, dst, "--bind") for src, dst in rw_binds]
-        ordered_binds.extend((src, dst, "--ro-bind") for src, dst in ro_binds)
-        ordered_binds.sort(key=_non_root_bind_key)
+        marked: list[tuple[tuple[str, str, str], bool]] = [
+            ((src, dst, "--bind"), False) for src, dst in rw_binds
+        ]
+        marked.extend(
+            ((src, dst, "--ro-bind"), from_root)
+            for (src, dst), from_root in zip(ro_binds, kept_enumerated, strict=True)
+        )
+        marked.sort(key=lambda entry: _non_root_bind_key(entry[0]))
+        ordered_binds = [bind for bind, _from_root in marked]
         for src, dst, flag in ordered_binds:
             args.extend([flag, src, dst])
             mounts.append(_bind_mount(src, dst))
@@ -759,12 +771,17 @@ class BwrapConfig:
             *root_rw_binds,
             *[(src, dst) for src, dst, _flag in ordered_binds],
         ]
+        first_ordered = len(root_ro_binds) + len(root_rw_binds)
         masks = _mask_targets(emitted_binds, self.hidden_host_dirs)
         masks.extend(
             _mask_targets(
                 emitted_binds,
                 self.withheld_host_dirs,
-                shown_by=set(self.enumerated_ro_binds),
+                shown_by={
+                    first_ordered + index
+                    for index, (_bind, from_root) in enumerate(marked)
+                    if from_root
+                },
             )
         )
         covers = _cover_args(masks, ordered_binds, remounted)

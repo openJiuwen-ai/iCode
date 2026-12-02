@@ -238,7 +238,8 @@ def test_the_runtime_covers_host_sockets_only_when_the_network_is_restricted(
 
     workspace, sock = _workspace(short_dir)
     monkeypatch.setattr(process_module, "JIUWENBOX_HOME", short_dir / "missing-engine-home")
-    monkeypatch.setattr(process_module, "_host_unix_sockets", lambda: [("9", sock)])
+    unlinked = os.path.join(workspace, "unlinked.sock")
+    monkeypatch.setattr(process_module, "_host_unix_sockets", lambda: [("9", sock), ("10", unlinked)])
     runtime = ProcessRuntime()
 
     def build(mode: NetworkMode) -> list[str]:
@@ -259,10 +260,36 @@ def test_the_runtime_covers_host_sockets_only_when_the_network_is_restricted(
             seccomp_fd=None,
         )
 
-    assert _socket_covers(build(NetworkMode.OFFLINE)) == [sock]
-    assert runtime._socket_guards["box"].covered == {sock: None}
-    assert _socket_covers(build(NetworkMode.HOST)) == []
-    assert "box" not in runtime._socket_guards
+    with _listen(Path(sock)), _listen(Path(unlinked)):
+        os.unlink(unlinked)
+        assert _socket_covers(build(NetworkMode.OFFLINE)) == [sock]
+        assert runtime._socket_guards["box"].covered[sock] is not None
+        assert not os.path.lexists(unlinked)
+        assert _socket_covers(build(NetworkMode.HOST)) == []
+        assert "box" not in runtime._socket_guards
+
+
+def test_only_sockets_whose_files_exist_get_covers(short_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A listed path with no socket file there would need bwrap to create the cover's mount point."""
+    from jiuwenbox.server.runtime import process as process_module
+
+    real_dir = short_dir / "real"
+    real_dir.mkdir()
+    (short_dir / "link").symlink_to(real_dir, target_is_directory=True)
+    unlinked = str(short_dir / "unlinked.sock")
+    regular = short_dir / "regular.sock"
+    regular.write_text("", encoding="utf-8")
+    table = [
+        ("1", str(short_dir / "link" / "live.sock")),
+        ("2", unlinked),
+        ("3", str(regular)),
+        ("4", str(short_dir / "other-namespace" / "x.sock")),
+        ("5", str(real_dir / "live.sock")),
+    ]
+    monkeypatch.setattr(process_module, "_host_unix_sockets", lambda: table)
+    with _listen(real_dir / "live.sock"), _listen(Path(unlinked)):
+        os.unlink(unlinked)
+        assert process_module._present_host_sockets() == [str(real_dir / "live.sock")]
 
 
 @pytest.mark.skipif(not os.path.exists("/proc/net/unix"), reason="the socket table is Linux's")
@@ -420,3 +447,44 @@ def test_under_real_bubblewrap_a_covered_host_socket_refuses_the_connection(shor
             results[label] = run.stdout.strip()
     assert results["open"] == "connected"
     assert results["covered"].startswith("refused ")
+
+
+def test_under_real_bubblewrap_an_unlinked_socket_still_listening_does_not_stop_the_sandbox(short_dir: Path) -> None:
+    """The table keeps the path of a socket whose file is gone; a cover there cannot be mounted read-only."""
+    from jiuwenbox.server.runtime import process as process_module
+    from jiuwenbox.supervisor.bwrap import BwrapConfig
+
+    shown = short_dir / "shown"
+    shown.mkdir()
+    gone = str(shown / "gone.sock")
+
+    def _argv(host_sockets: list[str]) -> list[str]:
+        config = BwrapConfig(command=["true"], unshare_ipc=False, unshare_cgroup=False, unshare_uts=False)
+        for top in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
+            if os.path.exists(top):
+                config.ro_binds.append((top, top))
+        config.ro_binds.append((str(shown), str(shown)))
+        config.host_sockets = host_sockets
+        return config.to_args()
+
+    if not os.path.exists("/proc/net/unix") or not _bwrap_runs(_argv([])):
+        pytest.skip("bubblewrap cannot start a sandbox on this host")
+    with _listen(Path(gone)):
+        os.unlink(gone)
+        assert gone in {listed for _inode, listed in process_module._host_unix_sockets()}
+        present = process_module._present_host_sockets()
+        assert gone not in present
+        runs = {}
+        for label, host_sockets in (("unfiltered", [gone]), ("present", present)):
+            runs[label] = subprocess.run(
+                _argv(host_sockets),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=ENGINE_TURN_TIMEOUT,
+                check=False,
+            )
+    assert runs["unfiltered"].returncode != 0
+    assert "Read-only file system" in runs["unfiltered"].stderr
+    assert runs["present"].returncode == 0, runs["present"].stderr
+    assert not os.path.lexists(gone)

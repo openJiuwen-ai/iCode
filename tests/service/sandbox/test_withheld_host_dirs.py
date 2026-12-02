@@ -120,6 +120,44 @@ def test_a_workspace_that_is_the_home_keeps_its_hidden_directory_covered(tmp_pat
     assert _cover(cover, chrys) == ["--tmpfs", chrys, "--remount-ro", chrys]
 
 
+def test_a_home_that_is_a_root_entry_and_the_workspace_stays_the_workspace(tmp_path: Path) -> None:
+    """HOME and the workspace are one directory under ``/`` (``/workspace``): its bind equals the enumerated one."""
+    from jiuwenbox.supervisor.bwrap import BwrapConfig
+
+    home = os.path.realpath(tmp_path / "workspace")
+    chrys = os.path.join(home, ".chrys")
+    os.makedirs(chrys)
+    config = BwrapConfig(
+        command=["true"],
+        ro_binds=[(home, home)],
+        rw_binds=[(home, home)],
+        enumerated_ro_binds=[(home, home)],
+        hidden_host_dirs=[chrys],
+        withheld_host_dirs=[home],
+    )
+    argv = config.to_args()
+    assert _tmpfs_paths(argv) == [chrys]
+    assert _has(argv, "--bind", home, home)
+    assert not _has(argv, "--ro-bind", home, home)
+
+
+def test_a_home_inside_a_workspace_that_is_a_root_entry_stays_visible(tmp_path: Path) -> None:
+    """The workspace ``/data`` holds the home ``/data/user``: the workspace bind shows it, not an enumerated one."""
+    from jiuwenbox.supervisor.bwrap import BwrapConfig
+
+    data = os.path.realpath(tmp_path / "data")
+    home = os.path.join(data, "user")
+    os.makedirs(home)
+    config = BwrapConfig(
+        command=["true"],
+        ro_binds=[(data, data)],
+        rw_binds=[(data, data)],
+        enumerated_ro_binds=[(data, data)],
+        withheld_host_dirs=[home],
+    )
+    assert _tmpfs_paths(config.to_args()) == []
+
+
 def test_a_hidden_directory_only_the_covered_entry_showed_needs_no_cover_of_its_own(tmp_path: Path) -> None:
     from jiuwenbox.supervisor.bwrap import BwrapConfig
 
@@ -211,6 +249,39 @@ def test_the_runtime_covers_a_silverblue_home_in_the_sandbox_it_builds(
     assert _has(_cover(argv, covered), "--bind", workspace, workspace)
 
 
+def test_the_runtime_keeps_a_workspace_that_is_its_home_and_a_root_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jiuwenbox.models.policy import BindMount, BindRootEntries, FilesystemPolicy, NamespacePolicy, SecurityPolicy
+    from jiuwenbox.server.runtime import process as process_module
+    from jiuwenbox.server.runtime.process import ProcessRuntime
+
+    root = Path(os.path.realpath(tmp_path)) / "root"
+    workspace = root / "workspace"
+    (workspace / "src").mkdir(parents=True)
+    monkeypatch.setattr(process_module, "_control_socket_user_home", lambda: workspace)
+    monkeypatch.setattr(process_module, "JIUWENBOX_HOME", tmp_path / "missing-engine-home")
+    policy = SecurityPolicy(
+        namespace=NamespacePolicy(user=True),
+        filesystem_policy=FilesystemPolicy(
+            bind_root_entries=[BindRootEntries(host_root=str(root), sandbox_path=str(root))],
+            bind_mounts=[BindMount(host_path=str(workspace), sandbox_path=str(workspace), mode="rw")],
+        ),
+    )
+    argv = ProcessRuntime()._build_sandbox_bwrap_args(
+        "box",
+        policy,
+        ["true"],
+        workdir=None,
+        sandbox_env=None,
+        netns_attached=False,
+        seccomp_fd=None,
+    )
+    assert _has(argv, "--bind", str(workspace), str(workspace))
+    assert str(workspace) not in _tmpfs_paths(argv)
+
+
 def _bwrap_runs(argv: list[str]) -> bool:
     if sys.platform != "linux" or shutil.which("bwrap") is None:
         return False
@@ -280,3 +351,44 @@ def test_under_real_bubblewrap_the_home_is_empty_but_the_workspace_works(tmp_pat
     assert Path(workspace, "made.txt").read_text(encoding="utf-8") == "made\n"
     assert not Path(home, "planted").exists()
     assert Path(key).read_text(encoding="utf-8") == "private\n"
+
+
+def test_under_real_bubblewrap_a_workspace_that_is_the_home_and_a_root_entry_works(tmp_path: Path) -> None:
+    from jiuwenbox.models.policy import BindRootEntries
+    from jiuwenbox.supervisor.bwrap import BwrapConfig
+
+    home = os.path.realpath(tmp_path / "workspace")
+    os.makedirs(home)
+    Path(home, "app.py").write_text("print('project')\n", encoding="utf-8")
+
+    def _argv(command: list[str]) -> list[str]:
+        config = BwrapConfig(
+            command=command,
+            unshare_net=False,
+            unshare_ipc=False,
+            unshare_cgroup=False,
+            unshare_uts=False,
+        )
+        BwrapConfig._apply_bind_root_entries(
+            config,
+            BindRootEntries(host_root="/", sandbox_path="/", exclude=["run", "tmp", "home", "root"]),
+        )
+        config.ro_binds.append((home, home))
+        config.enumerated_ro_binds.append((home, home))
+        config.rw_binds.append((home, home))
+        config.withheld_host_dirs = [home]
+        return config.to_args()
+
+    if not _bwrap_runs(_argv(["true"])):
+        pytest.skip("bubblewrap cannot start a sandbox on this host")
+    run = subprocess.run(
+        _argv(["sh", "-c", f"cd {shlex.quote(home)} && cat app.py && echo made > made.txt"]),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=ENGINE_TURN_TIMEOUT,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout == "print('project')\n"
+    assert Path(home, "made.txt").read_text(encoding="utf-8") == "made\n"
