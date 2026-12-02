@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, ApprovalReviewed, InvocationToolCallResult
-from chrys.foundation.models.approval_evidence import current_approval_evidence
+from chrys.foundation.models.approval_evidence import InheritedApprovalContext, current_approval_evidence
 from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.session_env import SessionEnvironment
@@ -458,7 +458,8 @@ async def test_decoded_target_changes_only_enforce_approval(tmp_path, monkeypatc
         assert reuse.service.remember(prepared.candidate, "EXACT_SESSION")
     judge = create_autospec(ApprovalJudge, instance=True) if path == "auto-judge" else None
     if judge is not None:
-        judge.evaluate.return_value = JudgeVerdict(approved=False, reason="fixture rejection")
+        judge.evaluate_request.return_value = JudgeVerdict(approved=False, reason="fixture rejection")
+    inherited_context = InheritedApprovalContext("workflow_anchor", workflow_anchor_text="fixture anchor")
     bus = EventBus()
     requests = []
 
@@ -477,6 +478,7 @@ async def test_decoded_target_changes_only_enforce_approval(tmp_path, monkeypatc
         bus,
         reuse=reuse,
         approval_judge=judge,
+        inherited_context=inherited_context,
         approval_mode=ApprovalMode.AUTO if judge is not None else ApprovalMode.MANUAL,
     )
     execute = AsyncMock(spec=lambda: None)
@@ -499,7 +501,11 @@ async def test_decoded_target_changes_only_enforce_approval(tmp_path, monkeypatc
             assert request.reuse_offer is None
             assert request.judging is (judge is not None)
             if judge is not None:
-                judge.evaluate.assert_awaited_once()
+                judge.evaluate_request.assert_awaited_once()
+                (review,) = judge.evaluate_request.await_args.args
+                assert review.request_id == request.request_id
+                assert review.judge_input.args == context.arguments
+                assert review.evidence.inherited_context is inherited_context
         else:
             execute.assert_awaited_once()
             assert not requests
@@ -507,7 +513,8 @@ async def test_decoded_target_changes_only_enforce_approval(tmp_path, monkeypatc
                 (decision,) = middleware.drain_decisions()
                 assert decision["status"] == ("reuse_approved" if path == "daa" else "auto_approved")
             if judge is not None:
-                judge.evaluate.assert_not_awaited()
+                judge.evaluate_request.assert_not_awaited()
+        assert current_approval_evidence.get() is None
     finally:
         await middleware.close()
         await bus.unsubscribe(ApprovalRequest, answer)
