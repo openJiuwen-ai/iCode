@@ -210,16 +210,17 @@ class ApprovalGrantStore:
         except OSError as error:
             raise SecureFileError(f"Approval store owner could not be verified: {self.path} ({error})") from error
 
-    def target_problem(self) -> str | None:
-        """Return why ``clear`` cannot replace this store's leaf, or None when it may.
+    def target_blocker(self) -> tuple[str, Path] | None:
+        """Why ``clear`` cannot replace a leaf, and the leaf that actually blocks it.
 
-        Mirrors the whole write path, not just the leaf: a repair hint is only worth
-        printing when the command it names could actually succeed.
+        The reasoning for the leaf mirror lives on :meth:`target_problem`; this method
+        additionally tells the caller *which* file to name in a repair hint, because a
+        blocker in the lock file and a blocker in the store are repaired differently.
         """
         try:
             self._verify_target_repairable()
         except (OSError, ValueError) as error:
-            return str(error) or error.__class__.__name__
+            return str(error) or error.__class__.__name__, self.path
         lock = self.lock_path
         try:
             # On Windows the lock is opened without O_NOFOLLOW, so a link to a regular
@@ -229,15 +230,32 @@ class ApprovalGrantStore:
         except FileNotFoundError:
             lock_info = None
         except OSError as error:
-            return f"Approval lock cannot be inspected: {lock} ({error})"
-        if lock_info is not None and not stat.S_ISREG(lock_info.st_mode):
-            # A directory or FIFO — and on POSIX a link — where the lock file belongs
-            # makes every clear fail at `os.open`, before a single rule is read or
-            # written. Only the leaf kind is checked: opening an existing `.lock` for
-            # read/write creates no new entry, so the parent's writability is not a
-            # precondition here.
-            return f"Approval lock is not a regular file: {lock}"
-        return replace_blocker(self.path)
+            return f"Approval lock cannot be inspected: {lock} ({error})", lock
+        if lock_info is not None:
+            if not stat.S_ISREG(lock_info.st_mode):
+                # A directory or FIFO — and on POSIX a link — where the lock file belongs
+                # makes every clear fail at `os.open`, before a single rule is read or
+                # written. Only the leaf kind is checked: opening an existing `.lock` for
+                # read/write creates no new entry, so the parent's writability is not a
+                # precondition here.
+                return f"Approval lock is not a regular file: {lock}", lock
+            if not os.access(lock, os.W_OK):
+                # The lock is opened `O_RDWR`, so an existing read-only lock fails the
+                # clear even though the store itself could be replaced. On Windows this
+                # reports the read-only attribute; NTFS rights are not observable here,
+                # which is the same lower bound `replace_blocker` accepts for the store.
+                return f"Approval lock is read-only: {lock}", lock
+        blocker = replace_blocker(self.path)
+        return None if blocker is None else (blocker, self.path)
+
+    def target_problem(self) -> str | None:
+        """Return why ``clear`` cannot replace this store's leaf, or None when it may.
+
+        Mirrors the whole write path, not just the leaf: a repair hint is only worth
+        printing when the command it names could actually succeed.
+        """
+        blocker = self.target_blocker()
+        return None if blocker is None else blocker[0]
 
     def _write_rules(self, rules: list[dict[str, Any]]) -> bool:
         return self._write_rules_or_reason(rules) is None
