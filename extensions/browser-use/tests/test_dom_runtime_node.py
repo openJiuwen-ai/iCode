@@ -317,3 +317,182 @@ console.log(JSON.stringify({
     assert "Hidden Span" not in str(res["pwdPageText"])
     assert "secret-css" not in str(res["pwdPageText"])
     assert "S3CR3T" not in str(res["pwdPageText"])
+
+
+@pytest.mark.skipif(NODE_EXE is None, reason="Node.js is not installed")
+def test_dom_runtime_query_display_contents_and_flat_tree_shadow_slot_visibility() -> None:
+    """Verify isVisibleForQuery on display:contents rows and flat-tree assignedSlot/unslotted/fallback checks."""
+    script = """
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[1], "utf8");
+const sandbox = { globalThis: {}, document: {}, window: { location: { href: "https://t.test" } } };
+sandbox.globalThis = sandbox;
+vm.runInNewContext(code, sandbox);
+const api = sandbox.__icodeBrowserV2._test;
+const styles = new Map();
+const win = {
+  getComputedStyle: (el) => styles.get(el) || { display: "block", visibility: "visible", opacity: "1", contentVisibility: "visible" },
+};
+const doc = { defaultView: win };
+
+function makeEl(tag, { style, rect = { width: 100, height: 20 }, open = false, children = [], assignedSlot = null, shadowRoot = null, assigned = null } = {}) {
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    ownerDocument: doc,
+    parentElement: null,
+    parentNode: null,
+    childNodes: [],
+    children: [],
+    open,
+    assignedSlot,
+    shadowRoot,
+    getBoundingClientRect: () => rect,
+    getAttribute: () => null,
+    querySelectorAll: () => [],
+  };
+  if (assigned !== null) el.assignedNodes = () => assigned;
+  if (style) styles.set(el, { display: "block", visibility: "visible", opacity: "1", contentVisibility: "visible", ...style });
+  for (const ch of children) {
+    ch.parentNode = el;
+    if (ch.nodeType === 1) {
+      ch.parentElement = el;
+      el.children.push(ch);
+    } else if (ch.nodeType === 3) {
+      ch.parentElement = el;
+    }
+    el.childNodes.push(ch);
+  }
+  return el;
+}
+
+const makeText = (val, extra = {}) => ({ nodeType: 3, nodeValue: val, ownerDocument: doc, parentElement: null, parentNode: null, ...extra });
+
+// 1. CSS Grid display: contents rows: visible cells, direct text, nested contents, all-hidden children, hidden/opacity-0 ancestors, visibility override.
+const visCell = makeEl("div", { rect: { width: 80, height: 20 }, children: [makeText("Alice")] });
+const gridRowVis = makeEl("div", { style: { display: "contents" }, rect: { width: 0, height: 0 }, children: [visCell] });
+
+const gridRowDirectText = makeEl("div", { style: { display: "contents" }, rect: { width: 0, height: 0 }, children: [makeText("Direct Row")] });
+const gridRowEmpty = makeEl("div", { style: { display: "contents" }, rect: { width: 0, height: 0 }, children: [makeText("   ")] });
+const hiddenCell = makeEl("div", { style: { display: "none" }, rect: { width: 0, height: 0 }, children: [makeText("Hidden")] });
+const gridRowAllHidden = makeEl("div", { style: { display: "contents" }, rect: { width: 0, height: 0 }, children: [hiddenCell] });
+
+const nestedCell = makeEl("div", { rect: { width: 50, height: 20 }, children: [makeText("Nested")] });
+const nestedInner = makeEl("div", { style: { display: "contents" }, rect: { width: 0, height: 0 }, children: [nestedCell] });
+const gridRowNested = makeEl("div", { style: { display: "contents" }, rect: { width: 0, height: 0 }, children: [nestedInner] });
+
+const op0Child = makeEl("div", { rect: { width: 50, height: 20 }, children: [makeText("Op0")] });
+const op0Contents = makeEl("div", { style: { display: "contents" }, rect: { width: 0, height: 0 }, children: [op0Child] });
+makeEl("div", { style: { opacity: "0" }, children: [op0Contents] });
+
+const visOvrChild = makeEl("div", { style: { visibility: "visible" }, rect: { width: 50, height: 20 }, children: [makeText("Ovr")] });
+const visOvrContents = makeEl("div", { style: { display: "contents", visibility: "hidden" }, rect: { width: 0, height: 0 }, children: [visOvrChild] });
+makeEl("div", { style: { visibility: "hidden" }, children: [visOvrContents] });
+
+const visHidOnlyChild = makeEl("div", { style: { visibility: "hidden" }, rect: { width: 50, height: 20 }, children: [makeText("Hid")] });
+const visHidContents = makeEl("div", { style: { display: "contents", visibility: "hidden" }, rect: { width: 0, height: 0 }, children: [makeText("DirectHid"), visHidOnlyChild] });
+makeEl("div", { style: { visibility: "hidden" }, children: [visHidContents] });
+
+// 2. Shadow DOM flat-tree slotting: hidden open slot, nested hidden slot, visible open slot, unslotted light child, overridden fallback.
+const hiddenSlot = makeEl("slot", { style: { display: "contents" }, rect: { width: 0, height: 0 } });
+const hiddenSlotWrap = makeEl("div", { style: { display: "none" }, rect: { width: 0, height: 0 }, children: [hiddenSlot] });
+const hiddenHostSr = { host: null, childNodes: [hiddenSlotWrap] };
+hiddenSlotWrap.parentNode = hiddenHostSr;
+const slottedHiddenDc = makeEl("div", {
+  style: { display: "contents" },
+  rect: { width: 0, height: 0 },
+  assignedSlot: hiddenSlot,
+  children: [makeText("Hidden Slot Direct Text")],
+});
+const hiddenHost = makeEl("div", { shadowRoot: hiddenHostSr, children: [slottedHiddenDc] });
+hiddenHostSr.host = hiddenHost;
+
+// Nested slots: outerSlot -> innerSlot -> display:none wrapper.
+const innerHiddenSlot = makeEl("slot", { style: { display: "contents" }, rect: { width: 0, height: 0 } });
+makeEl("div", { style: { display: "none" }, rect: { width: 0, height: 0 }, children: [innerHiddenSlot] });
+const outerSlot = makeEl("slot", { style: { display: "contents" }, rect: { width: 0, height: 0 }, assignedSlot: innerHiddenSlot });
+const nestedSlottedDc = makeEl("div", {
+  style: { display: "contents" },
+  rect: { width: 0, height: 0 },
+  assignedSlot: outerSlot,
+  children: [makeText("Nested Hidden Slot Text")],
+});
+makeEl("div", { shadowRoot: { childNodes: [outerSlot] }, children: [nestedSlottedDc] });
+
+// Visible open slot.
+const visSlot = makeEl("slot", { style: { display: "contents" }, rect: { width: 0, height: 0 } });
+const visSlotWrap = makeEl("div", { children: [visSlot] });
+const visHostSr = { host: null, childNodes: [visSlotWrap] };
+visSlotWrap.parentNode = visHostSr;
+const slottedVisDc = makeEl("div", {
+  style: { display: "contents" },
+  rect: { width: 0, height: 0 },
+  assignedSlot: visSlot,
+  children: [makeText("Visible Slot Direct Text")],
+});
+const visHost = makeEl("div", { shadowRoot: visHostSr, children: [slottedVisDc] });
+visHostSr.host = visHost;
+
+// Unslotted light DOM child under shadow host (assignedSlot === null).
+const unslottedDc = makeEl("div", {
+  style: { display: "contents" },
+  rect: { width: 0, height: 0 },
+  children: [makeText("Unslotted Secret")],
+});
+makeEl("div", { shadowRoot: { childNodes: [] }, children: [unslottedDc] });
+
+// Overridden <slot> fallback child (slot has assigned nodes).
+const fallbackDc = makeEl("div", {
+  style: { display: "contents" },
+  rect: { width: 0, height: 0 },
+  children: [makeText("Fallback Secret")],
+});
+makeEl("slot", { style: { display: "contents" }, rect: { width: 0, height: 0 }, assigned: [visCell], children: [fallbackDc] });
+
+console.log(JSON.stringify({
+  gridRowVis: api.isVisibleForQuery(gridRowVis),
+  gridRowVisBox: api.isVisible(gridRowVis),
+  gridRowDirectText: api.isVisibleForQuery(gridRowDirectText),
+  gridRowEmpty: api.isVisibleForQuery(gridRowEmpty),
+  gridRowAllHidden: api.isVisibleForQuery(gridRowAllHidden),
+  gridRowNested: api.isVisibleForQuery(gridRowNested),
+  op0Contents: api.isVisibleForQuery(op0Contents),
+  visOvrContents: api.isVisibleForQuery(visOvrContents),
+  visHidContents: api.isVisibleForQuery(visHidContents),
+  slottedHiddenLayout: api.isHiddenByLayout(slottedHiddenDc),
+  slottedHiddenRead: api.readSafeText(slottedHiddenDc, false, true),
+  slottedHiddenQuery: api.isVisibleForQuery(slottedHiddenDc),
+  nestedSlottedLayout: api.isHiddenByLayout(nestedSlottedDc),
+  nestedSlottedRead: api.readSafeText(nestedSlottedDc, false, true),
+  slottedVisLayout: api.isHiddenByLayout(slottedVisDc),
+  slottedVisRead: api.readSafeText(slottedVisDc, false, true),
+  slottedVisQuery: api.isVisibleForQuery(slottedVisDc),
+  unslottedLayout: api.isHiddenByLayout(unslottedDc),
+  unslottedRead: api.readSafeText(unslottedDc, false, true),
+  fallbackLayout: api.isHiddenByLayout(fallbackDc),
+  fallbackRead: api.readSafeText(fallbackDc, false, true),
+}));
+"""
+    res = _run_node(script)
+    assert res["gridRowVis"] is True
+    assert res["gridRowVisBox"] is False  # Box hit-target still requires a real box.
+    assert res["gridRowDirectText"] is True
+    assert res["gridRowEmpty"] is False
+    assert res["gridRowAllHidden"] is False
+    assert res["gridRowNested"] is True
+    assert res["op0Contents"] is False
+    assert res["visOvrContents"] is True
+    assert res["visHidContents"] is False
+    assert res["slottedHiddenLayout"] is True
+    assert res["slottedHiddenRead"] == ""
+    assert res["slottedHiddenQuery"] is False
+    assert res["nestedSlottedLayout"] is True
+    assert res["nestedSlottedRead"] == ""
+    assert res["slottedVisLayout"] is False
+    assert res["slottedVisRead"] == "Visible Slot Direct Text"
+    assert res["slottedVisQuery"] is True
+    assert res["unslottedLayout"] is True
+    assert res["unslottedRead"] == ""
+    assert res["fallbackLayout"] is True
+    assert res["fallbackRead"] == ""

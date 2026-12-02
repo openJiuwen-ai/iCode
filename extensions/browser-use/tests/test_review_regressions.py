@@ -159,6 +159,9 @@ class _RecordingHost:
             self.on_click(tab)
         return {}
 
+    async def ensure_active_focus(self, tab: Any) -> None:
+        return None
+
     async def refresh_tab_meta(self, tab: Any) -> None:
         return None
 

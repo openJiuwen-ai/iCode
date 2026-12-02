@@ -56,6 +56,8 @@ class PipelineHost(Protocol):
         self, tab: Any, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0
     ) -> dict[str, Any] | None: ...
 
+    async def ensure_active_focus(self, tab: Any) -> None: ...
+
     async def refresh_tab_meta(self, tab: Any) -> None: ...
 
     async def capture_state(self, tab: Any) -> PageState: ...
@@ -200,6 +202,9 @@ async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) 
             if host.has_open_dialog():
                 return
             px, py = _verify_target_info(step, post_info)
+            await host.ensure_active_focus(tab)
+            if host.has_open_dialog():
+                return
             await dispatch_press_and_release(host, tab, px, py)
             return
         finally:
@@ -282,6 +287,10 @@ async def execute_batch(
                 break
             target = step.ref or step.selector or (f"({step.x},{step.y})" if step.x is not None else step.value)
             try:
+                await host.ensure_active_focus(tab)
+                if host.has_open_dialog():
+                    stop_reason = "dialog_opened"
+                    break
                 await run_step(host, tab, step)
                 reports.append(StepReport(idx, step.op, "ok", target))
             except CDPConnectionClosed:

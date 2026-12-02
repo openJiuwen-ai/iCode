@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import http.server
+import json
 import re
 import threading
 import time
@@ -605,6 +606,9 @@ async def test_round3_unit_external_dialog_close_clears_stale_state_and_batch_st
                 return None
             return {}
 
+        async def ensure_active_focus(self, tab: Any) -> None:
+            return None
+
         async def refresh_tab_meta(self, tab: Any) -> None:
             return None
 
@@ -780,6 +784,297 @@ async def test_round3_real_chrome_display_contents_focus_external_close_and_batc
         # Normal tool must succeed immediately instead of deadlocking on stale dialog state.
         after_ext_close = await adapter.browser_act(ctx, [{"op": "click", "selector": "#main-counter"}])
         assert "MainCount 2" in after_ext_close and "dialog=none" in after_ext_close
+    finally:
+        adapter.reset_runtime_for_testing()
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)
+
+
+async def test_round4_unit_batch_syncs_focus_every_step_and_stops_on_focus_dialog() -> None:
+    """Round 4 #1 unit: execute_batch syncs physical focus before every step + click press-release, and stops cleanly if a dialog opens during focus sync."""
+    t1 = TabState(tab_id="t1", target_id="tgt-1", session_id="sid-1", url="https://a.test", title="Main")
+
+    class _FocusTrackingHost:
+        is_open = True
+
+        def __init__(self, *, open_dialog_on_focus_call: int = 0) -> None:
+            self.events: list[str] = []
+            self.focus_calls = 0
+            self.open_dialog_on_focus_call = open_dialog_on_focus_call
+            self.global_dialog: DialogInfo | None = None
+
+        def require_cdp(self) -> Any:
+            return None
+
+        async def ensure_active_focus(self, tab: Any) -> None:
+            self.focus_calls += 1
+            self.events.append(f"focus:{self.focus_calls}")
+            if self.open_dialog_on_focus_call and self.focus_calls == self.open_dialog_on_focus_call:
+                self.global_dialog = DialogInfo("alert", "dialog-during-focus")
+
+        async def send_dialog_interruptible(
+            self, tab: Any, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0
+        ) -> dict[str, Any] | None:
+            self.events.append(f"{method}:{(params or {}).get('type', '')}")
+            return {}
+
+        async def refresh_tab_meta(self, tab: Any) -> None:
+            return None
+
+        async def capture_state(self, tab: Any) -> PageState:
+            return PageState(url=tab.url)
+
+        def dialog_state(self, tab: Any) -> PageState:
+            return PageState(url=tab.url, dialog=self.global_dialog)
+
+        def has_open_dialog(self) -> bool:
+            return self.global_dialog is not None
+
+        async def call_runtime(self, tab: Any, fn: str, *args: Any, timeout: float = 10.0) -> Any:
+            if fn in {"bindSelector", "reinspectBound"}:
+                return {
+                    "found": True,
+                    "visible": True,
+                    "disabled": False,
+                    "occluded": False,
+                    "x": 10,
+                    "y": 10,
+                    "token": "tok",
+                }
+            return True
+
+        async def call_on_ref(self, tab: Any, ref: str, fn: str, *args: Any) -> Any:
+            return {"found": True, "visible": True, "disabled": False, "occluded": False, "x": 10, "y": 10}
+
+        async def sleep_interruptible(self, seconds: float) -> None:
+            return None
+
+        def begin_popup_tracking(self) -> None:
+            return None
+
+        def popup_opened(self) -> bool:
+            return False
+
+        async def wait_pending_attaches(self, *, timeout: float = 2.0) -> None:
+            return None
+
+        def end_popup_tracking(self) -> None:
+            return None
+
+    # Two-step batch (click, click): each click syncs focus before step start AND before press/release.
+    host = _FocusTrackingHost()
+    out = await execute_batch(
+        host,
+        t1,
+        [NormalizedStep("click", selector="#reuse"), NormalizedStep("click", selector="#counter")],
+    )
+    assert out.stop_reason == "" and len(out.steps) == 2
+    assert host.focus_calls == 4
+    assert host.events == [
+        "focus:1",
+        "Input.dispatchMouseEvent:mouseMoved",
+        "focus:2",
+        "Input.dispatchMouseEvent:mousePressed",
+        "Input.dispatchMouseEvent:mouseReleased",
+        "focus:3",
+        "Input.dispatchMouseEvent:mouseMoved",
+        "focus:4",
+        "Input.dispatchMouseEvent:mousePressed",
+        "Input.dispatchMouseEvent:mouseReleased",
+    ]
+
+    # Dialog opening during step 2's focus sync must stop cleanly with dialog_opened (never mark step 2 ok).
+    host_dlg = _FocusTrackingHost(open_dialog_on_focus_call=3)
+    out_dlg = await execute_batch(
+        host_dlg,
+        t1,
+        [NormalizedStep("click", selector="#step1"), NormalizedStep("click", selector="#step2")],
+    )
+    assert out_dlg.stop_reason == "dialog_opened"
+    assert len(out_dlg.steps) == 1 and out_dlg.total_steps == 2
+    assert out_dlg.state.dialog == DialogInfo("alert", "dialog-during-focus")
+
+
+@pytest.mark.skipif(discover_chrome() is None, reason="No local Chrome/Chromium/Edge installed")
+async def test_round4_real_chrome_named_popup_reuse_grid_display_contents_query_and_hidden_shadow_slot(
+    tmp_path: Path,
+) -> None:
+    """Round 4 #1-#3 real Chrome: named popup reuse & intra-batch focus transfer, display:contents grid query, and hidden Shadow slot direct text."""
+    main_html = """<!doctype html>
+<html><head><style>
+  .grid { display: grid; grid-template-columns: 120px 80px; }
+  .grid-row { display: contents; }
+</style></head><body>
+  <!-- #1: Named popup reuse (window.open, <a target=name>, popup.focus(), onmousemove focus steal) -->
+  <button id="open-named" onclick="window.__namedPop = window.open('/named-pop?v=1', 'namedWin')">Open Named</button>
+  <button id="reuse-open" onclick="window.__namedPop = window.open('/named-pop?v=2', 'namedWin')">Reuse Open</button>
+  <a id="reuse-link" href="/named-pop?v=3" target="namedWin">Reuse Link</a>
+  <button id="focus-pop" onclick="window.__namedPop && window.__namedPop.focus()">Focus Pop</button>
+  <button id="hover-steal"
+    onmousemove="if (!window.__stole) { window.__stole = true; window.__namedPop && window.__namedPop.focus(); }"
+    onclick="window.__cnt = (window.__cnt || 0) + 1; document.getElementById('main-counter').textContent = 'MainCount ' + window.__cnt;">Hover Steal Click</button>
+  <button id="main-counter"
+    onclick="window.__cnt = (window.__cnt || 0) + 1; this.textContent = 'MainCount ' + window.__cnt;">MainCount 0</button>
+
+  <!-- #2: CSS Grid with display: contents rows (visible + genuinely hidden variants) -->
+  <div id="records-grid" class="grid">
+    <div class="grid-row" data-id="r1"><div class="name">Alice</div><div class="score">100</div></div>
+    <div class="grid-row" data-id="r2"><div class="name">Bob</div><div class="score">200</div><span style="display:none">SECRET_CELL</span></div>
+    <div class="grid-row" data-id="r3">DirectTextRow</div>
+    <div class="grid-row" data-id="h1" style="display:none"><div class="name">HiddenDirect</div><div class="score">0</div></div>
+    <div style="display:none"><div class="grid-row" data-id="h2"><div class="name">HiddenAncestor</div><div class="score">0</div></div></div>
+    <div class="grid-row" data-id="h3"><div class="name" style="display:none">AllChildrenHidden</div></div>
+    <div style="visibility:hidden"><div class="grid-row" data-id="h4"><div class="name">VisHiddenRow</div></div></div>
+    <div style="opacity:0"><div class="grid-row" data-id="h5"><div class="name">OpacityZeroRow</div></div></div>
+    <div style="content-visibility:hidden; width:100px; height:40px;"><div class="grid-row" data-id="h6"><div class="name">CvHiddenRow</div></div></div>
+    <details><summary>GridDetails</summary><div class="grid-row" data-id="h7"><div class="name">ClosedDetailsRow</div></div></details>
+  </div>
+
+  <!-- #3: Shadow DOM slot projection (open hidden, nested hidden, closed hidden, unslotted, visible) -->
+  <input id="pwd" type="password" value="ROUND4-PWD-SECRET">
+  <div id="open-hid-host"><div id="open-hid-dc" class="slot-dc" style="display:contents">OPEN-HIDDEN-SLOT-DIRECT-TEXT<p>OPEN-HIDDEN-SLOT-P</p></div></div>
+  <div id="nested-hid-host"><div id="nested-hid-dc" class="slot-dc" style="display:contents">NESTED-HIDDEN-SLOT-DIRECT-TEXT</div></div>
+  <div id="closed-hid-host"><div id="closed-hid-dc" class="slot-dc" style="display:contents">CLOSED-HIDDEN-SLOT-DIRECT-TEXT<p>CLOSED-HIDDEN-SLOT-P</p></div></div>
+  <div id="unslotted-host"><div id="unslotted-dc" class="slot-dc" style="display:contents">UNSLOTTED-DIRECT-TEXT</div></div>
+  <div id="open-vis-host"><div id="open-vis-dc" class="slot-dc" style="display:contents">OPEN-VISIBLE-SLOT-DIRECT-TEXT<span style="display:none">OPEN-VIS-HIDDEN-SPAN</span></div></div>
+
+  <script>
+    document.getElementById("open-hid-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div style="display:none"><slot></slot></div>';
+    const nestedOuter = document.getElementById("nested-hid-host").attachShadow({ mode: "open" });
+    nestedOuter.innerHTML = '<div id="inner-slot-host"><slot></slot></div>';
+    nestedOuter.getElementById("inner-slot-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div style="display:none"><slot></slot></div>';
+    document.getElementById("closed-hid-host").attachShadow({ mode: "closed" }).innerHTML =
+      '<div style="display:none"><slot></slot></div>';
+    document.getElementById("unslotted-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div>ShadowWithoutSlot</div>';
+    document.getElementById("open-vis-host").attachShadow({ mode: "open" }).innerHTML =
+      '<div><slot></slot></div>';
+  </script>
+</body></html>"""
+
+    popup_html = "<!doctype html><html><head><title>NamedWin</title></head><body><h1>Named Popup</h1></body></html>"
+
+    def _route(req: http.server.BaseHTTPRequestHandler) -> None:
+        _send_html(req, popup_html if req.path.startswith("/named-pop") else main_html)
+
+    srv, th, port = _start_http_server(_route)
+    origin = f"http://127.0.0.1:{port}"
+    adapter.reset_runtime_for_testing()
+    runtime_mod.registry.configure(
+        config=BrowserConfig(headless=True, allowed_origins=frozenset({origin}), session_idle_seconds=0.0)
+    )
+    ctx = _ctx(tmp_path, "round4-review")
+    try:
+        await adapter.browser_goto(ctx, url=f"{origin}/")
+
+        # --- #1: Named popup open -> reuse via window.open / <a target=name> / focus() / intra-batch & hover steal ---
+        open_out = await adapter.browser_act(ctx, [{"op": "click", "selector": "#open-named"}])
+        assert "[stopped:popup_opened]" in open_out
+
+        # Return to main interaction without switching tabs.
+        c1 = await adapter.browser_act(ctx, [{"op": "click", "selector": "#main-counter"}])
+        assert "MainCount 1" in c1
+
+        # Cross-call reuse via window.open(url, name): next call clicking main must NOT time out 5s.
+        await adapter.browser_act(ctx, [{"op": "click", "selector": "#reuse-open"}])
+        t0 = time.monotonic()
+        c2 = await adapter.browser_act(ctx, [{"op": "click", "selector": "#main-counter"}])
+        assert time.monotonic() - t0 < 3.0, "Click after window.open(url, name) reuse stalled"
+        assert "MainCount 2" in c2 and "step_failed" not in c2
+
+        # Cross-call reuse via <a target="name">: next call clicking main must NOT time out 5s.
+        await adapter.browser_act(ctx, [{"op": "click", "selector": "#reuse-link"}])
+        t1 = time.monotonic()
+        c3 = await adapter.browser_act(ctx, [{"op": "click", "selector": "#main-counter"}])
+        assert time.monotonic() - t1 < 3.0, "Click after <a target=name> reuse stalled"
+        assert "MainCount 3" in c3 and "step_failed" not in c3
+
+        # Intra-batch focus transfers: window.open reuse + click, <a target=name> + click, popup.focus() + click.
+        t2 = time.monotonic()
+        batch_open = await adapter.browser_act(
+            ctx,
+            [{"op": "click", "selector": "#reuse-open"}, {"op": "click", "selector": "#main-counter"}],
+        )
+        assert time.monotonic() - t2 < 3.0 and "MainCount 4" in batch_open and "step_failed" not in batch_open
+
+        t3 = time.monotonic()
+        batch_link = await adapter.browser_act(
+            ctx,
+            [{"op": "click", "selector": "#reuse-link"}, {"op": "click", "selector": "#main-counter"}],
+        )
+        assert time.monotonic() - t3 < 3.0 and "MainCount 5" in batch_link and "step_failed" not in batch_link
+
+        t4 = time.monotonic()
+        batch_focus = await adapter.browser_act(
+            ctx,
+            [{"op": "click", "selector": "#focus-pop"}, {"op": "click", "selector": "#main-counter"}],
+        )
+        assert time.monotonic() - t4 < 3.0 and "MainCount 6" in batch_focus and "step_failed" not in batch_focus
+
+        # Hover handler stealing focus between mouseMoved and mousePressed must still land the click cleanly.
+        t5 = time.monotonic()
+        hover_steal = await adapter.browser_act(ctx, [{"op": "click", "selector": "#hover-steal"}])
+        assert time.monotonic() - t5 < 3.0 and "MainCount 7" in hover_steal and "step_failed" not in hover_steal
+
+        # --- #2: browser_query default (visible_only=True) includes visible display:contents rows and excludes hidden ones ---
+        q_vis = json.loads(
+            await adapter.browser_query(
+                ctx,
+                selector=".grid-row",
+                fields={"id": "@data-id", "name": ".name", "score": ".score"},
+            )
+        )
+        assert q_vis["total_matched"] == 3, q_vis
+        assert [row["id"] for row in q_vis["items"]] == ["r1", "r2", "r3"]
+        assert q_vis["items"][0]["name"] == "Alice" and q_vis["items"][0]["score"] == "100"
+        assert q_vis["items"][1]["name"] == "Bob" and q_vis["items"][1]["score"] == "200"
+
+        # Default text mode (no fields) on visible display:contents rows excludes hidden cells inside row.
+        q_vis_text = json.loads(await adapter.browser_query(ctx, selector=".grid-row"))
+        assert q_vis_text["total_matched"] == 3, q_vis_text
+        assert "Alice" in q_vis_text["items"][0]["text"]
+        assert "Bob" in q_vis_text["items"][1]["text"] and "SECRET_CELL" not in q_vis_text["items"][1]["text"]
+        assert q_vis_text["items"][2]["text"] == "DirectTextRow"
+
+        # Disabling visible_only still surfaces all 10 rows (3 visible + 7 hidden).
+        q_all = json.loads(
+            await adapter.browser_query(ctx, selector=".grid-row", fields={"id": "@data-id"}, visible_only=False)
+        )
+        assert q_all["total_matched"] == 10, q_all
+
+        # --- #3: Hidden Shadow slot direct text is never leaked by browser_read or browser_query ---
+        for hid_sel, forbidden in (
+            ("#open-hid-dc", "OPEN-HIDDEN-SLOT-DIRECT-TEXT"),
+            ("#nested-hid-dc", "NESTED-HIDDEN-SLOT-DIRECT-TEXT"),
+            ("#closed-hid-dc", "CLOSED-HIDDEN-SLOT-DIRECT-TEXT"),
+            ("#unslotted-dc", "UNSLOTTED-DIRECT-TEXT"),
+        ):
+            scoped = await adapter.browser_read(ctx, mode="text", selector=hid_sel)
+            assert forbidden not in scoped, f"Leaked {forbidden!r} on direct read of {hid_sel}:\n{scoped}"
+
+        full_read = await adapter.browser_read(ctx, mode="text")
+        assert "OPEN-VISIBLE-SLOT-DIRECT-TEXT" in full_read
+        for forbidden in (
+            "OPEN-HIDDEN-SLOT-DIRECT-TEXT",
+            "OPEN-HIDDEN-SLOT-P",
+            "NESTED-HIDDEN-SLOT-DIRECT-TEXT",
+            "CLOSED-HIDDEN-SLOT-DIRECT-TEXT",
+            "CLOSED-HIDDEN-SLOT-P",
+            "UNSLOTTED-DIRECT-TEXT",
+            "OPEN-VIS-HIDDEN-SPAN",
+            "ROUND4-PWD-SECRET",
+        ):
+            assert forbidden not in full_read, f"Leaked {forbidden!r} into full browser_read:\n{full_read}"
+
+        vis_slot_read = await adapter.browser_read(ctx, mode="text", selector="#open-vis-dc")
+        assert "OPEN-VISIBLE-SLOT-DIRECT-TEXT" in vis_slot_read
+        assert "OPEN-VIS-HIDDEN-SPAN" not in vis_slot_read
+
+        q_slots = json.loads(await adapter.browser_query(ctx, selector=".slot-dc", fields={"id": "@id"}))
+        assert [row["id"] for row in q_slots["items"]] == ["open-vis-dc"], q_slots
     finally:
         adapter.reset_runtime_for_testing()
         srv.shutdown()

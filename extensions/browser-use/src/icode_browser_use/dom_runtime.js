@@ -8,22 +8,121 @@
     return win && typeof win.getComputedStyle === "function" ? win.getComputedStyle(el) : null;
   }
 
+  const UNSLOTTED = Symbol("unslotted");
+
+  function isDisplayContents(el) {
+    const style = computedStyleOf(el);
+    return Boolean(style && style.display === "contents");
+  }
+
+  function isSummaryOfClosedDetails(cur, details) {
+    if ((cur.tagName || "").toLowerCase() !== "summary") return false;
+    if (!details.children) return true;
+    for (const c of details.children) {
+      if ((c.tagName || "").toLowerCase() === "summary") return c === cur;
+    }
+    return true;
+  }
+
+  function flatParentOf(node) {
+    if (!node) return null;
+    if (node.assignedSlot) return node.assignedSlot;
+    const p = node.parentElement;
+    if (p) {
+      if (p.shadowRoot) return UNSLOTTED;
+      if ((p.tagName || "").toLowerCase() === "slot" && typeof p.assignedNodes === "function" && p.assignedNodes({ flatten: true }).length > 0) return UNSLOTTED;
+      return p;
+    }
+    return (node.parentNode && node.parentNode.host) || null;
+  }
+
+  function flatChildrenOf(el) {
+    if ((el.tagName || "").toLowerCase() === "slot" && typeof el.assignedNodes === "function") {
+      const assigned = el.assignedNodes({ flatten: true });
+      if (assigned.length > 0) return assigned;
+    }
+    return (el.shadowRoot && el.shadowRoot.childNodes) || el.childNodes || [];
+  }
+
+  function hasRenderedRangeRect(node) {
+    const doc = node && node.ownerDocument;
+    if (!doc || typeof doc.createRange !== "function") return null;
+    try {
+      const range = doc.createRange();
+      range.selectNodeContents(node);
+      for (const r of range.getClientRects()) { if (r.width > 0 || r.height > 0) return true; }
+      return false;
+    } catch (_e) { return null; }
+  }
+
+  function isHiddenInFlatTree(el, checkOpacity) {
+    for (let cur = el, hops = 0; cur && hops < 64; hops += 1) {
+      const p = flatParentOf(cur);
+      if (p === UNSLOTTED) return true;
+      if (!p) return false;
+      if ((p.tagName || "").toLowerCase() === "details" && !p.open && !isSummaryOfClosedDetails(cur, p)) return true;
+      const ps = computedStyleOf(p);
+      if (ps && (ps.display === "" || ps.display === "none" || ps.contentVisibility === "hidden" || (checkOpacity && ps.opacity === "0"))) return true;
+      if ((!ps || ps.display !== "contents") && typeof p.checkVisibility === "function") {
+        try { return !p.checkVisibility(checkOpacity ? { opacityProperty: true } : undefined); } catch (_e) { /* continue walk */ }
+      }
+      cur = p;
+    }
+    return false;
+  }
+
+  function isHiddenByLayout(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const style = computedStyleOf(el);
+    if (style && (style.display === "" || style.display === "none" || style.contentVisibility === "hidden")) return true;
+    if (style && style.display === "contents") return isHiddenInFlatTree(el, false);
+    if (typeof el.checkVisibility === "function") {
+      try { if (!el.checkVisibility()) return true; } catch (_e) { /* ignore */ }
+    }
+    return false;
+  }
+
+  function isTextNodeHidden(node) {
+    const parent = node.parentElement || node.parentNode;
+    const pStyle = parent && parent.nodeType === 1 ? computedStyleOf(parent) : null;
+    if (pStyle && (pStyle.display === "" || pStyle.display === "none" || pStyle.visibility === "hidden" || pStyle.visibility === "collapse")) return true;
+    const fp = flatParentOf(node);
+    if (fp === UNSLOTTED) return true;
+    if (fp && fp !== parent && isHiddenByLayout(fp)) return true;
+    return Boolean(String(node.nodeValue || "").trim()) && hasRenderedRangeRect(node) === false;
+  }
+
   function isVisible(el) {
     if (!el || el.nodeType !== 1) return false;
     const style = computedStyleOf(el);
-    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    if (!style || style.display === "" || style.display === "none" || style.display === "contents" || style.contentVisibility === "hidden" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0") return false;
+    if (typeof el.checkVisibility === "function") {
+      try { if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false; } catch (_e) { /* ignore */ }
+    } else if (isHiddenInFlatTree(el, true)) {
+      return false;
+    }
     const rect = el.getBoundingClientRect();
     return rect.width > 0 || rect.height > 0;
   }
 
+  function _isVisibleForQuery(el, depth) {
+    if (!el || el.nodeType !== 1) return false;
+    if (!isDisplayContents(el)) return isVisible(el);
+    const style = computedStyleOf(el);
+    if (depth >= 16 || !style || style.opacity === "0" || style.contentVisibility === "hidden" || isHiddenInFlatTree(el, true)) return false;
+    for (const child of flatChildrenOf(el)) {
+      if (child.nodeType === 1 && _isVisibleForQuery(child, depth + 1)) return true;
+      if (child.nodeType === 3 && String(child.nodeValue || "").trim() && !isTextNodeHidden(child)) return true;
+    }
+    return false;
+  }
+
+  function isVisibleForQuery(el) { return _isVisibleForQuery(el, 0); }
+
   function isEffectivelyDisabled(el) {
     if (!el || el.nodeType !== 1) return false;
     if (Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true") return true;
-    try {
-      if (typeof el.matches === "function" && el.matches(":disabled")) return true;
-    } catch (_e) {
-      // Ignore selector edge cases on exotic nodes.
-    }
+    try { if (typeof el.matches === "function" && el.matches(":disabled")) return true; } catch (_e) { /* ignore */ }
     return false;
   }
 
@@ -37,10 +136,7 @@
     if (!el || el.nodeType !== 1) return false;
     const tag = (el.tagName || "").toLowerCase();
     if (tag === "input" && (el.type || "").toLowerCase() === "password") return true;
-    if (tag === "input" || tag === "select" || tag === "textarea") {
-      return isSensitiveAutocomplete(el.getAttribute("autocomplete"));
-    }
-    return false;
+    return (tag === "input" || tag === "select" || tag === "textarea") && isSensitiveAutocomplete(el.getAttribute("autocomplete"));
   }
 
   function collectRoots(startRoot) {
@@ -84,24 +180,20 @@
 
   function queryAllDeep(selector, rootEl) { return queryAllDeepTracked(selector, rootEl).nodes; }
 
-  function findFirst(selector) {
+  function findFirst(selector, predicate = isVisible) {
     const all = queryAllDeep(selector, document);
-    return all.find(isVisible) || (all.length > 0 ? all[0] : null);
+    return all.find(predicate) || (all.length > 0 ? all[0] : null);
   }
 
   function describeElement(el) {
     if (!el || el.nodeType !== 1) return "another element";
     const tag = (el.tagName || "element").toLowerCase();
     const id = el.id ? "#" + String(el.id).slice(0, 32) : "";
-    const cls =
-      !id && typeof el.className === "string" && el.className.trim()
-        ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".").slice(0, 32)
-        : "";
+    const cls = !id && typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".").slice(0, 32) : "";
     const role = el.getAttribute("role");
     const rolePart = role ? "[role=" + String(role).slice(0, 24) + "]" : "";
     const label = String(el.getAttribute("aria-label") || el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 32);
-    const labelPart = label ? ' "' + label.replace(/"/g, "'") + '"' : "";
-    return tag + id + cls + rolePart + labelPart;
+    return tag + id + cls + rolePart + (label ? ' "' + label.replace(/"/g, "'") + '"' : "");
   }
 
   function isSameOrLabelFor(hit, target) {
@@ -130,33 +222,19 @@
 
   function checkOcclusion(el) {
     let cur = el;
-    let rect = cur.getBoundingClientRect();
-    let x = rect.left + rect.width / 2;
-    let y = rect.top + rect.height / 2;
-    let hops = 0;
-    while (cur && hops < 16) {
-      hops += 1;
+    const rect = cur.getBoundingClientRect();
+    let x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    for (let hops = 0; cur && hops < 16; hops += 1) {
       const root = typeof cur.getRootNode === "function" ? cur.getRootNode() : cur.ownerDocument;
       if (root && typeof root.elementsFromPoint === "function") {
         const hits = root.elementsFromPoint(x, y);
-        if (hits && hits.length > 0) {
-          const top = hits[0];
-          if (!isSameOrLabelFor(top, cur)) {
-            return { occluded: true, occludedBy: describeElement(top) };
-          }
-        }
+        if (hits && hits.length > 0 && !isSameOrLabelFor(hits[0], cur)) return { occluded: true, occludedBy: describeElement(hits[0]) };
       }
-      if (root && root.host) {
-        cur = root.host;
-        continue;
-      }
+      if (root && root.host) { cur = root.host; continue; }
       const win = cur.ownerDocument && cur.ownerDocument.defaultView;
       if (win && win !== window && win.frameElement) {
         const frameRect = win.frameElement.getBoundingClientRect();
-        x += frameRect.left;
-        y += frameRect.top;
-        cur = win.frameElement;
-        continue;
+        x += frameRect.left; y += frameRect.top; cur = win.frameElement; continue;
       }
       break;
     }
@@ -178,16 +256,10 @@
   }
 
   function scrollCentered(el) {
-    try {
-      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    } catch (_e) {
-      el.scrollIntoView();
-    }
+    try { el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch (_e) { el.scrollIntoView(); }
   }
 
-  function fail(error, message) {
-    return { ok: false, error, message };
-  }
+  function fail(error, message) { return { ok: false, error, message }; }
 
   function inspectElement(el) {
     if (!el || !el.isConnected) return { found: false };
@@ -196,39 +268,18 @@
     const visible = isVisible(el);
     const disabled = isEffectivelyDisabled(el);
     const tag = (el.tagName || "").toLowerCase();
-    const editable =
-      !disabled &&
-      !el.readOnly &&
-      (tag === "textarea" ||
-        tag === "select" ||
-        el.isContentEditable ||
-        (tag === "input" && !["hidden", "button", "submit", "reset", "checkbox", "radio"].includes((el.type || "").toLowerCase())));
+    const editable = !disabled && !el.readOnly && (tag === "textarea" || tag === "select" || el.isContentEditable || (tag === "input" && !["hidden", "button", "submit", "reset", "checkbox", "radio"].includes((el.type || "").toLowerCase())));
     const occ = visible ? checkOcclusion(el) : { occluded: false, occludedBy: "" };
     return {
-      found: true,
-      visible,
-      disabled,
-      editable,
-      occluded: occ.occluded,
-      occludedBy: occ.occludedBy,
-      tag,
-      x: pt.x,
-      y: pt.y,
-      docX: pt.x + (window.scrollX || 0),
-      docY: pt.y + (window.scrollY || 0),
-      width: pt.width,
-      height: pt.height,
+      found: true, visible, disabled, editable, occluded: occ.occluded, occludedBy: occ.occludedBy, tag,
+      x: pt.x, y: pt.y, docX: pt.x + (window.scrollX || 0), docY: pt.y + (window.scrollY || 0), width: pt.width, height: pt.height,
     };
   }
 
   const boundTargets = new Map();
   let nextTargetToken = 1;
 
-  function inspectSelector(selector) {
-    const el = findFirst(selector);
-    if (!el) return { found: false };
-    return inspectElement(el);
-  }
+  function inspectSelector(selector) { const el = findFirst(selector); return el ? inspectElement(el) : { found: false }; }
 
   function bindSelector(selector) {
     const el = findFirst(selector);
@@ -243,53 +294,38 @@
 
   function reinspectBound(token) {
     const el = boundTargets.get(String(token || ""));
-    if (!el || !el.isConnected) return { found: false };
-    return inspectElement(el);
+    return el && el.isConnected ? inspectElement(el) : { found: false };
   }
 
-  function releaseBound(token) {
-    boundTargets.delete(String(token || ""));
-    return true;
-  }
+  function releaseBound(token) { boundTargets.delete(String(token || "")); return true; }
 
   function setFormValue(el, tag, val) {
     const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
-    if (desc && typeof desc.set === "function") {
-      desc.set.call(el, val);
-    } else {
-      el.value = val;
-    }
+    if (desc && typeof desc.set === "function") desc.set.call(el, val); else el.value = val;
   }
 
   function valuesMatchInput(inputType, expected, actual) {
     if (inputType === "range" || inputType === "number") {
       const trimmed = expected.trim();
       if (trimmed === "") return actual === "";
-      const expNum = Number(trimmed);
-      const actNum = Number(actual);
+      const expNum = Number(trimmed), actNum = Number(actual);
       return actual !== "" && Number.isFinite(expNum) && Number.isFinite(actNum) && expNum === actNum;
     }
-    if (inputType === "color") {
-      return actual.toLowerCase() === expected.trim().toLowerCase();
-    }
+    if (inputType === "color") return actual.toLowerCase() === expected.trim().toLowerCase();
     return actual === expected.replace(/\r\n/g, "\n");
   }
 
   function fillElement(el, value, clear) {
     if (!el || !el.isConnected) return fail("not_found", "Element is no longer connected.");
     if (isEffectivelyDisabled(el)) return fail("bad_request", "Target element is disabled.");
-    if (Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true") {
-      return fail("bad_request", "Target element is read-only.");
-    }
+    if (Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true") return fail("bad_request", "Target element is read-only.");
     scrollCentered(el);
     if (!isVisible(el)) return fail("not_visible", "Target element is not visible.");
     const tag = (el.tagName || "").toLowerCase();
     if (el.isContentEditable) {
       el.focus();
-      const prev = String(el.textContent || "");
-      const next = clear ? String(value) : prev + String(value);
-      el.textContent = next;
+      el.textContent = clear ? String(value) : String(el.textContent || "") + String(value);
       el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: String(value) }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return { ok: true };
@@ -300,16 +336,12 @@
         return fail("bad_request", "Target <input type=" + inputType + "> does not support fill.");
       }
       el.focus();
-      const prev = String(el.value || "");
-      const next = clear ? String(value) : prev + String(value);
+      const prev = String(el.value || ""), next = clear ? String(value) : prev + String(value);
       setFormValue(el, tag, next);
       const actual = String(el.value || "");
       if (!valuesMatchInput(inputType, next, actual)) {
         setFormValue(el, tag, prev);
-        return fail(
-          "bad_request",
-          "Control rejected or clamped value " + JSON.stringify(next) + " (got " + JSON.stringify(actual) + ").",
-        );
+        return fail("bad_request", "Control rejected or clamped value " + JSON.stringify(next) + " (got " + JSON.stringify(actual) + ").");
       }
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -336,10 +368,7 @@
       options.find((o) => (o.textContent || "").trim() === want) ||
       options.find((o) => (o.textContent || "").trim().toLowerCase() === want.toLowerCase());
     if (!match) return fail("not_found", "No <option> matches " + JSON.stringify(want));
-    if (
-      Boolean(match.disabled) ||
-      Boolean(match.parentElement && (match.parentElement.tagName || "").toLowerCase() === "optgroup" && match.parentElement.disabled)
-    ) {
+    if (Boolean(match.disabled) || Boolean(match.parentElement && (match.parentElement.tagName || "").toLowerCase() === "optgroup" && match.parentElement.disabled)) {
       return fail("bad_request", "Matched <option> is disabled.");
     }
     const prev = el.value;
@@ -366,10 +395,7 @@
   }
 
   function scrollTarget(selector, direction) {
-    if (selector) {
-      const el = findFirst(selector);
-      return el ? scrollElement(el) : fail("not_found", "No element matches selector: " + selector);
-    }
+    if (selector) { const el = findFirst(selector); return el ? scrollElement(el) : fail("not_found", "No element matches selector: " + selector); }
     const dx = direction === "left" ? -Math.round(window.innerWidth * 0.75) : direction === "right" ? Math.round(window.innerWidth * 0.75) : 0;
     const dy = direction === "up" ? -Math.round(window.innerHeight * 0.75) : direction === "down" ? Math.round(window.innerHeight * 0.75) : 0;
     window.scrollBy(dx, dy);
@@ -386,18 +412,14 @@
   }
 
   function readText(selector, offset, maxChars) {
-    let target = document.body || document.documentElement;
-    if (selector) {
-      target = findFirst(selector);
-      if (!target) return fail("not_found", "No element matches selector: " + selector);
-    }
-    return readTextOn(target, offset, maxChars);
+    const target = selector ? findFirst(selector, isVisibleForQuery) : (document.body || document.documentElement);
+    return target ? readTextOn(target, offset, maxChars) : fail("not_found", "No element matches selector: " + selector);
   }
 
   function checkWaitOn(el, until, value) {
-    if (until === "gone") return !el || !el.isConnected || !isVisible(el);
+    if (until === "gone") return !el || !el.isConnected || !isVisibleForQuery(el);
     if (!el || !el.isConnected) return false;
-    if (until === "visible") return isVisible(el);
+    if (until === "visible") return isVisibleForQuery(el);
     if (until === "editable") return isVisible(el) && Boolean(inspectElement(el).editable);
     if (until === "text") return String((el.innerText || el.textContent) || "").includes(String(value || ""));
     if (until === "stable") return document.readyState === "interactive" || document.readyState === "complete";
@@ -407,7 +429,7 @@
   function checkWait(until, selector, value) {
     if (until === "url") return window.location.href.includes(String(value || ""));
     if (until === "stable") return document.readyState === "interactive" || document.readyState === "complete";
-    if (selector) return checkWaitOn(findFirst(selector), until, value);
+    if (selector) return checkWaitOn(findFirst(selector, until === "editable" ? isVisible : isVisibleForQuery), until, value);
     if (until === "text") return checkWaitOn(document.body, "text", value);
     if (until === "gone") return !checkWaitOn(document.body, "text", value);
     return false;
@@ -436,28 +458,6 @@
     return ("value" in node && node.value) || node.textContent || lbl ? "[REDACTED]" : "";
   }
 
-  function isDisplayContents(el) {
-    const style = computedStyleOf(el);
-    return Boolean(style && style.display === "contents");
-  }
-
-  function isHiddenByLayout(el) {
-    const style = computedStyleOf(el);
-    if (style && (style.display === "none" || style.contentVisibility === "hidden")) return true;
-    if (style && style.display === "contents") {
-      // display: contents has no box (checkVisibility() is always false); hidden only via an ancestor.
-      for (let cur = el, p = el.parentElement || (el.parentNode && el.parentNode.host) || null; p; cur = p, p = p.parentElement || (p.parentNode && p.parentNode.host) || null) {
-        if ((p.tagName || "").toLowerCase() === "details" && !p.open && (cur.tagName || "").toLowerCase() !== "summary") return true;
-        if (!isDisplayContents(p)) return isHiddenByLayout(p);
-      }
-      return false;
-    }
-    if (typeof el.checkVisibility === "function") {
-      try { if (!el.checkVisibility({ contentVisibilityAuto: true })) return true; } catch (_e) { /* ignore */ }
-    }
-    return false;
-  }
-
   function visibleText(node) {
     if (isHiddenByLayout(node)) return "";
     if ((node.tagName || "").toLowerCase() === "textarea") return String(node.value || "");
@@ -472,9 +472,7 @@
     if (!node) return "";
     if (node.nodeType === 3) {
       if (exact) return String(node.nodeValue || "");
-      const parent = node.parentElement || node.parentNode;
-      const pStyle = parent && parent.nodeType === 1 ? computedStyleOf(parent) : null;
-      return pStyle && (pStyle.display === "none" || pStyle.visibility === "hidden") ? "" : String(node.nodeValue || "");
+      return isTextNodeHidden(node) ? "" : String(node.nodeValue || "");
     }
     if (node.nodeType !== 1) return "";
     const tag = (node.tagName || "").toLowerCase();
@@ -543,32 +541,23 @@
     }
     const tracked = queryAllDeepTracked(selector, rootEl);
     let matched = tracked.nodes;
-    if (visibleOnly) matched = matched.filter(isVisible);
+    if (visibleOnly) matched = matched.filter(isVisibleForQuery);
     const total = matched.length;
     const scanCap = 2000;
     const scanCapped = total > scanCap || tracked.rootsCapped;
     const slice = matched.slice(offset, offset + limit);
     const items = slice.map((el, idx) => {
       const row = { index: offset + idx };
-      if (!fields || fields.length === 0) {
-        row.text = readSafeText(el, false);
-        return row;
-      }
-      for (const spec of fields) {
-        row[spec.key] = extractField(el, spec);
-      }
+      if (!fields || fields.length === 0) { row.text = readSafeText(el, false); return row; }
+      for (const spec of fields) row[spec.key] = extractField(el, spec);
       return row;
     });
     return { ok: true, url: window.location.href, totalMatched: total, items, scanCapped };
   }
 
   function queryDom(selector, fields, rootSelector, visibleOnly, offset, limit) {
-    let rootEl = document;
-    if (rootSelector) {
-      rootEl = findFirst(rootSelector);
-      if (!rootEl) return { ok: false, error: "not_found", message: "No root matches selector: " + rootSelector };
-    }
-    return queryDomOn(rootEl, selector, fields, visibleOnly, offset, limit);
+    const rootEl = rootSelector ? findFirst(rootSelector, isVisibleForQuery) : document;
+    return rootEl ? queryDomOn(rootEl, selector, fields, visibleOnly, offset, limit) : { ok: false, error: "not_found", message: "No root matches selector: " + rootSelector };
   }
 
   function navReadiness() {
@@ -588,8 +577,8 @@
     fillElement, fillSelector, selectElement, selectSelector, scrollElement, scrollTarget,
     readTextOn, readText, checkWaitOn, checkWait, queryDomOn, queryDom, navReadiness, pageMeta,
     _test: {
-      isSameOrLabelFor, isSensitiveAutocomplete, isSensitiveInput,
-      isInsideSensitiveControl, isHiddenByLayout, readSafeText, valuesMatchInput, extractField,
+      isSameOrLabelFor, isSensitiveAutocomplete, isSensitiveInput, isVisible, isVisibleForQuery,
+      isInsideSensitiveControl, isHiddenByLayout, isTextNodeHidden, readSafeText, valuesMatchInput, extractField,
     },
   };
 })();

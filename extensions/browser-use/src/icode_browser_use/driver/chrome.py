@@ -65,7 +65,6 @@ class ChromeDriver:
         self._tab_order: list[str] = []
         self._next_tab_num = 1
         self._active_tab_id = ""
-        self._focused_target_id = ""
         self._last_state: PageState | None = None
         self._closing = False
         self._closed = False
@@ -282,7 +281,6 @@ class ChromeDriver:
             self._tabs[tab_id] = tab
             self._session_to_tab[session_id] = tab
             self._tab_order.append(tab_id)
-            self._focused_target_id = target_id
             if not self._active_tab_id:
                 self._active_tab_id = tab_id
 
@@ -310,8 +308,6 @@ class ChromeDriver:
         was_active = self._active_tab_id == tab.tab_id
         if was_active:
             self._active_tab_id = self._tab_order[-1] if self._tab_order else ""
-        if self._focused_target_id == tab.target_id:
-            self._focused_target_id = ""
         self._sync_dialog_event()
         dlg = self._current_dialog()
         active = self._tabs.get(self._active_tab_id)
@@ -363,7 +359,6 @@ class ChromeDriver:
             tab.dialog = DialogInfo(kind=str(params.get("type") or "alert"), message=str(params.get("message") or ""))
             tab.dialog_event.set()
             self._any_dialog_event.set()
-            self._focused_target_id = tab.target_id
 
     async def _on_dialog_closed(self, _params: dict[str, Any], session_id: str | None) -> None:
         if session_id and (tab := self._session_to_tab.get(session_id)) is not None:
@@ -505,13 +500,16 @@ class ChromeDriver:
 
     def _set_active_tab(self, tab_id: str) -> None:
         self._active_tab_id = tab_id
-        if (tab := self._tabs.get(tab_id)) is not None:
-            self._focused_target_id = tab.target_id
 
-    async def _ensure_active_focus(self, tab: TabState) -> None:
-        if self._focused_target_id != tab.target_id and not self.has_open_dialog():
-            await self.require_cdp().send("Target.activateTarget", {"targetId": tab.target_id}, timeout=5.0)
-            self._focused_target_id = tab.target_id
+    async def ensure_active_focus(self, tab: TabState) -> None:
+        """Unconditionally sync physical tab focus (dialog-interruptible) without relying on a stale cache."""
+        if self.has_open_dialog():
+            return
+        await await_dialog_interruptible(
+            tab,
+            self.require_cdp().send("Target.activateTarget", {"targetId": tab.target_id}, timeout=5.0),
+            dialog_event=self._any_dialog_event,
+        )
 
     async def goto(self, *, url: str = "", action: GotoAction = "goto") -> ActionOutcome:
         return await navigate_tab(
@@ -526,9 +524,7 @@ class ChromeDriver:
         )
 
     async def act(self, steps: Sequence[NormalizedStep]) -> ActionOutcome:
-        tab = self._require_active_tab()
-        await self._ensure_active_focus(tab)
-        return await execute_batch(self, tab, steps)
+        return await execute_batch(self, self._require_active_tab(), steps)
 
     async def read(self, request: ReadRequest) -> ReadOutcome:
         tab = self._require_active_tab()
@@ -563,7 +559,7 @@ class ChromeDriver:
             settle=lambda t, wait_dom: self._settle_after_nav(t, wait_dom_event=wait_dom),
             capture=self.capture_state,
             sleep=self.sleep_interruptible,
-            ensure_focus=self._ensure_active_focus,
+            ensure_focus=self.ensure_active_focus,
             dialog_event=self._any_dialog_event,
         )
 
@@ -577,13 +573,13 @@ class ChromeDriver:
             sleep=self.sleep_interruptible,
             require_active=self._require_active_tab,
             has_open_dialog=self.has_open_dialog,
-            ensure_focus=self._ensure_active_focus,
+            ensure_focus=self.ensure_active_focus,
             capture=self.capture_state,
         )
 
     async def screenshot(self, *, ref: str = "", full_page: bool = False) -> ScreenshotOutcome:
         tab = self._require_active_tab()
-        await self._ensure_active_focus(tab)
+        await self.ensure_active_focus(tab)
         return await capture_screenshot(
             self.require_cdp(),
             tab.session_id,

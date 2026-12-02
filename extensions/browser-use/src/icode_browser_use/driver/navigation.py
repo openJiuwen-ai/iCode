@@ -135,6 +135,8 @@ async def manage_tabs(
     await wait_attaches()
     set_active(new_id)
     tab = tabs[new_id]
+    if ensure_focus is not None:
+        await ensure_focus(tab)
     if url:
         return await navigate_tab(
             cdp,
