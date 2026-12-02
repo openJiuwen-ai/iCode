@@ -300,9 +300,11 @@ agent(
 | --- | :---: | --- |
 | `instructions` | ✓ | 使用配置中的指令，并在末尾追加传给 `agent()` 的 `instructions_suffix` 参数内容 |
 | `model` | ✓ | 参与模型选择 |
-| `tools.builtins` | ✓ | 加载内置工具；CLI 运行不提供“询问用户”工具 |
+| `tools.builtins` | ✓ | 加载内置工具；CLI 运行不提供“询问用户”工具，且 `todo_write` 会报告不支持待办跟踪，因为只有主聊天智能体维护待办列表 |
 | `tools.shell_filter` | ✓ | 应用 Shell 命令过滤配置 |
 | `tools.mcp` | ✓ | 加载 MCP 工具，应用允许工具范围、渐进披露和结果限制 |
+| `extensions` | ✓ | 加载配置中的扩展，其工具、上下文与工具钩子与聊天模式一样作用于该节点 |
+| `tools.web_search`、`tools.web_fetch` | ✓ | 与聊天模式一样应用配置中的网络搜索与网页读取设置 |
 | `approval` | ✓ | 与聊天模式使用相同的[工具审批规则](../guides/configuration/approval.md) |
 | `compaction` | ✓ | 应用上下文压缩配置 |
 | `sub_agents` | ✓ | 注册子智能体工具。子智能体失败时立即结束，并将错误返回给节点的模型，不提供“重试”或“中止”选项 |
