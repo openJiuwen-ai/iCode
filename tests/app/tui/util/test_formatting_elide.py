@@ -18,7 +18,7 @@ import pytest
 from rich.cells import cell_len, split_graphemes
 from rich.text import Text
 
-from chrys.app.tui.util.formatting import _cell_width, elide_middle
+from chrys.app.tui.util.formatting import _cell_width, elide_middle, elide_middle_whole
 
 ZWJ = "\u200d"
 ELLIPSIS = "…"
@@ -35,6 +35,9 @@ WIDTH = 12
 CASES = {
     "zwj-family": FAMILY * 10,
     "flag-pairs": FLAG_CHINA * 8,
+    # A spared shaping joiner against a two-cell flag: the head ends exactly on the
+    # cluster boundary, so a second giving-back pass would over-cut the tail.
+    "joiner-then-flag": "x" * 11 + f"a{ZWJ}" + FLAG_CHINA + "y" * 20,
     "combining-marks": f"e{COMBINING_ACUTE}" * 20,
 }
 
@@ -295,6 +298,14 @@ CORPUS = [
     f"a{FLAG_CHINA}{ZWJ}{FLAG_CHINA}bcdefghij",
     f"{FLAG_CHINA}\ufe0f{FAMILY}tail",
 ]
+
+
+@pytest.mark.parametrize("length", [10, 24, 25, 40, 100, 255])
+@pytest.mark.parametrize("width", [3, 5, 12, 24])
+def test_whole_cluster_elision_matches_for_ascii(length: int, width: int) -> None:
+    """A printable ASCII name cuts identically either way, so the fast path stays honest."""
+    text = "x" * length
+    assert elide_middle_whole(text, width) == elide_middle(text, width)
 
 
 @pytest.mark.parametrize("max_width", list(range(1, 31)))
