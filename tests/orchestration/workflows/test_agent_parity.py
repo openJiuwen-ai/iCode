@@ -17,6 +17,8 @@ import chrys.orchestration.workflows.agent_node as agent_node_module
 import chrys.orchestration.workflows.agent_node_build as agent_node_build_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
+    ApprovalRequest,
+    ApprovalResponse,
     InvocationAborted,
     InvocationPaused,
     InvocationStarted,
@@ -25,7 +27,10 @@ from chrys.foundation.events.types import (
     SetApprovalMode,
     WorkflowNodeRetryRequest,
     WorkflowNodeStateChanged,
+    WorkflowRollbackRequest,
+    WorkflowRollbackResult,
 )
+from chrys.foundation.text.model_json import model_path
 from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
 from chrys.kernel import ChatResponseUpdate, Content
@@ -41,6 +46,7 @@ from chrys.service.profiles.agents.schema import (
     SkillsConfig,
     SubAgentRef,
     SubAgentsConfig,
+    ToolsConfig,
 )
 from chrys.service.session.sub_agent_logs import pending_dir, sessions_dir
 from chrys.service.workflows.layout import run_dir
@@ -61,7 +67,7 @@ from tests.orchestration.workflows._transcript_support import source as archive_
 from tests.support.event_capture import capture_events
 from tests.support.extensions import install_file_extension
 from tests.support.scripted_clients import ErrorMockChatClient, FrameworkBoom
-from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 from tests.support.workspace_engine import runtime_reminder, workspace_selection
 
 if TYPE_CHECKING:
@@ -114,6 +120,120 @@ def _hand_out_child_client(
 
 def _delegate(prompt: str) -> MockResponse:
     return MockResponse(tool_calls=[("Child", "call-1", {"prompt": prompt})])
+
+
+@pytest.mark.parametrize("delegate", [False, True], ids=["node", "node-child"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_workflow_git_write_preference_changes_without_rebuilding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_repo_factory, delegate: bool
+) -> None:
+    project = await asyncio.to_thread(git_repo_factory, tmp_path / "workflow-writes")
+    target = project / "notes.txt"
+    writer = MockChatClient(
+        responses=[
+            MockResponse(tool_calls=[("write_file", "blocked", {"path": str(target), "content": "blocked"})]),
+            MockResponse(tool_calls=[("write_file", "allowed", {"path": str(target), "content": "allowed"})]),
+            MockResponse(text="written"),
+        ]
+    )
+    node = MockChatClient(responses=[_delegate("write twice"), MockResponse(text="done")]) if delegate else writer
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+    profile = _delegating_profile() if delegate else make_profile(builtins=["filesystem.write"])
+    profiles = [profile]
+    if delegate:
+        profile.approval.overrides["sub_agent"] = "auto"
+        child = _child_profile()
+        child.tools = ToolsConfig(builtins=["filesystem.write"])
+        profiles.append(child)
+        _hand_out_child_client(monkeypatch, writer)
+    write_workflow(project, "write", _WORKFLOW)
+    host = make_host(
+        tmp_path, project=project, profiles=profiles, approval_mode=ApprovalMode.MANUAL, allow_user_interaction=True
+    )
+    requests = await capture_events(host.event_bus, ApprovalRequest)
+    starts = await capture_events(host.event_bus, InvocationStarted)
+    execution = None
+    try:
+        await confirm(host, "write")
+        host.engine.settings_handle.override(approval_allow_git_writes=False)
+        execution = asyncio.create_task(run(host, "write", input_text="write twice"))
+        await wait_for(lambda: bool(requests) or execution.done(), timeout=ENGINE_TURN_TIMEOUT)
+        if execution.done():
+            await execution
+        (request,) = requests
+        assert not target.exists()
+        running = list(starts)
+        assert len(running) == (2 if delegate else 1)
+        host.engine.settings_handle.override(approval_allow_git_writes=True)
+        await host.event_bus.publish(ApprovalResponse(request_id=request.request_id, approved=False))
+        await wait_for(execution.done, timeout=ENGINE_TURN_TIMEOUT)
+        result, _events = await execution
+        assert result.outcome.value == "completed"
+        assert requests == [request]
+        assert target.read_text(encoding="utf-8") == "allowed"
+        assert starts == running
+        assert writer.call_count == 3
+    finally:
+        if execution is not None and not execution.done():
+            execution.cancel()
+        if execution is not None:
+            await asyncio.gather(execution, return_exceptions=True)
+        await host.shutdown()
+
+
+@pytest.mark.parametrize("saved", ["saved elsewhere\n", "now absent\n"], ids=["user-saves", "starts-to-match"])
+@pytest.mark.parametrize("delegate", [False, True], ids=["node", "node-child"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_workflow_write_without_a_preview_writes_and_tracks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delegate: bool, saved: str
+) -> None:
+    project = make_workdir(tmp_path)
+    target = project / "notes.txt"
+    target.write_text("original\n", encoding="utf-8")
+    args = {"path": str(target), "old_string": "absent", "new_string": "edited"}
+    writer = MockChatClient(
+        responses=[MockResponse(tool_calls=[("edit_file", "edit", args)]), MockResponse(text="writer done")]
+    )
+    node = MockChatClient(responses=[_delegate("edit"), MockResponse(text="done")]) if delegate else writer
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+    builtins = ["filesystem.write", "filesystem.read"]
+    profile = _delegating_profile() if delegate else make_profile(builtins=builtins)
+    profiles = [profile]
+    if delegate:
+        child = _child_profile()
+        child.tools = ToolsConfig(builtins=builtins)
+        profiles.append(child)
+        _hand_out_child_client(monkeypatch, writer)
+    for asked in profiles:
+        asked.approval.default = "auto"
+        asked.approval.overrides["filesystem.write"] = "require"
+    write_workflow(project, "write", _WORKFLOW)
+    host = make_host(
+        tmp_path, project=project, profiles=profiles, approval_mode=ApprovalMode.MANUAL, allow_user_interaction=True
+    )
+    tool_results = await capture_events(host.event_bus, InvocationToolCallResult)
+    rollbacks = await capture_events(host.event_bus, WorkflowRollbackResult)
+
+    async def answer(request: ApprovalRequest) -> None:
+        assert request.may_fail_unasked
+        await asyncio.to_thread(target.write_text, saved, encoding="utf-8")
+        await host.event_bus.publish(ApprovalResponse(request_id=request.request_id, approved=False, no_preview=True))
+
+    await host.event_bus.subscribe(ApprovalRequest, answer)
+    try:
+        await confirm(host, "write")
+        result, _events = await run(host, "write", input_text="edit")
+        (edit,) = [event for event in tool_results if event.tool_name == "edit_file"]
+        expected = "could not be previewed" if saved.startswith("now") else "old_string not found"
+        assert edit.result.startswith("Error: ") and expected in edit.result
+        assert target.read_text(encoding="utf-8") == saved
+        await host.event_bus.publish(
+            WorkflowRollbackRequest(session_id=host.workflow_session_id, run_id=result.run_id, request_id="preview")
+        )
+        (rollback,) = rollbacks
+        assert not rollback.paths
+    finally:
+        await host.shutdown()
 
 
 async def test_a_node_delegates_to_its_profile_sub_agents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -216,7 +336,7 @@ async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeyp
         selected = registry.create("Selected", str(project), [str(related)])
         change = workspace_selection(selected.id)
         await host.engine.event_bus.publish(change, raise_handler_errors=True)
-        assert str(related) in runtime_reminder(host.engine)
+        assert model_path(str(related)) in runtime_reminder(host.engine)
         result, _events = await run(host, "skilled", input_text="Go")
     finally:
         await host.shutdown()
@@ -226,7 +346,7 @@ async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeyp
     assert "Remember: the build is green." in options["instructions"]
     assert "<name>review</name>" in (messages[-1].text or "")
     assert "Project:" not in (messages[-1].text or "")
-    assert str(related) in (messages[-1].text or "")
+    assert model_path(str(related)) in (messages[-1].text or "")
     assert {"load_skill", "read_skill_resource", "run_skill_script"} <= {tool.name for tool in options["tools"]}
 
 

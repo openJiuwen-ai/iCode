@@ -98,7 +98,7 @@ from chrys.service.tools.names import chrys_reserved_tool_names
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.models.workspace import Workspace, WorkspaceDeparture
+    from chrys.foundation.models.workspace import Workspace
     from chrys.orchestration.sub_agents.tools import SubAgentTools
     from chrys.service.approval.judge import ApprovalJudge
     from chrys.service.approval.turn_context import TurnContextHolder
@@ -285,8 +285,8 @@ async def build_agent(
     on_usage: Callable[..., None],
     *,
     # -- optional -----------------------------------------------------
-    departed_workspace: WorkspaceDeparture | None = None,
     missing_working_dirs: tuple[str, ...] = (),
+    workspace_folders: tuple[str, ...] = (),
     model_registry: ModelProfileRegistry | None = None,
     on_sub_agent_usage: Callable[..., None] | None = None,
     on_side_call_usage: Callable[[Mapping[str, Any]], None] | None = None,
@@ -300,6 +300,7 @@ async def build_agent(
     todo_tracker: TodoTracker | None = None,
     file_change_provider: Callable[[], str | None] | None = None,
     approval_mode: ApprovalMode = ApprovalMode.MANUAL,
+    allow_git_writes: Callable[[], bool] = lambda: True,
     approval_judge: ApprovalJudge | None = None,
     session_dir: Path | None = None,
     mcp_cache: MCPConnectionCache | None = None,
@@ -433,8 +434,8 @@ async def build_agent(
         )
         runtime = SessionEnvironment.capture(
             workspace=workspace,
+            workspace_folders=workspace_folders,
             workspace_index=workspace_index,
-            departed_workspace=departed_workspace,
             missing_working_dirs=missing_working_dirs,
         )
         memory_text = memory_content.text
@@ -632,6 +633,7 @@ async def build_agent(
                 mutation_tracker=mutation_tracker,
                 mutation_coordinator=mutation_coordinator,
                 approval_mode=approval_mode,
+                allow_git_writes=allow_git_writes,
                 approval_judge=approval_judge,
                 workspace_roots=workspace_roots,
                 approval_log_dir=approval_log_dir,
@@ -1039,6 +1041,7 @@ async def build_agent(
                 caller_name=profile.display_name or profile.name,
                 workspace_roots=workspace_roots,
                 approval_mode=approval_mode,
+                allow_git_writes=allow_git_writes,
                 approval_judge=approval_judge,
                 approval_log_dir=approval_log_dir,
                 workspace_cwd=runtime.cwd,

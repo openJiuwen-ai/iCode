@@ -11,17 +11,38 @@ import os
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Final, TypeGuard, TypeVar, cast
+from weakref import WeakValueDictionary
 
 from acp import schema as acp_schema
 
 from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
 from chrys.app.acp.json_values import JsonValue, to_json_object
 from chrys.app.features.session_title.updater import SessionTitleUpdater
+from chrys.app.workspace_commands import (
+    ACP_ALREADY_IN_WORKSPACE,
+    ACP_CREATED_AND_MOVED,
+    ACP_CURRENT_LIST_ENTRY,
+    ACP_CURRENT_UNSPECIFIED,
+    ACP_LIST_ENTRY,
+    ACP_LIST_FOOTER,
+    ACP_MOVED,
+    ACP_MOVED_TO_UNSPECIFIED,
+    ACP_MOVED_WITH_HISTORY,
+    ACP_OPEN_PRIMARY_IN_EDITOR,
+    ADD_REFERENCE_FOLDERS_HINT,
+    WORKSPACE_CREATED,
+    WORKSPACE_UPDATE_FAILED,
+    WorkspaceCommand,
+    WorkspaceCommandReply,
+    find_workspace_by_name,
+    manage_workspace,
+    workspace_change,
+)
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.context import EvalContext
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
@@ -58,18 +79,23 @@ from chrys.foundation.events.types import (
     Warning,
     WorkspaceChange,
     WorkspaceChangeFinished,
+    WorkspaceOperation,
     WorkspaceUpdated,
 )
+from chrys.foundation.i18n import DisplayPath
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.i18n.messages import MessageRef
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import (
     WorkingDir,
     Workspace,
+    WorkspaceConfirmation,
     same_directory,
 )
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.yaml_io import dump_yaml
+from chrys.foundation.util.abandonable import run_abandonable
+from chrys.foundation.util.once_close import finish_close
 from chrys.foundation.util.session_ids import SESSION_SHORT_ID_LEN, session_short_id
 from chrys.orchestration.engine.workspaces import registry_unreadable_warning
 from chrys.orchestration.session_host import WORKSPACE_WARNING_CODES, ChrysSessionHost, collect_workspace_warnings
@@ -97,8 +123,15 @@ from chrys.service.state.store import (
 )
 from chrys.service.tools.names import chrys_reserved_tool_names
 from chrys.service.trajectory.state import TurnRecord
-from chrys.service.workspaces.paths import resolve_workspace_directory
-from chrys.service.workspaces.registry import RegistrySnapshot
+from chrys.service.workspaces.paths import NAMED_PRIMARY_MISSING, MissingWorkspacePrimary, resolve_workspace_directory
+from chrys.service.workspaces.registry import (
+    UNSPECIFIED,
+    RegistrySnapshot,
+    WorkspaceRegistry,
+    WorkspaceRegistryError,
+    is_unspecified_workspace_name,
+    retry_workspace_write,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +162,7 @@ _SUPPORTED_CONFIG_OPTIONS: tuple[AcpConfigOption, ...] = (
     AcpConfigOption("model_profile", "model.profile.active", "CHRYS_MODEL_PROFILE"),
     AcpConfigOption("approval_judge_model_profile", "model.role.approval_judge", "CHRYS_MODEL_PROFILE_APPROVAL_JUDGE"),
     AcpConfigOption("default_approval_mode", "approval.default_mode", "CHRYS_DEFAULT_APPROVAL_MODE"),
+    AcpConfigOption("approval_allow_git_writes", "approval.allow_git_writes", "CHRYS_APPROVAL_ALLOW_GIT_WRITES"),
     AcpConfigOption("approval_auto_review", "approval.auto_review", "CHRYS_APPROVAL_AUTO_REVIEW"),
     AcpConfigOption("theme", "ui.theme", "CHRYS_THEME"),
     AcpConfigOption("rollback_snapshots_keep", "rollback.snapshots_keep", "CHRYS_ROLLBACK_SNAPSHOTS_KEEP"),
@@ -137,6 +171,12 @@ _SUPPORTED_CONFIG_OPTIONS: tuple[AcpConfigOption, ...] = (
 
 class AcpSessionError(RuntimeError):
     """Raised when an ACP session request cannot be fulfilled."""
+
+
+class _WorkspaceChangeError(AcpSessionError):
+    def __init__(self, error: Error) -> None:
+        super().__init__(error.message or error.code or "Workspace update failed.")
+        self.error = error
 
 
 FULL_RELOAD_BUDGET_SECONDS: Final = 300.0
@@ -159,7 +199,7 @@ class ManagedSession:
     hook_confirmations: AcpSessionHookConfirmations | None = None
     # Serializes runtime-control mutations (model/workspace/profile/settings) so
     # two concurrent requests on one session can't each resolve from the other's
-    # completion event — ``_await_runtime_mutation`` correlates only by session id
+    # completion event — ``_await_runtime_mutation_locked`` correlates only by session id
     # and result type, which is ambiguous under overlap.
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Prompts serialize per session, not process-wide. Lifecycle operations
@@ -174,6 +214,10 @@ class ManagedSession:
     # Counts every cancel requested for the session: a prompt reads it before
     # its turn starts, since the host drops a cancel sent before then.
     cancels_requested: int = 0
+    # Set by Stop while a workspace command can still abandon its uncommitted work.
+    workspace_stop: asyncio.Event | None = None
+    # Latest workspace identity the user saw under each name in this conversation.
+    shown_workspaces: dict[str, Workspace] = field(default_factory=dict)
     closing: bool = False
     # The messages each answer segment of the last turn went out as, live
     # (``AcpEventBridge.answer_message_ids``) or replayed: a bare retry that
@@ -206,6 +250,23 @@ class ManagedSession:
     def release_turn(self) -> None:
         """Give up a reservation taken by :meth:`reserve_turn`."""
         self._turns_reserved = max(0, self._turns_reserved - 1)
+
+    def begin_close(self) -> None:
+        self.closing = True
+        if self.workspace_stop is not None:
+            self.workspace_stop.set()
+
+    def remember_workspace(self, workspace: Workspace | None) -> None:
+        if workspace is not None:
+            self.shown_workspaces[workspace.name.casefold()] = workspace
+
+    def remember_workspace_receipt(self, workspace: Workspace | None, event: Error | Warning) -> None:
+        """A saved change can be visible even if applying it to the runtime failed."""
+        if workspace is None or event.code != "workspace_membership_saved_open_failed" or event.display_message is None:
+            return
+        name = dict(event.display_message.args).get("target")
+        if isinstance(name, str):
+            self.remember_workspace(replace(workspace, name=name))
 
     async def shutdown(self) -> None:
         """Shut down the host, then drain the title updater, then close the hook confirmations.
@@ -264,9 +325,11 @@ class AcpSessionManager:
         # handshake declares; sessions created afterwards follow it.
         self.pause_failed_sub_agents = False
         self._sessions: dict[str, ManagedSession] = {}
-        # Guards process-wide session-map/lifecycle mutations only. Prompt
-        # turns use ManagedSession.prompt_lock so unrelated sessions never
-        # share a turn-length critical section.
+        # Order cold loads, closes and archive deletion for a persisted ID.
+        # Full IDs and their short forms must share the same lock.
+        self._saved_session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._delete_claims: dict[str, ManagedSession | None] = {}
+        # Serialize fresh starts while they derive settings and open a host.
         self._lock = asyncio.Lock()
         # Guards the whole global-settings transaction — document write, model
         # pointer, published base settings — so the three can never disagree.
@@ -561,10 +624,7 @@ class AcpSessionManager:
 
         Validation is the settings store's own: the same coercer that will
         read the value back judges it on the way in, and a rejected value
-        never reaches the file. ``bypass`` never persists —
-        :func:`chrys.foundation.config.settings_store.persist` downgrades it
-        to ``auto`` so the next launch cannot start in unattended
-        auto-approval mode.
+        never reaches the file.
 
         No ``os.environ`` mirror: a mirrored value would come back as the
         ``ENV`` layer and outrank the very document this just wrote. The one
@@ -735,6 +795,12 @@ class AcpSessionManager:
                 events; a caller that does not collect these has no other way
                 to learn the cwd it named carries settings that did not apply.
         """
+        resolved_cwd = await run_abandonable("icode-acp-workspace", self._resolve_requested_cwd, cwd)
+        workspace = (
+            await run_abandonable("icode-acp-workspace", _workspace_from_dirs, resolved_cwd, additional_directories)
+            if additional_directories
+            else None
+        )
         async with self._lock:
             self.load_registries()
             profile = self._agent_registry.resolve_selector(self._profile_name)
@@ -742,7 +808,6 @@ class AcpSessionManager:
                 msg = f"Agent profile not found: {self._profile_name}"
                 raise AcpSessionError(msg)
             mcp_overlay = _mcp_overlay(mcp_servers)
-            resolved_cwd = self._resolve_requested_cwd(cwd)
             # Off-thread: the load reads settings files. Derived per session
             # because each session's cwd names its own project trust domain.
             session_loaded = await asyncio.to_thread(self._session_loaded_settings, resolved_cwd)
@@ -752,9 +817,7 @@ class AcpSessionManager:
                 profile_name=profile.name,
                 cwd=resolved_cwd,
                 loaded_settings=session_loaded,
-                workspace=_workspace_from_dirs(resolved_cwd, additional_directories)
-                if additional_directories
-                else None,
+                workspace=workspace,
                 mcp_overlay=mcp_overlay,
             )
             # ACP owns the ask_user lifetime, so its injected timeout survives a
@@ -795,61 +858,36 @@ class AcpSessionManager:
             warnings: Same contract as :meth:`new_session`; empty when an
                 already-active session is reused, because nothing was loaded.
         """
-        async with self._lock:
-            self.load_registries()
-            resolved_cwd = self._resolve_requested_cwd(cwd)
-            mcp_overlay = _mcp_overlay(mcp_servers)
+        async with contextlib.AsyncExitStack() as locks:
             existing = self._resolve_active_session(session_id)
+            if existing is None:
+                # Close must see a cold load from its first wait, even when the request uses a short ID.
+                await locks.enter_async_context(self._saved_session_lock(session_id))
+                existing = self._resolve_active_session(session_id)
+            resolved_cwd = await run_abandonable("icode-acp-workspace", self._resolve_requested_cwd, cwd)
+            self.load_registries()
+            mcp_overlay = _mcp_overlay(mcp_servers)
             if existing is not None:
-                installed = self._validate_active_cwd(existing, resolved_cwd)
-                # Overlays (MCP servers / extra directories) cannot be applied to a
-                # running host, so reject rather than silently dropping them.
-                if mcp_overlay:
-                    msg = (
-                        f"Session '{session_short_id(existing.session_id)}' is already active. "
-                        "Close it before reloading with MCP server overlays."
-                    )
-                    raise AcpSessionError(msg)
-                if additional_directories is not None and not (
-                    installed is not None and _workspace_extra_dirs_match(additional_directories, installed)
-                ):
-                    # Changing roots (including clearing them) means rebuilding the
-                    # workspace, which a running host can't do — reject rather than
-                    # silently keeping the old scope.
-                    msg = (
-                        f"Session '{session_short_id(existing.session_id)}' is already active. "
-                        "Close it before reloading with additional directories."
-                    )
-                    raise AcpSessionError(msg)
-                return ManagedLoadResult(
-                    session=existing,
-                    reused_existing=True,
-                    recovered_from_sidecar=existing.host.engine.recovered_from_sidecar,
+                await locks.aclose()
+                return await self._reuse_active_session(
+                    existing, resolved_cwd, additional_directories, bool(mcp_overlay)
                 )
             canonical_id, meta = await self._resolve_session_meta(session_id)
-            snapshot = store_workspace_snapshot(self._state_store)
+            if canonical_id in self._delete_claims:
+                raise AcpSessionError(f"ACP session is closing: {canonical_id}")
+            snapshot = await run_abandonable("icode-acp-workspace", store_workspace_snapshot, self._state_store)
             try:
-                registered = self._validate_saved_cwd(meta, resolved_cwd, snapshot=snapshot)
-                if registered is not None:
-                    if additional_directories is not None:
-                        override = _workspace_from_dirs(resolved_cwd, additional_directories)
-                        # The cold load's explicit roots apply to this runtime. The registry keeps its definition.
-                        effective = replace(
-                            registered, working_dirs=[d for d in override.working_dirs if not d.is_primary]
-                        )
-                        snapshot = replace(
-                            snapshot,
-                            workspaces=tuple(
-                                effective if item.id == effective.id else item for item in snapshot.workspaces
-                            ),
-                        )
-                    additional_directories = None
-                session_loaded = await asyncio.to_thread(self._session_loaded_settings, resolved_cwd)
+                await run_abandonable(
+                    "icode-acp-workspace", self._validate_saved_cwd, meta, resolved_cwd, snapshot=snapshot
+                )
                 workspace = (
-                    _workspace_from_dirs(resolved_cwd, additional_directories)
+                    await run_abandonable(
+                        "icode-acp-workspace", _workspace_from_dirs, resolved_cwd, additional_directories
+                    )
                     if additional_directories is not None
                     else None
                 )
+                session_loaded = await asyncio.to_thread(self._session_loaded_settings, resolved_cwd)
             except Exception:
                 if warnings is not None and snapshot.error is not None:
                     warnings.append(registry_unreadable_warning(canonical_id, snapshot.error))
@@ -878,11 +916,49 @@ class AcpSessionManager:
                 host=host,
                 title_updater=title_updater,
             )
+            managed.remember_workspace(_installed_workspace(managed))
             self._sessions[canonical_id] = managed
             return ManagedLoadResult(
                 session=managed,
                 reused_existing=False,
                 recovered_from_sidecar=host.engine.recovered_from_sidecar,
+            )
+
+    def _saved_session_lock(self, session_id: str) -> asyncio.Lock:
+        key = session_short_id(session_id.strip()).lower()
+        return self._saved_session_locks.setdefault(key, asyncio.Lock())
+
+    async def _reuse_active_session(
+        self,
+        session: ManagedSession,
+        cwd: str,
+        additional_directories: list[str] | None,
+        has_mcp_overlay: bool,
+    ) -> ManagedLoadResult:
+        async with contextlib.AsyncExitStack() as locks:
+            if additional_directories is not None and not has_mcp_overlay:
+                await locks.enter_async_context(session.mutation_lock)
+            installed = await self._validate_active_cwd(session, cwd)
+            short_id = session_short_id(session.session_id)
+            if has_mcp_overlay:
+                raise AcpSessionError(
+                    f"Session '{short_id}' is already active. Close it before reloading with MCP server overlays."
+                )
+            if additional_directories is not None and not (
+                installed is not None
+                and await run_abandonable(
+                    "icode-acp-workspace", _workspace_extra_dirs_match, additional_directories, installed
+                )
+            ):
+                raise AcpSessionError(
+                    f"Session '{short_id}' is already active. Close it before reloading with additional directories."
+                )
+            if self.get(session.session_id) is not session:
+                raise AcpSessionError(f"ACP session is no longer active: {session.session_id}")
+            return ManagedLoadResult(
+                session=session,
+                reused_existing=True,
+                recovered_from_sidecar=session.host.engine.recovered_from_sidecar,
             )
 
     @staticmethod
@@ -903,28 +979,52 @@ class AcpSessionManager:
     ) -> tuple[list[acp_schema.SessionInfo], str | None]:
         """List saved sessions scoped to this ACP workspace.
 
-        ``additional_directories`` is an exact, ordered additional-root filter (ACP
-        workspace identity). When supplied with at least one root, a session matches
-        only if its saved extra roots equal the request exactly; when omitted or
-        empty, all sessions for ``cwd`` are returned (their roots are reported back
-        via ``additionalDirectories``).
+        ``additional_directories`` is an exact, ordered additional-root filter for
+        Unspecified sessions: when supplied with at least one root, such a session
+        matches only if its saved extra roots equal the request exactly. Workspace
+        sessions skip this filter because their roots come from the workspace
+        definition. When omitted or empty, all sessions for ``cwd`` are returned
+        (their roots are reported back via ``additionalDirectories``).
         """
         if cwd is None and self._process_cwd is None:
             return [], None
+        sessions = cast(list[ChatSessionMeta], await self._state_store.list_sessions(kind="chat"))
+        active = {
+            meta.session_id: _installed_workspace(host)
+            for meta in sessions
+            if (host := self._sessions.get(meta.session_id)) is not None
+        }
+        return await run_abandonable(
+            "icode-acp-workspace",
+            self._list_sessions_for_workspace,
+            sessions,
+            active,
+            cwd,
+            cursor,
+            additional_directories,
+        )
+
+    def _list_sessions_for_workspace(
+        self,
+        sessions: list[ChatSessionMeta],
+        active: dict[str, Workspace | None],
+        cwd: str | None,
+        cursor: str | None,
+        additional_directories: list[str] | None,
+    ) -> tuple[list[acp_schema.SessionInfo], str | None]:
         requested_cwd = self._resolve_requested_cwd(cwd)
         snapshot = store_workspace_snapshot(self._state_store)
         matches = []
-        for meta in cast(list[ChatSessionMeta], await self._state_store.list_sessions(kind="chat")):
-            active = self._sessions.get(meta.session_id)
+        for meta in sessions:
             registered = snapshot.session_workspace(meta.session_id)
-            workspace = _installed_workspace(active) if active is not None else registered
+            workspace = active.get(meta.session_id, registered)
             catalog_cwd = _catalog_cwd(meta.primary_cwd, workspace)
             if workspace is not None:
                 if (resolved_cwd := resolve_workspace_directory(catalog_cwd)) is None:
                     continue
                 catalog_cwd = resolved_cwd
                 if (
-                    active is not None
+                    meta.session_id in active
                     and registered is not None
                     and (registered_cwd := resolve_workspace_directory(registered.primary_cwd)) is not None
                     and same_directory(catalog_cwd, registered_cwd)
@@ -940,15 +1040,15 @@ class AcpSessionManager:
                 for meta, catalog_cwd, has_workspace, roots in matches
                 if has_workspace or _extra_dirs_match(resolved_additional, roots)
             ]
-        sessions = sorted(
+        ordered = sorted(
             matches,
             key=lambda row: (row[0].updated_at, row[0].session_id),
             reverse=True,
         )
         start = _decode_cursor(cursor)
         page_size = 50
-        page = sessions[start : start + page_size]
-        next_cursor = str(start + page_size) if start + page_size < len(sessions) else None
+        page = ordered[start : start + page_size]
+        next_cursor = str(start + page_size) if start + page_size < len(ordered) else None
         return [_session_info(meta, catalog_cwd, roots) for meta, catalog_cwd, _, roots in page], next_cursor
 
     def get(self, session_id: str) -> ManagedSession:
@@ -958,6 +1058,28 @@ class AcpSessionManager:
             msg = f"ACP session is not active: {session_id}"
             raise AcpSessionError(msg)
         return session
+
+    @contextlib.asynccontextmanager
+    async def _mutating_session(self, session: ManagedSession) -> AsyncGenerator[None]:
+        async with session.mutation_lock:
+            if self._sessions.get(session.session_id) is not session or session.closing:
+                raise AcpSessionError(f"ACP session is not active: {session.session_id}")
+            try:
+                yield
+            finally:
+                await finish_close(asyncio.create_task(self._retire_lost_session(session)))
+
+    async def _retire_lost_session(self, session: ManagedSession) -> None:
+        engine = session.host.engine
+        async with engine.permits.gate_lock:
+            if (
+                session.host.session_id == session.session_id
+                and engine.current.loaded is not None
+                and not engine.session.shutting_down
+            ):
+                return
+            session.begin_close()
+        await self._close_claimed_session(session)
 
     def tool_kind_resolver(self, session_id: str) -> Callable[[str], str]:
         """Return a resolver for live tool kinds in an active session."""
@@ -976,6 +1098,9 @@ class AcpSessionManager:
             msg = f"ACP session is not active: {session_id}"
             raise AcpSessionError(msg)
         session.cancels_requested += 1
+        if session.workspace_stop is not None:
+            # Stop an uncommitted command without waiting for slow folder reads.
+            session.workspace_stop.set()
         await session.host.cancel_current_turn()
 
     async def inject(self, session_id: str, text: str) -> None:
@@ -1001,16 +1126,30 @@ class AcpSessionManager:
     ) -> RollbackResult:
         """Request rollback and wait for the backend result."""
         session = self.get(session_id)
+        async with self._mutating_session(session):
+            return await self._rollback_locked(
+                session, target_turn=target_turn, revert_changes=revert_changes, selected_paths=selected_paths
+            )
+
+    async def _rollback_locked(
+        self,
+        session: ManagedSession,
+        *,
+        target_turn: int,
+        revert_changes: bool,
+        selected_paths: list[str] | None,
+    ) -> RollbackResult:
         bus = session.host.event_bus
+        rollback_session_id = session.session_id
         loop = asyncio.get_running_loop()
         result_future: asyncio.Future[RollbackResult] = loop.create_future()
 
         async def _on_result(event: RollbackResult) -> None:
-            if event.session_id == session.host.session_id and not result_future.done():
+            if event.session_id == rollback_session_id and not result_future.done():
                 result_future.set_result(event)
 
         async def _on_error(event: Error) -> None:
-            if event.session_id == session.host.session_id and not result_future.done():
+            if event.session_id == rollback_session_id and not result_future.done():
                 result_future.set_exception(AcpSessionError(event.message or event.code or "Rollback failed."))
 
         async def _on_warning(event: Warning) -> None:
@@ -1019,7 +1158,7 @@ class AcpSessionManager:
             # (service_session_incompatible, sub_agents_reload_discarded) before the
             # RollbackResult — those must not be mistaken for a refusal.
             if (
-                event.session_id == session.host.session_id
+                event.session_id == rollback_session_id
                 and (event.code or "").startswith("rollback_")
                 and not result_future.done()
             ):
@@ -1034,7 +1173,7 @@ class AcpSessionManager:
                     target_turn=target_turn,
                     revert_changes=revert_changes,
                     selected_paths=selected_paths,
-                    session_id=session.host.session_id,
+                    session_id=rollback_session_id,
                 )
             )
             return await asyncio.wait_for(result_future, timeout=30)
@@ -1042,6 +1181,7 @@ class AcpSessionManager:
             msg = "Timed out waiting for rollback result."
             raise AcpSessionError(msg) from exc
         finally:
+            result_future.cancel()
             await bus.unsubscribe(RollbackResult, _on_result)
             await bus.unsubscribe(Error, _on_error)
             await bus.unsubscribe(Warning, _on_warning)
@@ -1073,7 +1213,7 @@ class AcpSessionManager:
         session = self.get(session_id)
         bus = session.host.event_bus
 
-        async with session.mutation_lock:
+        async with self._mutating_session(session):
             loop = asyncio.get_running_loop()
             result_future: asyncio.Future[ApprovalModeUpdated] = loop.create_future()
 
@@ -1094,17 +1234,17 @@ class AcpSessionManager:
     async def switch_agent(self, session_id: str, profile_name: str) -> ProfileSwitched:
         """Switch the active session to another agent profile."""
         session = self.get(session_id)
-        self.load_registries()
-        profile = self._agent_registry.resolve_selector(profile_name)
-        if profile is None:
-            # Invalid profiles publish an Error rather than ProfileSwitched, so reject
-            # here instead of waiting out the 60s timeout for an event that never comes.
-            msg = f"Agent profile not found: {profile_name}"
-            available = ", ".join(sorted(self._agent_registry.list_names()))
-            if available:
-                msg = f"{msg}. Available profiles: {available}"
-            raise AcpSessionError(msg)
-        async with session.mutation_lock:
+        async with self._mutating_session(session):
+            self.load_registries()
+            profile = self._agent_registry.resolve_selector(profile_name)
+            if profile is None:
+                # Invalid profiles publish an Error rather than ProfileSwitched, so reject
+                # here instead of waiting out the 60s timeout for an event that never comes.
+                msg = f"Agent profile not found: {profile_name}"
+                available = ", ".join(sorted(self._agent_registry.list_names()))
+                if available:
+                    msg = f"{msg}. Available profiles: {available}"
+                raise AcpSessionError(msg)
             if session.profile_name == profile.name:
                 return session.host.engine.current_profile_snapshot()
             result = await self._await_runtime_mutation_locked(
@@ -1117,44 +1257,6 @@ class AcpSessionManager:
             session.profile_name = result.to_profile or profile.name
             return result
 
-    async def _await_runtime_mutation(
-        self,
-        session: ManagedSession,
-        command: Event,
-        result_type: type[_RuntimeEventT],
-        *,
-        timeout_message: str,
-        failure_message: str,
-        timeout: float | None = 60,
-        warnings: list[Warning] | None = None,
-    ) -> _RuntimeEventT:
-        """Publish a runtime-control command and await its result event.
-
-        Resolves on the success event, or fails fast on ``Error`` /
-        ``AgentLoadFailed``. A rebuild failure publishes ``AgentLoadFailed`` and
-        then raises inside the bus handler (swallowed by default), so without
-        watching it the request would hang until the timeout.
-
-        Args:
-            warnings: Collects the ``Warning`` events this session publishes
-                while the mutation runs. Passed as a list rather than returned
-                so the caller decides whether the diagnosis is worth carrying —
-                only the reload has anything to say.
-        """
-        # Serialize mutations on this session: two concurrent calls of the same
-        # result type would otherwise each be eligible to resolve from whichever
-        # completion event fires first, crossing the wires.
-        async with session.mutation_lock:
-            return await self._await_runtime_mutation_locked(
-                session,
-                command,
-                result_type,
-                timeout_message=timeout_message,
-                failure_message=failure_message,
-                timeout=timeout,
-                warnings=warnings,
-            )
-
     async def _await_runtime_mutation_locked(
         self,
         session: ManagedSession,
@@ -1166,7 +1268,7 @@ class AcpSessionManager:
         timeout: float | None = 60,
         warnings: list[Warning] | None = None,
     ) -> _RuntimeEventT:
-        """Publish a runtime-control command while the session mutation lock is held."""
+        """Publish under the session mutation lock and collect the result, failure, and optional warnings."""
         bus = session.host.event_bus
         sid = session.host.session_id
         loop = asyncio.get_running_loop()
@@ -1206,18 +1308,19 @@ class AcpSessionManager:
 
     async def set_model_profile(self, session_id: str, profile_id: str) -> ModelProfileSwitched:
         """Switch the active model for this session while preserving the saved default."""
-        self.load_registries()
-        if not profile_id or self._model_registry.get(profile_id) is None:
-            msg = f"Model profile not found: {profile_id}"
-            raise AcpSessionError(msg)
         session = self.get(session_id)
-        return await self._await_runtime_mutation(
-            session,
-            SetModelProfile(profile_id=profile_id, session_id=session.host.session_id),
-            ModelProfileSwitched,
-            timeout_message=f"Timed out waiting for model switch: {profile_id}",
-            failure_message="Model switch failed.",
-        )
+        async with self._mutating_session(session):
+            self.load_registries()
+            if not profile_id or self._model_registry.get(profile_id) is None:
+                msg = f"Model profile not found: {profile_id}"
+                raise AcpSessionError(msg)
+            return await self._await_runtime_mutation_locked(
+                session,
+                SetModelProfile(profile_id=profile_id, session_id=session.session_id),
+                ModelProfileSwitched,
+                timeout_message=f"Timed out waiting for model switch: {profile_id}",
+                failure_message="Model switch failed.",
+            )
 
     async def session_history(self, *, cwd: str | None, session_id: str) -> tuple[str, SessionTranscript | None]:
         """Return persisted messages, folds and turn records, scoped to the requesting workspace cwd.
@@ -1225,10 +1328,10 @@ class AcpSessionManager:
         Mirrors ``load``/``delete`` scoping so a client cannot read another
         workspace's session history just by knowing its id.
         """
-        resolved_cwd = self._resolve_requested_cwd(cwd)
+        resolved_cwd = await run_abandonable("icode-acp-workspace", self._resolve_requested_cwd, cwd)
         existing = self._resolve_active_session(session_id)
         if existing is not None:
-            self._validate_active_cwd(existing, resolved_cwd)
+            await self._validate_active_cwd(existing, resolved_cwd)
             transcript = await self._state_store.load_session_transcript(
                 existing.session_id,
                 prefer_recovery=existing.host.engine.recovered_from_sidecar,
@@ -1236,7 +1339,7 @@ class AcpSessionManager:
             )
             return existing.session_id, transcript
         canonical_id, meta = await self._resolve_session_meta(session_id)
-        self._validate_saved_cwd(meta, resolved_cwd)
+        await run_abandonable("icode-acp-workspace", self._validate_saved_cwd, meta, resolved_cwd)
         prefer_recovery = await self._meta_resolved_from_recovery(canonical_id, meta)
         return canonical_id, await self._state_store.load_session_transcript(
             canonical_id, prefer_recovery=prefer_recovery, include_folds=True
@@ -1251,17 +1354,17 @@ class AcpSessionManager:
         session with no stored state and no live engine returns no records
         rather than failing — its trajectory log is still worth reading.
         """
-        resolved_cwd = self._resolve_requested_cwd(cwd)
+        resolved_cwd = await run_abandonable("icode-acp-workspace", self._resolve_requested_cwd, cwd)
         existing = self._resolve_active_session(session_id)
         if existing is not None:
-            self._validate_active_cwd(existing, resolved_cwd)
+            await self._validate_active_cwd(existing, resolved_cwd)
             return (
                 existing.session_id,
                 self._state_store.session_dir(existing.session_id),
                 existing.host.engine.turn_records(),
             )
         canonical_id, meta = await self._resolve_session_meta(session_id)
-        self._validate_saved_cwd(meta, resolved_cwd)
+        await run_abandonable("icode-acp-workspace", self._validate_saved_cwd, meta, resolved_cwd)
         prefer_recovery = await self._meta_resolved_from_recovery(canonical_id, meta)
         transcript = await self._state_store.load_session_transcript(canonical_id, prefer_recovery=prefer_recovery)
         return canonical_id, self._state_store.session_dir(canonical_id), transcript.turns if transcript else []
@@ -1290,21 +1393,27 @@ class AcpSessionManager:
                 process, so what this session settled on earlier ends.
         """
         session = self.get(session_id)
-        async with session.mutation_lock:
-            # Under the lock: this moves the registries' versions, which a full
-            # reload of this session holding the lock is about to check.
-            self._agent_registry.load_all()
-            self._model_registry.load_all()
-            result = await self._await_runtime_mutation_locked(
-                session,
-                SettingsReload(follow_process_model=follow_process_model),
-                SettingsReloaded,
-                timeout_message="Timed out waiting for settings reload.",
-                failure_message="Settings reload failed.",
-                warnings=warnings,
+        async with self._mutating_session(session):
+            result = await self._reload_settings_locked(
+                session, warnings=warnings, follow_process_model=follow_process_model
             )
         await asyncio.to_thread(self._refresh_default_settings)
         return result
+
+    async def _reload_settings_locked(
+        self, session: ManagedSession, *, warnings: list[Warning] | None, follow_process_model: bool
+    ) -> SettingsReloaded:
+        # These versions must stay stable while a full reload on this session runs.
+        self._agent_registry.load_all()
+        self._model_registry.load_all()
+        return await self._await_runtime_mutation_locked(
+            session,
+            SettingsReload(follow_process_model=follow_process_model),
+            SettingsReloaded,
+            timeout_message="Timed out waiting for settings reload.",
+            failure_message="Settings reload failed.",
+            warnings=warnings,
+        )
 
     async def reload_settings_full(
         self, session_id: str, *, warnings: list[Warning] | None = None
@@ -1327,7 +1436,7 @@ class AcpSessionManager:
         result: SettingsReloaded | None = None
         unfinished: str | None = None
         try:
-            async with asyncio.timeout_at(deadline), session.mutation_lock:
+            async with asyncio.timeout_at(deadline), self._mutating_session(session):
                 before = handle.base
                 result = await self._await_runtime_mutation_locked(
                     session,
@@ -1389,16 +1498,16 @@ class AcpSessionManager:
                 sets ``rollback_snapshots_keep`` to ``0`` is told it succeeded,
                 the ``0`` is written to disk, and the runtime quietly uses ``1``.
         """
-        self.get(session_id)
-        # Off-thread: the write takes the settings file's lock and the refresh
-        # reads the file back, and this server answers every other request on
-        # the same event loop.
-        result = await asyncio.to_thread(self.set_config_option, key, value)
-        await self.reload_settings(
-            session_id,
-            warnings=warnings,
-            follow_process_model=_config_option(key).env_alias == MODEL_POINTER_ENV,
-        )
+        session = self.get(session_id)
+        async with self._mutating_session(session):
+            # Let the settings write finish even if the caller cancels while it takes the file lock.
+            result = await finish_close(asyncio.create_task(asyncio.to_thread(self.set_config_option, key, value)))
+            await self._reload_settings_locked(
+                session,
+                warnings=warnings,
+                follow_process_model=_config_option(key).env_alias == MODEL_POINTER_ENV,
+            )
+        await asyncio.to_thread(self._refresh_default_settings)
         return result
 
     async def set_workspace(
@@ -1417,22 +1526,30 @@ class AcpSessionManager:
         """
         session = self.get(session_id)
         # Validate strictly (must exist, be a dir, resolve absolutely) like new/load.
-        resolved_cwd = _resolve_dir(primary_cwd)
+        resolved_cwd = await run_abandonable("icode-acp-workspace", _resolve_dir, primary_cwd)
         command = WorkspaceChange(
-            primary_cwd=resolved_cwd, session_id=session.host.session_id, require_leave_confirmation=False
+            primary_cwd=resolved_cwd, session_id=session.session_id, require_leave_confirmation=False
         )
-        async with session.mutation_lock:
-            if _installed_workspace(session) is not None:
-                return await self._set_workspace_locked(session, command, warnings)
-            result = await self._await_runtime_mutation_locked(
-                session,
-                command,
-                WorkspaceUpdated,
-                timeout_message=f"Timed out waiting for workspace update: {resolved_cwd}",
-                failure_message="Workspace update failed.",
-            )
-        session.cwd = result.primary_cwd or resolved_cwd
-        return result
+        async with self._mutating_session(session):
+            try:
+                if _installed_workspace(session) is not None:
+                    return await self._set_workspace_locked(session, command, warnings)
+                return await self._await_runtime_mutation_locked(
+                    session,
+                    command,
+                    WorkspaceUpdated,
+                    timeout_message=f"Timed out waiting for workspace update: {resolved_cwd}",
+                    failure_message="Workspace update failed.",
+                )
+            finally:
+                self._sync_workspace_cwd(session)
+
+    @staticmethod
+    def _sync_workspace_cwd(session: ManagedSession) -> None:
+        """Read the committed cwd, including when post-install work was cancelled."""
+        workspace = session.host.engine.workspace
+        if workspace is not None:
+            session.cwd = workspace.primary_cwd
 
     async def _set_workspace_locked(
         self, session: ManagedSession, command: WorkspaceChange, warnings: list[Warning] | None
@@ -1456,15 +1573,138 @@ class AcpSessionManager:
         finally:
             await bus.unsubscribe(Warning, receive)
             await bus.unsubscribe(WorkspaceChangeFinished, receive)
-            # Cancellation during post-install cleanup can leave a committed cwd.
-            if (workspace := session.host.engine.workspace) is not None:
-                session.cwd = workspace.primary_cwd
         if isinstance(terminal, Error):
-            raise AcpSessionError(terminal.message or terminal.code or "Workspace update failed.")
+            raise _WorkspaceChangeError(terminal)
         if terminal is None:
             logger.debug("No WorkspaceChangeFinished for request %s", command.event_id)
             raise AcpSessionError("Workspace update failed.")
         return terminal
+
+    @contextlib.asynccontextmanager
+    async def workspace_command_session(self, session: ManagedSession) -> AsyncGenerator[None]:
+        # Runtime mutations may have to acquire prompt_lock to retire the host.
+        async with self._mutating_session(session), session.prompt_lock:
+            if self.get(session.session_id) is not session:
+                raise AcpSessionError(f"ACP session is not active: {session.session_id}")
+            yield
+
+    async def run_workspace_command_locked(
+        self, session: ManagedSession, command: WorkspaceCommand, *, warnings: list[Warning], cancels: int
+    ) -> tuple[WorkspaceCommandReply, WorkspaceUpdated | None] | None:
+        """Apply a workspace command under the session's runtime mutation lock.
+
+        Returns None if Stop abandoned the command before it wrote or installed anything.
+        """
+        stop = asyncio.Event()
+        session.workspace_stop = stop
+        try:
+            return await self._run_workspace_command(session, command, warnings=warnings, cancels=cancels, stop=stop)
+        finally:
+            session.workspace_stop = None
+
+    async def _run_workspace_command(
+        self,
+        session: ManagedSession,
+        command: WorkspaceCommand,
+        *,
+        warnings: list[Warning],
+        cancels: int,
+        stop: asyncio.Event,
+    ) -> tuple[WorkspaceCommandReply, WorkspaceUpdated | None] | None:
+        if session.cancels_requested != cancels:
+            return None
+        registry = self._state_store.workspace_registry
+        if registry is None:
+            return WorkspaceCommandReply((WORKSPACE_UPDATE_FAILED.bind(),), error=True), None
+        current = _installed_workspace(session)
+        if current is not None:
+            session.shown_workspaces.setdefault(current.name.casefold(), current)
+        if command.action == "new":
+            reply = await _create_workspace_for_acp(registry, command.argument, session, current, stop)
+        elif command.action == "switch" and not command.argument:
+            snapshot = await _unless_stopped(
+                stop, run_abandonable("icode-workspace-registry", registry.snapshot), abandon=True
+            )
+            if snapshot is None:
+                return None
+            if snapshot.error is not None:
+                return WorkspaceCommandReply((snapshot.error.display_message,), error=True), None
+            workspaces = tuple(item for item in snapshot.workspaces if not is_unspecified_workspace_name(item.name))
+            session.shown_workspaces.update((item.name.casefold(), item) for item in workspaces)
+            return list_workspaces(workspaces, current), None
+        else:
+            cwd, session_id = session.cwd, session.session_id
+            has_messages = command.action == "switch" and bool(session.host.engine.history_messages)
+            known = session.shown_workspaces.get(command.argument.casefold())
+
+            def prepare() -> WorkspaceCommandReply:
+                if command.action == "switch":
+                    return select_workspace_for_acp(
+                        registry,
+                        command.argument,
+                        current=current,
+                        cwd=cwd,
+                        session_id=session_id,
+                        has_messages=has_messages,
+                    )
+                return manage_workspace(
+                    registry,
+                    command,
+                    current=current,
+                    cwd=cwd,
+                    session_id=session_id,
+                    shown=(known,) if known else None,
+                )
+
+            reply = await _unless_stopped(stop, run_abandonable("icode-workspace-command", prepare), abandon=True)
+        if reply is None:
+            return None
+        if reply.change is None:
+            session.remember_workspace(reply.observed_workspace)
+            return reply, None
+        # Creation writes a definition before joining it. A stop can still abandon the join.
+        created = reply.created
+        session.remember_workspace(created)
+        change = replace(reply.change, stop=stop)
+        edited = change.edit_workspace
+        receipt_workspace = reply.observed_workspace or created or change.delete_workspace
+        if edited is not None:
+            receipt_workspace = edited.expected
+        warning_start = len(warnings)
+        if session.closing and not stop.is_set():
+            stop.set()
+        try:
+            updated = None
+            if not stop.is_set():
+                updated = await _unless_stopped(
+                    stop, self._set_workspace_locked(session, change, warnings), abandon=False
+                )
+            if updated is None:
+                return (WorkspaceCommandReply((WORKSPACE_CREATED.bind(name=created.name),)), None) if created else None
+            session.remember_workspace(reply.observed_workspace)
+            if command.action == "rename" and edited is not None:
+                session.remember_workspace(replace(edited.expected, name=edited.name))
+            session.remember_workspace(change.delete_workspace)
+            if created is not None:
+                reply = replace(reply, messages=(ACP_CREATED_AND_MOVED.bind(name=created.name),))
+        except _WorkspaceChangeError as error:
+            session.remember_workspace_receipt(receipt_workspace, error.error)
+            display = error.error.display_message or WORKSPACE_UPDATE_FAILED.bind()
+            # The workspace was saved before entering it failed: report both, as the TUI does.
+            saved = (WORKSPACE_CREATED.bind(name=reply.created.name),) if reply.created is not None else ()
+            return WorkspaceCommandReply((*saved, display), error=True), None
+        finally:
+            self._sync_workspace_cwd(session)
+            for warning in warnings[warning_start:]:
+                session.remember_workspace_receipt(receipt_workspace, warning)
+        if (
+            reply.created is not None
+            and updated is not None
+            and updated.workspace is not None
+            and updated.workspace.id == reply.created.id
+        ):
+            reply = replace(reply, messages=(*reply.messages, ADD_REFERENCE_FOLDERS_HINT.bind()))
+        return reply, updated
 
     async def begin_close(self, session_id: str) -> None:
         """Stop prompt admission for a session about to be closed.
@@ -1476,54 +1716,85 @@ class AcpSessionManager:
         teardown would then wedge behind. No-op when the session is not
         active.
         """
-        async with self._lock:
+        async with self._saved_session_lock(session_id):
             session = self._sessions.get(session_id)
             if session is not None:
-                session.closing = True
+                session.begin_close()
 
-    async def close(self, session_id: str) -> None:
-        """Close an active session."""
-        async with self._lock:
+    async def close(self, session_id: str, *, expected: ManagedSession | None = None) -> None:
+        """Close an active session, optionally only if it is the expected host."""
+        async with self._saved_session_lock(session_id):
             session = self._sessions.get(session_id)
-            if session is not None:
-                session.closing = True
-                async with session.prompt_lock:
-                    self._sessions.pop(session_id, None)
-                    await session.shutdown()
+            if session is None or (expected is not None and session is not expected):
+                return
+            session.begin_close()
+        await self._close_claimed_session(session)
+
+    async def _close_claimed_session(self, session: ManagedSession) -> None:
+        # Keep the closing entry until its host is shut down to fence same-ID loads.
+        # Another session remains free to load or close while this one drains.
+        async with session.prompt_lock:
+            if self._sessions.get(session.session_id) is not session:
+                return
+            try:
+                await finish_close(asyncio.create_task(session.shutdown()))
+            finally:
+                if self._sessions.get(session.session_id) is session:
+                    self._sessions.pop(session.session_id)
 
     async def begin_delete_session(self, *, cwd: str | None, session_id: str) -> str:
         """Validate a delete request, stop prompt admission, and return the canonical id.
 
         Applies workspace scoping and short-id canonicalization, then marks an
-        active target closing — validation first, inside one lock critical
-        section, so a rejected request has no side effects. Callers release
+        active target closing. Validation runs before the per-ID claim, so a
+        rejected request has no side effects. Callers release
         per-session waits under the canonical id next and finish with
         :meth:`finish_delete_session`; a prompt queued behind the released
         turn then fails its re-check instead of starting a turn the teardown
         would wedge behind.
         """
-        async with self._lock:
-            resolved_cwd = self._resolve_requested_cwd(cwd)
-            canonical_id, meta = await self._resolve_session_meta(session_id)
+        resolved_cwd = await run_abandonable("icode-acp-workspace", self._resolve_requested_cwd, cwd)
+        canonical_id, meta = await self._resolve_session_meta(session_id)
+        async with self._saved_session_lock(canonical_id):
+            if canonical_id in self._delete_claims:
+                raise AcpSessionError(f"ACP session is already being deleted: {canonical_id}")
             session = self._sessions.get(canonical_id)
-            if session is not None and _installed_workspace(session) is not None:
-                self._validate_active_cwd(session, resolved_cwd)
+            active_cwd = session.cwd if session is not None else None
+            installed = _installed_workspace(session) if session is not None else None
+            if session is not None and installed is not None:
+                await self._validate_active_cwd(session, resolved_cwd)
             else:
-                self._validate_saved_cwd(meta, resolved_cwd, snapshot=RegistrySnapshot() if session else None)
+                await run_abandonable(
+                    "icode-acp-workspace",
+                    self._validate_saved_cwd,
+                    meta,
+                    resolved_cwd,
+                    snapshot=RegistrySnapshot() if session is not None else None,
+                )
+            if self._sessions.get(canonical_id) is not session or (
+                session is not None and (session.cwd != active_cwd or _installed_workspace(session) != installed)
+            ):
+                raise AcpSessionError(f"ACP session changed before deletion: {canonical_id}")
             if session is not None:
-                session.closing = True
+                session.begin_close()
+            self._delete_claims[canonical_id] = session
             return canonical_id
 
     async def finish_delete_session(self, canonical_id: str) -> None:
         """Tear down and delete a session claimed by :meth:`begin_delete_session`."""
-        async with self._lock:
+        async with self._saved_session_lock(canonical_id):
+            if canonical_id not in self._delete_claims:
+                raise AcpSessionError(f"No pending deletion for ACP session: {canonical_id}")
+            expected = self._delete_claims[canonical_id]
             session = self._sessions.get(canonical_id)
-            if session is not None:
-                session.closing = True
-                async with session.prompt_lock:
-                    self._sessions.pop(canonical_id, None)
-                    await session.shutdown()
-            await self._state_store.delete_session(canonical_id)
+            try:
+                if session is not None:
+                    if session is not expected:
+                        raise AcpSessionError(f"ACP session changed before deletion: {canonical_id}")
+                    await self._close_claimed_session(session)
+                await self._state_store.delete_session(canonical_id)
+            finally:
+                self._delete_claims.pop(canonical_id)
 
     async def delete_session(self, *, cwd: str | None, session_id: str) -> None:
         """Delete a saved session scoped to this ACP process cwd."""
@@ -1535,7 +1806,7 @@ class AcpSessionManager:
         sessions = list(self._sessions.values())
         self._sessions.clear()
         for session in sessions:
-            session.closing = True
+            session.begin_close()
         for session in sessions:
             async with session.prompt_lock:
                 await session.shutdown()
@@ -1580,7 +1851,7 @@ class AcpSessionManager:
         return meta.updated_at > primary_meta.updated_at
 
     def _resolve_active_session(self, session_id: str) -> ManagedSession | None:
-        """Resolve an already-active session without consulting persisted session listings."""
+        """Resolve a registered host without consulting persisted session listings."""
         raw = (session_id or "").strip()
         if not raw:
             msg = "session_id is required."
@@ -1638,6 +1909,8 @@ class AcpSessionManager:
             raise AcpSessionError(msg)
         resolved = resolve_workspace_directory(saved_cwd) if workspace is not None else saved_cwd
         if resolved is None or not os.path.isdir(resolved):
+            if workspace is not None:
+                raise AcpSessionError(str(MissingWorkspacePrimary(saved_cwd, workspace_name=workspace.name)))
             msg = (
                 f"working directory of session '{session_short_id(meta.session_id)}' no longer exists: "
                 f"{surrogate_safe_text(saved_cwd)}"
@@ -1654,10 +1927,20 @@ class AcpSessionManager:
             raise AcpSessionError(msg)
         return workspace
 
-    def _validate_active_cwd(self, session: ManagedSession, requested_cwd: str) -> Workspace | None:
+    async def _validate_active_cwd(self, session: ManagedSession, requested_cwd: str) -> Workspace | None:
         workspace = _installed_workspace(session)
-        cwd = _catalog_cwd(session.cwd, workspace)
-        if _workspace_cwd_matches(cwd, requested_cwd, has_workspace=workspace is not None):
+        session_cwd = session.cwd
+        cwd = _catalog_cwd(session_cwd, workspace)
+        matches = await run_abandonable(
+            "icode-acp-workspace", _workspace_cwd_matches, cwd, requested_cwd, has_workspace=workspace is not None
+        )
+        if (
+            self._sessions.get(session.session_id) is not session
+            or session.cwd != session_cwd
+            or _installed_workspace(session) != workspace
+        ):
+            raise AcpSessionError(f"ACP session changed during directory validation: {session.session_id}")
+        if matches:
             return workspace
         logger.warning(
             "ACP active session load cwd mismatch for %s: active cwd %s requested cwd %s",
@@ -1964,6 +2247,130 @@ def _extra_dirs_match(requested: list[str], roots: list[str]) -> bool:
     return len(requested) == len(roots) and all(
         _same_dir(req, have) for req, have in zip(requested, roots, strict=True)
     )
+
+
+def list_workspaces(workspaces: tuple[Workspace, ...], current: Workspace | None) -> WorkspaceCommandReply:
+    rows = [
+        (ACP_CURRENT_LIST_ENTRY if current is not None and current.id == item.id else ACP_LIST_ENTRY).bind(
+            name=item.name, path=DisplayPath(item.primary_cwd)
+        )
+        for item in workspaces
+    ]
+    rows.append((ACP_CURRENT_UNSPECIFIED if current is None else UNSPECIFIED).bind())
+    return WorkspaceCommandReply((*rows, ACP_LIST_FOOTER.bind()), list_count=len(rows))
+
+
+def select_workspace_for_acp(
+    registry: WorkspaceRegistry,
+    name: str,
+    *,
+    current: Workspace | None,
+    cwd: str,
+    session_id: str,
+    has_messages: bool,
+) -> WorkspaceCommandReply:
+    """Switch the workspace in the editor's existing working directory."""
+    snapshot = registry.snapshot()
+    if snapshot.error is not None:
+        return WorkspaceCommandReply((snapshot.error.display_message,), error=True)
+    saved_id = snapshot.workspace_id_for_session(session_id)
+    if is_unspecified_workspace_name(name):
+        change = (
+            workspace_change(None, session_id)
+            if current is not None
+            else WorkspaceChange(workspace_operation=WorkspaceOperation.ALIGN_MEMBERSHIP, session_id=session_id)
+            if saved_id is not None
+            else None
+        )
+        return WorkspaceCommandReply((ACP_MOVED_TO_UNSPECIFIED.bind(),), change)
+    try:
+        target = find_workspace_by_name(snapshot, name)
+    except WorkspaceRegistryError as error:
+        return WorkspaceCommandReply((error.display_message,), error=True)
+    if current is not None and current.id == target.id:
+        change = (
+            WorkspaceChange(
+                workspace_operation=WorkspaceOperation.ALIGN_MEMBERSHIP, workspace_id=current.id, session_id=session_id
+            )
+            if saved_id != target.id
+            else None
+        )
+        return WorkspaceCommandReply(
+            (ACP_ALREADY_IN_WORKSPACE.bind(name=target.name),), change, observed_workspace=target
+        )
+    if (missing := target.missing_primary()) is not None:
+        return WorkspaceCommandReply(
+            (NAMED_PRIMARY_MISSING.bind(name=target.name, path=DisplayPath(missing)),),
+            error=True,
+            observed_workspace=target,
+        )
+    if not same_directory(cwd, target.primary_cwd):
+        return WorkspaceCommandReply(
+            (ACP_OPEN_PRIMARY_IN_EDITOR.bind(name=target.name, path=DisplayPath(target.primary_cwd)),),
+            observed_workspace=target,
+        )
+    message = ACP_MOVED_WITH_HISTORY if has_messages else ACP_MOVED
+    confirmation = WorkspaceConfirmation.capture(current.id if current is not None else None, cwd)
+    return WorkspaceCommandReply(
+        (message.bind(name=target.name),),
+        workspace_change(target.id, session_id, confirmation=confirmation),
+        observed_workspace=target,
+    )
+
+
+async def _create_workspace_for_acp(
+    registry: WorkspaceRegistry,
+    name: str,
+    session: ManagedSession,
+    current: Workspace | None,
+    stop: asyncio.Event,
+) -> WorkspaceCommandReply | None:
+    cwd = session.cwd
+
+    def prepare() -> WorkspaceConfirmation:
+        registry.check_folders(cwd, (), new=True)
+        return WorkspaceConfirmation.capture(current.id if current is not None else None, cwd)
+
+    def write() -> Workspace | None:
+        if stop.is_set() or session.closing:
+            return None
+        return registry.create(name, cwd, try_lock=True, folders_checked=True)
+
+    try:
+        confirmation = await _unless_stopped(stop, run_abandonable("icode-workspace-folders", prepare), abandon=True)
+        if confirmation is None:
+            return None
+        created = await retry_workspace_write(write)
+    except WorkspaceRegistryError as error:
+        return WorkspaceCommandReply((error.display_message,), error=True)
+    if created is None:
+        return None
+    return WorkspaceCommandReply(
+        (), workspace_change(created.id, session.session_id, confirmation=confirmation), created=created
+    )
+
+
+async def _unless_stopped[T](stop: asyncio.Event, work: Coroutine[Any, Any, T], *, abandon: bool) -> T | None:
+    """Run a step of a workspace command; return None when Stop ended it.
+
+    With *abandon*, Stop cancels the step here; otherwise the step itself decides
+    (the engine cancels it on Stop only before a write or install).
+    """
+    task = asyncio.ensure_future(work)
+    stopped = asyncio.ensure_future(stop.wait()) if abandon else None
+    try:
+        await asyncio.wait([step for step in (task, stopped) if step is not None], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        if stopped is not None:
+            stopped.cancel()
+        # Cancelling this command, or Stop with *abandon*, ends the step with it.
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(*(step for step in (task, stopped) if step is not None), return_exceptions=True)
+    # A read and Stop ready in the same turn: Stop wins.
+    if abandon and stop.is_set():
+        return None
+    return None if task.cancelled() else task.result()
 
 
 def _installed_workspace(session: ManagedSession) -> Workspace | None:

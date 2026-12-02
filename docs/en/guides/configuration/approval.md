@@ -31,7 +31,7 @@ You can switch modes while a task is running. Approval requests that are already
 
 ### Set the default approval mode
 
-With the default settings unchanged, the TUI starts in manual approval mode on its first launch. Switching the current approval mode also updates the default for the next launch: choosing manual or automatic mode saves that mode as the default. Choosing bypass mode applies only to the current run; to avoid continuing to bypass approval protections after a restart, the default for the next launch is saved as automatic mode.
+The TUI starts in manual mode on first launch with the default settings. When you switch modes, iCode saves your choice for the next launch, including bypass. Each time the TUI starts in bypass mode, a warning reminds you that tools can run without approval.
 
 To change only the default for the next launch without changing the current approval mode, press **F10** to open **Settings** and change **Default approval mode** on the **Safety** tab. **Settings** does not offer bypass mode as a default that can be saved.
 
@@ -124,8 +124,10 @@ Approvals for a session are deleted with that session and are not copied to a br
 
 The following operations usually run without an approval dialog:
 
-- A single simple POSIX Shell command that does not access sensitive targets, such as `ls`, `cat`, or `grep`.
-- File writes within the working directory's Git repository that do not access sensitive targets.
+- Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`.
+- File writes inside a Git repository in the session's folders that do not access sensitive targets. Turn off **Allow file edits in Git repositories** in **Settings → Safety → Approval** to use the current approval mode for these writes; `auto` and `skip` rules and remembered approvals still run them directly.
+
+In the TUI, when an edit or write cannot be applied to the file, for example because the text to replace is not in it, there is no diff to ask about: the error goes back to the model without asking, and nothing is written. If the agent may not read that file without asking, the call goes through approval as usual.
 
 Automatic approval is intentionally narrow. The command must contain no pipe, redirection, glob, variable or command substitution, brace or tilde expansion, or other shell syntax that can change the words passed to the program; quoted literal text is allowed. A command with any of those constructs requires approval. PowerShell and `cmd` shell commands currently always require approval. Commands that can start another program, read secrets, or change system state are not auto-approved even when their name looks read-only — for example `rg --pre`, `less`, `more`, `tree -o`, `date -s`, `hostname`, `jq`, `find`, `xargs`, `pip`, `go version` (the Go toolchain may download a module-selected version), and `cargo --version` (a rustup proxy may install a toolchain). `ps` is limited to plain process listings, `pytest` always requires approval because a version query can load project code in older versions, and `git status`, a worktree `git diff`, or `git describe --dirty` requires approval because Git may run a configured clean or process filter. Auto-approved Git commands keep your global and system Git configuration, including `GIT_CONFIG_GLOBAL`, but execution-capable Git settings are pinned. The `read_only` shell filter is a separate, best-effort filter and is not an approval boundary; see [Agent profile reference](../../reference/agent-profile.md#tools).
 

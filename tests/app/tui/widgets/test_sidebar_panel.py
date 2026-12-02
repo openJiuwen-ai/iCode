@@ -1,16 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tests for responsive sidebar layout."""
+"""Tests for sidebar layout: its bounds, its own panels, and its tab strip's marks."""
 
 from __future__ import annotations
 
 import pytest
 from rich.cells import cell_len
-from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal
-from textual.widget import Widget
 from textual.widgets import Static, Tab, TabbedContent, Tabs
+from textual.widgets._tabs import Underline
 
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.i18n import LocaleController, LocaleSwitchStatus
@@ -18,10 +17,11 @@ from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.sidebar import buddy as buddy_module
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.app.tui.widgets.sidebar.tasks import TodoListState
+from chrys.app.tui.widgets.tab_overflow import TabOverflowMark
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.models.todos import TodoItem
 from tests.support.buddies import a_buddy
-from tests.support.waiting import wait_for, wait_until
+from tests.support.waiting import wait_for
 
 
 class SidebarSizingApp(App):
@@ -35,6 +35,13 @@ class SidebarSizingApp(App):
         with Horizontal():
             yield ChatPanel()
             yield SidebarPanel()
+
+
+class _BuddySelectedSidebarApp(SidebarSizingApp):
+    """Start with the last tab selected, so the strip has an end tab to keep whole."""
+
+    def on_mount(self) -> None:
+        self.query_one(SidebarPanel).query_one(Tabs).active = "--content-tab-tab-buddy"
 
 
 class LocalizedSidebarApp(App):
@@ -54,6 +61,29 @@ def _tab_labels(sidebar: SidebarPanel) -> list[str]:
 def _value_column(row: str, value: str) -> int:
     assert row.endswith(value)
     return cell_len(row) - 8
+
+
+def _active_tab_is_underlined(tabs: Tabs) -> bool:
+    active = tabs.active_tab
+    if active is None or not active.content_region.width:
+        return False
+    underline = tabs.query_one(Underline)
+    animator = tabs.app.animator
+    span = active.virtual_region.shrink(active.styles.gutter).column_span
+    return (
+        not animator.is_being_animated(underline, "highlight_start")
+        and not animator.is_being_animated(underline, "highlight_end")
+        and (underline.highlight_start, underline.highlight_end) == span
+    )
+
+
+def _cut_sides(tabs: Tabs, strip) -> tuple[bool, bool]:
+    """Whether a label starts left of the strip or runs past its right edge."""
+    view = strip.content_region
+    return (
+        any(tab.display and tab.content_region.x < view.x for tab in tabs.query(Tab).results(Tab)),
+        any(tab.display and tab.content_region.right > view.right for tab in tabs.query(Tab).results(Tab)),
+    )
 
 
 async def _wait_for_sidebar_width(pilot, sidebar: SidebarPanel, expected: int) -> None:
@@ -121,7 +151,7 @@ async def test_sidebar_relabels_tabs_and_current_child_chrome_in_place(monkeypat
         tabs_widget = sidebar.query_one(TabbedContent).query_one(Tabs)
         tabs_before = tuple(tabs_widget.query(Tab).results(Tab))
         assert sidebar in controller._surfaces
-        assert _tab_labels(sidebar) == ["Chat", "Tasks", "Context", "Hooks", "Debug", "Buddy"]
+        assert _tab_labels(sidebar) == ["Workspace", "Chat", "Tasks", "Context", "Hooks", "Debug", "Buddy"]
         assert str(sidebar.debug_panel.query_one(".debug-title", Static).render()) == "Event Stream"
 
         sidebar.todo_state = TodoListState(items=(TodoItem(content="done", status="completed"),))
@@ -144,7 +174,7 @@ async def test_sidebar_relabels_tabs_and_current_child_chrome_in_place(monkeypat
         assert controller.switch_locale("zh-Hans").status is LocaleSwitchStatus.EFFECTIVE_CHANGED
         tabs_after = tuple(tabs_widget.query(Tab).results(Tab))
         assert tabs_after == tabs_before
-        assert _tab_labels(sidebar) == ["对话", "任务", "上下文", "钩子", "调试", "伙伴"]
+        assert _tab_labels(sidebar) == ["工作区", "对话", "任务", "上下文", "钩子", "调试", "伙伴"]
         assert sidebar.tasks_panel.query_one("#tasks-todos").border_title == "待办 (1/1)"
         assert str(sidebar.tasks_panel.query_one("#tasks-empty", Static).render()) == "暂无待办"
         assert str(sidebar.toc_panel.query_one(".toc-empty", Static).render()) == "你的对话将显示在这里"
@@ -171,59 +201,58 @@ async def test_sidebar_relabels_tabs_and_current_child_chrome_in_place(monkeypat
     assert sidebar not in controller._surfaces
 
 
-def _wheel(event_type: type[events.MouseEvent], widget: Widget) -> events.MouseEvent:
-    """A wheel step over *widget* as the terminal sends it: screen coordinates, no widget named."""
-    x, y = widget.region.x + 1, widget.region.y
-    return event_type(
-        None, x=x, y=y, delta_x=0, delta_y=1, button=0, shift=False, meta=False, ctrl=False, screen_x=x, screen_y=y
-    )
-
-
-async def _scroll(pilot, widget: Widget, event_type: type[events.MouseEvent], strip: Widget, *, steps: int = 1) -> None:
-    """Send up to *steps* wheel steps one at a time (queued together, the same event merges into one); stop at an end.
-
-    Through the App, as the driver delivers them: the screen finds the widget under the mouse.
-    """
-    for _ in range(steps):
-        before = strip.scroll_x
-        pilot.app.post_message(_wheel(event_type, widget))
-        if not await wait_until(lambda before=before: strip.scroll_x != before, timeout=0.5, pilot=pilot):
-            return
-
-
-async def test_the_wheel_over_a_narrow_tab_strip_slides_it_to_the_cut_off_tabs() -> None:
-    async with SidebarSizingApp().run_test(size=(120, 30)) as pilot:
-        sidebar = pilot.app.query_one(SidebarPanel)
-        content = sidebar.query_one(TabbedContent)
-        tabs = content.query_one(Tabs)
-        strip = tabs.query_one("#tabs-scroll")
-        await wait_for(lambda: strip.max_scroll_x > 0, pilot=pilot, description="the tabs overflow the sidebar")
-        *_, buddy = tabs.query(Tab).results(Tab)
-        assert buddy.region.right > strip.region.right, "the last tab starts cut off"
-        await _scroll(pilot, tabs, events.MouseScrollDown, strip, steps=10)
-        await wait_for(lambda: strip.scroll_x == strip.max_scroll_x, pilot=pilot, description="slid to the end")
-        await wait_for(lambda: buddy.region.right <= strip.region.right, pilot=pilot, description="the last tab whole")
-
-        await _scroll(pilot, tabs, events.MouseScrollLeft, strip, steps=10)
-        await wait_for(lambda: strip.scroll_x == 0, pilot=pilot, description="slid back to the start")
-
-        await _scroll(pilot, tabs, events.MouseScrollRight, strip)
-        await wait_for(lambda: strip.scroll_x > 0, pilot=pilot, description="a sideways wheel slides it too")
-        await _scroll(pilot, tabs, events.MouseScrollUp, strip)
-        await wait_for(lambda: strip.scroll_x == 0, pilot=pilot, description="up slides it back")
-        assert content.active == "tab-toc", "sliding the strip picks no tab"
-
-
-async def test_the_wheel_over_a_tab_pane_leaves_the_tab_strip_alone() -> None:
+@pytest.mark.asyncio
+async def test_marks_follow_the_hidden_workflow_tabs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hiding the chat-only tabs leaves fewer tabs than fit: the mark must go with them."""
+    monkeypatch.setattr("chrys.app.tui.widgets.sidebar.buddy.current_buddy", lambda: None)
     async with SidebarSizingApp().run_test(size=(120, 30)) as pilot:
         sidebar = pilot.app.query_one(SidebarPanel)
         tabs = sidebar.query_one(TabbedContent).query_one(Tabs)
         strip = tabs.query_one("#tabs-scroll")
-        await wait_for(lambda: strip.max_scroll_x > 0, pilot=pilot, description="the tabs overflow the sidebar")
-        pane_child = sidebar.toc_panel
-        # A positive control first: the same event over the strip does move it.
-        await _scroll(pilot, tabs, events.MouseScrollRight, strip)
-        await wait_for(lambda: strip.scroll_x > 0, pilot=pilot, description="the strip moved")
-        moved = strip.scroll_x
-        pilot.app.post_message(_wheel(events.MouseScrollRight, pane_child))
-        assert not await wait_until(lambda: strip.scroll_x != moved, timeout=0.3, pilot=pilot)
+        right = sidebar.query_one(".-right", TabOverflowMark)
+        await wait_for(lambda: strip.max_scroll_x > 0 and right.visible and right.shown, pilot=pilot)
+
+        sidebar.set_workflow_mode(True)
+        await wait_for(
+            lambda: strip.max_scroll_x == 0 and not right.visible, pilot=pilot, description="Chat-only tabs hidden"
+        )
+
+        sidebar.set_workflow_mode(False)
+        await wait_for(lambda: right.visible and right.shown, pilot=pilot, description="Chat-only tabs back")
+
+
+@pytest.mark.asyncio
+async def test_showing_the_sidebar_again_realigns_the_selected_tab(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hiding and showing the panel leaves the selected tab whole, underlined and its marks truthful."""
+    monkeypatch.setattr("chrys.app.tui.widgets.sidebar.buddy.current_buddy", lambda: None)
+    async with _BuddySelectedSidebarApp().run_test(size=(120, 30)) as pilot:
+        sidebar = pilot.app.query_one(SidebarPanel)
+        tabs = sidebar.query_one(TabbedContent).query_one(Tabs)
+        strip = tabs.query_one("#tabs-scroll")
+        left = sidebar.query_one(".-left", TabOverflowMark)
+        right = sidebar.query_one(".-right", TabOverflowMark)
+
+        def aligned() -> bool:
+            active = tabs.active_tab
+            return (
+                tabs.active == "--content-tab-tab-buddy"
+                and active is not None
+                and _active_tab_is_underlined(tabs)
+                and strip.scrollable_content_region.contains_region(active.region)
+            )
+
+        await wait_for(
+            aligned,
+            pilot=pilot,
+            description="the selected Buddy tab is whole and underlined",
+        )
+
+        sidebar.display = False
+        await wait_for(lambda: not sidebar.display, pilot=pilot, description="the sidebar is hidden")
+        sidebar.display = True
+        await wait_for(
+            lambda: sidebar.display and aligned(),
+            pilot=pilot,
+            description="Buddy is aligned again",
+        )
+        assert (left.shown, right.shown) == _cut_sides(tabs, strip)

@@ -1278,12 +1278,14 @@ def test_welcome_rollback_keeps_logo_metadata_and_suppresses_chdir_marker() -> N
     terminal_title_cwds: list[str] = []
 
     class _FakePanel:
+        session_id = ""
         border_subtitle = None
 
         async def clear(self) -> None:
             calls.append(("clear", None))
 
         def set_session_id(self, session_id: str) -> None:
+            self.session_id = session_id
             calls.append(("session_id", session_id))
 
         def set_workspace_cwd(self, cwd: str) -> None:
@@ -1354,6 +1356,7 @@ def test_welcome_rollback_keeps_logo_metadata_and_suppresses_chdir_marker() -> N
         _suggestions=SimpleNamespace(discard_file_index=lambda: None),
         query_one=query_one,
         _update_toc=lambda: calls.append(("toc", None)),
+        _workspace_sessions_changed=lambda: calls.append(("workspace_sessions_changed", None)),
         _session_title=fake_session_title(
             set_terminal_title_for_cwd=terminal_title_cwds.append,
             reset_session_title_state=lambda: calls.append(("reset_title_state", None)),
@@ -1371,6 +1374,7 @@ def test_welcome_rollback_keeps_logo_metadata_and_suppresses_chdir_marker() -> N
         _make_rollback_controller_for_test(screen).on_result(RollbackResult(session_id="session-1", target_turn=0))
     )
     assert ("reset_title_state", None) in calls
+    assert calls.count(("workspace_sessions_changed", None)) == 1
     asyncio.run(make_session_handler(screen).on_workspace_updated(WorkspaceUpdated(primary_cwd="/repo/next")))
 
     assert state.run.has_messages is False
@@ -1399,12 +1403,14 @@ def test_welcome_rollback_clears_todo_state() -> None:
     """Rolling back to turn 0 clears the Tasks panel alongside the welcome reset."""
 
     class _FakePanel:
+        session_id = ""
         border_subtitle = None
 
         async def clear(self) -> None:
             return
 
         def set_session_id(self, session_id: str) -> None:
+            self.session_id = session_id
             return
 
         def set_workspace_cwd(self, cwd: str) -> None:
@@ -1454,6 +1460,7 @@ def test_welcome_rollback_clears_todo_state() -> None:
         todo_state=TodoListState(items=(TodoItem(content="obsolete", status="in_progress"),)),
         query_one=query_one,
         _update_toc=lambda: None,
+        _workspace_sessions_changed=lambda: None,
         _session_title=fake_session_title(),
         notify=lambda *_args, **_kwargs: None,
         _debug=lambda *_args: None,

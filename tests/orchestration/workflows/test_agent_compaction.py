@@ -123,6 +123,7 @@ async def test_parallel_node_compactions_archive_reduce_context_and_publish_node
         workspace=Workspace.from_cwd(str(tmp_path)),
         settings=Settings(),
         approval_mode=lambda: ApprovalMode.BYPASS,
+        allow_git_writes=lambda: True,
         approval_judge_for=lambda _model: None,
         hook_manager=hooks,
         mutation_tracker=None,

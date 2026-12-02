@@ -13,6 +13,8 @@ For steps to change settings in the terminal user interface (TUI) and when those
 
 Quit all running iCode instances before upgrading. iCode rewrites old names in settings, approval files, and workflow records once, keeping the originals in `<config_dir>/backups/<version>/`. Older versions cannot use rewritten data or data saved in the new format, including pending hook jobs and workflows continued after upgrading. To keep the option of going back, back up the entire configuration directory and any session directory stored elsewhere. Restore files from `backups/<version>/` to their original locations. Restore `backups/<version>/sessions/` to your actual session directory, the `sessions/` subdirectory of `storage.session_root_dir` if set. A `.<sha256>` suffix marks another original of the same file, backed up later. Use the copy without a suffix by default.
 
+This backup also keeps the original `settings.yaml` when iCode imports old notification preferences or updates a retired theme or buddy model setting. If the backup cannot be written, iCode leaves the original settings in place.
+
 iCode looks for `.chrys/settings.yaml` only in the current session's working directory. It does not search parent directories or subdirectories.
 
 UTF-8 is recommended for settings files. iCode also detects common legacy encodings such as GBK/GB18030 and BOM-marked UTF-16/UTF-32. Settings are always saved as UTF-8.
@@ -73,6 +75,7 @@ The `approval` keys control approval behavior when an agent requests an operatio
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
 | `approval.default_mode` | `CHRYS_DEFAULT_APPROVAL_MODE` | `manual` | String; `manual` for manual approval, `auto` for automatic approval, or `bypass` to bypass approval. Setting the default mode does not switch the current session's mode |
+| `approval.allow_git_writes` | `CHRYS_APPROVAL_ALLOW_GIT_WRITES` | `true` | Boolean; when off, Git repository file writes and edits use the current approval mode. Applies immediately in Settings; after editing the file directly, run `/reload`. Working directories cannot override it; invalid values fall through to lower-priority sources |
 | `approval.auto_review` | `CHRYS_APPROVAL_AUTO_REVIEW` | `direct` | `direct` selects **Direct review**; `formal` selects **Individual risk checks**, which ask you to confirm detected risks such as file deletion or code publication. See [Choose how automatic review works](../guides/configuration/approval.md#choose-how-automatic-review-works). Used only in `auto` mode. Close Settings to apply changes made there; after editing the file directly, run `/reload`. Set it in your user settings; working directories cannot override it. Invalid values use `direct` |
 | `approval.timeout_seconds` | `CHRYS_APPROVAL_TIMEOUT_SECONDS` | `0` | Integer; seconds to wait for human approval in TUI and ACP. `0` disables the timeout; positive values set a deadline. Negative values are raised to `0`. Timeout rejects the tool call. Restart iCode to apply |
 | `ui.approval.defer_while_judging` | None | `true` | Boolean; in automatic mode, whether the TUI opens the approval dialog only when the approval judge model flags a call or evaluation fails. `false` opens it at once while the call is evaluated. The ACP server and `icode run` ignore it |
@@ -80,7 +83,7 @@ The `approval` keys control approval behavior when an agent requests an operatio
 | `workdir.hooks_enabled` | None | `false` | Boolean; whether to load working directory hooks from `.chrys/hooks` in the working directory. Must be enabled in user settings. Does not affect user-level hooks |
 | `workdir.skills_enabled` | None | `false` | Boolean; whether to load working directory skills from `.agents/skills` in the working directory. Must be enabled in user settings. The agent's own “Load skills from working folder” option must also stay on |
 
-If you manually set the default approval mode to `bypass` in YAML or an environment variable, approval is bypassed the next time iCode starts with that default. When you switch to `bypass` with `/approval` in the TUI, iCode saves `auto` as the default mode; the TUI Settings dialog does not offer `bypass`.
+Use `/approval bypass` to switch to bypass mode and save it as the default. If you set `CHRYS_DEFAULT_APPROVAL_MODE`, its value takes precedence at startup and appears as read-only in Settings. Whenever the TUI starts in bypass mode, it warns that tools can run without approval.
 
 Working directory settings, working directory hooks, and working directory skills come from the repository you open, so all three are off by default and each is turned on separately: enabling one does not enable the others. When the working directory has any of them that are off, iCode shows a notice naming the setting to turn on. Hooks are external commands that iCode runs on specific events; for authoring and configuration, see [Configure and write hooks](../guides/extensions/hooks.md). For skills, see [Install and use skills](../guides/extensions/skills.md).
 

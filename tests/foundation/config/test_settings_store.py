@@ -181,6 +181,23 @@ def _write_user_env(config_dir: Path, text: str) -> Path:
     return path
 
 
+def test_git_write_preference_defaults_falls_through_and_rejects_workdir(
+    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "approval.allow_git_writes"
+    assert load_settings(env={}).settings.approval_allow_git_writes is True
+    monkeypatch.setenv("CHRYS_APPROVAL_ALLOW_GIT_WRITES", "invalid")
+    freeze_process_env()
+    persist({key: False, "workdir.config_enabled": True})
+    assert load_settings().settings.approval_allow_git_writes is False
+    project = tmp_path / "project"
+    (project / ".chrys").mkdir(parents=True)
+    (project / ".chrys" / "settings.yaml").write_text("approval:\n  allow_git_writes: true\n", encoding="utf-8")
+    loaded = load_settings(workdir=project)
+    assert loaded.settings.approval_allow_git_writes is False
+    assert loaded.source_for(key).layer is Source.USER
+
+
 def test_auto_review_defaults_and_persists(config_dir: Path) -> None:
     key = "approval.auto_review"
     freeze_process_env()
@@ -358,10 +375,10 @@ def test_persist_rejects_a_value_of_the_wrong_type_with_the_kind_it_expected(con
     assert result.rejected["session.title.auto"].reason is CoerceReason.EXPECTED_BOOL
 
 
-def test_persist_downgrades_bypass_to_auto(config_dir: Path) -> None:
+def test_persist_keeps_bypass(config_dir: Path) -> None:
     result = persist({"approval.default_mode": "bypass"})
     assert result.ok
-    assert result.written == {"approval.default_mode": "auto"}
+    assert result.written == {"approval.default_mode": "bypass"}
 
 
 def test_persist_refuses_unknown_and_runtime_only_keys(config_dir: Path) -> None:

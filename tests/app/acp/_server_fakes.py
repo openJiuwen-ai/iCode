@@ -161,6 +161,9 @@ class _FakeEngine:
             system_overhead_tokens=self.usage.system_overhead_tokens,
         )
 
+    def tool_kind_for_name(self, name: str) -> str:
+        return name
+
     def available_rollback_turns(self) -> list[int]:
         return list(self.rollback_turns)
 
@@ -203,6 +206,7 @@ class _FakeSession:
     _turns_reserved: int = 0
     cancels_requested: int = 0
     closing: bool = False
+    workspace_stop: asyncio.Event | None = None
     answer_message_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
@@ -217,6 +221,11 @@ class _FakeSession:
 
     def release_turn(self) -> None:
         self._turns_reserved = max(0, self._turns_reserved - 1)
+
+    def begin_close(self) -> None:
+        self.closing = True
+        if self.workspace_stop is not None:
+            self.workspace_stop.set()
 
 
 class _FakeStateStore:
@@ -523,7 +532,8 @@ class _FakeLoadManager:
     def list_model_profiles(self) -> list[dict[str, object]]:
         return [{"id": "m1", "name": "Model", "modelId": "gpt"}]
 
-    async def close(self, session_id: str) -> None:
+    async def close(self, session_id: str, *, expected: _LoadedSession | None = None) -> None:
+        assert expected is None or expected is self.session
         self.closed.append(session_id)
 
 

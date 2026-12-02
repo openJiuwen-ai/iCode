@@ -23,10 +23,12 @@ if TYPE_CHECKING:
 
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.i18n import MessageRef, msg
-from chrys.foundation.models.session_surface import SessionSurface
+from chrys.foundation.models.session_surface import SessionSurface, parse_session_surface
 from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.platform.files import atomic_write_text as _common_atomic_write_text
+from chrys.foundation.platform.files import open_binary_read_with_retry
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.foundation.util.session_ids import (
     normalized_session_id,
@@ -57,7 +59,12 @@ from chrys.service.state._session_files import _ensure_lock_parent as _ensure_lo
 from chrys.service.state._session_files import _is_string_keyed_dict as _is_string_keyed_dict
 from chrys.service.state._session_files import _session_short_id as _session_short_id
 from chrys.service.state._session_files import atomic_copy_file as atomic_copy_file
-from chrys.service.state._session_files import dump_session_envelope, linked_recovery_active_lock, read_session_envelope
+from chrys.service.state._session_files import (
+    dump_session_envelope,
+    linked_recovery_active_lock,
+    read_session_envelope,
+    validated_checkpoint,
+)
 from chrys.service.state._session_files import legacy_session_files as legacy_session_files
 from chrys.service.state._session_files import make_junction_dropping_ignore as make_junction_dropping_ignore
 from chrys.service.state._session_files import parse_snapshot_turn as parse_snapshot_turn
@@ -224,7 +231,7 @@ class StateStore(Protocol):
         seed: SideQuestionSessionSeed,
         *,
         cancelled: threading.Event | None = None,
-    ) -> None: ...
+    ) -> bool: ...
     async def save_session(
         self,
         session_id: str,
@@ -278,6 +285,7 @@ class StateStore(Protocol):
     async def load_recovery_session(self, session_id: str) -> dict[str, Any] | None: ...
     async def load_recovery_session_meta(self, session_id: str) -> SessionMeta | None: ...
     def delete_recovery_session(self, session_id: str) -> None: ...
+    def discard_ignored_recovery_under_write_lock(self, session_id: str) -> None: ...
     async def recovery_session_wins(self, session_id: str) -> bool: ...
     async def load_workflow_session(self, session_id: str) -> WorkflowSessionState | None: ...
     async def load_session(
@@ -310,7 +318,9 @@ class StateStore(Protocol):
     async def resolve_startup_session(self, selector: str, *, require_inactive: bool = False) -> SessionMeta | None: ...
     async def list_sessions(self, *, kind: Literal["chat", "workflow"] | None = None) -> list[SessionMeta]: ...
     async def load_latest_session_id(self, *, chat_only: bool = False) -> str | None: ...
-    async def open_session_listing(self, *, kind: Literal["chat", "workflow"]) -> SessionListing: ...
+    async def open_session_listing(
+        self, *, kind: Literal["chat", "workflow"], repair: bool = True
+    ) -> SessionListing: ...
     async def load_session_page(
         self,
         listing: SessionListing,
@@ -326,7 +336,13 @@ class StateStore(Protocol):
         custom_title: str | None = None,
         generated_title: str | None = None,
     ) -> SessionMeta | None: ...
-    def fork_session(self, parent_session_id: str, *, last_surface: SessionSurface | None = None) -> str: ...
+    def fork_session(
+        self,
+        parent_session_id: str,
+        *,
+        last_surface: SessionSurface | None = None,
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> str: ...
     async def delete_session(self, session_id: str, *, allow_active: bool = False) -> None: ...
 
 
@@ -399,6 +415,10 @@ def store_workspace_snapshot(store: StateStore | None) -> RegistrySnapshot:
     """The current workspace list of *store*; empty without a store or registry."""
     registry = store.workspace_registry if store is not None else None
     return registry.snapshot() if registry is not None else RegistrySnapshot()
+
+
+class _ListingStopped(Exception):
+    """The caller of a session listing stopped waiting for it."""
 
 
 class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
@@ -555,6 +575,9 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             return
         self._note_mru(lambda: self._mru.record(session_id, updated_at))
 
+    def _remove_mru(self, session_id: str) -> None:
+        self._note_mru(lambda: self._mru.remove(session_id))
+
     def _migrate_if_needed_unlocked(self, session_id: str, *, owns_active_lock: bool = False) -> Path | None:
         """Move a legacy flat into its folder, or return its path if another owner prevents migration."""
         legacy = self._legacy_path(session_id)
@@ -649,18 +672,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
     @classmethod
     def _read_checkpoint_file(cls, path: Path) -> dict[str, Any] | None:
         """Read a checkpoint candidate, ignoring objects with a damaged envelope shape."""
-        return cls._validated_checkpoint(cls._read_checkpoint_json(path))
-
-    @staticmethod
-    def _validated_checkpoint(envelope: object) -> dict[str, Any] | None:
-        if not isinstance(envelope, dict):
-            return None
-        meta = envelope.get("meta")
-        if not isinstance(meta, dict) or not meta or not isinstance(envelope.get("state", {}), dict):
-            return None
-        if "session_id" in meta and (not isinstance(meta["session_id"], str) or not meta["session_id"]):
-            return None
-        return envelope
+        return validated_checkpoint(cls._read_checkpoint_json(path))
 
     @staticmethod
     def _checkpoint_session_id(envelope: dict[str, Any] | None) -> str | None:
@@ -1158,12 +1170,15 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
 
             # Index first, commit second: a save that kept ``updated_at``
             # (unchanged visible count) is a no-op for the index.
-            self._record_mru(session_id, self._envelope_updated_at(data))
+            updated_at = self._envelope_updated_at(data)
+            self._record_mru(session_id, updated_at)
             checkpoint = self._write_session_envelope_unlocked(session_id, data)
             # The primary envelope now owns the title; a stale pending entry
             # must not resurrect it after a later clear.
             self._pending_custom_titles.pop(session_id_key(session_id), None)
-            return checkpoint
+            meta = data.get("meta")
+            surface = parse_session_surface(meta.get("last_surface")) if isinstance(meta, dict) else None
+            return replace(checkpoint, updated_at=updated_at, last_surface=surface)
 
     async def save_session(
         self,
@@ -1224,9 +1239,9 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         seed: SideQuestionSessionSeed,
         *,
         cancelled: threading.Event | None = None,
-    ) -> None:
-        """Commit a complete Q&A without replacing any main-turn checkpoint."""
-        await asyncio.to_thread(self._save_side_question_sync, session_id, entry, seed, cancelled=cancelled)
+    ) -> bool:
+        """Commit a complete Q&A and report whether it created the session's first archive."""
+        return await asyncio.to_thread(self._save_side_question_sync, session_id, entry, seed, cancelled=cancelled)
 
     def _save_side_question_sync(
         self,
@@ -1235,7 +1250,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         seed: SideQuestionSessionSeed,
         *,
         cancelled: threading.Event | None = None,
-    ) -> None:
+    ) -> bool:
         if not session_id:
             raise ValueError("Side questions require a session identity")
         directory = self.session_dir(session_id)
@@ -1243,9 +1258,10 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         # worker, so waiting for the lock cannot block them; they can invalidate a queued save.
         with FileLock(self._write_lock_path(session_id), timeout=SESSION_WRITE_LOCK_TIMEOUT_SECONDS):
             if cancelled is not None and cancelled.is_set():
-                return
+                return False
             entries = load_side_questions(directory, session_id)
-            if not session_dir_has_artifacts(directory):
+            created_archive = not session_dir_has_artifacts(directory)
+            if created_archive:
                 # A side-question-only session still needs a restorable envelope. Never overwrite
                 # a main turn's primary, recovery, or backup, even if it committed during this call.
                 data = self._build_session_envelope(
@@ -1266,6 +1282,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                 self._record_mru(session_id, self._envelope_updated_at(data))
                 self._write_session_envelope_unlocked(session_id, data)
             write_side_questions(directory, session_id, (*entries, entry))
+            return created_archive
 
     async def save_workflow_session(
         self, session_id: str, state: WorkflowSessionState, *, title: str = ""
@@ -1448,11 +1465,11 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             if busy := self._busy_recovery_lock(owners):
                 return None, busy
             # Pin the version before rechecking. Writers replace the file atomically.
-            with path.open("rb") as stream:
+            with open_binary_read_with_retry(path) as stream:
                 if busy := self._busy_recovery_lock(owners):
                     return None, busy
                 payload = stream.read()
-            return self._validated_checkpoint(json.loads(payload.decode("utf-8"))), None
+            return validated_checkpoint(json.loads(payload.decode("utf-8"))), None
         except FileNotFoundError, NotADirectoryError, ValueError, RecursionError:
             return None, None
 
@@ -1630,7 +1647,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                 raise StartupSessionInUseError(session_id, None)
             if checkpoint is None:
                 if ignore_recovery and repair:
-                    self._discard_ignored_recovery_unlocked(session_id)
+                    self.discard_ignored_recovery_under_write_lock(session_id)
                 return None
             envelope = checkpoint.envelope
             if not same_session_id(self._checkpoint_session_id(envelope), session_id):
@@ -1640,7 +1657,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             # Rollback has already swapped the primary. Retire its old sidecar
             # even if decoding the verified rollback checkpoint fails.
             if ignore_recovery and repair:
-                self._discard_ignored_recovery_unlocked(session_id)
+                self.discard_ignored_recovery_under_write_lock(session_id)
             try:
                 state = deserialize_state(envelope.get("state", {}))
             except KeyError:
@@ -1657,7 +1674,8 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                     self._delete_recovery_session_unlocked(session_id)
             return ChatRestoreData(state, meta, checkpoint.source == "recovery", envelope.get("state", {}))
 
-    def _discard_ignored_recovery_unlocked(self, session_id: str) -> None:
+    def discard_ignored_recovery_under_write_lock(self, session_id: str) -> None:
+        """Discard an ignored sidecar using the caller's session write lock and active ownership."""
         recovery, busy = self._read_startup_recovery(self._recovery_file(session_id), owns_active_lock=True)
         if busy is not None:
             return
@@ -1986,22 +2004,9 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         """Hide an unfinished delete recorded for this entry or its physical archive."""
         from chrys.service.trajectory.tombstone import pending_delete_intents
 
-        def matches(folder: Path, names: frozenset[str]) -> bool:
-            if folder.name in names:
-                return True
-            for name in names:
-                if name.lower() == folder.name.lower():
-                    with contextlib.suppress(OSError):
-                        if folder.samefile(folder.with_name(name)):
-                            return True
-            return False
-
-        if matches(directory, pending if pending is not None else pending_delete_intents(self._dir)):
-            return True
-        if directory.is_symlink() or directory.is_junction():
-            archive = directory.resolve()
-            return matches(archive, pending_delete_intents(archive.parent))
-        return False
+        return self._pending_delete_check(pending if pending is not None else pending_delete_intents(self._dir))(
+            directory
+        )
 
     def _startup_folder_meta(self, name: str, selector: str) -> SessionMeta | None:
         checkpoint, _, busy = self._select_checkpoint(name)
@@ -2189,16 +2194,56 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             generated_title=generated_title,
         )
 
-    def _session_dir_candidates(self) -> list[Path]:
+    def _session_dir_candidates(self, *, check_stop: Callable[[], None] | None = None) -> list[Path]:
         """Session folders that plausibly hold a restorable session."""
         from chrys.service.trajectory.tombstone import pending_delete_intents
 
-        candidates = session_dir_candidates(self._dir)
+        candidates = session_dir_candidates(self._dir, check_stop=check_stop)
+        if check_stop is not None:
+            check_stop()
         # A folder a delete could not finish removing (its trajectory file was
         # still open) is already gone as far as the user is concerned; listing
         # its remains would resurrect a deleted session.
-        pending = pending_delete_intents(self._dir)
-        return [candidate for candidate in candidates if not self._session_is_pending_delete(candidate, pending)]
+        is_pending = self._pending_delete_check(pending_delete_intents(self._dir))
+        live = []
+        for candidate in candidates:
+            if check_stop is not None:
+                check_stop()
+            if not is_pending(candidate):
+                live.append(candidate)
+        return live
+
+    def _pending_delete_check(self, pending: frozenset[str]) -> Callable[[str | Path], bool]:
+        """Whether a folder of this root (a path without a trailing separator) is an unfinished delete.
+
+        The delete is recorded in *pending* for the folder's name, or under
+        its archive's own root when the folder is a symlink or junction. A
+        folder whose name no intent spells in any case, and that is not a
+        link, costs only the link checks and no ``Path``.
+        """
+        from chrys.service.trajectory.tombstone import pending_delete_intents
+
+        folded = {name.lower() for name in pending}
+
+        def matches(folder: Path, names: frozenset[str]) -> bool:
+            if folder.name in names:
+                return True
+            for name in names:
+                if name.lower() == folder.name.lower():
+                    with contextlib.suppress(OSError):
+                        if folder.samefile(folder.with_name(name)):
+                            return True
+            return False
+
+        def is_pending(folder: str | Path) -> bool:
+            if os.path.basename(folder).lower() in folded and matches(Path(folder), pending):
+                return True
+            if os.path.islink(folder) or os.path.isjunction(folder):
+                archive = Path(folder).resolve()
+                return matches(archive, pending_delete_intents(archive.parent))
+            return False
+
+        return is_pending
 
     @staticmethod
     def _has_session_artifacts(session_dir: Path) -> bool:
@@ -2222,7 +2267,9 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             return None
         return resolved[0] if resolved is not None else None
 
-    def _listing_meta(self, session_dir: Path) -> tuple[SessionMeta, CatalogEntry | None] | None:
+    def _listing_meta(
+        self, session_dir: Path, *, repair: bool = True
+    ) -> tuple[SessionMeta, CatalogEntry | None] | None:
         """Resolve listing meta and, when it is cacheable, its catalog entry.
 
         Only a stable read of a valid primary with no recovery sidecar is
@@ -2232,8 +2279,9 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         exists.
         """
         short_id = session_dir.name
-        primary = session_dir / SESSION_FILE_NAME
-        recovery = session_dir / SESSION_RECOVERY_FILE_NAME
+        folder = os.fspath(session_dir)
+        primary = os.path.join(folder, SESSION_FILE_NAME)
+        recovery = os.path.join(folder, SESSION_RECOVERY_FILE_NAME)
         signature = file_signature(primary)
         recovery_present = file_signature(recovery) is not None
         if signature is not None and not recovery_present:
@@ -2244,9 +2292,19 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         lock_held = recovery_present and self._active_lock_is_held(short_id)
         # A sidecar that appears after the probe is a live writer's checkpoint: never read it.
         prefer_recovery = recovery_present and not lock_held
-        raw, source = self._resolve_effective_envelope_with_source(short_id, prefer_recovery=prefer_recovery)
-        if raw is None:
-            return None
+        if repair:
+            raw, source = self._resolve_effective_envelope_with_source(short_id, prefer_recovery=prefer_recovery)
+            if raw is None:
+                return None
+        else:
+            checkpoint, _, _ = self._select_checkpoint(short_id, prefer_recovery=prefer_recovery, include_legacy=True)
+            if checkpoint is None:
+                return None
+            raw, source = checkpoint.envelope, checkpoint.source
+            if source == "legacy":
+                identity = self._checkpoint_session_id(raw)
+                if not identity or not _matches_startup_id(short_id, identity):
+                    return None
         meta = self._session_meta_from_envelope(raw, size_bytes=0)
         stable = (
             source == "primary"
@@ -2386,19 +2444,17 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         """
         from chrys.service.trajectory.tombstone import pending_delete_intents
 
-        deleted: frozenset[str] | None = None
+        root = os.fspath(self._dir)
+        is_pending: Callable[[str | Path], bool] | None = None
 
         def is_live(short_id: str) -> bool:
-            nonlocal deleted
+            nonlocal is_pending
             if not short_id or short_id.startswith(".") or "/" in short_id or "\\" in short_id:
                 return False
-            if deleted is None:
-                deleted = pending_delete_intents(self._dir)
-            directory = self._dir / short_id
-            return (
-                not self._session_is_pending_delete(directory, deleted)
-                and file_signature(directory / SESSION_FILE_NAME) is not None
-            )
+            if is_pending is None:
+                is_pending = self._pending_delete_check(pending_delete_intents(self._dir))
+            directory = os.path.join(root, short_id)
+            return not is_pending(directory) and file_signature(os.path.join(directory, SESSION_FILE_NAME)) is not None
 
         return is_live
 
@@ -2428,12 +2484,15 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         """Metas for legacy flat-file sessions not yet migrated to folders."""
         return [meta for _path, meta in self._legacy_session_metas_with_paths(seen_session_ids)]
 
-    def _legacy_session_metas_with_paths(self, seen_session_ids: set[str]) -> list[tuple[Path, SessionMeta]]:
+    def _legacy_session_metas_with_paths(
+        self, seen_session_ids: set[str], check_stop: Callable[[], None] | None = None
+    ) -> list[tuple[Path, SessionMeta]]:
         """Legacy flat-file sessions not yet migrated to folders, with their files.
 
         Duplicate ``meta.session_id`` values — across flat files, or against
         the folder-format ids in *seen_session_ids* — keep only the first
-        occurrence, matching the pre-cache listing behavior.
+        occurrence, matching the pre-cache listing behavior. The optional
+        *check_stop* runs before each legacy file is read.
         """
         from chrys.service.trajectory.tombstone import pending_delete_intents
 
@@ -2442,6 +2501,8 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         paths = self._legacy_session_files()
         pending = pending_delete_intents(self._dir) if paths else frozenset()
         for path in paths:
+            if check_stop is not None:
+                check_stop()
             meta = self._legacy_meta_for_file(path)
             if meta is None or meta.session_id in seen:
                 continue
@@ -2459,11 +2520,13 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             if signature is not None and cached is not None and cached[0] == signature:
                 # Metadata can still match while permissions or a file-share lock
                 # prevent reads. Probe a single byte without reparsing the archive.
-                with path.open("rb", buffering=0) as stream:
+                with open_binary_read_with_retry(path, buffering=0) as stream:
                     if not stream.read(1):
                         return None
                 return copy_session_meta(cached[1])
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            _, raw = read_session_envelope(path)
+            if raw is None:
+                return None
             meta = self._session_meta_from_envelope(raw, size_bytes=path.stat().st_size)
             if signature is not None and file_signature(path) == signature:
                 with self._meta_cache_lock:
@@ -2683,7 +2746,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                 and not self._legacy_path(session_id).exists()
                 and self._legacy_meta_for_id(session_id, strict_io=True) is None
             ):
-                self._note_mru(lambda: self._mru.remove(session_id))
+                self._remove_mru(session_id)
         except OSError:
             # An unreadable flat may carry this ID even under an unrelated name.
             logger.debug("Skipping ghost prune of %s: archive unavailable", session_id, exc_info=True)
@@ -2783,13 +2846,25 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             return self._workflow_listed_at(source, meta, entry)
         return meta.updated_at
 
-    def _open_session_listing_sync(self, kind: Literal["chat", "workflow"]) -> SessionListing:
+    def _open_session_listing_sync(
+        self, kind: Literal["chat", "workflow"], stop: threading.Event | None = None, *, repair: bool = True
+    ) -> SessionListing:
+        def check_stop() -> None:
+            if stop is not None and stop.is_set():
+                # A regular listing still settles removals owed by a delete on cancellation.
+                if repair:
+                    self._settle_catalog_removals()
+                raise _ListingStopped
+
+        check_stop()
         self._refresh_catalog()
         entries: list[SessionListingEntry] = []
         seen: set[str] = set()
-        for session_dir in self._session_dir_candidates():
+        listing_meta = self._listing_meta if repair else partial(self._listing_meta, repair=False)
+        for session_dir in self._session_dir_candidates(check_stop=check_stop):
+            check_stop()
             try:
-                resolved = self._listing_meta(session_dir)
+                resolved = listing_meta(session_dir)
             except KeyError, ValueError, TypeError, OSError:
                 continue
             if resolved is None:
@@ -2808,7 +2883,8 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                         meta=self._with_workflow_status(meta),
                     )
                 )
-        for path, meta in self._legacy_session_metas_with_paths(seen):
+        for path, meta in self._legacy_session_metas_with_paths(seen, check_stop):
+            check_stop()
             if meta.kind != kind:
                 continue
             # A legacy file is migrated to its folder on first load; until then
@@ -2825,22 +2901,39 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                         meta=self._with_workflow_status(meta),
                     )
                 )
-        self._settle_listing_caches()
+        check_stop()
+        if repair:
+            self._settle_listing_caches()
         entries.sort(key=lambda item: (item.listed_at, item.session_id), reverse=True)
         return SessionListing(kind, tuple(entries))
 
-    async def open_session_listing(self, *, kind: Literal["chat", "workflow"]) -> SessionListing:
+    async def open_session_listing(self, *, kind: Literal["chat", "workflow"], repair: bool = True) -> SessionListing:
         """Snapshot the displayable sessions of *kind*, newest first, for paging and searching.
 
-        Costs a ``stat`` per session folder plus a parse for each session
+        Costs a few ``stat`` calls per session folder plus a parse for each session
         changed since it was last listed (by any process, through the
         persisted catalog). Each entry keeps the meta read: a workflow
         session's with its latest run's summary (title, input excerpt and
         status, a header and log-tail read per session), so every session can
         be searched by what its row shows; folder sizes are left to
-        :meth:`load_session_page`.
+        :meth:`load_session_page`. Cancelling the call (quitting cancels it)
+        ends the scan at the next session: the session being read and its
+        repair complete, and a catalog removal still owed is tried once. A
+        cancel seen before the scan's last check skips merging the catalog,
+        which waits for a later listing; one that comes later lets it finish.
+        A background preview can set ``repair=False`` to skip checkpoint and
+        on-disk catalog repairs and let shutdown abandon a stuck disk read.
         """
-        return await asyncio.to_thread(self._open_session_listing_sync, kind)
+        stop = threading.Event()
+        try:
+            if not repair:
+                return await run_abandonable(
+                    "icode-session-listing", self._open_session_listing_sync, kind, stop, repair=False
+                )
+            return await asyncio.to_thread(self._open_session_listing_sync, kind, stop)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
 
     def _load_session_page_sync(
         self, listing: SessionListing, surfaces: Collection[SessionSurface], page: int, page_size: int
@@ -2933,7 +3026,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                 # Still under the write lock: a same-id save recreating the
                 # session records before it can commit, so it cannot slip in
                 # between the deletion and this removal and lose its entry.
-                self._note_mru(lambda: self._mru.remove(session_id))
+                self._remove_mru(session_id)
                 # The catalog holds prompt excerpts: they go with the session.
                 self._forget_catalog_entry(session_id)
                 self._pending_custom_titles.pop(session_id_key(session_id), None)

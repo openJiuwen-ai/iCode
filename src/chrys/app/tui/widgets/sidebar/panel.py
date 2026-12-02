@@ -6,11 +6,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
+from textual import on
 from textual.content import Content
+from textual.css.scalar import Scalar
 from textual.reactive import reactive
 from textual.widget import Widget
 from textual.widgets import Tab, TabbedContent, TabPane, Tabs
 
+from chrys.app.tui import workspace_text as workspace_labels
 from chrys.app.tui.i18n import render_content
 from chrys.app.tui.widgets.sidebar.buddy import BuddyPanel
 from chrys.app.tui.widgets.sidebar.context import ContextPanel, ContextUsageState
@@ -19,6 +22,8 @@ from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview, SidebarChatP
 from chrys.app.tui.widgets.sidebar.hooks import HookRunList
 from chrys.app.tui.widgets.sidebar.tasks import TasksPanel, TodoListState
 from chrys.app.tui.widgets.sidebar.toc import ConversationToc
+from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent, narrowest_strip_width
 from chrys.foundation.i18n import MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 
@@ -29,6 +34,7 @@ _SIDEBAR_CONTEXT = msg("tui.sidebar.tab.context", fallback="Context")
 _SIDEBAR_DEBUG = msg("tui.sidebar.tab.debug", fallback="Debug")
 _SIDEBAR_BUDDY = msg("tui.sidebar.tab.buddy", fallback="Buddy")
 _SIDEBAR_TAB_LABELS: tuple[MessageDef, ...] = (
+    workspace_labels.WORKSPACE,
     _SIDEBAR_CHAT,
     _SIDEBAR_TASKS,
     _SIDEBAR_CONTEXT,
@@ -38,13 +44,13 @@ _SIDEBAR_TAB_LABELS: tuple[MessageDef, ...] = (
 )
 SIDEBAR_HOOKS_TAB = "tab-hooks"
 # Workflow runs build their own hook managers, which the run log does not record.
-_WORKFLOW_HIDDEN_TABS = ("tab-toc", "tab-tasks", SIDEBAR_HOOKS_TAB, "tab-context")
-_TAB_STRIP_SCROLL_CELLS = 4
-"""How far one wheel step moves the tab strip."""
+_WORKFLOW_HIDDEN_TABS = ("tab-workspace", "tab-toc", "tab-tasks", SIDEBAR_HOOKS_TAB, "tab-context")
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from textual.app import ComposeResult
-    from textual.events import MouseScrollDown, MouseScrollLeft, MouseScrollRight, MouseScrollUp
+    from textual.geometry import Size
 
     from chrys.app.tui.i18n import LocaleController
     from chrys.foundation.models.background_tasks import BackgroundTaskView
@@ -84,17 +90,26 @@ class SidebarPanel(Widget, can_focus=False):
     }
     """
 
-    def __init__(self, *, locale_controller: LocaleController | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        locale_controller: LocaleController | None = None,
+        before_hiding_focus: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__()
         self._locale_controller = locale_controller
+        self._before_hiding_focus = before_hiding_focus
         self._visibility_suppressors: set[str] = set()
         self._display_before_suppression = True
+        self._room: int | None = None
         self._workflow_mode = False
         self._tab_strip_focusable = False
-        self._chat_tab = "tab-toc"
+        self._home_tab = "tab-workspace"
 
     def compose(self) -> ComposeResult:
-        with TabbedContent(initial="tab-toc"):
+        with OverflowTabbedContent(initial="tab-workspace"):
+            with TabPane(self._localized_content(workspace_labels.WORKSPACE.bind()), id="tab-workspace"):
+                yield WorkspacePanel(locale_controller=self._locale_controller)
             with TabPane(self._localized_content(_SIDEBAR_CHAT.bind()), id="tab-toc"):
                 yield SidebarChatPanel(locale_controller=self._locale_controller)
             with TabPane(self._localized_content(_SIDEBAR_TASKS.bind()), id="tab-tasks"):
@@ -116,7 +131,8 @@ class SidebarPanel(Widget, can_focus=False):
     def on_mount(self) -> None:
         if self._locale_controller is not None:
             self._locale_controller.register_surface(self)
-        self.query_one(TabbedContent).query_one(Tabs).can_focus = self._tab_strip_focusable
+        tabs = self.query_one(TabbedContent).query_one(Tabs)
+        tabs.can_focus = self._tab_strip_focusable
         self.refresh_localization()
 
     def set_tab_strip_focusable(self, focusable: bool) -> None:
@@ -141,12 +157,14 @@ class SidebarPanel(Widget, can_focus=False):
         tabs = self.query_one(TabbedContent).query_one(Tabs)
         for tab, definition in zip(tabs.query(Tab).results(Tab), _SIDEBAR_TAB_LABELS, strict=True):
             tab.label = self._localized_content(definition.bind())
+        self.query_one(WorkspacePanel).refresh_localization()
         self.context_panel.refresh_localization()
         self.tasks_panel.refresh_localization()
         self.hooks_panel.refresh_localization()
         self.toc_panel.refresh_localization()
         self.query_one(DiffPreview).refresh_localization()
         self.buddy_panel.refresh_localization()
+        self._fit_room()
         self.debug_panel.refresh_localization()
 
     def _localized_content(self, reference: MessageRef) -> Content:
@@ -155,35 +173,58 @@ class SidebarPanel(Widget, can_focus=False):
             return Content.from_text(format_message(reference), markup=False)
         return render_content(controller.localizer, reference)
 
-    # The tab strip is wider than a narrow sidebar: the wheel over it (up and
-    # down too, as most mice have no sideways wheel) slides it left and right.
-    # Its own scroll box hides overflow and ignores the wheel, so these bubble here.
-    def on_mouse_scroll_down(self, event: MouseScrollDown) -> None:
-        self._slide_tab_strip(event, _TAB_STRIP_SCROLL_CELLS)
+    def _size_updated(self, size: Size, virtual_size: Size, container_size: Size, layout: bool = True) -> bool:
+        # The outer row sets the width; overflow marks follow the screen layout.
+        return super()._size_updated(size, virtual_size, container_size, layout=False)
 
-    def on_mouse_scroll_up(self, event: MouseScrollUp) -> None:
-        self._slide_tab_strip(event, -_TAB_STRIP_SCROLL_CELLS)
+    def fit_beside(self, room: int) -> None:
+        """Keep the sidebar within the *room* cells its row leaves beside the main column.
 
-    def on_mouse_scroll_right(self, event: MouseScrollRight) -> None:
-        self._slide_tab_strip(event, _TAB_STRIP_SCROLL_CELLS)
+        On a terminal too narrow for the usual minimum, the sidebar takes exactly
+        the room left instead of running past the screen's edge, where its right
+        border and the right overflow mark would be cut off. Where that room no
+        longer gives the tab strip a whole character at any scroll position, the
+        sidebar hides until the terminal is wide enough again; where it does so
+        only without the tabs' padding, the tabs drop it. Otherwise the
+        stylesheet's bounds apply.
+        """
+        self._room = room
+        self._fit_room()
 
-    def on_mouse_scroll_left(self, event: MouseScrollLeft) -> None:
-        self._slide_tab_strip(event, -_TAB_STRIP_SCROLL_CELLS)
-
-    def _slide_tab_strip(
-        self, event: MouseScrollDown | MouseScrollUp | MouseScrollLeft | MouseScrollRight, cells: int
-    ) -> None:
-        tabs = self.query_one(TabbedContent).query_one(Tabs)
-        # Where the mouse is, not ``event.widget``: the terminal's wheel events name no widget.
-        if not tabs.region.contains_point(event.screen_offset):
+    def _fit_room(self) -> None:
+        """Size the sidebar to the room left, and hide it where its tab strip could show no whole character."""
+        if self._room is None or not self.is_mounted:
             return
-        event.stop()
-        # Forced: the strip hides its overflow, so it takes no scroll of its own.
-        tabs.query_one("#tabs-scroll").scroll_relative(x=cells, animate=False, force=True)
+        room = self._room
+        tabs = self.query_one(TabbedContent).query_one(Tabs)
+        hidden = room < self.styles.gutter.width + narrowest_strip_width(tabs)
+        if hidden and self.display and self.has_focus_within and self._before_hiding_focus is not None:
+            self._before_hiding_focus()
+        self.suppress_visibility("narrow-terminal", hidden)
+        # Both bounds: below the usual minimum, the sidebar's 30% can still be wider than the room.
+        # The stylesheet's minimum, not the inline one this sets.
+        usual = self.styles.base.min_width
+        usual_min_width = 0 if usual is None else int(usual.resolve(self.app.size, self.app.size))
+        bound = Scalar.from_number(max(room, 0)) if room < usual_min_width else None
+        # Clearing a scalar through its setter requests layout even when already clear.
+        # Keep both inline bounds current while hidden; showing the panel lays it out.
+        min_changed = self.styles.set_rule("min_width", bound)
+        max_changed = self.styles.set_rule("max_width", bound)
+        if self.display and (min_changed or max_changed):
+            self.refresh(layout=True)
 
     def toggle(self) -> None:
         if not self._visibility_suppressors:
-            self.display = not self.display
+            self._set_panel_display(not self.display)
+
+    def _set_panel_display(self, visible: bool) -> None:
+        self.display = visible
+        if visible:
+            self.query_one(WorkspacePanel).screen_resumed()
+
+    @on(TabbedContent.TabActivated, pane="#tab-workspace")
+    def _workspace_tab_activated(self) -> None:
+        self.query_one(WorkspacePanel).screen_resumed()
 
     def set_workflow_mode(self, workflow: bool) -> None:
         """Keep chat-only panels out of workflow navigation, retaining the chat selection."""
@@ -192,7 +233,7 @@ class SidebarPanel(Widget, can_focus=False):
         self._workflow_mode = workflow
         tabs = self.query_one(TabbedContent)
         if workflow:
-            self._chat_tab = tabs.active
+            self._home_tab = tabs.active
             if tabs.active in _WORKFLOW_HIDDEN_TABS:
                 tabs.active = "tab-debug"
             for pane in _WORKFLOW_HIDDEN_TABS:
@@ -200,9 +241,11 @@ class SidebarPanel(Widget, can_focus=False):
         else:
             for pane in _WORKFLOW_HIDDEN_TABS:
                 tabs.show_tab(pane)
-            tabs.active = self._chat_tab
+            tabs.active = self._home_tab
 
-    def suppress_visibility(self, owner: Literal["theme-editor", "alternate-screen"], active: bool) -> None:
+    def suppress_visibility(
+        self, owner: Literal["theme-editor", "alternate-screen", "narrow-terminal"], active: bool
+    ) -> None:
         """Restore the user's visibility only after every temporary hide ends."""
         if active:
             if owner in self._visibility_suppressors:
@@ -210,11 +253,11 @@ class SidebarPanel(Widget, can_focus=False):
             if not self._visibility_suppressors:
                 self._display_before_suppression = self.display
             self._visibility_suppressors.add(owner)
-            self.display = False
+            self._set_panel_display(False)
         elif owner in self._visibility_suppressors:
             self._visibility_suppressors.remove(owner)
             if not self._visibility_suppressors:
-                self.display = self._display_before_suppression
+                self._set_panel_display(self._display_before_suppression)
 
     @property
     def is_visible(self) -> bool:

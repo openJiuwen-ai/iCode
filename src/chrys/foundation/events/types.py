@@ -25,6 +25,7 @@ from chrys.foundation.models.hook_confirmations import (
 )
 from chrys.foundation.models.hook_executions import HookExecutionView
 from chrys.foundation.models.invocations import ContentChannel, ContentStatus, InvocationOrigin
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.models.todos import TodoItem
 from chrys.foundation.models.workflow_session import (
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
     # the real dataclass it carries.  ``from __future__ import annotations``
     # (top of file) keeps all annotations as strings, so this import never
     # executes at runtime.
+    import asyncio
+
+    from chrys.foundation.models.workspace_operations import WorkspaceDefinitionEdit
     from chrys.service.mutations.types import RestoreResult
     from chrys.service.state.store import SessionReplay
     from chrys.service.workspaces.registry import RegistrySnapshot
@@ -340,6 +344,8 @@ class ApprovalResponse(Event):
     reason: str = ""
     modified_args: dict[str, Any] | None = None
     remember_choice: ReuseChoice = ""
+    no_preview: bool = False
+    """Nobody was asked: the frontend could not work out what the write would change (``ApprovalRequest.may_fail_unasked``)."""
 
 
 @dataclass
@@ -433,9 +439,18 @@ class WorkspaceChange(Event):
     primary_cwd: str = ""
     workspace_operation: WorkspaceOperation = field(default_factory=default_workspace_operation)
     workspace_id: str | None = None
+    """For ALIGN_MEMBERSHIP, the installed workspace ID the requester observed; None means Unspecified."""
     require_leave_confirmation: bool = True
     confirmation: WorkspaceConfirmation | None = None
     workspace_snapshot: RegistrySnapshot | None = None
+    delete_workspace: Workspace | None = None
+    """Delete this exact definition at the live workspace's install boundary."""
+    edit_workspace: WorkspaceDefinitionEdit | None = None
+    """Save this edit when the runtime can adopt it."""
+    report_error: bool = True
+    """Also publish the failure separately if the requester does not present its own reply."""
+    stop: asyncio.Event | None = None
+    """Set by the requester to abandon the change. It acts only until the change first writes the registry or installs."""
 
 
 @dataclass
@@ -470,11 +485,12 @@ class SetApprovalMode(Event):
     The engine updates ``ApprovalMiddleware`` and echoes ``ApprovalModeUpdated``
     so the TUI can refresh the badge from the authoritative backend state.
     ``persist`` controls whether the mode is also written as the global default;
-    ACP standard session-mode changes are session-scoped and set this false.
+    ACP session-mode changes set this false. A frontend that owns an ordered
+    settings writer can request "frontend" and save the confirmed mode itself.
     """
 
     mode: str = ""  # "manual" | "auto" | "bypass"
-    persist: bool = True
+    persist: bool | Literal["frontend"] = True
 
 
 @dataclass
@@ -593,6 +609,8 @@ class InvocationMessage(InvocationEvent):
     text: str = ""
     is_final: bool = True
     structured_output_completed: bool = False
+    segment_id: str | None = None
+    """The last readable answer segment in the accepted snapshot, if it was projected."""
 
 
 @dataclass
@@ -973,6 +991,11 @@ class ApprovalRequest(Event):
     verdict flags it (the ACP server always does; the TUI does by default), or
     show it at once with an "Evaluating" spinner.
     """
+    may_fail_unasked: bool = False
+    """A frontend that cannot work out what the write would change may answer ``no_preview`` instead of asking.
+
+    Only where the agent may read that file without asking: the call's error tells what is in it.
+    """
 
 
 @dataclass
@@ -1001,6 +1024,10 @@ class ApprovalModeUpdated(Event):
     """
 
     mode: str = ""  # "manual" | "auto" | "bypass"
+    saved_as_default: bool = False
+    """This update also committed the global default for future launches."""
+    save_in_frontend: bool = False
+    """The requesting frontend owns the write for this confirmed choice."""
 
 
 @dataclass
@@ -1294,6 +1321,8 @@ class Error(Event):
     display_message: MessageRef | None = None
     display_hint: MessageRef | None = None
     """Shown after ``display_message``; never without it."""
+    session_owner_generation: str | None = None
+    """Public lock generation for a contested chat restore from a takeover-capable TUI."""
     facts: FailureFacts | None = None
     """What a failure that raised is (a turn's model or runtime failure); None for Chrys's own refusals and checks."""
     refused_input: RefusedInput | None = None
@@ -1456,6 +1485,8 @@ class AgentLoadFailed(Event):
     """Locale-neutral display reference for future migrated failure producers."""
     display_hint: MessageRef | None = None
     """Shown after ``display_message``; never without it."""
+    report_error: bool = True
+    """Whether the load UI owns the error presentation."""
 
 
 @dataclass
@@ -1620,6 +1651,10 @@ class SessionSaved(Event):
     """A session has been auto-saved (backend → frontend, triggers history refresh)."""
 
     session_id: str | None = ""
+    updated_at: datetime | None = None
+    """The persisted ordering time. A save can preserve the previous value."""
+    last_surface: SessionSurface | None = None
+    """The persisted surface; ``None`` when the session records none (it then counts as TUI)."""
 
 
 @dataclass
@@ -1717,6 +1752,9 @@ class RollbackResult(Event):
     """Advisory, repo-level notice strings attached to the rollback
     plan (e.g. another chrys session has an active command in this
     tree).  Per-path hazards are exclusions, never warnings."""
+
+    untouched_paths: list[str] = field(default_factory=list)
+    """Absolute plan paths the file restore never attempted."""
 
 
 @dataclass

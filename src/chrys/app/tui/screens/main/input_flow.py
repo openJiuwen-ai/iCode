@@ -463,14 +463,15 @@ class InputFlowController:
 
     async def publish_interrupt(self) -> None:
         """Publish an interrupt and update local UI state after the backend sees it."""
-        if not self._state.run.agent_running:
+        run = self._state.run
+        if not run.agent_running or run.final_reply_received:
             return
 
-        generation = self._state.run.generation
+        generation = run.generation
         place = self.place()
 
         def owns_run() -> bool:
-            return self._state.run.generation == generation and self.place() == place
+            return run.generation == generation and self.place() == place and not run.final_reply_received
 
         await self._bus.publish(UserInterrupt())
         if not owns_run():
@@ -503,6 +504,9 @@ class InputFlowController:
 
         # Guidance shows as a note the retry's TurnStarted names by this id.
         event = UserRetry(text=text, client_message_id=uuid4().hex[:12] if text else None)
+        # Capture the card as the user starts the retry, before any replacement
+        # can mount; the TurnStarted must not read the transcript later.
+        self._view.capture_settled_status()
         self._state.render_gate.begin()
         # A refusal gives back the whole draft, its unfilled fields included, as for Enter.
         self._begin_claim(text, kind="retry", draft=draft)

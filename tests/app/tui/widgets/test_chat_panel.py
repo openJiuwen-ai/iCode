@@ -130,9 +130,29 @@ async def test_chat_panel_clear_preserves_runtime_metadata_for_replay_and_live_h
         assert panel.query_one(AgentMessage)._copy_label() == "Code Agent"
 
 
-async def test_chat_panel_replay_uses_created_at_metadata() -> None:
-    created_at = datetime.now(UTC).replace(second=0, microsecond=0)
-    expected = format_message_created_at(created_at)
+@pytest.mark.parametrize("age", ["today", "yesterday", "last_year"])
+@pytest.mark.parametrize("locale", ["en", "zh-Hans"])
+async def test_chat_panel_replay_uses_created_at_metadata(age: str, locale: str) -> None:
+    # Resolve the UTC offset only after choosing the target local date, which may use a different DST offset.
+    today = datetime.now(UTC).astimezone().replace(tzinfo=None, hour=12, minute=34, second=0, microsecond=0)
+    local = today
+    if age == "yesterday":
+        local = today - timedelta(days=1)
+    elif age == "last_year":
+        local = today.replace(year=today.year - 1, month=1, day=2)
+    created_at = local.astimezone(UTC)
+    if age == "today":
+        expected = "- 12:34"
+    else:
+        if locale == "zh-Hans":
+            date = f"{local.month}月{local.day}日"
+            if local.year != today.year:
+                date = f"{local.year:04d}年{date}"
+        else:
+            date = f"{local.month}/{local.day}"
+            if local.year != today.year:
+                date = f"{date}/{local.year:04d}"
+        expected = f"- {date} 12:34"
 
     raw_messages = [
         {
@@ -166,7 +186,7 @@ async def test_chat_panel_replay_uses_created_at_metadata() -> None:
         },
     ]
 
-    async with ChatPanelApp().run_test() as pilot:
+    async with ChatPanelApp(Localizer(locale)).run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         panel.set_profile("Code Agent")
         await panel.replay_history(raw_messages, initial_profile="Code Agent")
@@ -461,8 +481,9 @@ async def test_chat_panel_toggle_fold_all_leaves_agent_messages() -> None:
         panel = pilot.app.query_one(ChatPanel)
         tool_group = ToolGroup()
         agent_message = AgentMessage("Done.")
+        summary = ContextFoldWidget("ctx", "Summary")
 
-        await panel.mount(tool_group)
+        await panel.mount(tool_group, summary)
         await panel.mount(agent_message)
         await pilot.pause()
 
@@ -472,10 +493,12 @@ async def test_chat_panel_toggle_fold_all_leaves_agent_messages() -> None:
         assert panel.toggle_fold_all() is True
         assert tool_group.collapsed is True
         assert agent_message.collapsed is False
+        assert not summary.query_one("#summary").display
 
         assert panel.toggle_fold_all() is False
         assert tool_group.collapsed is False
         assert agent_message.collapsed is False
+        assert summary.query_one("#summary").display
 
 
 async def test_chat_panel_toggle_fold_all_affects_replayed_tool_groups() -> None:
@@ -598,9 +621,9 @@ async def test_chat_panel_replay_settles_an_answer_segment_a_later_one_followed(
 @pytest.mark.parametrize(
     ("turn_range", "expected_title"),
     [
-        ((3, 5), "  ═══ Compressed (Turn 3-5) ═══"),
-        ((7, 7), "  ═══ Compressed (Turn 7) ═══"),
-        ((0, 0), "  ═══ Compressed (5,000 messages) ═══"),
+        ((3, 5), "▸ Compressed (Turn 3-5)"),
+        ((7, 7), "▸ Compressed (Turn 7)"),
+        ((0, 0), "▸ Compressed (5,000 messages)"),
     ],
 )
 def test_context_fold_title_includes_turn_range(
@@ -609,7 +632,7 @@ def test_context_fold_title_includes_turn_range(
 ) -> None:
     widget = ContextFoldWidget("ctx_abc", "summary", 5000, turn_range)
 
-    assert widget.render().plain.splitlines()[0] == expected_title
+    assert widget.title_text == expected_title
 
 
 async def test_chat_panel_add_messages() -> None:
@@ -628,7 +651,7 @@ async def test_chat_panel_add_messages() -> None:
         assert not list(cp.query(ErrorMessage))
         assert len(list(cp.query(SystemMessage))) == 1
         fold = cp.query_one(ContextFoldWidget)
-        assert fold.render().plain.splitlines()[0] == "  ═══ Compressed (Turn 3-5) ═══"
+        assert fold.title_text == "▸ Compressed (Turn 3-5)"
 
 
 async def test_chat_panel_removes_failed_prompt_from_toc() -> None:
@@ -954,7 +977,7 @@ async def test_chat_panel_context_fold_replaces_trailing_error_on_retry() -> Non
 
         assert not list(cp.query(ErrorMessage))
         fold = cp.query_one(ContextFoldWidget)
-        assert "Compressed (Turn 1)" in fold.render().plain
+        assert fold.title_text == "▸ Compressed (Turn 1)"
 
 
 async def test_chat_panel_context_fold_breaks_stale_stream_cursor() -> None:

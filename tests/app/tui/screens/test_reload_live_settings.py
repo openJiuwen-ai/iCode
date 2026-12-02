@@ -33,7 +33,7 @@ from tests.app.tui.screens.test_prompt_shortcut_send import (
 )
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for, wait_until
 
-pytestmark = pytest.mark.usefixtures("clear_model_profile_env")
+pytestmark = pytest.mark.usefixtures("clear_model_profile_env", "frozen_earlier_heap")
 
 FIELDS = field_names_by_key(Settings)
 SPECS = specs_by_key(Settings)
@@ -154,12 +154,17 @@ LIVE_KEYS = (
         choose_in_panel("ui.approval.defer_while_judging"),
         lambda session: session.main._approval_defer_while_judging(),
     ),
+    LiveKey(
+        "approval.allow_git_writes",
+        choose_in_panel("approval.allow_git_writes"),
+        lambda session: session.engine._loader._allow_git_writes(),
+    ),
 )
 
 
 def test_the_table_covers_every_live_setting() -> None:
     assert {live.key for live in LIVE_KEYS} == {key for key, spec in SPECS.items() if spec.apply is Apply.LIVE}
-    assert len(LIVE_KEYS) == 13
+    assert len(LIVE_KEYS) == 14
 
 
 async def on_disk(session: Session, path: Path, key: str, value: Any) -> None:

@@ -17,7 +17,7 @@ iCode loads only non-hidden files with the `.yaml` or `.yml` extension in this d
 
 UTF-8 is recommended. iCode also detects common legacy encodings such as GBK/GB18030 and BOM-marked UTF-16/UTF-32. Files that cannot be decoded using the detected encoding are treated as invalid, without replacing bytes with `�`. Profiles saved or rewritten by iCode use UTF-8.
 
-iCode loads these files at startup. After manually adding, editing, or deleting a profile, restart iCode for the change to take effect.
+iCode loads these files at startup and again on `/reload`. After manually adding, editing, or deleting a profile, run `/reload` while iCode is idle, or restart iCode, for the change to take effect.
 
 ## Profile naming and normalization
 
@@ -358,7 +358,7 @@ A tool call is processed as follows:
 2. iCode adjusts the result using safety rules:
 
    * Shell commands and file reads or writes that access sensitive targets are changed to require approval.
-   * Operations such as known-safe read-only shell commands and writes to non-sensitive files in the working directory's Git repository can run directly.
+   * Operations such as known-safe read-only shell commands and writes to non-sensitive files inside a Git repository in the session's folders can run directly; disable **Allow file edits in Git repositories** in Settings to apply the current approval mode to those writes.
 3. If the call still requires approval, the current session's approval mode determines how to handle it: user confirmation, a decision by the approval judge model, or bypass approval. For details, see [Configure approval modes](../guides/configuration/approval.md).
 
 ### Override rules
