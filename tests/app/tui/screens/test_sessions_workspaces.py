@@ -13,9 +13,9 @@ from rich.cells import cell_len
 from textual.widgets import DataTable, Input
 
 from chrys.app.tui.i18n import LocaleController
-from chrys.app.tui.screens.sessions.presenter import WORKFLOW_COLUMNS, column_by_key
-from chrys.app.tui.screens.sessions.screen import SessionsScreen, _elide_middle_whole, _SessionTable
-from chrys.app.tui.util.formatting import elide_end
+from chrys.app.tui.screens.sessions.presenter import WORKFLOW_COLUMNS, column_by_key, directory_display
+from chrys.app.tui.screens.sessions.screen import SessionsScreen, _SessionTable
+from chrys.app.tui.util.formatting import elide_end, elide_middle, elide_middle_whole
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
 from chrys.foundation.config.settings import Settings
 from chrys.service.state.store import WorkflowSessionMeta
@@ -577,13 +577,13 @@ async def test_opening_starts_listing_before_the_registry_read_finishes(registry
     ],
 )
 def test_a_narrowed_directory_keeps_whole_graphemes_within_its_cells(text, width, middle):
-    assert _elide_middle_whole(text, width) == middle
+    assert elide_middle_whole(text, width) == middle
     for budget in range(cell_len(text) + 1):
-        assert cell_len(_elide_middle_whole(text, budget)) <= budget
+        assert cell_len(elide_middle_whole(text, budget)) <= budget
 
 
 async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_path):
-    """The 24-cell search text can end in half a flag; the narrowed cell starts from the folder name."""
+    """The 24-cell directory keeps whole graphemes; the narrowed cell starts from the folder name."""
     registry.create("Team", str(tmp_path))
     store = FakeSessionStore(1)
     store.sessions[0].primary_cwd = "/work/workbench-data-🇨🇳-build2026"
@@ -592,17 +592,17 @@ async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_pat
         await pilot.app.push_screen(screen)
         await wait_for_load_idle(screen, pilot)
         row = screen._rows[0]
-        assert row.cells["directory"].count("🇨") != row.cells["directory"].count("🇳")
+        directory = row.cells["directory"]
+        # The flag is one grapheme, so the cell holds it whole or not at all.
+        assert cell_len(directory) <= 24
+        assert directory.count("🇨") == directory.count("🇳"), f"{directory!r} kept half a flag"
         screen._column_widths["directory"] = 23
         cell = screen._cell_text(row, column_by_key("directory"), "", screen._match_style()).plain
         assert cell == "workbench-d…-build2026"
 
 
-@pytest.mark.parametrize("with_workspace", [False, True])
-async def test_a_directory_fragment_still_finds_its_session(registry, tmp_path, with_workspace):
-    """Narrowing the shown Directory cell must not change which sessions a query finds."""
-    if with_workspace:
-        registry.create("Team", str(tmp_path))
+async def test_a_directory_fragment_still_finds_its_session_after_narrowing(registry):
+    """The Directory cell holds the 24-cell text the search reads, cut at whole graphemes."""
     store = FakeSessionStore(2)
     store.sessions[0].primary_cwd = "/work/workbench-☀️x-build-output"
     screen = SessionsScreen(store, workspaces=registry)
@@ -610,6 +610,71 @@ async def test_a_directory_fragment_still_finds_its_session(registry, tmp_path, 
         await pilot.app.push_screen(screen)
         table = screen.query_one("#sessions", _SessionTable)
         await wait_for_row_count(table, pilot, 2)
-        screen.query_one("#search", Input).value = "☀️x"
+        search = screen.query_one("#search", Input)
+        directory = screen._rows[0].cells["directory"]
+        assert cell_len(directory) <= 24
+        # The 24-cell text is what both the grid and the query read, so a fragment the
+        # narrowing kept is still findable. Take one the cut cannot have moved.
+        assert "build-output" not in directory, f"{directory!r} was not narrowed at all"
+        fragment = "uild-output"
+        assert fragment in directory, f"{directory!r} no longer holds {fragment!r}"
+        search.value = fragment
+        await wait_for_row_count(table, pilot, 1)
+        assert list(table.rows) == ["session-0"]
+
+
+async def test_the_stored_directory_text_keeps_whole_clusters(registry):
+    """The 24-cell text the search reads must come from the whole-cluster cut.
+
+    ``elide_middle`` may split a cluster to spend the budget exactly; the listing must
+    not, or a query could match half a flag that the cell never shows.
+    """
+    cwd = "/work/abcdefghija\u200d🇨🇳yyyyyyyyyyyy"
+    store = FakeSessionStore(1)
+    store.sessions[0].primary_cwd = cwd
+    screen = SessionsScreen(store, workspaces=registry)
+    async with SessionsHostApp().run_test(size=(130, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        table = screen.query_one("#sessions", _SessionTable)
+        await wait_for_row_count(table, pilot, 1)
+        name = directory_display(cwd)
+        directory = screen._rows[0].cells["directory"]
+        # This name is what tells the two cuts apart: elide_middle strips the dangling
+        # joiner and spends the cells on the flag split that whole clusters refuse.
+        assert elide_middle(name, 24) != elide_middle_whole(name, 24), "the fixture no longer discriminates"
+        assert directory == elide_middle_whole(name, 24), f"{directory!r} is not the whole-cluster cut"
+        assert directory != elide_middle(name, 24), f"{directory!r} came from the budget-exact cut"
+        assert cell_len(directory) <= 24
+
+
+async def test_a_squeezed_directory_column_still_finds_its_session(registry, tmp_path):
+    """A Directory column the layout squeezes still finds what its narrow cell cannot show.
+
+    The search reads the row's 24-cell text, not the cell: the two only coincide
+    while the column has its 24 cells, so this window's narrower column is what
+    makes the difference observable at all.
+    """
+    registry.create("Team", str(tmp_path))
+    store = FakeSessionStore(2)
+    store.sessions[0].primary_cwd = "/work/workbench-☀️x-build-output"
+    store.sessions[1].primary_cwd = "/work/other-project"
+    screen = SessionsScreen(store, workspaces=registry)
+    async with SessionsHostApp().run_test(size=(130, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        table = screen.query_one("#sessions", _SessionTable)
+        await wait_for_row_count(table, pilot, 2)
+        shown_width = screen._column_widths["directory"]
+        assert shown_width is not None and shown_width < 24, (
+            "the layout has to squeeze the column for this test to mean anything"
+        )
+        fragment = "☀️"
+        directory = screen._rows[0].cells["directory"]
+        assert fragment in directory, f"{directory!r} lost {fragment!r} before the search read it"
+        shown = screen._cell_text(screen._rows[0], column_by_key("directory"), "", screen._match_style()).plain
+        # One fragment the narrower cut keeps on screen, then the one it hides.
+        assert "workben" in shown and "output" in shown, f"{shown!r} lost a fragment the cut keeps"
+        assert fragment not in shown, f"{shown!r} still shows the fragment this test searches for"
+        search = screen.query_one("#search", Input)
+        search.value = fragment
         await wait_for_row_count(table, pilot, 1)
         assert list(table.rows) == ["session-0"]

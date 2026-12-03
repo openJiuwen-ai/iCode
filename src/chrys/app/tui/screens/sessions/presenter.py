@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from chrys.app.tui.util.formatting import elide_middle, format_byte_size, title_display
+from chrys.app.tui.util.formatting import elide_middle_whole, format_byte_size, title_display
 from chrys.app.tui.util.time_ago import time_ago
 from chrys.foundation.i18n import MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
@@ -219,7 +219,7 @@ def column_by_key(key: str, *, workflow: bool = False) -> SessionColumn:
 def _identity_cells(meta: SessionMeta, cwd: str) -> dict[str, str]:
     return {
         "id": session_short_id(meta.session_id),
-        "directory": elide_middle(directory_display(cwd), _DIRECTORY_MAX_WIDTH),
+        "directory": elide_middle_whole(directory_display(cwd), _DIRECTORY_MAX_WIDTH),
     }
 
 

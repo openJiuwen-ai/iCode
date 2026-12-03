@@ -57,7 +57,7 @@ from chrys.app.tui.screens.sessions.presenter import (
     surface_label,
     workflow_status_labels,
 )
-from chrys.app.tui.util.formatting import elide_end, take_cells, title_display
+from chrys.app.tui.util.formatting import elide_end, elide_middle_whole, title_display
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
 from chrys.app.tui.widgets import (
     Checkbox,
@@ -159,21 +159,6 @@ _DELETE_SESSION_MESSAGE = msg(
     fallback='Delete session\n"{session_id}"?\n\nThis cannot be undone.',
     multiline=True,
 )
-
-
-def _elide_middle_whole(text: str, max_width: int) -> str:
-    """Narrow a Directory cell to *max_width* cells, eliding the middle at whole graphemes.
-
-    Not ``elide_middle``: the search reads that function's 24-cell directory text, and
-    cutting it at graphemes would change which sessions a query finds.
-    """
-    if cell_len(text) <= max_width:
-        return text
-    if max_width <= 0:
-        return ""
-    budget = max_width - 1  # the ellipsis cell
-    tail = budget // 2
-    return f"{take_cells(text, budget - tail)}…{take_cells(text, tail, tail=True)}"
 
 
 def _shown_cell(value: str) -> str:
@@ -838,8 +823,10 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         if column.key == "workspace" and (width := self._column_widths.get("workspace")) is not None:
             cell = elide_end(cell, width)
         if column.key == "directory" and (width := self._column_widths.get("directory")) is not None:
-            # From the whole folder name: the 24-cell search text may already hold half a flag.
-            cell = _elide_middle_whole(_shown_cell(directory_display(row.cwd)), width)
+            # From the whole folder name, not the stored 24-cell text: both cut at
+            # whole clusters, so the cell never shows half of one and never inherits
+            # the stored text's ellipsis. Widths match; the head can be one cell shorter.
+            cell = elide_middle_whole(_shown_cell(directory_display(row.cwd)), width)
         value = Text(cell, justify="right" if column.numeric else "left")
         if highlight:
             if column.searched:
