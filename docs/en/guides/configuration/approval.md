@@ -37,12 +37,12 @@ To change only the default for the next launch without changing the current appr
 
 ## Choose how automatic review works
 
-Automatic mode uses **Direct review** by default. Direct review judges the action as a whole; **Individual risk checks** use a fixed checklist and ask you to confirm any flagged risk.
+Automatic mode uses **Direct review** by default.
 
 | Strategy | What you can expect |
 | --- | --- |
 | Direct review (default) | The approval model considers your request and the proposed action together. It runs actions it judges safe and asks you about the others. |
-| Individual risk checks | The model checks the risks listed below one by one. A detected risk opens an approval dialog with an explanation, so you can approve or decline. |
+| Individual risk checks | The model checks each risk in turn. When an action requires human confirmation, an approval dialog explains why and lets you approve or decline. |
 
 Individual risk checks use the conversation available to the agent when it proposed the pending call. The judge sees user messages, assistant text, earlier tool calls, and available compaction summaries. Tool results are omitted apart from verified answers to questions iCode showed the user. Hook or extension text is shown separately from the answer. A summary provides background and cannot authorize an action or lift a user boundary.
 

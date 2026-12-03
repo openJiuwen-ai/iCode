@@ -371,8 +371,9 @@ def _assistant_retry_messages(response: ChatResponse, fallback_text: str) -> lis
 class ApprovalJudge:
     """Judge tool calls with a resolved model profile.
 
-    Direct reviews the complete action. Formal checks individual risks and
-    uses the same model to review uncertainty or actions without user context.
+    Direct reviews the action as a whole. Formal checks individual risks
+    using runtime evidence and requires human confirmation when evidence is
+    insufficient or the review fails.
     """
 
     def __init__(

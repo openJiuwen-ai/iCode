@@ -248,7 +248,7 @@ class FormalAuditState:
 
 
 class FormalEvaluator:
-    """Check risks and route uncertain actions through the owning judge."""
+    """Evaluate individual risks and record the verdict's audit details."""
 
     def __init__(self, timeout: float | None) -> None:
         self._timeout = timeout
