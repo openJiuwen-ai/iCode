@@ -4391,12 +4391,11 @@
     },
     "chrys.service.approval.formal": {
       "FormalEvaluator._evaluate_predicates": [
-        ["awaitable", "await model.ask(system=_build_predicate_system_prompt(asset), user=build_user_prompt(request), parse=parse, correction=f'Invalid response. You must respond with ONLY this JSON object shape: {{{fields}}}.', exhausted_reason='Predicate response is invalid', stage='predicate', log_path=log_path, meter=meter)", "unresolved"]
+        ["awaitable", "await model.ask(system=_build_predicate_system_prompt(asset), user=user, parse=parse, correction=correction, exhausted_reason='Predicate response is invalid', stage='predicate', log_path=log_path, meter=meter)", "unresolved"]
       ],
       "FormalEvaluator.evaluate": [
         ["async_context", "async with asyncio.timeout_at(meter.deadline)", "unresolved"],
-        ["wrapper", "await self._evaluate_predicates(model, asset, request, log_path, meter)", "unresolved", "chrys.service.approval.formal.FormalEvaluator._evaluate_predicates"],
-        ["awaitable", "await model.review_direct(request, log_path=log_path, meter=meter)", "unresolved"]
+        ["wrapper", "await self._evaluate_predicates(model, asset, user, log_path, meter)", "unresolved", "chrys.service.approval.formal.FormalEvaluator._evaluate_predicates"]
       ]
     },
     "chrys.service.approval.judge": {
@@ -4417,10 +4416,11 @@
         ["awaitable", "await meter.get_final_response(get_final_response, client, messages, self._profile.stream, self._chat_options)", "unresolved"]
       ],
       "ApprovalJudge.evaluate": [
-        ["awaitable", "await self._formal.evaluate(self, request, request_id=request_id, log_path=log_path)", "unresolved"],
+        ["wrapper", "await self.evaluate_request(ApprovalReviewRequest(judge_input=request, evidence=ApprovalEvidence(), request_id=request_id, log_dir=log_dir))", "unresolved", "chrys.service.approval.judge.ApprovalJudge.evaluate_request"],
         ["wrapper", "await self.review_direct(request, log_path=log_path)", "unresolved", "chrys.service.approval.judge.ApprovalJudge.review_direct"]
       ],
       "ApprovalJudge.evaluate_request": [
+        ["awaitable", "await self._formal.evaluate(self, request)", "unresolved"],
         ["wrapper", "await self.evaluate(user_message=judge_input.user_message, user_messages=list(judge_input.user_messages), tool_name=judge_input.tool_name, tool_kind=judge_input.tool_kind, args=judge_input.args, workspace_roots=list(judge_input.workspace_roots), request_id=request.request_id, log_dir=request.log_dir)", "unresolved", "chrys.service.approval.judge.ApprovalJudge.evaluate"]
       ],
       "ApprovalJudge.review_direct": [

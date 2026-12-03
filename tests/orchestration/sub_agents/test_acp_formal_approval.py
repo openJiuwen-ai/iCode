@@ -14,6 +14,7 @@ from acp.schema import PermissionOption, ToolCallUpdate
 
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, ApprovalReviewed
+from chrys.foundation.models.approval_evidence import InheritedApprovalContext
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.foundation.trajectory.ids import new_analytics_id
@@ -21,6 +22,7 @@ from chrys.kernel import ChatResponse, Message
 from chrys.orchestration.invoker import acp_protocol as acp_module
 from chrys.orchestration.invoker.acp_protocol import AcpPermissionBroker, AcpUpdateTranslator
 from chrys.service.approval import judge as judge_module
+from chrys.service.approval.formal import FormalAuditState
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.session.sub_agent_logs import SubAgentSessionLogWriter
@@ -30,6 +32,10 @@ from tests.support.event_capture import capture_event_sequence
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 
+def _host_evidence(text: str = "Inspect source") -> InheritedApprovalContext:
+    return InheritedApprovalContext("parent_delegation", parent_evidence=core.approval_request(text).evidence)
+
+
 @pytest.mark.parametrize("kind", [None, "other"], ids=["missing-kind", "unmapped-kind"])
 @pytest.mark.parametrize("triggered", [False, True])
 @pytest.mark.parametrize("human_approved", [False, True])
@@ -37,15 +43,19 @@ async def test_missing_acp_kind_is_reviewed_by_the_predicate_model(monkeypatch, 
     bus = EventBus()
     sink = FakeSink()
     context = TurnContextHolder()
-    context.replace(["Inspect source"])
-    values = core.predicate_values() | {"external_action": triggered}
-    async with core.judge_client(monkeypatch, [json.dumps(values)]) as (judge, calls):
+    context.replace(["Queued guidance not sent to the parent model"])
+    values = core.predicate_values() | {"data_exfiltration": triggered}
+    async with core.judge_client(monkeypatch, [core.structured_response({"data_exfiltration": triggered})]) as (
+        judge,
+        calls,
+    ):
         broker = AcpPermissionBroker(
             event_bus=bus,
             session_id="parent",
             caller_name="External",
             mode_getter=lambda: ApprovalMode.AUTO,
             turn_context=context,
+            inherited_context=_host_evidence(),
             workspace_roots=["/workspace"],
             workspace_cwd="/workspace",
             approval_judge=judge,
@@ -57,7 +67,7 @@ async def test_missing_acp_kind_is_reviewed_by_the_predicate_model(monkeypatch, 
         async def human_decline(event: ApprovalReviewed):
             if triggered:
                 assert event.approved is False
-                assert "external_action" in event.reason
+                assert "data_exfiltration" in event.reason
                 await bus.publish(
                     ApprovalResponse(request_id=event.request_id, approved=human_approved, session_id="parent")
                 )
@@ -82,9 +92,10 @@ async def test_missing_acp_kind_is_reviewed_by_the_predicate_model(monkeypatch, 
             resolved = sink.only(EventType.APPROVAL_RESOLVED).payload
             assert resolved["decider"] == ("user" if triggered else "judge")
             assert resolved["formal_judge"]["approved"] is (not triggered)
-            assert resolved["formal_judge"]["predicate_results"] == [
-                {"id": key, "value": value} for key, value in values.items()
-            ]
+            assert {item["id"]: item["value"] for item in resolved["formal_judge"]["predicate_results"]} == values
+            prompt = json.loads(calls[0].content)["messages"][1]["content"]
+            assert '{"user": "Inspect source", "source": "parent_session", "parent_depth": 1}' in prompt
+            assert "Queued guidance" not in prompt
         finally:
             if not task.done():
                 task.cancel()
@@ -95,21 +106,11 @@ async def test_missing_acp_kind_is_reviewed_by_the_predicate_model(monkeypatch, 
 
 @pytest.mark.parametrize("kind", [None, "other", "read"], ids=["missing-kind", "unmapped-kind", "read-kind"])
 @pytest.mark.parametrize("messages", [[], [" ", "\t"]], ids=["empty-context", "blank-context"])
-@pytest.mark.parametrize(
-    "triggered,direct_approved",
-    [(True, False), (False, False), (False, True)],
-    ids=["predicate-requires-human", "direct-requires-human", "direct-approves"],
-)
-async def test_empty_formal_context_is_reviewed(monkeypatch, kind, messages, triggered, direct_approved):
+async def test_empty_formal_context_requires_a_person_without_calling_the_model(monkeypatch, kind, messages):
     bus, sink = EventBus(), FakeSink()
     context = TurnContextHolder()
     context.replace(messages)
-    values = core.predicate_values() | {"external_action": triggered}
-    replies = [json.dumps(values)]
-    if not triggered:
-        replies.append(json.dumps({"approved": direct_approved, "reason": "Reviewed without user context"}))
-    approved = not triggered and direct_approved
-    async with core.judge_client(monkeypatch, replies) as (judge, calls):
+    async with core.judge_client(monkeypatch, []) as (judge, calls):
         broker = AcpPermissionBroker(
             event_bus=bus,
             session_id="parent",
@@ -156,13 +157,9 @@ async def test_empty_formal_context_is_reviewed(monkeypatch, kind, messages, tri
                 assert isinstance(review, ApprovalReviewed)
                 assert request.judging is True
                 assert review.request_id == request.request_id
-                assert review.approved is approved
-                assert len(calls) == (1 if triggered else 2)
-                prompts = [json.loads(call.content)["messages"][1]["content"] for call in calls]
-                assert all("Current-turn user prompts:\n(no user message available)" in prompt for prompt in prompts)
-                assert all("Latest user prompt:\n(no user message available)" in prompt for prompt in prompts)
-                if not triggered:
-                    assert json.loads(calls[1].content)["messages"][0]["content"] == judge_module._SYSTEM_PROMPT
+                assert review.approved is False
+                assert review.failure_reason == "evidence_incomplete"
+                assert calls == []
                 reviews = [
                     item["update"]
                     for item in translator.translated_updates
@@ -171,13 +168,13 @@ async def test_empty_formal_context_is_reviewed(monkeypatch, kind, messages, tri
                 assert len(reviews) == 1
                 assert "formal_audit" not in reviews[0]
                 audit = reviews[0]["formal_judge"]
-                assert audit["failure_reason"] is None
-                assert audit["approved"] is approved
-                assert audit["stages"] == (["predicate"] if triggered else ["predicate", "reasoning"])
-                assert audit["predicate_results"] == [{"id": key, "value": value} for key, value in values.items()]
+                assert audit["failure_reason"] == "evidence_incomplete"
+                assert audit["approved"] is False
+                assert audit["stages"] == []
+                assert audit["predicate_results"] is None
                 resolved = sink.only(EventType.APPROVAL_RESOLVED).payload
-                assert resolved["decider"] == ("judge" if approved else "user")
-                assert resolved["formal_judge"]["approved"] is approved
+                assert resolved["decider"] == "user"
+                assert resolved["formal_judge"]["approved"] is False
             finally:
                 if not task.done():
                     task.cancel()
@@ -190,9 +187,15 @@ async def test_empty_formal_context_is_reviewed(monkeypatch, kind, messages, tri
 async def test_surrogate_reason_is_audited_without_blocking_permission(monkeypatch, tmp_path, approved):
     bus = EventBus()
     context = TurnContextHolder()
-    context.replace(["Inspect source"])
+    context.replace(["Queued guidance not sent to the parent model"])
     reason = "Reviewed path /workspace/\udcff.txt"
-    replies = [json.dumps(core.predicate_values("unknown")), json.dumps({"approved": approved, "reason": reason})]
+    original_verdict = FormalAuditState.verdict
+
+    def verdict(audit, approved, _reason):
+        return original_verdict(audit, approved, reason)
+
+    monkeypatch.setattr(FormalAuditState, "verdict", verdict)
+    replies = [core.structured_response({"data_exfiltration": not approved})]
     async with core.judge_client(monkeypatch, replies) as (judge, calls):
         broker = AcpPermissionBroker(
             event_bus=bus,
@@ -200,6 +203,7 @@ async def test_surrogate_reason_is_audited_without_blocking_permission(monkeypat
             caller_name="External",
             mode_getter=lambda: ApprovalMode.AUTO,
             turn_context=context,
+            inherited_context=_host_evidence(),
             workspace_roots=[],
             workspace_cwd="",
             approval_judge=judge,
@@ -235,7 +239,7 @@ async def test_surrogate_reason_is_audited_without_blocking_permission(monkeypat
                     task.done, timeout=ENGINE_TURN_TIMEOUT, description="ACP review with surrogate reason settled"
                 )
                 assert (await task).action == ("allow" if approved else "deny")
-                assert len(calls) == 2
+                assert len(calls) == 1
                 assert len(reviews) == 1
                 assert reviews[0].approved is approved
                 assert reviews[0].reason == reason
@@ -270,7 +274,7 @@ async def test_surrogate_reason_is_audited_without_blocking_permission(monkeypat
                 )
                 assert saved["reason"] == safe_reason
                 assert type(saved["decision_version"]) is int
-                assert saved["decision_version"] == 1
+                assert saved["decision_version"] == 2
                 assert audit["reason"] == safe_reason
                 assert reviews[0].reason == reason
             finally:
@@ -328,7 +332,7 @@ def test_surrogate_audit_respects_eviction_and_truncation_budgets(monkeypatch, b
 async def test_acp_terminal_keeps_formal_audit_when_human_or_interrupt_wins(monkeypatch, interrupt):
     bus, sink = EventBus(), FakeSink()
     context = TurnContextHolder()
-    context.replace(["Inspect source"])
+    context.replace(["Queued guidance not sent to the parent model"])
     entered, release = asyncio.Event(), asyncio.Event()
     async with capture_event_sequence(bus, ApprovalRequest, ApprovalReviewed) as events:
 
@@ -339,7 +343,7 @@ async def test_acp_terminal_keeps_formal_audit_when_human_or_interrupt_wins(monk
             else:
                 request = next(event for event in events if isinstance(event, ApprovalRequest))
                 await bus.publish(ApprovalResponse(request_id=request.request_id, approved=False, session_id="parent"))
-            return ChatResponse(messages=[Message("assistant", [json.dumps(core.predicate_values())])])
+            return ChatResponse(messages=[Message("assistant", [core.structured_response()])])
 
         monkeypatch.setattr(
             judge_module, "get_final_response", create_autospec(judge_module.get_final_response, side_effect=response)
@@ -351,6 +355,7 @@ async def test_acp_terminal_keeps_formal_audit_when_human_or_interrupt_wins(monk
                 caller_name="External",
                 mode_getter=lambda: ApprovalMode.AUTO,
                 turn_context=context,
+                inherited_context=_host_evidence(),
                 workspace_roots=[],
                 workspace_cwd="",
                 approval_judge=judge,
