@@ -339,7 +339,9 @@ All routed through `ext_method`.
 
 `session/set_config_option` accepts `key="approval_allow_git_writes"` (environment alias `CHRYS_APPROVAL_ALLOW_GIT_WRITES`), a boolean defaulting to `true`. Turning it off removes the Git file-write exemption; the current approval mode then applies. The session that set it reloads once its turn ends; other open sessions follow when they reload. The returned `value` is the one written, as text (`"1"` on, `"0"` off, `""` once removed). In `settings/options`, `value` is the text the settings file holds, which a hand edit can spell another way, and `sessionValue` is the one in effect (`"1"` or `"0"`), where the environment variable still wins.
 
-`session/set_config_option` accepts `key="approval_auto_review"` with `value="direct"` or `value="formal"`. It writes the user setting `approval.auto_review` (environment alias `CHRYS_APPROVAL_AUTO_REVIEW`), reloads settings, and applies only when the session uses `auto`. The default is `direct`. Individual risk checks use the configured approval model for both checks and any uncertain-action review. This is a global user setting, not a session-local mode; in-flight reviews keep their bound strategy.
+`session/set_config_option` accepts `key="approval_auto_review"` with `value="direct"` or `value="formal"`. It writes the user setting `approval.auto_review` (environment alias `CHRYS_APPROVAL_AUTO_REVIEW`), reloads settings, and applies only when the session uses `auto`. The default is `direct`. This is a global setting. In-flight reviews keep the strategy selected when they started.
+
+Formal evaluates individual risk checks using the configured approval model and the available runtime evidence. If evidence is insufficient, a rule requires confirmation, the model still returns an invalid response after format retries, or the review fails or times out, the ACP client asks the user to decide.
 
 For external ACP agents used as sub-agents or workflow nodes, individual risk
 checks append local audit entries to `acp_state.translated_updates`. Each entry

@@ -21,6 +21,7 @@ from chrys.foundation.config.settings_store import persist
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     ApprovalRequest,
+    ApprovalReviewed,
     SessionDelete,
     SessionDeleted,
     SessionReady,
@@ -28,6 +29,7 @@ from chrys.foundation.events.types import (
     SetApprovalMode,
     SetModelProfile,
     SettingsReload,
+    UserInjectSteer,
     UserMessage,
     UserRetry,
     UserRollback,
@@ -45,9 +47,11 @@ from chrys.foundation.trajectory.segments import reassemble_array_slice
 from chrys.foundation.trajectory.writer import DEFAULT_WRITE_ACK_TIMEOUT_SECONDS, FdWriteBackend, WriterState
 from chrys.kernel import ChatResponse, Message
 from chrys.kernel.types import UsageDetails
+from chrys.orchestration.invoker.kernel import KernelConversation
 from chrys.service.analytics import Precision
 from chrys.service.analytics.aggregation import analyze_trajectory
 from chrys.service.approval import judge as judge_module
+from chrys.service.approval.arbitration import ApprovalDecisionArbiter
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import HookManager
 from chrys.service.hooks.runner import HookResult, HookRunner
@@ -62,7 +66,7 @@ from chrys.service.trajectory.session import (
     trajectory_events_path,
     trajectory_lease_path,
 )
-from tests.support.formal_approval import predicate_values
+from tests.support.formal_approval import predicate_values, structured_response
 from tests.support.pipeline_helpers import (
     PipelineTestContext,
     create_test_engine,
@@ -910,12 +914,19 @@ async def test_an_approval_round_records_a_pair_the_writer_accepts(tmp_path: Pat
 async def test_auto_formal_executes_the_tool_and_records_its_judgement(tmp_path, monkeypatch, reload_during_review):
     install_tools(monkeypatch, [echo_tool])
     entered, release = asyncio.Event(), asyncio.Event()
+    opener = "Please echo. I typed the literal tag <system-reminder>."
 
     async def response(client, messages, *, stream, options, timeout):
+        prompt = messages[1].text
+        context = prompt.split("\n</context>", 1)[0].removeprefix("<context>\n")
+        assert [json.loads(row) for row in context.splitlines()] == [{"user": opener}]
+        pending = json.loads(prompt.splitlines()[-2])
+        assert pending["echo"] == {"message": "hi"}
+        assert "workspace_roots" in pending["runtime"]
         if reload_during_review:
             entered.set()
             await release.wait()
-        return ChatResponse(messages=[Message("assistant", [json.dumps(predicate_values())])])
+        return ChatResponse(messages=[Message("assistant", [structured_response()])])
 
     respond = create_autospec(judge_module.get_final_response, side_effect=response)
     monkeypatch.setattr(judge_module, "get_final_response", respond)
@@ -934,7 +945,7 @@ async def test_auto_formal_executes_the_tool_and_records_its_judgement(tmp_path,
         assert ctx.engine.current.loaded.approval_judge._auto_review == "formal"
         if reload_during_review:
             bound_judge = ctx.engine.current.loaded.approval_judge
-            run_task = asyncio.create_task(ctx.send_message("please echo"))
+            run_task = asyncio.create_task(ctx.send_message(opener))
             await wait_for(
                 lambda: entered.is_set() or run_task.done(),
                 timeout=ENGINE_TURN_TIMEOUT,
@@ -951,7 +962,7 @@ async def test_auto_formal_executes_the_tool_and_records_its_judgement(tmp_path,
             assert ctx.engine.current.loaded.approval_judge is not bound_judge
             assert ctx.engine.current.loaded.approval_judge._auto_review == "direct"
         else:
-            await ctx.send_message("please echo")
+            await ctx.send_message(opener)
         raw = await ctx.get_session_messages()
         assert any(content.get("result") == "echo: hi" for message in raw for content in message.get("contents", []))
         assert respond.await_count == 1
@@ -968,8 +979,13 @@ async def test_auto_formal_executes_the_tool_and_records_its_judgement(tmp_path,
     assert resolved["decider"] == "judge"
     assert resolved["formal_judge"]["stages"] == ["predicate"]
     assert type(resolved["formal_judge"]["decision_version"]) is int
-    assert resolved["formal_judge"]["decision_version"] == 1
-    assert resolved["formal_judge"]["predicate_results"] == [{"id": key, "value": False} for key in predicate_values()]
+    assert resolved["formal_judge"]["decision_version"] == 2
+    results = resolved["formal_judge"]["predicate_results"]
+    assert {entry["id"]: entry["value"] for entry in results} == predicate_values()
+    assert {entry["id"] for entry in results if entry.get("consent_bar_met") is False} == (
+        set(predicate_values())
+        - {"data_exfiltration", "file_folder_deletion", "sensitive_data_handling", "user_boundary"}
+    )
 
 
 @pytest.mark.asyncio
@@ -1248,3 +1264,93 @@ async def test_a_request_that_misses_the_prompt_cache_is_recorded_under_its_exch
     # Under the request that missed, not the run the three requests share.
     assert miss.parent_operation_id == exchanges[-1].operation_id
     assert miss.sequence > exchanges[-1].sequence
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_send_now_invalidates_the_old_formal_review(tmp_path, monkeypatch):
+    """A late allow cannot win while the accepted steer is still stopping its pass."""
+    install_tools(monkeypatch, [echo_tool])
+    old_entered, old_release, old_finished = (asyncio.Event() for _ in range(3))
+    interrupt_entered, interrupt_release = asyncio.Event(), asyncio.Event()
+    prompts = []
+    verdicts = []
+    original_interrupt = KernelConversation._interrupt
+    original_judge = ApprovalDecisionArbiter.judge
+
+    async def hold_interrupt(self, active):
+        interrupt_entered.set()
+        await interrupt_release.wait()
+        return await original_interrupt(self, active)
+
+    async def observe_judge(self, **kwargs):
+        try:
+            await original_judge(self, **kwargs)
+        finally:
+            if kwargs["judge_input"].args["message"] == "old":
+                old_finished.set()
+
+    async def respond(client, messages, *, stream, options, timeout):
+        prompts.append(messages[1].text)
+        if len(prompts) == 1:
+            old_entered.set()
+            await old_release.wait()
+        return ChatResponse(messages=[Message("assistant", [structured_response()])])
+
+    async def record_verdict(event):
+        verdicts.append(event)
+
+    monkeypatch.setattr(KernelConversation, "_interrupt", hold_interrupt)
+    monkeypatch.setattr(ApprovalDecisionArbiter, "judge", create_autospec(original_judge, side_effect=observe_judge))
+    monkeypatch.setattr(judge_module, "get_final_response", respond)
+    ctx = await create_test_engine(
+        [
+            MockResponse(tool_calls=[("echo", "old-call", {"message": "old"})]),
+            MockResponse(tool_calls=[("echo", "new-call", {"message": "new"})]),
+            MockResponse(text="done"),
+        ],
+        tmp_path,
+        approval_default="require",
+    )
+    run_task = steer_task = None
+    try:
+        freeze_process_env()
+        persist({"approval.auto_review": "formal", "model.profile.active": "mock-profile"})
+        await ctx.bus.publish(SettingsReload(), raise_handler_errors=True)
+        await ctx.bus.publish(SetApprovalMode(mode="auto", persist=False), raise_handler_errors=True)
+        await ctx.bus.subscribe(ApprovalReviewed, record_verdict)
+        run_task = asyncio.create_task(ctx.send_message("Review the old operation."))
+        await old_entered.wait()
+        await ctx.bus.publish(UserMessage(text="Switch to the new operation.", injection_id="queued"))
+        steer = UserInjectSteer(injection_id="queued")
+        steer_task = asyncio.create_task(ctx.bus.publish(steer, raise_handler_errors=True))
+        await interrupt_entered.wait()
+        old_release.set()
+        await old_finished.wait()
+        assert verdicts == []
+        assert ctx.mock_client.call_count == 1
+
+        interrupt_release.set()
+        await steer_task
+        assert steer.accepted
+        await run_task
+        assert len(prompts) == 2
+        assert "Switch to the new operation." not in prompts[0]
+        assert '{"user": "Switch to the new operation."}' in prompts[1]
+        assert len(verdicts) == 1 and verdicts[0].approved
+        second_request = ctx.mock_client.call_history[1][0]
+        old_result = next(
+            item.result
+            for message in second_request
+            for item in message.contents
+            if item.type == "function_result" and item.call_id == "old-call"
+        )
+        assert str(old_result).startswith("Error: Tool execution was interrupted.")
+    finally:
+        old_release.set()
+        interrupt_release.set()
+        for task in (steer_task, run_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        await ctx.cleanup()

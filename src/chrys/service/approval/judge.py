@@ -8,10 +8,13 @@ import asyncio
 import copy
 import json
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.models.approval_evidence import ApprovalEvidence
+from chrys.foundation.platform.files import secure_open_owner_only_append
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
 from chrys.foundation.util.once_close import OnceClose
 from chrys.kernel import ChatResponse, Message
@@ -432,12 +435,14 @@ class ApprovalJudge:
             await client.aclose()
 
     async def evaluate_request(self, request: ApprovalReviewRequest) -> JudgeVerdict:
-        """Evaluate an internal review request carrying immutable runtime evidence.
-
-        Platform B keeps Direct and main's existing Formal behavior intact;
-        evidence-driven Formal policy consumers override or consume
-        ``request.evidence`` here without changing the public ``evaluate()`` API.
-        """
+        """Consume typed runtime evidence in Formal mode."""
+        if self._auto_review == "formal":
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            if self._formal is None:
+                self._formal = FormalEvaluator(self._profile.http_read_timeout)
+            return await self._formal.evaluate(self, request)
         judge_input = request.judge_input
         return await self.evaluate(
             user_message=judge_input.user_message,
@@ -476,9 +481,11 @@ class ApprovalJudge:
         )
         log_path = log_dir / f"{request_id}.log" if log_dir and request_id else None
         if self._auto_review == "formal":
-            if self._formal is None:
-                self._formal = FormalEvaluator(self._profile.http_read_timeout)
-            return await self._formal.evaluate(self, request, request_id=request_id, log_path=log_path)
+            return await self.evaluate_request(
+                ApprovalReviewRequest(
+                    judge_input=request, evidence=ApprovalEvidence(), request_id=request_id, log_dir=log_dir
+                )
+            )
         verdict = await self.review_direct(request, log_path=log_path)
         return verdict if verdict is not None else JudgeVerdict(False, "Judge returned invalid response")
 
@@ -581,8 +588,14 @@ class ApprovalJudge:
             lines.append("")
             lines.append("")
 
+            log_text = "\n".join(lines)
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write("\n".join(lines))
+            if stage == "predicate":
+                handle = secure_open_owner_only_append(log_path)
+                with os.fdopen(handle.fd, "wb") as f:
+                    f.write(log_text.encode("utf-8", errors="backslashreplace"))
+            else:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(log_text)
         except Exception:
             _log.debug("Failed to write approval log to %s", log_path, exc_info=True)
