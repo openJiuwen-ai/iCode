@@ -79,7 +79,7 @@ Skills usually do not need to be invoked manually. When a task matches a skill's
 Draft release notes based on the changes in the current repository since the previous release.
 ```
 
-You can also explicitly invoke a loaded skill by starting a message with `/skill-name`. For example:
+To invoke a loaded skill, start the message with `/skill-name` and separate the name from your instructions with whitespace. Fullwidth `／` and fullwidth spaces work too. For example:
 
 ```text
 /release-notes Draft release notes based on the changes in the current repository since the previous release.

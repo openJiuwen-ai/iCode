@@ -124,7 +124,7 @@ from chrys.app.tui.widgets.chat.selection_controller import ChatSelectionControl
 from chrys.app.tui.widgets.chat.session_json import SessionJsonPanel
 from chrys.app.tui.widgets.chat.tool_call import ToolViewRequested, is_tool_copy_excluded
 from chrys.app.tui.widgets.chrome.app_header import AppHeader
-from chrys.app.tui.widgets.chrome.commands import is_slash_command_candidate, parse_slash_draft
+from chrys.app.tui.widgets.chrome.commands import is_slash_command_candidate
 from chrys.app.tui.widgets.chrome.footer import ChrysFooter
 from chrys.app.tui.widgets.chrome.hook_indicator import HookIndicator
 from chrys.app.tui.widgets.chrome.input_bar import (
@@ -172,6 +172,7 @@ from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.platform import get_platform, safe_getcwd
 from chrys.foundation.text.draft_references import iter_reference_labels
+from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.models.resolver import model_for_agent
@@ -1869,7 +1870,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self.query_one(ShellPanel),
             self._suggestions,
         )
-        self._suggestions.build_slash_commands()
+        commands = self._suggestions.build_slash_commands()
+        if self._services.engine_provider is not None:
+            # A built-in command shadows a same-named skill in every form, a multi-line message too.
+            self._services.engine_provider().reserve_slash_names(
+                name for command in commands for name in (command.name, *command.aliases)
+            )
 
         self.query_one(SidebarPanel).hooks_panel.bind_source(
             self._hook_runs, self._configured_hook_count, self._hook_runs_dropped

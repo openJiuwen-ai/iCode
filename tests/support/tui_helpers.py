@@ -1245,9 +1245,9 @@ class DismissInputBarStub:
         self.suggestions_active = False
         self.suggestion_mode: str | None = None
         self.submitted_drafts: list[str] = []
-        """The drafts handed to the input bar's own submit path (``InputBar.submit_input``)."""
+        """The drafts handed to the input bar's own submit path (``InputBar.submit_from_input``)."""
 
-    def submit_input(self) -> None:
+    def submit_from_input(self) -> None:
         self.submitted_drafts.append(self.value)
 
     def set_suggestions_active(self, active: bool, *, mode: str | None = None) -> None:
@@ -1286,6 +1286,7 @@ class SuggestionScreen:
         )()
         self.state = MainScreenState()
         self.state.runtime.profile = "Code"
+        self.state.runtime.profile_name = "Code"
         self._set_workspace_cwd("")
         self.services = MainScreenServices(bus=EventBus(), state_store=object())
         self.is_attached = True

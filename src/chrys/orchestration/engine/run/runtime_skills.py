@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from chrys.foundation.events.types import AgentRuntimeUpdated, Warning
+from chrys.orchestration.engine.run.input_refs import format_skill_reference_reminder, parse_skill_reference
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
@@ -61,6 +62,23 @@ class RuntimeSkillRefresher:
         self._loader = loader
         self._session = session
         self._bus = bus
+
+    def reference_reminder(
+        self,
+        text: str,
+        *,
+        skill_details: list[RuntimeSkillDetails] | None = None,
+    ) -> str | None:
+        """Return the reminder for a message that starts with ``/skill-name``, if it names a loaded skill.
+
+        *skill_details* is a staged refresh's list; the live manifest's otherwise.
+        """
+        reference = parse_skill_reference(
+            text,
+            skill_details if skill_details is not None else self._current.manifest.runtime_details.skill_details,
+            reserved_names=self._session.reserved_slash_names,
+        )
+        return format_skill_reference_reminder(reference) if reference is not None else None
 
     async def refresh(self, *, update_active_turn: bool = False) -> None:
         """Refresh runtime skills and optionally update the active reminder snapshot."""
