@@ -3,9 +3,9 @@
 """Reloading settings mid-session (``/reload``, ACP ``settings/reload``) leaves the sandbox as it started.
 
 The sandbox's settings are read once, by ``bootstrap.py`` straight from the
-user's settings file, before iCode's settings loader runs. Nothing in the
-sandbox asks the loader again, so a reload that turns the sandbox off or adds
-a folder for commands only takes effect at the next start.
+user's settings file. Startup also resolves the restart-only session storage
+through iCode's resolver, before confinement. Sandbox policy is not reloaded,
+so turning it off or adding a folder for commands takes effect at the next start.
 """
 
 from __future__ import annotations
@@ -16,14 +16,14 @@ from pathlib import Path
 from tests.support.ci import CI_LINUX_ONLY
 
 from .conftest import Sandbox, needs_kernel
-from .test_tools_and_attacks import _run
+from .test_tools_and_attacks import TOOLS
 
 SANDBOX = Path(__file__).resolve().parents[3] / "packages" / "icode-sandbox" / "src" / "icode_sandbox"
 LOADER_MODULES = ("chrys.foundation.config.settings_store", "chrys.foundation.config.process_settings")
 
 
 @CI_LINUX_ONLY
-def test_the_sandbox_never_asks_the_settings_loader() -> None:
+def test_sandbox_policy_does_not_read_reloadable_settings_directly() -> None:
     found = []
     files = sorted(SANDBOX.rglob("*.py"))
     assert len(files) > 10, f"scanned nothing under {SANDBOX}"
@@ -36,17 +36,23 @@ def test_the_sandbox_never_asks_the_settings_loader() -> None:
 
 @needs_kernel
 def test_after_a_settings_reload_the_sandbox_is_still_on_and_as_narrow(sandbox: Sandbox) -> None:
-    r = _run(
-        sandbox,
-        """
+    # The loader and sandbox must use the same isolated config, never the developer's home.
+    (sandbox.root / ".chrys").symlink_to(sandbox.root / "config", target_is_directory=True)
+    r = sandbox.run(
+        TOOLS
+        + """
 import yaml
+from chrys.foundation.config.process_env import freeze_process_env
 from chrys.foundation.config.settings_store import load_settings
 from icode_sandbox import client as sandbox_client
 
 before = sandbox_client.status().state
 with open(os.path.join(CONFIG, "settings.yaml"), "w", encoding="utf-8") as stream:
-    yaml.safe_dump({"sandbox": {"enabled": False, "commands": {"allow_paths": [OTHER]}}}, stream)
-load_settings(manual_reload=True)
+    yaml.safe_dump({"sandbox.files.enabled": False, "sandbox.files.commands.allow_paths": OTHER}, stream)
+freeze_process_env()
+loaded = load_settings(manual_reload=True)
+assert loaded.settings.sandbox_files_enabled is False
+assert loaded.settings.sandbox_files_commands_allow_paths == OTHER
 
 async def scenario():
     mw = middleware(ApprovalMode.BYPASS)
@@ -54,6 +60,7 @@ async def scenario():
 run(scenario)
 results["state"] = {"ok": True, "value": [before, sandbox_client.status().state]}
 """,
+        env={"HOME": str(sandbox.root), "USERPROFILE": str(sandbox.root), "APPDATA": str(sandbox.root)},
     )
     assert r["state"]["value"] == ["active", "active"], r["state"]
     assert "OTHER" not in r["cat other"]["value"], r["cat other"]
