@@ -41,7 +41,7 @@ While you work with a workflow, the terminal tab shows the workflow's title. Spi
 
 After generating a project introduction, the example includes the draft in a question for review. Answer `ok` to accept it, or provide specific revision requests. The example performs at most two writing rounds and outputs the final introduction. The `deep` path also outputs suggestions for further reading.
 
-When the run ends with a result, click “Result” to the right of “■ Cancel” to read the final output. If the workflow has several outputs, each one gets its own tab, named after its output node. “Output” still shows the full record, including node states and progress messages. Click “▶ Start” again to enter new input and run again.
+When the run ends with a result, click “Result” to the right of “■ Cancel” to read the final output. If the workflow has several outputs, each one gets its own tab, named after its output node. “Output” still shows the latest node states and progress messages together with the final output, and the run's complete record stays saved with the session. Click “▶ Start” again to enter new input and run again.
 
 A workflow session can save multiple runs. Click the “Run 1”, “Run 2”, and subsequent run tabs above “Workflow”, “Info”, and the other tabs to browse each run. After quitting and reopening iCode, first switch to “Workflow” through the app mode selector in the upper left. Press `F1` or click `f1 Sessions` at the bottom of the interface, then select a workflow session to view its historical inputs, outputs, and node records.
 
@@ -657,7 +657,7 @@ On a terminal, control characters in the results are shown as `�`. Redirect th
 icode workflow run WORKFLOW_ID --input "Input text" > result.txt
 ```
 
-To see only warnings, errors and the final results, add `-q` or `--quiet`.
+To hide the progress and keep only warnings, errors, the captured load output, output outside nodes and the final results, add `-q` or `--quiet`.
 
 ### Get JSON results
 
