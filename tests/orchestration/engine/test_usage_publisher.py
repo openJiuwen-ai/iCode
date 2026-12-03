@@ -15,6 +15,8 @@ from chrys.orchestration.engine.state.current_agent import CurrentAgent
 from chrys.orchestration.engine.usage import UsagePublisher
 from chrys.service.session.persistence import SessionPersistence
 
+pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
+
 
 def _publisher(bus: EventBus) -> tuple[ActiveSession, UsagePublisher]:
     session = ActiveSession(persistence=SessionPersistence(None, bus), workspace_plan=None, approval_mode=None)

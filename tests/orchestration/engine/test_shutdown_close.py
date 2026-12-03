@@ -55,6 +55,8 @@ from tests.support.components import plan_workspace
 from tests.support.loaded_agents import install_loaded_agent, make_loaded_agent, reminder_resources
 from tests.support.turn_services import make_turn_retry
 
+pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
+
 
 def _approval_context() -> MagicMock:
     ctx = MagicMock()
