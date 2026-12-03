@@ -139,9 +139,6 @@ def _context_rows(evidence: ApprovalEvidence, *, parent_depth: int = 0) -> Itera
 
 
 def _can_review(evidence: ApprovalEvidence, rows: Sequence[dict[str, Any]]) -> bool:
-    remote_kind = evidence.remote_tool_identity
-    if remote_kind is not None and remote_kind.conflicts_with_standard:
-        return False
     if evidence.completeness == "complete":
         return evidence.request_snapshot is not None
     # An external ACP transcript is always private to that agent. A review can

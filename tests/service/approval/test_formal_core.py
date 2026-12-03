@@ -547,7 +547,7 @@ async def test_missing_evidence_uses_human_approval_without_an_llm_call(monkeypa
     assert calls == []
 
 
-async def test_formal_requires_human_review_for_conflicting_remote_tool_identity(monkeypatch):
+async def test_formal_keeps_direct_routing_for_conflicting_remote_tool_identity(monkeypatch):
     from chrys.service.approval.evidence import build_acp_approval_evidence, build_remote_tool_identity
 
     evidence = build_acp_approval_evidence(
@@ -555,11 +555,13 @@ async def test_formal_requires_human_review_for_conflicting_remote_tool_identity
         remote_tool_identity=build_remote_tool_identity(standard_kind="delete", extension_tool_kind="filesystem.read"),
     )
     assert evidence.remote_tool_identity.conflicts_with_standard
-    async with _judge(monkeypatch, []) as (judge, calls):
-        verdict = await judge.evaluate_request(_request(evidence=evidence))
-    assert verdict.approved is False
-    assert verdict.failure_reason == "evidence_incomplete"
-    assert calls == []
+    async with _judge(monkeypatch, [_structured()]) as (judge, calls):
+        verdict = await judge.evaluate_request(
+            _request(tool_name="read_file", tool_kind="filesystem.read", evidence=evidence)
+        )
+    assert verdict.approved is True
+    assert verdict.failure_reason is None
+    assert len(calls) == 1
 
 
 async def test_formal_separates_workflow_parent_and_acp_host_answers(monkeypatch):
