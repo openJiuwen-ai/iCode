@@ -68,10 +68,23 @@ if TYPE_CHECKING:
     from rich.segment import Segment
     from textual.pilot import Pilot
     from textual.screen import Screen
+    from textual.strip import Strip
     from textual.widgets.tree import TreeNode
 
     from chrys.app.tui.widgets.sidebar.workspaces import SavedWorkspaceSession, WorkspacePanel
     from chrys.foundation.models.workspace import Workspace
+
+
+def visible_widget_rows(widget: Widget) -> list[Strip]:
+    """Screen cells in the visible portion of a widget, in reading order."""
+    try:
+        geometry = widget.screen._compositor.find_widget(widget)
+    except NoWidget:
+        return []
+    region = geometry.region.intersection(geometry.clip)
+    return [
+        row.crop(region.x, region.right) for row in widget.screen._compositor.render_strips()[region.y : region.bottom]
+    ]
 
 
 def cache_workspace_page(
