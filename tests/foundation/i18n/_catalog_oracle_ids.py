@@ -744,6 +744,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.mcp.title",
     "tui.mcp.wait_before_adding",
     "tui.mcp.wait_before_removing",
+    "tui.model_config.delete.file_missing",
     "tui.model_config.saved",
     "tui.model_config.title.save_error",
     "tui.model_config.title.settings",

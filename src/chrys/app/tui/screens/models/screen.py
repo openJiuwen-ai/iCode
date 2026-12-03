@@ -2077,17 +2077,12 @@ class ModelConfigScreen(BaseDialog[str]):
         active_profile = resolve_profile_selector(self._registry, get_active_profile_id())
         was_runtime_effective = active_profile is not None and active_profile.id == profile_id
 
-        # Resolve the real source path from the registry before calling
-        # delete_profile, because delete_profile only checks `<id>.yaml` and
-        # will miss files stored under different spelling (e.g. `.yml`) or
-        # whose filename does not match the explicit id in the YAML body.
-        source_path: Path | None = None
-        for path, p in self._registry.sources.items():
-            if p.id == profile_id:
-                source_path = path
-                break
-
-        disk_present = source_path is not None and source_path.is_file()
+        # Resolve ALL source paths for this profile id before calling
+        # delete_profile. The same id may be registered from multiple files
+        # (e.g. work.yaml and work.yml, or different spellings). Only warn
+        # when NONE of the registered paths actually exist on disk.
+        matched_paths = [path for path, p in self._registry.sources.items() if p.id == profile_id]
+        disk_present = any(path.is_file() for path in matched_paths)
         deleted = await asyncio.to_thread(delete_profile, profile_id)
         self._registry.remove(profile_id)
         if not deleted and not disk_present:
