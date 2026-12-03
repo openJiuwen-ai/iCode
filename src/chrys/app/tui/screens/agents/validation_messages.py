@@ -2,9 +2,18 @@
 
 """Shared locale-neutral validation prose for agent configuration."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from chrys.foundation.i18n import msg
+from chrys.service.mcp.validation import McpHttpUrlError, validate_mcp_http_url
+
+if TYPE_CHECKING:
+    from chrys.foundation.i18n import MessageRef
 
 # Labels shared by visible controls and validation prose.
+AGENT_SETTINGS_TITLE = msg("tui.agent_config.title.settings", fallback="Agent Settings")
 DISPLAY_NAME = msg("tui.agent_config.basic.display_name", fallback="Display Name")
 DESCRIPTION = msg("tui.agent_config.basic.description", fallback="Description")
 MAX_TOTAL_CONCURRENCY = msg(
@@ -405,6 +414,18 @@ MCP_URL_SCHEME = msg(
     "tui.agent_config.validation.mcp.url_scheme",
     fallback="URL must start with http:// or https://.",
 )
+MCP_URL_INVALID_CHARS = msg(
+    "tui.agent_config.validation.mcp.url_invalid_chars",
+    fallback="URL cannot contain spaces or control characters.",
+)
+MCP_URL_HOST = msg(
+    "tui.agent_config.validation.mcp.url_host",
+    fallback="Enter a URL with a host, such as https://example.com/mcp.",
+)
+MCP_URL_PORT = msg(
+    "tui.agent_config.validation.mcp.url_port",
+    fallback="URL port must be a number between 1 and 65535.",
+)
 MCP_COMMAND_REQUIRED = msg(
     "tui.agent_config.validation.mcp.command_required",
     fallback="command is required for stdio transport.",
@@ -457,3 +478,19 @@ MCP_ROW_KEY_REQUIRED = msg(
     "tui.agent_config.validation.mcp.row_key_required",
     fallback="{label} row {row}: key name is required when a value is set.",
 )
+
+
+def mcp_http_url_error_message(url: str) -> MessageRef | None:
+    """Bind the message for an HTTP URL field's validation error."""
+    error = validate_mcp_http_url(url)
+    if error is McpHttpUrlError.REQUIRED:
+        return MCP_URL_REQUIRED.bind()
+    if error is McpHttpUrlError.SCHEME:
+        return MCP_URL_SCHEME.bind()
+    if error is McpHttpUrlError.INVALID_CHARS:
+        return MCP_URL_INVALID_CHARS.bind()
+    if error is McpHttpUrlError.HOST:
+        return MCP_URL_HOST.bind()
+    if error is McpHttpUrlError.PORT:
+        return MCP_URL_PORT.bind()
+    return None
