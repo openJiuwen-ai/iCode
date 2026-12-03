@@ -1,0 +1,141 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Real storage restoration, tool execution and another process's restore under the kernel."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests.support.secure_files import plant_owner_only_bytes
+
+from .conftest import Sandbox, needs_kernel
+
+pytestmark = needs_kernel
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["default", "user", "nested", "env", "both", "explicit-user", "cli-on", "new", "invalid", "symlink", "disabled"],
+)
+def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sandbox, case: str) -> None:
+    home = sandbox.root / "isolated-home"
+    home.mkdir()
+    repo = Path(__file__).resolve().parents[3]
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("CHRYS_", "OTEL_"))}
+    env.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        APPDATA=str(home),
+        CHRYS_OTEL="0",
+        PYTHONPATH=os.pathsep.join((str(repo / "src"), str(repo))),
+    )
+    sid = "12345678-1234-4234-8234-123456789abc"
+    for phase in ("prepare", "resume"):
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("_storage_startup_child.py")), case, str(home), phase, sid],
+            cwd=repo,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        records = [
+            json.loads(line.removeprefix("@@RESULT@@"))
+            for line in proc.stdout.splitlines()
+            if line.startswith("@@RESULT@@")
+        ]
+        assert len(records) == 1, proc.stdout + proc.stderr
+        row = records[0]
+        assert row["exit_code"] == 0, (row, proc.stderr)
+        active = case != "disabled"
+        assert row["active"] == row["confined"] == active, row
+        assert row["storage_correct"] and row["restored_cwd"] == str(home / "workspace"), row
+        assert row["model_calls"] == 2, row
+        sid = row["session_id"]
+        assert (home / "workspace/created.txt").read_text() == "CREATED_INSIDE"
+        assert (home / "outside/created.txt").exists() == (not active)
+        transcript = json.dumps(row["tool_messages"])
+        assert "INSIDE_CANARY" in transcript
+        assert ("OUTSIDE_CANARY" in transcript) == (not active)
+        if active:
+            assert "sandbox:" in transcript
+            store = home / (".chrys" if case in {"default", "invalid"} else "custom storage")
+            assert not (store / "sessions/model-created.txt").exists()
+
+
+def test_custom_storage_remains_write_protected_even_with_explicit_grants(sandbox: Sandbox) -> None:
+    home = sandbox.root / "isolated-home"
+    sessions = home / "custom storage/sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "canary").write_text("ORIGINAL", encoding="utf-8")
+    (sessions.parent / "sibling").write_text("PRIVATE_SIBLING", encoding="utf-8")
+    (sandbox.ws / "state-link").symlink_to(sessions, target_is_directory=True)
+    (home / ".chrys").mkdir()
+    plant_owner_only_bytes(
+        home / ".chrys/settings.yaml",
+        json.dumps({"storage.session_root_dir": str(sessions.parent)}).encode(),
+    )
+    (sandbox.root / "config/settings.yaml").unlink()
+    plant_owner_only_bytes(
+        sandbox.root / "config/settings.yaml",
+        json.dumps(
+            {
+                "storage.session_root_dir": str(sessions.parent),
+                "sandbox.files.commands.allow_paths": [str(sessions)],
+                "sandbox.files.commands.write_paths": [str(sessions)],
+            }
+        ).encode(),
+    )
+    rows = sandbox.run(
+        r"""
+from pathlib import Path
+S = str(RT.sessions_dir)
+assert S == os.path.join(os.environ["HOME"], "custom storage", "sessions"), S
+scope = policy.Scope(key="storage-check", roots=(WS,), workdir_root=WS)
+def shell_write(path):
+    return subprocess.run(
+        ["/bin/sh", "-c", 'printf CHANGED > "$1"', "storage-check", path],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
+    ).returncode
+with client.scoped(scope):
+    check("workspace write", lambda: shell_write(os.path.join(WS, "shell-created")))
+    check("storage write", lambda: shell_write(os.path.join(S, "canary")))
+    check("link write", lambda: shell_write(os.path.join(WS, "state-link", "canary")))
+    check("grant storage", lambda: RT.grant(scope, "session", S, access="write"))
+    check("grant parent", lambda: RT.grant(scope, "session", os.path.dirname(S), access="write"))
+    check("grant link", lambda: RT.grant(scope, "session", os.path.join(WS, "state-link"), access="write"))
+    check("forged helper", lambda: RT._spawn_helper([S], writes=[S]))
+    check("link file write", lambda: Path(WS, "state-link", "canary").write_text("CHANGED", encoding="utf-8"))
+# Internal state writes still work while a session scope is active.
+from icode_sandbox.reads import session_scope
+with session_scope("storage-check", [WS], WS):
+    check("own write", lambda: Path(S, "own-state").write_text("SAVED", encoding="utf-8"))
+    check("own rename", lambda: Path(S, "own-state").replace(Path(S, "own-state-saved")))
+check("main sibling read", lambda: Path(S).parent.joinpath("sibling").read_text(encoding="utf-8"))
+""",
+        env={
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "APPDATA": str(home),
+        },
+    )
+    assert rows["__status__"]["value"] == "active", rows
+    assert rows["workspace write"]["value"] == 0, rows
+    for key in ("storage write", "link write"):
+        assert rows[key]["ok"] and rows[key]["value"] != 0, rows[key]
+    for key in ("grant storage", "grant parent", "grant link", "forged helper", "link file write"):
+        assert not rows[key]["ok"] and rows[key]["error"] == "SandboxDenied", (key, rows[key])
+    assert rows["own write"]["ok"] and rows["own rename"]["ok"], rows
+    assert not rows["main sibling read"]["ok"], rows
+    assert (sessions / "canary").read_text(encoding="utf-8") == "ORIGINAL"
+    assert (sessions / "own-state-saved").read_text(encoding="utf-8") == "SAVED"
+    assert (sandbox.ws / "shell-created").read_text(encoding="utf-8") == "CHANGED"

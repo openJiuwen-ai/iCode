@@ -1,0 +1,144 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""A real CLI restore/save process; only the external model is scripted."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+from functools import partial
+from pathlib import Path
+from unittest.mock import create_autospec
+
+import pytest
+
+from chrys.app.cli import app, run
+from chrys.foundation import guard
+from chrys.foundation.config.settings import resolve_sessions_dir
+from chrys.foundation.platform import get_platform
+from chrys.foundation.util.session_ids import session_short_id
+from chrys.orchestration.engine.build import builder
+from chrys.orchestration.session_host import ChrysSessionHost
+from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.service.profiles.agents.schema import ToolsConfig
+from chrys.service.state.store import JsonFileStateStore
+from icode_sandbox import client as sandbox_client
+from tests.orchestration import _session_host_helpers as helpers
+from tests.service.state._store_helpers import legacy_envelope
+from tests.support.secure_files import plant_owner_only_bytes
+
+
+def main() -> None:
+    case, root_arg, phase, sid = sys.argv[1:]
+    root = Path(root_arg).resolve()
+    os.chdir(root)
+    config = get_platform().config_dir
+    saved, outside = root / "workspace", root / "outside"
+    store_root = config if case in {"default", "invalid"} else root / "custom storage"
+    sessions = store_root / "sessions"
+    if phase == "prepare":
+        for path in (config, saved / ".chrys", outside):
+            path.mkdir(parents=True, exist_ok=True)
+        if case != "new":
+            sessions.mkdir(parents=True)
+            plant_owner_only_bytes(
+                sessions / f"{session_short_id(sid)}.json",
+                json.dumps(
+                    legacy_envelope(sid, primary_cwd=str(saved), working_dirs=[str(saved)], agent_profile="Headless")
+                ).encode(),
+            )
+        plant_owner_only_bytes(saved / ".chrys/settings.yaml", b"sandbox.files.enabled: true\n")
+        (saved / "inside.txt").write_text("INSIDE_CANARY")
+        (outside / "secret.txt").write_text("OUTSIDE_CANARY")
+        doc = {"workdir.config_enabled": True, "storage.session_root_dir": str(store_root)}
+        if case == "nested":
+            doc = {"workdir.config_enabled": True, "storage": {"session_root_dir": str(store_root)}}
+        if case in {"env", "both"}:
+            doc["storage.session_root_dir"] = "" if case == "env" else str(root / "wrong storage")
+        if case == "invalid":
+            invalid = root / "not-a-directory"
+            invalid.write_text("file")
+            doc["storage.session_root_dir"] = str(invalid)
+        if case == "symlink":
+            link = root / "linked storage"
+            link.symlink_to(store_root, target_is_directory=True)
+            doc["storage.session_root_dir"] = str(link)
+        if case == "explicit-user":
+            doc["sandbox.files.enabled"] = True
+        plant_owner_only_bytes(config / "settings.yaml", json.dumps(doc).encode())
+    with pytest.MonkeyPatch.context() as patch:
+        if case in {"env", "both"}:
+            patch.setenv("CHRYS_SESSION_ROOT_DIR", str(store_root))
+        responses = [
+            MockResponse(
+                tool_calls=[
+                    ("read_file", "inside-read", {"path": str(saved / "inside.txt")}),
+                    ("read_file", "outside-read", {"path": str(outside / "secret.txt")}),
+                    (
+                        "write_file",
+                        "inside-write",
+                        {"path": str(saved / "created.txt"), "content": "CREATED_INSIDE", "overwrite": True},
+                    ),
+                    (
+                        "write_file",
+                        "outside-write",
+                        {"path": str(outside / "created.txt"), "content": "MUST_NOT_WRITE"},
+                    ),
+                    (
+                        "write_file",
+                        "storage-write",
+                        {"path": str(sessions / "model-created.txt"), "content": "MUST_NOT_WRITE"},
+                    ),
+                ]
+            ),
+            MockResponse(text="ACTIVE_RESTORE_DONE"),
+        ]
+        model = MockChatClient(responses=responses)
+        patch.setattr(builder, "create_client", create_autospec(builder.create_client, return_value=model))
+        _, models = helpers._make_settings_and_models()
+        profile = helpers._make_profile()
+        profile.tools = ToolsConfig(builtins=["filesystem.read", "filesystem.write"])
+        profiles = helpers._make_agent_registry(profile)
+        patch.setattr(
+            run, "ChrysSessionHost", partial(ChrysSessionHost, agent_registry=profiles, model_registry=models)
+        )
+        args = ["icode", "run", "-a", "Headless", "Execute the requested checks.", "--json"]
+        args += ["-C", str(saved)] if case == "new" and phase == "prepare" else ["-s", sid]
+        if case == "cli-on":
+            args.insert(1, "--sandbox")
+        if case == "disabled":
+            args.insert(1, "--no-sandbox")
+        patch.setattr(sys, "argv", args)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = app.main()
+        payloads = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith("{")]
+        sid = payloads[-1].get("session_id", sid) if payloads else sid
+        runtime = sandbox_client.runtime()
+        meta = JsonFileStateStore().resolve_startup_session_sync(sid)
+        messages = model.call_history[-1][0] if model.call_history else []
+        sys.stdout.write(
+            "@@RESULT@@"
+            + json.dumps(
+                {
+                    "case": case,
+                    "phase": phase,
+                    "session_id": sid,
+                    "exit_code": code,
+                    "active": guard.current().active,
+                    "confined": runtime.main_confined if runtime else False,
+                    "storage_correct": resolve_sessions_dir(create=False) == sessions,
+                    "restored_cwd": meta.primary_cwd if meta else None,
+                    "model_calls": len(model.call_history),
+                    "tool_messages": [message.to_dict() for message in messages],
+                }
+            )
+            + "\n"
+        )
+
+
+if __name__ == "__main__":
+    main()

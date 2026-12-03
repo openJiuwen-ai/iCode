@@ -134,7 +134,17 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
     from icode_sandbox import patches
 
     patches.remember_cwd()
-    rt = sandbox_client.Runtime(config_dir=config_dir, settings=settings)
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings import resolve_sessions_dir
+
+    # Resolve and create the same storage directory bootstrap will use, before
+    # the kernel can make a valid custom path look unavailable. No executor runs.
+    freeze_process_env()
+    try:
+        sessions_dir = resolve_sessions_dir(config_dir)
+    except OSError as exc:
+        return _fail(settings, str(exc))
+    rt = sandbox_client.Runtime(config_dir=config_dir, settings=settings, sessions_dir=sessions_dir)
     try:
         rt.start_broker()
         rt.register_roots(

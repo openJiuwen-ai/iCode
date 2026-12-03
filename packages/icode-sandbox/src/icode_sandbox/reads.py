@@ -139,8 +139,8 @@ def blocked_writes(scope: policy.Scope, paths: list[str]) -> list[Blocked]:
             continue
         target = grant_target(path)
         protected = (
-            policy.is_write_protected(path, rt.config_dir, rt.settings.floor_extra)
-            or policy.is_write_protected(target, rt.config_dir, rt.settings.floor_extra)
+            rt.is_write_protected(path)
+            or rt.is_write_protected(target)
             or policy.is_home(target)
             or target in rt.private_roots
         )
@@ -164,8 +164,8 @@ def blocked_paths(scope: policy.Scope, paths: list[str]) -> list[Blocked]:
 
 
 def _session_internal(rt: sandbox_client.Runtime) -> list[str]:
-    # Session artifacts (document handles, spilled output) live in the config dir.
-    return [os.path.join(str(rt.config_dir), "sessions")]
+    # Session artifacts follow the configured storage, including custom locations.
+    return [str(rt.sessions_dir)]
 
 
 def mentioned_paths(user_messages: list[str], cwd: str | None) -> list[str]:

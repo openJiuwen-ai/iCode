@@ -183,9 +183,12 @@ class _Helper:
 class Runtime:
     """The sandbox as seen from the confined main process."""
 
-    def __init__(self, *, config_dir: Path, settings: SandboxSettings) -> None:
+    def __init__(self, *, config_dir: Path, settings: SandboxSettings, sessions_dir: Path | None = None) -> None:
         self.config_dir = Path(confine.real(str(config_dir)))
         self.settings = settings
+        self.sessions_dir = Path(
+            confine.real(str(sessions_dir if sessions_dir is not None else self.config_dir / "sessions"))
+        )
         self.status = Status(requested=True)
         self.grants = GrantStore(self.config_dir / "sandbox")
         self._control: socket.socket | None = None
@@ -197,7 +200,6 @@ class Runtime:
         self._scope_helpers: dict[str, _Helper] = {}
         self._holders: dict[str, int] = {}
         self.readable_tops: list[str] = []
-        self._sessions_dir: Path | None = None
         self._self_check = ""
         self._version = 0
         self.denials: deque[Denial] = deque(maxlen=200)
@@ -225,7 +227,7 @@ class Runtime:
             "python_binary": _running_binary(),
             "floor": policy.floor(self.settings.floor_extra),
             "private_roots": self.private_roots,
-            "write_floor": policy.write_floor(self.config_dir),
+            "write_floor": policy.write_floor(self.config_dir, (str(self.sessions_dir),)),
             "write_never_under": policy.install_paths(),
             # A workflow worker's own bytecode cache, given only to the worker it serves.
             "write_exceptions": [str(self.config_dir / "workflows" / ".pycache")],
@@ -256,7 +258,7 @@ class Runtime:
     def confine_main(self) -> None:
         policy.ensure_user_cache_dirs()
         policy.temp_write_paths()
-        self.main_allow = policy.main_allow(self.config_dir, self.settings.main_allow)
+        self.main_allow = policy.main_allow(self.config_dir, [*self.settings.main_allow, str(self.sessions_dir)])
         profile = confine.Profile(
             mode="except",
             allow=self.main_allow,
@@ -265,7 +267,7 @@ class Runtime:
                 *self.private_roots,
                 *(p for p in policy.floor(self.settings.floor_extra) if not policy.is_private(p)),
             ],
-            refer=self.service_paths(),
+            refer=[*self.service_paths(), str(self.sessions_dir)],
             no_move=policy.floor(self.settings.floor_extra),
             no_move_literal=policy.floor_ancestors(self.settings.floor_extra),
         )
@@ -433,14 +435,18 @@ class Runtime:
             write_grants=[g for g in self.grants.paths(scope.key, scope.workdir_root, "write") if allowed(g)],
         )
 
+    def is_write_protected(self, path: str, *, holding_install: bool = False) -> bool:
+        """Internal session storage has the same write protection as the config directory."""
+        return confine.same_or_nested(path, str(self.sessions_dir)) or policy.is_write_protected(
+            path, self.config_dir, self.settings.floor_extra, holding_install=holding_install
+        )
+
     def _writable_only(self, paths: list[str]) -> list[str]:
         """*paths* less what can't be made writable (a workspace may hold or be such a folder)."""
         kept = []
         for path in paths:
             if path not in self._write_protected:
-                self._write_protected[path] = policy.is_write_protected(
-                    path, self.config_dir, self.settings.floor_extra
-                )
+                self._write_protected[path] = self.is_write_protected(path)
             if not self._write_protected[path]:
                 kept.append(path)
         return kept
@@ -487,7 +493,11 @@ class Runtime:
         # Checking a path against the write floor stats dozens of others; commands run often.
         cached = self._child_write_sets.get((roots, extra))
         if cached is None:
-            cached = policy.child_write(self.config_dir, roots, extra, self.settings.floor_extra)
+            cached = [
+                path
+                for path in policy.child_write(self.config_dir, roots, extra, self.settings.floor_extra)
+                if not confine.same_or_nested(path, str(self.sessions_dir))
+            ]
             if len(self._child_write_sets) > 64:
                 self._child_write_sets.clear()
             self._child_write_sets[(roots, extra)] = cached
@@ -546,7 +556,7 @@ class Runtime:
                 refused
                 or kind == "workdir"
                 or resolved in self.private_roots
-                or policy.is_write_protected(resolved, self.config_dir, self.settings.floor_extra, holding_install=True)
+                or self.is_write_protected(resolved, holding_install=True)
             )
         if refused:
             self.audit("grant_refused", scope=scope.key, path=resolved, kind=kind, access=access)
@@ -804,16 +814,9 @@ class Runtime:
 
     def _session_log(self, scope: str) -> Path | None:
         """``<sessions>/<short id>/sandbox_events.jsonl`` when that session folder exists."""
-        if self._sessions_dir is None:
-            try:
-                from chrys.foundation.config.settings import resolve_sessions_dir
-
-                self._sessions_dir = resolve_sessions_dir(self.config_dir, create=False)
-            except Exception:
-                return None
         if not scope.replace("-", "").replace("_", "").isalnum():
             return None
-        folder = self._sessions_dir / session_short_id(scope)
+        folder = self.sessions_dir / session_short_id(scope)
         return folder / SESSION_EVENTS_FILE if folder.is_dir() else None
 
     def snapshot(self) -> dict[str, Any]:

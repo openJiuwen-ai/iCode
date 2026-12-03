@@ -347,6 +347,18 @@ REGULAR_RULES = (
             "packages/icode-sandbox/src/**",
         ),
     ),
+    TestRule(
+        "tests/foundation/sandbox/test_storage_startup.py",
+        (
+            "src/chrys/app/cli/**",
+            "src/chrys/foundation/config/**",
+            "src/chrys/service/state/**",
+            "src/chrys/orchestration/**",
+            "src/chrys/service/tools/**",
+            "packages/icode-sandbox/src/**",
+            "tests/foundation/sandbox/_storage_startup_child.py",
+        ),
+    ),
     # The sandbox package lives outside src/: its tests are selected by path, not through the import graph.
     TestRule("tests/foundation/sandbox", ("packages/icode-sandbox/src/**",)),
 )

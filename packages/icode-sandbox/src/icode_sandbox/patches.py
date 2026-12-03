@@ -114,7 +114,7 @@ def _internal_paths(rt: sandbox_client.Runtime) -> list[str]:
     """
     config = str(rt.config_dir)
     internal = [p for p in rt.main_allow if not confine.overlaps(p, config)]
-    internal += [os.path.join(config, "sessions"), os.path.join(config, "sandbox")]
+    internal += [str(rt.sessions_dir), os.path.join(config, "sandbox")]
     return internal
 
 
@@ -137,7 +137,7 @@ def _route(path: str) -> tuple[str, policy.Scope | None]:
 def _own_state(rt: sandbox_client.Runtime) -> list[str]:
     """The folders iCode itself writes to during a tool call: the session and sandbox state."""
     config = str(rt.config_dir)
-    return [os.path.join(config, "sessions"), os.path.join(config, "sandbox")]
+    return [str(rt.sessions_dir), os.path.join(config, "sandbox")]
 
 
 def _lexical(path: Any) -> str | None:

@@ -51,6 +51,8 @@
 
 回滚一个回合也遵守同样的规则：文件只会恢复到智能体现在能改动的位置。如果它路径上的某个文件夹后来被换成了指向外面的链接，这个文件不会被恢复，回滚结果会写明原因。
 
+会话存储遵循 `CHRYS_SESSION_ROOT_DIR` 或 `storage.session_root_dir`，开启沙箱时也一样。iCode 会在施加隔离前解析存储位置，使新建和恢复的会话都能在此保存。只向 iCode 的内部存储开放 `sessions/` 目录，不会开放配置指定的整个父目录。命令和文件工具不能改写内部存储，写入授权或 `sandbox.files.commands.write_paths` 也不能绕过此保护。修改存储位置在下次启动时生效。
+
 钩子、技能脚本和 MCP 服务也受同样的限制：钩子往主目录中这些文件夹以外的位置写文件，会收到 Operation not permitted。请让它写到工作文件夹或临时文件夹，或把它的文件夹加入 `sandbox.files.commands.write_paths`。
 
 git 在仓库根目录、linked worktree 和 submodule 里都能用。如果工作文件夹是仓库的一个子目录，git 还要读仓库的其他部分，默认不开放；需要的话把仓库根目录加入 `sandbox.files.commands.allow_paths`。

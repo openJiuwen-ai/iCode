@@ -51,6 +51,8 @@ So some commands stop working under the sandbox, and tell you so with "Operation
 
 Rolling back a turn follows the same rules: a file is put back only where the agent may change files now. If a folder on its path has since been turned into a link to somewhere outside, that file isn't restored, and the rollback says why.
 
+Session storage follows `CHRYS_SESSION_ROOT_DIR` or `storage.session_root_dir`, including when the sandbox is active. iCode resolves the location before confinement, so new sessions and restored sessions can save there. Only the `sessions/` directory is opened for iCode's internal storage, not the entire configured parent folder. Commands and file tools cannot change that internal storage, even through a write grant or `sandbox.files.commands.write_paths`. Changes to the storage location take effect at the next start.
+
 Hooks, skill scripts and MCP servers run under the same limits: a hook that writes to a file in your home outside these folders gets "Operation not permitted". Have it write in the working folder or a temporary folder, or add its folder under `sandbox.files.commands.write_paths`.
 
 Git works in a repository's root, a linked worktree and a submodule. If your working folder is a subfolder of a repository, git also has to read the rest of the repository. That isn't open by default; add the repository's root under `sandbox.files.commands.allow_paths` if you want git to work there.
