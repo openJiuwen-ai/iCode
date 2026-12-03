@@ -871,16 +871,94 @@ async def test_review_p2_bash_command_approval(monkeypatch, caplog, mode, matche
     await _assert_carrier_sensitivity(monkeypatch, caplog, mode, matches, command, head, detected)
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
+@pytest.mark.parametrize(
+    ("command", "head", "detected"),
+    [
+        pytest.param("busybox printenv", "busybox", "source", id="all"),
+        pytest.param(
+            "/usr/bin/BusyBox.EXE PRINTENV.EXE PR_DEC03_FIXTURE", "/usr/bin/BusyBox.EXE", "source", id="alias"
+        ),
+        pytest.param("timeout 5 busybox printenv PR_DEC03_FIXTURE", "timeout", "source", id="wrapped"),
+        pytest.param('echo "$(busybox printenv PR_DEC03_FIXTURE)"', "echo", "source", id="nested"),
+        pytest.param('busybox printenv "$FIXTURE_VARIABLE"', "busybox", "source_unresolved", id="partial"),
+        pytest.param("busybox --unknown printenv", "busybox", "unresolved", id="unknown"),
+        pytest.param('busybox "$FIXTURE_APPLET"', "busybox", "unresolved", id="dynamic"),
+    ],
+)
+async def test_review_p2_busybox_environment_approval(monkeypatch, caplog, mode, matches, command, head, detected):
+    await _assert_carrier_sensitivity(
+        monkeypatch,
+        caplog,
+        mode,
+        matches,
+        command,
+        head,
+        detected.removesuffix("_unresolved"),
+        additional_uncertainty=detected == "source_unresolved",
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["bash -c - 'printenv PR_DEC03_FIXTURE'", "busybox printenv PR_DEC03_FIXTURE"],
+    ids=["bash", "busybox"],
+)
+async def test_review_p2_sensitive_carriers_override_readonly_and_remembered_grants(tmp_path, monkeypatch, command):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    monkeypatch.setattr(approval_module, "load_policy", lambda _: Policy("enforce", "fixture", ()))
+    tool = bound_bash_tool()
+    context = FunctionInvocationContext(tool, {"command": command, "reason": "Inspect a synthetic fixture command"})
+    runtime = SessionEnvironment.capture("p2-sensitive", Workspace.from_cwd(str(tmp_path)))
+    reuse = ApprovalReuseBinding(runtime, [tool])
+    candidate = reuse.prepare(context, reusable=True).candidate
+    assert candidate is not None and reuse.service.remember(candidate, "EXACT_SESSION")
+    bus = EventBus()
+    requests = []
+
+    async def reject(request: ApprovalRequest) -> None:
+        requests.append(request)
+        await bus.publish(ApprovalResponse(request_id=request.request_id, approved=False))
+
+    await bus.subscribe(ApprovalRequest, reject)
+    middleware = ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default="require"), tools=[tool]), bus, reuse=reuse)
+    execute = AsyncMock(spec=lambda: None)
+    try:
+        from chrys.service.tools.builtins import shell_filter
+
+        readonly = create_autospec(shell_filter.is_safe_readonly_command, return_value=True)
+        monkeypatch.setattr(shell_filter, "is_safe_readonly_command", readonly)
+        await middleware.process(context, execute)
+        readonly.assert_not_called()
+        execute.assert_not_awaited()
+        (request,) = requests
+        assert request.reuse_offer is None
+        (decision,) = middleware.drain_decisions()
+        assert decision["status"] == "user_rejected"
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, reject)
+
+
 async def _assert_carrier_sensitivity(
-    monkeypatch, caplog, mode, matches, command, head, detected, *, clear_reason="opaque_carrier"
+    monkeypatch,
+    caplog,
+    mode,
+    matches,
+    command,
+    head,
+    detected,
+    *,
+    clear_reason="opaque_carrier",
+    additional_uncertainty=False,
 ):
     require_grammars("tree_sitter", "tree_sitter_bash")
     rules = (Rule("carrier", Route.ALLOW, Matcher("argv_first", (head,))),) if matches else ()
     policy = Policy(mode, "carrier-policy", rules)
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     observed = route(command, "bash", policy)
-    assert observed.route is Route.DEFER
-    assert observed.policy_candidate is Route.DEFER
+    unresolved = additional_uncertainty or detected == "unresolved"
 
     tool = bound_bash_tool()
     bus = EventBus()
@@ -910,20 +988,28 @@ async def _assert_carrier_sensitivity(
             reason = {"unresolved": "unresolved_carrier", "clear": clear_reason}.get(detected, "sensitive_target")
             assert f"{mode} route=defer reason={reason}" in caplog.text
             assert f"decoded_sensitive_target={str(detected == 'decoded').lower()}" in caplog.text
-            assert f"unresolved_carrier={str(detected == 'unresolved').lower()}" in caplog.text
+            assert f"unresolved_carrier={str(unresolved).lower()}" in caplog.text
             assert command not in caplog.text
     finally:
         await middleware.close()
 
+    assert observed.route is Route.DEFER
+    assert observed.policy_candidate is Route.DEFER
     assert observed.sensitive is (mode != "off" and detected in {"decoded", "source", "legacy"})
     assert observed.decoded_sensitive_target is (mode != "off" and detected == "decoded")
-    assert observed.unresolved_carrier is (mode != "off" and detected == "unresolved")
+    assert observed.unresolved_carrier is (mode != "off" and unresolved)
 
 
 @pytest.mark.parametrize(
     "command",
-    ["rm x", "printf fixture | sh", "printf fixture | source /dev/stdin"],
-    ids=["existing", "child_source_input", "stream_source_carrier"],
+    [
+        "rm x",
+        "printf fixture | sh",
+        "printf fixture | source /dev/stdin",
+        "bash -c - 'printenv PR_DEC03_FIXTURE'",
+        "busybox printenv PR_DEC03_FIXTURE",
+    ],
+    ids=["existing", "child_source_input", "stream_source_carrier", "review_p2_bash", "review_p2_busybox"],
 )
 async def test_bypass_skips_invalid_policy_loading_and_shadow(monkeypatch, caplog, command):
     def forbidden_loader(_):

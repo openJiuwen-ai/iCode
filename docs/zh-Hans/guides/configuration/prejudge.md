@@ -95,7 +95,7 @@ Pre-Judge 也会检查 Bash 命令替换、反引号替换和进程替换中已�
 
 内建命令 `source` 和 `.` 使用同一套脚本参数检查。来自标准输入、进程替换或绝对文件描述符路径（如 `/dev/fd/0` 和 `/proc/1234/fd/0`）且无法确认的源码仍需审批。明确的普通脚本文件继续适用原有审批边界。相对路径按字面检查，检查过程不根据运行时工作目录解析路径，也不跟随符号链接。
 
-Pre-Judge 检查 `nohup`、`setsid`、`stdbuf` 和 `doas` 中支持的命令参数。遇到未知选项，或无法确认 `su` 的命令来源时，仍保留审批。对于 BusyBox 的 `env`、`timeout`、`xargs`、`nohup` 等包装 applet，无法确认实际命令时也保留审批。明确的非包装 applet 继续按普通命令处理。
+Pre-Judge 检查 `nohup`、`setsid`、`stdbuf` 和 `doas` 中支持的命令参数。遇到未知选项，或无法确认 `su` 的命令来源时，仍保留审批。对于 BusyBox 的 `env`、`timeout`、`xargs`、`nohup` 等包装 applet，无法确认实际命令时也保留审批。BusyBox 的 `printenv` 与独立运行的 `printenv` 采用相同的敏感数据检查。 明确的非包装 applet 继续按普通命令处理。
 
 ### 兼容性与当前限制
 

@@ -538,3 +538,40 @@ def test_review_p2_bash_command_source(command, sensitive):
     require_grammars("tree_sitter", "tree_sitter_bash")
     assert not shell_command_may_access_sensitive_data(command, shell_name="bash")
     assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is sensitive
+
+
+@pytest.mark.parametrize("dialect", ["bash", "git_bash"])
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize(
+    "argv",
+    [("busybox", "printenv"), ("/usr/bin/BuSyBoX.EXE", "PrInTeNv.ExE", "PR_DEC03_FIXTURE")],
+)
+def test_review_p2_busybox_environment_argv(argv, complete, dialect):
+    classified = shell_argv_may_access_sensitive_data(argv, shell_name=dialect, complete=complete)
+    assert classified is (True if complete else None)
+    assert classified is shell_argv_may_access_sensitive_data(argv[1:], shell_name=dialect, complete=complete)
+
+
+@pytest.mark.parametrize(
+    ("command", "sensitive"),
+    [
+        ("busybox printenv", True),
+        ("/usr/bin/BuSyBoX.EXE PrInTeNv.ExE PR_DEC03_FIXTURE", True),
+        ("timeout 5 busybox printenv PR_DEC03_FIXTURE", True),
+        ('echo "$(busybox printenv PR_DEC03_FIXTURE)"', True),
+        ('busybox printenv "$FIXTURE_VARIABLE"', True),
+        ("busybox printenv PR_DEC03_FIXTURE; sh", True),
+        ("busybox env", True),
+        ("busybox env MODE=fixture", True),
+        ("busybox env sh", None),
+        ("busybox --unknown printenv", None),
+        ('busybox "$FIXTURE_APPLET"', None),
+        ("busybox cat fixture.txt", False),
+        ("busybox --list", False),
+        ("printf '%s' 'busybox printenv'", False),
+    ],
+)
+def test_review_p2_busybox_environment_source(command, sensitive):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    assert not shell_command_may_access_sensitive_data(command, shell_name="bash")
+    assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is sensitive

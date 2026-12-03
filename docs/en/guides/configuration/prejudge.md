@@ -95,7 +95,7 @@ Security checks group executable-name spellings by basename and ignore case and 
 
 The `source` and `.` builtins use the same script-operand check. Standard input, process substitutions, and absolute file-descriptor paths such as `/dev/fd/0` and `/proc/1234/fd/0` retain approval when the source cannot be established. Ordinary script-file operands use the existing approval boundary. Relative paths are checked as written, without resolving them against a runtime working directory or following symlinks.
 
-Pre-Judge inspects supported command operands in `nohup`, `setsid`, `stdbuf`, and `doas`. Unrecognized options and `su` invocations whose command source cannot be identified retain approval. BusyBox carrier applets such as `env`, `timeout`, `xargs`, and `nohup` retain approval when their effective command is uncertain. Known non-carrier applets keep their ordinary behavior.
+Pre-Judge inspects supported command operands in `nohup`, `setsid`, `stdbuf`, and `doas`. Unrecognized options and `su` invocations whose command source cannot be identified retain approval. BusyBox carrier applets such as `env`, `timeout`, `xargs`, and `nohup` retain approval when their effective command is uncertain. BusyBox `printenv` receives the same sensitive-data treatment as standalone `printenv`. Known non-carrier applets keep their ordinary behavior.
 
 ### Compatibility and limitations
 

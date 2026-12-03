@@ -90,7 +90,7 @@ POSIX_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "tcsh
 # Keep the expanded shell recognition exclusive to Structured Pre-Judge.
 BUSYBOX_SHELL_APPLETS = frozenset({"ash", "hush", "sh"})
 BUSYBOX_OPAQUE_CARRIER_APPLETS = frozenset({"env", "timeout", "xargs", "nohup", "setsid", "stdbuf", "su", "doas"})
-BUSYBOX_SOURCE_CARRIER_APPLETS = BUSYBOX_SHELL_APPLETS | BUSYBOX_OPAQUE_CARRIER_APPLETS
+BUSYBOX_SOURCE_CARRIER_APPLETS = BUSYBOX_SHELL_APPLETS | BUSYBOX_OPAQUE_CARRIER_APPLETS | {"printenv"}
 _COMMAND_REQUIRED_WRAPPERS = frozenset({"nohup", "setsid", "stdbuf", "doas"})
 _PREJUDGE_OPAQUE_WRAPPERS = frozenset({"su"})
 _SOURCE_BUILTINS = frozenset({"source", "."})
@@ -798,6 +798,19 @@ def _posix_shell_payloads(
             # At the top level the AST already supplies executable nodes; inside child source it does not.
             payloads.append(None)
             continue
+        if decoded_carriers and nested_shell == "busybox":
+            applet = busybox_applet_name(segment[index + 1 :])
+            if applet == "env" and all(_POSIX_ENV_ASSIGNMENT_RE.fullmatch(arg) for arg in segment[index + 2 :]):
+                payloads.append(True)
+                continue
+            if applet is None or applet in BUSYBOX_OPAQUE_CARRIER_APPLETS:
+                # BusyBox applets have their own option grammar; do not assume GNU semantics.
+                payloads.append(None)
+                continue
+            if applet not in BUSYBOX_SOURCE_CARRIER_APPLETS:
+                continue
+            nested_shell = applet
+            index += 1
         if decoded_carriers and nested_shell in {"env", "printenv"}:
             payloads.append(True)
             continue
@@ -829,19 +842,6 @@ def _posix_shell_payloads(
                 if len(args) != 1 or args[0] not in {"--help", "--version"}:
                     payloads.append(None)
                 continue
-            if nested_shell == "busybox":
-                applet = busybox_applet_name(segment[index + 1 :])
-                if applet == "env" and all(_POSIX_ENV_ASSIGNMENT_RE.fullmatch(arg) for arg in segment[index + 2 :]):
-                    payloads.append(True)
-                    continue
-                if applet is None or applet in BUSYBOX_OPAQUE_CARRIER_APPLETS:
-                    # BusyBox applets have their own option grammar; do not assume GNU semantics.
-                    payloads.append(None)
-                    continue
-                if applet not in BUSYBOX_SHELL_APPLETS:
-                    continue
-                nested_shell = applet
-                index += 1
             if nested_shell in PREJUDGE_SHELL_NAMES:
                 payloads.extend(_prejudge_shell_payloads(nested_shell, segment[index + 1 :]))
             continue
