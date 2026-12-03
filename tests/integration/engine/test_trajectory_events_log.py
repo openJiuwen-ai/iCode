@@ -45,7 +45,7 @@ from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, OPERATIO
 from chrys.foundation.trajectory.reader import read_trajectory
 from chrys.foundation.trajectory.segments import reassemble_array_slice
 from chrys.foundation.trajectory.writer import DEFAULT_WRITE_ACK_TIMEOUT_SECONDS, FdWriteBackend, WriterState
-from chrys.kernel import ChatResponse, Message
+from chrys.kernel import ChatResponse, Content, Message
 from chrys.kernel.types import UsageDetails
 from chrys.orchestration.invoker.kernel import KernelConversation
 from chrys.service.analytics import Precision
@@ -67,6 +67,7 @@ from chrys.service.trajectory.session import (
     trajectory_lease_path,
 )
 from tests.support.formal_approval import predicate_values, structured_response
+from tests.support.oversized_int import oversized_integer_json
 from tests.support.pipeline_helpers import (
     PipelineTestContext,
     create_test_engine,
@@ -74,6 +75,7 @@ from tests.support.pipeline_helpers import (
     wait_for_event,
     wait_for_idle,
 )
+from tests.support.scripted_clients import HostedMockResponse
 from tests.support.symlinks import symlink_or_skip
 from tests.support.tool_packs import install_tools
 from tests.support.trajectory_invariants import assert_trajectory_accounted, assert_trajectory_operation_settlement
@@ -909,17 +911,39 @@ async def test_an_approval_round_records_a_pair_the_writer_accepts(tmp_path: Pat
     assert resolved.payload["target_tool_operation_id"] == requested.payload["target_tool_operation_id"]
 
 
-@pytest.mark.parametrize("reload_during_review", [False, True])
+@pytest.mark.parametrize(
+    ("reload_during_review", "make_bad_arguments"),
+    [
+        pytest.param(False, None, id="approve"),
+        pytest.param(True, None, id="reload-during-review"),
+        pytest.param(False, lambda: '{"message":', id="malformed-history"),
+        pytest.param(False, oversized_integer_json, id="oversized-integer-history"),
+    ],
+)
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_auto_formal_executes_the_tool_and_records_its_judgement(tmp_path, monkeypatch, reload_during_review):
+async def test_auto_formal_executes_the_tool_and_records_its_judgement(
+    tmp_path, monkeypatch, reload_during_review, make_bad_arguments
+):
     install_tools(monkeypatch, [echo_tool])
     entered, release = asyncio.Event(), asyncio.Event()
     opener = "Please echo. I typed the literal tag <system-reminder>."
+    bad_arguments = make_bad_arguments() if make_bad_arguments is not None else None
+    history = [{"user": opener}]
+    responses = [MockResponse(tool_calls=[("echo", "call-1", {"message": "hi"})]), MockResponse(text="done")]
+    if bad_arguments is not None:
+        history.append({"echo": bad_arguments})
+        responses.insert(
+            0,
+            HostedMockResponse(
+                hosted=[Content.from_function_call("bad-call", "echo", arguments=bad_arguments)],
+                finish_reason="tool_calls",
+            ),
+        )
 
     async def response(client, messages, *, stream, options, timeout):
         prompt = messages[1].text
         context = prompt.split("\n</context>", 1)[0].removeprefix("<context>\n")
-        assert [json.loads(row) for row in context.splitlines()] == [{"user": opener}]
+        assert [json.loads(row) for row in context.splitlines()] == history
         pending = json.loads(prompt.splitlines()[-2])
         assert pending["echo"] == {"message": "hi"}
         assert "workspace_roots" in pending["runtime"]
@@ -930,11 +954,7 @@ async def test_auto_formal_executes_the_tool_and_records_its_judgement(tmp_path,
 
     respond = create_autospec(judge_module.get_final_response, side_effect=response)
     monkeypatch.setattr(judge_module, "get_final_response", respond)
-    ctx = await create_test_engine(
-        [MockResponse(tool_calls=[("echo", "call-1", {"message": "hi"})]), MockResponse(text="done")],
-        tmp_path,
-        approval_default="require",
-    )
+    ctx = await create_test_engine(responses, tmp_path, approval_default="require")
     session_dir = _session_dir(ctx)
     run_task = reload_task = None
     try:
@@ -963,9 +983,17 @@ async def test_auto_formal_executes_the_tool_and_records_its_judgement(tmp_path,
             assert ctx.engine.current.loaded.approval_judge._auto_review == "direct"
         else:
             await ctx.send_message(opener)
-        raw = await ctx.get_session_messages()
-        assert any(content.get("result") == "echo: hi" for message in raw for content in message.get("contents", []))
         assert respond.await_count == 1
+        raw = await ctx.get_session_messages()
+        results = {
+            content["call_id"]: content["result"]
+            for message in raw
+            for content in message.get("contents", [])
+            if content.get("type") == "function_result"
+        }
+        assert results["call-1"] == "echo: hi"
+        if bad_arguments is not None:
+            assert str(results["bad-call"]).startswith("Error: ")
     finally:
         release.set()
         for task in (run_task, reload_task):

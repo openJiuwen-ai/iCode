@@ -83,7 +83,12 @@ def _part_row(part: EvidencePart) -> dict[str, Any] | None:
         text = part.original_text if role == "user" and part.original_text is not None else part.text
         return {role: text} if text.strip() else None
     if part.kind in ("tool_call", "hosted_tool_call"):
-        return _tool_row(part.tool_name or part.kind, json.loads(part.arguments_json or "{}"))
+        try:
+            arguments = json.loads(part.arguments_json or "{}")
+        except ValueError, RecursionError:
+            # Evidence can retain the original text of a rejected call.
+            arguments = part.arguments_json
+        return _tool_row(part.tool_name or part.kind, arguments)
     record = part.ask_user_record
     if (
         part.kind != "tool_result"
