@@ -725,10 +725,13 @@ def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePay
     index = 0
     while index < len(args):
         option = args[index]
-        if option == "--":
+        # Bash consumes these terminators before selecting its script or -c operand.
+        if option == "--" or (bash and option in {"-", "+"}):
             index += 1
             break
-        if option == "-" or not option.startswith(("-", "+")):
+        if option == "-":
+            return [None]
+        if not option.startswith(("-", "+")):
             break
         if bash and option in _PREJUDGE_BASH_LONG_FLAGS:
             index += 1
@@ -743,15 +746,21 @@ def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePay
                     return [None]
                 index += 2
             continue
-        if (shell not in {"fish", "csh", "tcsh"} and option in {"-o", "+o"}) or (bash and option in {"-O", "+O"}):
+        short_options = option[1:] if option.startswith("-") else ""
+        takes_value = (bash and (short_options.endswith(("o", "O")) or option == "+O")) or (
+            shell not in {"fish", "csh", "tcsh"} and option in {"-o", "+o"}
+        )
+        if takes_value:
             if index + 1 >= len(args) or args[index + 1].startswith(("-", "+")):
                 return [None]
-            index += 2
-            continue
-        if not option.startswith("-") or not option[1:] or any(char not in flags for char in option[1:]):
+            short_options = short_options[:-1]
+            index += 1
+        elif not short_options:
             return [None]
-        command_mode |= "c" in option[1:]
-        stdin_mode |= "s" in option[1:]
+        if any(char not in flags for char in short_options):
+            return [None]
+        command_mode |= "c" in short_options
+        stdin_mode |= "s" in short_options
         index += 1
 
     if index >= len(args):

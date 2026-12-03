@@ -852,6 +852,25 @@ async def test_macos_xargs_case_alias_requires_approval(monkeypatch, caplog, cas
     )
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
+@pytest.mark.parametrize(
+    ("command", "head", "detected"),
+    [
+        pytest.param("bash -c - 'printenv PR_DEC03_FIXTURE'", "bash", "source", id="dash"),
+        pytest.param("bash -c -- 'printenv PR_DEC03_FIXTURE'", "bash", "source", id="double-dash"),
+        pytest.param("bash -co posix + 'printenv PR_DEC03_FIXTURE'", "bash", "source", id="group-value"),
+        pytest.param("timeout 5 bash -c - 'printenv PR_DEC03_FIXTURE'", "timeout", "source", id="wrapped"),
+        pytest.param("echo \"$(bash -c - 'printenv PR_DEC03_FIXTURE')\"", "echo", "source", id="nested"),
+        pytest.param("bash -c -", "bash", "unresolved", id="missing"),
+        pytest.param('bash -c - "$FIXTURE_COMMAND"', "bash", "unresolved", id="dynamic"),
+        pytest.param("bash -c - 'printf fixture' 'printenv PR_DEC03_FIXTURE'", "bash", "clear", id="positional"),
+    ],
+)
+async def test_review_p2_bash_command_approval(monkeypatch, caplog, mode, matches, command, head, detected):
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, matches, command, head, detected)
+
+
 async def _assert_carrier_sensitivity(
     monkeypatch, caplog, mode, matches, command, head, detected, *, clear_reason="opaque_carrier"
 ):

@@ -493,3 +493,48 @@ def test_env_template_exclusions_are_not_sensitive_but_env_is(path: str) -> None
 def test_shell_args_json_payload_classifies_and_malformed_json_fails_open() -> None:
     assert shell_arg_may_access_sensitive_data('{"command": "echo $API_KEY"}') is True
     assert shell_arg_may_access_sensitive_data('{"command":') is False
+
+
+@pytest.mark.parametrize(
+    ("arguments", "sensitive"),
+    [
+        (("-c", "-", "printenv PR_DEC03_FIXTURE"), True),
+        (("-c", "--", "printenv PR_DEC03_FIXTURE"), True),
+        (("-c", "+", "printenv PR_DEC03_FIXTURE"), True),
+        (("-xc", "-", "printenv PR_DEC03_FIXTURE"), True),
+        (("-co", "posix", "-", "printenv PR_DEC03_FIXTURE"), True),
+        (("-c", "-O", "extglob", "--", "printenv PR_DEC03_FIXTURE"), True),
+        (("-c", "+o", "posix", "-", "printf fixture"), False),
+        (("-c", "-", "printf fixture", "printenv PR_DEC03_FIXTURE", "printenv PR_DEC03_FIXTURE"), False),
+        (("-c", "-", ""), False),
+        (("-c", "-", "--", "printenv PR_DEC03_FIXTURE"), False),
+        (("-c", "-"), None),
+        (("-c", "--"), None),
+        (("-co", "-"), None),
+        (("-c", "--unknown", "printf fixture"), None),
+        (("-oc", "posix", "-", "printf fixture"), None),
+        (("-", "./fixture.sh"), False),
+    ],
+)
+@pytest.mark.parametrize("dialect", ["bash", "git_bash"])
+def test_review_p2_bash_command_argv(arguments, sensitive, dialect):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    assert shell_argv_may_access_sensitive_data(("BaSh.EXE", *arguments), shell_name=dialect) is sensitive
+
+
+@pytest.mark.parametrize(
+    ("command", "sensitive"),
+    [
+        ("bash -c - 'printenv PR_DEC03_FIXTURE'", True),
+        ("timeout 5 bash -c - 'printenv PR_DEC03_FIXTURE'", True),
+        ("echo \"$(bash -c - 'printenv PR_DEC03_FIXTURE')\"", True),
+        ("bash -c - 'printenv PR_DEC03_FIXTURE'; sh", True),
+        ('bash -c - "$FIXTURE_COMMAND"', None),
+        ("bash -c - 'printf fixture' 'printenv PR_DEC03_FIXTURE'", False),
+        ("sh -c - 'printf fixture'", None),
+    ],
+)
+def test_review_p2_bash_command_source(command, sensitive):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    assert not shell_command_may_access_sensitive_data(command, shell_name="bash")
+    assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is sensitive
