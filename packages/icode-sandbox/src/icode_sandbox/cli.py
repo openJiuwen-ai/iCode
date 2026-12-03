@@ -56,7 +56,12 @@ def _live_check() -> tuple[bool, str]:
 
 
 def _status(args: argparse.Namespace) -> int:
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings import resolve_sessions_dir
+
+    freeze_process_env()
     config_dir = _config_dir()
+    sessions_dir = resolve_sessions_dir(config_dir, create=False)
     _rest, settings = resolve_settings([], config_dir)
     ok, mechanism = confine.available()
     live_ok, live = _live_check() if ok else (False, mechanism)
@@ -74,7 +79,7 @@ def _status(args: argparse.Namespace) -> int:
         "main_allow_extra": settings.main_allow,
         "commands_allow_extra": settings.shell_allow,
         "commands_write_extra": settings.shell_write,
-        "write_floor": policy.write_floor(config_dir),
+        "write_floor": policy.write_floor(config_dir, (str(sessions_dir),)),
     }
     if args.session:
         store = GrantStore(config_dir / "sandbox")

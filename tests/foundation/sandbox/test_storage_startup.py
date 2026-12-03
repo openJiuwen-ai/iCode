@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from chrys.foundation.util.session_ids import session_short_id
 from tests.support.secure_files import plant_owner_only_bytes
 
 from .conftest import Sandbox, needs_kernel
@@ -139,3 +140,46 @@ check("main sibling read", lambda: Path(S).parent.joinpath("sibling").read_text(
     assert (sessions / "canary").read_text(encoding="utf-8") == "ORIGINAL"
     assert (sessions / "own-state-saved").read_text(encoding="utf-8") == "SAVED"
     assert (sandbox.ws / "shell-created").read_text(encoding="utf-8") == "CHANGED"
+
+
+@pytest.mark.parametrize("source", ["user", "env"])
+def test_status_reports_the_same_storage_boundary_and_session_log(sandbox: Sandbox, source: str) -> None:
+    home = sandbox.root / "status-home"
+    config = home / ".chrys"
+    sessions = home / "custom storage/sessions"
+    sid = "12345678-1234-4234-8234-123456789abc"
+    own = sessions / session_short_id(sid)
+    own.mkdir(parents=True)
+    (config / "sandbox").mkdir(parents=True)
+    plant_owner_only_bytes(
+        config / "settings.yaml",
+        json.dumps({"storage.session_root_dir": str(sessions.parent) if source == "user" else ""}).encode(),
+    )
+    plant_owner_only_bytes(own / "sandbox_events.jsonl", json.dumps({"scope": sid, "event": "own-log"}).encode())
+    plant_owner_only_bytes(config / "sandbox/audit.jsonl", json.dumps({"scope": sid, "event": "fallback-log"}).encode())
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    if source == "env":
+        env["CHRYS_SESSION_ROOT_DIR"] = str(sessions.parent)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from chrys.app.cli.app import main; raise SystemExit(main())",
+            "sandbox",
+            "status",
+            "--json",
+            "--session",
+            sid,
+        ],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    status = json.loads(proc.stdout)
+    assert str(sessions) in status["write_floor"], status
+    assert status["events"] == [{"scope": sid, "event": "own-log"}], status

@@ -76,8 +76,19 @@ class Sandbox:
 
     def run(self, body: str, *, env: dict[str, str] | None = None, timeout: float = 60) -> dict:
         script = PRELUDE + body + EPILOGUE
+        home = Path((env or {}).get("HOME", str(self.root / "home")))
+        home.mkdir(parents=True, exist_ok=True)
+        (home / ".ssh").mkdir(exist_ok=True)
+        # Startup now uses the core storage resolver. Keep its user settings in
+        # the scenario too, rather than loading the developer's real ~/.chrys.
+        if not (home / ".chrys").exists():
+            (home / ".chrys").symlink_to(self.root / "config", target_is_directory=True)
         full_env = {
-            **os.environ,
+            **{key: value for key, value in os.environ.items() if not key.startswith(("CHRYS_", "OTEL_"))},
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "APPDATA": str(home),
+            "CHRYS_OTEL": "0",
             "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE": "refuse",
             "CHRYS_FILE_SANDBOX_DEV_ALARM": "1",
             **(env or {}),
