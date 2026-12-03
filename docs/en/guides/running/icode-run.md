@@ -133,9 +133,9 @@ The `*` in the `Active` column marks the model profile that is active by default
 
 ## Get JSON output
 
-When a warning includes a cause, iCode prints it with the warning in progress, quiet, and JSON output.
+When a warning includes a cause, iCode prints it with the warning in progress and in quiet output.
 
-With `--json`, successful results are written as JSON objects to standard output (`stdout`), and errors and warnings are written as JSON objects to standard error (`stderr`). No progress is shown. For example:
+With `--json`, successful results are written as JSON objects to standard output (`stdout`), and errors as JSON objects to standard error (`stderr`). Warnings iCode already has when the task starts are written there too, and so are some it raises later: workspace warnings, some warnings from restoring a session, and the notice that background commands are stopping. Other warnings raised while the task runs, such as an MCP server that could not connect or a failed compaction, are not written in JSON mode; run without `--json` (or with `--quiet`) to see them. No progress is shown. For example:
 
 ```shell
 icode run "hello" -a QA --json

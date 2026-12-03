@@ -52,7 +52,7 @@ Create a JSON file (`chrys-rsi.dataset.v1`). Each case needs a `prompt` and `eva
 
 To work on a **code tree** (add a feature, fix a bug), add a `workdir` seed. The source is treated as **read-only**: RSI materializes a private copy or git clone into the case directory; it does not open your original tree in-place. Use `strategy: "copy"` or `"git_clone"`. Older datasets may say `"git_worktree"`: it is still accepted and now behaves exactly like `"git_clone"`, so a case never shares your repository's branches, config or remotes.
 
-Every git repository in the case is a fresh private repository. That includes the top-level one, nested ones, submodules and a copied linked worktree. Each has the same commits as your source, but no remotes and no link back to your repositories, so a commit, checkout or `git push` in a case cannot change your own repositories. Uncommitted edits in your source show up as uncommitted edits in the case. A `.git` entry that git cannot open (for example a worktree whose main repository was moved) stops the run with an error naming it.
+Every git repository in the case is a fresh private repository. That includes the top-level one, nested ones, submodules and a copied linked worktree. Each has the same commits as your source, but no remotes and no link back to your repositories, so a commit, checkout or `git push` in a case cannot change your own repositories. With `strategy: "copy"`, uncommitted edits in your source show up as uncommitted edits in the case; a `git_clone` case holds only the committed content of `from` (at `ref` when you set one), so commit what the agent should see first. A `.git` entry that git cannot open (for example a worktree whose main repository was moved) stops the run with an error naming it.
 
 The agent's own git commands never reach your repositories. Even if you start `icode rsi` from a git hook, or from a terminal that sets `GIT_DIR` or `GIT_WORK_TREE`, those settings are cleared while a case runs. Git never looks for a repository in the folders above the case folder: in a case that has no repository of its own, git reports that there is none, even when the agent runs git from one of those folders.
 
@@ -220,7 +220,7 @@ Task folders keep every candidate, scorecard and case working folder of every ru
 | `eval` | Measure | Run `script_based` scoring once (stub fixtures, live `--agent`, or live `--profile` YAML) |
 | `optimize` | Improve | Full gated loop: baseline, propose, gate, adopt/reject |
 | `tree` | Inspect | Print the evolution tree projection after mock `start` or `optimize` |
-| `install` | Export | Copy best candidate YAML out; never auto-writes user agents unless `--user` + `--user-dir` (not with `--out`); `--force` overwrites an existing file |
+| `install` | Export | Copy best candidate YAML out; never auto-writes user agents unless `--user` + `--user-dir` (not with `--out`); `--force` overwrites an existing file. Only with `--user --user-dir`, a candidate that carries a built-in agent's name is installed as a renamed copy such as `<Name>-copy.yaml`, with a new name and id, instead of replacing that built-in profile; `install` and `install --out` keep the candidate's own name and id |
 | `delete` | Housekeeping | Remove a task directory unless another command is using the task |
 | `start` | **Mock only** | Run the Phase 1 mock provider to completion (not real optimize) |
 
@@ -264,7 +264,8 @@ Task folders keep every candidate, scorecard and case working folder of every ru
   - `strategy` — `copy` (default; any tree, including files git ignores such as `.env`, `node_modules` or `target`) or `git_clone` (a private clone of the repository at `from`; untracked files and submodule contents are not included). `git_worktree` is accepted as another name for `git_clone`.
   - `ref` — optional git commit/branch for `git_clone`
   - Symlinks that resolve outside the source (for `copy`) or outside the clone (for `git_clone`) are refused
-  - The case directory must not be inside `from` (for example `from: "."` with an `--out` inside the dataset folder)
+  - The case folder is created in the system temporary folder, so it is never inside `from`; if you point `TMPDIR` (on Windows, `TEMP`) into a seed source, the affected cases fail and `scorecard.json` / `cases.jsonl` record the path error, while the other cases still run. `eval --out` is refused when it points inside a git repository.
+- `evaluation.expect` checks the agent's final answer and files: `response_contains` and `response_not_contains` (substrings, all of them must match or must not appear), `response_regex` (patterns), `files_exist` (paths), `file_contains` (path to substrings) and `file_equals` (path to exact text). A case passes only when every listed check passes.
 - `fixture` supplies a canned `response` and files for `--stub` / CI. Omit it for live `--agent` runs.
 - Optional `script` paths must stay inside the dataset directory; they run with `stdin` closed and receive `CHRYS_RSI_WORKDIR` (the case's working folder), `CHRYS_RSI_RESPONSE_PATH` (the agent's final answer as a file) and `CHRYS_RSI_DATASET_DIR`. Treat them as trusted local code.
 - **`support_files`** (optional, top level): files or folders next to the dataset JSON that your check scripts read, such as a helper module they import or expected outputs. Paths are relative to the dataset's folder.
