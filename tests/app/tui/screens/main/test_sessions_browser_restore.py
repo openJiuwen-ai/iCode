@@ -188,7 +188,7 @@ async def test_sidebar_restores_only_the_workspace_its_row_was_grouped_under(liv
         )
         tree.select_node(next(node for node in tree.root.children if node.data == sid))
         await wait_for(lambda: main.chat_session_id == sid, pilot=pilot)
-        assert engine.session_id == sid and engine.workspace.id == expected_workspace_id
+        assert engine.session_id == sid and engine.workspace.id == (expected_workspace_id or "")
         assert len(errors) == 1
     else:
         await wait_for(lambda: main.chat_session_id == sid, pilot=pilot)
