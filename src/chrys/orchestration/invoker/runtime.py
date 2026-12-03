@@ -141,6 +141,7 @@ class ApprovalInputs(TypedDict):
     extension_hooks: NotRequired[ExtensionToolHooks | None]
     inherited_context: NotRequired[InheritedApprovalContext | None]
     ask_user_registry: NotRequired[AskUserEvidenceRegistry | None]
+    sandbox_can_request: NotRequired[bool]
 
 
 class AskUserInputs(TypedDict):

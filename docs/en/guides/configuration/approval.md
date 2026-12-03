@@ -164,3 +164,7 @@ Press **F10** → **Settings** → **Safety**, then set **Human approval timeout
 With a positive timeout configured, the TUI timer starts when the approval dialog is shown and the call is ready for a human decision. Waiting behind another approval dialog and preparing its content (including file diffs) do not use up the timeout. In ACP, timing starts when the server sends the human approval request. If no response arrives before the timeout, iCode rejects that tool call.
 
 Without a timeout, a request waits until you approve or decline it, it is cancelled, or the session closes. Stopping the ACP server also ends any approval that is still waiting.
+
+### Sandbox access requests
+
+An optional sandbox's access request belongs to the execution that raised it. Stopping or replacing that execution invalidates its pending access requests, including those of its children. Late replies and unavailable previews cannot grant new access. A valid access grant still leaves ordinary tool approval and the final execution check in place.

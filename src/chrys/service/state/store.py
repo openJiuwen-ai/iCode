@@ -1827,6 +1827,10 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         """Resolve an explicit selector, optionally checking its lock before prompting for a workspace."""
         return await asyncio.to_thread(self._resolve_startup_session_sync, selector.strip(), require_inactive)
 
+    def resolve_startup_session_sync(self, selector: str, *, require_inactive: bool = False) -> SessionMeta | None:
+        """The startup lookup without an executor, for policy decisions before threads start."""
+        return self._resolve_startup_session_sync(selector.strip(), require_inactive)
+
     def _resolve_startup_session_sync(self, selector: str, require_inactive: bool) -> SessionMeta | None:
         from chrys.service.trajectory.tombstone import pending_delete_intents
 
