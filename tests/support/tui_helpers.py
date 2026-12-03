@@ -22,7 +22,7 @@ from textual.app import App, ComposeResult
 from textual.errors import NoWidget
 from textual.events import Click, MouseEvent, MouseScrollDown, MouseScrollUp
 from textual.message import Message
-from textual.messages import Prune
+from textual.messages import Prune, UpdateScroll
 from textual.widget import Widget
 from textual.widgets import Button, Static, Tab, TabbedContent, Tabs, Tree
 
@@ -364,6 +364,20 @@ async def show_sidebar_tab(pilot: Pilot, main: Widget, tab_id: str) -> None:
         pilot=pilot,
         description=f"sidebar {tab_id} shown",
     )
+
+
+async def hide_sidebar_tab_before_layout(pilot: Pilot, sidebar: SidebarPanel, away_tab: str) -> None:
+    """Switch to *away_tab* and run a pending scroll frame before hide layout commits.
+
+    Delivers Textual's ``UpdateScroll`` handler synchronously with no intervening
+    yield before hiding and flushing the scroll frame, leaving the previously active
+    tab absent from the compositor's visible/full map while still present in the
+    last full reflowed map so switching straight back omits both ``Show`` and ``Resize``.
+    """
+    screen = pilot.app.screen
+    await screen._on_update_scroll(UpdateScroll())
+    sidebar.focus_tab(away_tab)
+    screen._on_timer_update()
 
 
 def _call_screen_hook(screen: object, name: str, *args: object) -> object | None:

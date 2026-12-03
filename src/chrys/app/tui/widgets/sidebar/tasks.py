@@ -18,7 +18,7 @@ from textual.widgets import Static
 
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.util.todo_format import todo_checklist_renderable, todo_done_count
-from chrys.app.tui.util.visibility import is_widget_shown
+from chrys.app.tui.util.visibility import LayoutRefreshWaiter, is_widget_shown
 from chrys.app.tui.widgets.sidebar.background_tasks import BackgroundTaskList
 from chrys.app.tui.widgets.sidebar.empty_state import SidebarEmptyStateLabel
 from chrys.foundation.i18n import MessageRef, msg
@@ -132,6 +132,7 @@ class TasksPanel(Widget, can_focus=False):
         self._heights: tuple[int | None, int | None] = (None, None)
         self._title = self._render_message(_TASKS_TITLE.bind())
         """The todo box's border title, as shown."""
+        self._layout_waiter = LayoutRefreshWaiter(self, self._on_layout_refresh)
 
     def compose(self) -> ComposeResult:
         todos = Vertical(id="tasks-todos")
@@ -150,6 +151,7 @@ class TasksPanel(Widget, can_focus=False):
         self._show_background_tasks()
 
     def on_unmount(self) -> None:
+        self._layout_waiter.cancel()
         self.app.theme_changed_signal.unsubscribe(self)
 
     def on_resize(self) -> None:
@@ -184,11 +186,17 @@ class TasksPanel(Widget, can_focus=False):
         )
         self._split()
 
+    def _on_layout_refresh(self) -> None:
+        if is_widget_shown(self):
+            self._split()
+
     def _split(self) -> None:
         """Share the height between the sections by what each has to show; a same split changes nothing."""
-        # Hidden, its size costs a whole-screen arrange to look up: the Resize that shows it splits instead.
+        # Hidden, its size costs a whole-screen arrange to look up: wait for the layout that shows it.
         if not is_widget_shown(self):
+            self._layout_waiter.wait()
             return
+        self._layout_waiter.cancel()
         width, height = self.content_size
         todo_rows = 1
         if self._render_state is not None and self._render_state.items:

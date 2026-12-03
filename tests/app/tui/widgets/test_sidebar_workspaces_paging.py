@@ -191,6 +191,20 @@ async def test_show_more_adds_five_and_show_less_returns_each_level_to_five(tmp_
         fixture.show(panel)
         tree = panel.query_one(Tree)
         await wait_for_workspace_tree(pilot, tree)
+        # Drain the initial layout refit and the stale refresh queued by set_session
+        # before snapshotting existing labels and counting incremental paging builds.
+        await wait_for(
+            lambda: (
+                tree.scrollable_content_region.width > 0
+                and panel._rows_width == tree.scrollable_content_region.width
+                and not panel._stale
+                and not panel._refresh_pending
+                and panel._refresh_running is None
+                and screen_is_settled(pilot.app, pilot.app.screen)
+            ),
+            pilot=pilot,
+            description="initial workspace rows fitted and refresh settled",
+        )
         if level == "workspaces":
             page = f"{_PAGE_ROW}:"
             rows = [fixture.group(name) for name in fixture.ordered]

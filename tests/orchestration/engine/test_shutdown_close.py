@@ -17,6 +17,7 @@ import chrys.orchestration.engine.build.builder as agent_builder_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalAutoFulfillBlocked, SessionNew, UserInject, UserMessage, UserRetry
+from chrys.foundation.models.approval_evidence import AskUserEvidenceRegistry
 from chrys.foundation.models.invocations import PassHandle
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.kernel import FunctionTool, Message
@@ -80,8 +81,17 @@ class _FakeExecutor:
     def __init__(self, approval_middleware: ApprovalMiddleware) -> None:
         self.approval_middleware = approval_middleware
         self.history_state: dict = {}
+        self.service_prefix = None
+        self.scope_fingerprint: str | None = None
+        self.ask_user_evidence = AskUserEvidenceRegistry()
         self.running = False
         self.closed = False
+
+    def set_service_prefix(self, state: object) -> None:
+        self.service_prefix = state
+
+    def clear_response_continuation(self) -> None:
+        pass
 
     async def close(self) -> None:
         self.closed = True

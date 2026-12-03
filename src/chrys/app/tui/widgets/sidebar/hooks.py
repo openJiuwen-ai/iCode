@@ -17,7 +17,11 @@ from textual.message import Message
 from textual.widgets import Static
 
 from chrys.app.tui.i18n import render_str
-from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen, set_widget_visibility_without_layout
+from chrys.app.tui.util.visibility import (
+    LayoutRefreshWaiter,
+    is_widget_shown_on_active_screen,
+    set_widget_visibility_without_layout,
+)
 from chrys.app.tui.widgets.chat.tool_call import fmt_duration
 from chrys.app.tui.widgets.selection import NonSelectableStatic
 from chrys.app.tui.widgets.sidebar.empty_state import SidebarEmptyStateLabel
@@ -297,6 +301,7 @@ class HookRunList(Vertical, can_focus=False):
         """What the empty state says, as last painted."""
         self._row_styles: tuple[Style, Style, Style] | None = None
         """The running, hover and selected styles the rows were last painted in."""
+        self._layout_waiter = LayoutRefreshWaiter(self, self._on_layout_refresh)
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -320,8 +325,11 @@ class HookRunList(Vertical, can_focus=False):
         self.app.theme_changed_signal.subscribe(self, self._theme_changed)
         self._localize()
         self._paint()
+        if self._stale:
+            self._layout_waiter.wait()
 
     def on_unmount(self) -> None:
+        self._layout_waiter.cancel()
         self.app.theme_changed_signal.unsubscribe(self)
 
     def _theme_changed(self, _theme: object) -> None:
@@ -368,20 +376,46 @@ class HookRunList(Vertical, can_focus=False):
         Covered by an overlay, it waits for the screen's resume (``screen_resumed``).
         """
         self._stale = True
-        if not self.is_mounted or not self._composited or self._read_pending:
+        if not self.is_mounted or self._read_pending:
+            return
+        if not self._composited or not is_widget_shown_on_active_screen(self):
+            self._layout_waiter.wait()
+            return
+        # Coalesced: every change in one pump of messages costs one read and one paint.
+        self._read_pending = self.call_later(self._read_if_stale)
+
+    def _has_live_records(self) -> bool:
+        return any(record.state != "ended" for record in self._records)
+
+    def _on_layout_refresh(self) -> None:
+        live = self._has_live_records()
+        if not self._stale and not live:
+            self._layout_waiter.cancel()
             return
         if not is_widget_shown_on_active_screen(self):
             return
-        # Coalesced: every change in one pump of messages costs one read and one paint.
-        self._read_pending = self.call_later(self._read)
+        self._composited = True
+        self._layout_waiter.cancel()
+        if self._stale:
+            if not self._read_pending:
+                self._read_pending = self.call_later(self._read_if_stale)
+        else:
+            self._paint()
+
+    def _read_if_stale(self) -> None:
+        self._read_pending = False
+        if self._stale:
+            self._read()
 
     def _read(self, *, covered_too: bool = False) -> None:
-        self._read_pending = False
         if not self.is_mounted:
             return
         # Covered since a change queued this read: still stale, read at the screen's resume.
         if not covered_too and not is_widget_shown_on_active_screen(self):
+            if self._stale:
+                self._layout_waiter.wait()
             return
+        self._layout_waiter.cancel()
         self._stale = False
         records = self._reader() if self._reader is not None else ()
         self._kept_all = (self._dropped() if self._dropped is not None else 0) == 0
@@ -417,22 +451,31 @@ class HookRunList(Vertical, can_focus=False):
             self._paint()
 
     def _tick(self) -> None:
-        # An overlay opened since the timer started: nothing sends this widget
-        # a Hide then, so the first tick stops the timer until the screen resumes.
+        # Hidden or covered since the timer started: pause it and watch for the
+        # layout that shows this widget again (a roundtrip without Hide/Show
+        # sends no Show, and overlays resume via screen_resumed).
         if not is_widget_shown_on_active_screen(self):
             if self._timer is not None:
                 self._timer.pause()
+            if self._has_live_records():
+                self._layout_waiter.wait()
             return
         self._paint()
 
     def _sync_timer(self) -> None:
         if self._timer is None:
             return
-        live = any(record.state != "ended" for record in self._records)
+        live = self._has_live_records()
         if self._composited and live and is_widget_shown_on_active_screen(self):
             self._timer.resume()
+            if not self._stale:
+                self._layout_waiter.cancel()
         else:
             self._timer.pause()
+            if live:
+                self._layout_waiter.wait()
+            elif not self._stale:
+                self._layout_waiter.cancel()
 
     def _paint(self) -> None:
         records = self._records

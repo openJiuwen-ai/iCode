@@ -17,6 +17,8 @@ from chrys.app.tui.util.rich_style import rich_style_from_textual_color
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.app.tui.widgets.sidebar.tasks import TasksPanel, TodoListState
 from chrys.foundation.models.todos import TodoItem
+from tests.support.pilot_barrier import screen_is_settled
+from tests.support.tui_helpers import WidgetApp, hide_sidebar_tab_before_layout
 from tests.support.waiting import wait_for
 
 
@@ -239,3 +241,36 @@ async def test_sidebar_panel_routes_todo_state_to_tasks_tab() -> None:
 
         assert _line_texts(pilot.app) == ["▸ routed"]
         assert _label(sidebar.tasks_panel) == "Todos (0/1)"
+
+
+async def test_tasks_panel_resplits_update_during_tab_roundtrip_without_resize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Section height split deferred during a hide/show roundtrip completes without Resize/Show."""
+    monkeypatch.setattr("chrys.app.tui.widgets.sidebar.buddy.current_buddy", lambda: None)
+    async with WidgetApp(SidebarPanel).run_test(size=(120, 40)) as pilot:
+        sidebar = pilot.app.query_one(SidebarPanel)
+        tasks = sidebar.tasks_panel
+        sidebar.focus_tab("tab-tasks")
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen),
+            pilot=pilot,
+            description="tasks tab settled before roundtrip",
+        )
+        assert tasks._heights == (None, None)
+
+        await hide_sidebar_tab_before_layout(pilot, sidebar, "tab-toc")
+        sidebar.todo_state = TodoListState(
+            items=tuple(TodoItem(content=f"task {index}", status="pending") for index in range(25))
+        )
+        sidebar.focus_tab("tab-tasks")
+
+        await wait_for(
+            lambda: screen_is_settled(pilot.app, pilot.app.screen),
+            pilot=pilot,
+            description="tasks tab resettled after roundtrip",
+        )
+        todo_height, background_height = tasks._heights
+        assert todo_height is None
+        assert background_height is not None
+        assert background_height < tasks.content_size.height // 2

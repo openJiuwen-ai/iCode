@@ -15,17 +15,20 @@ without the hook check: a wiring error, refused rather than run unchecked.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
 from chrys.kernel.middleware import FunctionMiddleware
-from chrys.service.agent_middleware._metadata_keys import _HOOK_OPERATION_KEY
+from chrys.service.agent_middleware._metadata_keys import _APPROVAL_ATTEMPT_KEY, _HOOK_OPERATION_KEY
 from chrys.service.agent_middleware.events.hook_dispatch import is_mutable_tool_args, reject_tool_call
+from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.hooks.operation import HookOperation
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from chrys.foundation.models.execution_validity import ExecutionValidity
     from chrys.kernel.middleware import FunctionInvocationContext
     from chrys.service.hooks.operation import CommitRefusal
 
@@ -38,26 +41,89 @@ _REFUSALS: dict[CommitRefusal, str] = {
 }
 
 
+def commit_tool_execution(
+    context: FunctionInvocationContext,
+    *,
+    validity: ExecutionValidity | None = None,
+    require_hook_operation: bool = True,
+) -> CommitRefusal | None:
+    """Synchronously validate execution lifetime, commit checked hook arguments, and claim approval execution.
+
+    Shared by ``HookCommitMiddleware`` (all normal tools), ``SleepMiddleware``
+    (short-circuit sleep execution), and ``AskUserMiddleware`` (short-circuit
+    host interaction). Runs with zero ``await`` points:
+
+    * An expired validity always raises ``asyncio.CancelledError`` (and
+      finalizes any attached ``ApprovalAttempt`` as interrupted) rather than
+      producing a normal tool rejection result.
+    * Non-expired hook/commit refusals write the standard rejection result and
+      finalize any attached ``ApprovalAttempt`` with ``reason_code="commit_refused"``.
+    * On success, any attached ``ApprovalAttempt`` takes its one-shot execution
+      permit and emits ``approval.resolved`` synchronously via ``emit_soon``.
+    """
+    metadata = context.metadata if isinstance(context.metadata, dict) else {}
+    raw_attempt = metadata.get(_APPROVAL_ATTEMPT_KEY)
+    attempt = raw_attempt if isinstance(raw_attempt, ApprovalAttempt) else None
+
+    if attempt is not None and not attempt.validity.is_valid:
+        attempt.finalize_expired()
+        raise asyncio.CancelledError(attempt.validity.invalidation_reason or "execution invalidated")
+    if validity is not None and not validity.is_valid:
+        if attempt is not None:
+            attempt.finalize_expired()
+        raise asyncio.CancelledError(validity.invalidation_reason or "execution invalidated")
+
+    operation = metadata.get(_HOOK_OPERATION_KEY)
+    if isinstance(operation, HookOperation):
+        arguments = context.arguments if is_mutable_tool_args(context.arguments) else {}
+        refusal = operation.commit_arguments(arguments)
+        if refusal is not None:
+            if refusal == "invalidated":
+                if attempt is not None:
+                    attempt.finalize_blocked("commit_refused")
+                reject_tool_call(
+                    context, f"Tool call was dropped before it ran ({operation.end_reason or 'invalidated'})."
+                )
+            else:
+                if attempt is not None:
+                    attempt.finalize_blocked("commit_refused")
+                reject_tool_call(context, _REFUSALS[refusal])
+            return refusal
+    elif require_hook_operation:
+        logger.error("Tool %r reached the commit step without a hook check; refused", context.function.name)
+        if attempt is not None:
+            attempt.finalize_blocked("commit_refused")
+        reject_tool_call(context, _REFUSALS["unchecked"])
+        return "unchecked"
+
+    if attempt is not None:
+        if not attempt.try_commit_execution():
+            if not attempt.validity.is_valid:
+                attempt.finalize_expired()
+                raise asyncio.CancelledError(attempt.validity.invalidation_reason or "execution invalidated")
+            attempt.finalize_blocked("commit_refused")
+            reject_tool_call(context, _REFUSALS["committed"])
+            return "committed"
+        attempt.finalize_approved_execution()
+
+    return None
+
+
 class HookCommitMiddleware(FunctionMiddleware):
     """Commit the call's checked version, then run the tool; refuse a call that may not run."""
+
+    def __init__(self) -> None:
+        self._validity: ExecutionValidity | None = None
+
+    def bind_validity(self, validity: ExecutionValidity | None) -> None:
+        """Bind the active pass's fixed execution validity; cleared when the pass ends."""
+        self._validity = validity
 
     async def process(
         self,
         context: FunctionInvocationContext,
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
-        metadata = context.metadata if isinstance(context.metadata, dict) else {}
-        operation = metadata.get(_HOOK_OPERATION_KEY)
-        if not isinstance(operation, HookOperation):
-            logger.error("Tool %r reached the commit step without a hook check; refused", context.function.name)
-            reject_tool_call(context, _REFUSALS["unchecked"])
-            return
-        arguments = context.arguments if is_mutable_tool_args(context.arguments) else {}
-        refusal = operation.commit_arguments(arguments)
-        if refusal == "invalidated":
-            reject_tool_call(context, f"Tool call was dropped before it ran ({operation.end_reason or 'invalidated'}).")
-            return
-        if refusal is not None:
-            reject_tool_call(context, _REFUSALS[refusal])
+        if commit_tool_execution(context, validity=self._validity, require_hook_operation=True) is not None:
             return
         await call_next()

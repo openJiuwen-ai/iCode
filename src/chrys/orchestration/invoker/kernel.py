@@ -16,6 +16,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.errors import clean_error_message
+from chrys.foundation.models.approval_evidence import AskUserEvidenceRegistry, ServicePrefixState
+from chrys.foundation.models.execution_validity import (
+    CommitTaskGroup,
+    ExecutionValidity,
+    ExecutionValidityLatch,
+    PassExecutionBinding,
+    current_execution_validity,
+)
 from chrys.foundation.models.invocations import InvocationOrigin, PassHandle
 from chrys.foundation.retry import HistorySnapshot
 from chrys.foundation.trajectory.ids import new_analytics_id
@@ -35,6 +43,7 @@ from .contracts import (
     Ok,
     OverlappingRun,
     PreparedClosed,
+    RunIntent,
     RunRequest,
     StaleContinuation,
     StopCause,
@@ -67,12 +76,15 @@ class _ActivePass:
     resources: PassResources
     done: asyncio.Event
     task: asyncio.Task[Any]
+    validity_latch: ExecutionValidityLatch
+    commit_tasks: CommitTaskGroup
     cause: AbortCause | None = None
     close_cancelled: bool = False
     steerable: bool = False
     """While the attempt runs until its final answer lands: not during the observer's begin, nor after."""
 
     def request_close(self, cause: AbortCause) -> None:
+        self.validity_latch.invalidate(cause.value)
         self.cause = cause
         self.resources.request_close(cause)
         # The L0 slot is empty during observer begin and after the attempt.
@@ -107,6 +119,7 @@ class KernelConversation:
         hosted_observed: Callable[[], tuple[str, ...]] | None,
         start_hooks: tuple[Callable[[], None], ...],
         failure_disposition: FailureDisposition,
+        parent_validity: ExecutionValidity | None = None,
     ) -> None:
         self.owner = owner
         self.session = session
@@ -122,6 +135,7 @@ class KernelConversation:
         self._hosted_observed = hosted_observed
         self._start_hooks = start_hooks
         self._failure_disposition = failure_disposition
+        self._parent_validity = parent_validity
         self._active: _ActivePass | None = None
         self._generation = 0
         self._ordinals: dict[str, int] = {}
@@ -171,9 +185,15 @@ class KernelConversation:
             and origin.same_invocation(self._ticket_origin)
         )
 
+    def invalidate_active(self, reason: str) -> None:
+        """Synchronously invalidate the active pass's validity latch without changing its abort cause."""
+        if self._active is not None:
+            self._active.validity_latch.invalidate(reason)
+
     def latch_abort(self, cause: AbortCause) -> None:
         """Preserve a shell's synchronous close cause before it cancels its task."""
         if self._active is not None:
+            self._active.validity_latch.invalidate(cause.value)
             self._active.cause = cause
 
     def can_steer(self, handle: PassHandle) -> bool:
@@ -204,6 +224,7 @@ class KernelConversation:
         if active is None or not self.can_steer(handle):
             return AbortResult.ALREADY_CONVERGED
         active.cause = AbortCause.STEER
+        active.validity_latch.invalidate(AbortCause.STEER.value)
         await before_abort()
         if self._active is not active:
             return AbortResult.ALREADY_CONVERGED
@@ -220,6 +241,7 @@ class KernelConversation:
         active = self._active
         if active is None or active.handle is not handle:
             return AbortResult.ALREADY_CONVERGED
+        active.validity_latch.invalidate(cause.value)
         if active.cause is not AbortCause.STEER or cause is not AbortCause.USER_CANCEL:
             active.cause = cause
         return await self._interrupt(active)
@@ -254,6 +276,24 @@ class KernelConversation:
         self.session.service_session_id = value or None
 
     @property
+    def service_prefix(self) -> ServicePrefixState | None:
+        return self.session.service_prefix
+
+    def set_service_prefix(self, state: ServicePrefixState | None) -> None:
+        self.session.set_service_prefix(state)
+
+    @property
+    def scope_fingerprint(self) -> str | None:
+        return self.session.scope_fingerprint
+
+    @property
+    def ask_user_evidence(self) -> AskUserEvidenceRegistry:
+        return self.session.ask_user_evidence
+
+    def clear_response_continuation(self) -> None:
+        self.session.clear_response_continuation()
+
+    @property
     def history_state(self) -> dict[str, Any]:
         """Kernel-only mutable state port; it is absent from the common protocol."""
         return self.session.state.setdefault("chrys_history", {})
@@ -261,6 +301,8 @@ class KernelConversation:
     @history_state.setter
     def history_state(self, value: dict[str, Any]) -> None:
         self.invalidate_continuation()
+        self.session.clear_service_prefix()
+        self.session.clear_response_continuation()
         self.session.state["chrys_history"] = value
 
     def checkpoint(self) -> HistorySnapshot:
@@ -268,6 +310,7 @@ class KernelConversation:
 
     def restore(self, snapshot: HistorySnapshot) -> None:
         self.invalidate_continuation()
+        self.session.clear_response_continuation()
         self._attempts._rollback.restore(snapshot)
 
     def export_audit(self) -> Mapping[str, object]:
@@ -280,13 +323,31 @@ class KernelConversation:
             raise RuntimeError("Running a conversation requires an asyncio task.")
         self.validate(request)
         self.invalidate_continuation()
+        if request.intent is RunIntent.FRESH:
+            self.session.clear_response_continuation()
         invocation_id = request.origin.invocation_id
         ordinal = self._ordinals.get(invocation_id, 0) + 1
         self._ordinals[invocation_id] = ordinal
         handle = PassHandle(invocation_id, f"{invocation_id}:{ordinal}")
-        active = _ActivePass(handle, PassResources(self._attempt_handle, self._start_hooks), asyncio.Event(), task)
+        validity_latch = ExecutionValidityLatch(self.owner.validity, self._parent_validity, pass_handle=handle)
+        commit_tasks = CommitTaskGroup()
+        execution_binding = PassExecutionBinding(
+            validity=validity_latch.validity,
+            pass_handle=handle,
+            origin=request.origin,
+            commit_tasks=commit_tasks,
+        )
+        active = _ActivePass(
+            handle,
+            PassResources(self._attempt_handle, self._start_hooks, execution_binding=execution_binding),
+            asyncio.Event(),
+            task,
+            validity_latch=validity_latch,
+            commit_tasks=commit_tasks,
+        )
         unbind = self.owner.bind_pass(active)
         self._active = active
+        validity_token = current_execution_validity.set(validity_latch.validity)
         origin_token = current_invocation_origin.set(request.origin)
         invocation_token = invocation_routing_key.set(invocation_id)
         # The tool calls of this pass start background commands for, and sleep on those of, this agent.
@@ -348,6 +409,25 @@ class KernelConversation:
                     active.cause = active.cause or self._observer.abort_cause()
                 cancellation = exc
                 self._observer.cancelled()
+            # Invalidate synchronously and drain accepted commit tasks before
+            # converging the typed outcome so an owner.aclose() arriving during
+            # drain converges to Aborted(OWNER_CLOSE) instead of leaking a
+            # CancelledError out of finally, while any genuine external cancel
+            # still propagates once accepted work finishes.
+            active.validity_latch.invalidate("pass_ended")
+            drain_cancelled: asyncio.CancelledError | None = None
+            try:
+                await active.commit_tasks.drain()
+            except asyncio.CancelledError as exc:
+                drain_cancelled = exc
+            if active.close_cancelled:
+                # Pair only the cancellation this pass issued, never the
+                # operation shell's or an external caller's cancellation count.
+                task.uncancel()
+                active.close_cancelled = False
+            if drain_cancelled is not None and task.cancelling() > 0:
+                raise drain_cancelled
+
             effects = self._effects(handle)
             usage = usage_probe.snapshot(response_received=response is not None)
             if active.cause is not None:
@@ -388,10 +468,11 @@ class KernelConversation:
                 backend_payload=response,
             )
         finally:
+            active.validity_latch.invalidate("pass_ended")
             if active.close_cancelled:
-                # Pair only the cancellation this pass issued, never the
-                # operation shell's or an external caller's cancellation count.
                 task.uncancel()
+                active.close_cancelled = False
+            current_execution_validity.reset(validity_token)
             current_invocation_origin.reset(origin_token)
             invocation_routing_key.reset(invocation_token)
             current_scope.reset(scope_token)

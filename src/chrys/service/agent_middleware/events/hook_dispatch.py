@@ -14,10 +14,16 @@ from __future__ import annotations
 
 import inspect
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from chrys.extensions import ToolResult
 from chrys.foundation.io.result_content import extract_result_attachments, extract_result_text
+from chrys.foundation.models.approval_evidence import (
+    TOOL_HOOK_EVIDENCE_KEY,
+    AskUserEvidenceRecord,
+    AskUserEvidenceRegistry,
+)
 from chrys.foundation.tool_invocation_order import read_tool_invocation_order
 from chrys.foundation.tool_result_metadata import COMMITTED_ERROR_TEXT_KEY, HOOK_RESULT_APPLIED_KEY
 from chrys.service.agent_middleware._metadata_keys import (
@@ -27,6 +33,7 @@ from chrys.service.agent_middleware._metadata_keys import (
     _CALL_ID_KEY,
     _HOOK_CONFIRMATION_KEY,
     _HOOK_OPERATION_KEY,
+    _HOST_ASK_USER_EVIDENCE_KEY,
     _REJECTION_MESSAGE_KEY,
     _REJECTION_SOURCE_KEY,
     _TOOL_INVOCATION_ORDER_KEY,
@@ -308,6 +315,7 @@ async def apply_after_tool_extensions(
     text = await extension_hooks.review_result(name=tool_name, kind=kind, call_id=call_id, arguments=args, result=seen)
     if text is None or raised_text is not None:
         return result_text
+    _record_tool_hook_evidence(context, extension_override=text)
     if attachments:
         from chrys.kernel import Content
 
@@ -315,6 +323,49 @@ async def apply_after_tool_extensions(
     else:
         context.result = text
     return extract_result_text(context.result)
+
+
+def _record_tool_hook_evidence(
+    context: FunctionInvocationContext,
+    *,
+    hook_override: str | None = None,
+    hook_extra_context: tuple[str, ...] = (),
+    extension_override: str | None = None,
+) -> None:
+    """Record host-observed hook/extension result transformations without mutating tool metadata."""
+    if not isinstance(context.metadata, dict):
+        return
+    if hook_override is not None or hook_extra_context or extension_override is not None:
+        existing = context.metadata.get(TOOL_HOOK_EVIDENCE_KEY)
+        evidence: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+        if extension_override is not None:
+            evidence["extension_override"] = extension_override
+        if hook_override is not None:
+            evidence["hook_override"] = hook_override
+        if hook_extra_context:
+            prev_extra = list(evidence.get("hook_extra_context") or ())
+            evidence["hook_extra_context"] = [*prev_extra, *hook_extra_context]
+        context.metadata[TOOL_HOOK_EVIDENCE_KEY] = evidence
+
+    ask_entry = context.metadata.get(_HOST_ASK_USER_EVIDENCE_KEY)
+    if isinstance(ask_entry, tuple) and len(ask_entry) == 2:
+        record, registry = ask_entry
+        if isinstance(record, AskUserEvidenceRecord):
+            updated = replace(
+                record,
+                extension_override=(
+                    extension_override if extension_override is not None else record.extension_override
+                ),
+                hook_override=hook_override if hook_override is not None else record.hook_override,
+                hook_extra_context=(
+                    (*record.hook_extra_context, *hook_extra_context)
+                    if hook_extra_context
+                    else record.hook_extra_context
+                ),
+            )
+            context.metadata[_HOST_ASK_USER_EVIDENCE_KEY] = (updated, registry)
+            if isinstance(registry, AskUserEvidenceRegistry) and updated.occurrence_id:
+                registry.record(updated)
 
 
 def apply_result_hooks(
@@ -361,6 +412,13 @@ def finish_result_hooks(
 ) -> tuple[str, str]:
     """Commit the result and return the card text and the model-visible text."""
     extra = [*before_tool_context(context), *decision.extra_context]
+    clean_extra = tuple(text for text in extra if text)
+    if decision.result_override is not None or clean_extra:
+        _record_tool_hook_evidence(
+            context,
+            hook_override=decision.result_override,
+            hook_extra_context=clean_extra,
+        )
     context.result, card_text = apply_result_hooks(
         context.result, card_text, result_override=decision.result_override, extra_context=extra
     )

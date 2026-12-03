@@ -26,15 +26,13 @@ async def test_human_wins_without_late_review_but_retains_verdict(cancelled, aud
     )
     judge = create_autospec(ApprovalJudge, instance=True)
 
-    async def evaluated(
-        user_message, tool_name, tool_kind, args, workspace_roots, request_id="", log_dir=None, user_messages=None
-    ):
+    async def evaluated(_request):
         future.set_result("human")
         if cancelled:
             raise FormalEvaluationCancelled(verdict)
         return verdict
 
-    judge.evaluate.side_effect = evaluated
+    judge.evaluate_request.side_effect = evaluated
     saved = []
 
     def record(verdict):
@@ -69,7 +67,7 @@ async def test_audit_failure_does_not_block_review(approved):
     bus = EventBus()
     future = asyncio.get_running_loop().create_future()
     judge = create_autospec(ApprovalJudge, instance=True)
-    judge.evaluate.return_value = JudgeVerdict(approved, "Reviewed")
+    judge.evaluate_request.return_value = JudgeVerdict(approved, "Reviewed")
 
     def record(verdict):
         raise ValueError("Audit unavailable")
@@ -122,4 +120,5 @@ async def test_human_decides_before_judge_starts():
         on_verdict=saved.append,
     )
     judge.evaluate.assert_not_called()
+    judge.evaluate_request.assert_not_called()
     assert saved == []

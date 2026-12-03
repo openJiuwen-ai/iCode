@@ -242,6 +242,8 @@ def test_reset_replaces_only_per_session_fields(tmp_path, with_workspace):
     assert session.workspace is workspace
     assert session.spill_quota is not before["spill_quota"]
     assert session.runtime_meta is not before["runtime_meta"]
+    assert not before["_execution_validity_latch"].is_valid
+    assert session.execution_validity.is_valid
     assert vars(session) == before | {
         "shutting_down": False,
         "session_id": "reset",
@@ -252,6 +254,7 @@ def test_reset_replaces_only_per_session_fields(tmp_path, with_workspace):
         "mutation_coordinator": None,
         "todo_tracker": None,
         "recovered_from_sidecar": False,
+        "_execution_validity_latch": session._execution_validity_latch,
     }
 
 
@@ -264,11 +267,14 @@ def test_restore_operations_keep_their_distinct_write_boundaries():
     session.adopt_restore_identity(session_id="restored", recovered_from_sidecar=True)
 
     assert session.spill_quota is not before["spill_quota"]
+    assert not before["_execution_validity_latch"].is_valid
+    assert session.execution_validity.is_valid
     assert vars(session) == before | {
         "shutting_down": False,
         "session_id": "restored",
         "recovered_from_sidecar": True,
         "spill_quota": session.spill_quota,
+        "_execution_validity_latch": session._execution_validity_latch,
     }
     before = vars(session).copy()
     metadata = SessionRuntimeMetadata(

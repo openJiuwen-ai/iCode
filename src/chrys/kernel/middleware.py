@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeIs, cast
 
 from ._content import Content
 from ._types import ResponseStream
-from .client import SupportsAclose, _PreparedRequestObserverClient
+from .client import PreparedRequestObserver, SupportsAclose, _PreparedRequestObserverClient
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -224,6 +224,7 @@ class ChatContext:
         stream_cleanup_hooks: Sequence[Callable[[], Awaitable[None] | None]] | None = None,
         stream_update_filters: Sequence[Callable[[ChatResponseUpdate], ChatResponseUpdate]] | None = None,
         request_message_observers: Sequence[Callable[[Sequence[Message]], None]] | None = None,
+        prepared_request_observers: Sequence[PreparedRequestObserver] | None = None,
     ) -> None:
         self.client = client
         self.messages = messages
@@ -251,6 +252,10 @@ class ChatContext:
         # inner client sees them. They are chrys-owned request-path plumbing,
         # not middleware hooks, and therefore are not forwarded on the wire.
         self.request_message_observers = list(request_message_observers or [])
+        # Post-prepare evidence observers run ONLY inside ``_PreparedRequestObserverClient``
+        # after compaction and reminder refresh/restore — never at the pre-compaction
+        # middleware boundary.
+        self.prepared_request_observers = list(prepared_request_observers or [])
 
 
 class ChatMiddleware(ABC):
@@ -551,28 +556,31 @@ class ChatMiddlewareLayer:
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         stream_update_filter: Callable[[ChatResponseUpdate], ChatResponseUpdate] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
         **kwargs: Any,
     ) -> Awaitable[ChatResponse | None] | ResponseStream[ChatResponseUpdate, ChatResponse]:
         # Constructor middleware runs outermost. Stateless pipelines are rebuilt
         # per call so changes to either middleware list take effect.
         #
-        # ``stream_update_filter`` and ``request_message_observer`` are chrys
-        # extensions consumed here (like ``middleware=``, neither lands in
-        # ``context.kwargs``). The filter reaches the stream the FINAL handler
-        # resolves, beneath every middleware — the only delivery path that
-        # crosses semantic stream proxies (a middleware draining the inner
-        # stream and replaying it), which ``ResponseStream.with_update_filter``
-        # push-down cannot. The observer sees the corresponding post-middleware
-        # request immediately before the final handler runs.
+        # ``stream_update_filter``, ``request_message_observer``, and
+        # ``prepared_request_observer`` are chrys extensions consumed here
+        # (like ``middleware=``, none lands in ``context.kwargs``). The filter
+        # reaches the stream the FINAL handler resolves, beneath every
+        # middleware. ``request_message_observer`` runs at the pre-compaction
+        # final-handler boundary (and again post-prepare when supported);
+        # ``prepared_request_observer`` is ONLY forwarded to clients that
+        # implement ``_PreparedRequestObserverClient`` and never invoked before
+        # compaction.
         pipeline = ChatMiddlewarePipeline(*self.chat_middleware, *(middleware or []))
         if not pipeline.has_middlewares:
             if request_message_observer is not None:
                 request_message_observer(messages)
-            prepared_observer_kwargs = (
-                {"request_message_observer": request_message_observer}
-                if request_message_observer is not None and isinstance(self.inner, _PreparedRequestObserverClient)
-                else {}
-            )
+            prepared_observer_kwargs: dict[str, Any] = {}
+            if isinstance(self.inner, _PreparedRequestObserverClient):
+                if request_message_observer is not None:
+                    prepared_observer_kwargs["request_message_observer"] = request_message_observer
+                if prepared_request_observer is not None:
+                    prepared_observer_kwargs["prepared_request_observer"] = prepared_request_observer
             result = self.inner.get_response(
                 messages,
                 stream=stream,
@@ -594,6 +602,7 @@ class ChatMiddlewareLayer:
             function_invocation_kwargs=function_invocation_kwargs,
             stream_update_filters=[stream_update_filter] if stream_update_filter is not None else None,
             request_message_observers=[request_message_observer] if request_message_observer is not None else None,
+            prepared_request_observers=[prepared_request_observer] if prepared_request_observer is not None else None,
         )
 
         async def _execute() -> Any:
@@ -621,13 +630,23 @@ class ChatMiddlewareLayer:
         # Re-reads the context AFTER the pipeline ran — this is what makes element
         # swaps and whole-list rebinds of context.messages reach the wire.
         prepared_observer_kwargs: dict[str, Any] = {}
-        if context.request_message_observers and isinstance(self.inner, _PreparedRequestObserverClient):
+        if isinstance(self.inner, _PreparedRequestObserverClient):
+            if context.request_message_observers:
 
-            def observe_prepared_request(messages: Sequence[Message]) -> None:
-                for observer in context.request_message_observers:
-                    observer(messages)
+                def observe_prepared_request(messages: Sequence[Message]) -> None:
+                    for observer in context.request_message_observers:
+                        observer(messages)
 
-            prepared_observer_kwargs["request_message_observer"] = observe_prepared_request
+                prepared_observer_kwargs["request_message_observer"] = observe_prepared_request
+            if context.prepared_request_observers:
+
+                def observe_final_prepared_request(
+                    messages: Sequence[Message], wire_options: Mapping[str, Any]
+                ) -> None:
+                    for observer in context.prepared_request_observers:
+                        observer(messages, wire_options)
+
+                prepared_observer_kwargs["prepared_request_observer"] = observe_final_prepared_request
         return self.inner.get_response(
             context.messages,
             stream=context.stream,

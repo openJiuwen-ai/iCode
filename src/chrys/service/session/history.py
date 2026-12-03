@@ -1501,7 +1501,11 @@ class SessionHistoryManager:
 
         start_index = _effective_metadata_start_index(messages, start_index)
 
-        usable_decisions = [decision for decision in decisions if decision.get("status") != "approval_pending"]
+        usable_decisions = [
+            decision
+            for decision in decisions
+            if decision.get("status") not in {"approval_pending", "approval_cancelled", "approval_expired"}
+        ]
         if not usable_decisions:
             return
 

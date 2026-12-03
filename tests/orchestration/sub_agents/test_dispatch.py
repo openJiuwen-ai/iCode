@@ -252,8 +252,10 @@ async def test_parallel_sub_agent_invocations_prepare_independent_runtime_snapsh
 
         reminder: _RecordingReminder
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     reminder = _RecordingReminder()
     ready = asyncio.Event()
@@ -344,8 +346,10 @@ async def test_sub_agent_concurrency_limit_rejects_excess_and_releases_slot(
     class _Agent:
         client = MockChatClient()
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     tool = tools._make_tool(
         "Explore",
@@ -384,8 +388,10 @@ async def test_local_sub_agent_missing_limit_uses_shared_default() -> None:
     class _Agent:
         client = MockChatClient()
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     tool = tools._make_tool(
         "Explore",
@@ -462,8 +468,10 @@ async def test_sub_agent_invocation_closes_approval_middleware(monkeypatch: pyte
     class _Agent:
         client = MockChatClient()
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     reminder = _Reminder()
     tool = tools._make_tool(
@@ -521,8 +529,10 @@ async def test_sub_agent_cleanup_continues_when_usage_drain_is_cancelled(
     class _Agent:
         client = MockChatClient()
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     tool = tools._make_tool(
         "Explore",
@@ -661,8 +671,10 @@ async def test_sub_agent_cleanup_handles_failure_before_event_middleware_assignm
     class _Agent:
         client = MockChatClient()
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     tool = tools._make_tool(
         "Explore",
@@ -718,8 +730,10 @@ async def test_sub_agent_last_words_retry_callback_publishes_current_invocation(
         async def __aexit__(self, *_exc: object) -> None:
             return None
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     class _LastWordsGenerator:
         def __init__(self, *, publish_retry, **_kwargs: object) -> None:  # type: ignore[no-untyped-def]
@@ -823,8 +837,10 @@ async def test_sub_agent_compaction_status_callback_publishes_current_invocation
         async def __aexit__(self, *_exc: object) -> None:
             return None
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     class _LastWordsGenerator:
         def __init__(self, *, publish_status=None, **kwargs: object) -> None:  # type: ignore[no-untyped-def]
@@ -936,8 +952,10 @@ async def test_registered_parallel_invocations_get_independent_compaction_state(
         async def __aexit__(self, *_exc: object) -> None:
             return None
 
-        def create_session(self) -> AgentSession:
-            return AgentSession()
+        def create_session(
+            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
+        ) -> AgentSession:
+            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     seen: list[tuple[object, object, object]] = []
     usage_reports: list[tuple[object, ...]] = []

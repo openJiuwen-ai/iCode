@@ -129,7 +129,7 @@ iCode 可以分别从全局配置目录和当前工作目录加载一个钩子�
 | `input_tokens`、`output_tokens`、`total_tokens` | 最近一次完成的模型调用各自的用量。会话刚开始、还没有调用完成时都是 `0`。 |
 | `cache_hit_tokens` | 最近一次调用的缓存命中 token 数；该次调用没有报告缓存信息时为 `null`，服务商首次报告之前的所有调用都属此类。它描述的是单次调用，之后遇到不报告缓存信息的调用仍会是 `null`；需要持久的会话级数字请用 `total_session_cache_hit_tokens`。 |
 | `total_session_tokens`、`total_session_input_tokens`、`total_session_output_tokens` | 本次会话到此刻的累计用量。 |
-| `total_session_cache_hit_tokens` | 本次会话到此刻的缓存命中累计 token 数；会话中所有没有报告缓存信息的调用按 `0` 计入。 |
+| `total_session_cache_hit_tokens` | 本次会话到此刻的缓存命中累计 token 数；服务商首次上报缓存信息之前为 `null`，之后即使某次调用没有报告缓存信息，也保持已有数值。 |
 
 需要按上下文窗口判断预算的钩子应使用最近一次调用的数值，而不是重新对文本分词：模型的 tokenizer 与钩子的估算很难一致。`output_tokens` 和所有会话累计值始终是服务商报告的数值；`input_tokens` 和 `total_tokens` 通常也是，但服务商没有报告上下文窗口用量时，iCode 会用本地估算替代，以保持预算判断有效。
 
@@ -501,7 +501,8 @@ execution:
 | `cwd` | 当前会话的工作目录。`run.cwd` 设置的是钩子进程的工作目录，不会改变此字段。 |
 | `confirmation_available` | 仅用于 `user_prompt_submit` 和 `before_tool_call`。此钩子能[请你确认](#请你确认)时为 `true`：它是阻塞式钩子，并且有人能回答（`icode run` 和从命令行运行的工作流中没有）。可据此决定无人可问时怎么处理。 |
 | `extra_context_available` | 仅用于 `before_tool_call`。此钩子返回的 `extra_context` 会随调用结果交给模型时为 `true`：它是阻塞式钩子。旧版 iCode 不发送此字段，也会忽略 `before_tool_call` 的 `extra_context`；需要确保提示送达的钩子可以检查它是否为 `true`，否则改用 `ask` 或 `block`。 |
-| `operation` | 仅用于 `user_prompt_submit` 和 `before_tool_call`。同一次操作（工具调用或用户输入）的身份：`id`、当前参数版本 `revision`、以及这是第几次检查 `check`。参数被审批编辑或被钩子修改后，iCode 从头重新检查，同一次操作会出现多次，`check` 从 1 递增而 `id` 不变。需要按调用计数的钩子应据此去重，而不是把每次检查当成新的调用。 |
+| `result_override_available` | 仅用于 `after_tool_call` 和 `tool_error`。此钩子返回的 `result_override` 会替换模型看到的结果文本时为 `true`：它是阻塞式钩子，因此 `async` 或 `fire_and_forget` 钩子无法覆盖结果。 |
+| `operation` | 仅用于 `user_prompt_submit` 和 `before_tool_call`。同一次操作（工具调用或用户输入）的身份：`id`、当前参数版本 `revision`、以及这是第几次检查 `check`。在审批时编辑参数，或在 `ask` 之后继续且参数随之改变时，iCode 从头重新检查，同一次操作会出现多次，`check` 从 1 递增而 `id` 不变。钩子在同一次检查内修改参数时，只会以更高的 `revision` 交给它之后的钩子，在它之前的钩子不会重新运行。需要按调用计数的钩子应据此去重，而不是把每次检查当成新的调用。 |
 
 例如，一次工具调用前的输入包含以下基础字段：
 

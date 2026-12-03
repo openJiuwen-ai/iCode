@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import shlex
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
@@ -25,6 +25,18 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.i18n import msg
+from chrys.foundation.models.approval_evidence import (
+    ApprovalEvidence,
+    AskUserEvidenceRegistry,
+    InheritedApprovalContext,
+    current_approval_evidence,
+)
+from chrys.foundation.models.execution_validity import (
+    ALWAYS_VALID,
+    CommitTaskGroup,
+    ExecutionValidity,
+    PassExecutionBinding,
+)
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.tool_approval import declares_requires_approval
@@ -41,13 +53,16 @@ from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import (
+    _APPROVAL_ATTEMPT_KEY,
     _APPROVAL_MODIFIED_ARGS_KEY,
     _APPROVAL_REJECTED_KEY,
+    _HOOK_OPERATION_KEY,
     _REJECTION_MESSAGE_KEY,
     _REJECTION_SOURCE_KEY,
     _SHORT_ID_LEN,
 )
 from chrys.service.agent_middleware.control.approval_hooks import await_approval_with_hooks
+from chrys.service.agent_middleware.control.hook_commit import commit_tool_execution
 from chrys.service.agent_middleware.events.hook_dispatch import (
     apply_before_tool_hooks,
     get_call_id,
@@ -55,6 +70,8 @@ from chrys.service.agent_middleware.events.hook_dispatch import (
 )
 from chrys.service.approval.arbitration import ApprovalDecisionArbiter, ApprovalJudgeInput
 from chrys.service.approval.correlation import OneShotCorrelation
+from chrys.service.approval.evidence import build_local_approval_evidence
+from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding, PreparedReuse
 from chrys.service.approval.safety_classifier import (
@@ -66,7 +83,7 @@ from chrys.service.approval.safety_classifier import (
 from chrys.service.tools.approval_targets import approved_targets
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.result_metadata import tool_error
-from chrys.service.trajectory.approvals import ApprovalDecider, ApprovalTrace
+from chrys.service.trajectory.approvals import ApprovalTrace
 from chrys.service.trajectory.tools import tool_operation_id
 
 _REMEMBER_FAILED = msg(
@@ -76,7 +93,7 @@ _REMEMBER_FAILED = msg(
 
 _GITDIR_POINTER_PREFIX = "gitdir:"
 
-logger = logging.getLogger(__name__)
+_log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -91,11 +108,6 @@ if TYPE_CHECKING:
     from chrys.service.approval.reuse import Candidate
     from chrys.service.approval.turn_context import TurnContextHolder
     from chrys.service.hooks.manager import HookManager
-
-
-def _unanswered(future: asyncio.Future[ApprovalResponse]) -> bool:
-    """Whether no response settled *future*; an interrupted wait cancels it."""
-    return not future.done() or future.cancelled()
 
 
 def _path_is_at_or_under(path: str, parent: str) -> bool:
@@ -256,13 +268,19 @@ class ApprovalMiddleware(FunctionMiddleware):
         turn_context: TurnContextHolder | None = None,
         reuse: ApprovalReuseBinding | None = None,
         extension_hooks: ExtensionToolHooks | None = None,
+        inherited_context: InheritedApprovalContext | None = None,
+        ask_user_registry: AskUserEvidenceRegistry | None = None,
     ) -> None:
         from chrys.service.approval.turn_context import TurnContextHolder
 
         self._policy = approval_policy
         self._extension_hooks = extension_hooks
         self._reuse = reuse
+        self._inherited_context = inherited_context
+        self._ask_user_registry = ask_user_registry
         self._publisher: InvocationPublisher | None = None
+        self._pass_binding: PassExecutionBinding | None = None
+        self._fallback_commit_tasks = CommitTaskGroup()
         self._bus = event_bus
         self._session_id = session_id
         self._tool_kinds: dict[str, str] = tool_kinds or {}
@@ -298,6 +316,10 @@ class ApprovalMiddleware(FunctionMiddleware):
     def bind_publisher(self, publisher: InvocationPublisher | None) -> None:
         """Bind future tool callbacks; in-flight approvals retain their publisher."""
         self._publisher = publisher
+
+    def bind_pass(self, binding: PassExecutionBinding | None) -> None:
+        """Bind the active pass's fixed validity and commit-task scope; cleared when the pass ends."""
+        self._pass_binding = binding
 
     def set_user_message(self, text: str) -> None:
         """Store the current user message for inclusion in approval requests."""
@@ -344,7 +366,28 @@ class ApprovalMiddleware(FunctionMiddleware):
         context: FunctionInvocationContext,
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
+        evidence = build_local_approval_evidence(
+            context,
+            ask_user_registry=self._ask_user_registry,
+            inherited_context=self._inherited_context,
+        )
+        token = current_approval_evidence.set(evidence)
+        try:
+            await self._process_with_evidence(context, call_next, evidence)
+        finally:
+            current_approval_evidence.reset(token)
+
+    async def _process_with_evidence(
+        self,
+        context: FunctionInvocationContext,
+        call_next: Callable[[], Awaitable[None]],
+        evidence: ApprovalEvidence,
+    ) -> None:
         publisher = self._publisher
+        pass_binding = self._pass_binding
+        validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
+        validity.require_valid()
+
         tool_name = context.function.name
         call_id = get_call_id(context)
         tool_order = get_tool_invocation_order(context)
@@ -409,6 +452,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             and not sensitive_filesystem_read
             and not sensitive_filesystem_write
         ):
+            validity.require_valid()
             await call_next()
             return
 
@@ -420,6 +464,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             if approval_safe is not None and approval_safe.safe and not sensitive_shell:
                 git_needs_lazy_guard = approval_safe.command is not None and approval_safe.command.argv[:1] == ("git",)
                 if not git_needs_lazy_guard or await asyncio.to_thread(git_supports_no_lazy_fetch):
+                    validity.require_valid()
                     self._decisions.append(
                         _decision(
                             request_id="",
@@ -436,7 +481,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         shell_approval_source.reset(token)
                     return
             if approval_safe is not None and not approval_safe.safe:
-                logger.debug("Shell command requires approval (%s)", approval_safe.reason)
+                _log.debug("Shell command requires approval (%s)", approval_safe.reason)
 
         # Auto-approve file writes inside workspace git repos.
         if tool_kind == KIND_FILESYSTEM_WRITE and self._workspace_roots and self._allow_git_writes():
@@ -447,6 +492,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 and _is_workspace_git_path(file_path, self._workspace_roots, base_cwd=self._workspace_cwd)
                 and not target_may_access_sensitive_data(file_path)
             ):
+                validity.require_valid()
                 self._decisions.append(
                     _decision(
                         request_id="",
@@ -476,6 +522,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                     base_cwd=self._workspace_cwd,
                 )
             ):
+                validity.require_valid()
                 self._decisions.append(
                     _decision(
                         request_id="",
@@ -490,6 +537,7 @@ class ApprovalMiddleware(FunctionMiddleware):
 
         # BYPASS — silently auto-approve without ever publishing a request.
         if self._approval_mode == ApprovalMode.BYPASS:
+            validity.require_valid()
             self._decisions.append(
                 _decision(
                     request_id="",
@@ -522,8 +570,10 @@ class ApprovalMiddleware(FunctionMiddleware):
         binding = self._reuse if self._reuse is not None and self._reuse.supports(context) else None
         reuse: PreparedReuse | None = None
         if binding is not None:
+            validity.require_valid()
             sensitive = sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write
             reuse = await asyncio.to_thread(binding.prepare, context, reusable=not sensitive)
+            validity.require_valid()
             if reuse.grant_ids:
                 decision = _decision(
                     request_id="",
@@ -567,23 +617,36 @@ class ApprovalMiddleware(FunctionMiddleware):
         # arrival order.
         self._decisions.append(decision)
 
-        judge_audit: Mapping[str, Any] | None = None
+        attempt = ApprovalAttempt(validity=validity, decision_record=decision)
+        if isinstance(context.metadata, dict):
+            context.metadata[_APPROVAL_ATTEMPT_KEY] = attempt
 
         def _record_judge_audit(verdict: JudgeVerdict) -> None:
-            nonlocal judge_audit
-            judge_audit = verdict.audit
+            attempt.record_judge_audit(verdict.audit)
 
         judge_task: asyncio.Task[None] | None = None
-        approval_trace = None
-        # Set just before the request goes out: from then on a frontend may hold
-        # it (a cancelled publish can stop after some handlers ran), so a wait
-        # that ends without an answer must retract it.
-        published_future: asyncio.Future[ApprovalResponse] | None = None
+        ended_by: BaseException | None = None
         try:
+            validity.require_valid()
+            correlation: OneShotCorrelation[ApprovalResponse] | None = None
+
+            def _accept_human(event: ApprovalResponse) -> bool:
+                accepted = (
+                    attempt.try_accept_no_preview(event)
+                    if event.no_preview and writer is not None
+                    else attempt.try_accept_decision(event, by_user=True)
+                )
+                if accepted:
+                    return True
+                if attempt.is_expired and correlation is not None and not correlation.future.done():
+                    correlation.future.cancel()
+                return False
+
             # Subscribe BEFORE publishing (a frontend may answer synchronously)
             # and hold the subscription until the decision is in, whatever
             # interrupts the wait.
-            async with OneShotCorrelation(self._bus, ApprovalResponse, request_id=request_id) as correlation:
+            correlation = OneShotCorrelation(self._bus, ApprovalResponse, request_id=request_id, accept=_accept_human)
+            async with correlation:
                 future = correlation.future
                 try:
                     judging = (
@@ -598,8 +661,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                         await self._ensure_auto_fulfill_block_subscription()
 
                     approval_trace = ApprovalTrace.open(context.metadata)
+                    attempt.attach_trace(approval_trace)
 
-                    published_future = future
+                    if not attempt.try_start_publish():
+                        validity.require_valid()
+                        raise asyncio.CancelledError("approval attempt no longer pending")
+
                     await self._bus.publish(
                         ApprovalRequest(
                             request_id=request_id,
@@ -621,6 +688,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                             reuse_offer=reuse.candidate.offer() if reuse is not None and reuse.candidate else None,
                         )
                     )
+                    validity.require_valid()
 
                     # Commit the request marker before the model review starts.
                     if approval_trace is not None:
@@ -633,6 +701,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                                 sensitive=sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write,
                             ),
                         )
+                        validity.require_valid()
 
                     if judging:
                         # The judge's model call is a side call of this session: rebind
@@ -659,6 +728,8 @@ class ApprovalMiddleware(FunctionMiddleware):
                                     ),
                                     log_dir=self._approval_log_dir,
                                     on_verdict=_record_judge_audit,
+                                    attempt=attempt,
+                                    evidence=evidence,
                                 )
                             )
 
@@ -677,17 +748,21 @@ class ApprovalMiddleware(FunctionMiddleware):
                         args=parsed_args,
                         target_operation_id=approval_trace.request_id if approval_trace is not None else None,
                         origin=publisher.origin if publisher is not None else None,
+                        attempt=attempt,
                     )
                 finally:
-                    # Cancel the judge if the user decided first (or reason is in — the
-                    # judge still may have published a verdict that raced in; the dialog
-                    # is already dismissed by then so the TUI drops it).
+                    # Synchronously bar any new review publish or judge decision
+                    # before cancelling and draining the judge task, while leaving
+                    # trace finalization until after drain so owner-only judge
+                    # audit is never dropped.
+                    attempt.expire()
                     if judge_task is not None and not judge_task.done():
                         judge_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await judge_task
 
-            if response.no_preview and writer is not None:
+            validity.require_valid()
+            if attempt.no_preview and writer is not None:
                 # Nobody decided, so the decision stays pending (unrecorded) and the tool is not run:
                 # it only says, for the confirmed targets, which error it would end in.
                 with approved_targets(reuse.targets if reuse is not None else None):
@@ -698,126 +773,166 @@ class ApprovalMiddleware(FunctionMiddleware):
                         context.function,
                         parsed_args,
                     )
-                if approval_trace is not None:
-                    approval_trace.interrupted_soon(reason_code="call_failed", judge_audit=judge_audit)
+                validity.require_valid()
+                attempt.finalize_no_preview()
                 context.result = failure or tool_error(
                     "not_previewed", "the changes could not be previewed, so nothing was written. Try again."
                 )
                 return
+            if not attempt.decided:
+                raise asyncio.CancelledError("approval attempt was not validly decided")
 
             approved = response.approved
             # Only a person's own answer can remember an approval, never the judge's.
             remember_choice = response.remember_choice if approved and correlation.resolved_by_event else ""
             reason = response.reason.strip()
             modified_args = response.modified_args
-            status = "user_approved" if approved else "user_rejected"
-            decision["status"] = status
-            if reason:
-                decision["reason"] = reason
-            else:
-                decision.pop("reason", None)
-            if approval_trace is not None:
-                await approval_trace.resolved(
-                    approved=approved,
-                    decider=ApprovalDecider.USER if correlation.resolved_by_event else ApprovalDecider.JUDGE,
-                    reason_code="user_reason" if reason else "",
-                    arguments_modified=bool(modified_args),
-                    judge_audit=judge_audit,
-                )
-        except BaseException as exc:
-            # Interrupted (or failed) while the dialog was still open: the
-            # request is abandoned, and only this path can say so.
-            if approval_trace is not None:
-                approval_trace.interrupted_soon(judge_audit=judge_audit)
-            # A frontend still shows the request (or holds it unseen while the
-            # judge reviews it) until told otherwise. The judge is drained by
-            # now, so this follows any verdict it published.
-            if published_future is not None and _unanswered(published_future):
-                await self._publish_abandoned(request_id, ended_by=exc)
-            raise
+            attempt.set_resolution_details(reason=reason, arguments_modified=bool(modified_args))
 
-        if approved:
-            targets = reuse.targets if reuse is not None else None
-            if modified_args:
-                context.arguments = {**parsed_args, **modified_args}
-                # Re-dispatch ``before_tool_call`` hooks with the edited args.
-                # ``ToolEventMiddleware`` already fired hooks once with the
-                # original args before approval ran; without this second pass,
-                # a hook that gates on ``args.prompt`` would approve one prompt
-                # and let the user's edited prompt execute unchecked.
-                hook_blocked = await apply_before_tool_hooks(
-                    manager=self._hook_manager,
-                    context=context,
-                    session_id=self._session_id,
-                    profile_name=self._profile_name,
-                    tool_name=tool_name,
-                    kind=tool_kind,
-                    call_id=call_id,
-                    args=context.arguments,
-                    workspace_cwd=self._workspace_cwd or "",
-                    # Same target as the first dispatch: a hook that gates the
-                    # edited arguments belongs to the tool it can still block,
-                    # not to the exchange the call came in on.
-                    target_operation_id=tool_operation_id(context.metadata),
-                    origin=publisher.origin if publisher is not None else None,
-                    extension_hooks=self._extension_hooks,
-                )
-                # Hooks may have rewritten args further — capture the final form.
-                final_args = context.arguments if isinstance(context.arguments, dict) else modified_args
-                context.metadata[_APPROVAL_MODIFIED_ARGS_KEY] = final_args
-                if call_id and isinstance(final_args, dict):
-                    if publisher is None:
-                        raise ValueError("Cannot route an unbound approval callback")
-                    await publisher.publish(
-                        InvocationToolCallArgsUpdated(
-                            origin=publisher.origin,
-                            agent_name=self._caller_name,
-                            tool_name=tool_name,
-                            tool_kind=tool_kind,
-                            call_id=call_id,
-                            args=final_args,
-                            session_id=self._session_id,
-                        )
+            if approved:
+                targets = reuse.targets if reuse is not None else None
+                if modified_args:
+                    context.arguments = {**parsed_args, **modified_args}
+                    if not attempt.try_start_hook("modified_args"):
+                        validity.require_valid()
+                        raise asyncio.CancelledError("approval attempt cannot start modified-args hook")
+                    # Re-dispatch ``before_tool_call`` hooks with the edited args.
+                    # ``ToolEventMiddleware`` already fired hooks once with the
+                    # original args before approval ran; without this second pass,
+                    # a hook that gates on ``args.prompt`` would approve one prompt
+                    # and let the user's edited prompt execute unchecked.
+                    hook_blocked = await apply_before_tool_hooks(
+                        manager=self._hook_manager,
+                        context=context,
+                        session_id=self._session_id,
+                        profile_name=self._profile_name,
+                        tool_name=tool_name,
+                        kind=tool_kind,
+                        call_id=call_id,
+                        args=context.arguments,
+                        workspace_cwd=self._workspace_cwd or "",
+                        # Same target as the first dispatch: a hook that gates the
+                        # edited arguments belongs to the tool it can still block,
+                        # not to the exchange the call came in on.
+                        target_operation_id=tool_operation_id(context.metadata),
+                        origin=publisher.origin if publisher is not None else None,
+                        extension_hooks=self._extension_hooks,
                     )
-                try:
-                    decision["modified_args"] = json.dumps(final_args, ensure_ascii=False)
-                except TypeError:
-                    decision["modified_args"] = json.dumps(modified_args, ensure_ascii=False, default=str)
-                if hook_blocked:
-                    # Hook intercepted the edited args. ``apply_before_tool_hooks``
-                    # already set ``context.result`` and ``_APPROVAL_REJECTED_KEY``;
-                    # skip ``call_next`` so the tool doesn't run.
-                    return
-                if binding is not None:
-                    # An edit is approved once, for where the edited call acts now.
-                    targets = await asyncio.to_thread(binding.targets, context)
-            elif remember_choice and binding is not None and reuse is not None and reuse.candidate is not None:
-                await self._remember(binding, reuse.candidate, remember_choice)
-            with approved_targets(targets):
-                from chrys.service.tools.builtins.shell import shell_approval_source as _approval_source
+                    validity.require_valid()
+                    # Hooks may have rewritten args further — capture the final form.
+                    final_args = context.arguments if isinstance(context.arguments, dict) else modified_args
+                    context.metadata[_APPROVAL_MODIFIED_ARGS_KEY] = final_args
+                    if call_id and isinstance(final_args, dict):
+                        if publisher is None:
+                            raise ValueError("Cannot route an unbound approval callback")
+                        if not attempt.can_publish_args_updated():
+                            validity.require_valid()
+                            raise asyncio.CancelledError("approval attempt cannot publish args update")
+                        await publisher.publish(
+                            InvocationToolCallArgsUpdated(
+                                origin=publisher.origin,
+                                agent_name=self._caller_name,
+                                tool_name=tool_name,
+                                tool_kind=tool_kind,
+                                call_id=call_id,
+                                args=final_args,
+                                session_id=self._session_id,
+                            )
+                        )
+                        validity.require_valid()
+                    try:
+                        decision["modified_args"] = json.dumps(final_args, ensure_ascii=False)
+                    except TypeError:
+                        decision["modified_args"] = json.dumps(modified_args, ensure_ascii=False, default=str)
+                    if hook_blocked:
+                        validity.require_valid()
+                        # Hook intercepted the edited args. ``apply_before_tool_hooks``
+                        # already set ``context.result`` and ``_APPROVAL_REJECTED_KEY``;
+                        # finalize the trace as approved-but-blocked and skip ``call_next``.
+                        attempt.finalize_blocked("post_approval_hook_blocked")
+                        return
+                    if binding is not None:
+                        # An edit is approved once, for where the edited call acts now.
+                        targets = await asyncio.to_thread(binding.targets, context)
+                        validity.require_valid()
+                elif remember_choice and binding is not None and reuse is not None and reuse.candidate is not None:
+                    # Linearization point: verify validity and claim the remember
+                    # permit synchronously, then create and register the write
+                    # task with no ``await`` in between.
+                    if not attempt.try_commit_remember():
+                        validity.require_valid()
+                        raise asyncio.CancelledError("approval attempt cannot commit remember grant")
+                    write_task = asyncio.create_task(
+                        self._remember(binding, reuse.candidate, remember_choice, validity=validity)
+                    )
+                    if pass_binding is not None and pass_binding.commit_tasks is not None:
+                        pass_binding.track_commit_task(write_task)
+                    else:
+                        self._fallback_commit_tasks.track(write_task)
+                    # Shield lets an already-accepted write finish off-thread
+                    # (drained at pass exit) while delivering cancel immediately
+                    # to this call so the tool never launches after invalidation.
+                    await asyncio.shield(write_task)
+                    validity.require_valid()
 
-                token = _approval_source.set("user")
-                try:
-                    await call_next()
-                finally:
-                    _approval_source.reset(token)
-        else:
-            # Return error result — LLM sees rejection and can respond naturally.
-            # Set metadata flag so ToolEventMiddleware can detect rejection
-            # without string matching (decoupled from the user-facing message).
-            context.metadata[_APPROVAL_REJECTED_KEY] = True
-            message = "Tool execution was rejected by user."
-            if reason:
-                message = f"{message} User reason: {reason}"
-            context.metadata[_REJECTION_SOURCE_KEY] = "user"
-            context.metadata[_REJECTION_MESSAGE_KEY] = message
-            context.result = "Error: Tool execution was rejected by user."
-            if reason:
-                context.result = f"{context.result}\nUser reason: {reason}"
+                has_hook_commit_gate = isinstance(context.metadata, dict) and _HOOK_OPERATION_KEY in context.metadata
+                if not has_hook_commit_gate:
+                    # Standalone middleware chain without HookCommitMiddleware:
+                    # commit execution synchronously right before call_next.
+                    if commit_tool_execution(context, validity=validity, require_hook_operation=False) is not None:
+                        return
+                else:
+                    validity.require_valid()
+                with approved_targets(targets):
+                    from chrys.service.tools.builtins.shell import shell_approval_source as _approval_source
 
-    async def _remember(self, binding: ApprovalReuseBinding, candidate: Candidate, choice: ReuseChoice) -> None:
+                    token = _approval_source.set("user")
+                    try:
+                        await call_next()
+                    finally:
+                        _approval_source.reset(token)
+            else:
+                validity.require_valid()
+                attempt.finalize_denied()
+                # Return error result — LLM sees rejection and can respond naturally.
+                # Set metadata flag so ToolEventMiddleware can detect rejection
+                # without string matching (decoupled from the user-facing message).
+                context.metadata[_APPROVAL_REJECTED_KEY] = True
+                message = "Tool execution was rejected by user."
+                if reason:
+                    message = f"{message} User reason: {reason}"
+                context.metadata[_REJECTION_SOURCE_KEY] = "user"
+                context.metadata[_REJECTION_MESSAGE_KEY] = message
+                context.result = "Error: Tool execution was rejected by user."
+                if reason:
+                    context.result = f"{context.result}\nUser reason: {reason}"
+        except BaseException as exc:
+            ended_by = exc
+            raise
+        finally:
+            if isinstance(context.metadata, dict):
+                context.metadata.pop(_APPROVAL_ATTEMPT_KEY, None)
+            attempt.finalize_expired()
+            if attempt.try_claim_cancel_publish():
+                await self._publish_abandoned(
+                    request_id,
+                    ended_by=ended_by if ended_by is not None else asyncio.CancelledError(),
+                )
+            attempt.close()
+
+    async def _remember(
+        self,
+        binding: ApprovalReuseBinding,
+        candidate: Candidate,
+        choice: ReuseChoice,
+        *,
+        validity: ExecutionValidity = ALWAYS_VALID,
+    ) -> None:
         """Save the grant for the request the person saw; a failure still allows this call."""
         if await asyncio.to_thread(binding.service.remember, candidate, choice):
+            return
+        if not validity.is_valid:
+            _log.debug("Remembered approval grant write failed after execution invalidated")
             return
         await self._bus.publish(
             Warning(
@@ -849,8 +964,13 @@ class ApprovalMiddleware(FunctionMiddleware):
         await self._approval_arbiter.ensure_subscription()
 
     async def close(self) -> None:
-        """Release EventBus subscriptions owned by this middleware."""
-        await self._approval_arbiter.close()
+        """Drain any pending remember writes and release EventBus subscriptions."""
+        try:
+            if self._pass_binding is not None and self._pass_binding.commit_tasks is not None:
+                await self._pass_binding.commit_tasks.drain()
+            await self._fallback_commit_tasks.drain()
+        finally:
+            await self._approval_arbiter.close()
 
     def drain_decisions(self) -> list[dict[str, str]]:
         """Return and clear collected approval decisions."""

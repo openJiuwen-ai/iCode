@@ -49,13 +49,19 @@ from chrys.foundation.events.types import (
     InvocationToolCallStart,
     QuestionToUser,
 )
+from chrys.foundation.models.approval_evidence import (
+    AcpInputBridgeRecord,
+    InheritedApprovalContext,
+    RemoteToolIdentity,
+)
 from chrys.foundation.models.ask_user import Cancelled as AskUserCancelled
 from chrys.foundation.models.ask_user import (
     parse_ask_user_answers,
     validate_request_input_params,
     validate_request_input_response,
 )
-from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
+from chrys.foundation.models.invocations import InvocationOrigin, PassHandle
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.images import (
     COMPRESSED_IMAGE_MEDIA_TYPE,
@@ -67,6 +73,7 @@ from chrys.foundation.text.images import (
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY, TOOL_INTERRUPTED_METADATA_KEY
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.event_types import WaitCategory
+from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.kernel import Content
 from chrys.service.acp_client.errors import (
     AcpTransportError,
@@ -74,9 +81,11 @@ from chrys.service.acp_client.errors import (
 from chrys.service.acp_client.spec import PermissionDecision
 from chrys.service.approval.arbitration import ApprovalDecisionArbiter, ApprovalJudgeInput
 from chrys.service.approval.correlation import OneShotCorrelation
+from chrys.service.approval.evidence import build_acp_approval_evidence, build_remote_tool_identity
+from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.session.sub_agent_logs import ACP_ANSWER_WITHDRAWN_UPDATE
-from chrys.service.trajectory.approvals import ApprovalDecider, ApprovalTrace
+from chrys.service.trajectory.approvals import ApprovalTrace
 from chrys.service.trajectory.waits import WaitOutcome, WaitTrace
 
 from .content_projection import ContentProjector
@@ -802,6 +811,56 @@ def _tool_content_text_from_bounded(content: Sequence[Any]) -> str:
     return preview_text("\n".join(part for part in rendered if part))
 
 
+@dataclass(frozen=True, slots=True)
+class AcpTransportBinding:
+    """Immutable binding captured when an ACP transport attempt opens.
+
+    Every reader callback for that transport (updates, permissions, input
+    requests) uses this exact binding and never re-reads mutable broker fields
+    that a later pass may overwrite.
+    """
+
+    validity: ExecutionValidity = ALWAYS_VALID
+    translator: AcpUpdateTranslator | None = None
+    origin: InvocationOrigin | None = None
+    pass_handle: PassHandle | None = None
+    trajectory_context: TrajectoryContext | None = None
+    trajectory_boundary_operation_id: str | None = None
+    transport_id: str = field(default_factory=new_analytics_id)
+
+
+class BoundAcpBroker:
+    """Transport-scoped callback view forwarding to ``AcpPermissionBroker`` with one fixed binding."""
+
+    __slots__ = ("_binding", "_broker")
+
+    def __init__(self, broker: AcpPermissionBroker, binding: AcpTransportBinding) -> None:
+        self._broker = broker
+        self._binding = binding
+
+    @property
+    def binding(self) -> AcpTransportBinding:
+        return self._binding
+
+    async def on_update(self, seq: int, notification: SessionNotification) -> None:
+        translator = self._binding.translator
+        if translator is not None:
+            await translator.on_update(seq, notification)
+
+    async def on_permission_request(
+        self,
+        tool_call: ToolCallUpdate,
+        options: Sequence[PermissionOption],
+    ) -> PermissionDecision:
+        return await self._broker.on_permission_request(tool_call, options, binding=self._binding)
+
+    async def on_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return await self._broker.on_ext_method(method, params, binding=self._binding)
+
+    async def cancel_pending_waits(self) -> None:
+        await self._broker.cancel_pending_waits(binding=self._binding)
+
+
 class AcpPermissionBroker:
     """Translate remote permissions and ask-user requests into Chrys events."""
 
@@ -820,6 +879,8 @@ class AcpPermissionBroker:
         allow_user_interaction: bool = True,
         trajectory_context: TrajectoryContext | None = None,
         trajectory_boundary_operation_id: str | None = None,
+        validity: ExecutionValidity = ALWAYS_VALID,
+        inherited_context: InheritedApprovalContext | None = None,
     ) -> None:
         self._bus = event_bus
         self._session_id = session_id
@@ -833,10 +894,16 @@ class AcpPermissionBroker:
         self._allow_user_interaction = allow_user_interaction
         self._trajectory_context = trajectory_context
         self._trajectory_boundary_operation_id = trajectory_boundary_operation_id
+        self._validity = validity
+        self._inherited_context = inherited_context
+        self._default_transport_id = new_analytics_id()
+        self._input_bridge_by_transport: dict[str, list[AcpInputBridgeRecord]] = {}
         self._translator: AcpUpdateTranslator | None = None
         self._arbiter = ApprovalDecisionArbiter(event_bus, session_id=session_id)
         self._permission_waits: dict[str, asyncio.Future[ApprovalResponse]] = {}
+        self._permission_wait_bindings: dict[str, AcpTransportBinding | None] = {}
         self._ask_waits: dict[str, asyncio.Future[AskUserResponse]] = {}
+        self._ask_wait_bindings: dict[str, AcpTransportBinding | None] = {}
         # Latched by cascade_abort() synchronously, ahead of the backgrounded
         # cancel_pending_waits(). Any in-flight or freshly-arriving permission
         # decision consults it so an already-settled "allow" cannot slip
@@ -846,6 +913,30 @@ class AcpPermissionBroker:
     def mark_aborted(self) -> None:
         """Latch the abort flag synchronously (called from cascade_abort)."""
         self._aborted = True
+
+    def bind_validity(self, validity: ExecutionValidity) -> None:
+        """Bind a default validity for direct broker calls outside a bound transport."""
+        self._validity = validity
+
+    def bind_transport(self, binding: AcpTransportBinding) -> BoundAcpBroker:
+        """Create an immutable transport-scoped callback adapter for one ACP attempt."""
+        return BoundAcpBroker(self, binding)
+
+    def _resolve_binding(self, binding: AcpTransportBinding | None) -> AcpTransportBinding:
+        if binding is not None:
+            return binding
+        return AcpTransportBinding(
+            validity=self._validity,
+            translator=self._translator,
+            trajectory_context=self._trajectory_context,
+            trajectory_boundary_operation_id=self._trajectory_boundary_operation_id,
+            transport_id=self._default_transport_id,
+        )
+
+    def input_bridge_records(self, transport_id: str | None = None) -> tuple[AcpInputBridgeRecord, ...]:
+        """Return host ``chrys/request_input`` bridge records for *transport_id*."""
+        key = transport_id or self._default_transport_id
+        return tuple(self._input_bridge_by_transport.get(key, ()))
 
     def set_translator(self, translator: AcpUpdateTranslator) -> None:
         self._translator = translator
@@ -864,41 +955,60 @@ class AcpPermissionBroker:
         self,
         tool_call: ToolCallUpdate,
         options: Sequence[PermissionOption],
+        *,
+        binding: AcpTransportBinding | None = None,
     ) -> PermissionDecision:
+        resolved = self._resolve_binding(binding)
         # Every permission request lands in the owner-only audit ring with its
         # outcome — including ones the remote sends before any ToolCallStart,
         # which would otherwise reach no durable artifact.
         decision = PermissionDecision.cancelled()
         try:
-            decision = await self._decide_permission(tool_call, options)
+            decision = await self._decide_permission(tool_call, options, binding=resolved)
             return decision
         finally:
-            self._record_permission_audit(tool_call, decision)
+            self._record_permission_audit(tool_call, decision, translator=resolved.translator)
 
-    def _record_permission_audit(self, tool_call: ToolCallUpdate, decision: PermissionDecision) -> None:
-        translator = self._translator
-        if translator is None:
+    def _record_permission_audit(
+        self,
+        tool_call: ToolCallUpdate,
+        decision: PermissionDecision,
+        *,
+        translator: AcpUpdateTranslator | None = None,
+    ) -> None:
+        target = translator if translator is not None else self._translator
+        if target is None:
             return
         outcome = {"allow": "allowed", "deny": "denied"}.get(decision.action, "cancelled")
-        translator.record_permission_request(
+        target.record_permission_request(
             title=str(tool_call.title or "tool"),
             kind=display_tool_kind(tool_call.kind),
             raw_input=tool_call.raw_input,
             outcome=outcome,
         )
 
-    def _record_judge_audit(self, request_id: str, audit: Mapping[str, Any] | None) -> None:
-        if audit is not None and self._translator is not None:
-            self._translator.record_permission_review(request_id=request_id, audit=audit)
+    def _record_judge_audit(
+        self,
+        request_id: str,
+        audit: Mapping[str, Any] | None,
+        *,
+        translator: AcpUpdateTranslator | None = None,
+    ) -> None:
+        target = translator if translator is not None else self._translator
+        if audit is not None and target is not None:
+            target.record_permission_review(request_id=request_id, audit=audit)
 
     async def _decide_permission(
         self,
         tool_call: ToolCallUpdate,
         options: Sequence[PermissionOption],
+        *,
+        binding: AcpTransportBinding,
     ) -> PermissionDecision:
-        # A cascade abort already fired: never open a fresh permission — even a
-        # BYPASS-mode auto-allow — after the global interrupt.
-        if self._aborted:
+        validity = binding.validity
+        # A cascade abort or expired pass already fired: never open a fresh
+        # permission — even a BYPASS-mode auto-allow — after invalidation.
+        if self._aborted or not validity.is_valid:
             return PermissionDecision.cancelled()
         allow = _select_option(options, _ALLOW_KINDS)
         reject = _select_option(options, _REJECT_KINDS)
@@ -907,157 +1017,214 @@ class AcpPermissionBroker:
             return PermissionDecision.deny(reject.option_id) if reject is not None else PermissionDecision.cancelled()
         mode = self._mode_getter()
         if mode == ApprovalMode.BYPASS:
+            if self._aborted or not validity.is_valid:
+                return PermissionDecision.cancelled()
             return PermissionDecision.allow(allow.option_id)
 
         approval_trace = ApprovalTrace.open_for_operation(
-            context=self._trajectory_context,
-            target_operation_id=self._trajectory_boundary_operation_id,
+            context=binding.trajectory_context,
+            target_operation_id=binding.trajectory_boundary_operation_id,
         )
-        judge_audit: Mapping[str, Any] | None = None
-        async with OneShotCorrelation(self._bus, ApprovalResponse) as correlation:
-            request_id = correlation.request_id
+        attempt: ApprovalAttempt | None = None
+        correlation: OneShotCorrelation[ApprovalResponse] | None = None
 
-            def record_verdict(verdict: JudgeVerdict) -> None:
-                nonlocal judge_audit
-                judge_audit = verdict.audit
-                self._record_judge_audit(request_id, judge_audit)
+        def _accept_human(event: ApprovalResponse) -> bool:
+            if attempt is None:
+                return False
+            if self._aborted:
+                attempt.expire()
+                if correlation is not None and not correlation.future.done():
+                    correlation.future.cancel()
+                return False
+            if attempt.try_accept_decision(event, by_user=True):
+                return True
+            if attempt.is_expired and correlation is not None and not correlation.future.done():
+                correlation.future.cancel()
+            return False
 
-            future = correlation.future
-            self._permission_waits[request_id] = future
-            judging = mode is ApprovalMode.AUTO and self._judge is not None
-            judge_title, judge_kind, raw_args = _permission_judge_fields(tool_call)
-            presentation_title = preview_text(tool_call.title or "tool", limit=_MAX_FIELD_CHARS - 4)
-            published_args = _raw_args_dict(tool_call.raw_input)
-            request_publish_started = False
-            try:
-                if judging:
-                    await self._arbiter.ensure_subscription()
-                if approval_trace is not None:
-                    await approval_trace.requested(
-                        tool_name=f"acp:{presentation_title}",
-                        approval_mode=mode.value,
-                        approval_level="require",
-                    )
-                request_publish_started = True
-                await self._bus.publish(
-                    ApprovalRequest(
-                        request_id=request_id,
-                        caller_name=self._caller_name,
-                        tool_name=f"acp:{presentation_title}",
-                        tool_kind="",
-                        # judge_kind folds in the chrys _meta enhancement (nested
-                        # chrys declares kind precisely); the "remote" fallback
-                        # keeps this non-empty for every bridged request so the
-                        # dialog renders the friendly header even when the remote
-                        # claims no recognizable kind.
-                        presentation_kind=judge_kind or "remote",
-                        args=published_args,
-                        intent_summary=f"Allow remote tool: {presentation_title}",
-                        user_message=self._turn_context.user_message,
-                        workspace_roots=list(self._workspace_roots),
-                        workspace_cwd=self._workspace_cwd,
-                        judging=judging,
-                        session_id=self._session_id,
-                    )
-                )
-            except asyncio.CancelledError:
-                self._permission_waits.pop(request_id, None)
-                if approval_trace is not None:
-                    approval_trace.interrupted_soon(reason_code="cancelled")
-                if request_publish_started:
-                    await self._publish_initial_dialog_cleanup(
-                        ApprovalCancelled(request_id=request_id, session_id=self._session_id)
-                    )
-                return PermissionDecision.cancelled()
-            except BaseException:
-                self._permission_waits.pop(request_id, None)
-                if approval_trace is not None:
-                    approval_trace.interrupted_soon(reason_code="failed")
-                raise
-            judge_task: asyncio.Task[None] | None = None
-            try:
-                if judging:
-                    judge_task = asyncio.create_task(
-                        self._arbiter.judge(
+        correlation = OneShotCorrelation(self._bus, ApprovalResponse, accept=_accept_human)
+        request_id = correlation.request_id
+        attempt = ApprovalAttempt(validity=validity)
+        attempt.attach_trace(approval_trace)
+
+        def record_verdict(verdict: JudgeVerdict) -> None:
+            attempt.record_judge_audit(verdict.audit)
+            self._record_judge_audit(request_id, verdict.audit, translator=binding.translator)
+
+        try:
+            async with correlation:
+                future = correlation.future
+                self._permission_waits[request_id] = future
+                self._permission_wait_bindings[request_id] = binding
+                judging = mode is ApprovalMode.AUTO and self._judge is not None
+                judge_title, judge_kind, raw_args = _permission_judge_fields(tool_call)
+                presentation_title = preview_text(tool_call.title or "tool", limit=_MAX_FIELD_CHARS - 4)
+                published_args = _raw_args_dict(tool_call.raw_input)
+                try:
+                    if self._aborted or not validity.is_valid:
+                        self._pop_permission_wait(request_id)
+                        return PermissionDecision.cancelled()
+                    if judging:
+                        await self._arbiter.ensure_subscription()
+                        if self._aborted or not validity.is_valid:
+                            self._pop_permission_wait(request_id)
+                            return PermissionDecision.cancelled()
+                    if approval_trace is not None:
+                        await approval_trace.requested(
+                            tool_name=f"acp:{presentation_title}",
+                            approval_mode=mode.value,
+                            approval_level="require",
+                        )
+                    if self._aborted or not attempt.try_start_publish():
+                        self._pop_permission_wait(request_id)
+                        attempt.finalize_expired(reason_code="cascade_abort" if self._aborted else "cancelled")
+                        return PermissionDecision.cancelled()
+                    await self._bus.publish(
+                        ApprovalRequest(
                             request_id=request_id,
-                            judge=self._judge,
-                            judge_input=ApprovalJudgeInput(
-                                tool_name=judge_title,
-                                tool_kind=judge_kind,
-                                args=raw_args,
-                                user_message=self._turn_context.user_message,
-                                user_messages=self._turn_context.user_messages,
-                                workspace_roots=list(self._workspace_roots),
-                            ),
-                            decision_future=future,
-                            approved_value=ApprovalResponse(
-                                request_id=request_id,
-                                approved=True,
-                                session_id=self._session_id,
-                            ),
-                            log_dir=None,
-                            on_verdict=record_verdict,
-                        ),
+                            caller_name=self._caller_name,
+                            tool_name=f"acp:{presentation_title}",
+                            tool_kind="",
+                            # judge_kind folds in the chrys _meta enhancement (nested
+                            # chrys declares kind precisely); the "remote" fallback
+                            # keeps this non-empty for every bridged request so the
+                            # dialog renders the friendly header even when the remote
+                            # claims no recognizable kind.
+                            presentation_kind=judge_kind or "remote",
+                            args=published_args,
+                            intent_summary=f"Allow remote tool: {presentation_title}",
+                            user_message=self._turn_context.user_message,
+                            workspace_roots=list(self._workspace_roots),
+                            workspace_cwd=self._workspace_cwd,
+                            judging=judging,
+                            session_id=self._session_id,
+                        )
                     )
-            except BaseException:
-                self._permission_waits.pop(request_id, None)
-                if approval_trace is not None:
-                    approval_trace.interrupted_soon(reason_code="failed")
-                raise
-            try:
-                response = await future
-            except asyncio.CancelledError:
-                should_notify = self._permission_waits.pop(request_id, None) is not None
-                # The verdict callback must finish before interruption records its audit;
-                # waiting for the finally block to drain the judge would be too late.
-                if judge_task is not None and not judge_task.done():
-                    judge_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await judge_task
-                if approval_trace is not None:
-                    approval_trace.interrupted_soon(reason_code="cancelled", judge_audit=judge_audit)
-                if should_notify:
-                    await self._bus.publish(ApprovalCancelled(request_id=request_id, session_id=self._session_id))
+                except asyncio.CancelledError:
+                    should_notify = self._pop_permission_wait(request_id) is not None
+                    attempt.finalize_expired(reason_code="cancelled")
+                    if should_notify and attempt.try_claim_cancel_publish():
+                        await self._publish_initial_dialog_cleanup(
+                            ApprovalCancelled(request_id=request_id, session_id=self._session_id)
+                        )
+                    return PermissionDecision.cancelled()
+                except BaseException:
+                    should_notify = self._pop_permission_wait(request_id) is not None
+                    attempt.finalize_expired(reason_code="failed")
+                    if should_notify and attempt.try_claim_cancel_publish():
+                        await self._publish_initial_dialog_cleanup(
+                            ApprovalCancelled(request_id=request_id, session_id=self._session_id)
+                        )
+                    raise
+                if self._aborted or not validity.is_valid:
+                    should_notify = self._pop_permission_wait(request_id) is not None
+                    attempt.finalize_expired(reason_code="cascade_abort" if self._aborted else "cancelled")
+                    if should_notify and attempt.try_claim_cancel_publish():
+                        await self._publish_initial_dialog_cleanup(
+                            ApprovalCancelled(request_id=request_id, session_id=self._session_id)
+                        )
+                    return PermissionDecision.cancelled()
+                judge_task: asyncio.Task[None] | None = None
+                try:
+                    if judging:
+                        remote_identity = _remote_tool_identity(tool_call)
+                        evidence = build_acp_approval_evidence(
+                            inherited_context=self._inherited_context,
+                            acp_input_bridge=self.input_bridge_records(binding.transport_id),
+                            remote_tool_identity=remote_identity,
+                        )
+                        judge_task = asyncio.create_task(
+                            self._arbiter.judge(
+                                request_id=request_id,
+                                judge=self._judge,
+                                judge_input=ApprovalJudgeInput(
+                                    tool_name=judge_title,
+                                    tool_kind=judge_kind,
+                                    args=raw_args,
+                                    user_message=self._turn_context.user_message,
+                                    user_messages=self._turn_context.user_messages,
+                                    workspace_roots=list(self._workspace_roots),
+                                ),
+                                decision_future=future,
+                                approved_value=ApprovalResponse(
+                                    request_id=request_id,
+                                    approved=True,
+                                    session_id=self._session_id,
+                                ),
+                                log_dir=None,
+                                on_verdict=record_verdict,
+                                attempt=attempt,
+                                evidence=evidence,
+                            ),
+                        )
+                except BaseException:
+                    should_notify = self._pop_permission_wait(request_id) is not None
+                    attempt.finalize_expired(reason_code="failed")
+                    if should_notify and attempt.try_claim_cancel_publish():
+                        await self._publish_initial_dialog_cleanup(
+                            ApprovalCancelled(request_id=request_id, session_id=self._session_id)
+                        )
+                    raise
+                try:
+                    response = await future
+                except asyncio.CancelledError:
+                    should_notify = self._pop_permission_wait(request_id) is not None
+                    # Synchronously expire before cancelling/draining the judge so a
+                    # judge that swallows cancellation cannot publish ApprovalReviewed
+                    # or claim a decision, while still recording owner-only audit before
+                    # trace finalization.
+                    attempt.expire()
+                    if judge_task is not None and not judge_task.done():
+                        judge_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await judge_task
+                    attempt.finalize_expired(reason_code="cascade_abort" if self._aborted else "cancelled")
+                    if should_notify and attempt.try_claim_cancel_publish():
+                        await self._bus.publish(ApprovalCancelled(request_id=request_id, session_id=self._session_id))
+                    return PermissionDecision.cancelled()
+                finally:
+                    self._pop_permission_wait(request_id)
+                    attempt.expire()
+                    if judge_task is not None and not judge_task.done():
+                        judge_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await judge_task
+
+            # Synchronous commit section: no ``await`` between checking validity,
+            # taking the allow permit, emitting approval.resolved_soon, and
+            # returning PermissionDecision.allow(...).
+            if self._aborted or not validity.is_valid or not attempt.decided:
+                attempt.finalize_expired(reason_code="cascade_abort" if self._aborted else "cancelled")
                 return PermissionDecision.cancelled()
-            finally:
-                self._permission_waits.pop(request_id, None)
-                if judge_task is not None and not judge_task.done():
-                    judge_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await judge_task
+            if response.approved:
+                if not attempt.try_commit_execution():
+                    attempt.finalize_expired(reason_code="cancelled")
+                    return PermissionDecision.cancelled()
+                attempt.finalize_approved_execution(reason_code="approved")
+                return PermissionDecision.allow(allow.option_id)
+            attempt.finalize_denied(reason_code="rejected")
+            return PermissionDecision.deny(reject.option_id) if reject is not None else PermissionDecision.cancelled()
+        finally:
+            attempt.finalize_expired()
+            attempt.close()
 
-        # A cascade abort that landed while this permission was in flight must
-        # never resolve to allow, even when the ApprovalResponse future was
-        # already settled (or its resolving continuation raced ahead of the
-        # backgrounded cancel_pending_waits): cascade_abort calls
-        # broker.mark_aborted() synchronously before yielding, so by the time
-        # `await future` returns the flag is visible. Honoring the approval
-        # here would let the remote run a tool after the global interrupt.
-        if self._aborted:
-            if approval_trace is not None:
-                approval_trace.interrupted_soon(reason_code="cascade_abort", judge_audit=judge_audit)
-            return PermissionDecision.cancelled()
-        if response.approved:
-            if approval_trace is not None:
-                await approval_trace.resolved(
-                    approved=True,
-                    decider=ApprovalDecider.USER if correlation.resolved_by_event else ApprovalDecider.JUDGE,
-                    reason_code="approved",
-                    arguments_modified=False,
-                    judge_audit=judge_audit,
-                )
-            return PermissionDecision.allow(allow.option_id)
-        if approval_trace is not None:
-            await approval_trace.resolved(
-                approved=False,
-                decider=ApprovalDecider.USER if correlation.resolved_by_event else ApprovalDecider.JUDGE,
-                reason_code="rejected",
-                arguments_modified=False,
-                judge_audit=judge_audit,
-            )
-        return PermissionDecision.deny(reject.option_id) if reject is not None else PermissionDecision.cancelled()
+    def _pop_permission_wait(self, request_id: str) -> asyncio.Future[ApprovalResponse] | None:
+        self._permission_wait_bindings.pop(request_id, None)
+        return self._permission_waits.pop(request_id, None)
 
-    async def on_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _pop_ask_wait(self, request_id: str) -> asyncio.Future[AskUserResponse] | None:
+        self._ask_wait_bindings.pop(request_id, None)
+        return self._ask_waits.pop(request_id, None)
+
+    async def on_ext_method(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        binding: AcpTransportBinding | None = None,
+    ) -> dict[str, Any]:
+        resolved = self._resolve_binding(binding)
+        validity = resolved.validity
         if method != "chrys/request_input":
             raise RequestError.method_not_found(method)
         try:
@@ -1072,22 +1239,37 @@ class AcpPermissionBroker:
         caller = params.get("callerName")
         caller_name = preview_text(caller, limit=_MAX_FIELD_CHARS) if isinstance(caller, str) else self._caller_name
 
-        # A cascade abort already fired: do not open a fresh question dialog
-        # (symmetric with _decide_permission). Return the same cancellation the
-        # timeout/cancel paths use so the remote cannot proceed post-interrupt.
-        if self._aborted:
+        # A cascade abort or expired pass already fired: do not open a fresh
+        # question dialog (symmetric with _decide_permission).
+        if self._aborted or not validity.is_valid:
             return {"cancelled": True}
         wait = WaitTrace.open(
             WaitCategory.USER_INPUT,
-            target_operation_id=self._trajectory_boundary_operation_id,
-            context=self._trajectory_context,
+            target_operation_id=resolved.trajectory_boundary_operation_id,
+            context=resolved.trajectory_context,
         )
-        async with OneShotCorrelation(self._bus, AskUserResponse) as correlation:
+        correlation: OneShotCorrelation[AskUserResponse] | None = None
+
+        def _accept_ask(_event: AskUserResponse) -> bool:
+            if self._aborted or not validity.is_valid:
+                if correlation is not None and not correlation.future.done():
+                    correlation.future.cancel()
+                return False
+            return True
+
+        correlation = OneShotCorrelation(self._bus, AskUserResponse, accept=_accept_ask)
+        async with correlation:
             self._ask_waits[correlation.request_id] = correlation.future
+            self._ask_wait_bindings[correlation.request_id] = resolved
             question_publish_started = False
             try:
                 if wait is not None:
                     await wait.started()
+                if self._aborted or not validity.is_valid:
+                    self._pop_ask_wait(correlation.request_id)
+                    if wait is not None:
+                        wait.finished_soon(outcome=WaitOutcome.CANCELLED)
+                    return {"cancelled": True}
                 question_publish_started = True
                 await self._bus.publish(
                     QuestionToUser(
@@ -1098,7 +1280,7 @@ class AcpPermissionBroker:
                     )
                 )
             except asyncio.CancelledError:
-                self._ask_waits.pop(correlation.request_id, None)
+                self._pop_ask_wait(correlation.request_id)
                 if wait is not None:
                     wait.finished_soon(outcome=WaitOutcome.CANCELLED)
                 if question_publish_started:
@@ -1107,11 +1289,19 @@ class AcpPermissionBroker:
                     )
                 return {"cancelled": True}
             except BaseException:
-                self._ask_waits.pop(correlation.request_id, None)
+                self._pop_ask_wait(correlation.request_id)
                 if wait is not None:
                     wait.finished_soon(outcome=WaitOutcome.FAILED)
                 raise
             try:
+                if self._aborted or not validity.is_valid:
+                    if wait is not None:
+                        wait.finished_soon(outcome=WaitOutcome.CANCELLED)
+                    if self._pop_ask_wait(correlation.request_id) is not None:
+                        await self._publish_initial_dialog_cleanup(
+                            AskUserTimedOut(request_id=correlation.request_id, session_id=self._session_id)
+                        )
+                    return {"cancelled": True}
                 if self._ask_timeout is None:
                     response = await correlation.future
                 else:
@@ -1123,7 +1313,7 @@ class AcpPermissionBroker:
                 await self._bus.publish(AskUserTimedOut(request_id=correlation.request_id, session_id=self._session_id))
                 return {"cancelled": True}
             except asyncio.CancelledError:
-                should_notify = self._ask_waits.pop(correlation.request_id, None) is not None
+                should_notify = self._pop_ask_wait(correlation.request_id) is not None
                 if wait is not None:
                     wait.finished_soon(outcome=WaitOutcome.CANCELLED)
                 if should_notify:
@@ -1135,17 +1325,31 @@ class AcpPermissionBroker:
                     )
                 return {"cancelled": True}
             finally:
-                self._ask_waits.pop(correlation.request_id, None)
-        # An abort that latched while the answer future was settling (its
-        # continuation racing ahead of cancel_pending_waits) must not hand the
-        # remote a real answer after the global interrupt.
-        if self._aborted:
+                self._pop_ask_wait(correlation.request_id)
+        # An abort or expiry that landed while the answer future was settling
+        # must not hand the remote a real answer after invalidation.
+        if self._aborted or not validity.is_valid:
             if wait is not None:
-                await wait.finished(outcome=WaitOutcome.CANCELLED)
+                wait.finished_soon(outcome=WaitOutcome.CANCELLED)
             return {"cancelled": True}
         if wait is not None:
             await wait.finished()
+            # Re-verify validity/abort synchronously after awaiting trajectory
+            # ack: invalidation landing during wait.finished() must not release
+            # a real user answer back to the stale remote ACP transport.
+            if self._aborted or not validity.is_valid:
+                return {"cancelled": True}
         if response.cancelled:
+            self._input_bridge_by_transport.setdefault(resolved.transport_id, []).append(
+                AcpInputBridgeRecord(
+                    transport_id=resolved.transport_id,
+                    request_id=correlation.request_id,
+                    questions=questions,
+                    answers=(),
+                    cancelled=True,
+                    answered=False,
+                )
+            )
             return {"cancelled": True}
         answers = parse_ask_user_answers(response.answers or (), question_count=len(questions))
         payload: dict[str, Any] = {
@@ -1153,7 +1357,27 @@ class AcpPermissionBroker:
             "cancelled": False,
         }
         if isinstance(validate_request_input_response(payload, questions=questions), AskUserCancelled):
+            self._input_bridge_by_transport.setdefault(resolved.transport_id, []).append(
+                AcpInputBridgeRecord(
+                    transport_id=resolved.transport_id,
+                    request_id=correlation.request_id,
+                    questions=questions,
+                    answers=(),
+                    cancelled=True,
+                    answered=False,
+                )
+            )
             return {"cancelled": True}
+        self._input_bridge_by_transport.setdefault(resolved.transport_id, []).append(
+            AcpInputBridgeRecord(
+                transport_id=resolved.transport_id,
+                request_id=correlation.request_id,
+                questions=questions,
+                answers=answers,
+                cancelled=False,
+                answered=any(a.answered for a in answers),
+            )
+        )
         return payload
 
     async def _publish_initial_dialog_cleanup(self, event: ApprovalCancelled | AskUserTimedOut) -> None:
@@ -1162,21 +1386,29 @@ class AcpPermissionBroker:
         with contextlib.suppress(asyncio.CancelledError):
             await drain_acp_task(task)
 
-    async def cancel_pending_waits(self) -> None:
+    async def cancel_pending_waits(self, *, binding: AcpTransportBinding | None = None) -> None:
         permission_waits = list(self._permission_waits.items())
         ask_waits = list(self._ask_waits.items())
         for request_id, future in permission_waits:
-            if self._permission_waits.pop(request_id, None) is None:
+            if binding is not None and self._permission_wait_bindings.get(request_id) is not binding:
+                continue
+            if self._pop_permission_wait(request_id) is None:
                 continue
             if not future.done():
                 future.cancel()
             await self._bus.publish(ApprovalCancelled(request_id=request_id, session_id=self._session_id))
         for request_id, future in ask_waits:
-            if self._ask_waits.pop(request_id, None) is None:
+            if binding is not None and self._ask_wait_bindings.get(request_id) is not binding:
+                continue
+            if self._pop_ask_wait(request_id) is None:
                 continue
             if not future.done():
                 future.cancel()
             await self._bus.publish(AskUserTimedOut(request_id=request_id, session_id=self._session_id))
+        if binding is not None:
+            self._input_bridge_by_transport.pop(binding.transport_id, None)
+        else:
+            self._input_bridge_by_transport.clear()
 
     async def close(self) -> None:
         await self.cancel_pending_waits()
@@ -1192,6 +1424,21 @@ def _select_option(
             if option.kind == kind:
                 return option
     return None
+
+
+def _remote_tool_identity(tool_call: ToolCallUpdate) -> RemoteToolIdentity:
+    """Build remote-reported standard vs ``_meta.chrys`` tool kind without silent downgrade."""
+    metadata = tool_call.field_meta or {}
+    chrys_meta = metadata.get("chrys")
+    raw_remote_kind: str | None = None
+    if isinstance(chrys_meta, Mapping):
+        candidate = chrys_meta.get("tool_kind", chrys_meta.get("toolKind"))
+        if isinstance(candidate, str):
+            raw_remote_kind = preview_text(candidate, limit=_MAX_FIELD_CHARS)
+    return build_remote_tool_identity(
+        standard_kind=tool_call.kind if isinstance(tool_call.kind, str) else None,
+        extension_tool_kind=raw_remote_kind,
+    )
 
 
 def _permission_judge_fields(tool_call: ToolCallUpdate) -> tuple[str, str, dict[str, Any]]:

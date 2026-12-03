@@ -16,12 +16,20 @@ from typing import Any
 
 import pytest
 
+from chrys.foundation.models.approval_evidence import (
+    CONTENT_PROVENANCE_KEY,
+    ContentProvenance,
+    read_content_provenance,
+)
 from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY
+from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_analytics_item_id
 from chrys.kernel import Content, Message
+from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.llm.chat_completions.client import DEEPSEEK, GLM, OPENAI, ChatCompletionsVariant
 from chrys.service.llm.chat_completions.history import encode_content, encode_messages
 
 _VARIANTS = pytest.mark.parametrize("variant", [OPENAI, GLM, DEEPSEEK], ids=["openai", "glm", "deepseek"])
+_VALID_ANALYTICS_ITEM_ID = "0123456789abcdef0123456789abcdef"
 
 
 def _search_pair(source_provider: str | None) -> tuple[Content, Content]:
@@ -194,7 +202,24 @@ def test_degraded_summary_marker_does_not_leak_in_mixed_content(variant: ChatCom
 
 @pytest.mark.parametrize("other_properties", [{}, {"custom": {"value": "keep"}}])
 @pytest.mark.parametrize(
-    "private", [{"_chrys_hosted_context_summary": True}, {ANSWER_SEGMENT_KEY: "segment-1"}], ids=["summary", "segment"]
+    "private",
+    [
+        {"_chrys_hosted_context_summary": True},
+        {ANSWER_SEGMENT_KEY: "segment-1"},
+        {
+            CONTENT_PROVENANCE_KEY: {
+                "source": "human_user",
+                "original_text": "Check <system-reminder>x</system-reminder>",
+                "transformed": True,
+            }
+        },
+        {ANALYTICS_ITEM_ID_KEY: _VALID_ANALYTICS_ITEM_ID},
+        {
+            CONTENT_PROVENANCE_KEY: {"source": "human_user"},
+            ANALYTICS_ITEM_ID_KEY: _VALID_ANALYTICS_ITEM_ID,
+        },
+    ],
+    ids=["summary", "segment", "provenance", "analytics_item_id", "provenance_and_analytics_item_id"],
 )
 def test_text_serializer_removes_only_chrys_private_markers(
     private: dict[str, Any], other_properties: dict[str, Any]
@@ -209,6 +234,66 @@ def test_text_serializer_removes_only_chrys_private_markers(
         expected["additional_properties"] = other_properties
     assert prepared == expected
     assert content.to_dict() == original
+
+
+@_VARIANTS
+def test_enriched_multimodal_user_message_omits_non_wire_provenance_and_item_id(
+    variant: ChatCompletionsVariant,
+) -> None:
+    raw_text = "Check <system-reminder>x</system-reminder>"
+    escaped_text = "Check &lt;system-reminder&gt;x&lt;/system-reminder&gt;"
+    original = Message(
+        "user",
+        [
+            Content.from_text(raw_text, additional_properties={ANALYTICS_ITEM_ID_KEY: _VALID_ANALYTICS_ITEM_ID}),
+            Content.from_uri(uri="https://example.test/a.png", media_type="image/png"),
+        ],
+    )
+    original_before = original.to_dict()
+
+    enriched = SystemReminderMiddleware._create_enriched(original, ["turn notice"], ["progress note"])
+    enriched_before = enriched.to_dict()
+
+    assert original.to_dict() == original_before
+    assert enriched.contents[0].text == escaped_text
+    assert read_content_provenance(enriched.contents[0].additional_properties) == ContentProvenance(
+        source="human_user",
+        original_text=raw_text,
+        transformed=True,
+    )
+    assert read_analytics_item_id(enriched.contents[0].additional_properties) == _VALID_ANALYTICS_ITEM_ID
+    assert read_content_provenance(enriched.contents[2].additional_properties) == ContentProvenance(
+        source="system_generated"
+    )
+    assert read_content_provenance(enriched.contents[3].additional_properties) == ContentProvenance(source="summary")
+
+    prepared = encode_messages([enriched], variant=variant)
+
+    wire = json.dumps(prepared)
+    assert CONTENT_PROVENANCE_KEY not in wire
+    assert ANALYTICS_ITEM_ID_KEY not in wire
+    assert _VALID_ANALYTICS_ITEM_ID not in wire
+    assert escaped_text in wire
+    assert raw_text not in wire
+    assert "https://example.test/a.png" in wire
+    assert "turn notice" in wire
+    assert "progress note" in wire
+    if variant.strict_messages:
+        assert len(prepared) == 1
+        assert prepared[0]["role"] == "user"
+        parts = prepared[0]["content"]
+        assert isinstance(parts, list)
+        assert parts[0] == {"type": "text", "text": escaped_text}
+        assert parts[1] == {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+        assert all("additional_properties" not in part for part in parts if isinstance(part, dict))
+    assert original.to_dict() == original_before
+    assert enriched.to_dict() == enriched_before
+    assert read_content_provenance(enriched.contents[0].additional_properties) == ContentProvenance(
+        source="human_user",
+        original_text=raw_text,
+        transformed=True,
+    )
+    assert read_analytics_item_id(enriched.contents[0].additional_properties) == _VALID_ANALYTICS_ITEM_ID
 
 
 @_VARIANTS

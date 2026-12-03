@@ -9,8 +9,10 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
+from chrys.foundation.models.approval_evidence import ApprovalEvidence
 from chrys.foundation.text.model_json import model_json, model_path
 from chrys.kernel import ChatResponse, Message
 
@@ -25,6 +27,23 @@ class ApprovalJudgeInput:
     user_message: str
     user_messages: list[str]
     workspace_roots: list[str]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ApprovalReviewRequest:
+    """Typed internal review request pairing action fields with immutable runtime evidence."""
+
+    judge_input: ApprovalJudgeInput
+    evidence: ApprovalEvidence
+    request_id: str = ""
+    log_dir: Path | None = None
+
+
+@runtime_checkable
+class EvidenceApprovalJudge(Protocol):
+    """Typed internal consumer contract for judges that accept immutable runtime evidence."""
+
+    async def evaluate_request(self, request: ApprovalReviewRequest) -> JudgeVerdict: ...
 
 
 @dataclass
