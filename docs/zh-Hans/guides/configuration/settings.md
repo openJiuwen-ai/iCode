@@ -121,7 +121,7 @@ iCode 设置控制界面外观、默认智能体、会话、工具、通知和�
 | --- | --- | --- |
 | 加载工作目录设置 | 读取当前工作目录的 `.chrys/settings.yaml`，应用其中允许覆盖的设置，例如请求重试、自动生成会话标题和工作目录通知。可配置的键及覆盖限制见[工作目录级设置](../../reference/settings.md#工作目录级设置)。 | 关闭窗口后 |
 | 加载工作目录钩子 | 决定是否加载当前工作目录 `.chrys/hooks` 中的 Hooks，不影响用户级 Hooks。创建和验证钩子请参阅[配置和编写 Hooks](../extensions/hooks.md)，完整配置字段见 [Hooks 配置参考](../../reference/hooks.md)。 | 关闭窗口后 |
-| 加载工作目录 Skills | 决定是否加载当前工作目录 `.agents/skills` 中的 Skills，不影响你自己的 Skill 目录。详见[安装和使用 Skills](../extensions/skills.md)。 | 关闭窗口后 |
+| 加载工作目录 Skills | 决定是否加载会话工作目录 `.agents/skills`，以及会话工作区中每个参考文件夹的 `.agents/skills` 中的 Skills，不影响你自己的 Skill 目录；智能体自身的“从工作文件夹加载 Skills”选项也需保持开启。详见[安装和使用 Skills](../extensions/skills.md)。 | 关闭窗口后 |
 
 #### 凭据
 

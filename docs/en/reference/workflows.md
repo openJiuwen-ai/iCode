@@ -300,9 +300,11 @@ Regular iCode agent nodes support profile settings as follows (✓ supported, �
 | --- | :---: | --- |
 | `instructions` | ✓ | Uses the profile's instructions, with the `instructions_suffix` argument to `agent()` appended |
 | `model` | ✓ | Participates in model selection |
-| `tools.builtins` | ✓ | Loads built-in tools; CLI runs do not provide the user-question tool |
+| `tools.builtins` | ✓ | Loads built-in tools; CLI runs do not provide the user-question tool, and `todo_write` reports that todo tracking is unavailable because only the main Chat agent keeps a todo list |
 | `tools.shell_filter` | ✓ | Applies Shell command filtering configuration |
 | `tools.mcp` | ✓ | Loads MCP tools and applies allowed-tool scope, progressive disclosure, and result limits |
+| `extensions` | ✓ | Loads the profile's extensions, so their tools, context and tool hooks apply to the node as in Chat mode |
+| `tools.web_search`, `tools.web_fetch` | ✓ | Applies the profile's web search and fetch settings, as Chat mode does |
 | `approval` | ✓ | Uses the same [tool approval rules](../guides/configuration/approval.md) as Chat mode |
 | `compaction` | ✓ | Applies context compaction configuration |
 | `sub_agents` | ✓ | Registers sub-agent tools. A failed sub-agent ends at once and returns its error to the node's model, without offering “Retry” or “Abort” |
@@ -935,7 +937,7 @@ Without `--json`, text mode writes final outputs to stdout in declaration order,
 
 #### JSON output
 
-JSON mode suppresses node states, `ctx.emit()` progress, and loop iteration messages on stderr. Warnings and errors still go to stderr. Once a run result is available, it is written to stdout as a single-line JSON object. The table lists all top-level fields; the structures of `diagnostics` and `outputs` follow below.
+JSON mode suppresses node states, `ctx.emit()` progress, and loop iteration messages on stderr. Warnings iCode already has when the command starts, and errors, are written there as JSON objects; a warning raised while the run executes, such as an MCP server that could not connect or a failed compaction, is not written in JSON mode. Once a run result is available, it is written to stdout as a single-line JSON object. The table lists all top-level fields; the structures of `diagnostics` and `outputs` follow below.
 
 | Field | Type and meaning |
 | --- | --- |

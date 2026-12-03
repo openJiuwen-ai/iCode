@@ -5,22 +5,32 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
+import weakref
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
+from textual import events
+from textual.geometry import Offset
 from textual.message import Message
+from textual.message_pump import MessagePump
+from textual.widget import Widget
 from textual.widgets import Button, DataTable, Input, Static
 
+from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
 from chrys.app.tui.screens.sessions import screen as sessions_screen
 from chrys.app.tui.screens.sessions.screen import SessionsScreen, _SessionTable
 from chrys.app.tui.widgets import Checkbox, HatchedEmptyState, PageNavigator
 from chrys.foundation.models.session_surface import SessionSurface
-from chrys.service.state.session_listing import SESSION_PAGE_SIZE
+from chrys.foundation.util.session_ids import session_short_id
+from chrys.service.state.session_listing import SESSION_PAGE_SIZE, SessionListing
 from chrys.service.state.store import SessionMeta, WorkflowSessionMeta
 from chrys.service.workflows.history import WorkflowRunMeta
 from chrys.service.workflows.outcomes import RunStatus
+from tests.support.pilot_barrier import screen_is_settled
 from tests.support.sessions_browser import (
     FakeSessionStore,
     GatedPageStore,
@@ -80,6 +90,37 @@ async def _wait_for_page(screen: SessionsScreen, pilot, page: int) -> None:
 
 def _search_box(screen: SessionsScreen) -> Input:
     return screen.query_one("#search", Input)
+
+
+async def _point(pilot, widget: Widget, x: int, y: int) -> Offset:
+    """The cell at *x*, *y* of *widget* once all is drawn: a widget just shown has no place yet when its load ends."""
+    await _wait_until_drawn(pilot)
+    return widget.region.offset + Offset(x, y)
+
+
+async def _wait_until_drawn(pilot) -> None:
+    app = pilot.app
+    await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot, description="the screen is drawn")
+
+
+async def _mouse(pilot, event: type[events.MouseEvent], at: Offset) -> None:
+    """Press or release the mouse as a terminal sends it: the pilot's own go past where the app makes a click of them."""
+    await _wait_until_drawn(pilot)
+    pilot.app.post_message(
+        event(
+            widget=None,
+            x=at.x,
+            y=at.y,
+            delta_x=0,
+            delta_y=0,
+            button=1,
+            shift=False,
+            meta=False,
+            ctrl=False,
+            screen_x=at.x,
+            screen_y=at.y,
+        )
+    )
 
 
 async def _search(screen: SessionsScreen, pilot, query: str) -> None:
@@ -229,12 +270,14 @@ async def test_filters_that_match_nothing_keep_the_controls_that_undo_them() -> 
         assert screen.query_one("#sessions").display
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 @pytest.mark.asyncio
-async def test_without_saved_sessions_only_the_note_shows() -> None:
+async def test_without_saved_sessions_only_the_note_shows_and_escape_closes() -> None:
     screen = SessionsScreen(FakeSessionStore(0))
+    results: list[object] = []
 
     async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
-        await pilot.app.push_screen(screen)
+        await pilot.app.push_screen(screen, results.append)
         await wait_for_load_idle(screen, pilot)
 
         assert _note(screen) == "No saved sessions."
@@ -242,6 +285,9 @@ async def test_without_saved_sessions_only_the_note_shows() -> None:
         assert not screen.query_one("#footer").display
         assert screen.query_one("#container").has_class("-empty")
         assert _subtitle(screen) == ""
+
+        await pilot.press("escape")
+        await wait_for(lambda: results == [None], pilot=pilot, description="the browser closes")
 
 
 @pytest.mark.asyncio
@@ -500,10 +546,12 @@ async def test_a_delete_while_a_search_loads_reloads_the_search_asked_for() -> N
         assert _pager(screen) == (True, "Page 1 of 2", False)
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("key", ["enter", "down"])
 @pytest.mark.parametrize("keeps_typing", [False, True], ids=["waits", "keeps-typing"])
 @pytest.mark.asyncio
 async def test_enter_before_its_results_show_hands_them_focus_unless_typing_goes_on(
-    monkeypatch: pytest.MonkeyPatch, keeps_typing: bool
+    monkeypatch: pytest.MonkeyPatch, keeps_typing: bool, key: str
 ) -> None:
     # Typing never settles here, so only Enter runs a search.
     monkeypatch.setattr(sessions_screen, "_SEARCH_DEBOUNCE_SECONDS", 60)
@@ -520,7 +568,7 @@ async def test_enter_before_its_results_show_hands_them_focus_unless_typing_goes
         assert pilot.app.focused is search
 
         search.value = "needle"
-        await pilot.press("enter")
+        await pilot.press(key)
         await wait_for_blocked_loads(store, pilot, 1)
         # No table shows to take focus yet.
         assert pilot.app.focused is search
@@ -533,7 +581,11 @@ async def test_enter_before_its_results_show_hands_them_focus_unless_typing_goes
         assert pilot.app.focused is screen.query_one("#search" if keeps_typing else "#sessions")
 
 
-@pytest.mark.parametrize("move", ["surface", "pager", "retyped"])
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize(
+    "move",
+    ["surface", "pager", "retyped", "undone", "spaced", "left-and-back", "other-window", "covered", "being-covered"],
+)
 @pytest.mark.asyncio
 async def test_enter_hands_focus_only_to_the_results_it_asked_for(monkeypatch: pytest.MonkeyPatch, move: str) -> None:
     if move != "retyped":
@@ -561,6 +613,33 @@ async def test_enter_hands_focus_only_to_the_results_it_asked_for(monkeypatch: p
             # Turns nothing: the pager shows the listing, not the search on its way.
             await _click_pager(pilot, screen, "next-page")
             assert screen._loading_request == (1, "needle")
+        elif move == "undone":
+            await pilot.press("x", "backspace")
+        elif move == "spaced":
+            # The results show before the browser has heard of the space typed for the next word.
+            _hold_messages(monkeypatch, search, Input.Changed)
+            await pilot.press("space")
+            assert search.value == "needle "
+        elif move == "left-and-back":
+            await pilot.press("shift+tab", "tab")
+        elif move == "other-window":
+            # The app keeps focus in the box then, in a terminal: nothing in the browser is left.
+            monkeypatch.setattr(pilot.app, "_watch_app_focus", lambda _focus: None)
+            for event, has_focus in ((events.AppBlur(), False), (events.AppFocus(), True)):
+                pilot.app.post_message(event)
+                await wait_for(
+                    lambda has_focus=has_focus: pilot.app.app_focus is has_focus,
+                    pilot=pilot,
+                    description="the app's focus changes",
+                )
+                assert pilot.app.focused is search
+        elif move == "covered":
+            await pilot.app.push_screen(ConfirmDialog(title="Quit", message="Quit?"))
+            await pilot.app.pop_screen()
+        elif move == "being-covered":
+            # The results show before the browser has learned that a dialog is over it.
+            _hold_messages(monkeypatch, screen, events.ScreenSuspend)
+            await pilot.app.push_screen(ConfirmDialog(title="Quit", message="Quit?"))
         else:
             # The search in between has matches, so it waits for the first read rather than showing first.
             for query in ("needle 1", "needle"):
@@ -574,14 +653,66 @@ async def test_enter_hands_focus_only_to_the_results_it_asked_for(monkeypatch: p
             await click_when_settled(pilot, search)
             await wait_for(lambda: search.has_focus, pilot=pilot, description="the search box has focus again")
         store.release_all()
-        if move != "pager":
+        if move in ("surface", "retyped"):
             await wait_for_blocked_loads(store, pilot, 2)
             store.release_all()
         await _wait_for_results(screen, pilot, "needle")
         await pilot.pause()
 
         assert screen.query_one("#sessions").display
-        assert pilot.app.focused is search
+        assert screen.focused is search
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("move", ["tab", "other-window", "covered"])
+@pytest.mark.parametrize("results", ["shown", "on-their-way"])
+@pytest.mark.asyncio
+async def test_enter_handled_once_the_user_went_on_takes_no_focus(
+    monkeypatch: pytest.MonkeyPatch, results: str, move: str
+) -> None:
+    monkeypatch.setattr(sessions_screen, "_SEARCH_DEBOUNCE_SECONDS", 60)
+    store = GatedPageStore(3)
+    store.sessions[1].title = "needle"
+    screen = SessionsScreen(store)
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_load_idle(screen, pilot)
+        search = _search_box(screen)
+        if results == "on-their-way":
+            search.value = "needle"
+        post = search.post_message
+        held = _hold_messages(monkeypatch, search, Input.Submitted)
+        await pilot.press("enter")
+        assert len(held) == 1
+        if move == "tab":
+            await pilot.press("shift+tab")
+        elif move == "other-window":
+            monkeypatch.setattr(pilot.app, "_watch_app_focus", lambda _focus: None)
+            pilot.app.post_message(events.AppBlur())
+            await wait_for(lambda: not pilot.app.app_focus, pilot=pilot, description="the app loses focus")
+        else:
+            await pilot.app.push_screen(ConfirmDialog(title="Quit", message="Quit?"))
+        focused = screen.focused
+        assert (focused is search) == (move != "tab")
+
+        post(held[0])
+        if results == "on-their-way":
+            # The text is searched all the same, and the user is back in the box when its results show.
+            await wait_for_blocked_loads(store, pilot, 1)
+            if move == "tab":
+                screen.set_focus(search)
+            elif move == "other-window":
+                pilot.app.post_message(events.AppFocus())
+                await wait_for(lambda: pilot.app.app_focus, pilot=pilot, description="the app has focus again")
+            else:
+                await pilot.app.pop_screen()
+            focused = search
+            store.release_all()
+            await _wait_for_results(screen, pilot, "needle")
+        await pilot.pause()
+        assert screen.query_one("#sessions").display
+        assert screen.focused is focused
 
 
 @pytest.mark.asyncio
@@ -632,18 +763,18 @@ async def test_the_pager_of_a_selection_being_replaced_turns_nothing() -> None:
         assert _pager(screen) == (True, "Page 1 of 5", False)
 
 
-def _hold_page_turns(monkeypatch: pytest.MonkeyPatch, navigator: PageNavigator) -> list[Message]:
-    """Keep the page turns *navigator* asks for from reaching its owner, for as long as *monkeypatch* lasts."""
-    post = navigator.post_message
+def _hold_messages(monkeypatch: pytest.MonkeyPatch, node: MessagePump, kind: type[Message]) -> list[Message]:
+    """Keep the messages of *kind* posted to *node* from being handled, for as long as *monkeypatch* lasts."""
+    post = node.post_message
     held: list[Message] = []
 
-    def hold_page_turns(message: Message) -> bool:
-        if isinstance(message, PageNavigator.Changed):
+    def hold(message: Message) -> bool:
+        if isinstance(message, kind):
             held.append(message)
             return True
         return post(message)
 
-    monkeypatch.setattr(navigator, "post_message", hold_page_turns)
+    monkeypatch.setattr(node, "post_message", hold)
     return held
 
 
@@ -668,7 +799,7 @@ async def test_a_page_turn_that_arrives_after_its_search_was_replaced_turns_noth
 
         # Next is pressed on the results; its page turn reaches the screen once the listing is back.
         with monkeypatch.context() as patch:
-            held = _hold_page_turns(patch, navigator)
+            held = _hold_messages(patch, navigator, PageNavigator.Changed)
             await _click_pager(pilot, screen, "next-page")
             await wait_for(lambda: held, pilot=pilot, description="Next asks for a page")
         await _search(screen, pilot, "")
@@ -701,7 +832,7 @@ async def test_a_page_turn_that_arrives_after_an_enter_leaves_it_the_focus(monke
 
         # Next is pressed on the results; its page turn reaches the screen only after the user searched again.
         with monkeypatch.context() as patch:
-            held = _hold_page_turns(patch, navigator)
+            held = _hold_messages(patch, navigator, PageNavigator.Changed)
             await _click_pager(pilot, screen, "next-page")
             await wait_for(lambda: held, pilot=pilot, description="Next asks for a page")
         search = _search_box(screen)
@@ -876,33 +1007,467 @@ async def test_a_page_the_search_empties_takes_focus_off_the_hidden_table() -> N
         assert pilot.app.focused is screen.query_one("#search")
 
 
-@pytest.mark.parametrize("key", ["enter", "escape"])
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("key", ["enter", "up", "down", "pageup", "pagedown"])
 @pytest.mark.asyncio
-async def test_the_search_box_keeps_focus_while_no_table_shows(key: str) -> None:
-    store = FakeSessionStore(3, surfaces=[CLI] * 3)
+async def test_keys_to_the_rows_only_move_focus_and_only_while_the_table_shows(key: str) -> None:
+    store = FakeSessionStore(40, surfaces=[CLI] * 40)
+    screen = SessionsScreen(store)
+    results: list[object] = []
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen, results.append)
+        await wait_for_load_idle(screen, pilot)
+        assert _note(screen) == "No sessions match the selected filters."
+        search = _search_box(screen)
+        assert pilot.app.focused is search
+
+        await pilot.press(key)
+        table = screen.query_one("#sessions", _SessionTable)
+        assert not table.display
+        assert pilot.app.focused is search
+
+        # With the table shown, the keys hand it focus, whether a search filters it or not.
+        await click_when_settled(pilot, "#surface-cli")
+        await wait_for(lambda: len(screen._session_ids) == 40, pilot=pilot, description="CLI sessions are listed")
+        for query in ("", "session"):
+            screen.set_focus(search)
+            await _search(screen, pilot, query)
+            table.move_cursor(row=30)
+            await pilot.press(key)
+            assert pilot.app.focused is table
+            assert table.cursor_row == 30
+        assert results == []
+        if key == "enter":
+            # At once: a letter typed right after must not land in the box.
+            screen.set_focus(search)
+            screen._on_search_submitted()
+            assert pilot.app.focused is table
+
+        # There, they act as they do in any table.
+        selected = screen._get_selected_session_id()
+        await pilot.press(key)
+        if key == "enter":
+            await wait_for(lambda: results == [selected], pilot=pilot, description="the selected session is resumed")
+        else:
+            moved = table.cursor_row - 30
+            assert moved < 0 if key in ("up", "pageup") else moved > 0
+            assert (abs(moved) == 1) == (key in ("up", "down"))
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.asyncio
+async def test_delete_in_the_search_box_never_deletes_a_session() -> None:
+    store = FakeSessionStore(3)
     screen = SessionsScreen(store)
 
     async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
         await pilot.app.push_screen(screen)
         await wait_for_load_idle(screen, pilot)
-        assert _note(screen) == "No sessions match the selected filters."
-        search = screen.query_one("#search", Input)
-        search.focus()
-        await wait_for(lambda: search.has_focus, pilot=pilot, description="the search box has focus")
+        search = _search_box(screen)
 
-        await pilot.press(key)
-        assert not screen.query_one("#sessions").display
+        await pilot.press("delete")
+        assert pilot.app.screen is screen
         assert pilot.app.focused is search
 
-        # With the table shown, both keys hand it focus.
-        await click_when_settled(pilot, "#surface-cli")
-        await wait_for(lambda: len(screen._session_ids) == 3, pilot=pilot, description="CLI sessions are listed")
-        search.focus()
-        await wait_for(lambda: search.has_focus, pilot=pilot, description="the search box has focus again")
-        await pilot.press(key)
-        await wait_for(
-            lambda: pilot.app.focused is screen.query_one("#sessions"), pilot=pilot, description="the table has focus"
+        # Emptying the box leaves the next Delete nothing to act on either.
+        await pilot.press("a", "home", "delete", "delete")
+        assert search.value == ""
+        assert pilot.app.screen is screen
+        assert pilot.app.focused is search
+        assert [meta.session_id for meta in store.sessions] == ["session-0", "session-1", "session-2"]
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("pressed", ["row", "resume", "delete"])
+@pytest.mark.asyncio
+async def test_a_press_does_not_act_on_a_session_that_replaced_the_one_pressed(pressed: str) -> None:
+    store = GatedPageStore(5)
+    store.sessions[3].title = "needle"
+    screen = SessionsScreen(store)
+    results: list[object] = []
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen, results.append)
+        await wait_for_load_idle(screen, pilot)
+        _search_box(screen).value = "needle"
+        await wait_for_blocked_loads(store, pilot, 1)
+        assert screen._get_selected_session_id() == "session-0"
+
+        # The first row, highlighted: a click there resumes it.
+        target = screen.query_one("#sessions" if pressed == "row" else f"#{pressed}")
+        at = await _point(pilot, target, 4, 1)
+        if isinstance(target, Button):
+            # While it shows a press, a button takes no other.
+            target.active_effect_duration = 60
+
+        await _mouse(pilot, events.MouseDown, at)
+        await pilot.pause()
+        store.release_all()
+        await _wait_for_results(screen, pilot, "needle")
+        assert screen._get_selected_session_id() == "session-3"
+        await _mouse(pilot, events.MouseUp, at)
+        await pilot.pause()
+        assert results == []
+        assert pilot.app.screen is screen
+
+        # Tried again at once: the press that did nothing is not in the way.
+        await _mouse(pilot, events.MouseDown, at)
+        await _mouse(pilot, events.MouseUp, at)
+        if pressed == "delete":
+            await _wait_until_asked_to_delete(pilot, "session-3")
+        else:
+            await wait_for(lambda: results == ["session-3"], pilot=pilot, description="the session shown is resumed")
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("how", ["mouse", "enter"])
+@pytest.mark.parametrize("pressed", ["row", "resume", "delete"])
+@pytest.mark.asyncio
+async def test_a_press_does_not_act_on_a_session_selected_before_it_is_handled(
+    pressed: str, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between a widget posting its press and the screen handling it, new rows may show and it may be pressed again."""
+    screen = SessionsScreen(GatedPageStore(5))
+    results: list[object] = []
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen, results.append)
+        await wait_for_load_idle(screen, pilot)
+        table = screen.query_one("#sessions", _SessionTable)
+        target = table if pressed == "row" else screen.query_one(f"#{pressed}", Button)
+        if isinstance(target, Button):
+            # It shows the first press until the test ends that.
+            target.active_effect_duration = 60
+        message = DataTable.RowSelected if pressed == "row" else Button.Pressed
+        post = target.post_message
+
+        async def press(*, release: bool = True) -> None:
+            if how == "enter":
+                target.focus()
+                await pilot.press("enter")
+            else:
+                at = await _point(pilot, target, 4, 1)
+                await _mouse(pilot, events.MouseDown, at)
+                if release:
+                    await _mouse(pilot, events.MouseUp, at)
+
+        held = _hold_messages(monkeypatch, target, message)
+        await press()
+        await wait_for(lambda: len(held) == 1, pilot=pilot, description="the press is made")
+        monkeypatch.setattr(target, "post_message", post)
+        table.move_cursor(row=2)
+        if pressed != "row":
+            # Pressed again: not let go yet, or while it still shows the first press and takes no other.
+            await press(release=False)
+            assert target.has_class("-active")
+        post(held[0])
+        await pilot.pause()
+
+        if pressed == "row":
+            await wait_for(lambda: results == ["session-0"], pilot=pilot, description="the one pressed is resumed")
+            return
+        assert results == []
+        assert pilot.app.screen is screen
+        assert screen._get_selected_session_id() == "session-2"
+
+        # Pressed again, on the session selected by now.
+        target.remove_class("-active")
+        await press()
+        if pressed == "resume":
+            await wait_for(lambda: results == ["session-2"], pilot=pilot, description="the session shown is resumed")
+        else:
+            await _wait_until_asked_to_delete(pilot, "session-2")
+
+
+async def _wait_until_asked_to_delete(pilot, session_id: str) -> None:
+    def asked() -> bool:
+        dialog = pilot.app.screen
+        return (
+            isinstance(dialog, ConfirmDialog)
+            and dialog.is_mounted
+            and session_short_id(session_id) in str(dialog.query_one("#confirm-message", Static).content)
         )
+
+    await wait_for(asked, pilot=pilot, description=f"it asks to delete {session_id}")
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("start", ["scrolled", "header"])
+@pytest.mark.asyncio
+async def test_a_press_elsewhere_does_not_act_on_the_new_rows_under_its_release(start: str) -> None:
+    """The first row stays the first: it is the press that was not on it."""
+    store = GatedPageStore(60)
+    # The first row, and the one pressed once scrolled, which moves up.
+    for index in (0, 10):
+        store.sessions[index].title = "needle"
+    screen = SessionsScreen(store)
+    results: list[object] = []
+
+    async with SessionsHostApp().run_test(size=(80, 24)) as pilot:
+        await pilot.app.push_screen(screen, results.append)
+        await wait_for_load_idle(screen, pilot)
+        table = screen.query_one("#sessions", _SessionTable)
+        first_row = await _point(pilot, table, 4, 1)
+        _search_box(screen).value = "needle"
+        await wait_for_blocked_loads(store, pilot, 1)
+        if start == "scrolled":
+            # Not before: the first load scrolls to its cursor once it is drawn.
+            table.scroll_to(y=10, animate=False, force=True)
+            await wait_for(lambda: table.scroll_y == 10, pilot=pilot, description="the table scrolls")
+
+        await _mouse(pilot, events.MouseDown, first_row if start == "scrolled" else first_row - Offset(0, 1))
+        await pilot.pause()
+        assert table.scroll_y == (10 if start == "scrolled" else 0)
+        store.release_all()
+        await _wait_for_results(screen, pilot, "needle")
+        assert (table.scroll_y, screen._get_selected_session_id()) == (0, "session-0")
+        await _mouse(pilot, events.MouseUp, first_row)
+        await pilot.pause()
+        assert results == []
+        assert pilot.app.screen is screen
+
+        await _mouse(pilot, events.MouseDown, first_row)
+        await _mouse(pilot, events.MouseUp, first_row)
+        await wait_for(lambda: results == ["session-0"], pilot=pilot, description="the session shown is resumed")
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("start", ["row", "header", "blank"])
+@pytest.mark.asyncio
+async def test_a_press_released_on_another_row_selects_that_row(start: str) -> None:
+    """With no new rows in between, where the press was does not matter."""
+    screen = SessionsScreen(GatedPageStore(5))
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_load_idle(screen, pilot)
+        table = screen.query_one("#sessions")
+        header = await _point(pilot, table, 4, 0)
+        press = {"row": 2, "header": 0, "blank": table.region.height - 1}
+        await _mouse(pilot, events.MouseDown, header + Offset(0, press[start]))
+        await _mouse(pilot, events.MouseUp, header + Offset(0, 3))
+        await wait_for(
+            lambda: screen._get_selected_session_id() == "session-2", pilot=pilot, description="the row is selected"
+        )
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("pressed", ["row", "header", "row-to-header", "resume", "surface-cli", "cancel", "dialog"])
+@pytest.mark.asyncio
+async def test_a_press_the_new_rows_do_not_concern_keeps_its_click(pressed: str) -> None:
+    store = GatedPageStore(5)
+    # The first row, the one selected, stays itself for what acts on it, and gives way to another for the rest.
+    store.sessions[0 if pressed in ("row", "resume") else 3].title = "needle"
+    screen = SessionsScreen(store)
+    results: list[object] = []
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen, results.append)
+        await wait_for_load_idle(screen, pilot)
+        sort_column = screen._sort_column
+        _search_box(screen).value = "needle"
+        await wait_for_blocked_loads(store, pilot, 1)
+        if pressed == "dialog":
+            screen.query_one("#sessions").focus()
+            await pilot.press("down", "delete")
+            await wait_for(
+                lambda: isinstance(pilot.app.screen, ConfirmDialog) and pilot.app.screen.is_mounted,
+                pilot=pilot,
+                description="it asks first",
+            )
+            await pilot.pause()
+            at = await _point(pilot, pilot.app.screen.query_one("#confirm-no"), 2, 1)
+        elif pressed in ("row", "header", "row-to-header"):
+            at = await _point(pilot, screen.query_one("#sessions"), 4, 0 if pressed == "header" else 1)
+        else:
+            at = await _point(pilot, screen.query_one(f"#{pressed}"), 2, 0 if pressed == "surface-cli" else 1)
+
+        await _mouse(pilot, events.MouseDown, at)
+        await pilot.pause()
+        store.release_all()
+        await _wait_for_results(screen, pilot, "needle")
+        await _mouse(pilot, events.MouseUp, at - Offset(0, 1) if pressed == "row-to-header" else at)
+
+        done = {
+            "row": lambda: results == ["session-0"],
+            "header": lambda: screen._sort_column != sort_column,
+            "row-to-header": lambda: screen._sort_column != sort_column,
+            "resume": lambda: results == ["session-0"],
+            "surface-cli": lambda: screen.query_one("#surface-cli", Checkbox).value,
+            "cancel": lambda: results == [None],
+            "dialog": lambda: pilot.app.screen is screen,
+        }
+        await wait_for(done[pressed], pilot=pilot, description=f"the click on {pressed} acts")
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.asyncio
+async def test_a_closed_browser_is_let_go() -> None:
+    """Without the terminal losing focus first."""
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+
+        async def open_and_close() -> weakref.ref[SessionsScreen]:
+            screen = SessionsScreen(FakeSessionStore(3))
+            closed = weakref.ref(screen)
+            await pilot.app.push_screen(screen)
+            await wait_for_load_idle(screen, pilot)
+            await pilot.press("escape")
+            await wait_for(lambda: not screen.is_running, pilot=pilot, description="the browser closes")
+            return closed
+
+        closed = await open_and_close()
+
+        def released() -> bool:
+            gc.collect()
+            return closed() is None
+
+        await wait_for(released, pilot=pilot, description="the closed browser is released")
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize("key", ["a", "tab"])
+@pytest.mark.asyncio
+async def test_controls_hidden_while_the_app_is_out_of_focus_do_not_take_focus_back(key: str) -> None:
+    store = GatedPageStore(0, free_loads=0)
+    screen = SessionsScreen(store)
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_blocked_loads(store, pilot, 1)
+        await pilot.press(key)
+        pilot.app.post_message(events.AppBlur())
+        await wait_for(lambda: pilot.app.focused is None, pilot=pilot, description="the app loses focus")
+        store.release_all()
+        await wait_for_load_idle(screen, pilot)
+        assert _note(screen) == "No saved sessions."
+        pilot.app.post_message(events.AppFocus())
+        await pilot.pause()
+        assert not screen.query_one("#footer").display
+        assert pilot.app.focused is None
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.asyncio
+async def test_a_list_hidden_while_the_app_is_out_of_focus_does_not_take_focus_back() -> None:
+    screen = SessionsScreen(GatedPageStore(5))
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_load_idle(screen, pilot)
+        table = screen.query_one("#sessions")
+        screen.set_focus(table)
+        pilot.app.post_message(events.AppBlur())
+        await wait_for(lambda: pilot.app.focused is None, pilot=pilot, description="the app loses focus")
+        _search_box(screen).value = "none"
+        await _wait_for_results(screen, pilot, "none")
+        pilot.app.post_message(events.AppFocus())
+        await pilot.pause()
+        assert not table.display
+        assert pilot.app.focused is not table
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.asyncio
+async def test_filters_hidden_while_the_app_is_out_of_focus_do_not_take_focus_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = FakeSessionStore(1)
+    screen = SessionsScreen(store)
+    deleted = asyncio.Event()
+    delete_session = store.delete_session
+
+    async def delete(session_id: str, **options: bool) -> None:
+        await deleted.wait()
+        await delete_session(session_id, **options)
+
+    monkeypatch.setattr(store, "delete_session", delete)
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        await wait_for_load_idle(screen, pilot)
+        # The last session is being deleted.
+        await confirm_delete(screen, pilot)
+        await wait_for(lambda: pilot.app.screen is screen, pilot=pilot, description="the browser is back")
+        checkbox = screen.query_one("#surface-cli")
+        screen.set_focus(checkbox)
+        assert _controls_shown(screen)
+        assert pilot.app.focused is checkbox
+        pilot.app.post_message(events.AppBlur())
+        await wait_for(lambda: pilot.app.focused is None, pilot=pilot, description="the app loses focus")
+        deleted.set()
+        await wait_for(lambda: _note(screen) == "No saved sessions.", pilot=pilot, description="the list is empty")
+        await wait_for_load_idle(screen, pilot)
+        pilot.app.post_message(events.AppFocus())
+        await pilot.pause()
+        assert pilot.app.focused is None
+
+
+@pytest.mark.usefixtures("frozen_earlier_heap")
+@pytest.mark.parametrize(
+    ("listing", "reading", "typed"),
+    [
+        ([*"session"], ["1"], "session1"),
+        # A key to the rows does nothing yet, nor when they show.
+        (["1", "enter"], ["down"], "1"),
+        (["down"], ["1", "enter", "escape"], ""),
+        (["down"], ["enter"], ""),
+    ],
+)
+@pytest.mark.asyncio
+async def test_typing_while_the_first_page_loads_searches_once_after_it_is_read(
+    listing: list[str], reading: list[str], typed: str
+) -> None:
+    listed = asyncio.Event()
+
+    class GatedListingStore(GatedPageStore):
+        async def open_session_listing(
+            self, *, kind: Literal["chat", "workflow"], repair: bool = True
+        ) -> SessionListing:
+            opened = await super().open_session_listing(kind=kind, repair=repair)
+            await listed.wait()
+            return opened
+
+    store = GatedListingStore(12, free_loads=0)
+    screen = SessionsScreen(store)
+    results: list[object] = []
+
+    async with SessionsHostApp().run_test(size=(120, 40)) as pilot:
+        await pilot.app.push_screen(screen, results.append)
+        await wait_for(lambda: store.listings_opened == ["chat"], pilot=pilot, description="the listing is being read")
+        search = _search_box(screen)
+        # Each key as a search of its own would put off the first rows for as long as the user types.
+        for key in listing:
+            await pilot.press(key)
+            await wait_for(lambda: screen._search_timer is None, pilot=pilot, description="the search is due")
+        assert store.pages_requested == []
+
+        listed.set()
+        await wait_for_blocked_loads(store, pilot, 1)
+        for key in reading:
+            await pilot.press(key)
+            await wait_for(lambda: screen._search_timer is None, pilot=pilot, description="the search is due")
+        assert len(store.pages_requested) == 1
+        assert search.value == typed
+        store.release_all()
+
+        if typed:
+            # The sessions show first, not the results of what had been typed by some point on the way.
+            await wait_for_blocked_loads(store, pilot, 2)
+            assert screen._shown_query == ""
+            assert len(screen._session_ids) == 12
+            assert pilot.app.focused is search
+            store.release_all()
+        await _wait_for_results(screen, pilot, typed)
+        assert screen._session_ids == [f"session-{index}" for index in ((1, 10, 11) if typed else range(12))]
+        table = screen.query_one("#sessions", _SessionTable)
+        await pilot.pause()
+        assert pilot.app.focused is search
+        assert table.cursor_row == 0
+        assert results == []
+        assert len(store.pages_requested) == (2 if typed else 1)
+        assert store.cancelled_loads == 0
+        assert store.listings_opened == ["chat"]
 
 
 @pytest.mark.asyncio

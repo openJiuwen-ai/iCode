@@ -18,6 +18,7 @@ from chrys.kernel import ChatResponse, Message
 from chrys.service.approval.formal import FormalEvaluator
 from chrys.service.approval.review_types import (
     ApprovalJudgeInput,
+    ApprovalReviewRequest,
     CallMeter,
     build_user_prompt,
     normalize_user_messages,
@@ -429,6 +430,25 @@ class ApprovalJudge:
             client, self._client = self._client, None
         if client is not None:
             await client.aclose()
+
+    async def evaluate_request(self, request: ApprovalReviewRequest) -> JudgeVerdict:
+        """Evaluate an internal review request carrying immutable runtime evidence.
+
+        Platform B keeps Direct and main's existing Formal behavior intact;
+        evidence-driven Formal policy consumers override or consume
+        ``request.evidence`` here without changing the public ``evaluate()`` API.
+        """
+        judge_input = request.judge_input
+        return await self.evaluate(
+            user_message=judge_input.user_message,
+            user_messages=list(judge_input.user_messages),
+            tool_name=judge_input.tool_name,
+            tool_kind=judge_input.tool_kind,
+            args=judge_input.args,
+            workspace_roots=list(judge_input.workspace_roots),
+            request_id=request.request_id,
+            log_dir=request.log_dir,
+        )
 
     async def evaluate(
         self,

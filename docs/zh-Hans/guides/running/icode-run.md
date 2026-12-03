@@ -133,9 +133,9 @@ Active  ID            Name           Provider  API   Model          Context  Fla
 
 ## 取得 JSON 输出
 
-警告附有原因时，进度输出、安静模式和 JSON 输出都会显示该原因。
+警告附有原因时，进度输出和安静模式都会显示该原因。
 
-添加 `--json` 后，成功结果以 JSON 对象写入标准输出（`stdout`），错误和警告以 JSON 对象写入标准错误（`stderr`），不显示运行进度。例如：
+添加 `--json` 后，成功结果以 JSON 对象写入标准输出（`stdout`），错误以 JSON 对象写入标准错误（`stderr`）。任务开始前 iCode 已有的警告也会写入其中；部分运行期警告同样会写出，包括工作区警告、恢复会话时的部分警告，以及后台命令即将停止的提示。其余运行期警告（例如 MCP 服务器连接失败、压缩失败）不会在 JSON 模式下写出；如需查看，请去掉 `--json` 或改用 `--quiet`。不显示运行进度。例如：
 
 ```shell
 icode run "hello" -a QA --json

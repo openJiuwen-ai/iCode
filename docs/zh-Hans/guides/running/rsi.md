@@ -52,7 +52,7 @@ live 样例 **`playground/rsi/complex-calc/`**（Rust 复数计算器）在**源
 
 若题目是在**代码树**上加特性 / 修 bug，请加 `workdir` 种子。源路径按**只读**处理：RSI 会物化一份私有副本或 git clone 到 case 目录，**不会**原地打开你的原目录。请使用 `strategy: "copy"` 或 `"git_clone"`。旧数据集里的 `"git_worktree"` 仍然可用，现在的行为与 `"git_clone"` 完全相同，所以 case 不会和你的仓库共享分支、配置或 remote。
 
-case 里的每个 git 仓库都是一个全新的私有仓库，包括顶层仓库、嵌套仓库、submodule，以及复制过来的 linked worktree。它们和你的源仓库有相同的提交，但没有任何 remote，也没有指回你仓库的链接，所以在 case 里 commit、checkout 或 `git push` 都改不到你自己的仓库。源目录里未提交的修改，在 case 里同样显示为未提交的修改。如果某个 `.git` 条目 git 打不开（例如主仓库已被移走的 worktree），运行会报错并指出它。
+case 里的每个 git 仓库都是一个全新的私有仓库，包括顶层仓库、嵌套仓库、submodule，以及复制过来的 linked worktree。它们和你的源仓库有相同的提交，但没有任何 remote，也没有指回你仓库的链接，所以在 case 里 commit、checkout 或 `git push` 都改不到你自己的仓库。源目录里未提交的修改，在 `strategy: "copy"` 的 case 里同样显示为未提交的修改；`git_clone` 的 case 只含 `from` 已提交的内容（设置 `ref` 时是该 ref 的内容），所以要先提交希望 agent 看到的内容。如果某个 `.git` 条目 git 打不开（例如主仓库已被移走的 worktree），运行会报错并指出它。
 
 agent 自己执行的 git 命令也碰不到你的仓库。即使你是从 git hook 里、或者从设置了 `GIT_DIR`、`GIT_WORK_TREE` 的终端里启动 `icode rsi`，case 运行期间这些设置都会被清除。git 不会去 case 目录上面的各级目录里找仓库：case 本身没有仓库时，git 会报告"不是 git 仓库"，agent 跑到上级目录里执行 git 也一样。
 
@@ -220,7 +220,7 @@ icode rsi delete rsi-<id>
 | `eval` | 度量 | 跑一次 `script_based` 打分（stub fixture、live `--agent` 或 live `--profile` YAML） |
 | `optimize` | 改进 | 完整门控环：基线、提议、门控、采纳/拒绝 |
 | `tree` | 查看 | 打印演进树（mock `start` 或 `optimize` 之后） |
-| `install` | 导出 | 拷出最佳候选 YAML；除非 `--user` + `--user-dir`（不能和 `--out` 同用），否则不写用户 agents；`--force` 覆盖已存在的文件 |
+| `install` | 导出 | 拷出最佳候选 YAML；除非 `--user` + `--user-dir`（不能和 `--out` 同用），否则不写用户 agents；`--force` 覆盖已存在的文件。只有使用 `--user --user-dir` 时，候选与内置智能体同名才会以改名后的副本（例如 `<Name>-copy.yaml`，带新的名称和 ID）安装，而不是替换该内置配置；`install` 与 `install --out` 都保留候选自己的名称和 ID |
 | `delete` | 清理 | 删除任务目录，除非另一个命令正在使用该任务 |
 | `start` | **仅 mock** | 把 mock provider 跑完（不是真 optimize） |
 
@@ -264,7 +264,8 @@ icode rsi delete rsi-<id>
   - `strategy` — `copy`（默认；任意目录树，包括 git 忽略的文件，例如 `.env`、`node_modules`、`target`）或 `git_clone`（对 `from` 处仓库做私有 clone；不含未跟踪文件和 submodule 内容）。`git_worktree` 是 `git_clone` 的别名，仍然可用。
   - `ref` — 可选；`git_clone` 的 commit/分支
   - 解析到源目录外（`copy`）或 clone 目录外（`git_clone`）的 symlink 会被拒绝
-  - case 目录不能位于 `from` 之内（例如 `from: "."` 且 `--out` 指到数据集目录里）
+  - case 目录在系统临时目录中创建，因此绝不会位于 `from` 之内；如果把 `TMPDIR`（Windows 上是 `TEMP`）指向某个种子来源内部，受影响的 case 会失败，具体路径错误记录在 `scorecard.json` / `cases.jsonl` 中，其他 case 仍会继续运行。`eval --out` 指向 git 仓库内部时会被拒绝。
+- `evaluation.expect` 检查 agent 的最终回复和文件：`response_contains`、`response_not_contains`（子串，全部命中或全部不出现）、`response_regex`（正则）、`files_exist`（路径）、`file_contains`（路径 → 子串）与 `file_equals`（路径 → 精确文本）。列出的检查全部通过，case 才算通过。
 - `fixture` 为 `--stub` / CI 提供罐头 `response` 与文件；live `--agent` 请省略。
 - 可选 `script` 必须位于数据集目录内；以关闭的 `stdin` 运行，并接收 `CHRYS_RSI_WORKDIR`（case 的工作目录）、`CHRYS_RSI_RESPONSE_PATH`（agent 最终回答所在的文件）和 `CHRYS_RSI_DATASET_DIR`。请将其视为可信本地代码。
 - **`support_files`**（可选，顶层字段）：判分脚本要读的、和数据集 JSON 放在一起的文件或目录，例如脚本 import 的辅助模块、期望输出。路径相对数据集所在目录。

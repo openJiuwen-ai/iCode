@@ -219,12 +219,17 @@ class SidebarPanel(Widget, can_focus=False):
 
     def _set_panel_display(self, visible: bool) -> None:
         self.display = visible
-        if visible:
+        if visible and self.is_mounted:
             self.query_one(WorkspacePanel).screen_resumed()
+            self.query_one(SidebarChatPanel).screen_resumed()
 
     @on(TabbedContent.TabActivated, pane="#tab-workspace")
     def _workspace_tab_activated(self) -> None:
         self.query_one(WorkspacePanel).screen_resumed()
+
+    @on(TabbedContent.TabActivated, pane="#tab-toc")
+    def _chat_tab_activated(self) -> None:
+        self.query_one(SidebarChatPanel).screen_resumed()
 
     def set_workflow_mode(self, workflow: bool) -> None:
         """Keep chat-only panels out of workflow navigation, retaining the chat selection."""

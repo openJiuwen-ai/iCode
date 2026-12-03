@@ -195,6 +195,33 @@ class ApprovalTrace:
         except Exception:
             logger.debug("Trajectory approval.resolved emit failed", exc_info=True)
 
+    def resolved_soon(
+        self,
+        *,
+        approved: bool,
+        decider: str,
+        reason_code: str,
+        arguments_modified: bool,
+        judge_audit: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Close a decided approval synchronously at its commit boundary (queued in order, ack not awaited)."""
+        if self._resolved:
+            return
+        self._resolved = True
+        if not self._requested_committed:
+            return
+        draft = self._resolved_draft(
+            decision=ApprovalDecision.APPROVED if approved else ApprovalDecision.REJECTED,
+            decider=decider,
+            reason_code=reason_code,
+            arguments_modified=arguments_modified,
+            judge_audit=judge_audit,
+        )
+        try:
+            self._context.sink.emit_soon(draft)
+        except Exception:
+            logger.debug("Trajectory approval.resolved emit failed", exc_info=True)
+
     def interrupted_soon(
         self, *, reason_code: str = "interrupted", judge_audit: Mapping[str, Any] | None = None
     ) -> None:

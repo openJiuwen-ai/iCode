@@ -323,3 +323,56 @@ async def test_is_widget_shown_rejects_visibility_hidden_widgets() -> None:
         assert not is_widget_shown(static)
         await pilot.pause()
         assert not is_widget_shown(static)
+
+
+async def test_layout_refresh_waiter_arms_in_on_mount_and_ignores_disposed_owner() -> None:
+    """``LayoutRefreshWaiter.wait()`` works inside ``on_mount()`` and no-ops during teardown."""
+    from chrys.app.tui.util.visibility import LayoutRefreshWaiter
+
+    events_seen: list[str] = []
+    unmount_wait_error: list[BaseException] = []
+
+    class _Observed(Static):
+        def __init__(self) -> None:
+            super().__init__("observed")
+            self.mounted_active = False
+            self.unmounted_active = True
+            self.waiter = LayoutRefreshWaiter(self, self._on_layout)
+
+        def _on_layout(self) -> None:
+            events_seen.append("layout")
+            self.waiter.cancel()
+
+        def on_mount(self) -> None:
+            self.waiter.wait()
+            self.mounted_active = self.waiter.active
+
+        def on_unmount(self) -> None:
+            self.waiter.cancel()
+            try:
+                self.waiter.wait()
+            except BaseException as exc:  # pragma: no cover - red-path capture
+                unmount_wait_error.append(exc)
+            self.unmounted_active = self.waiter.active
+
+    class _App(App):
+        def compose(self) -> ComposeResult:
+            yield Static("peer", id="peer")
+            yield _Observed()
+
+    async with _App().run_test(size=(40, 10)) as pilot:
+        observed = pilot.app.query_one(_Observed)
+        assert observed.mounted_active is True
+
+        # Trigger a layout refresh if startup hasn't already fired the mount-armed waiter.
+        if not events_seen:
+            pilot.app.query_one("#peer", Static).display = False
+        await wait_for(lambda: events_seen == ["layout"], pilot=pilot, description="mount-armed waiter fired")
+        assert not observed.waiter.active
+
+        # Removing the widget must not raise SignalError if wait() runs during unmount or after removal.
+        await observed.remove()
+        assert unmount_wait_error == []
+        assert observed.unmounted_active is False
+        observed.waiter.wait()
+        assert not observed.waiter.active

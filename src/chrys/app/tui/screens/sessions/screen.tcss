@@ -6,6 +6,9 @@ SessionsScreen > #container {
     width: 85%;
     max-width: 120;
     height: 80%;
+    /* The controls below the table, with a row of it in sight, in a short terminal. */
+    min-height: 10;
+    max-height: 100%;
     background: $surface;
     border: round $tui-border-primary $border-opacity;
     border-title-color: $primary;
@@ -13,18 +16,25 @@ SessionsScreen > #container {
     overflow-x: hidden;
 }
 
+/* Where a narrow terminal has the cells, the search box and the buttons get them. */
+SessionsScreen.-narrow > #container {
+    min-width: 48;
+    max-width: 100%;
+}
+
 SessionsScreen > #container.-empty {
     width: 50%;
+    min-width: 0;
     max-width: 60;
     height: auto;
-    max-height: 30%;
+    min-height: 0;
 }
 
 SessionsScreen > #container > #empty-note {
     width: 100%;
     /* Stands in for the table while filters or the search leave nothing to list. */
     height: 1fr;
-    min-height: 5;
+    min-height: 3;
     display: none;
 }
 
@@ -68,9 +78,19 @@ SessionsScreen > #container > #filters > #surface-filters > Checkbox {
     width: auto;
     height: 1;
     padding: 0;
-    margin: 0 2 0 0;
+    margin: 0 1 0 0;
     border: none;
     background: transparent;
+}
+
+/* Beside the checkboxes in 80 columns, rather than over one that still takes focus. */
+SessionsScreen > #container > #filters > PageNavigator > Button {
+    min-width: 0;
+    padding: 0;
+}
+
+SessionsScreen > #container > #filters > PageNavigator > #page-number {
+    margin: 0 1;
 }
 
 /* The markers of the settings and agent editor checkboxes. Class-level
@@ -85,12 +105,25 @@ SessionsScreen Checkbox.-on > .toggle--button {
     background: $foreground 6%;
 }
 
+/* The checkboxes, then the pager: side by side, the pager would cover checkboxes that still take focus. */
+SessionsScreen.-narrow > #container > #filters {
+    layout: vertical;
+    border-top: none;
+}
+
+SessionsScreen.-narrow > #container > #filters > PageNavigator {
+    width: 100%;
+}
+
 SessionsScreen > #container > #footer {
+    /* The search box has the keys when the browser opens: whatever the terminal has no room for, it is not that. */
+    dock: bottom;
     height: 3;
 }
 
 SessionsScreen > #container > #footer > #search-box {
     width: 1fr;
+    min-width: 8;
     height: 3;
     margin: 0 1 0 1;
     /* Same themed border as the ask_user answer input. */
@@ -119,9 +152,30 @@ SessionsScreen > #container > #footer > #buttons {
 }
 
 SessionsScreen > #container > #footer > #buttons > Button {
+    /* Leaves the search box room in a narrow terminal. */
+    min-width: 10;
     margin: 0 1;
 }
 
 SessionsScreen > #container > #footer > #buttons > #cancel {
     margin-right: 0;
+}
+
+SessionsScreen.-narrow > #container > #footer > #buttons > Button {
+    min-width: 0;
+    border-left: none;
+    border-right: none;
+}
+
+SessionsScreen.-short > #container > #filters {
+    height: auto;
+    border-top: none;
+}
+
+SessionsScreen.-short > #container > #footer,
+SessionsScreen.-short > #container > #footer > #search-box,
+SessionsScreen.-short > #container > #footer > #buttons,
+SessionsScreen.-short > #container > #footer > #buttons > Button {
+    height: 1;
+    border: none;
 }

@@ -19,6 +19,7 @@ from chrys.foundation.events.types import (
     InvocationToolCallResult,
 )
 from chrys.foundation.hosted_tools import HostedToolStatus
+from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.failures import FailureFacts
 from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.foundation.retry import (
@@ -78,6 +79,9 @@ if TYPE_CHECKING:
     from chrys.foundation.i18n import MessageRef
     from chrys.foundation.models.invocations import ContentStatus
     from chrys.kernel import Agent, AgentSession, ChatResponse
+    from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
+    from chrys.service.agent_middleware.control.ask_user import AskUserMiddleware
+    from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
     from chrys.service.agent_middleware.control.sleep import SleepMiddleware
     from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
     from chrys.service.session.sub_agent_logs import SubAgentLogStats, SubAgentSessionLogWriter
@@ -125,7 +129,7 @@ class _CascadeInterruptProbe:
 
     @property
     def is_interrupted(self) -> bool:
-        return self._controller._shell.cascade_requested
+        return self._controller._shell.cascade_requested or not self._controller._shell.validity.is_valid
 
 
 class KernelSubAgentPolicy:
@@ -155,7 +159,10 @@ class KernelSubAgentPolicy:
         stream: bool = False,
         stream_attempt_timeout: float | None = None,
         shows_answer_text: bool = True,
+        approval_middleware: ApprovalMiddleware | None = None,
+        ask_user_middleware: AskUserMiddleware | None = None,
         sleep_middleware: SleepMiddleware | None = None,
+        hook_commit_middleware: HookCommitMiddleware | None = None,
         pass_start_hooks: Sequence[Callable[[], None]] = (),
         hosted_commits_probe: Callable[[], tuple[str, ...]] | None = None,
         begin_hosted_baseline: HostedBaselineHook | None = None,
@@ -206,7 +213,10 @@ class KernelSubAgentPolicy:
         )
         # Whether a frontend shows this child's answer text; text nobody sees never stops a retry.
         self._shows_answer_text = shows_answer_text
+        self._approval_middleware = approval_middleware
+        self._ask_user_middleware = ask_user_middleware
         self._sleep_middleware = sleep_middleware
+        self._hook_commit_middleware = hook_commit_middleware
         # The hosted baseline reads this policy's own request options, not the caller's run_kwargs: a
         # whole-run retry replaces them, so only these say whether the pass polls a background response.
         self._begin_hosted_baseline_hook = begin_hosted_baseline
@@ -265,7 +275,7 @@ class KernelSubAgentPolicy:
             interrupt=_CascadeInterruptProbe(self),
             # Children have no model.run layer, so context stays None; the notice callback orders RetryBackoffTrace.
             trace=ModelRunTrace(
-                interrupted=lambda: self._shell.cascade_requested,
+                interrupted=lambda: self._shell.cascade_requested or not self._shell.validity.is_valid,
                 service_side=lambda: self._service_storage,
                 committed=lambda: self._loop_recorder.committed_count > 0,
             ),
@@ -294,10 +304,21 @@ class KernelSubAgentPolicy:
             hosted_observed=hosted_commits_probe,
             start_hooks=self._pass_start_hooks,
             failure_disposition=FailureDisposition.CALLER_DECISION,
+            parent_validity=shell.validity,
         )
 
     async def begin(self, request: RunRequest, resources: PassResources) -> None:
         self._pass_start_index = len(self._history.messages())
+        # Rebind every pass-scoped middleware so Retry passes get a fresh validity
+        # latch and commit-task group rather than reusing the first pass's binding.
+        if self._approval_middleware is not None:
+            self._approval_middleware.bind_pass(resources.execution_binding)
+        if self._ask_user_middleware is not None:
+            self._ask_user_middleware.bind_validity(resources.execution_binding.validity)
+        if self._sleep_middleware is not None:
+            self._sleep_middleware.bind_validity(resources.execution_binding.validity)
+        if self._hook_commit_middleware is not None:
+            self._hook_commit_middleware.bind_validity(resources.execution_binding.validity)
         # Sub-agent views show each answer segment whole once it completes.
         self._projector = ContentProjector(self._emitter, agent_name=self._agent_name, shows_whole_segments=True)
         if self._tool_event_middleware is not None:
@@ -318,8 +339,18 @@ class KernelSubAgentPolicy:
 
     async def finished(self) -> None:
         # The pass's open segment ends with it, keeping the text it showed.
-        if self._projector is not None:
-            await self._projector.finish(self._pass_status)
+        try:
+            if self._projector is not None:
+                await self._projector.finish(self._pass_status)
+        finally:
+            if self._approval_middleware is not None:
+                self._approval_middleware.bind_pass(None)
+            if self._ask_user_middleware is not None:
+                self._ask_user_middleware.bind_validity(None)
+            if self._sleep_middleware is not None:
+                self._sleep_middleware.bind_validity(None)
+            if self._hook_commit_middleware is not None:
+                self._hook_commit_middleware.bind_validity(None)
 
     def cancelled(self) -> None:
         self._pass_status = "interrupted"
@@ -332,7 +363,11 @@ class KernelSubAgentPolicy:
             await self._projector.response_ready(response, shown=shown)
 
     def abort_cause(self) -> AbortCause | None:
-        return self._shell.owner_close_cause or (AbortCause.CASCADE if self._shell.cascade_requested else None)
+        if self._shell.owner_close_cause is not None:
+            return self._shell.owner_close_cause
+        if self._shell.cascade_requested or not self._shell.validity.is_valid:
+            return AbortCause.CASCADE
+        return None
 
     async def interrupt(self) -> None:
         await self._shell.cascade_abort()
@@ -448,7 +483,7 @@ class KernelSubAgentPolicy:
 
     def _check_cascade(self) -> None:
         """Keep the caller's cancellation check before every agent attempt."""
-        if self._shell.cascade_requested:
+        if self._shell.cascade_requested or not self._shell.validity.is_valid:
             raise asyncio.CancelledError
 
     async def _reject_hosted_attempt(self, message: str) -> None:
@@ -548,6 +583,7 @@ class KernelSubAgentPolicy:
         if token is None:
             if options is not None:
                 options.pop("continuation_token", None)
+            self._session.clear_response_continuation()
             return
         if options is None:
             options = {}
@@ -628,15 +664,16 @@ class KernelSubAgentPolicy:
         """
         message = Message("user", [self._prompt])
         ensure_analytics_item_id(message.additional_properties, item_id=self._seed_item_id)
+        stamp_message_source(message.additional_properties, "parent_delegation")
         return [message]
 
     async def _interruptible_sleep(self, seconds: int) -> bool:
-        """Sleep in 1-second ticks, returning True if cascade fired."""
+        """Sleep in 1-second ticks, returning True if cascade or ancestor invalidation fired."""
         for _ in range(max(0, seconds)):
-            if self._shell.cascade_requested:
+            if self._shell.cascade_requested or not self._shell.validity.is_valid:
                 return True
             await asyncio.sleep(1)
-        return self._shell.cascade_requested
+        return self._shell.cascade_requested or not self._shell.validity.is_valid
 
     def _persist_path(self) -> Path | None:
         if self._persist_dir is None:

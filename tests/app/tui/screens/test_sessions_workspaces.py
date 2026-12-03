@@ -199,7 +199,9 @@ async def test_a_browser_keeps_its_membership_snapshot_until_the_next_open(
         table = screen.query_one("#sessions", _SessionTable)
         await wait_for(lambda: bool(table.get_row_at(0)[0].spans), pilot=pilot)
         assert table.get_row_at(0)[0].plain == "Alpha"
-        await pilot.press("escape")
+        # Once to clear the search, once to close.
+        await pilot.press("escape", "escape")
+        await wait_for(lambda: pilot.app.screen is not screen, pilot=pilot, description="the browser closes")
         reopened = SessionsScreen(store, workspaces=registry)
         await pilot.app.push_screen(reopened)
         await wait_for_load_idle(reopened, pilot)

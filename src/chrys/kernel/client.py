@@ -182,6 +182,15 @@ def _copy_without_conversation_handles(
     return copied, handles_present
 
 
+@dataclass(frozen=True, slots=True)
+class EffectiveConversationHandle:
+    """Resolved wire-effective service continuation handle for one prepared request."""
+
+    handle: str | None = None
+    is_continuation: bool = False
+    ambiguous: bool = False
+
+
 def conversation_handle_value(value: Any) -> str | None:
     """Normalize one conversation-handle spelling to its string id.
 
@@ -194,6 +203,60 @@ def conversation_handle_value(value: Any) -> str | None:
     if isinstance(value, str) and value:
         return value
     return None
+
+
+def resolve_effective_conversation_handle(
+    options: Mapping[str, Any] | None,
+    *,
+    force_stateless: bool = False,
+    ignored_handle: str | None = None,
+) -> EffectiveConversationHandle:
+    """Resolve the wire-effective continuation handle after alias mapping and ``extra_body`` merge.
+
+    Mirrors actual provider serialization and SDK request merging:
+    - A ``force_stateless`` client drops every continuation handle (top-level and
+      ``extra_body``), so the outgoing wire request never continues server state.
+    - Top-level native fields (``previous_response_id``, ``conversation``) are
+      copied when non-``None``; top-level ``conversation_id`` then maps to
+      ``conversation`` (when prefixed with ``"conv_"``) or ``previous_response_id``,
+      overwriting the matching native field.
+    - ``extra_body`` shallow-merges last, so any present key — including ``None``
+      or an empty value — overwrites the corresponding wire field.
+    - Values normalize through :func:`conversation_handle_value`. If distinct
+      handles remain simultaneously live across different wire fields, the
+      continuation is marked ambiguous rather than picking one arbitrarily.
+    """
+    if force_stateless or not isinstance(options, Mapping):
+        return EffectiveConversationHandle()
+
+    wire_fields: dict[str, Any] = {}
+    for key in ("previous_response_id", "conversation"):
+        value = options.get(key)
+        if value is not None:
+            wire_fields[key] = value
+
+    alias_handle = conversation_handle_value(options.get("conversation_id"))
+    if alias_handle is not None and alias_handle != ignored_handle:
+        target = "conversation" if alias_handle.startswith("conv_") else "previous_response_id"
+        wire_fields[target] = alias_handle
+
+    extra_body = options.get("extra_body")
+    if isinstance(extra_body, Mapping):
+        for key in CONVERSATION_HANDLE_KEYS:
+            if key in extra_body:
+                wire_fields[key] = extra_body[key]
+
+    live_handles: list[str] = []
+    for value in wire_fields.values():
+        normalized = conversation_handle_value(value)
+        if normalized is not None and normalized != ignored_handle and normalized not in live_handles:
+            live_handles.append(normalized)
+
+    if not live_handles:
+        return EffectiveConversationHandle()
+    if len(live_handles) == 1:
+        return EffectiveConversationHandle(handle=live_handles[0], is_continuation=True, ambiguous=False)
+    return EffectiveConversationHandle(handle=None, is_continuation=True, ambiguous=True)
 
 
 def continuation_token_response_id(value: Any) -> str | None:
@@ -582,14 +645,22 @@ def _wire_message_view(message: Message) -> Message:
     return view
 
 
+type PreparedRequestObserver = Callable[[Sequence[Message], Mapping[str, Any]], None]
+
+
 def _prepare_provider_request_messages(
     messages: Sequence[Message],
     request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+    *,
+    prepared_request_observer: PreparedRequestObserver | None = None,
+    wire_options: Mapping[str, Any] | None = None,
 ) -> list[Message]:
     """Build final provider views and observe the exact outgoing contents."""
     wire_messages = [_wire_message_view(message) for message in messages]
     if request_message_observer is not None:
         request_message_observer(wire_messages)
+    if prepared_request_observer is not None:
+        prepared_request_observer(wire_messages, wire_options if isinstance(wire_options, Mapping) else {})
     return wire_messages
 
 
@@ -969,6 +1040,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         sanitized_client_kwargs: Mapping[str, Any],
         compaction_overrides: Mapping[str, Any],
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> tuple[list[Message], dict[str, Any]]:
         """Apply compaction and context admission for one wire attempt."""
         prepared = await self._prepare_messages_for_model_call(
@@ -976,13 +1048,18 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
             context=call_context,
             **compaction_overrides,
         )
-        wire_messages = _prepare_provider_request_messages(prepared, request_message_observer)
         wire_options = _clamp_output_cap_for_context(
             options_snapshot,
             strategy=compaction_overrides.get("compaction_strategy"),
             request_overhead_tokens=call_context.request_overhead_tokens,
             client_kwargs=sanitized_client_kwargs,
             provider_min_output_cap_tokens=type(self).MIN_OUTPUT_CAP_TOKENS,
+        )
+        wire_messages = _prepare_provider_request_messages(
+            prepared,
+            request_message_observer,
+            prepared_request_observer=prepared_request_observer,
+            wire_options=wire_options,
         )
         # The provider's time to first byte starts now, not when compaction did.
         report_wire_progress()
@@ -1011,6 +1088,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> Awaitable[ChatResponse[Any]]: ...
 
     @overload
@@ -1025,6 +1103,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]: ...
 
     def get_response(
@@ -1038,6 +1117,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> Awaitable[ChatResponse[Any]] | ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
         """Get a non-streaming or streaming chat response."""
         del function_invocation_kwargs
@@ -1057,7 +1137,12 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         # silently swallow falsey invalid values instead of letting the
         # provider reject them like every other path does.
         if not compaction_overrides or not isinstance(options_snapshot, Mapping):
-            wire_messages = _prepare_provider_request_messages(messages, request_message_observer)
+            wire_messages = _prepare_provider_request_messages(
+                messages,
+                request_message_observer,
+                prepared_request_observer=prepared_request_observer,
+                wire_options=options_snapshot if isinstance(options_snapshot, Mapping) else None,
+            )
             return self._inner_get_response(
                 messages=wire_messages,
                 stream=stream,
@@ -1083,6 +1168,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
                     sanitized_client_kwargs=sanitized_client_kwargs,
                     compaction_overrides=compaction_overrides,
                     request_message_observer=request_message_observer,
+                    prepared_request_observer=prepared_request_observer,
                 )
                 stream_response = self._inner_get_response(
                     messages=prepared_messages,
@@ -1107,6 +1193,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
                 sanitized_client_kwargs=sanitized_client_kwargs,
                 compaction_overrides=compaction_overrides,
                 request_message_observer=request_message_observer,
+                prepared_request_observer=prepared_request_observer,
             )
             response = cast(
                 "Awaitable[ChatResponse[Any]]",

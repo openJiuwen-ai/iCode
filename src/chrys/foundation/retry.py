@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    from chrys.foundation.models.approval_evidence import ServicePrefixState
     from chrys.foundation.models.failures import FailureFacts
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ class HistorySnapshot(NamedTuple):
     message_properties: tuple[dict[str, Any], ...] = ()
     pre_output_history_len: int | None = None
     caller_state: object | None = None
+    service_prefix: ServicePrefixState | None = None
 
 
 def snapshot_message_properties(messages: Sequence[Any]) -> tuple[dict[str, Any], ...]:

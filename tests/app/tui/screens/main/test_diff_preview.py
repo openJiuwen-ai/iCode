@@ -10,6 +10,10 @@ from dataclasses import replace
 from unittest.mock import create_autospec
 
 import pytest
+from textual import on
+from textual.app import App, ComposeResult
+from textual.containers import Horizontal
+from textual.messages import UpdateScroll
 
 from chrys.app.tui.screens.main.diff_controller import (
     CurrentDiffLoad,
@@ -17,8 +21,14 @@ from chrys.app.tui.screens.main.diff_controller import (
     DiffPreviewController,
     sorted_preview_entries,
 )
+from chrys.app.tui.theme import TuiVariableDefaultsMixin
 from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffLoadResult
+from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
+from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview, SidebarChatPanel
+from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.service.mutations.types import MutationOp
+from tests.support.pilot_barrier import screen_is_settled
+from tests.support.tui_helpers import hide_sidebar_tab_before_layout
 from tests.support.waiting import wait_for
 
 
@@ -245,3 +255,125 @@ async def test_resume_in_a_different_session_invalidates_cached_rows_before_read
     assert h.shown[-1] == ()
     await h.drain()
     assert h.loader.load_current.call_args.kwargs["persisted"] is None
+
+
+class _SidebarPreviewApp(TuiVariableDefaultsMixin, App):
+    DEFAULT_CSS = """
+    #main-container {
+        width: 1fr;
+        height: 1fr;
+    }
+    """
+
+    def __init__(self) -> None:
+        self.controller: DiffPreviewController | None = None
+        super().__init__()
+
+    def compose(self) -> ComposeResult:
+        # Mirror MainScreen's non-auto container nesting so SidebarPanel layout escalates asynchronously.
+        with Horizontal(id="main-container"):
+            yield SidebarPanel()
+
+    @on(DiffPreview.RefreshRequested)
+    def _on_diff_preview_refresh(self, event: DiffPreview.RefreshRequested) -> None:
+        event.stop()
+        if self.controller is not None:
+            self.controller.screen_resumed()
+
+
+@pytest.mark.parametrize("hide_by", ["tab", "sidebar-toggle"])
+@pytest.mark.parametrize("resume_order", ["callback-before-layout", "layout-before-callback"])
+async def test_diff_preview_controller_resumes_deferred_refresh_after_hidden_roundtrip(
+    hide_by: str,
+    resume_order: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred controller refreshes resume after a hide/show roundtrip under both layout orderings."""
+    monkeypatch.setattr("chrys.app.tui.widgets.sidebar.buddy.current_buddy", lambda: None)
+    if resume_order == "layout-before-callback":
+        original_resume = SidebarChatPanel.screen_resumed
+
+        def resume_after_committed_layout(panel: SidebarChatPanel) -> None:
+            if panel.is_mounted and all(node.display for node in panel.ancestors_with_self):
+                panel.screen._refresh_layout()
+                assert is_widget_shown_on_active_screen(panel)
+            original_resume(panel)
+
+        monkeypatch.setattr(SidebarChatPanel, "screen_resumed", resume_after_committed_layout)
+
+    app = _SidebarPreviewApp()
+    # Narrow size exercises tab-strip scrolling; wide size has no overflow chevrons so
+    # toggling SidebarPanel leaves it in _reflowed_map across a scroll-only frame.
+    size = (120, 40) if hide_by == "tab" else (200, 40)
+    async with app.run_test(size=size) as pilot:
+        sidebar = app.query_one(SidebarPanel)
+        chat = sidebar.query_one(SidebarChatPanel)
+        preview = sidebar.query_one(DiffPreview)
+        sidebar.focus_tab("tab-toc")
+        await wait_for(
+            lambda: screen_is_settled(app, app.screen) and is_widget_shown_on_active_screen(chat),
+            pilot=pilot,
+            description="chat tab settled before controller roundtrip",
+        )
+
+        h = RefreshHarness()
+        h.loader.preview_entries.side_effect = lambda _data, _sid: (replace(entry("old.py"), line_count_result=(1, 1)),)
+        h.controller = DiffPreviewController(
+            diff=h.loader,
+            owner=lambda: h.owner,
+            visible=lambda: is_widget_shown_on_active_screen(chat),
+            show=chat.set_entries,
+            start_worker=h.start,
+        )
+        app.controller = h.controller
+        try:
+            h.controller.request_refresh(reread=True)
+            await h.drain()
+            await wait_for(
+                lambda: screen_is_settled(app, app.screen) and preview.display,
+                pilot=pilot,
+                description="initial preview loaded",
+            )
+            assert [item.rel_path for item in preview.entries] == ["old.py"]
+            calls_before = h.loader.load_current.call_count
+
+            if hide_by == "tab":
+                await hide_sidebar_tab_before_layout(pilot, sidebar, "tab-context")
+            else:
+                await app.screen._on_update_scroll(UpdateScroll())
+                sidebar.toggle()
+                app.screen._on_timer_update()
+            assert not is_widget_shown_on_active_screen(chat)
+
+            h.loader.preview_entries.side_effect = lambda _data, _sid: (
+                replace(entry("new.py"), line_count_result=(2, 1)),
+            )
+            h.controller.request_refresh(reread=True)
+            assert h.loader.load_current.call_count == calls_before
+
+            if hide_by == "tab":
+                sidebar.focus_tab("tab-toc")
+            else:
+                # Run toggle inside SidebarPanel's message pump so active_message_pump is an ancestor.
+                sidebar.call_later(sidebar.toggle)
+            await wait_for(
+                lambda: screen_is_settled(app, app.screen) and is_widget_shown_on_active_screen(chat),
+                pilot=pilot,
+                description="chat tab resettled after roundtrip",
+            )
+            await h.drain()
+            await wait_for(
+                lambda: screen_is_settled(app, app.screen),
+                pilot=pilot,
+                description="preview rows settled after deferred refresh",
+            )
+            assert h.loader.load_current.call_count == calls_before + 1
+            assert [item.rel_path for item in preview.entries] == ["new.py"]
+            assert not chat._layout_waiter.active
+
+            # Resuming again once clean must not trigger an extra disk read.
+            h.controller.screen_resumed()
+            await h.drain()
+            assert h.loader.load_current.call_count == calls_before + 1
+        finally:
+            await h.drain()

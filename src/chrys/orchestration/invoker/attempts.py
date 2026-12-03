@@ -69,11 +69,17 @@ def has_live_continuation_token(run_kwargs: Mapping[str, object] | None) -> bool
     return is_string_keyed_dict(options) and options.get("continuation_token") is not None
 
 
-def drop_continuation_token(run_kwargs: AgentRunKwargs) -> None:
+def drop_continuation_token(
+    run_kwargs: AgentRunKwargs,
+    *,
+    session: AgentSession | None = None,
+) -> None:
     """Forget the retry-owned options' background response, so the next request starts a new one."""
     options = run_kwargs.get("options")
     if is_string_keyed_dict(options):
         options.pop("continuation_token", None)
+    if session is not None:
+        session.clear_response_continuation()
 
 
 def continuation_token_observer_for(run_kwargs: AgentRunKwargs) -> Callable[[Any], None]:
@@ -346,6 +352,7 @@ class HistoryRollback:
             message_properties=snapshot_message_properties(messages),
             pre_output_history_len=history_state.get(PRE_OUTPUT_HISTORY_LEN_STATE_KEY),
             caller_state=self._snapshot_caller(),
+            service_prefix=self._session.service_prefix,
         )
 
     def restore(self, snapshot: HistorySnapshot) -> None:
@@ -363,6 +370,7 @@ class HistoryRollback:
         restored_messages = list(snapshot.messages)
         history_state["messages"] = restored_messages
         self._session.service_session_id = snapshot.service_session_id or None
+        self._session.set_service_prefix(snapshot.service_prefix)
 
         # Undo compressed block additions from the rolled-back run.
         compressed: list = history_state.get("compressed_msgs", [])
@@ -644,14 +652,16 @@ class AttemptRunner:
         """Replay failed-call injections and discard every stale service handle."""
         raw_options = run_kwargs.get("options")
         options = raw_options if is_string_keyed_dict(raw_options) else {}
-        if options.get("continuation_token") is None and self._retry_participant is not None:
-            # A live token means the retry resumes the already-created
-            # background response: the create that consumed the injections
-            # succeeded, so the consumed transaction (and its retained-message
-            # mirror for the terminal weave) must stay intact.  Replaying here
-            # would strand the batch — polls skip consumption, then the
-            # terminal commit would destroy the held replay.
-            self._retry_participant.restore_for_retry()
+        if options.get("continuation_token") is None:
+            if self._retry_participant is not None:
+                # A live token means the retry resumes the already-created
+                # background response: the create that consumed the injections
+                # succeeded, so the consumed transaction (and its retained-message
+                # mirror for the terminal weave) must stay intact.  Replaying here
+                # would strand the batch — polls skip consumption, then the
+                # terminal commit would destroy the held replay.
+                self._retry_participant.restore_for_retry()
+            self._session.clear_response_continuation()
         self._session.service_session_id = None
         raw_client_kwargs = run_kwargs.get("client_kwargs")
         client_kwargs = raw_client_kwargs if is_string_keyed_dict(raw_client_kwargs) else {}

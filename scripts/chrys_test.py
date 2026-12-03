@@ -121,6 +121,19 @@ ARCHITECTURE_RULES = (
     TestRule("tests/architecture/test_hygiene_workspace_reads.py", ("src/chrys/**",)),
     TestRule("tests/architecture/test_analytics_facts.py", ("src/chrys/service/analytics/**",)),
     TestRule(
+        "tests/architecture/test_approval_runtime_boundaries.py",
+        (
+            "src/chrys/foundation/models/execution_validity.py",
+            "src/chrys/foundation/models/approval_evidence.py",
+            "src/chrys/kernel/**",
+            "src/chrys/service/approval/**",
+            "src/chrys/service/agent_middleware/control/approval.py",
+            "src/chrys/orchestration/engine/build/builder.py",
+            "src/chrys/orchestration/sub_agents/tools.py",
+            "src/chrys/orchestration/workflows/agent_node_build.py",
+        ),
+    ),
+    TestRule(
         "tests/architecture/test_chrys_test.py",
         ("AGENTS.md", "README.md", "scripts/chrys_test.py", "tests/architecture/**", ".github/workflows/**"),
     ),
