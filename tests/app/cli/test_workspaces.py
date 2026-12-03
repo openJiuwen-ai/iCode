@@ -372,7 +372,8 @@ def test_run_rechecks_membership_before_restoring(registry, store, monkeypatch, 
     assert result == 0
     assert "workspace_left" not in output.err
     messages, _ = client.call_history[0]
-    assert any(str(reference) in message.text for message in messages)
+    encoded_reference = json.dumps(str(reference), ensure_ascii=False)
+    assert any(encoded_reference in message.text for message in messages)
 
 
 def test_explicit_workspace_restore_reports_selected_folder_removed_before_lock(

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -100,14 +101,15 @@ async def test_a_listed_offline_reference_reopens_after_close_without_it(
         for method, payload in client.ext_notifications
         if method == "chrys/warning" and str(reference) in payload["message"]
     ]
+    encoded_reference = json.dumps(str(reference), ensure_ascii=False)
     if named:
         # A workspace open skips a missing reference folder and says so.
         assert [notice["sessionId"] for notice in notices] == ["target"]
-        assert f'"{reference}" UNAVAILABLE' in output
+        assert f"{encoded_reference} UNAVAILABLE" in output
     else:
         # An Unspecified session keeps its own folder list, as when the load names no folders.
         assert not notices
-        assert f'"{reference}" MISSING' in output
+        assert f"{encoded_reference} MISSING" in output
 
 
 async def test_active_unspecified_list_keeps_offline_reference(connected_acp, save_acp_chat, workspace_acp, tmp_path):
@@ -123,7 +125,8 @@ async def test_active_unspecified_list_keeps_offline_reference(connected_acp, sa
     await server.load_session("target", cwd=row.cwd)
     runtime = workspace_acp.get("target").host.engine.current.require_loaded().runtime
     output = await ShellTools(runtime).list_workspace_dirs()
-    assert f'"{reference}" MISSING' in output
+    encoded_reference = json.dumps(str(reference), ensure_ascii=False)
+    assert f"{encoded_reference} MISSING" in output
     await server.close_session("target")
     (closed,) = (await server.list_sessions(cwd=str(primary))).sessions
     assert closed.additional_directories == [str(reference)]
