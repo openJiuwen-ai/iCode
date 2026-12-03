@@ -394,7 +394,7 @@ async def test_acp_panel_validates_expanded_cwd_template_like_real_invocation(
             description="ACP panel inputs",
         )
         errors = panel.validate()
-        assert any("outside all workspace roots" in error for error in errors)
+        assert any("outside the session's working directory and reference folders" in error for error in errors)
 
         monkeypatch.delenv("CHRYS_ACP_TEST_CWD")
         errors = panel.validate()

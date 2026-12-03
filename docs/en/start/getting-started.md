@@ -106,7 +106,7 @@ If you installed an offline package, the command lists what it will remove: the 
 
 If you installed with uv, the command only shows what to run: `uv tool uninstall iCode-TUI`.
 
-iCode keeps its data in `~/.chrys` (`%APPDATA%\chrys` on Windows): your settings, API keys, model profiles, agents, skills, sessions and more. Uninstalling keeps this folder. To delete it and everything in it as well, run `icode uninstall --purge`; if you save sessions in another folder, the `sessions` folder there is deleted too. If you installed with uv, do this before `uv tool uninstall`, while the `icode` command still exists. Add `--yes` to skip the confirmation.
+iCode keeps its data in `~/.chrys` (`%APPDATA%\chrys` on Windows): your settings, API keys, model profiles, agents, skills, sessions and more. Uninstalling keeps this folder. To delete it and everything in it as well, run `icode uninstall --purge`; if you save sessions in another folder, the `sessions` folder there is deleted too, unless that folder is set as a relative path: a relative sessions folder is left in place and the command tells you where it is. If you installed with uv, do this before `uv tool uninstall`, while the `icode` command still exists. Add `--yes` to skip the confirmation.
 
 ## 2. Start iCode in a working directory
 
@@ -157,7 +157,7 @@ Once the agent answers, the answer's header shows how long the whole turn took, 
 
 iCode provides two main agents by default: Q&A Agent and Code Agent. Both can read the project, analyze code, and discuss approaches, but they have different roles and tools. Q&A Agent primarily provides read-only capabilities for understanding projects, explaining code, and analyzing problems. Code Agent can modify files and run commands, making it suitable for writing, reviewing, refactoring, debugging, and validating code.
 
-You can switch agents when no agent task is running. Type `#` in the input field to display the agent list above it. Select an agent by clicking it, or use the up and down arrow keys and press Enter. You can also click the agent name in the status bar above the input field to switch agents in the agent selection dialog.
+You can switch agents when no agent task is running. Type `#` in the empty input field to open the agent list. Filter it by display name or profile name. Select an agent by clicking it, or use the up and down arrow keys and press Enter. You can also click the agent name in the status bar above the input field to switch agents in the agent selection dialog.
 
 ### Use Q&A Agent
 
@@ -201,7 +201,7 @@ To read the guide yourself, type `/help` or press **F8**.
 
 ### Run commands in the built-in terminal
 
-Type `!` in an empty message box to open the terminal in the current working directory. Commands you type there run directly in your shell. Outside full-screen programs such as vim, press **Escape** twice to return to chat while the shell keeps running. Exit a full-screen program first to use this shortcut, or run `exit` at the shell prompt to end the shell.
+When the agent is idle, type `!` in an empty message box to open the terminal in the current working directory. Commands you type there run directly in your shell. Outside full-screen programs such as vim, press **Escape** twice to return to chat while the shell keeps running. Exit a full-screen program first to use this shortcut, or run `exit` at the shell prompt to end the shell. During a turn, a leading `!` stays in your message.
 
 ### Write multi-line messages
 
@@ -212,6 +212,8 @@ Some terminals, including macOS's built-in Terminal and some tmux setups, can't 
 In other multi-line fields, **Enter** and **Shift+Enter** start a new line. In the Ctrl+O editor, press **Ctrl+O** or **Ctrl+Enter** to commit.
 
 ### Attach images, quote the conversation and paste long text
+
+Type `@` to open the file list, then press Enter to insert the highlighted file if there is a match or send as usual if there is no selectable file (continuing the turn when **Continue** shows). If a file name contains spaces or fullwidth punctuation (such as `report（1）.png`), pick it from the list or write it quoted as `@"report（1）.png"`.
 
 Paste a screenshot or an image, or drop an image file into the message box, and it shows as **[Image #1]**. Select part of the conversation with the mouse to show **Quote │ Copy**. Click **Quote** to insert **[Quote #1]** at the cursor, or click **Copy** to put the selected text on the clipboard. Opening prompt history with **Ctrl+R** hides the buttons and keeps the selection. Long pasted text, more than 800 characters or six lines or more (fewer in a very short terminal), shows as **[Pasted text #1 +5 lines]**. Keep typing around them as usual; each message numbers each kind from 1. In `/diff`, point at a line to reveal 💬, click its number to write a comment (Shift+Enter for a new line), then press Enter to add it to the message box; click 💬 to edit, and return to chat to send. The quote also carries the line before and after it; click the label to preview it, with 💬 on the quoted line.
 

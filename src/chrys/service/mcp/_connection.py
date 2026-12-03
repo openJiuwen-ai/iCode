@@ -21,6 +21,9 @@ from chrys.service.mcp._stdio_transport import (
 from chrys.service.mcp.errors import MCPToolNameValidationError
 from chrys.service.mcp.validation import (
     MCP_PROGRESSIVE_CONTROL_TOOL_NAMES,
+    McpHttpUrlError,
+    is_blank_mcp_stdio_command,
+    validate_mcp_http_url,
     validate_mcp_tool_loading_policy,
     validate_mcp_tool_name_prefix,
 )
@@ -91,11 +94,20 @@ def _validate_config(config: MCPServerConfig) -> None:
             violations={prefix_error},
         )
     if config.transport == "stdio":
-        if not config.command:
+        if is_blank_mcp_stdio_command(config.command):
             raise ValueError(f"MCP server {config.name!r} (stdio) requires 'command'")
     elif config.transport == "http":
-        if not config.url:
+        url_error = validate_mcp_http_url(config.url)
+        if url_error is McpHttpUrlError.REQUIRED:
             raise ValueError(f"MCP server {config.name!r} (http) requires 'url'")
+        if url_error is McpHttpUrlError.SCHEME:
+            raise ValueError(f"MCP server {config.name!r} (http): 'url' must start with http:// or https://")
+        if url_error is McpHttpUrlError.INVALID_CHARS:
+            raise ValueError(f"MCP server {config.name!r} (http): 'url' cannot contain spaces or control characters")
+        if url_error is McpHttpUrlError.HOST:
+            raise ValueError(f"MCP server {config.name!r} (http): 'url' must include a host")
+        if url_error is McpHttpUrlError.PORT:
+            raise ValueError(f"MCP server {config.name!r} (http): 'url' port must be a number between 1 and 65535")
     else:
         raise ValueError(f"Unknown MCP transport: {config.transport!r}")
 

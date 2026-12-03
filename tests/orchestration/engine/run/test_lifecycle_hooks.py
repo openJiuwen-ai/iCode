@@ -348,7 +348,7 @@ class _Host:
         )
         self._current = self.current
         self.permits = _HostPermits()
-        self.session = SimpleNamespace()
+        self.session = SimpleNamespace(reserved_slash_names=frozenset())
         self.permits.agent_loading = False
         self._bus = EventBus()
         self.session.session_id = "s1"

@@ -28,7 +28,6 @@ from chrys.app.tui.widgets.chrome.input_bar import (
     INPUT_SEND,
     InputBar,
     _ChatTextArea,
-    _is_file_trigger_boundary,
 )
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.app.tui.widgets.loading import ChrysLoadingIndicator
@@ -638,20 +637,6 @@ async def test_main_screen_reactive_sources_apply_existing_side_effects() -> Non
         assert input_bar.locked is False
 
 
-@pytest.mark.parametrize(
-    "text",
-    ["@", "some text @", "some text\t@", "some text \uff20", "你好@", "你好\uff20", "こんにちは@", "한글@"],
-)
-def test_file_trigger_boundary_accepts_start_whitespace_and_cjk(text: str) -> None:
-    assert _is_file_trigger_boundary(text, len(text) - 1) is True
-
-
-@pytest.mark.parametrize("text", ["some text@", "user@web.com", "user\uff20web.com", "path/to@file", "abc_@"])
-def test_file_trigger_boundary_rejects_ascii_word_boundaries(text: str) -> None:
-    at_pos = next(i for i, char in enumerate(text) if char in ("@", "\uff20"))
-    assert _is_file_trigger_boundary(text, at_pos) is False
-
-
 @pytest.mark.asyncio
 async def test_input_bar_requests_shell_mode_without_owning_state() -> None:
     app = _InputBarApp()
@@ -671,6 +656,21 @@ async def test_input_bar_requests_shell_mode_without_owning_state() -> None:
 
         assert app.shell_request_count == 1
         assert input_bar.shell_mode is False
+
+
+@pytest.mark.parametrize("mark", ["!", "\uff01"])
+async def test_running_turn_keeps_initial_exclamation_in_the_draft(mark: str) -> None:
+    app = _InputBarApp()
+    async with app.run_test() as pilot:
+        bar = app.query_one(InputBar)
+        bar.agent_running = True
+        bar.focus_input()
+        editor = bar.query_one(TextArea)
+        editor.post_message(events.Key(mark, mark))
+        await pilot.pause()
+        assert editor.text == mark
+        assert editor.render_line(0).text.strip() == mark
+        assert app.shell_request_count == 0
 
 
 @pytest.mark.asyncio
@@ -705,32 +705,35 @@ async def test_prompt_history_search_types_trigger_characters_as_query_text() ->
 
 
 @pytest.mark.parametrize(
-    ("prefix", "expected_count"),
+    ("before", "after", "expected_count"),
     [
-        ("", 1),
-        ("some text ", 1),
-        ("你好", 1),
-        ("user", 0),
+        ("", "", 1),
+        ("some text ", "", 1),
+        ("你好", "", 1),
+        ("user", "", 0),
+        ("@logo", "", 0),
+        # After a CJK character or non-ASCII punctuation a mark opens the list even inside a
+        # reference, and a pick then replaces only what follows it: a known limit, as on main
+        # after CJK, for a file name holding ``@`` right after such a character.
+        ("@图", "", 1),
+        ("你好\uff0c", "", 1),
+        ("\U0001f21a", "", 0),
+        ("a", "b @", 0),
     ],
 )
-@pytest.mark.asyncio
-async def test_input_bar_posts_file_trigger_only_at_file_boundaries(prefix: str, expected_count: int) -> None:
+async def test_input_bar_posts_file_trigger_only_at_file_boundaries(
+    before: str, after: str, expected_count: int
+) -> None:
     app = _InputBarApp()
-
     async with app.run_test() as pilot:
-        await pilot.pause()
-        input_bar = app.query_one(InputBar)
-        input_bar.value = prefix
-        input_bar.query_one("#chat-input", TextArea).focus()
-        await wait_for(
-            lambda: input_bar.query_one("#chat-input", TextArea).has_focus,
-            pilot=pilot,
-            description="control focus before interaction",
-        )
+        bar = app.query_one(InputBar)
+        bar.value = before + after
+        editor = bar.query_one(TextArea)
+        editor.focus()
+        editor.move_cursor((0, len(before)))
         await pilot.press("@")
-        await pilot.pause()
-
-    assert app.file_trigger_count == expected_count
+        assert editor.text == before + "@" + after
+        assert app.file_trigger_count == expected_count
 
 
 @pytest.mark.asyncio

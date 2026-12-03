@@ -24,7 +24,7 @@ You can also open a tab directly with `/settings <tab>`:
 | Models & Agents | `models` | Default agent, model roles, and request retries |
 | Safety | `safety` | Approval, working directory trust, credentials, diagnostics, and telemetry |
 | Sessions | `sessions` | Session titles, storage, and rollback snapshots |
-| Tools | `tools` | File search, images, web tools, agent questions, and workspace notices |
+| Tools | `tools` | File search, images, web tools, agent questions, and file change notices |
 | Notifications | `notifications` | Notification toggles, delivery methods, and events |
 
 For example, enter `/settings safety` to open the **Safety** tab directly.
@@ -119,9 +119,9 @@ If iCode cannot save a backup during upgrade, it leaves the older trust keys in 
 
 | Setting | Effect and notes | Takes effect |
 | --- | --- | --- |
-| Load working directory settings | Reads `.chrys/settings.yaml` in the current working directory and applies supported settings such as request retries, automatic session titles, and working directory notices. See [Working-directory settings](../../reference/settings.md#working-directory-settings) for allowed keys and override restrictions. | On close |
+| Load working directory settings | Reads `.chrys/settings.yaml` in the current working directory and applies supported settings such as request retries, automatic session titles, and file change notices. See [Working-directory settings](../../reference/settings.md#working-directory-settings) for allowed keys and override restrictions. | On close |
 | Load working directory hooks | Controls whether iCode loads hooks from `.chrys/hooks` in the current working directory; it does not affect user-level hooks. To create and validate hooks, see [Configure and write hooks](../extensions/hooks.md). For the complete configuration fields, see the [Hooks configuration reference](../../reference/hooks.md). | On close |
-| Load working directory skills | Controls whether iCode loads skills from `.agents/skills` in the current working directory; it does not affect your own skills directories. See [Install and use skills](../extensions/skills.md). | On close |
+| Load working directory skills | Controls whether iCode loads skills from `.agents/skills` in the session's working directory and in each reference folder of its workspace; it does not affect your own skills directories. The agent's own “Load from working & reference folders” option must also be on. See [Install and use skills](../extensions/skills.md). | On close |
 
 #### Credentials
 
@@ -220,11 +220,11 @@ Values are checked with the same rules the web tools use before they are saved, 
 | Show questions in the chat | When enabled, the agent's questions appear directly in the conversation. When disabled, they appear in a popup. | On close |
 | Ask-user timeout (seconds) | Sets how long iCode waits for an answer. When left blank, it uses the default value shown in the TUI. If no answer arrives before the timeout, iCode returns a timeout result to the agent. Set to `0` to wait until an answer arrives or the task is interrupted. When using an ACP client such as an IDE plugin, `ask_user` has no server-side time limit by default; to set one, use `--ask-user-timeout` when starting the ACP server. | On close |
 
-#### Workspace notice
+#### File changes
 
 | Setting | Effect and notes | Takes effect |
 | --- | --- | --- |
-| Workspace change notices | When processing a newly submitted prompt, iCode gives the agent a summary of working directory file changes since the previous prompt was submitted. This includes changes made by the current session's agent and its sub-agents, as well as changes made manually, by other programs, or by other iCode sessions. | On close |
+| File change notices | When processing a newly submitted prompt, iCode gives the agent a summary of working directory file changes since the previous prompt was submitted. This includes changes made by the current session's agent and its sub-agents, as well as changes made manually, by other programs, or by other iCode sessions. | On close |
 
 ### Notifications
 

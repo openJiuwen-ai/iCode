@@ -129,7 +129,7 @@ _WORKDIR_SKILLS_DORMANT = msg(
     fallback=(
         "Found working directory skills in {path}. They are not loaded automatically; to load them, turn on "
         "Load working directory skills under Settings → Safety → Working directory trust (workdir.skills_enabled) and keep the "
-        "agent's Load skills from working folder option on."
+        "agent's Load from working & reference folders option on."
     ),
 )
 _DORMANT_SOURCE_MESSAGES: Mapping[str, tuple[str, MessageDef]] = {

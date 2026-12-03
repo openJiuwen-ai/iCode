@@ -56,7 +56,7 @@ _ALLOWED_MEMORY_FILE_SUFFIXES = frozenset({".md", ".txt"})
 
 _ABSOLUTE_PATH_ERROR = msg(
     "tui.agent_config.memory.absolute_path_error",
-    fallback="Absolute path - Turn off Workspace relative",
+    fallback="Absolute path - Turn off Relative path",
 )
 _RESOLVED_AT_RUNTIME = msg(
     "tui.agent_config.memory.resolved_at_runtime",
@@ -64,11 +64,11 @@ _RESOLVED_AT_RUNTIME = msg(
 )
 _MISSING_IN_WORKSPACE = msg(
     "tui.agent_config.memory.missing_in_workspace",
-    fallback="Missing in current workspace",
+    fallback="Missing in current working directory",
 )
 _RELATIVE_PATH_ERROR = msg(
     "tui.agent_config.memory.relative_path_error",
-    fallback="Relative path - Enable Workspace relative",
+    fallback="Relative path - Enable Relative path",
 )
 _PREVIEW_NOTE = msg("tui.agent_config.memory.preview_note", fallback="  · {note}")
 _CURRENT_PATH = msg("tui.agent_config.memory.current_path", fallback="Current: {path}{note}")
@@ -77,7 +77,7 @@ _AUTO_LOAD_DESCRIPTION = msg(
     "tui.agent_config.memory.description",
     fallback=(
         "Pre-load reference content into the agent's system prompt at session start. Files and folders can be "
-        "absolute or workspace relative. Only .md and .txt files. Combined cap: 35,000 tokens."
+        "absolute or relative to the working directory. Only .md and .txt files. Combined cap: 35,000 tokens."
     ),
 )
 _FILES = msg("tui.agent_config.memory.files", fallback="Files")

@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -35,7 +35,7 @@ from chrys.orchestration.startup import RuntimeBootstrap
 from tests.support.platform_fakes import platform_with_config_dir
 from tests.support.symlinks import junction_or_skip, symlink_or_skip
 from tests.support.toasts import shown_toasts
-from tests.support.tui_app_harness import await_engine_startup
+from tests.support.tui_app_harness import ShutdownOnlyEngine, await_engine_startup, make_chrys_app
 from tests.support.tui_helpers import main_screen_parts
 from tests.support.workspace_registry import default_workspace_registry as default_workspace_registry
 from tests.support.workspace_registry import move_profile_to_legacy_path, retarget_workdir_alias, save_chat_session
@@ -1724,3 +1724,18 @@ async def test_failed_startup_build_settles_workspace_sidebar_after_dismissal(tm
             pilot=pilot,
         )
         assert not any(notice.title == "Agent startup failed" for notice in app._notifications)
+
+
+async def test_main_screen_reserves_its_slash_command_names_on_the_engine(tmp_path: Path) -> None:
+    """A message the TUI sends never invokes a skill its own command shadows, aliases included."""
+
+    class _Engine(ShutdownOnlyEngine):
+        reserved: frozenset[str] = frozenset()
+
+        def reserve_slash_names(self, names: Iterable[str]) -> None:
+            self.reserved = frozenset(names)
+
+    engine = _Engine()
+    app = make_chrys_app(tmp_path, engine=engine)
+    async with app.run_test():
+        assert {"help", "btw", "exit", "quit"} <= engine.reserved

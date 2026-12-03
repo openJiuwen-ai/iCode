@@ -11,7 +11,7 @@ from rich.text import Text
 
 from chrys.app.tui.util.removal import remove_all_shielded, remove_shielded
 from chrys.app.tui.widgets.chat.compaction_card import CompactionCard
-from chrys.app.tui.widgets.chat.context_fold import ContextFoldWidget
+from chrys.app.tui.widgets.chat.context_fold import ContextFoldBlock, place_context_fold
 from chrys.app.tui.widgets.chat.messages import (
     ERROR_RETRY_ACTION,
     AgentMessage,
@@ -611,14 +611,16 @@ class LiveTranscriptRenderer:
         # Recovered text mounts below the fold, with a fresh cursor.
         self._pause_answer_at_boundary()
         self._tools.end_group()
-        widget = ContextFoldWidget(
-            compressed_context_id,
-            summary,
-            freed_messages,
-            turn_range,
+        previous = self._query.last_transcript_content()
+        widget = place_context_fold(
+            previous,
+            ContextFoldBlock(compressed_context_id, summary, freed_messages, turn_range),
             resolve_message=self._resolve_message,
         )
-        await self._mount_segment_start(widget)
+        if widget is not None:
+            await self._mount_segment_start(widget)
+        elif self._process is not None and previous is not None:
+            self._process.begin_segment(previous)
 
     async def add_compaction_start(self, compaction_id: str) -> None:
         """Mount a live Phase-4 compaction card, closing the open tool group.

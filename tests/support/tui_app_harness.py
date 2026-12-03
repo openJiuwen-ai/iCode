@@ -21,6 +21,7 @@ from tests.support.notifications import RecordingNotificationDriver
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 
@@ -46,6 +47,9 @@ class ShutdownOnlyEngine:
         return self.execution().kind != "idle"
 
     async def shutdown(self) -> None:
+        return
+
+    def reserve_slash_names(self, _names: Iterable[str]) -> None:
         return
 
 

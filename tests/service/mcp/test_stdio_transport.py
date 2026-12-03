@@ -589,6 +589,8 @@ def test_display_path_keeps_ordinary_paths_verbatim() -> None:
     assert _display_path("/opt/homebrew/bin/uv") == "/opt/homebrew/bin/uv"
     assert _display_path("C:\\Tools\\uv.exe") == "C:\\Tools\\uv.exe"
     assert _display_path("/w/ünïcode/路径") == "/w/ünïcode/路径"
+    assert _display_path("C:\\Users\\山田\u3000太郎\\mcp\u00a0dir") == "C:\\Users\\山田\u3000太郎\\mcp\u00a0dir"
+    assert _display_path("/tmp/a\nb\u202ec\u2028d\udce2") == "/tmp/a\\nb\\u202ec\\u2028d\\udce2"
 
 
 class TestResolveSpawnExecutable:

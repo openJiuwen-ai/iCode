@@ -11,7 +11,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from chrys.app.tui.screens.agents.agent_draft_store import validate_mcp_draft
+from chrys.app.tui.screens.agents.import_mcp_dialog import _agent_conflict
 from chrys.app.tui.screens.agents.mcp_choices import (
+    MCPConflict,
     MCPConflictKind,
     collect_mcp_choices,
     comparable_mcp_config,
@@ -164,6 +167,11 @@ def test_different_connections_and_transports_remain_selectable() -> None:
     http = MCPServerConfig(name="remote", transport="http", url="https://example.com/a")
     assert mcp_choice_conflict(http, [stdio]) is None
     assert mcp_choice_conflict(replace(http, name="other", url="https://example.com/b"), [http]) is None
+    upper = replace(http, url="HTTPS://example.com/a")
+    assert mcp_choice_conflict(upper, [http]) == MCPConflict(MCPConflictKind.ADDED, "remote")
+    assert mcp_choice_conflict(replace(upper, name="other"), [http]) == MCPConflict(
+        MCPConflictKind.CONNECTION, "remote"
+    )
 
 
 def test_same_name_takes_precedence_over_connection_conflicts() -> None:
@@ -177,9 +185,12 @@ def test_same_name_takes_precedence_over_connection_conflicts() -> None:
     "transport,field,value",
     [
         ("stdio", "timeout", "30"),
+        ("stdio", "command", None),
         ("stdio", "command", 123),
         ("stdio", "args", "server"),
+        ("stdio", "args", 123),
         ("stdio", "args", [123]),
+        ("http", "url", None),
         ("http", "url", 123),
     ],
 )
@@ -206,6 +217,17 @@ def test_malformed_yaml_servers_do_not_hide_valid_siblings(
     assert choices.hidden_count == 1
     assert [choice.config.name for choice in choices.choices] == ["good"]
     assert len(source.tools.mcp) == 2
+    candidate = (
+        MCPServerConfig(name="fresh", transport="stdio", command="fresh-server")
+        if transport == "stdio"
+        else MCPServerConfig(name="fresh", transport="http", url="https://fresh.example/mcp")
+    )
+    assert mcp_choice_conflict(candidate, source.tools.mcp) is None
+    assert _agent_conflict(candidate, source.tools.mcp) is None
+    if field == "command":
+        assert validate_mcp_draft("Code", source) == ["Code: Server 'broken': command is required for stdio transport."]
+    if field == "url":
+        assert validate_mcp_draft("Code", source) == ["Code: Server 'broken': URL is required for HTTP transport."]
 
 
 def test_summaries_hide_credentials_arguments_and_url_query() -> None:

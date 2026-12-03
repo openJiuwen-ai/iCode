@@ -387,7 +387,7 @@ class _Host:
         )
         self._current = self.current
         self.permits = _HostPermits()
-        self.session = SimpleNamespace(mark_surface=lambda: None)
+        self.session = SimpleNamespace(mark_surface=lambda: None, reserved_slash_names=frozenset())
         self._bus = _Bus()
         self.session.session_id = "session-1"
         self.session.workspace = Workspace(primary_cwd=str(tmp_path))
