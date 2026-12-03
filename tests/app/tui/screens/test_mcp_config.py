@@ -1879,8 +1879,8 @@ async def test_guidance_hints_start_collapsed_for_seeded_false_config() -> None:
 @pytest.mark.parametrize(
     ("locale", "label", "placeholder"),
     [
-        ("en", "Working Directory", "Blank uses the workspace directory"),
-        ("zh-Hans", "工作目录", "留空则使用工作区目录"),
+        ("en", "Working Directory", "Blank uses the working directory"),
+        ("zh-Hans", "工作目录", "留空则使用工作目录"),
     ],
 )
 @pytest.mark.parametrize("width", [80, 120])

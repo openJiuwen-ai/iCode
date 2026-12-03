@@ -117,9 +117,14 @@ async def test_bound_workspace_shows_the_same_modal_and_chat_still_changes_direc
                 pilot=pilot,
             )
             dialog = app.screen
+            assert str(dialog.query_one("#confirm-container").border_title) == (
+                "Working directory and workspace fixed" if locale == "en" else "工作目录和工作区已固定"
+            )
             message = str(dialog.query_one("#confirm-message", Static).content)
             assert "/new" in message
-            assert ("bound to its workspace" if locale == "en" else "已绑定工作区") in message
+            assert (
+                "bound to its working directory and workspace" if locale == "en" else "已绑定工作目录和工作区"
+            ) in message
             main._workspace_actions.open_working_dir_picker()
             assert app.screen is dialog and changes == []
             close = dialog.query_one("#confirm-no")

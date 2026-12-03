@@ -98,7 +98,7 @@ iCode ignores leading and trailing whitespace in the text you enter for "Working
 
 "Working Directory" accepts a relative or absolute path. Relative paths are resolved against the current session's working directory.
 
-By default, the external agent's working directory must be within the current session's primary working directory or any additional working directory. To use a directory outside all of these locations, select "Allow cwd outside workspace". This option only relaxes directory validation; it does not change the external agent's file permissions. Before enabling it, confirm that the external agent program is trusted and check whether the target directory contains sensitive files.
+By default, the external agent's working directory must be within the current session's primary working directory or any additional working directory. To use a directory outside all of these locations, select "Allow any working directory". This option only relaxes directory validation; it does not change the external agent's file permissions. Before enabling it, confirm that the external agent program is trusted and check whether the target directory contains sensitive files.
 
 ## Adjust the external agent's configuration
 

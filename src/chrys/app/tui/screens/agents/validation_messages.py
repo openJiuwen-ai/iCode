@@ -22,7 +22,7 @@ COMPACTION_MAX_OUTPUT_TOKENS = msg(
     "tui.agent_config.compaction.max_output_tokens",
     fallback="Last Words Max Output Tokens ({minimum} - {maximum})",
 )
-ACP_ALLOW_EXTERNAL_CWD = msg("tui.acp.allow_external_cwd", fallback="Allow cwd outside workspace")
+ACP_ALLOW_EXTERNAL_CWD = msg("tui.acp.allow_external_cwd", fallback="Allow any working directory")
 MCP_TOOL_ACCESS_NONE = msg("tui.mcp.tool_access.none", fallback="No tools")
 MCP_SELECTED_TOOL_NAMES = msg("tui.mcp.selected_tool_names", fallback="Selected Tool Names")
 MCP_INITIALLY_VISIBLE_TOOLS = msg(
@@ -179,11 +179,14 @@ ACP_CWD_NUL = msg(
 )
 ACP_CWD_OUTSIDE = msg(
     "tui.agent_config.validation.acp.cwd_outside",
-    fallback="ACP working directory resolves outside all workspace roots.",
+    fallback="ACP working directory resolves outside the session's working directory and reference folders.",
 )
 ACP_CWD_OUTSIDE_ENABLE = msg(
     "tui.agent_config.validation.acp.cwd_outside_enable",
-    fallback="ACP working directory resolves outside all workspace roots; enable '{label}' to permit it.",
+    fallback=(
+        "ACP working directory resolves outside the session's working directory and reference folders; "
+        "enable '{label}' to permit it."
+    ),
 )
 ACP_ALLOW_EXTERNAL_CWD_BOOLEAN = msg(
     "tui.agent_config.validation.acp.allow_external_cwd_boolean",

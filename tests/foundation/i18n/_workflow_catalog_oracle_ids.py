@@ -48,6 +48,7 @@ WORKFLOW_MESSAGE_IDS = frozenset(
         "tui.workflow.directory_source_bound",
         "tui.workflow.button.ok",
         "tui.workflow.workspace_locked_title",
+        "tui.workflow.workspace_source_locked_title",
         "tui.workflow.workspace_locked",
         "tui.workflow.new_session",
         "tui.workflow.run_tab",

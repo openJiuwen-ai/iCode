@@ -729,7 +729,7 @@ def _preview(card: DirectoryPathCard) -> str:
         ("{existing}", "{ws}", "Current: {existing_resolved}"),
         ("{missing}", "{ws}", "Path does not exist"),
         ("prompts", "{ws}", "Current: {ws_prompts}"),
-        ("nowhere", "{ws}", "Missing in current workspace"),
+        ("nowhere", "{ws}", "Missing in current working directory"),
         ("prompts", "", "Resolved at session runtime"),
     ],
     ids=["absolute", "absolute-missing", "relative", "relative-missing", "relative-without-workspace"],
@@ -761,7 +761,7 @@ async def test_a_folder_card_explains_a_wrong_relative_choice(tmp_path: Path, re
     card = SkillDirCard(raw, index=0, workspace_cwd=str(tmp_path))
     async with _CardHost([card]).run_test(size=(120, 40)) as pilot:
         card.query_one(".sk-rel-cb", Checkbox).value = relative
-        expected = "Turn off Workspace relative" if relative else "Enable Workspace relative"
+        expected = "Turn off Relative path" if relative else "Enable Relative path"
         await wait_for(
             lambda: expected in _preview(card), pilot=pilot, description="the card explains the wrong choice"
         )
