@@ -937,7 +937,7 @@ Without `--json`, text mode writes final outputs to stdout in declaration order,
 
 #### JSON output
 
-JSON mode suppresses node states, `ctx.emit()` progress, and loop iteration messages on stderr. Warnings and errors still go to stderr. Once a run result is available, it is written to stdout as a single-line JSON object. The table lists all top-level fields; the structures of `diagnostics` and `outputs` follow below.
+JSON mode suppresses node states, `ctx.emit()` progress, and loop iteration messages on stderr. Warnings iCode already has when the command starts, and errors, are written there as JSON objects; a warning raised while the run executes, such as an MCP server that could not connect or a failed compaction, is not written in JSON mode. Once a run result is available, it is written to stdout as a single-line JSON object. The table lists all top-level fields; the structures of `diagnostics` and `outputs` follow below.
 
 | Field | Type and meaning |
 | --- | --- |
