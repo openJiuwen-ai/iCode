@@ -228,7 +228,7 @@ async def test_execute_disables_lazy_fetch_only_for_auto_approved_git(
     monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
     """Only an auto-approved Git query loses on-demand fetches."""
-    monkeypatch.setattr(shell_module, "git_supports_no_lazy_fetch", lambda: True)
+    monkeypatch.setattr(shell_module, "git_supports_no_lazy_fetch", lambda *_argv0: True)
     recorded: dict[str, bool] = {}
 
     async def fake_run(
@@ -247,3 +247,22 @@ async def test_execute_disables_lazy_fetch_only_for_auto_approved_git(
 
     assert recorded["sanitized"] is True
     assert recorded["no_lazy_fetch"] is (source == "auto")
+
+
+def test_git_capability_probes_the_resolved_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The probe must run the binary the sanitized PATH resolves, once per path."""
+    calls: list[list[str]] = []
+    monkeypatch.setattr(shell_module.shutil, "which", lambda argv0, path=None: "/resolved/git")
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(shell_module.subprocess, "run", fake_run)
+    shell_module._GIT_LAZY_FETCH_CAPABILITY.clear()
+    try:
+        assert shell_module.git_supports_no_lazy_fetch("git") is True
+        assert shell_module.git_supports_no_lazy_fetch("git") is True
+        assert calls == [["/resolved/git", "--no-lazy-fetch", "--version"]]
+    finally:
+        shell_module._GIT_LAZY_FETCH_CAPABILITY.clear()

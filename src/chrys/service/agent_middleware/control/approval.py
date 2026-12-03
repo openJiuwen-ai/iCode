@@ -403,6 +403,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         if tool_kind == KIND_SHELL:
             from chrys.service.tools.builtins.shell import (
                 git_supports_no_lazy_fetch,
+                is_git_command_argv0,
                 shell_approval_source,
                 shell_identity_is_renamed,
                 shell_name_for_tool,
@@ -462,8 +463,12 @@ class ApprovalMiddleware(FunctionMiddleware):
         # best-effort ``read_only`` shell filter.
         if tool_kind == KIND_SHELL and shell_command:
             if approval_safe is not None and approval_safe.safe and not sensitive_shell:
-                git_needs_lazy_guard = approval_safe.command is not None and approval_safe.command.argv[:1] == ("git",)
-                if not git_needs_lazy_guard or await asyncio.to_thread(git_supports_no_lazy_fetch):
+                git_argv0 = (
+                    approval_safe.command.argv[0]
+                    if approval_safe.command is not None and is_git_command_argv0(approval_safe.command.argv[0])
+                    else ""
+                )
+                if not git_argv0 or await asyncio.to_thread(git_supports_no_lazy_fetch, git_argv0):
                     validity.require_valid()
                     self._decisions.append(
                         _decision(

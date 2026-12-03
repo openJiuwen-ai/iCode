@@ -3996,7 +3996,7 @@
       ],
       "ApprovalMiddleware._process_with_evidence": [
         ["awaitable", "await call_next()", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(git_supports_no_lazy_fetch)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(git_supports_no_lazy_fetch, git_argv0)", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],

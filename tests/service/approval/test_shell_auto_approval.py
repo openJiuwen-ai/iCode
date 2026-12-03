@@ -270,7 +270,7 @@ async def test_git_auto_approval_requires_a_git_that_can_disable_lazy_fetch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """On Git without GIT_NO_LAZY_FETCH support, auto-approved queries could fetch."""
-    monkeypatch.setattr(shell_module, "git_supports_no_lazy_fetch", lambda: False)
+    monkeypatch.setattr(shell_module, "git_supports_no_lazy_fetch", lambda *_argv0: False)
     bus = EventBus()
     requests = await _record_requests(bus)
     middleware = _middleware(bus)
@@ -309,3 +309,23 @@ async def test_approval_source_reaches_the_shell_tool(approve: bool) -> None:
     await task
 
     assert seen["source"] == ("user" if approve else "auto")
+
+
+async def test_git_auto_approval_requires_a_resolvable_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the sanitized PATH cannot resolve Git, its capability is unknown: approve manually."""
+    monkeypatch.setattr(shell_module.shutil, "which", lambda *args, **kwargs: None)
+    bus = EventBus()
+    requests = await _record_requests(bus)
+    middleware = _middleware(bus)
+    called = AsyncMock()
+
+    task = asyncio.create_task(
+        middleware.process(FunctionInvocationContext(_shell_tool(), {"command": "git log --oneline"}), called)
+    )
+    await wait_for(lambda: len(requests) == 1, description="unresolved-git approval request")
+    assert called.await_count == 0
+
+    await bus.publish(ApprovalResponse(request_id=requests[0].request_id, approved=False, reason="test"))
+    await task
+
+    assert called.await_count == 0

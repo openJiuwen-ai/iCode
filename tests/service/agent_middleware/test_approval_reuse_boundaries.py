@@ -291,9 +291,23 @@ async def test_approved_command_starts_in_the_checked_directory(runtime, tmp_pat
     for name in ("_execute_pipe", "_execute_pty"):
         backend = getattr(ShellTools, name)
 
-        async def record(self, command, shell, cwd, timeout, reason="", *, argv=None, sanitized=False, backend=backend):
+        async def record(
+            self,
+            command,
+            shell,
+            cwd,
+            timeout,
+            reason="",
+            *,
+            argv=None,
+            sanitized=False,
+            no_lazy_fetch=False,
+            backend=backend,
+        ):
             started_in.append(cwd)
-            return await backend(self, command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized)
+            return await backend(
+                self, command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch
+            )
 
         monkeypatch.setattr(ShellTools, name, record)
 

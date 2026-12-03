@@ -27,6 +27,7 @@ import contextvars
 import functools
 import logging
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -379,30 +380,54 @@ keep the normal shell environment.
 """
 
 
-_git_no_lazy_fetch_supported: bool | None = None
+_GIT_LAZY_FETCH_CAPABILITY: dict[str, bool] = {}
+_SANITIZED_PATH: str | None = None
 
 
-def git_supports_no_lazy_fetch() -> bool:
-    """Whether PATH's Git understands ``--no-lazy-fetch`` (and its env var).
+def _sanitized_path() -> str:
+    """The PATH the sanitized execution environment gives children, computed once."""
+    global _SANITIZED_PATH
+    if _SANITIZED_PATH is None:
+        _SANITIZED_PATH = build_shell_subprocess_env().get("PATH", os.defpath)
+    return _SANITIZED_PATH
 
-    Older Git ignores ``GIT_NO_LAZY_FETCH``, so a partial clone can still start
-    an on-demand fetch. The approval layer uses this to decide whether a Git
-    query may be auto-approved without that guarantee.
+
+def is_git_command_argv0(argv0: str) -> bool:
+    """Whether a validated argv starts a Git invocation this gate must cover."""
+    return os.path.basename(argv0).lower() in {"git", "git.exe"}
+
+
+def resolved_git_executable(argv0: str = "git") -> str | None:
+    """The Git binary the sanitized execution environment would actually run."""
+    return shutil.which(argv0, path=_sanitized_path())
+
+
+def git_supports_no_lazy_fetch(argv0: str = "git") -> bool:
+    """Whether the Git binary execution resolves to understands ``--no-lazy-fetch``.
+
+    Probing the parent's PATH could bless a newer Git while the sanitized
+    environment (or Git Bash's own lookup) resolves an older one. Resolve
+    through the same PATH the child receives and probe that exact file,
+    caching per resolved path; an unresolvable Git is unsupported.
     """
-    global _git_no_lazy_fetch_supported
-    if _git_no_lazy_fetch_supported is None:
+    resolved = resolved_git_executable(argv0)
+    if resolved is None:
+        return False
+    cached = _GIT_LAZY_FETCH_CAPABILITY.get(resolved)
+    if cached is None:
         try:
             completed = subprocess.run(
-                ["git", "--no-lazy-fetch", "--version"],
+                [resolved, "--no-lazy-fetch", "--version"],
                 capture_output=True,
                 check=False,
                 timeout=10,
                 stdin=subprocess.DEVNULL,
             )
-            _git_no_lazy_fetch_supported = completed.returncode == 0
+            cached = completed.returncode == 0
         except OSError, subprocess.SubprocessError:
-            _git_no_lazy_fetch_supported = False
-    return _git_no_lazy_fetch_supported
+            cached = False
+        _GIT_LAZY_FETCH_CAPABILITY[resolved] = cached
+    return cached
 
 
 def _approval_safe_env(*, no_lazy_fetch: bool = False) -> dict[str, str]:
@@ -1183,8 +1208,15 @@ class ShellTools:
             if decision.command.execution == "exec":
                 argv = decision.command.argv
         # Only an auto-approved Git query loses on-demand fetches; a query the
-        # user approved keeps the terminal's normal lazy-fetch behavior.
-        no_lazy_fetch = sanitized and shell_approval_source.get() == "auto" and git_supports_no_lazy_fetch()
+        # user approved keeps the terminal's normal lazy-fetch behavior. The
+        # capability probe resolves Git through the same PATH the child gets.
+        git_argv0 = decision.command.argv[0] if decision.safe and decision.command is not None else ""
+        no_lazy_fetch = (
+            sanitized
+            and shell_approval_source.get() == "auto"
+            and is_git_command_argv0(git_argv0)
+            and git_supports_no_lazy_fetch(git_argv0)
+        )
 
         if tasks is None:
             return await self._run(
