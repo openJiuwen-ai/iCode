@@ -410,17 +410,17 @@ msgstr "此会话中没有可用的主题“{theme}”。"
 msgid "controls.settings_restart_required"
 msgstr "以下设置需重启后生效：{keys}。"
 
-#. English: Workspace change was cancelled.
-#. chrys-meta={"fingerprint":"5188e6445d9035f8732fe00d3d9094526ab8e0c8f45b72cf5a2a5b7b35c45144","multiline":false,"placeholders":[]}
+#. English: Changing the working directory or workspace was cancelled.
+#. chrys-meta={"fingerprint":"c3c927774cf8b8bfbc4c5ef7bc0727bb93ae0e62ef9a12b2b9d81120b4c5091d","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_change_cancelled"
-msgstr "已取消更改工作区。"
+msgstr "已取消更改工作目录或工作区。"
 
-#. English: Could not change workspace: {detail}
-#. chrys-meta={"fingerprint":"1cd5ac046b3ee9653c6218b84d18c5166b1cf48a2802b3e8c34d73b6d5d71775","multiline":false,"placeholders":["detail"]}
+#. English: Could not change the working directory or workspace: {detail}
+#. chrys-meta={"fingerprint":"7b563b2d4b6da69c22f92cd18f7c0a6fcd017775533fd058fd48f6b67f75304a","multiline":false,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_change_failed"
-msgstr "无法更改工作区：{detail}"
+msgstr "无法更改工作目录或工作区：{detail}"
 
 #. English: Cannot change the working directory: {path} does not exist.
 #. chrys-meta={"fingerprint":"a65947fbb2a1685469d4e7b418c5bd3b11d44b21ae07cfec374c9afcd4b5e9c8","multiline":false,"placeholders":["path"]}
@@ -434,11 +434,11 @@ msgstr "无法切换工作目录：{path} 不存在。"
 msgid "controls.workspace_session_changed"
 msgstr "当前会话已更改。"
 
-#. English: No active agent — cannot change workspace
-#. chrys-meta={"fingerprint":"88d664d319b260319f23708d3336d6eb7df69dc9773816d14e8ce597e6e29f96","multiline":false,"placeholders":[]}
+#. English: No active agent — cannot change the working directory or workspace
+#. chrys-meta={"fingerprint":"59117b498c6a079c77a01c094e971db6b5f4bf1795299c34b95e7c963a474664","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_switch_not_ready"
-msgstr "没有活动智能体，无法更改工作区"
+msgstr "没有活动智能体，无法更改工作目录或工作区"
 
 #. English: Engine not started
 #. chrys-meta={"fingerprint":"2a8ccddb08382fcd951232069e66cfa3747faa8a6bb4350c5c7d959f702d357a","multiline":false,"placeholders":[]}
@@ -1957,29 +1957,29 @@ msgstr "在 {path} 中发现工作目录钩子，但尚未加载。如需运行�
 #. English: Found working directory skills in {path}. They are not loaded
 #. automatically; to load them, turn on Load working directory skills under
 #. Settings → Safety → Working directory trust (workdir.skills_enabled) and
-#. keep the agent's Load skills from working folder option on.
-#. chrys-meta={"fingerprint":"31eef15589a88494ebc8e113c924c5d8a2408a9d675c5ce374dee32bd03e3698","multiline":false,"placeholders":["path"]}
+#. keep the agent's Load from working & reference folders option on.
+#. chrys-meta={"fingerprint":"b38b6a5bc16263e700af0ffb44dcf824cf78b00b51036ee6ebfe879770abb059","multiline":false,"placeholders":["path"]}
 #: src/chrys/foundation/config/warnings.py
 msgid "settings.workdir_skills_dormant"
-msgstr "在 {path} 中发现工作目录 Skills，不会自动加载。如需加载，请在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”（workdir.skills_enabled），并保持智能体的“从工作文件夹加载 Skills”选项开启。"
+msgstr "在 {path} 中发现工作目录 Skills，不会自动加载。如需加载，请在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”（workdir.skills_enabled），并保持智能体的“从工作目录和参考文件夹加载 Skills”选项开启。"
 
-#. English: Workspace change notices
-#. chrys-meta={"fingerprint":"5a97c1c496d19d152fde8fb46c8b00d790b570e106aaadba7f89a2cbc893dd51","multiline":false,"placeholders":[]}
+#. English: File change notices
+#. chrys-meta={"fingerprint":"719aa18e93f012eaf5f71d00e58be690eecf3e8bde884515d323fe9c0744dbf2","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.change_notice.enabled.label"
-msgstr "工作区变更通知"
+msgstr "文件变更通知"
 
-#. English: Workspace change notice entries
-#. chrys-meta={"fingerprint":"fd9ed282c3c98f56f458d59a50510ad1558811820cf32a6bce0f3e8fb7718b9f","multiline":false,"placeholders":[]}
+#. English: File change notice entries
+#. chrys-meta={"fingerprint":"70a3245cf2914b8a2beb447b89a8eb47fb74b2777e6803c7bf97e9720aeb63b3","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.change_notice.max_entries.label"
-msgstr "工作区变更通知条目数"
+msgstr "文件变更通知条目数"
 
-#. English: Recent workspaces to keep
-#. chrys-meta={"fingerprint":"589e95ce05a41e68068b80d7e939bdcc06e71d292c5c1a721f24c43b3c3e0ec4","multiline":false,"placeholders":[]}
+#. English: Recent working directories to keep
+#. chrys-meta={"fingerprint":"afb93c94c034476b3c9bd96e2a142a4c241bb85c56b0ab13c2b7e6aeb194e3ee","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.mru_max_entries.label"
-msgstr "保留的最近工作区数"
+msgstr "保留的最近工作目录数"
 
 #. English: {var} is invalid for httpx and was ignored ({value}). Remove or fix
 #. this environment value.
@@ -2091,18 +2091,18 @@ msgstr "⚠ 已中断"
 msgid "tui.acp.add_item"
 msgstr "+ 添加{label}"
 
-#. English: Allow cwd outside workspace
-#. chrys-meta={"fingerprint":"f1223f8fbeb2d6789c505296b73f1b9f2664626b01f03da041b82aa08a3805d3","multiline":false,"placeholders":[]}
+#. English: Allow any working directory
+#. chrys-meta={"fingerprint":"ff8b59b65c3d5fb30534803ddc460a3a8e49e19658e448cffb6323d1c8746e7c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.acp.allow_external_cwd"
-msgstr "允许 cwd 位于工作区外"
+msgstr "允许任意工作目录"
 
-#. English: Permit a working directory that resolves outside the workspace
-#. roots
-#. chrys-meta={"fingerprint":"a4e98c24bed625b318fcc584a12a2122e5acc9293d0f1ff3099cb9d956ff8184","multiline":false,"placeholders":[]}
+#. English: Permit a working directory that resolves outside the session's
+#. working directory and reference folders
+#. chrys-meta={"fingerprint":"ad489b8b83f9a6b041a47cf81f6ee951e0c9ec5a51ad4d7e5951d6933ff80303","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/acp.py
 msgid "tui.acp.allow_external_cwd_description"
-msgstr "允许工作目录解析到工作区根目录之外"
+msgstr "允许工作目录解析到会话工作目录和参考文件夹之外"
 
 #. English: Argument
 #. chrys-meta={"fingerprint":"9daae077a300bfeea1d5d80d69df5fda634841864acd7a9a92c9ede37c524575","multiline":false,"placeholders":[]}
@@ -2339,11 +2339,11 @@ msgstr "值"
 msgid "tui.acp.placeholder.variable_name"
 msgstr "变量名"
 
-#. English: Blank uses workspace primary directory
-#. chrys-meta={"fingerprint":"172dcdc46569bb75663b9dc6e3fe644301c319bd6a479581fa455fbc8767a7e0","multiline":false,"placeholders":[]}
+#. English: Blank uses the working directory
+#. chrys-meta={"fingerprint":"ade0dad75adf1dacd8a1dfb5dc3527e68d697eeab1d0444cfcac9b29e2f733c1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/acp.py
 msgid "tui.acp.placeholder.working_directory"
-msgstr "留空则使用工作区主目录"
+msgstr "留空则使用工作目录"
 
 #. English: Result
 #. chrys-meta={"fingerprint":"26e6b71d0b6f7f7005eaeef64cfb341a12d773a71146d47e74b8fd377399b911","multiline":false,"placeholders":[]}
@@ -2618,11 +2618,11 @@ msgstr "无法移除最后一个智能体配置——必须至少保留一个。
 msgid "tui.agent_config.last_main_agent"
 msgstr "无法移除最后一个主智能体配置——请先添加另一个配置。"
 
-#. English: Absolute path - Turn off Workspace relative
-#. chrys-meta={"fingerprint":"4c4597bcea777e5ad2ff42b6fadef12f1ff39ae8523fbe51fbe4d3e2879016c8","multiline":false,"placeholders":[]}
+#. English: Absolute path - Turn off Relative path
+#. chrys-meta={"fingerprint":"95ca5e2447ccd020bc60d50f6853c78903676af5adde2ad706fdfc8d0cd6b406","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.absolute_path_error"
-msgstr "这是绝对路径 - 请关闭“工作区相对路径”"
+msgstr "这是绝对路径 - 请关闭“相对路径”"
 
 #. English: + Add File
 #. chrys-meta={"fingerprint":"f0b40cb205c4efa5fb6652cd81b730508ac06b53622d13c652f9560cda836d31","multiline":false,"placeholders":[]}
@@ -2643,12 +2643,12 @@ msgid "tui.agent_config.memory.current_path"
 msgstr "当前：{path}{note}"
 
 #. English: Pre-load reference content into the agent's system prompt at
-#. session start. Files and folders can be absolute or workspace relative. Only
-#. .md and .txt files. Combined cap: 35,000 tokens.
-#. chrys-meta={"fingerprint":"7ee0788ae3d0e6e3d85d0a23e06efafab298957e4cc4526257796d00b691c810","multiline":false,"placeholders":[]}
+#. session start. Files and folders can be absolute or relative to the working
+#. directory. Only .md and .txt files. Combined cap: 35,000 tokens.
+#. chrys-meta={"fingerprint":"17ca8e90d3648bfd171cdb535499db1d0a8b0b325a7c786707fa5be635e4ab5c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.description"
-msgstr "在会话开始时将参考内容预加载到智能体的系统提示词中。文件和文件夹可使用绝对路径或工作区相对路径。仅支持 .md 和 .txt 文件。总上限：35,000 个词元。"
+msgstr "在会话开始时将参考内容预加载到智能体的系统提示词中。文件和文件夹可使用绝对路径或相对工作目录的路径。仅支持 .md 和 .txt 文件。总上限：35,000 个词元。"
 
 #. English: No memory files configured
 #. chrys-meta={"fingerprint":"46bbde694c685f3ec72e667bc0163f1cb9e67832d2ebc7a3a130b4e32d7a1c8f","multiline":false,"placeholders":[]}
@@ -2765,11 +2765,11 @@ msgstr "每个文件夹会先加载自身文件，再加载最多 {maximum_depth
 msgid "tui.agent_config.memory.folders"
 msgstr "文件夹"
 
-#. English: Missing in current workspace
-#. chrys-meta={"fingerprint":"f3a14b222d8a443dd8b95290a39d6cae1867d4662251bbdc08514b69acb073f5","multiline":false,"placeholders":[]}
+#. English: Missing in current working directory
+#. chrys-meta={"fingerprint":"7f75f1066db76f194318d0b360634d775a3ec1e647f9195d3768f11da1ae1b9c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.missing_in_workspace"
-msgstr "当前工作区中不存在"
+msgstr "当前工作目录中不存在"
 
 #. English:   · {note}
 #. chrys-meta={"fingerprint":"010b6c8128c1a86949b86c5b6eac14bf1dbc2a8d04a7ef3f08cb244212c6c70c","multiline":false,"placeholders":["note"]}
@@ -2777,11 +2777,11 @@ msgstr "当前工作区中不存在"
 msgid "tui.agent_config.memory.preview_note"
 msgstr "  · {note}"
 
-#. English: Relative path - Enable Workspace relative
-#. chrys-meta={"fingerprint":"7db87795c06eea8d55fec5950707dc7254ae6420e89ce8d82a099009c0524f57","multiline":false,"placeholders":[]}
+#. English: Relative path - Enable Relative path
+#. chrys-meta={"fingerprint":"5741ef4cdf92cd75d63232bcbc1829b00e90d6fe1bfbb60e5f983b6d7432fa1e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.relative_path_error"
-msgstr "这是相对路径 - 请启用“工作区相对路径”"
+msgstr "这是相对路径 - 请启用“相对路径”"
 
 #. English: Resolved at session runtime
 #. chrys-meta={"fingerprint":"79ac14ca3209e2d8ad8475599d8ea620fef71f3ac11c8312f7ca6725dbc7eebf","multiline":false,"placeholders":[]}
@@ -2841,11 +2841,11 @@ msgstr ""
 msgid "tui.agent_config.path_entry.browse"
 msgstr "浏览"
 
-#. English: Workspace relative
-#. chrys-meta={"fingerprint":"6ecdc0c8fa786951d94fabaf21e3ef8c26b72f1e68f7eeb8ec2d6f649f8b7409","multiline":false,"placeholders":[]}
+#. English: Relative path
+#. chrys-meta={"fingerprint":"d696d56d1b36bf9ede7ecc9e7a62307c22bb05269eb95dc1d4ac9fd7f0371b6b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/path_entry.py
 msgid "tui.agent_config.path_entry.workspace_relative"
-msgstr "工作区相对路径"
+msgstr "相对路径"
 
 #. English: {name} (modified)
 #. chrys-meta={"fingerprint":"414a9f72268e89f78261e39e01351bf0067b2a85f79c9642334938229b55accf","multiline":false,"placeholders":["name"]}
@@ -2897,11 +2897,11 @@ msgstr "智能体已移除"
 msgid "tui.agent_config.saved"
 msgstr "智能体配置已保存"
 
-#. English: Absolute path - Turn off Workspace relative
-#. chrys-meta={"fingerprint":"4c4597bcea777e5ad2ff42b6fadef12f1ff39ae8523fbe51fbe4d3e2879016c8","multiline":false,"placeholders":[]}
+#. English: Absolute path - Turn off Relative path
+#. chrys-meta={"fingerprint":"95ca5e2447ccd020bc60d50f6853c78903676af5adde2ad706fdfc8d0cd6b406","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.absolute_path_error"
-msgstr "这是绝对路径 - 请关闭“工作区相对路径”"
+msgstr "这是绝对路径 - 请关闭“相对路径”"
 
 #. English: + Add
 #. chrys-meta={"fingerprint":"6ef2165c13c7ddb9d75eea643ddc7fb9c83bc3db81aaa0b56f4f9ef5dbac73bd","multiline":false,"placeholders":[]}
@@ -2915,12 +2915,12 @@ msgstr "+ 添加"
 msgid "tui.agent_config.skills.allowed_extensions"
 msgstr "允许的脚本扩展名"
 
-#. English: Also auto-loaded when Load skills from working folder and Load
-#. working directory skills are on
-#. chrys-meta={"fingerprint":"a0d79e763a4cc9abe788ed755de87506630af4f7ef530b265e44bf426150af65","multiline":false,"placeholders":[]}
+#. English: Also auto-loaded when Load from working & reference folders and
+#. Load working directory skills are on
+#. chrys-meta={"fingerprint":"6c61b4fa1e2838913b5946df7c62b98385e91ca18a74edaa7fb0002767fd7d0c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.auto_load_covered"
-msgstr "开启“从工作文件夹加载 Skills”和“加载工作目录 Skills”后，也会自动加载"
+msgstr "开启“从工作目录和参考文件夹加载 Skills”和“加载工作目录 Skills”后，也会自动加载"
 
 #. English: Current: {path}{note}
 #. chrys-meta={"fingerprint":"ee8d7834268ff7bbfeb4c2af55076f6d2688400865331e6ed66bb14dec4f39d5","multiline":false,"placeholders":["note","path"]}
@@ -2965,26 +2965,26 @@ msgstr "从用户文件夹加载 Skills（如果存在）"
 msgid "tui.agent_config.skills.load_user_folder_tooltip"
 msgstr "从主目录中跨工具共享的 agents Skill 目录自动加载 Skills。"
 
-#. English: Load skills from working folder (if present)
-#. chrys-meta={"fingerprint":"0947f3ac2fa313a65b295ce84b3d0803c65befae786b812faced8e16a9f34df1","multiline":false,"placeholders":[]}
+#. English: Load from working & reference folders (if present)
+#. chrys-meta={"fingerprint":"9edd181e36af6f6398fcc914ded101328d162c49fcffc8e097a3d557df062a54","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.load_working_folder"
-msgstr "从工作文件夹加载 Skills（如果存在）"
+msgstr "从工作目录和参考文件夹加载 Skills（如果存在）"
 
 #. English: Auto-load skills from the agents skills directory under the current
-#. working folder when Load working directory skills is on under Settings →
-#. Safety → Working directory trust. Reloaded automatically when the working
-#. directory changes (/chdir or file picker).
-#. chrys-meta={"fingerprint":"668ea359999c6ce8799f9f43bb9914ff7ca4bfc01a97d048c380b287ef4eb519","multiline":false,"placeholders":[]}
+#. working folder and the workspace's reference folders when Load working
+#. directory skills is on under Settings → Safety → Working directory trust.
+#. Reloaded automatically when the working directory or workspace changes.
+#. chrys-meta={"fingerprint":"efbbdfd7193a962602de65dfb68305c8e1560b243b38dca5687c8e5db306bc4d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.load_working_folder_tooltip"
-msgstr "在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”后，从当前工作文件夹下的 agents Skill 目录自动加载 Skills。工作区 cwd 发生变化（/chdir 或文件选择器）时会自动重新加载。"
+msgstr "在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”后，从当前工作文件夹和工作区参考文件夹下的 agents Skill 目录自动加载 Skills。工作目录或工作区变化时会自动重新加载。"
 
-#. English: Missing in current workspace
-#. chrys-meta={"fingerprint":"f3a14b222d8a443dd8b95290a39d6cae1867d4662251bbdc08514b69acb073f5","multiline":false,"placeholders":[]}
+#. English: Missing in current working directory
+#. chrys-meta={"fingerprint":"7f75f1066db76f194318d0b360634d775a3ec1e647f9195d3768f11da1ae1b9c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.missing_in_workspace"
-msgstr "当前工作区中不存在"
+msgstr "当前工作目录中不存在"
 
 #. English: Path does not exist
 #. chrys-meta={"fingerprint":"c76632a774fcf1a6756a52db56f4fcbe3759b435a55f19ddba64122caf6bb7e3","multiline":false,"placeholders":[]}
@@ -3028,11 +3028,11 @@ msgstr "relative\\path\\to\\skills"
 msgid "tui.agent_config.skills.preview_note"
 msgstr "  · {note}"
 
-#. English: Relative path - Enable Workspace relative
-#. chrys-meta={"fingerprint":"7db87795c06eea8d55fec5950707dc7254ae6420e89ce8d82a099009c0524f57","multiline":false,"placeholders":[]}
+#. English: Relative path - Enable Relative path
+#. chrys-meta={"fingerprint":"5741ef4cdf92cd75d63232bcbc1829b00e90d6fe1bfbb60e5f983b6d7432fa1e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.relative_path_error"
-msgstr "这是相对路径 - 请启用“工作区相对路径”"
+msgstr "这是相对路径 - 请启用“相对路径”"
 
 #. English: Resolved at session runtime
 #. chrys-meta={"fingerprint":"79ac14ca3209e2d8ad8475599d8ea620fef71f3ac11c8312f7ca6725dbc7eebf","multiline":false,"placeholders":[]}
@@ -3460,18 +3460,19 @@ msgstr "ACP 配置选项 {key} 必须是字符串或布尔值。"
 msgid "tui.agent_config.validation.acp.cwd_nul"
 msgstr "ACP 工作目录不得包含嵌入的 NUL。"
 
-#. English: ACP working directory resolves outside all workspace roots.
-#. chrys-meta={"fingerprint":"5fb42f54956083834cba0a0cfa6f5ef7e3717a12c2fb7604e2606f9a7e594841","multiline":false,"placeholders":[]}
+#. English: ACP working directory resolves outside the session's working
+#. directory and reference folders.
+#. chrys-meta={"fingerprint":"901d493666560cdb56cbf986a319211157c6024ced4daa3bc08ff3054c165b48","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.acp.cwd_outside"
-msgstr "ACP 工作目录解析后位于所有工作区根目录之外。"
+msgstr "ACP 工作目录解析后位于会话工作目录和参考文件夹之外。"
 
-#. English: ACP working directory resolves outside all workspace roots; enable
-#. '{label}' to permit it.
-#. chrys-meta={"fingerprint":"e966aaf8a387254eb2aa0c541c0409c7daf53fbe2d5cf438a336d176ee0d2f4d","multiline":false,"placeholders":["label"]}
+#. English: ACP working directory resolves outside the session's working
+#. directory and reference folders; enable '{label}' to permit it.
+#. chrys-meta={"fingerprint":"d2f8a71da02f8e2af36eade4100b7c6bf4e4947663bd707a30a4d39f4543c52b","multiline":false,"placeholders":["label"]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.acp.cwd_outside_enable"
-msgstr "ACP 工作目录解析后位于所有工作区根目录之外；启用“{label}”即可允许。"
+msgstr "ACP 工作目录解析后位于会话工作目录和参考文件夹之外；启用“{label}”即可允许。"
 
 #. English: ACP working directory must be a string.
 #. chrys-meta={"fingerprint":"c5a4639171e746a810f1e97813f0de66e746761342ffb2ae4ed34f7c0519eb80","multiline":false,"placeholders":[]}
@@ -4415,11 +4416,11 @@ msgstr "正在启动会话"
 msgid "tui.agent_load.title.switching"
 msgstr "正在切换智能体"
 
-#. English: Loading Workspace
-#. chrys-meta={"fingerprint":"70c163f85eeb4d605cccb95eb8d63a6181455227e044ebdb3e74b397c4124c2f","multiline":false,"placeholders":[]}
+#. English: Changing Working Directory or Workspace
+#. chrys-meta={"fingerprint":"e645a220dbf4a65a153248f34c87c2b7e7e5d56f524a84c9cf65903ff3a8fe75","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/dialog_controllers.py
 msgid "tui.agent_load.title.workspace"
-msgstr "正在加载工作区"
+msgstr "正在切换工作目录或工作区"
 
 #. English: Agents
 #. chrys-meta={"fingerprint":"a5bb9560e9ea162c7ee9c240168ee643410fbf17779975cc28a71308ea717fb7","multiline":false,"placeholders":[]}
@@ -9483,11 +9484,11 @@ msgstr "值"
 msgid "tui.mcp.placeholder.variable_name"
 msgstr "变量名"
 
-#. English: Blank uses the workspace directory
-#. chrys-meta={"fingerprint":"029cc79f4d949160901b9fdab18152bdd91836373ced6085dd1c69774ccd0f68","multiline":false,"placeholders":[]}
+#. English: Blank uses the working directory
+#. chrys-meta={"fingerprint":"ade0dad75adf1dacd8a1dfb5dc3527e68d697eeab1d0444cfcac9b29e2f733c1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/mcp.py
 msgid "tui.mcp.placeholder.working_directory"
-msgstr "留空则使用工作区目录"
+msgstr "留空则使用工作目录"
 
 #. English: When enabled, only loader controls and the optional initially
 #. visible tools are sent first. The model can load other tools from the
@@ -12329,11 +12330,11 @@ msgid "tui.settings.hint.workdir.hooks_enabled"
 msgstr "加载各会话主工作目录中 .chrys/hooks 定义的钩子，与全局钩子一起生效。"
 
 #. English: Allow agents to load skills from .agents/skills in the working
-#. directory and workspace folders.
-#. chrys-meta={"fingerprint":"89af5442438eac612ccf3d6f966c898a027d7ac44d1145094214c7e04d6ec6c1","multiline":false,"placeholders":[]}
+#. directory and the workspace's reference folders.
+#. chrys-meta={"fingerprint":"7840922c819f3f4795156ad7087141cc798a2c8791de17e03e843da45c0feef4","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.workdir.skills_enabled"
-msgstr "允许智能体加载工作目录和工作区文件夹中 .agents/skills 的 Skills。"
+msgstr "允许智能体加载工作目录和工作区参考文件夹中 .agents/skills 的 Skills。"
 
 #. English: Tell the agent about files changed outside the conversation at turn
 #. boundaries.
@@ -12611,11 +12612,11 @@ msgstr "网络搜索"
 msgid "tui.settings.section.workdir_trust"
 msgstr "工作目录信任"
 
-#. English: Workspace notice
-#. chrys-meta={"fingerprint":"aa4488f123ca462486e1f2934b0b087a6c09d32ca9c1eea746d3416e720ec426","multiline":false,"placeholders":[]}
+#. English: File changes
+#. chrys-meta={"fingerprint":"1911e400ac0ed9536aa4a68cbc48f345dc4258dd6a9a46e76fb4e8c309225427","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.workspace_notice"
-msgstr "工作区通知"
+msgstr "文件变更"
 
 #. English: Use active model
 #. chrys-meta={"fingerprint":"a6a8baac82e3808fb1c8b1dfd244f9cdb5475706c6e52aa4fb182c015c452e19","multiline":false,"placeholders":[]}
@@ -17851,19 +17852,19 @@ msgstr "请等待当前执行结束后再启动工作流。"
 msgid "tui.workflow.working_directory"
 msgstr "工作目录"
 
-#. English: This workflow session is bound to its workspace. Once a run has
-#. started, the workspace cannot be changed. Use /new to create a session in
-#. another directory.
-#. chrys-meta={"fingerprint":"4ad383c9b19698e6909f203cc110821b544ee1f2bbd40ae2577b8a9c1e05848b","multiline":false,"placeholders":[]}
+#. English: This workflow session is bound to its working directory and
+#. workspace. Once a run has started, they cannot be changed. Use /new to
+#. create a session in another directory.
+#. chrys-meta={"fingerprint":"4ed0f2e1046e37d6c43546f6b6fc1c1967642f7c8b1ffcf7b067775f115b07cc","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_locked"
-msgstr "此工作流会话已绑定工作区，运行后无法更改。若要在其他目录运行，请使用 /new 创建新会话。"
+msgstr "此工作流会话已绑定工作目录和工作区，运行后无法更改。若要在其他目录运行，请使用 /new 创建新会话。"
 
-#. English: Workspace fixed
-#. chrys-meta={"fingerprint":"824d481917abc7f6a3ca093036bfaa2a671fd07e28e259bbec8525e608f70c9b","multiline":false,"placeholders":[]}
+#. English: Working directory and workspace fixed
+#. chrys-meta={"fingerprint":"88e2844e331ec5ed7b5519684f61184b0204e052ac90a038d4409e7e2f756af1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_locked_title"
-msgstr "工作区已固定"
+msgstr "工作目录和工作区已固定"
 
 #. English: This workflow is located in the current working directory. Create a
 #. new session to select a workflow in another directory.
@@ -17871,6 +17872,12 @@ msgstr "工作区已固定"
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_source_locked"
 msgstr "此工作流位于当前工作目录中。若要选择其他目录中的工作流，请创建新会话。"
+
+#. English: Working directory fixed
+#. chrys-meta={"fingerprint":"43f22171bdd7b433a4f991d5aaa743e2581b2d889c543ccdcbac90ebb164e2ea","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.workspace_source_locked_title"
+msgstr "工作目录已固定"
 
 #. English: Change Directory
 #. chrys-meta={"fingerprint":"cc941c2fb565381957361f1a039e0003802bdc59695d0089ceba4e88b1a8c017","multiline":false,"placeholders":[]}

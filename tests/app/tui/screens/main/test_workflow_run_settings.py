@@ -197,6 +197,7 @@ async def test_default_model_only_for_kernel_nodes(tmp_path: Path, monkeypatch: 
             ),
             pilot=pilot,
         )
+        assert str(app.screen.query_one("#confirm-container").border_title) == "Working directory fixed"
         assert "current working directory" in str(app.screen.query_one("#confirm-message", Static).content)
         assert main._workflow.workdir == str(project)
 

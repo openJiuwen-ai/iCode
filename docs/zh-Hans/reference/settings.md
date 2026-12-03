@@ -81,7 +81,7 @@ llm:
 | `ui.approval.defer_while_judging` | 无 | `true` | 布尔值；自动模式下，TUI 是否只在审批裁判模型标记调用或评估失败时才弹出审批对话框。`false` 表示评估期间立即弹出。ACP 服务器和 `icode run` 不受影响 |
 | `workdir.config_enabled` | 无 | `false` | 布尔值；是否加载各会话主工作目录的 `.chrys/settings.yaml`，必须在用户设置中启用 |
 | `workdir.hooks_enabled` | 无 | `false` | 布尔值；是否加载工作目录 `.chrys/hooks` 中的 Hooks，必须在用户设置中启用，不影响用户级 Hooks |
-| `workdir.skills_enabled` | 无 | `false` | 布尔值；是否加载会话主工作目录的 `.agents/skills`，以及会话工作区中每个参考文件夹的 `.agents/skills`（按工作区文件夹顺序）。必须在用户设置中启用；智能体自身的“从工作文件夹加载 Skills”选项也需保持开启。工作流节点不加载参考文件夹中的 Skills |
+| `workdir.skills_enabled` | 无 | `false` | 布尔值；是否加载会话主工作目录的 `.agents/skills`，以及会话工作区中每个参考文件夹的 `.agents/skills`（按工作区文件夹顺序）。必须在用户设置中启用；智能体自身的“从工作目录和参考文件夹加载 Skills”选项也需保持开启。工作流节点不加载参考文件夹中的 Skills |
 
 使用 `/approval bypass` 可切换到绕过模式并将其保存为默认值。如果设置了 `CHRYS_DEFAULT_APPROVAL_MODE`，启动时优先使用该环境变量的值，设置面板会将其显示为只读。每次 TUI 以绕过模式启动时，都会提醒你工具调用将跳过审批。
 

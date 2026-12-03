@@ -228,7 +228,7 @@ _COMMAND_PLACEHOLDER = msg(
 _WORKING_DIRECTORY = msg("tui.mcp.working_directory", fallback="Working Directory")
 _WORKING_DIRECTORY_PLACEHOLDER = msg(
     "tui.mcp.placeholder.working_directory",
-    fallback="Blank uses the workspace directory",
+    fallback="Blank uses the working directory",
 )
 _HTTP_OPTIONS = msg("tui.mcp.http_options", fallback="HTTP Options")
 _STDIO_OPTIONS = msg("tui.mcp.stdio_options", fallback="STDIO Options")

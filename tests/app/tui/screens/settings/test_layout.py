@@ -80,7 +80,7 @@ def test_tools_tab_lists_each_tool_category_as_its_own_section() -> None:
             ],
         ),
         ("Ask user", ["tools.ask_user.inline", "tools.ask_user.timeout_seconds"]),
-        ("Workspace notice", ["workspace.change_notice.enabled"]),
+        ("File changes", ["workspace.change_notice.enabled"]),
     ]
 
 

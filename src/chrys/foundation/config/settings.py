@@ -694,7 +694,9 @@ _LABEL_UI_THEME = msg("settings.ui.theme.label", fallback="Theme")
 _LABEL_UI_LOCALE = msg("settings.ui.locale.label", fallback="UI Language")
 _LABEL_UI_CHAT_IMAGE_GRAPHICS = msg("settings.ui.chat.image_graphics.label", fallback="Full-color images")
 _LABEL_UI_EDITOR_KEYMAP = msg("settings.ui.editor.keymap.label", fallback="Editor keymap")
-_LABEL_WORKSPACE_MRU_MAX_ENTRIES = msg("settings.workspace.mru_max_entries.label", fallback="Recent workspaces to keep")
+_LABEL_WORKSPACE_MRU_MAX_ENTRIES = msg(
+    "settings.workspace.mru_max_entries.label", fallback="Recent working directories to keep"
+)
 _LABEL_APPROVAL_TIMEOUT_SECONDS = msg(
     "settings.approval.timeout_seconds.label", fallback="Human approval timeout (seconds)"
 )
@@ -722,10 +724,10 @@ _LABEL_MUTATIONS_SNAPSHOT_SKIP_BINARY = msg(
     "settings.mutations.snapshot.skip_binary.label", fallback="Skip binary files in snapshots"
 )
 _LABEL_WORKSPACE_CHANGE_NOTICE_ENABLED = msg(
-    "settings.workspace.change_notice.enabled.label", fallback="Workspace change notices"
+    "settings.workspace.change_notice.enabled.label", fallback="File change notices"
 )
 _LABEL_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES = msg(
-    "settings.workspace.change_notice.max_entries.label", fallback="Workspace change notice entries"
+    "settings.workspace.change_notice.max_entries.label", fallback="File change notice entries"
 )
 _LABEL_ROLLBACK_SNAPSHOTS_KEEP = msg("settings.rollback.snapshots_keep.label", fallback="Rollback snapshots to keep")
 _LABEL_OTEL_ENABLED = msg("settings.otel.enabled.label", fallback="OpenTelemetry export")
