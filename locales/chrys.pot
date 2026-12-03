@@ -10189,6 +10189,12 @@ msgstr ""
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.warning.responses_store_continuation"
 msgstr ""
+#. English: Model profile file was not found on disk; removed the stale entry.
+#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.delete.file_missing"
+msgstr ""
+
 
 #. English: Set up model
 #. chrys-meta={"fingerprint":"f1ef5c854f61637720b4f43175c18baa5e04582d0692aeaf615eed03015f9e58","multiline":false,"placeholders":[]}

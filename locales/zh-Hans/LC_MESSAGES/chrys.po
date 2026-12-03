@@ -19645,3 +19645,9 @@ msgstr "工作区列表无法保存：{reason}"
 #~ msgid "workspaces.registry_invalid_row"
 #~ msgstr "无法读取 {path} 中的工作区列表。第 {row} 条的 {field} 字段有误：{reason}"
 
+
+#. English: Model profile file was not found on disk; removed the stale entry.
+#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.delete.file_missing"
+msgstr "模型配置文件在磁盘上已不存在，已从列表中移除过时条目。"
