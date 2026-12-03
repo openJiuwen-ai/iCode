@@ -3,7 +3,7 @@
 
 msgid ""
 msgstr ""
-"Project-Id-Version: Chrys 0.38.0\n"
+"Project-Id-Version: Chrys 0.38.1\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
 "POT-Creation-Date: 2026-01-01 00:00+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
@@ -9949,6 +9949,12 @@ msgstr ""
 msgid "tui.model_config.correction_separator"
 msgstr ""
 
+#. English: Model profile file was not found on disk; removed the stale entry.
+#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.delete.file_missing"
+msgstr ""
+
 #. English: Extra Options
 #. chrys-meta={"fingerprint":"b731f916669e207f09e253cf50283ccb867c089c766b049a2d5d59f0ee8ac345","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/models/screen.py
@@ -10548,12 +10554,6 @@ msgstr ""
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.warning.responses_store_continuation"
 msgstr ""
-#. English: Model profile file was not found on disk; removed the stale entry.
-#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/models/screen.py
-msgid "tui.model_config.delete.file_missing"
-msgstr ""
-
 
 #. English: Set up model
 #. chrys-meta={"fingerprint":"f1ef5c854f61637720b4f43175c18baa5e04582d0692aeaf615eed03015f9e58","multiline":false,"placeholders":[]}
