@@ -16409,6 +16409,12 @@ msgstr ""
 msgid "tui.transcript.fold.compressed"
 msgstr ""
 
+#. English: Summary {n}
+#. chrys-meta={"fingerprint":"05cb896807ac95e93727297aba2f394d5c8c5473128178d14d770efb366781c4","multiline":false,"placeholders":["n"]}
+#: src/chrys/app/tui/widgets/chat/context_fold.py
+msgid "tui.transcript.fold.summary"
+msgstr ""
+
 #. English: {year}-{month}
 #. chrys-meta={"fingerprint":"2296c3cf7d1759fdfc1a1162728fa5726561475730789f128d94e35e0379119d","multiline":false,"placeholders":["month","year"]}
 #: src/chrys/app/tui/screens/dialogs/usage.py

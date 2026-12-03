@@ -14,6 +14,7 @@ from textual.widgets import Static
 
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.widgets.chat.context_fold import ContextFoldWidget
+from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.renderers.ask_user import AskUserToolCall
 from chrys.app.tui.widgets.chat.renderers.file_edit import EditFileToolCall
 from chrys.app.tui.widgets.chat.renderers.hosted_generic import HostedToolCall
@@ -27,6 +28,7 @@ from chrys.foundation.config.settings import Settings
 from chrys.foundation.hosted_tools import HostedToolFamily
 from chrys.foundation.i18n import Localizer
 from chrys.foundation.tool_kinds import KIND_SHELL
+from tests.support.tui_helpers import ChatPanelApp, visible_widget_rows
 from tests.support.waiting import wait_for
 
 
@@ -185,6 +187,30 @@ def test_context_fold_resolves_chinese_once_and_keeps_english_fallback() -> None
     assert ranged.title_text == "▸ 已压缩 (第 3-5 轮)"
     assert counted.title_text == "▸ 已压缩 (5,000 条消息)"
     assert english.title_text == "▸ Compressed (Turn 3-5)"
+
+
+@pytest.mark.parametrize(
+    ("original", "other", "title", "headings"),
+    [
+        ("en", "zh-Hans", "Compressed (Turn 3-4)", ["Turn 3", "Turn 4", "Summary 3"]),
+        ("zh-Hans", "en", "已压缩 (第 3-4 轮)", ["第 3 轮", "第 4 轮", "摘要 3"]),
+    ],
+)
+async def test_fold_keeps_the_language_of_its_ranges_and_headings_when_opened(
+    original: str, other: str, title: str, headings: list[str]
+) -> None:
+    localizer = Localizer(original)
+    async with ChatPanelApp(localization=localizer).run_test() as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        await panel.add_context_fold("a", "First", turn_range=(3, 3))
+        await panel.add_context_fold("b", "Second", turn_range=(4, 4))
+        await panel.add_context_fold("legacy", "Third")
+        (marker,) = panel.query(ContextFoldWidget)
+        assert marker.title_text == f"▸ {title}"
+        assert localizer.switch_locale(other) is None
+        assert panel.toggle_fold_all() is False
+        assert marker.title_text == f"▾ {title}"
+        await wait_for(lambda: [r.text.strip() for r in visible_widget_rows(marker)][1::3] == headings, pilot=pilot)
 
 
 @pytest.mark.asyncio

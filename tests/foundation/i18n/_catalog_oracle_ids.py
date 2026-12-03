@@ -1043,6 +1043,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.tool_view.copy.output_too_large",
     "tui.tool_view.copy.output_unavailable",
     "tui.transcript.fold.compressed",
+    "tui.transcript.fold.summary",
     "tui.vision_unsupported.button.ok",
     "tui.vision_unsupported.button.use_paths",
     "tui.vision_unsupported.title",
