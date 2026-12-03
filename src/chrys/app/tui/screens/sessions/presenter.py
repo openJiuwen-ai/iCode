@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from chrys.service.state.session_listing import SessionListingEntry
     from chrys.service.state.store import ChatSessionMeta, SessionMeta, WorkflowSessionMeta
     from chrys.service.workflows.history import WorkflowRunMeta
+    from chrys.service.workspaces.registry import RegistrySnapshot
 
 
 _DIRECTORY_MAX_WIDTH = 24
@@ -43,6 +44,7 @@ class WorkspaceNames:
     has_workspaces: bool = False
     primary_dirs: Mapping[str, str] = field(default_factory=dict)
     """The folder a workspace session opens in: its workspace's primary folder, by session."""
+    snapshot: RegistrySnapshot | None = None
 
 
 _NO_WORKSPACE_NAMES = WorkspaceNames()
@@ -494,8 +496,17 @@ class SessionRow:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatSessionPick:
+    session_id: str
+    workspace_snapshot: RegistrySnapshot
+
+
+@dataclass(frozen=True, slots=True)
 class WorkflowSessionPick:
     session_id: str
+
+
+type SessionPick = str | ChatSessionPick | WorkflowSessionPick
 
 
 def build_workflow_rows(

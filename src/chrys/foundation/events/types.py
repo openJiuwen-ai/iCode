@@ -196,6 +196,8 @@ class SideQuestionHistoryRequested(Event):
     entries: tuple[SideQuestionEntry, ...] = field(default=(), compare=False)
     accepted: bool = field(default=False, compare=False)
     failed: bool = field(default=False, compare=False)
+    presence_only: bool = field(default=False, compare=False)
+    """Only whether any entry exists: ``entries`` then holds at most one, unordered."""
 
 
 @dataclass(kw_only=True)
@@ -1592,7 +1594,7 @@ class SessionRestore(Event):
     # so ACP clients can narrow, swap, or clear scope on load.
     working_dirs: list[str] | None = None
     workspace_snapshot: RegistrySnapshot | None = None
-    """Registry snapshot already read at the entry point for this open."""
+    """Snapshot used by the entry point. A changed membership or primary directory requires a new open."""
     opened_cwd: str = ""
     """Validated workspace primary directory supplied by the TUI precheck for the same snapshot."""
 

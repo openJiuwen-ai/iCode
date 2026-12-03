@@ -618,6 +618,7 @@
       "build_agent._acquire": [
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_MODEL, 'Resolving model profile', status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_RUNTIME, 'Capturing workspace context', status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', read_workspace_context)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await bus.publish(Warning(code='protected_chat_options_stripped', message=protected_options_warning.message, display_message=_BUILDER_PROTECTED_CHAT_OPTIONS_STRIPPED.bind(keys=', '.join(protected_options_warning.keys)), session_id=session_id))", "unresolved"],
         ["wrapper", "await create_client(active_profile, request_role=RequestRole.MAIN_AGENT, on_intermediate_text=on_intermediate, session_id=session_id, session_dir=effective_session_dir, tool_result_ceiling_tokens=settings.tool_result_ceiling_tokens)", "unresolved", "chrys.service.llm.clients.create_client"],
         ["awaitable", "await prepared.own_or_release(client.aclose)", "unresolved"],
@@ -671,7 +672,7 @@
       ],
       "build_agent": [
         ["awaitable", "await build_agent_fn(profile=profile, settings=staged.loaded.settings, model_registry=model_registry, workspace=runtime_workspace, missing_working_dirs=staged.workspace_plan.missing_working_dirs, workspace_folders=staged.workspace_plan.workspace_folders, session_id=target.session_id, bus=bus, agent_registry=agent_registry, injection=injection, batch_counter=batch_counter, on_intermediate=_on_intermediate, on_usage=usage_publisher.publish_usage, on_sub_agent_usage=usage_publisher.accumulate_invocation_usage, on_side_call_usage=usage_publisher.accumulate_side_call_usage, drain_parent_usage_publishes=usage_publisher.drain, on_compaction=usage_publisher.publish_compaction, on_pre_compact=fire_pre_compact, on_compress=usage_publisher.publish_compress, on_load_progress=publish_load_progress, mutation_tracker=mutation_tracker, mutation_coordinator=staged.mutation_coordinator, todo_tracker=todo_tracker, file_change_provider=workspace_change_tracker.take_pending_notice, approval_mode=session.approval_mode, allow_git_writes=allow_git_writes, approval_judge=approval_judge, session_dir=session_dir, mcp_cache=mcp_cache, hook_manager=staged.hook_manager, spill_quota=target.spill_quota, background_tasks=target.background_tasks, persist_recovery_now=checkpoints.persist_now, turn_context=turn_context, allow_user_interaction=allow_user_interaction, shows_answer_text=session.surface is not SessionSurface.CLI, sub_agent_shows_answer_text=session.surface not in (SessionSurface.CLI, SessionSurface.ACP), pause_failed_sub_agents=session.pause_failed_sub_agents)", "unresolved"],
-        ["wrapper", "await run_abandonable('icode-workspace-retarget', tracker.resolve_retarget, runtime_workspace, resolve_scope=resolve_scope, freeze_baseline=True)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', (staged.restore_tracker or workspace_change_tracker).resolve_retarget, runtime_workspace, resolve_scope=resolve_scope, freeze_baseline=bool(runtime_workspace.id or target.workspace_id or staged.workspace_transaction or (staged.restore_tracker is not None)))", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["wrapper", "await _close_coordinator(staged.mutation_coordinator, reason='failed build')", "unresolved", "chrys.orchestration.engine.build.construction._close_coordinator"],
         ["wrapper", "await rollback_resources(result.prepared)", "unresolved", "chrys.orchestration.invoker.resources.rollback_resources"]
       ],
@@ -1853,7 +1854,6 @@
         ["awaitable", "await self._bus.publish(SessionForked(session_id=active_session_id, parent_session_id=active_session_id, new_session_id=forked))", "execution-state-notification"]
       ],
       "SessionLifecycle.on_session_restore": [
-        ["awaitable", "await self.workspaces.read_snapshot()", "unresolved"],
         ["awaitable", "await reject_restore(Error(code='no_state_store', message='State store not configured', session_id=event.session_id))", "unresolved"],
         ["awaitable", "await self._permits.prepare_session_transition('restore')", "unresolved"],
         ["awaitable", "await self._session.guard.acquire_for_restore_async(event.session_id, timeout=SESSION_RESTORE_ACTIVE_LOCK_TIMEOUT_SECONDS)", "unresolved"],
@@ -1864,6 +1864,8 @@
         ["thread_pool", "await asyncio.to_thread(session_dir_has_artifacts, state_store.session_dir(event.session_id))", "unresolved"],
         ["wrapper", "await forget_discarded_membership(state_store, event.session_id)", "unresolved", "chrys.orchestration.engine.session_lifecycle.forget_discarded_membership"],
         ["awaitable", "await reject_restore(Error(code='session_not_found', message=f\"Session '{event.session_id}' not found\", session_id=event.session_id))", "unresolved"],
+        ["awaitable", "await self.workspaces.read_snapshot()", "unresolved"],
+        ["awaitable", "await revalidate_restore_target()", "unresolved"],
         ["awaitable", "await self.workspaces.publish_unreadable(event.session_id, registry_error)", "unresolved"],
         ["awaitable", "await check_restore_cwd(requested_cwd)", "unresolved"],
         ["wrapper", "await run_abandonable('icode-workspace-folders', validate_workspace_primary, early_workspace.primary_cwd, workspace_name=early_workspace.name)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
@@ -1871,8 +1873,7 @@
         ["awaitable", "await reject_restore(Error(code='requested_agent_profile_unresolved', message=f\"Requested agent profile '{event.profile_name}' could not be resolved; session restore was stopped.\", display_message=_RESTORE_REQUESTED_AGENT_PROFILE_UNRESOLVED.bind(profile=event.profile_name), session_id=event.session_id))", "unresolved"],
         ["awaitable", "await reject_restore(Error(code='saved_agent_profile_unresolved', message=f\"Saved agent profile id '{saved_profile_id}' for '{saved_profile_name}' could not be uniquely resolved, and no current profile is active.\", display_message=_RESTORE_AGENT_PROFILE_UNRESOLVED.bind(saved=saved_display), session_id=event.session_id))", "unresolved"],
         ["wrapper", "await self._restore_resume()", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._restore_resume"],
-        ["awaitable", "await self.workspaces.read_snapshot()", "unresolved"],
-        ["wrapper", "await run_abandonable('icode-workspace-plan', self.workspaces.plan, workspace=requested_workspace, snapshot=snapshot, live_plan=live_plan, operation=event.workspace_operation, session_id=membership_session_id, restoring=True, workspace_id=event.workspace_id, target_cwd='' if prevalidated_cwd else event.primary_cwd, require_leave_confirmation=event.require_leave_confirmation, confirmation=confirmation, opened_cwd=(event.primary_cwd if prevalidated_cwd else '') or opened_cwd, use_target_cwd=self._session.surface is SessionSurface.CLI, reference_override=event.working_dirs if acp_cold_load else None)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["wrapper", "await run_abandonable('icode-workspace-plan', self.workspaces.plan, workspace=requested_workspace, snapshot=snapshot, live_plan=live_plan, operation=event.workspace_operation, session_id=membership_session_id, restoring=True, workspace_id=event.workspace_id, target_cwd='' if prevalidated_cwd else event.primary_cwd, require_leave_confirmation=event.require_leave_confirmation, confirmation=confirmation, opened_cwd=opened_cwd, use_target_cwd=self._session.surface is SessionSurface.CLI, reference_override=event.working_dirs if acp_cold_load else None)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await reject_restore(Error(code='workspace_leave_confirmation_required', message=str(exc), display_message=exc.display_message, session_id=event.session_id))", "unresolved"],
         ["awaitable", "await check_restore_cwd(workspace_plan.workspace.primary_cwd)", "unresolved"],
         ["wrapper", "await run_abandonable('icode-workspace-plan', self.workspaces.plan, workspace=source_workspace, snapshot=RegistrySnapshot())", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
@@ -1909,6 +1910,13 @@
       ],
       "SessionLifecycle.on_session_restore.reject_restore": [
         ["awaitable", "await self._bus.publish(error)", "unresolved"]
+      ],
+      "SessionLifecycle.on_session_restore.revalidate_restore_target": [
+        ["awaitable", "await reject_restore(Error(code=snapshot.error.code, message=str(snapshot.error), display_message=snapshot.error.display_message, session_id=event.session_id))", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', os.path.isdir, opened_cwd)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["awaitable", "await refuse_missing_cwd(opened_cwd, primary_error=None if target is None else MissingWorkspacePrimary(opened_cwd, workspace_name=target.name))", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', _same_saved_folder, saved_cwd, event.primary_cwd)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["awaitable", "await reject_restore(Error(code='session_workspace_changed', message=format_message(detail), display_message=detail, session_id=event.session_id))", "unresolved"]
       ],
       "SessionLifecycle.refresh_mutation_attribution": [
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.reclassify(tracker, force=force, fallback_root=self._session.workspace_cwd()))", "unresolved"],
@@ -1989,7 +1997,7 @@
         ["wrapper", "await self._stop(tuple(tasks))", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._stop"]
       ],
       "SideQuestions.read_history": [
-        ["thread_pool", "await asyncio.to_thread(load_side_questions, directory, session_id)", "side-question-background"]
+        ["wrapper", "await run_abandonable('icode-workspace-folders', load_side_questions, directory, session_id)", "side-question-background", "chrys.foundation.util.abandonable.run_abandonable"]
       ],
       "SideQuestions.reset": [
         ["wrapper", "await self.stop_running()", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions.stop_running"]
@@ -2316,6 +2324,7 @@
       ],
       "AcpConversation._run_fresh_execution": [
         ["awaitable", "await self._translator_callback(translator)", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', self._spec_factory, self._counters.transport_ordinal)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await client.connect()", "unresolved"],
         ["awaitable", "await client.open_session()", "unresolved"],
         ["awaitable", "await self._attempt_callback(self._counters.transport_ordinal, handshake, translator)", "unresolved"],
@@ -2676,6 +2685,7 @@
     },
     "chrys.orchestration.invoker.runtime": {
       "create_approval": [
+        ["wrapper", "await run_abandonable('icode-workspace-folders', ApprovalRoots.resolve, options.pop('workspace_roots', None), options.pop('session_archive_read_roots', None))", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await owner.own_or_release(approval.close)", "unresolved"]
       ]
     },
@@ -2958,6 +2968,7 @@
       "SubAgentTools._make_acp_tool._invoke_acp": [
         ["awaitable", "await self._prepared_by_tool[tool_name].open(_open_acp)", "unresolved"],
         ["awaitable", "await sub_agent_trace.started(tool_name=tool_name, agent_profile=profile.name)", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', resolve_acp_spec, config, runtime, stderr_path, workspace_roots=self._workspace_roots)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await log_writer.write(status='running', acp_state={'agent_info': None, 'attempts': [], 'stop_reason': '', 'translated_updates': []})", "unresolved"],
         ["awaitable", "await emitter.publish(InvocationStarted(origin=emitter.origin, agent_name=self._display_names[tool_name], tool_name=tool_name, parent_call_id=parent_event_call_id, sub_agent_log_file=log_writer.log_file_name if log_writer is not None else '', session_id=self._session_id))", "unresolved"],
         ["wrapper", "await self._fire_sub_agent_hook(HookEvent.SUB_AGENT_START, tool_name=tool_name, invocation_id=invocation_id, parent_call_id=parent_event_call_id, parent_provider_call_id=parent_provider_call_id, target_operation_id=sub_agent_trace.operation_id if sub_agent_trace is not None else None)", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._fire_sub_agent_hook"],
@@ -3218,6 +3229,7 @@
         ["awaitable", "await res.bus.publish(warning)", "unresolved"],
         ["wrapper", "await create_skills_provider(profile.skills, runtime=environment, session_dir=res.session_dir, workdir_skills_enabled=res.settings.workdir_skills_enabled, discovery_scope=initialization.skills)", "unresolved", "chrys.service.skills.adapter.create_skills_provider"],
         ["awaitable", "await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', load_memory_content, profile.memory, workspace_cwd=res.workspace.primary_cwd)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await res.bus.publish(memory_truncated_warning(memory_content, session_id=session_id))", "unresolved"],
         ["awaitable", "await agent.__aenter__()", "unresolved"],
         ["awaitable", "await conversation.own_or_release(lambda: agent.__aexit__(None, None, None))", "unresolved"],
@@ -5829,6 +5841,9 @@
         ["awaitable", "await tasks.stop_requested()", "unresolved"],
         ["wrapper", "await self._run(command, reason, cwd, timeout, budget, workdir)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._run"],
         ["awaitable", "await tasks.stop_requested()", "unresolved"]
+      ],
+      "ShellTools.list_workspace_dirs": [
+        ["wrapper", "await run_abandonable('icode-workspace-folders', lambda: tuple((wd.exists for wd in dirs)))", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
       ],
       "_Command._close": [
         ["awaitable", "await self.terminate(force=True)", "unresolved"],

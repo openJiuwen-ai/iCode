@@ -94,6 +94,9 @@ WORKSPACE_EDIT_APPLIES_ON_REOPEN = msg(
 )
 
 ACP_LIST_ENTRY = msg("workspaces.commands.list_entry", fallback="{name} ({path})")
+ACP_CURRENT_DELETED_LIST_ENTRY = msg(
+    "workspaces.commands.current_deleted_list_entry", fallback="{name} (deleted) ({path}) — current workspace"
+)
 ACP_CURRENT_LIST_ENTRY = msg("workspaces.commands.current_list_entry", fallback="{name} ({path}) — current workspace")
 ACP_CURRENT_UNSPECIFIED = msg("workspaces.commands.current_unspecified", fallback="Unspecified — current")
 ACP_LIST_FOOTER = msg("workspaces.commands.list_footer", fallback="Run /workspace for usage.")

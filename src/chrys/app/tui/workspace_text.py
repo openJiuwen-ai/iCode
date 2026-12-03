@@ -75,6 +75,7 @@ NO_WORKSPACES = msg(
 LOADING = msg("tui.workspaces.loading", fallback="Loading workspaces")
 NO_SESSIONS = msg("tui.workspaces.no_sessions", fallback="No sessions")
 NEW_SESSION = msg("tui.workspaces.new_session", fallback="New session")
+DELETED = msg("tui.sidebar.workspace_deleted", fallback="{name} (deleted)")
 EDIT = msg("tui.workspaces.edit", fallback="Edit")
 
 
@@ -91,13 +92,16 @@ _TOOLTIP_FOLDER_LIMIT = 4
 """Folders the status-bar tooltip lists; a longer list shows one fewer and a count of the rest."""
 
 
-def _tooltip_folders(folders: tuple[str, ...]) -> tuple[str, ...]:
+def tooltip_folders(folders: tuple[str, ...]) -> tuple[str, ...]:
     return folders[: _TOOLTIP_FOLDER_LIMIT - 1 if len(folders) > _TOOLTIP_FOLDER_LIMIT else _TOOLTIP_FOLDER_LIMIT]
 
 
 def find_missing_tooltip_folders(folders: tuple[str, ...]) -> frozenset[str]:
-    """Check installed and configured folders from a background thread."""
     return frozenset(missing_folders(folders))
+
+
+def display_folder(path: str) -> str:
+    return sanitize_legacy_scalar(surrogate_safe_text(path))
 
 
 def compute_workspace_indicator_state(
@@ -114,13 +118,13 @@ def compute_workspace_indicator_state(
         else render_str(localizer, UNSPECIFIED.bind())
     )
     rows: list[Content | str] = [label]
-    for index, folder in enumerate(_tooltip_folders(folders)):
+    for index, folder in enumerate(tooltip_folders(folders)):
         marks = []
         if index == 0:
             marks.append(Content(render_str(localizer, PRIMARY_MARK.bind())))
         if folder in missing:
             marks.append(Content.styled(render_str(localizer, MISSING.bind()), "$warning"))
-        path = sanitize_legacy_scalar(surrogate_safe_text(folder))
+        path = display_folder(folder)
         rows.append(Content.assemble(path, " (", Content(", ").join(marks), ")") if marks else path)
     if len(folders) > _TOOLTIP_FOLDER_LIMIT:
         rows.append(

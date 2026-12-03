@@ -35,6 +35,7 @@ WORKFLOW_MESSAGE_IDS = frozenset(
         "tui.workflow.output.truncated",
         "tui.workflow.node.acp_stderr",
         "tui.workflow.model",
+        "tui.workflow.reference_folders",
         "tui.workflow.working_directory",
         "tui.workflow.change_directory",
         "tui.workflow.invalid_directory",

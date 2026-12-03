@@ -20,6 +20,7 @@ from chrys.foundation.retry import TRANSIENT_RETRY_BACKOFF_SECONDS
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.event_types import RetryMode, RetryReason
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.kernel import Content
 from chrys.orchestration.invoker.contracts import (
     AbortCause,
@@ -436,7 +437,9 @@ class AcpConversation:
                 attempt_latch.invalidate("cancelled")
                 raise asyncio.CancelledError
             try:
-                spec = self._spec_factory(self._counters.transport_ordinal)
+                spec = await run_abandonable(
+                    "icode-workspace-folders", self._spec_factory, self._counters.transport_ordinal
+                )
             except (AcpConfigError, ValueError, TypeError) as exc:
                 attempt_latch.invalidate("config_error")
                 detail = exc.detail if isinstance(exc, AcpConfigError) else preview_text(exc, limit=500)

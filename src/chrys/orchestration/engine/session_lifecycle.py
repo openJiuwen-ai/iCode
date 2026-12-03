@@ -242,6 +242,14 @@ _RESTORE_REQUESTED_AGENT_PROFILE_UNRESOLVED = msg(
     fallback="The requested agent profile {profile} could not be found. Session restore was stopped.",
 )
 _RESTORE_NO_CHECKPOINT = msg("restore.no_checkpoint", fallback="Session {session_id} has no readable chat checkpoint.")
+_RESTORE_WORKSPACE_CHANGED = msg(
+    "session.restore_workspace_changed",
+    fallback="The workspace of this session changed while it was opening. Open the session again.",
+)
+_RESTORE_FOLDER_CHANGED = msg(
+    "session.restore_folder_changed",
+    fallback="The saved working directory of this session changed while it was opening. Open the session again.",
+)
 _RESTORE_SESSION_CHANGED = msg(
     "restore.session_changed", fallback="Cannot restore because the active session changed before installation."
 )
@@ -282,6 +290,16 @@ def _restore_profile_override_switch(
         },
     )
     return True
+
+
+def _same_saved_folder(left: str, right: str) -> bool:
+    """Whether two paths lead to one physical directory, however each is spelled.
+
+    The folder checks an ACP load ran before this one accept a case alias of the
+    same directory, so the restore's own re-check must not reject the spelling
+    they just accepted.
+    """
+    return same_directory(left, right, realpath_fallback=True)
 
 
 def _extra_roots(paths: list[str], primary_cwd: str) -> list[str]:
@@ -2033,9 +2051,6 @@ class SessionLifecycle:
         confirmation = event.confirmation
         # A workspace restore leaves the target's files untouched until it commits.
         defer_file_repairs = strict or confirmation is not None
-        snapshot = event.workspace_snapshot
-        if snapshot is None:
-            snapshot = RegistrySnapshot() if for_rollback else await self.workspaces.read_snapshot()
         target_lock: FileLock | None = None
         transition_owner: str | None = None
         restore_incomplete = False
@@ -2168,7 +2183,87 @@ class SessionLifecycle:
                 )
 
             saved_cwd = meta.primary_cwd if meta and meta.primary_cwd else ""
+            # Only membership sampled under the target lock is authoritative for this open.
+            snapshot = (
+                (event.workspace_snapshot or RegistrySnapshot())
+                if for_rollback
+                else await self.workspaces.read_snapshot()
+            )
+            registry_error = snapshot.error
+            warned_registry = bool(registry_error) and not for_rollback
             early_workspace = snapshot.session_workspace(membership_session_id)
+            acp_cold_load = event.workspace_snapshot is not None and self._session.surface is SessionSurface.ACP
+            prevalidated_cwd = acp_cold_load or (
+                event.workspace_operation is WorkspaceOperation.SELECT
+                and self._session.session_id is None
+                and self._session.surface in (SessionSurface.CLI, SessionSurface.TUI)
+            )
+
+            opened_cwd = (event.primary_cwd if prevalidated_cwd else "") or event.opened_cwd
+
+            async def revalidate_restore_target() -> bool:
+                nonlocal opened_cwd
+                selection = event.workspace_snapshot
+                if selection is None:
+                    opened_cwd = ""
+                    return True
+                if snapshot.error is not None and selection.error is None:
+                    # Nothing under the lock can confirm what the selection showed.
+                    await reject_restore(
+                        Error(
+                            code=snapshot.error.code,
+                            message=str(snapshot.error),
+                            display_message=snapshot.error.display_message,
+                            session_id=event.session_id,
+                        )
+                    )
+                    return False
+
+                def identity(workspace: Workspace | None) -> tuple[str, str] | None:
+                    return None if workspace is None else (workspace.id, workspace.primary_cwd)
+
+                changed = identity(selection.session_workspace(membership_session_id)) != identity(early_workspace)
+                if event.workspace_id is not None:
+                    changed = changed or identity(selection.workspace(event.workspace_id)) != identity(
+                        snapshot.workspace(event.workspace_id)
+                    )
+
+                if (
+                    not changed
+                    and opened_cwd
+                    and not await run_abandonable("icode-workspace-folders", os.path.isdir, opened_cwd)
+                ):
+                    target = snapshot.workspace(event.workspace_id) if event.workspace_id else early_workspace
+                    await refuse_missing_cwd(
+                        opened_cwd,
+                        primary_error=None
+                        if target is None
+                        else MissingWorkspacePrimary(opened_cwd, workspace_name=target.name),
+                    )
+                    return False
+                if changed or (
+                    acp_cold_load
+                    and early_workspace is None
+                    and not await run_abandonable(
+                        "icode-workspace-folders", _same_saved_folder, saved_cwd, event.primary_cwd
+                    )
+                ):
+                    detail = (_RESTORE_WORKSPACE_CHANGED if changed else _RESTORE_FOLDER_CHANGED).bind()
+                    await reject_restore(
+                        Error(
+                            code="session_workspace_changed",
+                            message=format_message(detail),
+                            display_message=detail,
+                            session_id=event.session_id,
+                        )
+                    )
+                    return False
+                return True
+
+            if not for_rollback and not await revalidate_restore_target():
+                return
+            if warned_registry and registry_error is not None:
+                await self.workspaces.publish_unreadable(event.session_id, registry_error)
             saved_workspace_membership = snapshot.maps_session(membership_session_id) or (
                 for_rollback and self._session.workspace_id is not None
             )
@@ -2178,11 +2273,6 @@ class SessionLifecycle:
                 and early_workspace is None
                 and (not for_rollback or self._session.workspace_id is None)
             )
-            registry_error = snapshot.error
-            warned_registry = bool(registry_error) and not for_rollback
-            if warned_registry and registry_error is not None:
-                await self.workspaces.publish_unreadable(event.session_id, registry_error)
-            opened_cwd = event.opened_cwd
             requested_cwd = None
             if ordinary_unspecified:
                 requested_cwd = event.primary_cwd or saved_cwd or self._workspace_cwd()
@@ -2325,12 +2415,6 @@ class SessionLifecycle:
             resume_at = await self._restore_resume()
 
             left_name = None
-            if confirmation is not None:
-                # A picker snapshot describes what the user saw. Check its confirmation
-                # against membership under the restore lock and transition fence.
-                snapshot = await self.workspaces.read_snapshot()
-                early_workspace = snapshot.session_workspace(membership_session_id)
-                saved_workspace_membership = snapshot.maps_session(membership_session_id)
             if ordinary_workspace is not None:
                 workspace_plan = self.workspaces.plan(workspace=ordinary_workspace, snapshot=RegistrySnapshot())
                 initial_plan = workspace_plan
@@ -2338,16 +2422,6 @@ class SessionLifecycle:
                 baseline_cwd = saved_cwd or self._workspace_cwd()
                 live_plan = self._session.workspace_plan if for_rollback else None
                 requested_workspace = restore_workspace(event.primary_cwd or baseline_cwd)
-                acp_cold_load = (
-                    early_workspace is not None
-                    and event.workspace_snapshot is not None
-                    and self._session.surface is SessionSurface.ACP
-                )
-                prevalidated_cwd = (
-                    event.workspace_operation is WorkspaceOperation.SELECT
-                    and self._session.session_id is None
-                    and self._session.surface in (SessionSurface.CLI, SessionSurface.TUI)
-                ) or acp_cold_load
                 try:
                     workspace_plan = (
                         live_plan
@@ -2365,7 +2439,7 @@ class SessionLifecycle:
                             target_cwd="" if prevalidated_cwd else event.primary_cwd,
                             require_leave_confirmation=event.require_leave_confirmation,
                             confirmation=confirmation,
-                            opened_cwd=(event.primary_cwd if prevalidated_cwd else "") or opened_cwd,
+                            opened_cwd=opened_cwd,
                             use_target_cwd=self._session.surface is SessionSurface.CLI,
                             reference_override=event.working_dirs if acp_cold_load else None,
                         )

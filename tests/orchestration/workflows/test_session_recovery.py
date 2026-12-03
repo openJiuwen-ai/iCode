@@ -16,7 +16,7 @@ import pytest
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.session_surface import SessionSurface
-from chrys.foundation.models.workflow_session import WorkflowIdentity, WorkflowModelSelection
+from chrys.foundation.models.workflow_session import WorkflowIdentity, WorkflowModelSelection, WorkspaceSnapshot
 from chrys.foundation.models.workspace import Workspace
 from chrys.kernel import Message
 from chrys.orchestration.workflows import session as session_module
@@ -60,7 +60,7 @@ async def _owner(tmp_path: Path) -> WorkflowSessionOwner:
         bus=bus,
         persistence=SessionPersistence(store, bus),
         session_id=session_id,
-        workspace=Workspace.from_cwd(str(tmp_path)),
+        workspace=WorkspaceSnapshot(str(tmp_path)),
     )
 
 

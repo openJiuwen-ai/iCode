@@ -286,11 +286,7 @@ class RuntimeControls:
             return
         self._session.approval_mode = mode
         if self._current.loaded is not None:
-            self._current.loaded.bindings.approval.set_approval_mode(mode)
-        # Propagate to sub-agent tools so each fresh sub-agent invocation
-        # constructs its ApprovalMiddleware with the live mode.
-        if self._current.loaded is not None and self._current.loaded.sub_agent_tools is not None:
-            self._current.loaded.sub_agent_tools.set_approval_mode(mode)
+            self._current.loaded.set_approval_mode(mode)
         self._workflows.set_approval_mode(mode)
         updated = ApprovalModeUpdated(mode=mode.value, session_id=self._session.session_id)
         if event.persist == "frontend":

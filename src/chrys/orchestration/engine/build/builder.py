@@ -46,6 +46,7 @@ from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.retry import RetryAttemptInfo
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_SHELL, get_tool_kind
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.chrys_headers import RequestRole
 from chrys.foundation.util.imports import import_off_loop
 from chrys.kernel import Agent, LoopRecorder
@@ -82,7 +83,7 @@ from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.context.compaction.last_words_state import DropRoundBreakerState, LastWordsState
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME
-from chrys.service.context.memory_loader import load_memory_content, memory_truncated_warning
+from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
 from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
 from chrys.service.profiles.models.options import (
@@ -417,22 +418,22 @@ async def build_agent(
         await _progress(AGENT_LOAD_PHASE_RUNTIME, "Capturing workspace context", status=AGENT_LOAD_STATUS_RUNNING)
         serialize_implicit_windows = not settings.parallel_implicit_tools
 
-        # Auto-loaded memory (files + folders configured on the profile).  Read
-        # once per build; subsequent edits to source files are picked up by the
-        # next build (e.g. profile-save soft-restart).  Sub-agents skip this by
-        # not passing ``memory_text`` on their own ContextManager.
-        memory_content = load_memory_content(
-            profile.memory,
-            workspace_cwd=workspace.primary_cwd if workspace else None,
-        )
-        # The workspace's folders are runtime state: index them for the runtime
-        # reminder, never for the system prompt. Shell tool registration separately
-        # checks for working directories outside the workspace folder set.
-        workspace_index = (
-            workspace_index_lines(workspace, profile.memory, memory_content)
-            if workspace is not None and workspace.id
-            else ()
-        )
+        def read_workspace_context() -> tuple[MemoryContent, tuple[str, ...]]:
+            """Read memory once per build and index named workspace folders for the runtime reminder.
+
+            Memory is read once per build; edits made while it runs are picked up
+            by the next build. The folder index feeds the runtime reminder and
+            never the system prompt.
+            """
+            content = load_memory_content(profile.memory, workspace_cwd=workspace.primary_cwd if workspace else None)
+            index = (
+                workspace_index_lines(workspace, profile.memory, content)
+                if workspace is not None and workspace.id
+                else ()
+            )
+            return content, index
+
+        memory_content, workspace_index = await run_abandonable("icode-workspace-folders", read_workspace_context)
         runtime = SessionEnvironment.capture(
             workspace=workspace,
             workspace_folders=workspace_folders,

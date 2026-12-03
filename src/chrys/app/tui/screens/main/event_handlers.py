@@ -2174,6 +2174,8 @@ class BackendEventHandler:
         if not s.in_pending_submit_publish and (
             event.code
             in {
+                "session_workspace_changed",
+                "workspace_registry_unreadable",
                 "workspace_leave_confirmation_required",
                 "workspace_selection_failed",
                 "workspace_primary_missing",

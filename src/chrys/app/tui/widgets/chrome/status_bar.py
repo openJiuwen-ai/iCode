@@ -169,6 +169,11 @@ class _StatusBarChromeLabel(NonSelectableStatic):
             self.update(text)
 
 
+class _WorkspaceTag(_StatusBarChromeLabel):
+    def on_enter(self) -> None:
+        self.post_message(StatusBar.WorkspaceHovered())
+
+
 class _TrailInfo(Static):
     """The right-aligned trail; one too wide for it keeps its counts, in their short form, and cuts the rest."""
 
@@ -196,6 +201,9 @@ class _TrailInfo(Static):
 
 class StatusBar(Widget):
     """Single-line workspace, agent, and model controls followed by status and trail info."""
+
+    class WorkspaceHovered(Message):
+        """Posted when the pointer enters the workspace label."""
 
     class WorkspaceTagClicked(Message):
         """Posted when the workspace tag is clicked."""
@@ -402,7 +410,7 @@ class StatusBar(Widget):
     def compose(self) -> ComposeResult:
         with Horizontal(classes="status-selectors"):
             yield _StatusBarChromeLabel("", id="workspace-label", classes="selector-label")
-            yield _StatusBarChromeLabel("", id="workspace-tag", classes="profile-tag workspace-tag")
+            yield _WorkspaceTag("", id="workspace-tag", classes="profile-tag workspace-tag")
             yield _StatusBarChromeLabel("", id="agent-label", classes="selector-label agent-selector-label")
             yield _StatusBarChromeLabel("", id="profile-tag", classes="profile-tag")
             yield _StatusBarChromeLabel("", id="model-label", classes="selector-label model-selector-label")

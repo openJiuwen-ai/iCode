@@ -425,10 +425,19 @@ async def test_acp_sub_agent_missing_limit_uses_shared_default() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sub_agent_invocation_closes_approval_middleware(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Per-invocation approval middleware should not leave bus handlers behind."""
-    import chrys.orchestration.sub_agents.tools as sub_agent_module
+async def test_sub_agent_registers_current_approval_mode_and_closes_middleware(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mode change while resolving roots reaches the child before its first call."""
+    from chrys.service.agent_middleware.control.approval import ApprovalRoots
+    from tests.support.threads import HeldWorkspaceRead
 
+    held = HeldWorkspaceRead()
+    resolve = ApprovalRoots.resolve
+
+    def read_roots(workspace, archive):
+        held()
+        return resolve(workspace, archive)
+
+    monkeypatch.setattr(ApprovalRoots, "resolve", staticmethod(read_roots))
     bus = EventBus()
     controller_kwargs: dict[str, object] = {}
 
@@ -440,6 +449,7 @@ async def test_sub_agent_invocation_closes_approval_middleware(monkeypatch: pyte
 
         async def execute(self) -> str:
             approval_mw = next(m for m in self.run_kwargs["middleware"] if isinstance(m, ApprovalMiddleware))
+            assert approval_mw.approval_mode is ApprovalMode.MANUAL
             await approval_mw._ensure_auto_fulfill_block_subscription()
             assert approval_mw._on_auto_fulfill_blocked in bus._handlers[ApprovalAutoFulfillBlocked]
             return "done"
@@ -483,7 +493,14 @@ async def test_sub_agent_invocation_closes_approval_middleware(monkeypatch: pyte
         stream_attempt_timeout=1.0,
     )
 
-    assert await tool.func(prompt="hi") == "done"
+    child = asyncio.create_task(tool.func(prompt="hi"))
+    try:
+        await held.wait_for_heartbeat()
+        tools.set_approval_mode(ApprovalMode.MANUAL)
+    finally:
+        held.release.set()
+        await asyncio.gather(child, return_exceptions=True)
+    assert child.result() == "done"
     assert controller_kwargs["max_retries"] == 9
     assert bus._handlers[ApprovalAutoFulfillBlocked] == []
 

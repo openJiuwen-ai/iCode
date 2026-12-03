@@ -17,7 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, WorkspaceActionOwner
-from chrys.foundation.events.types import SessionNew
+from chrys.foundation.events.types import SessionNew, SideQuestionHistoryRequested
 from chrys.foundation.i18n import DisplayPath, MessageRef, msg
 from chrys.foundation.models.workspace import Workspace, WorkspaceConfirmation, path_identity, same_directory
 from chrys.foundation.platform import safe_getcwd
@@ -250,6 +250,16 @@ class WorkspaceController:
         await self._services.bus.publish(WorkspaceChange(primary_cwd=resolved, confirmation=confirmation))
         self._callbacks.debug("Chdir", resolved)
 
+    async def _has_content_to_keep(self) -> bool:
+        if self._state.run.has_messages:
+            return True
+        session_id = self._state.runtime.main_usage_source_id
+        if not session_id:
+            return False
+        history = SideQuestionHistoryRequested(session_id=session_id, presence_only=True)
+        await self._services.bus.publish(history)
+        return history.failed or bool(history.entries)
+
     async def confirm_workspace_leave(
         self, resolved: str, session_id: str = "", workspace: Workspace | None = None
     ) -> tuple[bool, WorkspaceConfirmation | None]:
@@ -259,7 +269,9 @@ class WorkspaceController:
         source = workspace if session_id else self._state.workspace.membership
         if source is None:
             return True, None
-        offer_new = not session_id and self._state.run.has_messages
+        offer_new = not session_id and await self._has_content_to_keep()
+        if owner != self._workspace_action_owner():
+            return False, None
 
         def prepare() -> tuple[WorkspaceConfirmation, bool, tuple[MessageRef, ...]]:
             confirmation = WorkspaceConfirmation.capture(source.id, resolved)
@@ -318,7 +330,10 @@ class WorkspaceController:
         """Ask whether an existing conversation should move to the selected workspace."""
         owner = self._workspace_action_owner()
         current = self._state.workspace.membership
-        if not self._state.run.has_messages:
+        has_content = await self._has_content_to_keep()
+        if owner != self._workspace_action_owner():
+            return "cancel"
+        if not has_content:
             return "move"
         if target is not None:
             title = (_WORKSPACE_CREATED if created else _SWITCH_WORKSPACE_TITLE).bind(name=target.name)

@@ -12,7 +12,7 @@ from chrys.app.tui.i18n import LocaleSwitchResult, LocaleSwitchStatus
 from chrys.app.tui.language import LANGUAGE_PICKER_TITLE
 from chrys.app.tui.screens.main.session_handlers import CLEAR_SESSION_TITLE
 from chrys.app.tui.screens.main.state import MainScreenServices
-from chrys.app.tui.screens.sessions import WorkflowSessionPick
+from chrys.app.tui.screens.sessions import SessionPick
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.errors import config_error_display
 from chrys.foundation.i18n import msg
@@ -70,7 +70,7 @@ class MainNavigationController:
         dismiss_suggestions: Callable[[], bool],
         cancel_pending_injection: Callable[[], bool],
         delete_current_and_new: Callable[[str], Awaitable[None]],
-        restore_session: Callable[[str | WorkflowSessionPick], Awaitable[None]],
+        restore_session: Callable[[SessionPick], Awaitable[None]],
         flush_notifications: Callable[[], Awaitable[None]],
         start_worker: StartWorker,
         debug: Callable[[str, str], None],
@@ -155,7 +155,7 @@ class MainNavigationController:
             on_result=self.handle_session_selected,
         )
 
-    def handle_session_selected(self, session_id: str | WorkflowSessionPick | None) -> None:
+    def handle_session_selected(self, session_id: SessionPick | None) -> None:
         """Handle a selected session from the sessions modal."""
         from chrys.app.tui.screens.sessions import SessionsScreen
 

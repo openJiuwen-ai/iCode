@@ -222,6 +222,8 @@ _message_ids: set[str | tuple[str, str]] = {
     "run.model_profile_not_found_with_available",
     "run.session_cwd_missing_hint",
     "session.restart_failed",
+    "session.restore_folder_changed",
+    "session.restore_workspace_changed",
     "session.restored_hook_failed",
     "session_host.agent_profile_not_found",
     "session_host.agent_profile_not_found_with_available",
