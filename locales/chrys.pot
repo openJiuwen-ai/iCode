@@ -1286,6 +1286,20 @@ msgstr ""
 msgid "session.restart_failed"
 msgstr ""
 
+#. English: The saved working directory of this session changed while it was
+#. opening. Open the session again.
+#. chrys-meta={"fingerprint":"2299f6c3315732a41961eb1c7a76a44a43deaa214e849dbf1fa4ba114f4e41ef","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.restore_folder_changed"
+msgstr ""
+
+#. English: The workspace of this session changed while it was opening. Open
+#. the session again.
+#. chrys-meta={"fingerprint":"8c4943b61169ef138dda94f93888b88e71b8fa83680eb3dac72b20455e7d03f5","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.restore_workspace_changed"
+msgstr ""
+
 #. English: Could not run the session_restored hook: {detail}
 #. chrys-meta={"fingerprint":"e1dea48599b7281bd711e74d62e578fc7b2993902b4f941697a53e5cc8f7d9a2","multiline":true,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
@@ -13254,6 +13268,12 @@ msgstr ""
 msgid "tui.sidebar.toc.title"
 msgstr ""
 
+#. English: {name} (deleted)
+#. chrys-meta={"fingerprint":"b52010b3c75142e2db61381cdf9ba6903147d2c8d0e7144f69e5142044c4b9eb","multiline":false,"placeholders":["name"]}
+#: src/chrys/app/tui/workspace_text.py
+msgid "tui.sidebar.workspace_deleted"
+msgstr ""
+
 #. English: Reload settings, profiles, memory, skills, hooks, MCP servers,
 #. themes and prompt shortcuts
 #. chrys-meta={"fingerprint":"997389a23bb77d18bc898490f75dd781e2f91effe2bdd38f95566f833ac9ef9e","multiline":false,"placeholders":[]}
@@ -17778,6 +17798,12 @@ msgstr ""
 msgid "tui.workflow.preview_timeout"
 msgstr ""
 
+#. English: Reference folders:
+#. chrys-meta={"fingerprint":"0d113963278ab5de479f8692ec93cf27d291ee810db9aa053cbd737b6e09db68","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.reference_folders"
+msgstr ""
+
 #. English: The latest run is unavailable. Showing the newest readable run:
 #. {run_id}.
 #. chrys-meta={"fingerprint":"da2a10131684dd1413e30fd877b7c7da374dc3dee6714f0fc8fe1e520b9e5c5d","multiline":false,"placeholders":["run_id"]}
@@ -18581,6 +18607,12 @@ msgstr ""
 msgid "workspaces.commands.created_only"
 msgstr ""
 
+#. English: {name} (deleted) ({path}) — current workspace
+#. chrys-meta={"fingerprint":"4c806646edf433054ce6289ae850d3c0c455067518cada79aabe03494c1df4e9","multiline":false,"placeholders":["name","path"]}
+#: src/chrys/app/workspace_commands.py
+msgid "workspaces.commands.current_deleted_list_entry"
+msgstr ""
+
 #. English: {name} ({path}) — current workspace
 #. chrys-meta={"fingerprint":"2a1652b67c96b3ea7d5d08ef5a269acdb448664f6f82b62e52ce10c6b13e79ec","multiline":false,"placeholders":["name","path"]}
 #: src/chrys/app/workspace_commands.py
@@ -18831,6 +18863,14 @@ msgstr ""
 msgid "workspaces.membership_cleared_open_failed"
 msgstr ""
 
+#. English: Workspace membership was cleared. This run is still in workspace
+#. {running_name} at {running}. The session reopens as Unspecified in its saved
+#. directory. Opening failed: {detail}
+#. chrys-meta={"fingerprint":"53f789e69bc5be82921866cdfe82560792b892760cb138cac65d0054885392cc","multiline":false,"placeholders":["detail","running","running_name"]}
+#: src/chrys/orchestration/engine/workspaces.py
+msgid "workspaces.membership_cleared_open_failed_named"
+msgstr ""
+
 #. English: Membership was saved for {target}. There is no active session in
 #. this run. Reopening uses {target}. Opening failed: {detail}
 #. chrys-meta={"fingerprint":"5f19d5c5f2b7e979a4d8bae942c035c977b6cb49bed35951b5cb4024cdc691a4","multiline":false,"placeholders":["detail","target"]}
@@ -18843,6 +18883,14 @@ msgstr ""
 #. chrys-meta={"fingerprint":"4b4b0321f52b2220b4b1ebc9dc57b9e2328ac4506ffaa3d2838bdc29558373ba","multiline":false,"placeholders":["detail","running","target"]}
 #: src/chrys/orchestration/engine/workspaces.py
 msgid "workspaces.membership_saved_open_failed"
+msgstr ""
+
+#. English: Membership was saved for {target}. This run is still in workspace
+#. {running_name} at {running}. Reopening uses {target}. Opening failed:
+#. {detail}
+#. chrys-meta={"fingerprint":"51241b64ce015f0ed3302613a0f7629adde47fb392d812d66c246b701d679e05","multiline":false,"placeholders":["detail","running","running_name","target"]}
+#: src/chrys/orchestration/engine/workspaces.py
+msgid "workspaces.membership_saved_open_failed_named"
 msgstr ""
 
 #. English: A workspace name can't contain control characters.

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -75,7 +77,18 @@ async def workspace_main(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-async def live_workspace_chat(agent_engine, monkeypatch, tmp_path):
+def open_workspace_chat(agent_engine, monkeypatch, tmp_path):
+    return partial(_open_workspace_chat, agent_engine, monkeypatch, tmp_path)
+
+
+@pytest.fixture
+async def live_workspace_chat(open_workspace_chat):
+    async with open_workspace_chat() as chat:
+        yield chat
+
+
+@asynccontextmanager
+async def _open_workspace_chat(agent_engine, monkeypatch, tmp_path):
     current_dir = tmp_path / "current"
     target_dir = tmp_path / "target"
     current_dir.mkdir()

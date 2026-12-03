@@ -383,25 +383,18 @@ async def build_agent(
                 agent_profile_fingerprint=manifest.agent_profile_fingerprint,
             )
         resolve_scope = settings.effective.settings.workspace_change_notice
-        if (
-            runtime_workspace.id
-            or target.workspace_id
-            or staged.workspace_transaction
-            or staged.restore_tracker is not None
-        ):
-            tracker = staged.restore_tracker or workspace_change_tracker
-            # Resolving even the primary directory can outlive cancellation on an unavailable mount.
-            workspace_retarget = await run_abandonable(
-                "icode-workspace-retarget",
-                tracker.resolve_retarget,
-                runtime_workspace,
-                resolve_scope=resolve_scope,
-                freeze_baseline=True,
-            )
-        else:
-            workspace_retarget = workspace_change_tracker.resolve_retarget(
-                runtime_workspace, resolve_scope=resolve_scope
-            )
+        workspace_retarget = await run_abandonable(
+            "icode-workspace-folders",
+            (staged.restore_tracker or workspace_change_tracker).resolve_retarget,
+            runtime_workspace,
+            resolve_scope=resolve_scope,
+            freeze_baseline=bool(
+                runtime_workspace.id
+                or target.workspace_id
+                or staged.workspace_transaction
+                or staged.restore_tracker is not None
+            ),
+        )
         return CompletedBuild(
             staged=staged,
             loaded=LoadedAgent(

@@ -308,6 +308,33 @@ async def test_a_node_has_sleep_though_its_profile_omits_it(tmp_path: Path, monk
     assert results == ["Slept for 0 seconds."]
 
 
+async def test_workflow_can_shut_down_while_node_memory_is_blocked(tmp_path, monkeypatch):
+    from tests.support.threads import HeldWorkspaceRead
+
+    project = make_workdir(tmp_path)
+    write_workflow(project, "skilled", _WORKFLOW)
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), MockChatClient(responses=[])])
+    host = make_host(tmp_path, project=project, profiles=[make_profile()])
+    held = HeldWorkspaceRead()
+    try:
+        await confirm(host, "skilled")
+        await host.start()
+        monkeypatch.setattr(agent_node_build_module, "load_memory_content", held)
+        task = asyncio.create_task(run(host, "skilled", input_text="Go"))
+        try:
+            await held.wait_for_heartbeat()
+            async with asyncio.timeout(5):
+                await host.cancel_workflow()
+                result, _ = await task
+                assert result.outcome.value == "cancelled"
+                await host.shutdown()
+        finally:
+            held.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await host.shutdown()
+
+
 async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Profile skills and memory reach the node along with the installed reference folders."""
     node_client = MockChatClient(responses=[MockResponse(text="node done")])

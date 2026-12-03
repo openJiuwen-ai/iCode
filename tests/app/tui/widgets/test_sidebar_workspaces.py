@@ -593,6 +593,32 @@ def test_registry_membership_alone_groups_saved_chats_and_excludes_workflows(wor
     assert _entries_by_group(listing, unreadable, "") == ({}, None, False)
 
 
+@pytest.mark.parametrize(("locale", "suffix"), [("en", " (deleted)"), ("zh-Hans", "\uff08已删除\uff09")])
+async def test_deleted_current_workspace_keeps_group_without_actions(workspace_registry, locale, suffix):
+    from chrys.app.tui.i18n import LocaleController
+    from chrys.foundation.config.settings import Settings
+
+    registry, workspace = workspace_registry
+    panel = WorkspacePanel(locale_controller=LocaleController(Settings(locale=locale)))
+    async with WidgetApp(lambda: panel).run_test(size=(80, 24)):
+        panel.set_session(workspace, None, "current", "Live", registry=registry)
+        registry.delete(workspace.id)
+        panel.refresh_sessions()
+        await settle_workspace_page_reads(panel)
+        group = f"__workspace__:{workspace.id}"
+        node = next(node for node in panel.query_one(Tree).root.children if node.data == group)
+        assert f"{workspace.name}{suffix}" in node.label.plain
+        panel._group_nodes[group] = replace(workspace, name="A long workspace name that fills the sidebar")
+        panel._rows_width = 28
+        label = panel._group_label(group)
+        assert f"…{suffix}" in label.plain
+        assert label.cell_len <= 28
+        assert panel._link_spans[group] == ()
+        panel._rows_width = 10
+        # No room for any of the name: the mark alone, with no gap before it.
+        assert not panel._group_label(group).plain.startswith("  ")
+
+
 async def test_current_chat_sits_in_the_unspecified_group_until_it_enters_a_workspace(workspace_registry):
     """J0 empty places this chat in the last group with the dot, its name in the theme's yellow.
 

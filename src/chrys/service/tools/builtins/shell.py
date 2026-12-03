@@ -69,6 +69,7 @@ from chrys.foundation.tool_result_metadata import (
     result_text_exit_code,
     result_text_without_exit_code,
 )
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import OnceClose
 from chrys.kernel.tools import SyncToolCancelledAfterCompletion
 from chrys.service.mutations.trace import discard_trace_file, prefix_trace_file, shell_trace_argv
@@ -1194,7 +1195,7 @@ class ShellTools:
     # ------------------------------------------------------------------
 
     @tool
-    def list_workspace_dirs(self) -> str:
+    async def list_workspace_dirs(self) -> str:
         """List all working directories in the current workspace.
 
         Returns directory paths with their labels and primary status.
@@ -1204,12 +1205,20 @@ class ShellTools:
         if not (self._runtime.working_dirs or self._runtime.missing_working_dirs):
             return f"No workspace active. Current directory: {cwd}"
         lines = [f"Workspace directories (cwd: {cwd}):"]
-        for wd in self._runtime.working_dirs:
+        dirs = self._runtime.working_dirs
+        available = await run_abandonable(
+            "icode-workspace-folders",
+            lambda: tuple(wd.exists for wd in dirs),
+        )
+        for wd, present in zip(dirs, available, strict=True):
             marker = " (primary)" if wd.is_primary else ""
             label = f" [{control_chars_as_spaces(wd.label)}]" if wd.label else ""
-            exists = " ok" if wd.exists else " MISSING"
+            exists = " ok" if present else " MISSING"
             lines.append(f"  {model_path(wd.path)}{label}{marker}{exists}")
-        lines.extend(f"  {model_path(path)} MISSING" for path in self._runtime.missing_working_dirs)
+        lines.extend(
+            f"  {model_path(path)} UNAVAILABLE (skipped when this session opened; reopen the session to use it)"
+            for path in self._runtime.missing_working_dirs
+        )
         return "\n".join(lines)
 
 

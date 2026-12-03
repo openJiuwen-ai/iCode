@@ -201,6 +201,7 @@ DIRECTORY_SOURCE_BOUND = msg(
 )
 MODEL_LABEL = msg("tui.workflow.model", fallback="Default Model")
 SELECT_MODEL = msg("tui.workflow.select_model", fallback="Select Model")
+REFERENCE_FOLDERS = msg("tui.workflow.reference_folders", fallback="Reference folders:")
 WORKING_DIRECTORY = msg("tui.workflow.working_directory", fallback="Working Directory")
 CHANGE_DIRECTORY = msg("tui.workflow.change_directory", fallback="Browse")
 INVALID_DIRECTORY = msg("tui.workflow.invalid_directory", fallback="Not a valid directory: {path}")

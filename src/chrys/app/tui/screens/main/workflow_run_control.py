@@ -194,11 +194,13 @@ class WorkflowRunControl:
             if not acp:
                 has_kernel_agents = True
                 break
+        working_directory = self.host.workdir or self.host.cwd()
         return WorkflowInputContext(
             title=panel.definition.manifest.get("title") or panel.definition.workflow_id,
             description=panel.definition.manifest.get("description") or "",
             source_kind=panel.definition.source_kind,
-            working_directory=self.host.workdir or self.host.cwd(),
+            working_directory=working_directory,
+            reference_directories=tuple(row.path for row in self.host.workspace.run_directories),
             has_kernel_agents=has_kernel_agents,
             can_change_directory=(
                 self.host.session_view.selection is None

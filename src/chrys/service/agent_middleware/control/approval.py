@@ -233,6 +233,31 @@ class InvocationPublisher(Protocol):
     async def publish(self, event: Event) -> None: ...
 
 
+@dataclass(frozen=True)
+class ApprovalRoots:
+    """Folders an approval decision treats as already open, resolved once per build.
+
+    ``workspace`` is resolved here so each tool call compares against real paths
+    instead of repeating ``realpath``; ``archive`` is read-only because chrys
+    wrote those files from context the agent already saw.
+    """
+
+    workspace: tuple[str, ...]
+    archive: tuple[str, ...]
+
+    @classmethod
+    def resolve(cls, workspace: list[str] | None, archive: list[Path] | None) -> ApprovalRoots:
+        resolved_workspace: list[str] = []
+        for path in workspace or ():
+            with contextlib.suppress(OSError, ValueError):
+                resolved_workspace.append(os.path.realpath(path))
+        resolved_archive: list[str] = []
+        for root in archive or ():
+            with contextlib.suppress(OSError, ValueError):
+                resolved_archive.append(os.path.realpath(os.path.abspath(root)))
+        return cls(tuple(resolved_workspace), tuple(resolved_archive))
+
+
 class ApprovalMiddleware(FunctionMiddleware):
     """Gates tool execution with user approval inside the Chrys tool loop.
 
@@ -255,6 +280,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         tool_kinds: dict[str, str] | None = None,
         caller_name: str = "",
         workspace_roots: list[str] | None = None,
+        session_archive_read_roots: list[Path] | None = None,
+        roots: ApprovalRoots | None = None,
         approval_mode: ApprovalMode = ApprovalMode.MANUAL,
         allow_git_writes: Callable[[], bool] = lambda: True,
         approval_judge: ApprovalJudge | None = None,
@@ -263,7 +290,6 @@ class ApprovalMiddleware(FunctionMiddleware):
         dev_mode: bool = False,
         hook_manager: HookManager | None = None,
         profile_name: str = "",
-        session_archive_read_roots: list[Path] | None = None,
         turn_context: TurnContextHolder | None = None,
         reuse: ApprovalReuseBinding | None = None,
         extension_hooks: ExtensionToolHooks | None = None,
@@ -299,18 +325,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         # itself is owned by the shared arbiter.
         self._blocked_auto_fulfill_ids = self._approval_arbiter._blocked
         self._on_auto_fulfill_blocked = self._approval_arbiter._on_blocked
-        # Pre-resolve workspace roots once (avoids repeated realpath per tool call)
-        self._workspace_roots: list[str] = []
-        for r in workspace_roots or []:
-            with contextlib.suppress(OSError, ValueError):
-                self._workspace_roots.append(os.path.realpath(r))
-        # Session-owned archive dirs (compaction spill records, superseded
-        # LAST_WORDS notes) whose reads are always auto-approved: chrys wrote
-        # those files from context the agent already saw.
-        self._session_archive_read_roots: list[str] = []
-        for root in session_archive_read_roots or []:
-            with contextlib.suppress(OSError, ValueError):
-                self._session_archive_read_roots.append(os.path.realpath(os.path.abspath(root)))
+        resolved = roots if roots is not None else ApprovalRoots.resolve(workspace_roots, session_archive_read_roots)
+        self._workspace_roots: list[str] = list(resolved.workspace)
+        self._session_archive_read_roots: list[str] = list(resolved.archive)
 
     def bind_publisher(self, publisher: InvocationPublisher | None) -> None:
         """Bind future tool callbacks; in-flight approvals retain their publisher."""

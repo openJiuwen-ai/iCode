@@ -55,6 +55,7 @@ from chrys.foundation.tool_kinds import (
 from chrys.foundation.tool_result_metadata import tool_result_metadata_failure_state
 from chrys.foundation.trajectory.context import TRAJECTORY_CONTEXT_KWARG, trajectory_scope
 from chrys.foundation.trajectory.event_types import TraceCoverage
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
 from chrys.foundation.util.filenames import safe_fs_name
 from chrys.foundation.util.once_close import finish_close
@@ -1328,8 +1329,13 @@ class SubAgentTools:
                     )
                     stderr_path = _acp_stderr_path(self._session_dir, log_writer, invocation_id)
                     try:
-                        initial_spec = resolve_acp_spec(
-                            config, runtime, stderr_path, workspace_roots=self._workspace_roots
+                        initial_spec = await run_abandonable(
+                            "icode-workspace-folders",
+                            resolve_acp_spec,
+                            config,
+                            runtime,
+                            stderr_path,
+                            workspace_roots=self._workspace_roots,
                         )
                     except AcpConfigError:
                         pass
@@ -1962,6 +1968,7 @@ class SubAgentTools:
                         )
                         approval_mw.bind_publisher(emitter)
                         middleware.append(approval_mw)
+                        approval_mw.set_approval_mode(self._approval_mode)
                         self._live_approvals.append(approval_mw)
                     sleep_mw = SleepMiddleware(
                         self._bus, session_id=self._session_id, background_tasks=self._background_tasks
