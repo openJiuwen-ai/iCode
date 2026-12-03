@@ -1201,6 +1201,12 @@ def test_filesystem_scanning_architecture_guards_watch_their_complete_scope(
             "src/chrys/app/tui/widgets/editor/highlighter.py",
             "tests/app/tui/widgets/editor/test_highlighter.py",
         ),
+        ("src/chrys/app/cli/app.py", "tests/foundation/sandbox/test_shell_startup.py"),
+        ("src/chrys/foundation/guard.py", "tests/foundation/sandbox/test_shell_startup.py"),
+        ("src/chrys/foundation/models/session_env.py", "tests/foundation/sandbox/test_shell_startup.py"),
+        ("src/chrys/foundation/platform/runtime_paths.py", "tests/foundation/sandbox/test_shell_startup.py"),
+        ("src/chrys/service/tools/builtins/shell.py", "tests/foundation/sandbox/test_shell_startup.py"),
+        ("packages/icode-sandbox/src/icode_sandbox/bootstrap.py", "tests/foundation/sandbox/test_shell_startup.py"),
     ],
 )
 def test_regular_filesystem_scanners_watch_their_complete_scope(

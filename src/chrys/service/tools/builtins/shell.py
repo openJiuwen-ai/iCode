@@ -35,6 +35,7 @@ from contextlib import AsyncExitStack, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 
+from chrys.foundation import guard
 from chrys.foundation.models.workspace import control_chars_as_spaces
 from chrys.foundation.platform.output_capture import BoundedCapture
 from chrys.foundation.platform.paths import resolve_workspace_path
@@ -295,7 +296,16 @@ def _shell_argv_variants(shell: ShellInfo, command: str) -> list[tuple[str, ...]
     variant must degrade to the bare one: tracing may never change
     user-visible shell behavior.
     """
-    base = (shell.path, *_pipefail_args(shell), *shell.args, command)
+    # Keep default tool commands independent of protected personal startup
+    # files/history, without removing environment variables the command needs.
+    # Explicit startup modes and interactive terminals retain their own policy.
+    startup: tuple[str, ...] = ()
+    if guard.confined() and shell.args == ["-c"]:
+        if shell.name in {"bash", "git_bash"}:
+            startup = ("--norc",)
+        elif shell.name == "fish":
+            startup = ("--no-config", "--private")
+    base = (shell.path, *startup, *_pipefail_args(shell), *shell.args, command)
     prefix = shell_trace_argv.get()
     if prefix:
         return [(*prefix, *base), base]
