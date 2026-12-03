@@ -2184,6 +2184,9 @@ class BackendEventHandler:
         ):
             if s.agent_loading:
                 self.cancel_agent_load()
+            if event.code in {"session_workspace_changed", "workspace_registry_unreadable"}:
+                # A resident sidebar must replace the rejected snapshot before the next selection.
+                self._callbacks.refresh_workspace()
             s.notify(display_full, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
             s.debug("Error", f"[{event.code}] {full_msg[:60]}")
             return

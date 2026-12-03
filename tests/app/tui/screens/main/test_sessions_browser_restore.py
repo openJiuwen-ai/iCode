@@ -18,6 +18,7 @@ from chrys.foundation.events.types import Error
 from chrys.kernel import Message
 from tests.support.event_capture import capture_events
 from tests.support.tui_app_harness import make_chrys_app
+from tests.support.tui_helpers import settle_workspace_page_reads
 from tests.support.waiting import wait_for
 from tests.support.workspace_registry import corrupt_workspace_registry, save_chat_session
 
@@ -148,8 +149,8 @@ async def test_f1_current_row_is_refused_when_its_workspace_is_deleted_after_dis
     await _assert_open_refused(pilot, main, engine, runtime, errors, original, original, current.id)
 
 
-@pytest.mark.parametrize("move_after_display", [False, True])
-async def test_sidebar_restores_only_the_workspace_its_row_was_grouped_under(live_workspace_chat, move_after_display):
+@pytest.mark.parametrize("change", ["unchanged", "move", "unassign", "delete"])
+async def test_sidebar_restores_only_the_workspace_its_row_was_grouped_under(live_workspace_chat, change):
     pilot, main, engine, registry, current, target = live_workspace_chat
     sid = "saved-chat"
     await save_chat_session(main._services.state_store, sid, Path(current.primary_cwd))
@@ -160,14 +161,35 @@ async def test_sidebar_restores_only_the_workspace_its_row_was_grouped_under(liv
     panel = main.query_one(WorkspacePanel)
     panel.refresh_sessions()
     await wait_for(lambda: panel.can_restore_session(sid), pilot=pilot)
-    if move_after_display:
+    await wait_for(lambda: not main._workspace_refresh_pending and main._workspace_refining is None, pilot=pilot)
+    await settle_workspace_page_reads(panel)
+    if change == "move":
         registry.set_session_workspace(sid, target.id)
+    elif change == "unassign":
+        registry.set_session_workspace(sid, None)
+    elif change == "delete":
+        registry.delete(current.id)
     tree = panel.query_one(Tree)
     tree.select_node(next(node for node in tree.root.children if node.data == sid))
 
-    if move_after_display:
+    if change != "unchanged":
         await _assert_open_refused(pilot, main, engine, runtime, errors, sid, original, current.id)
-        assert registry.snapshot().workspace_id_for_session(sid) == target.id
+        expected_workspace_id = target.id if change == "move" else None
+        assert registry.snapshot().workspace_id_for_session(sid) == expected_workspace_id
+        # The refusal refreshes the resident sidebar without reopening or switching its page.
+        await wait_for(
+            lambda: (
+                panel._loaded_snapshot is not None
+                and panel._loaded_snapshot.error is None
+                and panel._loaded_snapshot.workspace_id_for_session(sid) == expected_workspace_id
+                and panel.can_restore_session(sid)
+            ),
+            pilot=pilot,
+        )
+        tree.select_node(next(node for node in tree.root.children if node.data == sid))
+        await wait_for(lambda: main.chat_session_id == sid, pilot=pilot)
+        assert engine.session_id == sid and engine.workspace.id == expected_workspace_id
+        assert len(errors) == 1
     else:
         await wait_for(lambda: main.chat_session_id == sid, pilot=pilot)
         assert engine.session_id == sid and engine.workspace.id == current.id
@@ -187,6 +209,8 @@ async def test_sidebar_row_whose_workspace_list_breaks_before_opening_leaves_the
     panel = main.query_one(WorkspacePanel)
     panel.refresh_sessions()
     await wait_for(lambda: panel.can_restore_session(sid), pilot=pilot)
+    await wait_for(lambda: not main._workspace_refresh_pending and main._workspace_refining is None, pilot=pilot)
+    await settle_workspace_page_reads(panel)
     corrupt_workspace_registry(registry)
     tree = panel.query_one(Tree)
     tree.select_node(next(node for node in tree.root.children if node.data == sid))
@@ -203,3 +227,11 @@ async def test_sidebar_row_whose_workspace_list_breaks_before_opening_leaves_the
     assert engine.current.require_loaded() is runtime
     await wait_for(lambda: not main._state.session.restoring_session and not main._state.run.agent_loading, pilot=pilot)
     assert main.query_one(InputBar).retry_mode is False
+    await wait_for(
+        lambda: (
+            panel._loaded_snapshot is not None
+            and panel._loaded_snapshot.error is not None
+            and panel._registry_error is not None
+        ),
+        pilot=pilot,
+    )
