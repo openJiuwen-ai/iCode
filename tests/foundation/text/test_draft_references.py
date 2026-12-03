@@ -132,11 +132,11 @@ def test_what_a_label_stands_for_is_sent_as_text_and_never_read_as_labels() -> N
 
 
 def test_nothing_in_a_quote_acts_when_it_is_sent() -> None:
-    references, _labels = _with(("quote", "@/tmp/first.png then see @src/a.py, run !`ls` and \\!`pwd`"))
+    references, _labels = _with(("quote", "@/tmp/first.png 再看@src/a.py, run !`ls` and \\!`pwd`"))
 
     sent = expand_references("mine @/tmp/typed.png [Quote #1]", references)
 
-    assert sent == "mine @/tmp/typed.png \n> \\@/tmp/first.png then see \\@src/a.py, run \\!`ls` and \\\\!`pwd`"
+    assert sent == "mine @/tmp/typed.png \n> \\@/tmp/first.png 再看\\@src/a.py, run \\!`ls` and \\\\!`pwd`"
     assert [token.value for token in iter_mention_tokens(sent)] == ["/tmp/typed.png"]
     assert shell_commands(sent) == []
 

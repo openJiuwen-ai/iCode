@@ -323,7 +323,7 @@ class _Host:
         self.current = make_current(loaded=SimpleNamespace(), manifest=make_manifest())
         self._current = self.current
         self.permits = _HostPermits()
-        self.session = SimpleNamespace(mark_surface=lambda: None)
+        self.session = SimpleNamespace(mark_surface=lambda: None, reserved_slash_names=frozenset())
         self._turn_state = make_turn_state()
         self._bus = EventBus()
         self.session.session_id = None

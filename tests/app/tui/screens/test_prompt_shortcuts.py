@@ -268,6 +268,19 @@ async def test_enter_with_untouched_fields_sends_only_on_second_press(
         await wait_for(lambda: sent.texts == [_TRANSLATE_HINTS], pilot=pilot, description="second Enter sent")
 
 
+async def test_numeric_skill_name_can_be_selected_by_its_typed_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, editor, _sent = await _ready(pilot, monkeypatch)
+        main._state.runtime.details.skill_details = [RuntimeSkillDetails(name="3d-review")]
+        await pilot.press("/", "3")
+        assert "3d-review" in _list(main).render().plain
+        await pilot.press("tab")
+        assert "/3d-review" in editor.render_line(0).text
+
+
 async def test_an_at_file_picked_after_the_fields_keeps_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Picking from the @ list rewrites only the @ token: the unfilled fields stay, so Enter still asks first."""
     Path("notes.txt").write_text("notes", encoding="utf-8")
@@ -301,7 +314,7 @@ async def test_an_at_file_picked_after_the_fields_keeps_them(tmp_path: Path, mon
         ("/hlp", 2, "/", "/help ", "/help "),
         ("@note", 3, "@", "@notes.txt ", "@notes.txt "),
         ("x @no", 0, "@", "@notes.txt ", "x @notes.txt "),
-        # An @ token starts at the last @; the text before it stays.
+        # A previously completed reference stays when another opens the list.
         ("@a x @b", 2, "@", "@notes.txt ", "@a x @notes.txt "),
         # A slash token is the leading one, though a typed shortcut name may hold more slashes.
         ("/git/x", 6, "/", "/gitignore ", "/gitignore "),

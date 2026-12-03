@@ -1289,10 +1289,8 @@ async def test_every_submit_route_asks_about_unfilled_fields_first(
 ) -> None:
     """The unfilled-fields question lives in the input bar's submit (4.4), which every route reaches.
 
-    Ambiguity: no list opens over a shortcut's draft (typing ``/``, ``#`` or a ``/name`` into it opens
-    none: an owned draft is never read as a typed name), so the ``/`` list's Enter fallback cannot be
-    reached with fields by keys. ``list_fallback`` takes the route the fallback takes once the list
-    has let Enter through, the input bar's ``submit_input``; ``send_button`` is the Send button."""
+    The fallback submits after the list closes, through the same entry as Enter in the input bar.
+    The other case clicks Send."""
     write_shortcut("zzfields", "Review $1 and $2")
     hold_prompt_fields_confirm_window(monkeypatch)
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
@@ -1303,7 +1301,7 @@ async def test_every_submit_route_asks_about_unfilled_fields_first(
 
         async def submit() -> None:
             if entry == "list_fallback":
-                session.bar.submit_input()
+                session.bar.submit_from_input()
                 return
             # A Button ignores clicks during its short press effect.
             await wait_for(lambda: not button.has_class("-active"), pilot=pilot, description="press effect over")

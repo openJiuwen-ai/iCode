@@ -842,13 +842,13 @@ async def test_an_ownerless_draft_keeps_whole_field_editing_and_undo() -> None:
 async def test_completion_reaching_into_a_field_replaces_it_whole() -> None:
     app = _FieldsApp()
     async with app.run_test() as pilot:
-        chat = await _draft(pilot, app, ChatDraft("xfield@query", ((1, 12),)))
+        chat = await _draft(pilot, app, ChatDraft("xfield @query", ((1, 13),)))
         app.query_one(InputBar).replace_trigger_text("@", "chosen")
         assert chat.text == "xchosen"
         assert chat.prompt_fields == ()
         chat.undo()
-        assert chat.text == "xfield@query"
-        assert chat.prompt_fields == ((1, 12),)
+        assert chat.text == "xfield @query"
+        assert chat.prompt_fields == ((1, 13),)
 
 
 @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
