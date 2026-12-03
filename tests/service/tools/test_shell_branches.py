@@ -227,7 +227,6 @@ async def test_execute_records_exit_code_metadata(runtime: SessionEnvironment, m
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
-        no_lazy_fetch: bool = False,
     ) -> tuple[CapturedOutput, int]:
         return CapturedOutput(b"boom", b"", 4), 7
 
@@ -240,7 +239,6 @@ async def test_execute_records_exit_code_metadata(runtime: SessionEnvironment, m
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
-        no_lazy_fetch: bool = False,
     ) -> tuple[CapturedOutput, int, CapturedOutput]:
         return CapturedOutput(b"boom", b"", 4), 7, CapturedOutput(b"", b"", 0)
 
@@ -273,7 +271,6 @@ async def test_execute_records_timeout_metadata(runtime: SessionEnvironment, mon
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
-        no_lazy_fetch: bool = False,
     ) -> tuple[CapturedOutput, int]:
         raise _Timeout((CapturedOutput(b"before", b"", 6),))
 

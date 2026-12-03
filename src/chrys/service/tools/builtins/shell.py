@@ -27,9 +27,7 @@ import contextvars
 import functools
 import logging
 import os
-import shutil
 import struct
-import subprocess
 import sys
 import time
 from collections import deque
@@ -133,11 +131,6 @@ shell_result_metadata: ContextVar[dict[str, object] | None] = ContextVar("shell_
 
 shell_background_request: ContextVar[asyncio.Event | None] = ContextVar("shell_background_request", default=None)
 """Set by ``ToolEventMiddleware`` for the main agent's shell calls: once set, the command moves to the background."""
-
-shell_approval_source: ContextVar[str] = ContextVar("shell_approval_source", default="")
-"""How the running shell call was admitted: ``auto`` when the approval layer
-auto-approved it without asking, ``user`` when a person (or a remembered grant)
-approved it, and empty when no approval decision was involved."""
 
 
 def _record_shell_exit_code(returncode: int) -> None:
@@ -380,57 +373,7 @@ keep the normal shell environment.
 """
 
 
-_GIT_LAZY_FETCH_CAPABILITY: dict[str, bool] = {}
-_SANITIZED_PATH: str | None = None
-
-
-def _sanitized_path() -> str:
-    """The PATH the sanitized execution environment gives children, computed once."""
-    global _SANITIZED_PATH
-    if _SANITIZED_PATH is None:
-        _SANITIZED_PATH = build_shell_subprocess_env().get("PATH", os.defpath)
-    return _SANITIZED_PATH
-
-
-def is_git_command_argv0(argv0: str) -> bool:
-    """Whether a validated argv starts a Git invocation this gate must cover."""
-    return os.path.basename(argv0).lower() in {"git", "git.exe"}
-
-
-def resolved_git_executable(argv0: str = "git") -> str | None:
-    """The Git binary the sanitized execution environment would actually run."""
-    return shutil.which(argv0, path=_sanitized_path())
-
-
-def git_supports_no_lazy_fetch(argv0: str = "git") -> bool:
-    """Whether the Git binary execution resolves to understands ``--no-lazy-fetch``.
-
-    Probing the parent's PATH could bless a newer Git while the sanitized
-    environment (or Git Bash's own lookup) resolves an older one. Resolve
-    through the same PATH the child receives and probe that exact file,
-    caching per resolved path; an unresolvable Git is unsupported.
-    """
-    resolved = resolved_git_executable(argv0)
-    if resolved is None:
-        return False
-    cached = _GIT_LAZY_FETCH_CAPABILITY.get(resolved)
-    if cached is None:
-        try:
-            completed = subprocess.run(
-                [resolved, "--no-lazy-fetch", "--version"],
-                capture_output=True,
-                check=False,
-                timeout=10,
-                stdin=subprocess.DEVNULL,
-            )
-            cached = completed.returncode == 0
-        except OSError, subprocess.SubprocessError:
-            cached = False
-        _GIT_LAZY_FETCH_CAPABILITY[resolved] = cached
-    return cached
-
-
-def _approval_safe_env(*, no_lazy_fetch: bool = False) -> dict[str, str]:
+def _approval_safe_env() -> dict[str, str]:
     """The environment for an approval-safe command, without startup/config hooks."""
     env = build_shell_subprocess_env()
     for name in _APPROVAL_SAFE_ENV_DROP:
@@ -446,11 +389,6 @@ def _approval_safe_env(*, no_lazy_fetch: bool = False) -> dict[str, str]:
     # config file enables an index-backed mode.
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     env["PIP_NO_INDEX"] = "1"
-    if no_lazy_fetch:
-        # Auto-approved Git queries must not start on-demand fetches for
-        # missing objects in a partial clone. User-approved queries keep the
-        # normal lazy-fetch behavior.
-        env["GIT_NO_LAZY_FETCH"] = "1"
     # Keep Git's global/system config for read-only semantics (core.excludesFile,
     # safe.directory), including the user's GIT_CONFIG_GLOBAL/SYSTEM/NOSYSTEM,
     # but pin every key that can execute another program. The inherited
@@ -781,7 +719,6 @@ async def _spawn_pty(
     *,
     direct_argv: Sequence[str] | None = None,
     sanitized: bool = False,
-    no_lazy_fetch: bool = False,
 ) -> _Command:
     """Start *command* with its output on a PTY (Unix only).
 
@@ -800,7 +737,7 @@ async def _spawn_pty(
         flags = fcntl.fcntl(master, fcntl.F_GETFL)
         fcntl.fcntl(master, fcntl.F_SETFL, flags | posix_os.O_NONBLOCK)
 
-        env = _approval_safe_env(no_lazy_fetch=no_lazy_fetch) if sanitized else build_shell_subprocess_env()
+        env = _approval_safe_env() if sanitized else build_shell_subprocess_env()
 
         def _setup_pty() -> None:
             posix_os.setsid()
@@ -903,7 +840,6 @@ async def _spawn_pipe(
     *,
     direct_argv: Sequence[str] | None = None,
     sanitized: bool = False,
-    no_lazy_fetch: bool = False,
 ) -> _Command:
     """Start *command* with its output on pipes (the Windows backend).
 
@@ -912,7 +848,7 @@ async def _spawn_pipe(
     stopped with it. *direct_argv* and *sanitized* have the same meaning as in
     :func:`_spawn_pty`.
     """
-    env = _approval_safe_env(no_lazy_fetch=no_lazy_fetch) if sanitized else build_shell_subprocess_env()
+    env = _approval_safe_env() if sanitized else build_shell_subprocess_env()
     prepared = command if direct_argv is not None else _prepare_pipe_command(command, shell)
     argv_variants = (
         _direct_argv_variants(direct_argv) if direct_argv is not None else _shell_argv_variants(shell, prepared)
@@ -1207,43 +1143,12 @@ class ShellTools:
             sanitized = True
             if decision.command.execution == "exec":
                 argv = decision.command.argv
-        # Only an auto-approved Git query loses on-demand fetches; a query the
-        # user approved keeps the terminal's normal lazy-fetch behavior. The
-        # capability probe resolves Git through the same PATH the child gets.
-        git_argv0 = decision.command.argv[0] if decision.safe and decision.command is not None else ""
-        no_lazy_fetch = (
-            sanitized
-            and shell_approval_source.get() == "auto"
-            and is_git_command_argv0(git_argv0)
-            and git_supports_no_lazy_fetch(git_argv0)
-        )
-
         if tasks is None:
-            return await self._run(
-                command,
-                reason,
-                cwd,
-                timeout,
-                budget,
-                workdir,
-                argv=argv,
-                sanitized=sanitized,
-                no_lazy_fetch=no_lazy_fetch,
-            )
+            return await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized)
         # A stop file may come from another tool: stop its task before a new
         # command can reach for the same port or files.
         stopped = await tasks.stop_requested()
-        result = await self._run(
-            command,
-            reason,
-            cwd,
-            timeout,
-            budget,
-            workdir,
-            argv=argv,
-            sanitized=sanitized,
-            no_lazy_fetch=no_lazy_fetch,
-        )
+        result = await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized)
         stopped += [task for task in await tasks.stop_requested() if task not in stopped]
         return _with_stop_notes(result, stopped)
 
@@ -1258,7 +1163,6 @@ class ShellTools:
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
-        no_lazy_fetch: bool = False,
     ) -> str:
         shell = self._shell
         try:
@@ -1269,26 +1173,12 @@ class ShellTools:
                 # See ``preserve_console_mode`` for the full rationale.
                 with preserve_console_mode():
                     stdout, returncode, stderr = await self._execute_pipe(
-                        command,
-                        shell,
-                        cwd,
-                        timeout,
-                        reason,
-                        argv=argv,
-                        sanitized=sanitized,
-                        no_lazy_fetch=no_lazy_fetch,
+                        command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized
                     )
                 captures: tuple[CapturedOutput, ...] = (stdout, stderr)
             else:
                 merged, returncode = await self._execute_pty(
-                    command,
-                    shell,
-                    cwd,
-                    timeout,
-                    reason,
-                    argv=argv,
-                    sanitized=sanitized,
-                    no_lazy_fetch=no_lazy_fetch,
+                    command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized
                 )
                 captures = (merged,)
             _record_shell_exit_code(returncode)
@@ -1428,10 +1318,9 @@ class ShellTools:
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
-        no_lazy_fetch: bool = False,
     ) -> tuple[CapturedOutput, int]:
         """Run *command* in a PTY (Unix only). Returns ``(output, returncode)``."""
-        run = await _spawn_pty(command, shell, cwd, direct_argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)
+        run = await _spawn_pty(command, shell, cwd, direct_argv=argv, sanitized=sanitized)
         returncode = await self._follow(run, command, reason, cwd, timeout)
         (output,) = run.captured()
         return output, returncode
@@ -1446,10 +1335,9 @@ class ShellTools:
         *,
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
-        no_lazy_fetch: bool = False,
     ) -> tuple[CapturedOutput, int, CapturedOutput]:
         """Run *command* with pipes (Windows fallback). Returns ``(stdout, returncode, stderr)``."""
-        run = await _spawn_pipe(command, shell, cwd, direct_argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch)
+        run = await _spawn_pipe(command, shell, cwd, direct_argv=argv, sanitized=sanitized)
         returncode = await self._follow(run, command, reason, cwd, timeout)
         stdout, stderr = run.captured()
         return stdout, returncode, stderr
@@ -1557,19 +1445,6 @@ def shell_name_for_tool(tool: object, *, fallback: str = "") -> str:
         return SHELL_NAME_MISMATCH
     shell_name = bound.shell.name
     return shell_name if tool.name == shell_name else SHELL_NAME_MISMATCH
-
-
-def shell_identity_is_renamed(tool: object) -> bool:
-    """Return whether a ShellTools executor's name no longer matches its bound shell.
-
-    Only the built-in executor has a shell identity to protect. A custom
-    ``KIND_SHELL`` tool (an extension or an engine test double) has no bound
-    shell name to compare, so it is not treated as a renamed executor.
-    """
-    if not isinstance(tool, FunctionTool):
-        return False
-    bound = tool.bound_instance
-    return isinstance(bound, ShellTools) and tool.name != bound.shell.name
 
 
 class _Timeout(Exception):

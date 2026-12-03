@@ -399,22 +399,14 @@ class ApprovalMiddleware(FunctionMiddleware):
         shell_name = ""
         shell_command = ""
         approval_safe = None
-        shell_identity_unknown = False
         if tool_kind == KIND_SHELL:
-            from chrys.service.tools.builtins.shell import (
-                git_supports_no_lazy_fetch,
-                is_git_command_argv0,
-                shell_approval_source,
-                shell_identity_is_renamed,
-                shell_name_for_tool,
-            )
+            from chrys.service.tools.builtins.shell import shell_name_for_tool
             from chrys.service.tools.builtins.shell_filter import classify_shell_for_approval, simple_command_argv
 
             raw = context.arguments
             shell_command = raw.get("command", "") if isinstance(raw, dict) else ""
             if shell_command:
                 shell_name = shell_name_for_tool(context.function, fallback=tool_name)
-                shell_identity_unknown = shell_identity_is_renamed(context.function)
                 approval_safe = classify_shell_for_approval(shell_command, shell_name=shell_name)
         # The simple-command parser returns the executor's tokens even for a
         # command that is not eligible for auto-approval. Check those tokens
@@ -422,8 +414,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         # normalizer accepts every character the parser does.
         parsed_argv = simple_command_argv(shell_command, shell_name=shell_name) if shell_command else None
         if parsed_argv is None and shell_command:
-            # Unknown or unmodeled dialect: a POSIX simple-command parse is a
-            # conservative extra sensitivity check (it can only require approval).
+            # Unknown or unmodeled dialect (a renamed executor included): every
+            # dialect's sensitive-access check runs, and a POSIX simple-command
+            # parse is a conservative extra check (it can only require approval).
             parsed_argv = simple_command_argv(shell_command, shell_name="bash")
         argv_sensitive = parsed_argv is not None and (
             any(target_may_access_sensitive_data(arg) for arg in parsed_argv)
@@ -433,9 +426,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         # both must see the normalized argv the command will actually execute,
         # not only the raw text.
         sensitive_shell = bool(shell_command) and (
-            shell_identity_unknown
-            or argv_sensitive
-            or shell_arg_may_access_sensitive_data(context.arguments, shell_name=shell_name)
+            argv_sensitive or shell_arg_may_access_sensitive_data(context.arguments, shell_name=shell_name)
         )
         sensitive_filesystem_read = tool_kind == KIND_FILESYSTEM_READ and path_arg_may_access_sensitive_data(
             context.arguments
@@ -463,28 +454,18 @@ class ApprovalMiddleware(FunctionMiddleware):
         # best-effort ``read_only`` shell filter.
         if tool_kind == KIND_SHELL and shell_command:
             if approval_safe is not None and approval_safe.safe and not sensitive_shell:
-                git_argv0 = (
-                    approval_safe.command.argv[0]
-                    if approval_safe.command is not None and is_git_command_argv0(approval_safe.command.argv[0])
-                    else ""
-                )
-                if not git_argv0 or await asyncio.to_thread(git_supports_no_lazy_fetch, git_argv0):
-                    validity.require_valid()
-                    self._decisions.append(
-                        _decision(
-                            request_id="",
-                            tool_name=tool_name,
-                            status="auto_approved",
-                            call_id=call_id,
-                            tool_order=tool_order,
-                        )
+                validity.require_valid()
+                self._decisions.append(
+                    _decision(
+                        request_id="",
+                        tool_name=tool_name,
+                        status="auto_approved",
+                        call_id=call_id,
+                        tool_order=tool_order,
                     )
-                    token = shell_approval_source.set("auto")
-                    try:
-                        await call_next()
-                    finally:
-                        shell_approval_source.reset(token)
-                    return
+                )
+                await call_next()
+                return
             if approval_safe is not None and not approval_safe.safe:
                 _log.debug("Shell command requires approval (%s)", approval_safe.reason)
 
@@ -589,14 +570,8 @@ class ApprovalMiddleware(FunctionMiddleware):
                 )
                 decision["grant_ids"] = json.dumps(reuse.grant_ids)
                 self._decisions.append(decision)
-                from chrys.service.tools.builtins.shell import shell_approval_source as _approval_source
-
                 with approved_targets(reuse.targets):
-                    token = _approval_source.set("user")
-                    try:
-                        await call_next()
-                    finally:
-                        _approval_source.reset(token)
+                    await call_next()
                 return
 
         # The error of a write that cannot succeed tells what is in the file, so it goes back unasked
@@ -889,13 +864,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 else:
                     validity.require_valid()
                 with approved_targets(targets):
-                    from chrys.service.tools.builtins.shell import shell_approval_source as _approval_source
-
-                    token = _approval_source.set("user")
-                    try:
-                        await call_next()
-                    finally:
-                        _approval_source.reset(token)
+                    await call_next()
             else:
                 validity.require_valid()
                 attempt.finalize_denied()

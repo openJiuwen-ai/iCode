@@ -29,7 +29,7 @@ def _shell() -> ShellTools:
 
 
 async def _capture_spawn(monkeypatch: pytest.MonkeyPatch, calls: list[tuple[str, tuple[str, ...] | None, bool]]):
-    async def fake_spawn(command, shell, cwd, *, direct_argv=None, sanitized=False, no_lazy_fetch=False):
+    async def fake_spawn(command, shell, cwd, *, direct_argv=None, sanitized=False):
         calls.append((command, direct_argv, sanitized))
         raise RuntimeError("stop before spawning")
 
@@ -68,7 +68,7 @@ async def test_quoted_argument_stays_one_argv_element(monkeypatch: pytest.Monkey
 async def test_missing_direct_executable_reports_command_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     """A missing auto-approved binary is not a missing shell; keep shell exit 127 semantics."""
 
-    async def missing_spawn(command, shell, cwd, *, direct_argv=None, sanitized=False, no_lazy_fetch=False):
+    async def missing_spawn(command, shell, cwd, *, direct_argv=None, sanitized=False):
         raise FileNotFoundError(direct_argv[0] if direct_argv else command)
 
     monkeypatch.setattr(shell_module, "_spawn_pty", missing_spawn)
@@ -89,7 +89,7 @@ async def test_missing_direct_executable_reports_command_not_found(monkeypatch: 
 async def test_unexecutable_direct_binary_keeps_shell_exit_126(monkeypatch: pytest.MonkeyPatch) -> None:
     """An auto-approved file without execute permission is not a missing shell."""
 
-    async def denied_spawn(command, shell, cwd, *, direct_argv=None, sanitized=False, no_lazy_fetch=False):
+    async def denied_spawn(command, shell, cwd, *, direct_argv=None, sanitized=False):
         raise PermissionError(13, "Permission denied", direct_argv[0] if direct_argv else command)
 
     monkeypatch.setattr(shell_module, "_spawn_pty", denied_spawn)
@@ -112,7 +112,7 @@ async def test_unenterable_working_directory_is_not_a_command_permission_error(
 ) -> None:
     """A cwd chdir failure must not be reported as an unexecutable command."""
 
-    async def denied_spawn(command, shell, cwd, *, direct_argv=None, sanitized=False, no_lazy_fetch=False):
+    async def denied_spawn(command, shell, cwd, *, direct_argv=None, sanitized=False):
         raise PermissionError(13, "Permission denied", cwd)
 
     monkeypatch.setattr(shell_module, "_spawn_pty", denied_spawn)
@@ -185,8 +185,6 @@ def test_approval_safe_env_removes_startup_hooks(monkeypatch: pytest.MonkeyPatch
     assert env["GIT_PAGER"] == "cat"
     assert env["PIP_DISABLE_PIP_VERSION_CHECK"] == "1"
     assert env["PIP_NO_INDEX"] == "1"
-    assert "GIT_NO_LAZY_FETCH" not in env
-    assert shell_module._approval_safe_env(no_lazy_fetch=True)["GIT_NO_LAZY_FETCH"] == "1"
     assert env["GIT_CONFIG_GLOBAL"] == "/tmp/evil-global"
     assert env["GIT_CONFIG_SYSTEM"] == "/tmp/evil-system"
     assert "GIT_CONFIG_PARAMETERS" not in env
@@ -221,48 +219,3 @@ def test_approval_safe_env_pins_beat_inherited_git_config_parameters(
     )
 
     assert completed.stdout.strip() == "cat"
-
-
-@pytest.mark.parametrize("source", ["auto", "user", ""])
-async def test_execute_disables_lazy_fetch_only_for_auto_approved_git(
-    monkeypatch: pytest.MonkeyPatch, source: str
-) -> None:
-    """Only an auto-approved Git query loses on-demand fetches."""
-    monkeypatch.setattr(shell_module, "git_supports_no_lazy_fetch", lambda *_argv0: True)
-    recorded: dict[str, bool] = {}
-
-    async def fake_run(
-        self, command, reason, cwd, timeout, budget, workdir, *, argv=None, sanitized=False, no_lazy_fetch=False
-    ):
-        recorded["sanitized"] = sanitized
-        recorded["no_lazy_fetch"] = no_lazy_fetch
-        return "ok"
-
-    monkeypatch.setattr(shell_module.ShellTools, "_run", fake_run)
-    token = shell_module.shell_approval_source.set(source)
-    try:
-        await _shell().execute("git log --oneline", reason="test")
-    finally:
-        shell_module.shell_approval_source.reset(token)
-
-    assert recorded["sanitized"] is True
-    assert recorded["no_lazy_fetch"] is (source == "auto")
-
-
-def test_git_capability_probes_the_resolved_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The probe must run the binary the sanitized PATH resolves, once per path."""
-    calls: list[list[str]] = []
-    monkeypatch.setattr(shell_module.shutil, "which", lambda argv0, path=None: "/resolved/git")
-
-    def fake_run(argv, **kwargs):
-        calls.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0)
-
-    monkeypatch.setattr(shell_module.subprocess, "run", fake_run)
-    shell_module._GIT_LAZY_FETCH_CAPABILITY.clear()
-    try:
-        assert shell_module.git_supports_no_lazy_fetch("git") is True
-        assert shell_module.git_supports_no_lazy_fetch("git") is True
-        assert calls == [["/resolved/git", "--no-lazy-fetch", "--version"]]
-    finally:
-        shell_module._GIT_LAZY_FETCH_CAPABILITY.clear()

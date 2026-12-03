@@ -301,13 +301,10 @@ async def test_approved_command_starts_in_the_checked_directory(runtime, tmp_pat
             *,
             argv=None,
             sanitized=False,
-            no_lazy_fetch=False,
             backend=backend,
         ):
             started_in.append(cwd)
-            return await backend(
-                self, command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized, no_lazy_fetch=no_lazy_fetch
-            )
+            return await backend(self, command, shell, cwd, timeout, reason, argv=argv, sanitized=sanitized)
 
         monkeypatch.setattr(ShellTools, name, record)
 
