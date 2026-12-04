@@ -4,11 +4,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.turns import (
+    completed_turn_count,
     current_turn_start,
+    has_unclosed_turn,
     is_continuation_message,
     is_injected_message,
     is_mid_turn_user_message,
@@ -146,3 +150,72 @@ def test_current_region_starts_after_the_latest_completed_turn_or_summary(bounda
     messages = [_user("old"), _turn_marker(), summary, _user("later"), last, _user("current")]
     assert current_turn_start(messages) == 5
     assert current_turn_start([summary]) == 1
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [
+        ([], False),
+        ([_user()], True),
+        ([_user(), _assistant(), _turn_marker()], False),
+        ([_user(), _Msg("assistant", "summary", {HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY})], False),
+        ([_turn_marker(), _user(), _injected(), _assistant()], True),
+        ([_injected()], False),
+        ([_turn_marker(), _nudge(), _assistant()], False),
+    ],
+)
+def test_has_unclosed_turn(messages: list[_Msg], expected: bool) -> None:
+    assert has_unclosed_turn(messages) is expected
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        ({}, 0),
+        ({"turn_counter": 8}, 8),
+        ({"turn_counter": True}, 0),
+        ({"turn_counter": -2}, 0),
+        ({"messages": [{"additional_properties": {HistoryMarkerKind.KEY: HistoryMarkerKind.TURN, "_turn": 5}}]}, 5),
+        ({"messages": [{"additional_properties": {HistoryMarkerKind.KEY: HistoryMarkerKind.TURN}}] * 3}, 3),
+        ({"compressed_msgs": [{"turn_range": [1, 7]}]}, 7),
+        ({"compressed_msgs": [{"turn_range": [True, 7]}]}, 0),
+        (
+            {
+                "turn_counter": 2,
+                "messages": [{"additional_properties": {HistoryMarkerKind.KEY: HistoryMarkerKind.TURN, "_turn": 8}}],
+                "compressed_msgs": [{"turn_range": [1, 5]}],
+            },
+            8,
+        ),
+        (
+            {
+                "messages": [
+                    {"additional_properties": {HistoryMarkerKind.KEY: HistoryMarkerKind.TURN, "_turn": True}},
+                    {"additional_properties": {HistoryMarkerKind.KEY: HistoryMarkerKind.TURN, "_turn": "9"}},
+                ],
+                "compressed_msgs": [{"turn_range": [0, True]}, {"turn_range": [0, 9, 10]}],
+            },
+            2,
+        ),
+    ],
+)
+def test_completed_turn_count_matches_envelope(state: dict[str, Any], expected: int) -> None:
+    from chrys.service.state._session_meta import SessionMetaMixin
+
+    messages = state.get("messages") or []
+    blocks = state.get("compressed_msgs") or []
+    props = [
+        message["additional_properties"]
+        for message in messages
+        if isinstance(message, dict) and isinstance(message.get("additional_properties"), dict)
+    ]
+    ranges = [block.get("turn_range") for block in blocks if isinstance(block, dict)]
+    assert completed_turn_count(state.get("turn_counter"), iter(props), iter(ranges)) == expected
+    assert SessionMetaMixin._envelope_turn_count({"state": state}) == expected
+
+
+@pytest.mark.parametrize("turn_range", [[True, 7], [0, True], ["1", 7], [1, "7"], [1, 7], (1, 7), None])
+def test_completed_turn_count_matches_serialized_turn_range(turn_range: object) -> None:
+    from chrys.service.state.serializers import _turn_range
+
+    assert completed_turn_count(None, (), (turn_range,)) == max(0, _turn_range(turn_range)[1])

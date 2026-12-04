@@ -1,17 +1,20 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Small, owner-verified JSON histories containing completed side questions only."""
+"""Small, owner-verified JSON histories containing completed side questions only.
+
+See ``SideQuestionPosition`` for context positioning against ``session.json``.
+"""
 
 from __future__ import annotations
 
 import errno
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from chrys.foundation.models.session_surface import SessionSurface
-from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.models.side_questions import SideQuestionEntry, SideQuestionPosition
 from chrys.foundation.platform.files import atomic_write_owner_only_text, read_owner_verified_bounded
 from chrys.foundation.util.session_ids import same_session_id
 
@@ -65,8 +68,34 @@ def load_side_questions(directory: Path, session_id: str) -> tuple[SideQuestionE
             raise ValueError("Invalid side question entry")
         if datetime.fromisoformat(item["created_at"]).utcoffset() is None:
             raise ValueError("Side question timestamps require a timezone")
-        entries.append(SideQuestionEntry(item["created_at"], item["question"], item["answer"]))
+        has_turn = "turn_number" in item or "is_mid_turn" in item
+        has_item_id = "last_item_id" in item
+        if has_item_id and item["last_item_id"] is None:
+            raise ValueError("Invalid side question item id")
+        if has_turn or has_item_id:
+            turn_number, is_mid_turn = item.get("turn_number"), item.get("is_mid_turn")
+            if turn_number is None or is_mid_turn is None:
+                raise ValueError("Invalid side question turn position")
+            position: SideQuestionPosition | None = SideQuestionPosition(
+                turn_number, is_mid_turn, last_item_id=item.get("last_item_id")
+            )
+        else:
+            position = None
+        entries.append(SideQuestionEntry(item["created_at"], item["question"], item["answer"], position=position))
     return order_side_questions(tuple(entries))
+
+
+def _entry_dict(entry: SideQuestionEntry) -> dict[str, str | int | bool | None]:
+    item: dict[str, str | int | bool | None] = {
+        "created_at": entry.created_at,
+        "question": entry.question,
+        "answer": entry.answer,
+    }
+    if entry.position is not None:
+        item.update(turn_number=entry.position.turn_number, is_mid_turn=entry.position.is_mid_turn)
+        if entry.position.last_item_id is not None:
+            item["last_item_id"] = entry.position.last_item_id
+    return item
 
 
 def write_side_questions(directory: Path, session_id: str, entries: tuple[SideQuestionEntry, ...]) -> None:
@@ -74,7 +103,7 @@ def write_side_questions(directory: Path, session_id: str, entries: tuple[SideQu
     if not session_id:
         raise ValueError("Side question history requires a session identity")
     payload = json.dumps(
-        {"session_id": session_id, "items": [asdict(entry) for entry in order_side_questions(entries)]},
+        {"session_id": session_id, "items": [_entry_dict(entry) for entry in order_side_questions(entries)]},
         ensure_ascii=False,
         indent=2,
     )

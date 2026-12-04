@@ -13,10 +13,10 @@ from typing import Any, Literal
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.session_surface import SessionSurface, parse_session_surface
-from chrys.foundation.models.turns import is_continuation_message
+from chrys.foundation.models.turns import completed_turn_count, is_continuation_message
 from chrys.foundation.util.time import parse_created_at
 from chrys.kernel import Message
-from chrys.service.context.providers.history import TURN_INDEX_KEY, CompressedBlock
+from chrys.service.context.providers.history import CompressedBlock
 from chrys.service.session.message_metadata import MESSAGE_CREATED_AT_KEY
 from chrys.service.session.runtime_metadata import TOTAL_SESSION_TOKENS_KEY
 from chrys.service.state.session_mru import coerce_utc
@@ -263,31 +263,21 @@ class SessionMetaMixin:
         state = envelope.get("state")
         if not isinstance(state, dict):
             return 0
-        counter = state.get("turn_counter", 0)
-        best = counter if isinstance(counter, int) and counter > 0 else 0
         messages = state.get("messages", [])
-        if isinstance(messages, list):
-            marker_count = 0
-            for message in messages:
-                if not isinstance(message, dict):
-                    continue
-                props = message.get("additional_properties")
-                if not (isinstance(props, dict) and props.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN):
-                    continue
-                marker_count += 1
-                turn_index = props.get(TURN_INDEX_KEY)
-                if isinstance(turn_index, int):
-                    best = max(best, turn_index)
-            best = max(best, marker_count)
         blocks = state.get("compressed_msgs", [])
-        if isinstance(blocks, list):
-            for block in blocks:
-                if not isinstance(block, dict):
-                    continue
-                turn_range = block.get("turn_range", ())
-                if isinstance(turn_range, list | tuple) and len(turn_range) == 2 and isinstance(turn_range[1], int):
-                    best = max(best, turn_range[1])
-        return best
+        return completed_turn_count(
+            state.get("turn_counter"),
+            (
+                message["additional_properties"]
+                for message in (messages if isinstance(messages, list) else ())
+                if isinstance(message, dict) and isinstance(message.get("additional_properties"), dict)
+            ),
+            (
+                block.get("turn_range")
+                for block in (blocks if isinstance(blocks, list) else ())
+                if isinstance(block, dict)
+            ),
+        )
 
     @staticmethod
     def _collapsed_prompt_excerpt(text: str, edge: int) -> str:
