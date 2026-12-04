@@ -58,6 +58,7 @@ from chrys.app.tui.widgets.chat.tool_view_builders import (
 )
 from chrys.app.tui.widgets.loading import RunningTitle
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
+from chrys.app.tui.widgets.markdown.parser import create_user_text_markdown_parser
 from chrys.foundation.i18n import MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -498,7 +499,10 @@ class SubAgentToolCall(BaseToolCard):
         return ""
 
     def _build_task_panel(self) -> Widget:
-        task_panel = Widget(VirtualizedMarkdown(self._task_prompt, id="sa-task"), id="sa-task-panel")
+        task_panel = Widget(
+            VirtualizedMarkdown(self._task_prompt, id="sa-task", parser_factory=create_user_text_markdown_parser),
+            id="sa-task-panel",
+        )
         task_panel.border_title = render_text(widget_localizer(self), _SUB_AGENT_TASK.bind())
         return task_panel
 
@@ -617,6 +621,7 @@ class SubAgentToolCall(BaseToolCard):
                 self._task_prompt or self._render_message(TOOL_VIEW_EMPTY.bind()),
                 dark=dark,
                 render_message=self._render_message,
+                parser_factory=create_user_text_markdown_parser,
             ),
         ]
 

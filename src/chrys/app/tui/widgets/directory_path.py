@@ -24,7 +24,7 @@ from chrys.foundation.platform.paths import is_absolute_path
 _PATH_DOES_NOT_EXIST = msg("tui.agent_config.skills.path_missing", fallback="Path does not exist")
 _ABSOLUTE_PATH_ERROR = msg(
     "tui.agent_config.skills.absolute_path_error",
-    fallback="Absolute path - Turn off Workspace relative",
+    fallback="Absolute path - Turn off Relative path",
 )
 _RESOLVED_AT_RUNTIME = msg(
     "tui.agent_config.skills.resolved_at_runtime",
@@ -32,11 +32,11 @@ _RESOLVED_AT_RUNTIME = msg(
 )
 _MISSING_IN_WORKSPACE = msg(
     "tui.agent_config.skills.missing_in_workspace",
-    fallback="Missing in current workspace",
+    fallback="Missing in current working directory",
 )
 _RELATIVE_PATH_ERROR = msg(
     "tui.agent_config.skills.relative_path_error",
-    fallback="Relative path - Enable Workspace relative",
+    fallback="Relative path - Enable Relative path",
 )
 PREVIEW_NOTE = msg("tui.agent_config.skills.preview_note", fallback="  · {note}")
 _CURRENT_PATH = msg("tui.agent_config.skills.current_path", fallback="Current: {path}{note}")

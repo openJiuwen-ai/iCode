@@ -14,7 +14,7 @@ Skill 是一组可复用的操作说明，可以附带参考资料和脚本，�
 | 工作区文件夹中的 `.agents/skills` | 供该工作区的会话使用 | 受“加载工作目录 Skills”和智能体的工作文件夹 Skill 开关控制 |
 | 自定义目录 | 希望从指定位置加载                            | 需要在相应智能体配置中手动添加 |
 
-其中，`<working-directory>` 表示当前工作目录。工作目录中的 Skill 随仓库而来，因此需要先在“设置 → 安全管控 → 工作目录信任”中勾选“加载工作目录 Skills”（`workdir.skills_enabled`），iCode 才会加载。工作目录中有未加载的 Skill 时，iCode 会弹出提示。切换工作目录后，iCode 会重新加载新工作目录中的 Skill。
+其中，`<working-directory>` 表示当前工作目录。工作目录中的 Skill 随仓库而来，因此需要先在“设置 → 安全管控 → 工作目录信任”中勾选“加载工作目录 Skills”（`workdir.skills_enabled`），iCode 才会加载。工作目录中有未加载的 Skill 时，iCode 会弹出提示。工作目录或工作区变化后，iCode 会重新加载这些 Skill。
 
 两个用户级 Skill 目录在不同平台上的路径如下：
 
@@ -39,12 +39,12 @@ iCode 用户 Skill 目录始终自动加载。Agent Skills 共享目录默认也
 2. 根据 Skill 所在位置，确认对应的 Skill 来源已启用：
 
    * “从用户文件夹加载 Skills（如果存在）”对应 Agent Skills 共享目录；
-   * “从工作文件夹加载 Skills（如果存在）”对应 `<working-directory>/.agents/skills`，仅在“设置 → 安全管控 → 工作目录信任”中勾选了“加载工作目录 Skills”时生效。
+   * “从工作目录和参考文件夹加载 Skills（如果存在）”对应 `<working-directory>/.agents/skills` 及工作区参考文件夹中的 `.agents/skills`，仅在“设置 → 安全管控 → 工作目录信任”中勾选了“加载工作目录 Skills”时生效。
 
 3. 如果 Skill 位于其他目录，点击“+ 添加”，填写 Skill 所在目录：
 
-   * 使用相对于工作目录的路径时，勾选“工作区相对路径”。
-   * 使用绝对路径时，取消勾选“工作区相对路径”。
+   * 使用相对于工作目录的路径时，勾选“相对路径”。
+   * 使用绝对路径时，取消勾选“相对路径”。
 
 4. 如果 Skill 包含脚本，确认脚本扩展名已列入“允许的脚本扩展名”。默认启用 `.py`、`.sh` 和 `.ps1`；其他可选扩展名包括 `.ts`、`.js` 和 `.rb`。运行脚本所需的解释器必须已经安装。在 Windows 上，`.sh` 脚本需要 Windows 版的 `bash`，例如 Git for Windows 安装的 `bash`；iCode 不会使用 WSL 的 `bash`。
 5. 如需调整 Skill 脚本的最长运行时间，在“脚本执行超时（秒）”中填写正整数。
@@ -79,7 +79,7 @@ Skill 通常无需手动调用。当任务与某个 Skill 的描述匹配时，�
 根据当前仓库从上一个版本以来的变更起草发布说明。
 ```
 
-也可以在消息开头使用 `/skill-name` 显式调用已加载的 Skill。例如：
+要显式调用已加载的 Skill，在消息开头输入 `/skill-name`，用空格或换行分隔名称和要求。全角 `／` 和全角空格也可以使用。例如：
 
 ```text
 /release-notes 根据当前仓库从上一个版本以来的变更起草发布说明。

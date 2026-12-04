@@ -361,6 +361,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
     def entry_folded(self) -> None:
         self._scroll_controller.entry_folded()
 
+    def entry_leaves_changed(self) -> None:
+        self._schedule_selection_reprojection()
+
     def set_tool_kinds(self, tool_kinds: dict[str, str]) -> None:
         """Set tool name → kind map (used during session replay)."""
         self._tool_registry.set_tool_kinds(tool_kinds)
@@ -1779,6 +1782,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
     def direct_children(self) -> list[Widget]:
         """Return a snapshot of direct children."""
         return list(self.children)
+
+    def last_transcript_content(self) -> Widget | None:
+        return next((child for child in reversed(self.children) if not self._chrome.is_infrastructure(child)), None)
 
     def transcript_content_children(self) -> list[Widget]:
         """Return direct children excluding persistent chat chrome infrastructure."""

@@ -436,7 +436,7 @@ skills:
 | `script_timeout` | 正整数 | `300` | Skill 脚本最长运行秒数。省略或只写字段名不给值时取默认 `300`；写成非正整数的具体值会导致整个 agent profile 被跳过。 |
 | `script_extensions` | 字符串列表 | `[.py, .sh, .ps1]` | 允许作为 Skill 脚本运行的扩展名；所需解释器必须已经安装。 |
 | `auto_load_user_agents_skills` | 布尔值 | `true` | 是否加载 Agent Skills 用户级共享目录。 |
-| `auto_load_cwd_agents_skills` | 布尔值 | `true` | 是否加载当前工作目录的 `.agents/skills`，以及会话工作区中每个注册参考文件夹的 `.agents/skills`（按工作区文件夹顺序）；还需在设置中开启“加载工作目录 Skills”（`workdir.skills_enabled`）。工作流节点不加载参考文件夹中的 Skills。切换工作目录后重新加载。 |
+| `auto_load_cwd_agents_skills` | 布尔值 | `true` | 是否加载当前工作目录的 `.agents/skills`，以及会话工作区中每个注册参考文件夹的 `.agents/skills`（按工作区文件夹顺序）；还需在设置中开启“加载工作目录 Skills”（`workdir.skills_enabled`）。工作流节点不加载参考文件夹中的 Skills。工作目录或工作区变化后重新加载。 |
 
 iCode 用户 Skill 目录始终加载；Agent Skills 用户级共享目录默认加载；当前工作目录 Skill 目录与各参考文件夹的 Skill 目录在设置中开启“加载工作目录 Skills”后加载。两者可分别通过两个 `auto_load_*` 字段关闭。用户级 Skill 目录路径见[Skill 安装位置](../guides/extensions/skills.md#skill-安装位置)。
 
@@ -558,7 +558,7 @@ acp:
 | `args` | 字符串列表 | `[]` | 逐项传给进程的参数；不能包含 NUL。 |
 | `env` | 字符串对象 | `{}` | 传给进程的环境变量。名称须符合环境变量命名规则，忽略大小写后不得重复；`CHRYS_ACP_SUBAGENT_DEPTH` 保留给 iCode。 |
 | `cwd` | 字符串 | 空 | 外部智能体的工作目录；忽略配置文本的首尾空白，留空时使用 iCode 当前会话的工作目录，相对路径也以该会话目录为基准。支持用 `{{ENV_VAR}}` 引用环境变量。 |
-| `allow_external_cwd` | 布尔值 | `false` | 是否允许外部智能体在当前会话的工作目录及其子目录之外运行。默认为 `false`，指定范围外的 `cwd` 会报错并拒绝启动，不会回退到默认目录。此选项只控制启动目录校验，不限制外部智能体的文件访问权限。 |
+| `allow_external_cwd` | 布尔值 | `false` | 是否允许外部智能体在当前会话的工作目录、会话的其他文件夹及它们的子目录之外运行。默认为 `false`，指定范围外的 `cwd` 会报错并拒绝启动，不会回退到默认目录。此选项只控制启动目录校验，不限制外部智能体的文件访问权限。 |
 | `session_mode` | 字符串 | 空 | 请求外部智能体使用的会话模式 ID。 |
 | `model_id` | 字符串 | 空 | 尽力请求外部智能体使用的模型 ID。 |
 | `config_options` | 对象 | `{}` | 外部智能体配置项；键必须是非空字符串，值只能是字符串或布尔值。 |
@@ -567,6 +567,6 @@ acp:
 | `handshake_timeout_seconds` | 数字 | `30.0` | 启动、初始化和打开会话的超时秒数，必须大于 `0`。YAML 中无效值会回退到默认值并记录警告。 |
 | `idle_timeout_seconds` | 数字 | `600.0` | 调用期间无活动的超时秒数；`0` 表示不限时，不能为负数。YAML 中无效值会回退到默认值并记录警告。 |
 
-**`allow_external_cwd` 的目录范围**：如果 iCode 会话由 ACP 客户端创建，且客户端提供了附加工作目录，那么即使 `allow_external_cwd` 为 `false`，外部智能体也可以在这些目录及其子目录中运行。
+**`allow_external_cwd` 的目录范围**：即使 `allow_external_cwd` 为 `false`，外部智能体也可以在会话的工作目录和会话的其他文件夹中运行，包括它们的子目录。其他文件夹是工作区的参考文件夹；ACP 编辑器为会话提供了文件夹列表时，改为该列表中的文件夹。
 
 `command`、`args`、`env` 的值和 `cwd` 可以使用 `{{ENV_VAR}}` 引用 iCode 进程的环境变量。缺失或为空的变量会导致启动失败。`args` 和 `env` 的值还可以使用 `{{!command}}`，每次启动外部智能体时都会运行命令；`command` 和 `cwd` 不能使用。连接测试、工作目录安全边界和配置项应用方式参阅[配置外部 ACP 智能体](../guides/extensions/external-acp-agents.md)。

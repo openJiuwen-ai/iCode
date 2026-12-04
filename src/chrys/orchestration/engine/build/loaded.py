@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from chrys.service.agent_middleware.injection import ConsumedInjection, InjectionMiddleware
     from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
     from chrys.service.approval.judge import ApprovalJudge
+    from chrys.service.approval.policy import ApprovalMode
     from chrys.service.context.compaction import UnifiedContextStrategy
     from chrys.service.context.compaction.last_words_state import LastWordsState
     from chrys.service.mcp.adapter import MCPAdapter
@@ -58,6 +59,11 @@ class LoadedAgent:
     async def aclose(self) -> None:
         """Close the owner of all resources in this build."""
         await self.prepared.aclose()
+
+    def set_approval_mode(self, mode: ApprovalMode) -> None:
+        self.bindings.approval.set_approval_mode(mode)
+        if self.sub_agent_tools is not None:
+            self.sub_agent_tools.set_approval_mode(mode)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

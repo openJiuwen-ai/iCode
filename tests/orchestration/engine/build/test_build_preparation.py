@@ -281,9 +281,9 @@ async def test_workspace_preparation_reads_runtime_overlay(
     resolve = engine_services(engine).workspace_change_tracker.resolve_retarget
     seen = []
 
-    def observe(workspace, *, resolve_scope=True):
+    def observe(workspace, *, resolve_scope=True, freeze_baseline: bool = False):
         seen.append(resolve_scope)
-        return resolve(workspace, resolve_scope=resolve_scope)
+        return resolve(workspace, resolve_scope=resolve_scope, freeze_baseline=freeze_baseline)
 
     monkeypatch.setattr(engine_services(engine).workspace_change_tracker, "resolve_retarget", observe)
     await engine.start(_profile())

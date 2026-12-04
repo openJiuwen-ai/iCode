@@ -41,7 +41,9 @@ from chrys.app.tui.screens.sessions.presenter import (
     DEFAULT_SORT_REVERSE,
     SURFACE_LABELS,
     WORKFLOW_COLUMNS,
+    ChatSessionPick,
     SessionColumn,
+    SessionPick,
     SessionRow,
     WorkflowSessionPick,
     WorkspaceNames,
@@ -327,10 +329,10 @@ def _next_session_id_after_delete(session_ids: list[str], deleted_row: int) -> s
     return None
 
 
-class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
+class SessionsScreen(BaseDialog[SessionPick | None]):
     """Modal for browsing persisted sessions.
 
-    Returns a chat session id or a specific workflow run to open; None closes the modal.
+    Chat selections carry the registry snapshot behind their row when available. Workflow selections identify the run.
     """
 
     BINDINGS: ClassVar[list] = [
@@ -502,7 +504,7 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
             if snapshot.error is not None:
                 return WorkspaceNames(), snapshot.error.display_message
             if not snapshot.workspaces:
-                return WorkspaceNames(), None
+                return WorkspaceNames(snapshot=snapshot), None
             names: dict[str, str] = {}
             folders: dict[str, str] = {}
             for session_id in snapshot.sessions:
@@ -512,7 +514,9 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
                     folders[session_id_key(session_id)] = workspace.primary_cwd
             if current_id:
                 names[session_id_key(current_id)] = current_name
-            return WorkspaceNames(names, unspecified, has_workspaces=True, primary_dirs=folders), None
+            return WorkspaceNames(
+                names, unspecified, has_workspaces=True, primary_dirs=folders, snapshot=snapshot
+            ), None
 
         names, error = await run_abandonable("icode-sessions-workspaces", read_names)
         if error is not None and self._composed_live:
@@ -1152,8 +1156,17 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
 
     def _resume(self, key: str | None) -> None:
         row = next((row for row in self._rows if row.key == key), None)
-        if row is not None:
-            self.dismiss(WorkflowSessionPick(row.meta.session_id) if row.workflow is not None else row.meta.session_id)
+        if row is None:
+            return
+        session_id = row.meta.session_id
+        snapshot = self._workspace_names.snapshot
+        if row.workflow is not None:
+            self.dismiss(WorkflowSessionPick(session_id))
+        elif snapshot is None:
+            self.dismiss(session_id)
+        else:
+            # Also for the running row: it shows the installed workspace, but the check compares registry reads.
+            self.dismiss(ChatSessionPick(session_id, snapshot))
 
     @on(DataTable.RowHighlighted)
     def _on_row_highlighted(self, event: DataTable.RowHighlighted) -> None:

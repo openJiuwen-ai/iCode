@@ -63,6 +63,19 @@ from tests.support.workspace_registry import (
 from tests.support.workspace_registry import default_workspace_registry as default_workspace_registry
 
 
+def test_membership_failure_names_both_workspaces_sharing_primary(workspace_case, tmp_path):
+    from chrys.orchestration.engine.workspaces import MembershipWrite
+
+    primary, first, second = make_workdirs(tmp_path, "primary", "first", "second")
+    registry = workspace_case.registry
+    old = registry.create("Existing", str(primary), [str(first)])
+    target = registry.create("Destination", str(primary), [str(second)])
+    failure = MembershipWrite(registry, target).open_failure(old, RuntimeError("load failed"))
+    assert "Membership was saved for Destination" in str(failure)
+    assert f"still in workspace Existing at {primary}" in str(failure)
+    assert "Reopening uses Destination" in str(failure)
+
+
 async def test_workspace_plan_rejects_a_missing_matching_target_cwd(workspace_case, tmp_path):
     primary = tmp_path / "primary"
     primary.mkdir()
@@ -768,7 +781,7 @@ async def test_failed_open_reports_that_implicit_departure_was_saved(workspace_c
     assert "The session reopens as Unspecified in its saved directory" in reported.message
     assert registry.snapshot().workspace_id_for_session(sid) is None
     if entry == "chdir":
-        assert f"This run is at {primary}" in reported.message
+        assert f"This run is still in workspace {workspace.name} at {primary}" in reported.message
         assert engine.current.loaded is runtime
         assert engine.session_id == sid
         await ask(engine, "continue in the old workspace")

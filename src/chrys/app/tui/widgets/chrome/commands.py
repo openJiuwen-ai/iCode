@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from chrys.foundation.text.mentions import is_mention_boundary
+from chrys.foundation.text.slash import parse_slash_draft
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
@@ -17,32 +20,6 @@ if TYPE_CHECKING:
     from chrys.foundation.i18n import MessageRef
 
 _SLASH_COMMAND_CANDIDATE_RE = re.compile(r"^[/\uff0f][A-Za-z][A-Za-z0-9_-]*(?:\s|$)")
-_SLASH_DRAFT_RE = re.compile(r"[/\uff0f](\S*)(?:(\s+)(.*))?\Z", re.DOTALL)
-
-
-@dataclass(frozen=True, slots=True)
-class SlashDraft:
-    """A draft that starts with a slash token, parsed once for every reader of it."""
-
-    name: str
-    """Everything after the slash up to the first whitespace; may be empty (``/``)."""
-    arguments: str
-    """What follows that whitespace, as typed, lines included; empty when nothing does."""
-    bare: bool
-    """The draft is the token alone, nothing after it, not even whitespace: a suggestion list may filter on it."""
-
-
-def parse_slash_draft(text: str) -> SlashDraft | None:
-    """Parse *text* as ``/name arguments`` (the fullwidth slash too); None when it does not start with a slash.
-
-    The one definition of a slash draft: what a typed name names, whether a
-    closed list may reopen on it, and what a prompt shortcut's arguments are
-    all read from it.
-    """
-    match = _SLASH_DRAFT_RE.match(text)
-    if match is None:
-        return None
-    return SlashDraft(name=match.group(1), arguments=match.group(3) or "", bare=match.group(2) is None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,9 +79,10 @@ def completion_token_start(text: str, trigger: str) -> int | None:
     so a pick replaces exactly what the list matched. A slash token (``/`` or
     ``/name `` for a second-level list) is the draft's leading one, since a
     slash list stays open only while the draft starts with it and a shortcut
-    name may itself hold ``/``. Any other trigger (``@``) starts at its last
-    occurrence. The fullwidth form of the first character (U+FF0F, U+FF20)
-    counts as the trigger.
+    name may itself hold ``/``. An ``@`` starts at its last occurrence at a
+    mention boundary, so one inside a file name (``logo@2x``) stays in the
+    query. The fullwidth form of the first character (U+FF0F, U+FF20) counts
+    as the trigger.
     """
     if not trigger:
         return None
@@ -112,8 +90,16 @@ def completion_token_start(text: str, trigger: str) -> int | None:
     variants = (trigger, chr(ord(head) + 0xFEE0) + trigger[1:]) if 0x21 <= ord(head) <= 0x7E else (trigger,)
     if head == "/":
         return 0 if text.startswith(variants) else None
-    start = max(text.rfind(variant) for variant in variants)
-    return start if start >= 0 else None
+    marks = {variant[0] for variant in variants}
+    # One backward pass: the list is open, so the mark sits near the end in practice.
+    for start in range(len(text) - 1, -1, -1):
+        if (
+            text[start] in marks
+            and text.startswith(variants, start)
+            and (head != "@" or is_mention_boundary(text, start))
+        ):
+            return start
+    return None
 
 
 @dataclass(frozen=True, slots=True)

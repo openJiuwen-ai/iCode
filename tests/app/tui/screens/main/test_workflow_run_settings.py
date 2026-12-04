@@ -22,6 +22,8 @@ from chrys.app.tui.support.workspace_mru import ensure_workspace_mru_index, sess
 from chrys.app.tui.widgets.editor import MessageEditor
 from chrys.app.tui.widgets.workflow.graph import WorkflowGraph
 from chrys.foundation.events import types as events
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.models.workflow_session import WorkspaceSnapshot
 from chrys.foundation.models.workspace import WorkingDir, Workspace
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.orchestration.workflows import preview as preview_module
@@ -44,6 +46,29 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.screen import MainScreen
 
 pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
+
+
+def test_new_primary_removes_archived_primary_and_duplicate_root(tmp_path: Path):
+    old, new, first, second = (str(tmp_path / name) for name in ("A", "B", "R", "S"))
+    alternate = str(tmp_path / "unused" / ".." / "B")
+    snapshot = WorkspaceSnapshot.capture(
+        Workspace(
+            old,
+            [
+                WorkingDir(old, is_primary=True),
+                WorkingDir(first, "first"),
+                WorkingDir(new),
+                WorkingDir(alternate),
+                WorkingDir(second, "second"),
+            ],
+            reference_files=["notes"],
+        )
+    )
+    changed = replace(snapshot, primary_cwd=new)
+    runtime = SessionEnvironment.capture(workspace=changed.materialize())
+    assert [runtime.cwd, *(row.path for row in runtime.working_dirs)] == [new, first, alternate, second]
+    assert not any(row.is_primary for row in runtime.working_dirs)
+    assert changed.reference_files == snapshot.reference_files == ("notes",)
 
 
 async def _choose_directory(main: MainScreen, pilot: Pilot, path: Path, entry: str) -> WorkflowInputDialog | None:
@@ -197,13 +222,17 @@ async def test_default_model_only_for_kernel_nodes(tmp_path: Path, monkeypatch: 
             ),
             pilot=pilot,
         )
+        assert str(app.screen.query_one("#confirm-container").border_title) == "Working directory fixed"
         assert "current working directory" in str(app.screen.query_one("#confirm-message", Static).content)
         assert main._workflow.workdir == str(project)
 
 
-@pytest.mark.parametrize("source_kind", ["global", "builtin"])
+@pytest.mark.parametrize(
+    ("source_kind", "final"),
+    [("global", "other"), ("builtin", "other"), ("global", "new"), ("global", "original"), ("global", "direct")],
+)
 async def test_directory_change_updates_preview_outer_path_and_submitted_workspace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str, final: str
 ) -> None:
     # Editable installs can put the builtin source underneath the workspace.
     project = BUILTIN_DIR.parent if source_kind == "builtin" else make_workdir(tmp_path)
@@ -215,7 +244,14 @@ async def test_directory_change_updates_preview_outer_path_and_submitted_workspa
     )
     monkeypatch.chdir(project)
     engine = WorkflowEngine()
-    engine.workspace = Workspace(str(project), [WorkingDir(str(shared), "shared")])
+    engine.workspace = Workspace(
+        str(project),
+        [
+            WorkingDir(str(project), is_primary=True),
+            WorkingDir(str(shared), "shared"),
+            *([WorkingDir(str(other))] if final != "direct" else []),
+        ],
+    )
     app = make_chrys_app(tmp_path / "sessions", engine=engine)
     async with app.run_test(size=(120, 40)) as pilot:
         main = app._main_screen
@@ -224,7 +260,8 @@ async def test_directory_change_updates_preview_outer_path_and_submitted_workspa
             directory = global_workflows_dir(main._workflow.browser.catalog.config_dir)
             directory.mkdir(parents=True, exist_ok=True)
             atomic_write_owner_only_bytes(
-                directory / "portable.py", python_workflow("def echo(value):\n    return value\n", "echo")
+                directory / "portable.py",
+                b"from chrys.workflows import WorkflowBuilder\nw = WorkflowBuilder('portable')\na = w.agent('review', profile='Headless')\nw.start(a)\nw.output(a)\nworkflow = w.build()\n",
             )
         await open_workflow(main, pilot, "demo-workflow" if source_kind == "builtin" else "portable")
         old_preview = main._workflow_panel.preview
@@ -267,6 +304,10 @@ async def test_directory_change_updates_preview_outer_path_and_submitted_workspa
                 pilot=pilot,
                 timeout=ENGINE_TURN_TIMEOUT,
             )
+            assert (
+                str(dialog.query_one("#workflow-input-directory", Static).tooltip)
+                == f"{other}\nReference folders:\n{shared}"
+            )
             assert main._workflow_panel.preview is not old_preview
             assert main._workflow.browser.loaded.catalog is main._workflow.browser.catalog
             assert not chat_changes and engine.workspace.primary_cwd == str(project)
@@ -286,19 +327,80 @@ async def test_directory_change_updates_preview_outer_path_and_submitted_workspa
             await wait_for(lambda: app.screen is main, pilot=pilot)
             await click_when_settled(pilot, "#workflow-start")
             await wait_for(lambda: isinstance(app.screen, WorkflowInputDialog) and app.screen.is_mounted, pilot=pilot)
-            assert str(app.screen.query_one("#workflow-input-directory", Static).content) == str(other)
+            destination = other
+            expected = [str(shared)]
+            if final in ("new", "original"):
+                destination = project if final == "original" else tmp_path / "B"
+                destination.mkdir(exist_ok=True)
+                await click_when_settled(pilot, "#workflow-input-change-directory")
+                await wait_for(
+                    lambda: (
+                        isinstance(app.screen, FilePicker)
+                        and app.screen.is_mounted
+                        and bool(app.screen.query("#fsd-tree"))
+                    ),
+                    pilot=pilot,
+                )
+                app.screen.dismiss(str(destination))
+                await wait_for(
+                    lambda: (
+                        app.screen is not main
+                        and main._workflow.workdir == str(destination)
+                        and isinstance(app.screen, WorkflowInputDialog)
+                        and app.screen.is_mounted
+                    ),
+                    pilot=pilot,
+                    timeout=ENGINE_TURN_TIMEOUT,
+                )
+                expected.append(str(other))
+            field = app.screen.query_one("#workflow-input-directory", Static)
+            await wait_for(lambda: str(field.content) == str(destination), pilot=pilot)
+            assert field.tooltip.plain.splitlines() == [str(destination), "Reference folders:", *expected]
             async with capture_event_sequence(main._services.bus, events.WorkflowRunRequest) as requests:
                 await click_when_settled(pilot, "#workflow-input-start")
                 await wait_for(lambda: bool(requests), pilot=pilot)
-                assert requests[0].target.workspace.primary_cwd == str(other)
-                assert requests[0].target.workspace.working_dirs[0].path == str(shared)
+                node = SessionEnvironment.capture(workspace=requests[0].target.workspace.materialize())
+                assert [node.cwd, *(row.path for row in node.working_dirs)] == [str(destination), *expected]
                 assert requests[0].input_text == "keep [draft]\n"
                 await main._services.bus.publish(
                     events.WorkflowRunRejected(request_id=requests[0].request_id, error="test")
                 )
 
+            if source_kind == "global":
+                # Replay exactly the request captured from this confirmation against the real workflow engine.
+                from chrys.orchestration.workflows.agent_node import WorkflowAgentShell
+                from chrys.service.llm.mock import MockChatClient, MockResponse
+                from tests.orchestration.workflows._hosting import make_host, patch_runtime
 
-async def test_saved_session_directory_is_read_only_in_run_input(
+                received = []
+                open_node = WorkflowAgentShell.open
+
+                async def observe(shell, prompt, *, attempt=1):
+                    scope = shell._resources.workspace
+                    received.append([scope.primary_cwd, *(row.path for row in scope.working_dirs)])
+                    await open_node(shell, prompt, attempt=attempt)
+
+                monkeypatch.setattr(WorkflowAgentShell, "open", observe)
+                patch_runtime(
+                    monkeypatch, [MockChatClient(responses=[]), MockChatClient(responses=[MockResponse(text="done")])]
+                )
+                host = make_host(tmp_path, project=destination)
+                try:
+                    await host.start()
+                    async with capture_event_sequence(
+                        host.event_bus, events.WorkflowRunFinished, events.WorkflowRunRejected
+                    ) as outcomes:
+                        await host.event_bus.publish(requests[0], raise_handler_errors=True)
+                        await wait_for(lambda: bool(outcomes), timeout=ENGINE_TURN_TIMEOUT)
+                    assert isinstance(outcomes[0], events.WorkflowRunFinished) and outcomes[0].outcome == "completed", (
+                        outcomes
+                    )
+                    assert received == [[str(destination), *expected]]
+                finally:
+                    await host.shutdown()
+
+
+async def test_old_archive_run_input_and_node_share_reference_folders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(make_workdir(tmp_path))
@@ -308,11 +410,34 @@ async def test_saved_session_directory_is_read_only_in_run_input(
         assert main is not None
         await open_workflow(main, pilot, "demo-workflow")
         saved = workflow_selection(main)
-        main._workflow.session_view.selection = saved
+        from chrys.foundation.models.workflow_session import WorkingDirSnapshot
+        from chrys.service.state.workflow import WorkflowSessionState
+
+        reference = str(tmp_path / "line\nbreak")
+        previous = str(tmp_path / "previous")
+        workspace = replace(
+            saved.workspace,
+            working_dirs=(
+                WorkingDirSnapshot(previous, is_primary=True),
+                WorkingDirSnapshot(reference),
+                WorkingDirSnapshot(saved.workspace.primary_cwd),
+            ),
+        )
+        store = main._services.state_store
+        await store.save_workflow_session(saved.session_id, WorkflowSessionState(saved.identity, workspace))
+        archive = await store.load_workflow_session(saved.session_id)
+        main._workflow.session_view.selection = archive.selection(saved.session_id)
         await click_when_settled(pilot, "#workflow-start")
         await wait_for(lambda: isinstance(app.screen, WorkflowInputDialog) and app.screen.is_mounted, pilot=pilot)
         assert str(app.screen.query_one("#workflow-input-directory", Static).content) == saved.workspace.primary_cwd
         assert not app.screen.query_one("#workflow-input-change-directory").display
+        shown = app.screen.query_one("#workflow-input-directory", Static).tooltip.plain.splitlines()
+        async with capture_event_sequence(main._services.bus, events.WorkflowRunRequest) as requests:
+            await click_when_settled(pilot, "#workflow-input-start")
+            await wait_for(lambda: bool(requests), pilot=pilot)
+        runtime = SessionEnvironment.capture(workspace=requests[0].target.workspace.materialize())
+        assert [runtime.cwd, *(row.path for row in runtime.working_dirs)] == [saved.workspace.primary_cwd, reference]
+        assert shown == [runtime.cwd, "Reference folders:", reference.replace("\n", "�")]
 
 
 @pytest.mark.parametrize("entry", ["input", "footer"])

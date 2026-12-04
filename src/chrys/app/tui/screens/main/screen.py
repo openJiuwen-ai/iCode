@@ -124,7 +124,7 @@ from chrys.app.tui.widgets.chat.selection_controller import ChatSelectionControl
 from chrys.app.tui.widgets.chat.session_json import SessionJsonPanel
 from chrys.app.tui.widgets.chat.tool_call import ToolViewRequested, is_tool_copy_excluded
 from chrys.app.tui.widgets.chrome.app_header import AppHeader
-from chrys.app.tui.widgets.chrome.commands import is_slash_command_candidate, parse_slash_draft
+from chrys.app.tui.widgets.chrome.commands import is_slash_command_candidate
 from chrys.app.tui.widgets.chrome.footer import ChrysFooter
 from chrys.app.tui.widgets.chrome.hook_indicator import HookIndicator
 from chrys.app.tui.widgets.chrome.input_bar import (
@@ -172,6 +172,7 @@ from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.platform import get_platform, safe_getcwd
 from chrys.foundation.text.draft_references import iter_reference_labels
+from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.models.resolver import model_for_agent
@@ -190,7 +191,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.notifications.settings import NotificationSettings
     from chrys.app.tui.screens.dialogs.editor import EditorDialogResult
     from chrys.app.tui.screens.main.workspace_actions import WorkspaceSwitchChoice
-    from chrys.app.tui.screens.sessions import WorkflowSessionPick
+    from chrys.app.tui.screens.sessions import SessionPick
     from chrys.app.tui.screens.themes import ThemeEditorPanel
     from chrys.app.tui.screens.themes.picker import ThemesScreen
     from chrys.app.tui.theme_loader import UserThemeScan
@@ -465,6 +466,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._workspace_panel: WorkspacePanel | None = None
         self._workspace_refresh_pending = False
         self._workspace_refresh_requested = False
+        self._workspace_probes: set[tuple[str, tuple[str, ...]]] = set()
         self._workspace_indicator_folder_key: tuple[str, tuple[str, ...]] | None = None
         self._missing_workspace_folders: frozenset[str] = frozenset()
         self._runtime_info = RegistryRuntimeInfoProvider(self._services)
@@ -1152,8 +1154,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         async def _delete_current_and_new(session_id: str) -> None:
             await self._delete_session_and_new(session_id)
 
-        async def _restore_session(session_id: str | WorkflowSessionPick) -> None:
-            await self._restore_session_or_flash(session_id)
+        async def _restore_session(selection: SessionPick) -> None:
+            await self._restore_session_or_flash(selection)
 
         def _cancel_pending_injection() -> bool:
             # Deferred attribute lookup: the navigation controller is built
@@ -1888,7 +1890,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self.query_one(ShellPanel),
             self._suggestions,
         )
-        self._suggestions.build_slash_commands()
+        commands = self._suggestions.build_slash_commands()
+        if self._services.engine_provider is not None:
+            # A built-in command shadows a same-named skill in every form, a multi-line message too.
+            self._services.engine_provider().reserve_slash_names(
+                name for command in commands for name in (command.name, *command.aliases)
+            )
 
         self.query_one(SidebarPanel).hooks_panel.bind_source(
             self._hook_runs, self._configured_hook_count, self._hook_runs_dropped
@@ -2779,9 +2786,19 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         )
         self.query_one(StatusBar).set_workspace(state)
 
-    @work(exclusive=True, group="workspace-tooltip", exit_on_error=False)
-    async def _check_workspace_indicator_folders(self, key: tuple[str, tuple[str, ...]]) -> None:
-        missing = await run_abandonable("icode-workspace-folders", workspace_text.find_missing_tooltip_folders, key[1])
+    def _check_workspace_indicator_folders(self, key: tuple[str, tuple[str, ...]]) -> None:
+        if key not in self._workspace_probes:
+            self._workspace_probes.add(key)
+            self._probe_workspace_folders(key)
+
+    @work(group="workspace-tooltip", exit_on_error=False)
+    async def _probe_workspace_folders(self, key: tuple[str, tuple[str, ...]]) -> None:
+        try:
+            missing = await run_abandonable(
+                "icode-workspace-folders", workspace_text.find_missing_tooltip_folders, key[1]
+            )
+        finally:
+            self._workspace_probes.discard(key)
         if (
             key == self._workspace_indicator_folder_key
             and missing != self._missing_workspace_folders
@@ -2863,7 +2880,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._view_adapter.flash_submit_still_sending()
             return
         if not self._workspace_picker.busy(workspace_text.SESSION_BUSY):
-            self._start_worker(partial(self._restore_session_or_flash, event.session_id))
+            from chrys.app.tui.screens.sessions import ChatSessionPick
+
+            selection = (
+                event.session_id if event.snapshot is None else ChatSessionPick(event.session_id, event.snapshot)
+            )
+            self._start_worker(partial(self._restore_session_or_flash, selection))
 
     @on(WorkspacePanel.EditRequested)
     def _workspace_edit_requested(self, event: WorkspacePanel.EditRequested) -> None:
@@ -2876,6 +2898,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         event.stop()
         if composed_live(self) and not self._workflow.workflow_mode:
             self._workspace_picker.new_session(event.workspace_id)
+
+    @on(StatusBar.WorkspaceHovered)
+    def _on_workspace_hovered(self) -> None:
+        key = self._workspace_indicator_folder_key
+        if key is not None and key[1]:
+            self._check_workspace_indicator_folders(key)
 
     @on(StatusBar.WorkspaceTagClicked)
     def _on_workspace_tag_clicked(self, _event: StatusBar.WorkspaceTagClicked) -> None:
@@ -3545,8 +3573,15 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """Open the sessions modal (F1)."""
         self._navigation.sessions()
 
-    async def _restore_session_or_flash(self, session_id: str | WorkflowSessionPick) -> None:
-        request = await self._sessions.do_session_restore(session_id)
+    async def _restore_session_or_flash(self, selection: SessionPick) -> None:
+        from chrys.app.tui.screens.sessions import ChatSessionPick
+
+        if isinstance(selection, ChatSessionPick):
+            request = await self._sessions.do_session_restore(
+                selection.session_id, workspace_snapshot=selection.workspace_snapshot
+            )
+        else:
+            request = await self._sessions.do_session_restore(selection)
         if request is RestoreRequest.SKIPPED and self._state.submit.active and composed_live(self):
             self._view_adapter.flash_submit_still_sending()
 

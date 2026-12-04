@@ -26,6 +26,7 @@ from chrys.foundation.i18n import DisplayBlock, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 
 if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
     from textual.app import ComposeResult
 
 _MARKDOWN_LANGS = frozenset({"markdown", "md"})
@@ -104,6 +105,7 @@ def build_code_view(
     *,
     dark: bool = True,
     render_message: Callable[[MessageRef], str] = format_message,
+    parser_factory: Callable[[], MarkdownIt] | None = None,
 ) -> Widget:
     """Build a single, untruncated view widget for *text* in *language*.
 
@@ -116,7 +118,7 @@ def build_code_view(
         text or render_message(TOOL_VIEW_EMPTY.bind()), tab_size=8 if lang in _PLAIN_LANGS else 4
     )
     if lang in _MARKDOWN_LANGS:
-        return VirtualizedMarkdown(body, classes="tool-view-md")
+        return VirtualizedMarkdown(body, classes="tool-view-md", parser_factory=parser_factory)
     if lang in _PLAIN_LANGS:
         return Static(Text(body), classes="tool-view-text")
     return Static(transparent_syntax(body, lang, dark=dark), classes="tool-view-code")

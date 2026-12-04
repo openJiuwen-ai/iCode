@@ -20,7 +20,12 @@ from chrys.foundation.events.types import (
     WorkflowRunRequest,
     WorkspaceChange,
 )
-from chrys.foundation.models.workflow_session import WorkflowIdentity, WorkflowSessionSelection, WorkspaceSnapshot
+from chrys.foundation.models.workflow_session import (
+    WorkflowIdentity,
+    WorkflowSessionSelection,
+    WorkingDirSnapshot,
+    WorkspaceSnapshot,
+)
 from chrys.foundation.models.workspace import WorkingDir, Workspace
 from chrys.orchestration.session_host import WorkflowRunRejectedError
 from chrys.orchestration.workflows.agent_node import WorkflowAgentShell
@@ -45,6 +50,28 @@ from tests.support.workflow_workers import python_workflow
 from tests.support.workspace_engine import capture_async_results, select_workspace
 from tests.support.workspace_registry import default_workspace_registry as default_workspace_registry
 from tests.support.workspace_registry import make_workdirs
+
+
+def test_run_scope_preserves_reference_with_parent_component():
+    reference = WorkingDirSnapshot("/var/..")
+    workspace = WorkspaceSnapshot("/", (WorkingDirSnapshot("/"), reference))
+    assert workspace.run_directories == (reference,)
+
+
+def test_windows_run_scope_preserves_case_and_round_trips_original_archive():
+    from chrys.service.state.workflow import WorkflowSessionState
+
+    upper, lower = r"C:\work\SRC", r"C:\work\src"
+    workspace = WorkspaceSnapshot(
+        r"C:\work\A",
+        (WorkingDirSnapshot(upper), WorkingDirSnapshot(lower), WorkingDirSnapshot(r"C:\old", is_primary=True)),
+    )
+    identity = WorkflowIdentity("example", r"C:\example.py", "global")
+    for primary, expected in ((workspace.primary_cwd, [upper, lower]), (lower, [upper])):
+        payload = WorkflowSessionState(identity, replace(workspace, primary_cwd=primary)).encode()
+        state = WorkflowSessionState.decode(payload)
+        assert [entry.path for entry in state.workspace.materialize().working_dirs] == expected
+        assert state.encode() == payload
 
 
 async def test_created_session_keeps_its_project_after_chat_changes_directory(
@@ -127,6 +154,14 @@ async def test_full_workspace_reaches_agents_and_restores_from_another_host(
         assert meta is not None and meta.working_dirs == [str(shared)]
     finally:
         await host.shutdown()
+    from chrys.foundation.models.workflow_session import WorkingDirSnapshot
+
+    archive = await store.load_workflow_session(session_id)
+    archive.workspace = replace(
+        archive.workspace,
+        working_dirs=(WorkingDirSnapshot(str(tmp_path / "previous"), is_primary=True), *archive.workspace.working_dirs),
+    )
+    await store.save_workflow_session(session_id, archive)
     restored = make_host(tmp_path, project=shared)
     try:
         await restored.load_workflow_session(session_id)
@@ -134,6 +169,55 @@ async def test_full_workspace_reaches_agents_and_restores_from_another_host(
         third, _ = await run(restored, "agent")
         assert third.outcome.value == "completed"
         assert observed == [expected] * 3
+    finally:
+        await restored.shutdown()
+
+
+async def test_selected_reference_is_archived_but_only_runs_as_primary_after_restore(tmp_path, monkeypatch):
+    from chrys.service.tools import packs
+
+    project, selected, other = make_workdirs(tmp_path, "A", "R", "S")
+    configured = Workspace(str(project), [WorkingDir(str(selected), "selected"), WorkingDir(str(other), "other")])
+    write_workflow(
+        selected,
+        "agent",
+        b"from chrys.workflows import WorkflowBuilder\nw = WorkflowBuilder('agent')\na = w.agent('a', profile='Headless')\nw.start(a)\nw.output(a)\nworkflow = w.build()\n",
+    )
+    patch_runtime(
+        monkeypatch,
+        [MockChatClient(responses=[]), *[MockChatClient(responses=[MockResponse(text="done")]) for _ in range(2)]],
+    )
+    node_roots = []
+
+    def observe_tools(_result, build):
+        node_roots.append([build.runtime.cwd, *(row.path for row in build.runtime.working_dirs)])
+
+    capture_async_results(monkeypatch, packs, "assemble_tools", observe_tools)
+    store = JsonFileStateStore(tmp_path / "sessions")
+    host = make_host(tmp_path, project=project)
+    try:
+        draft = host.workflow_target("agent", workspace=configured)
+        target = replace(draft, workspace=replace(draft.workspace, primary_cwd=str(selected)))
+        prepared = await host.preview_workflow(target, trust=True)
+        host.confirm_workflow(prepared)
+        result = await host.run_workflow_until_final(prepared)
+        assert result.outcome.value == "completed"
+        session_id = host.workflow_session_id
+        archive = await store.load_workflow_session(session_id)
+        assert archive.workspace.primary_cwd == str(selected)
+        assert archive.workspace.working_dirs == draft.workspace.working_dirs
+        assert [row.path for row in archive.workspace.working_dirs] == [str(selected), str(other)]
+        assert node_roots == [[str(selected), str(other)]]
+    finally:
+        await host.shutdown()
+
+    restored = make_host(tmp_path, project=other)
+    try:
+        await restored.load_workflow_session(session_id)
+        result, _ = await run(restored, "agent")
+        assert result.outcome.value == "completed" and restored.workflow_session_id == session_id
+        assert node_roots == [[str(selected), str(other)]] * 2
+        assert (await store.load_workflow_session(session_id)).workspace == target.workspace
     finally:
         await restored.shutdown()
 

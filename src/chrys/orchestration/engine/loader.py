@@ -1082,6 +1082,7 @@ class AgentLoader:
             commit_workspace_change()
             if profiles_before_install and profiles is not None and launch_agent is not None:
                 self._install_candidate_profiles(profiles, launch_agent)
+            completed.loaded.set_approval_mode(self._session.approval_mode)
             replaced = self.install(completed)
         except BaseException as exc:
             if restore_profiles is None and self._current.loaded is not completed.loaded:

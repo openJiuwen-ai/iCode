@@ -23,7 +23,6 @@ from chrys.orchestration.engine.execution import (
     RetryInput,
 )
 from chrys.orchestration.engine.run.active_injection import ActiveTurnInjector
-from chrys.orchestration.engine.run.input_refs import format_skill_reference_reminder, parse_skill_reference
 from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
 from chrys.orchestration.engine.run.runtime_skills import (
     CommittedSkillRefresh,
@@ -44,7 +43,6 @@ from chrys.service.trajectory.preparation import (
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.events.types import RuntimeSkillDetails
     from chrys.orchestration.engine.run.bindings import TurnBindings
     from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
     from chrys.orchestration.engine.state.active_session import ActiveSession
@@ -846,7 +844,7 @@ class RetryCoordinator:
     ) -> _PreparedRetryNoteSideEffects:
         """Build retry-note side effects after hooks and skill refresh have settled."""
         reminders = PromptSubmitGate.reminder_texts(decision)
-        skill_reference = self._skill_reference_reminder(
+        skill_reference = self._skills.reference_reminder(
             text,
             skill_details=staged.skill_details if staged is not None else None,
         )
@@ -930,18 +928,6 @@ class RetryCoordinator:
     ) -> None:
         """Publish warning/runtime update events for a committed staged refresh."""
         await self._skills.publish_committed_refresh(committed, session_id=session_id)
-
-    def _skill_reference_reminder(
-        self,
-        text: str,
-        *,
-        skill_details: list[RuntimeSkillDetails] | None = None,
-    ) -> str | None:
-        """Return the skill-reference reminder for *text*, if it names a loaded skill."""
-        reference = parse_skill_reference(text, skill_details or self._current.manifest.runtime_details.skill_details)
-        if reference is None:
-            return None
-        return format_skill_reference_reminder(reference)
 
 
 def _commit_note(side_effects: _PreparedRetryNoteSideEffects) -> bool:

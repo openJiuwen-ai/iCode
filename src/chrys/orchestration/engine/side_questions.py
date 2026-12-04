@@ -27,6 +27,7 @@ from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.models.workspace import session_workdirs
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.orchestration.engine.run.turn_hooks import usage_payload
 from chrys.orchestration.invoker.content_projection import ContentProjector
 from chrys.orchestration.invoker.origin import BoundEmitter
@@ -455,12 +456,16 @@ class SideQuestions:
         if self._closed or self._session.shutting_down or not session_id or event.session_id != session_id:
             return
         event.accepted = True
+        memory = self._memory_entries if self._memory_session == session_id else ()
+        if event.presence_only and memory:
+            event.entries = memory[:1]
+            return
         generation = self._writes_cancelled
         entries: tuple[SideQuestionEntry, ...] = ()
         try:
             if self._store is not None:
                 directory = self._store.session_dir(session_id)
-                entries = await asyncio.to_thread(load_side_questions, directory, session_id)
+                entries = await run_abandonable("icode-workspace-folders", load_side_questions, directory, session_id)
         except Exception:
             logger.warning("Failed to read side question history", exc_info=True)
             event.failed = True
@@ -468,6 +473,9 @@ class SideQuestions:
             event.accepted = False
             return
         memory = self._memory_entries if self._memory_session == session_id else ()
+        if event.presence_only:
+            event.entries = (entries or memory)[:1]
+            return
         event.entries = order_side_questions((*entries, *(entry for entry in memory if entry not in entries)))
         # Every thread the frontend just saw is follow-up-able: recording the roots here
         # keeps admission synchronous (no disk read inside request), matching the single
@@ -475,7 +483,7 @@ class SideQuestions:
         self._remember_thread_roots(entry_thread_id(entry) for entry in event.entries)
 
     async def has_history(self) -> bool:
-        event = SideQuestionHistoryRequested(session_id=self._session.session_id)
+        event = SideQuestionHistoryRequested(session_id=self._session.session_id, presence_only=True)
         await self.read_history(event)
         return bool(event.entries)
 

@@ -586,6 +586,7 @@ async def test_the_connection_test_starts_where_the_agent_would(tmp_path: Path) 
     report = await asyncio.wait_for(adapter.test_connection(config), timeout=ENGINE_TURN_TIMEOUT)
 
     assert "get_cwd" in [name for name, _description in report.tools]
+    assert report.effective_cwd == str(workspace / "srv")
 
 
 # ── Stock stdio client fallback ──────────────────────────────────────
