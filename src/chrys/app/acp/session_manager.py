@@ -20,6 +20,7 @@ from weakref import WeakValueDictionary
 
 from acp import schema as acp_schema
 
+from chrys.app.acp.errors import _MAX_MESSAGE_CHARS, fits_message
 from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
 from chrys.app.acp.json_values import JsonValue, to_json_object
 from chrys.app.features.session_title.updater import SessionTitleUpdater
@@ -83,7 +84,7 @@ from chrys.foundation.events.types import (
     WorkspaceOperation,
     WorkspaceUpdated,
 )
-from chrys.foundation.i18n import DisplayPath, DisplaySequence
+from chrys.foundation.i18n import DisplayPath
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.i18n.messages import MessageRef
 from chrys.foundation.models.session_surface import SessionSurface
@@ -122,7 +123,7 @@ from chrys.service.profiles.diagnostics import (
     profile_miss_sentence,
     selectable_model_labels,
 )
-from chrys.service.profiles.file_scan import unreadable_notes
+from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -205,35 +206,82 @@ class AcpSessionError(RuntimeError):
         super().__init__(message)
 
 
-def _short_profile_miss(kind: str, selector: str, notes: DisplaySequence | None) -> str:
-    """The short wire form: the base clause plus every reason a file could not be read.
+_SELECTOR_SHOWN = 80
+"""How much of the selector a compact summary keeps.
 
-    A JSON-RPC ``message`` is cut to 500 characters, and the selector is the one part
-    a caller can make arbitrarily long, so the available list is dropped here and the
-    unreadable files — whose names and reasons the user cannot influence — are kept.
-    A selector that is itself too long is not truncated: the reason must survive.
+The tail of the sentence is user input and the reason after it is not, so the
+selector is what gets shortened when the whole sentence cannot be sent.
+"""
+
+
+def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | None) -> str:
+    """The one-line form used only when the full sentence cannot fit.
+
+    The available list is what a 500-character cut removes first, so it is dropped
+    here and the parse reason — which the user cannot influence — keeps the space.
+    File names are reduced to their base name for the same reason, and the reason
+    is what survives when even one note is too long to keep whole.
+
+    Everything is rendered through :func:`profile_miss_sentence` so a name that
+    carries a control character or a Unicode line break still cannot break the
+    message, exactly as in the full sentence.
     """
     folded = " ".join(selector.split())
-    # Rendered through the model path's sentence so both kinds fold control
-    # characters out of a file name and end the sentence the same way; a POSIX name
-    # may legally carry a line break, which must not reach a one-line message.
-    facts = ProfileMissFacts(
-        selector=folded,
-        available=(),
-        unreadable=tuple(str(note) for note in notes.values) if notes is not None else (),
-    )
+    shown = folded if len(folded) <= _SELECTOR_SHOWN else folded[: _SELECTOR_SHOWN - 1] + "…"
     # Quoted so ``profile_miss_sentence``'s ``base.rstrip(".")`` cannot eat a period
     # the user typed: ``"ghost."`` and ``"ghost"`` must not read as the same selector.
-    return profile_miss_sentence(facts, base=f'{kind} not found: "{folded}"', include_available=False)
+    base = f'{kind} not found: "{shown}"'
+    notes = unreadable_notes(scan, basenames=True) if scan is not None else None
+    if notes is None or not notes.values:
+        return profile_miss_sentence(
+            ProfileMissFacts(selector=shown, available=(), unreadable=()), base=base, include_available=False
+        )
+    # A parse reason is the one that explains a file the reader expected to work, so
+    # it is kept first when the budget cannot hold every note.
+    ordered = sorted(notes.values, key=lambda note: (0 if "Invalid YAML" in str(note) else 1, str(note)))
+    head = f"{base}. Could not read these profile files: "
+    budget = _MAX_MESSAGE_CHARS - len(head) - 1
+    kept: list[str] = []
+    used = 0
+    for note in ordered:
+        text = str(note)
+        cost = len(text) + (2 if kept else 0)
+        if used + cost <= budget:
+            kept.append(text)
+            used += cost
+    if kept:
+        omitted = len(ordered) - len(kept)
+        if omitted:
+            # Spelled as one more note so the reader knows the list is partial.
+            crowded = f"(+{omitted} more)"
+            if used + len(crowded) + 2 <= budget:
+                kept.append(crowded)
+        return profile_miss_sentence(
+            ProfileMissFacts(selector=shown, available=(), unreadable=tuple(kept)),
+            base=base,
+            include_available=False,
+        )
+    # Not even one note fits whole: keep its tail, because the reason sits there.
+    only = str(ordered[0])
+    room = budget - 1
+    if room < 1:
+        return profile_miss_sentence(
+            ProfileMissFacts(selector=shown, available=(), unreadable=()), base=base, include_available=False
+        )
+    return profile_miss_sentence(
+        ProfileMissFacts(selector=shown, available=(), unreadable=("…" + only[-room:],)),
+        base=base,
+        include_available=False,
+    )
 
 
 def _agent_profile_not_found(name: str, registry: AgentProfileRegistry) -> AcpSessionError:
     """Share the CLI's diagnostic: name any unreadable file beside the available list.
 
     The wire path still sends ``str(exc)`` via ``invalid_params``; carrying the
-    formatted text means an ACP client finally sees the path and parse reason.  The
-    short form repeats only the reason, because the available list is what the
-    500-character cut would otherwise spend the whole budget on.
+    formatted text means an ACP client finally sees the path and parse reason.  A
+    short form is built only when that sentence cannot survive the one-line cut,
+    because the available list it drops is the only hint a typo gets.
     """
     error = agent_profile_not_found(name, registry)
     user_dir = registry.user_directory
@@ -241,8 +289,9 @@ def _agent_profile_not_found(name: str, registry: AgentProfileRegistry) -> AcpSe
     # the directory, but this is the error path — one extra listing buys a short form
     # without reshaping the shared host assembly (and the tests that pin its wording).
     scan = read_agent_profile_dir(user_dir) if user_dir is not None else None
-    short = _short_profile_miss("Agent profile", name, unreadable_notes(scan) if scan is not None else None)
-    return AcpSessionError(error.args[0], display_message=error.display_message, short_message=short)
+    full = error.args[0]
+    short = None if fits_message(full) else _compact_profile_miss("Agent profile", name, scan)
+    return AcpSessionError(full, display_message=error.display_message, short_message=short)
 
 
 def _model_profile_not_found(profile_id: str, registry: ModelProfileRegistry) -> AcpSessionError:
@@ -250,9 +299,9 @@ def _model_profile_not_found(profile_id: str, registry: ModelProfileRegistry) ->
 
     A file with a YAML error and an id nobody registered both read as "not
     found", so the directory is re-read to tell the two apart.  The long
-    sentence carries everything for ``data["details"]``; the short one repeats
-    the parse reason after the base clause, because a JSON-RPC ``message`` is
-    cut to 500 characters and the available list can fill that on its own.
+    sentence carries everything for ``data["details"]``; the compact one is only
+    built when the long one would be cut, and then the parse reason keeps the
+    space the available list would have spent.
     """
     user_dir = registry.user_directory
     scan = read_model_profile_dir(user_dir) if user_dir is not None else None
@@ -264,12 +313,7 @@ def _model_profile_not_found(profile_id: str, registry: ModelProfileRegistry) ->
     facts = profile_miss_facts(selector, selectable_model_labels(registry.list_profiles()), scan)
     base = f'Model profile not found: "{selector}"'
     long = profile_miss_sentence(facts, base=base, available_label="Available model profiles")
-    short = profile_miss_sentence(
-        facts,
-        base=base,
-        available_label="Available model profiles",
-        include_available=False,
-    )
+    short = None if fits_message(long) else _compact_profile_miss("Model profile", selector, scan)
     return AcpSessionError(long, short_message=short)
 
 

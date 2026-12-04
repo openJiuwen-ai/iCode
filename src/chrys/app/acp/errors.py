@@ -54,6 +54,18 @@ def summary(text: str) -> str:
     return line[: _MAX_MESSAGE_CHARS - 1].rstrip() + "…"
 
 
+def fits_message(text: str) -> bool:
+    """Whether *text* survives the one-line cut whole, so a caller can send no shorter wording.
+
+    Measured through the same two steps :func:`summary` cuts with — the JSON-safe
+    text first, then the folded lines — because those are the boundaries the wire
+    message is made of.  A caller that keeps a full sentence only while this holds
+    can rely on ``message`` being exactly that sentence; past it, the cut would
+    spend the budget on whatever the sentence happens to start with.
+    """
+    return len(one_line(json_text(text))) <= _MAX_MESSAGE_CHARS
+
+
 def _detailed(code: int, generic: str, data: dict[str, Any]) -> RequestError:
     """A JSON-RPC error whose message is ``data["message"]`` if given, else ``data["details"]``.
 

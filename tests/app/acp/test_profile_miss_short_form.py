@@ -1,10 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""A profile miss keeps its parse reason inside the one-line JSON-RPC message.
+"""A profile miss says everything it can inside the one-line JSON-RPC message.
 
-A ``message`` is cut to 500 characters, and the selector is the only part of the
-sentence a caller can make arbitrarily long, so the budget has to survive the
-selector: the reason a file could not be read is what the reader actually needs.
+A ``message`` is cut to 500 characters.  The full sentence is what a reader needs —
+the names they might have meant and the reason a file could not be read — so it is
+sent as it stands whenever it fits, and only a sentence that would be cut falls back
+to the compact form, where the selector and the file paths are what give up space.
 """
 
 from __future__ import annotations
@@ -15,24 +16,33 @@ import pytest
 from acp import RequestError
 
 from chrys.app.acp import session_manager as session_manager_module
-from chrys.app.acp.errors import INVALID_PARAMS_CODE, invalid_params, one_line
+from chrys.app.acp.errors import INVALID_PARAMS_CODE, fits_message, invalid_params, one_line
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager, ManagedSession
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.i18n import DisplaySequence
 from chrys.orchestration.session_host import ChrysSessionHost
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile
+from chrys.service.profiles.file_scan import ProfileDirScan, ProfileFileIssue
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from tests.app.acp._session_manager_fakes import _InjectHost, _profile_manager
 
-_LONG_SELECTOR = "ghost" + "\r\n" * 500
-"""Long enough that a selector left unfolded spends the whole one-line budget.
+_LONG_SELECTOR = "x" * 520
+"""One unbroken token: nothing about it can be folded away, so it really fills the budget.
 
-500 folded breaks cost 499 characters of the 500 a ``message`` may show, so the
-path and the parse reason only survive if the selector was folded first.
+A selector of only line breaks folds to almost nothing and would exercise the full
+sentence instead of the compact one; the fold itself is covered by the unit tests
+below, which can assert the folded text directly.
 """
+
+
+def _unreadable_scan(tmp_path: Path, *files: tuple[str, str]) -> ProfileDirScan[object]:
+    """A directory scan whose ``invalid`` holds one file per ``(name, reason)`` pair."""
+    scan = ProfileDirScan[object](directory=tmp_path)
+    for name, reason in files:
+        scan.invalid[tmp_path / name] = ProfileFileIssue("YAML 1:1", reason)
+    return scan
 
 
 def _model_registry(directory: Path) -> ModelProfileRegistry:
@@ -72,46 +82,46 @@ def _broken_model(directory: Path) -> Path:
     return broken
 
 
-def test_short_profile_miss_folds_every_break_out_of_the_selector() -> None:
+def test_compact_profile_miss_folds_every_break_out_of_the_selector() -> None:
     """``str.split()`` folds CR, LF, U+2028 and padding, which is what keeps one line."""
-    short = session_manager_module._short_profile_miss("Model profile", " a\r\nb\u2028c\t", None)
+    compact = session_manager_module._compact_profile_miss("Model profile", " a\r\nb\u2028c\t", None)
 
-    assert short == 'Model profile not found: "a b c".'
+    assert compact == 'Model profile not found: "a b c".'
 
 
-def test_short_profile_miss_keeps_the_reason_after_the_base_clause() -> None:
-    """The unreadable files survive; the available list is not part of the short form."""
-    sentence = session_manager_module._short_profile_miss(
-        "Model profile", "ghost", DisplaySequence(("a.yaml (Invalid YAML)", "b.yaml (OSError)"))
-    )
+def test_compact_profile_miss_keeps_the_reason_after_the_base_clause(tmp_path: Path) -> None:
+    """The unreadable files survive by name; the available list is not part of the compact form."""
+    scan = _unreadable_scan(tmp_path, ("a.yaml", "Invalid YAML"), ("b.yaml", "OSError"))
+
+    sentence = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
 
     assert sentence == (
         'Model profile not found: "ghost". Could not read these profile files: a.yaml (Invalid YAML), b.yaml (OSError).'
     )
 
 
-def test_short_profile_miss_keeps_a_trailing_dot_of_the_selector() -> None:
+def test_compact_profile_miss_keeps_a_trailing_dot_of_the_selector() -> None:
     """A selector that ends in a period must not read as the same selector without one."""
-    bare = session_manager_module._short_profile_miss("Agent profile", "ghost", None)
-    dotted = session_manager_module._short_profile_miss("Agent profile", "ghost.", None)
+    bare = session_manager_module._compact_profile_miss("Agent profile", "ghost", None)
+    dotted = session_manager_module._compact_profile_miss("Agent profile", "ghost.", None)
 
     assert bare != dotted
     assert 'ghost"' in bare and 'ghost."' in dotted
 
 
-def test_short_profile_miss_folds_a_break_inside_a_file_name() -> None:
+def test_compact_profile_miss_folds_a_break_inside_a_file_name(tmp_path: Path) -> None:
     """POSIX allows a newline in a name; it must not reach a one-line ``message``."""
-    sentence = session_manager_module._short_profile_miss(
-        "Agent profile", "ghost", DisplaySequence(("odd\nname.yaml (Invalid YAML)",))
-    )
+    scan = _unreadable_scan(tmp_path, ("odd\nname.yaml", "Invalid YAML"))
+
+    sentence = session_manager_module._compact_profile_miss("Agent profile", "ghost", scan)
 
     assert "\n" not in sentence
     assert "odd name.yaml (Invalid YAML)" in sentence
 
 
-def test_short_profile_miss_without_notes_is_the_base_clause_alone() -> None:
+def test_compact_profile_miss_without_notes_is_the_base_clause_alone() -> None:
     """A readable directory explains nothing, so the sentence stops at the dismissal."""
-    assert session_manager_module._short_profile_miss("Agent profile", "ghost", None) == (
+    assert session_manager_module._compact_profile_miss("Agent profile", "ghost", None) == (
         'Agent profile not found: "ghost".'
     )
 
@@ -119,11 +129,11 @@ def test_short_profile_miss_without_notes_is_the_base_clause_alone() -> None:
 async def test_long_model_selector_keeps_the_reason_on_one_line(tmp_path: Path) -> None:
     """``session/set_model`` used to send the whole sentence as the message.
 
-    The selector's line breaks reached the sentence unfiltered, and whichever cut
-    ran first then threw away the path and the parse reason — the only parts the
-    reader cannot guess — before the available list.
+    A selector nobody can have typed reaches the message whole, and the 500-character
+    cut then throws away the path and the parse reason — the only parts the reader
+    cannot guess — before the available list.
     """
-    broken = _broken_model(tmp_path)
+    _broken_model(tmp_path)
     _plant_model(tmp_path, "m1", "Model")
     manager = _manager_with_active_session(_model_registry(tmp_path), tmp_path)
     server = ChrysAcpServer(manager, initial_vision=False)
@@ -137,17 +147,123 @@ async def test_long_model_selector_keeps_the_reason_on_one_line(tmp_path: Path) 
     assert "\r" not in message
     assert len(message) <= 501
     assert "Could not read these profile files" in message
-    assert str(broken) in message
+    assert "broken.yaml" in message
     # The list is the part that would have filled the budget, so it stays in ``details``.
     assert "Available model profiles" not in message
     details = failed.value.data["details"]
     assert isinstance(details, str)
     assert "Available model profiles: Model (m1)" in details
-    assert str(broken) in details
+    assert str(tmp_path / "broken.yaml") in details
 
 
-def test_agent_profile_miss_carries_a_shorter_reason_only_form(tmp_path: Path) -> None:
-    """The ACP agent path shares the CLI sentence, so it needs its own short form too."""
+def test_long_absolute_path_keeps_the_parse_reason(tmp_path: Path) -> None:
+    """A deep profile directory must not spend the budget on a path nobody reads.
+
+    The directory part of a path is the same for every file in it, so the compact
+    summary keeps only the base name and gives the parse reason the space; the whole
+    path stays in ``details``.
+    """
+    deep = tmp_path.joinpath(*(f"a-long-directory-name-{index}" for index in range(20)))
+    scan = _unreadable_scan(deep, ("broken.yaml", "Invalid YAML at line 1, column 2"))
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "broken", scan)
+
+    assert len(compact) <= 501
+    assert "Invalid YAML" in compact
+    assert "broken.yaml" in compact
+    # The prefix proves the base name was used: the directory is nowhere in the text.
+    assert "a-long-directory-name" not in compact
+
+
+def test_wall_of_selector_keeps_the_parse_reason(tmp_path: Path) -> None:
+    """520 characters with no break in them cannot be folded, so they are what gets cut."""
+    scan = _unreadable_scan(tmp_path, ("broken.yaml", "Invalid YAML at line 1, column 2"))
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "x" * 520, scan)
+
+    assert len(compact) <= 501
+    assert "Invalid YAML" in compact
+    assert "broken.yaml" in compact
+    # The selector is the tail's only lossy part, and the ellipsis marks where.
+    assert '…"' in compact
+    assert "x" * 520 not in compact
+
+
+async def test_full_sentence_keeps_available_list_when_it_fits() -> None:
+    """A typo costs one character; the names a reader might have meant cost a sentence.
+
+    The reviewer's case: a corrupted profile file made ``message`` the compact form
+    for every miss, so a plain typo lost the list that is the only hint it gets.
+    """
+    registry = AgentProfileRegistry()
+    registry.load_builtins()
+    server = ChrysAcpServer(_profile_manager("Code", registry), initial_vision=False)
+    manager = server._manager
+    manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
+        session_id="s1",
+        cwd=str(Path.cwd()),
+        profile_name="Code",
+        host=_InjectHost(EventBus(), is_turn_active=False),  # ty: ignore[invalid-argument-type]
+    )
+
+    with pytest.raises(RequestError) as failed:
+        await server.ext_method("session/switch_agent", {"sessionId": "s1", "agentProfile": "typo"})
+
+    message = str(failed.value)
+    assert failed.value.code == INVALID_PARAMS_CODE
+    assert "Available profiles: Code, Explore, General, QA" in message
+    assert len(message) <= 501
+    details = failed.value.data["details"]
+    assert isinstance(details, str)
+    assert "Available profiles: Code, Explore, General, QA" in details
+
+
+async def test_model_miss_keeps_available_list_when_it_fits(tmp_path: Path) -> None:
+    """The same rule on the model side: a readable directory explains nothing, so nothing is cut."""
+    _plant_model(tmp_path, "m1", "Model")
+    manager = _manager_with_active_session(_model_registry(tmp_path), tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+
+    with pytest.raises(RequestError) as failed:
+        await server.set_session_model("ghost", "s1")
+
+    message = str(failed.value)
+    assert failed.value.code == INVALID_PARAMS_CODE
+    assert "Available model profiles: Model (m1)" in message
+    assert len(message) <= 501
+    details = failed.value.data["details"]
+    assert isinstance(details, str)
+    assert "Available model profiles: Model (m1)" in details
+
+
+def test_a_sentence_at_the_budget_is_sent_whole_and_one_past_it_is_not(tmp_path: Path) -> None:
+    """The verdict has to be exact at the boundary, or a word is cut off the long cases.
+
+    ``summary`` keeps 500 characters and marks a cut with an ellipsis, so a sentence
+    of 500 must arrive unchanged and one of 501 must be replaced by the compact form.
+    """
+    _plant_model(tmp_path, "m1", "Model")
+    registry = _model_registry(tmp_path)
+    empty = str(session_manager_module._model_profile_not_found("", registry))
+
+    fits = session_manager_module._model_profile_not_found("z" * (500 - len(empty)), registry)
+    over = session_manager_module._model_profile_not_found("z" * (501 - len(empty)), registry)
+
+    assert len(str(fits)) == 500
+    assert fits.short_message is None
+    assert len(str(over)) == 501
+    assert over.short_message is not None
+    assert len(over.short_message) <= 500
+    assert fits_message(str(fits))
+    assert not fits_message(str(over))
+
+
+def test_agent_profile_miss_keeps_the_full_sentence_when_it_fits(tmp_path: Path) -> None:
+    """The ACP agent path shares the CLI sentence, so it needs no short form of its own.
+
+    Both halves — the name that missed and the file that could not be read — fit in
+    one message, so nothing is dropped for length.
+    """
     broken = tmp_path / "broken.yaml"
     broken.write_text("name: [unclosed\n", encoding="utf-8")
     registry = AgentProfileRegistry()
@@ -156,17 +272,16 @@ def test_agent_profile_miss_carries_a_shorter_reason_only_form(tmp_path: Path) -
 
     error = session_manager_module._agent_profile_not_found("broken", registry)
 
-    assert error.short_message is not None
-    assert len(error.short_message) < len(str(error))
-    assert "Could not read these profile files" in error.short_message
-    assert str(broken) in error.short_message
-    assert "Available" not in error.short_message
+    assert error.short_message is None
+    text = str(error)
+    assert "Could not read these profile files" in text
+    assert str(broken) in text
     # The long text keeps answering "which name did you mean".
-    assert "Available profiles" in str(error)
+    assert "Available profiles" in text
 
 
-async def test_agent_profile_miss_wire_message_is_the_short_form(tmp_path: Path) -> None:
-    """What the client reads is the reason; the available list stays in ``details``."""
+async def test_agent_profile_miss_wire_message_is_the_full_sentence(tmp_path: Path) -> None:
+    """What the client reads is the whole sentence, list included; ``details`` repeats it."""
     broken = tmp_path / "broken.yaml"
     broken.write_text("name: [unclosed\n", encoding="utf-8")
     registry = AgentProfileRegistry()
@@ -182,7 +297,7 @@ async def test_agent_profile_miss_wire_message_is_the_short_form(tmp_path: Path)
     assert "\n" not in message
     assert "Could not read these profile files" in message
     assert str(broken) in message
-    assert "Available profiles" not in message
+    assert "Available profiles" in message
     details = failed.value.data["details"]
     assert isinstance(details, str)
     assert "Available profiles" in details
@@ -316,11 +431,12 @@ def test_load_registries_keeps_the_agent_directory_of_a_given_directory(tmp_path
     assert agent_registry.user_directory == owned
     assert agent_registry.list_names(), "the builtins must still load from the given directory"
     error = session_manager_module._agent_profile_not_found("broken", agent_registry)
-    for text in (str(error), error.short_message):
-        assert text is not None
-        assert "broken.yaml" in text
-        assert "Invalid YAML at line 1, column 5" in text
-        assert "\n" not in text
+    # Fits one message, so the wire carries the sentence whole and there is no short form.
+    assert error.short_message is None
+    text = str(error)
+    assert "broken.yaml" in text
+    assert "Invalid YAML at line 1, column 5" in text
+    assert "\n" not in text
 
 
 def test_acp_load_registries_keeps_the_agent_directory_of_a_given_directory(tmp_path: Path, monkeypatch) -> None:
@@ -347,5 +463,5 @@ def test_acp_load_registries_keeps_the_agent_directory_of_a_given_directory(tmp_
 
     assert agent_registry.user_directory == owned
     assert "broken.yaml" in str(info.value)
-    assert info.value.short_message is not None
-    assert "broken.yaml" in info.value.short_message
+    # The directory diagnostic fits one message, so it needs no compact form.
+    assert info.value.short_message is None

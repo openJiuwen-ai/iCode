@@ -106,19 +106,29 @@ class ProfileDirScan[P]:
     directory: Path | None = None
 
 
-def unreadable_notes(scan: ProfileDirScan[Any]) -> DisplaySequence | None:
+def unreadable_notes(scan: ProfileDirScan[Any], *, basenames: bool = False) -> DisplaySequence | None:
     """Every reason the scan could not see a selector, or None when it saw everything.
 
     A file whose YAML does not parse leaves no profile behind, so a selector aimed
     at it reads exactly like a selector aimed at nothing.  A directory that cannot
     be listed hides every file inside it the same way, and ``invalid`` stays empty
     in that case — so the directory error has to be reported on its own.
+
+    ``basenames`` reports the file name alone, for a summary with a length budget:
+    a long absolute path spends that budget without telling two files apart.  The
+    notes are still raw text — a POSIX name may carry a line break — so whatever
+    renders them into one line keeps doing that.
     """
-    notes = [f"{path} ({issue.reason})" for path, issue in sorted(scan.invalid.items())]
+    notes = [f"{path.name if basenames else path} ({issue.reason})" for path, issue in sorted(scan.invalid.items())]
     error = scan.directory_error
     if error is not None:
         code = errno.errorcode.get(error.errno, type(error).__name__)
-        where = str(scan.directory) if scan.directory is not None else "<profile directory>"
+        if scan.directory is None:
+            where = "<profile directory>"
+        elif basenames:
+            where = scan.directory.name or "<profile directory>"
+        else:
+            where = str(scan.directory)
         notes.append(f"{where} ({code}: {error.strerror or code})")
     return DisplaySequence(tuple(notes)) if notes else None
 
