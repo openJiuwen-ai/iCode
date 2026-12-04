@@ -40,7 +40,7 @@ _SECTION_TELEMETRY = msg("tui.settings.section.telemetry", fallback="Telemetry")
 _SECTION_LOCATION = msg("tui.settings.section.location", fallback="Location")
 _SECTION_ROLLBACK = msg("tui.settings.section.rollback", fallback="Rollback")
 _SECTION_DISPLAY = msg("tui.settings.section.display", fallback="Display preferences")
-_SECTION_WORKSPACE_NOTICE = msg("tui.settings.section.workspace_notice", fallback="Workspace notice")
+_SECTION_WORKSPACE_NOTICE = msg("tui.settings.section.workspace_notice", fallback="File changes")
 _SECTION_NOTIFICATIONS = msg("tui.settings.section.notifications", fallback="Notifications")
 _SECTION_FILE_SEARCH = msg("tui.settings.section.file_search", fallback="File search")
 _SECTION_IMAGES = msg("tui.settings.section.images", fallback="Images")
@@ -152,7 +152,7 @@ _HINT_WORKDIR_HOOKS_ENABLED = msg(
 )
 _HINT_WORKDIR_SKILLS_ENABLED = msg(
     "tui.settings.hint.workdir.skills_enabled",
-    fallback="Allow agents to load skills from .agents/skills in the working directory and workspace folders.",
+    fallback="Allow agents to load skills from .agents/skills in the working directory and the workspace's reference folders.",
 )
 HINT_WORKDIR_CONFIG_DORMANT = msg(
     "tui.settings.hint.workdir.config_dormant",

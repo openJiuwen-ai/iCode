@@ -27,6 +27,7 @@ from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.engine import workspaces as engine_workspaces
 from chrys.orchestration.engine.build import builder
 from chrys.orchestration.engine.loader import AgentLoader
+from chrys.orchestration.session_host import HeadlessRunError
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.mock import MockResponse
@@ -459,11 +460,10 @@ async def test_cold_load_validates_the_workspace_primary(
 
     with monkeypatch.context() as patch:
         patch.setattr(workspace_acp, "_session_loaded_settings", delete_after_cwd_validation)
-        loaded = await workspace_acp.load_session(cwd=str(primary), session_id="target", mcp_servers=None)
-
-    assert loaded.session.cwd == str(primary)
-    assert loaded.session.host.engine.workspace.name == "Team"
-    await workspace_acp.close("target")
+        with pytest.raises(HeadlessRunError) as changed:
+            await workspace_acp.load_session(cwd=str(primary), session_id="target", mcp_servers=None)
+    assert changed.value.event.code == "session_workspace_changed"
+    assert registry.snapshot().workspace_id_for_session("target") is None
     with pytest.raises(AcpSessionError, match="belongs to a different workspace"):
         await workspace_acp.load_session(cwd=str(primary), session_id="target", mcp_servers=None)
 
@@ -1026,7 +1026,7 @@ async def test_workspace_acp_catalog_load_history_and_delete_on_normal_volume(
 
 
 @pytest.mark.parametrize("registered", [False, True])
-async def test_acp_uses_main_location_rules_after_moving_to_unspecified(
+async def test_acp_lists_opens_and_deletes_active_unspecified_session_at_current_location(
     workspace_acp, save_acp_chat, acp_wire, tmp_path, registered
 ):
     _, request = acp_wire
@@ -1041,21 +1041,20 @@ async def test_acp_uses_main_location_rules_after_moving_to_unspecified(
     await workspace_acp.set_workspace("target", str(second))
 
     old_list, _ = await request("session/list", cwd=str(first))
-    (row,) = old_list["result"]["sessions"]
-    assert row["sessionId"] == "target"
-    assert Path(row["cwd"]).samefile(first)
-    assert row["additionalDirectories"] == [str(extra)]
+    assert old_list["result"]["sessions"] == []
     new_list, _ = await request("session/list", cwd=str(second))
-    assert new_list["result"]["sessions"] == []
+    (row,) = new_list["result"]["sessions"]
+    assert row["sessionId"] == "target" and Path(row["cwd"]).samefile(second)
+    assert not row.get("additionalDirectories")
     for method in ("session/load", "_session/history"):
         options = {"mcpServers": []} if method == "session/load" else {}
         refusal, _ = await request(method, cwd=str(first), sessionId="target", **options)
         assert "belongs to cwd" in refusal["error"]["data"]["details"]
-        reply, _ = await request(method, cwd=str(second), sessionId="target", **options)
+        reply, _ = await request(method, cwd=row["cwd"], sessionId="target", **options)
         assert "result" in reply
-    refusal, _ = await request("_session/delete", cwd=str(second), sessionId="target")
-    assert "belongs to a different workspace" in refusal["error"]["data"]["details"]
-    deleted, _ = await request("_session/delete", cwd=str(first), sessionId="target")
+    refusal, _ = await request("_session/delete", cwd=str(first), sessionId="target")
+    assert "belongs to cwd" in refusal["error"]["data"]["details"]
+    deleted, _ = await request("_session/delete", cwd=row["cwd"], sessionId="target")
     assert deleted["result"] == {}
     assert await store.load_session("target") is None
 
@@ -1208,9 +1207,14 @@ async def test_workspace_acp_round_trip_when_a_reference_is_the_primary(
     (closed,) = listed["result"]["sessions"]
     assert closed.get("additionalDirectories") in (None, [])
     options = {key: closed[key] for key in ("sessionId", "cwd", "additionalDirectories") if key in closed}
-    for _ in range(2):
-        loaded, _ = await request("session/load", **options, mcpServers=[])
-        assert "result" in loaded, loaded
+    loaded, _ = await request("session/load", **options, mcpServers=[])
+    assert "result" in loaded, loaded
+    listed, _ = await request("session/list", cwd=str(primary))
+    (active,) = listed["result"]["sessions"]
+    assert active.get("additionalDirectories") in (None, [])
+    options = {key: active[key] for key in ("sessionId", "cwd", "additionalDirectories") if key in active}
+    loaded, _ = await request("session/load", **options, mcpServers=[])
+    assert "result" in loaded, loaded
 
 
 async def test_acp_shows_a_missing_workspace_reference_at_load(registry, save_acp_chat, connected_acp, tmp_path):

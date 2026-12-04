@@ -377,14 +377,14 @@ msgstr ""
 msgid "controls.settings_restart_required"
 msgstr ""
 
-#. English: Workspace change was cancelled.
-#. chrys-meta={"fingerprint":"5188e6445d9035f8732fe00d3d9094526ab8e0c8f45b72cf5a2a5b7b35c45144","multiline":false,"placeholders":[]}
+#. English: Changing the working directory or workspace was cancelled.
+#. chrys-meta={"fingerprint":"c3c927774cf8b8bfbc4c5ef7bc0727bb93ae0e62ef9a12b2b9d81120b4c5091d","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_change_cancelled"
 msgstr ""
 
-#. English: Could not change workspace: {detail}
-#. chrys-meta={"fingerprint":"1cd5ac046b3ee9653c6218b84d18c5166b1cf48a2802b3e8c34d73b6d5d71775","multiline":false,"placeholders":["detail"]}
+#. English: Could not change the working directory or workspace: {detail}
+#. chrys-meta={"fingerprint":"7b563b2d4b6da69c22f92cd18f7c0a6fcd017775533fd058fd48f6b67f75304a","multiline":false,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_change_failed"
 msgstr ""
@@ -401,8 +401,8 @@ msgstr ""
 msgid "controls.workspace_session_changed"
 msgstr ""
 
-#. English: No active agent — cannot change workspace
-#. chrys-meta={"fingerprint":"88d664d319b260319f23708d3336d6eb7df69dc9773816d14e8ce597e6e29f96","multiline":false,"placeholders":[]}
+#. English: No active agent — cannot change the working directory or workspace
+#. chrys-meta={"fingerprint":"59117b498c6a079c77a01c094e971db6b5f4bf1795299c34b95e7c963a474664","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_switch_not_ready"
 msgstr ""
@@ -1286,6 +1286,20 @@ msgstr ""
 msgid "session.restart_failed"
 msgstr ""
 
+#. English: The saved working directory of this session changed while it was
+#. opening. Open the session again.
+#. chrys-meta={"fingerprint":"2299f6c3315732a41961eb1c7a76a44a43deaa214e849dbf1fa4ba114f4e41ef","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.restore_folder_changed"
+msgstr ""
+
+#. English: The workspace of this session changed while it was opening. Open
+#. the session again.
+#. chrys-meta={"fingerprint":"8c4943b61169ef138dda94f93888b88e71b8fa83680eb3dac72b20455e7d03f5","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.restore_workspace_changed"
+msgstr ""
+
 #. English: Could not run the session_restored hook: {detail}
 #. chrys-meta={"fingerprint":"e1dea48599b7281bd711e74d62e578fc7b2993902b4f941697a53e5cc8f7d9a2","multiline":true,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
@@ -1966,26 +1980,26 @@ msgstr ""
 #. English: Found working directory skills in {path}. They are not loaded
 #. automatically; to load them, turn on Load working directory skills under
 #. Settings → Safety → Working directory trust (workdir.skills_enabled) and
-#. keep the agent's Load skills from working folder option on.
-#. chrys-meta={"fingerprint":"31eef15589a88494ebc8e113c924c5d8a2408a9d675c5ce374dee32bd03e3698","multiline":false,"placeholders":["path"]}
+#. keep the agent's Load from working & reference folders option on.
+#. chrys-meta={"fingerprint":"b38b6a5bc16263e700af0ffb44dcf824cf78b00b51036ee6ebfe879770abb059","multiline":false,"placeholders":["path"]}
 #: src/chrys/foundation/config/warnings.py
 msgid "settings.workdir_skills_dormant"
 msgstr ""
 
-#. English: Workspace change notices
-#. chrys-meta={"fingerprint":"5a97c1c496d19d152fde8fb46c8b00d790b570e106aaadba7f89a2cbc893dd51","multiline":false,"placeholders":[]}
+#. English: File change notices
+#. chrys-meta={"fingerprint":"719aa18e93f012eaf5f71d00e58be690eecf3e8bde884515d323fe9c0744dbf2","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.change_notice.enabled.label"
 msgstr ""
 
-#. English: Workspace change notice entries
-#. chrys-meta={"fingerprint":"fd9ed282c3c98f56f458d59a50510ad1558811820cf32a6bce0f3e8fb7718b9f","multiline":false,"placeholders":[]}
+#. English: File change notice entries
+#. chrys-meta={"fingerprint":"70a3245cf2914b8a2beb447b89a8eb47fb74b2777e6803c7bf97e9720aeb63b3","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.change_notice.max_entries.label"
 msgstr ""
 
-#. English: Recent workspaces to keep
-#. chrys-meta={"fingerprint":"589e95ce05a41e68068b80d7e939bdcc06e71d292c5c1a721f24c43b3c3e0ec4","multiline":false,"placeholders":[]}
+#. English: Recent working directories to keep
+#. chrys-meta={"fingerprint":"afb93c94c034476b3c9bd96e2a142a4c241bb85c56b0ab13c2b7e6aeb194e3ee","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.mru_max_entries.label"
 msgstr ""
@@ -2102,15 +2116,15 @@ msgstr ""
 msgid "tui.acp.add_item"
 msgstr ""
 
-#. English: Allow cwd outside workspace
-#. chrys-meta={"fingerprint":"f1223f8fbeb2d6789c505296b73f1b9f2664626b01f03da041b82aa08a3805d3","multiline":false,"placeholders":[]}
+#. English: Allow any working directory
+#. chrys-meta={"fingerprint":"ff8b59b65c3d5fb30534803ddc460a3a8e49e19658e448cffb6323d1c8746e7c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.acp.allow_external_cwd"
 msgstr ""
 
-#. English: Permit a working directory that resolves outside the workspace
-#. roots
-#. chrys-meta={"fingerprint":"a4e98c24bed625b318fcc584a12a2122e5acc9293d0f1ff3099cb9d956ff8184","multiline":false,"placeholders":[]}
+#. English: Permit a working directory that resolves outside the session's
+#. working directory and reference folders
+#. chrys-meta={"fingerprint":"ad489b8b83f9a6b041a47cf81f6ee951e0c9ec5a51ad4d7e5951d6933ff80303","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/acp.py
 msgid "tui.acp.allow_external_cwd_description"
 msgstr ""
@@ -2350,8 +2364,8 @@ msgstr ""
 msgid "tui.acp.placeholder.variable_name"
 msgstr ""
 
-#. English: Blank uses workspace primary directory
-#. chrys-meta={"fingerprint":"172dcdc46569bb75663b9dc6e3fe644301c319bd6a479581fa455fbc8767a7e0","multiline":false,"placeholders":[]}
+#. English: Blank uses the working directory
+#. chrys-meta={"fingerprint":"ade0dad75adf1dacd8a1dfb5dc3527e68d697eeab1d0444cfcac9b29e2f733c1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/acp.py
 msgid "tui.acp.placeholder.working_directory"
 msgstr ""
@@ -2627,8 +2641,8 @@ msgstr ""
 msgid "tui.agent_config.last_main_agent"
 msgstr ""
 
-#. English: Absolute path - Turn off Workspace relative
-#. chrys-meta={"fingerprint":"4c4597bcea777e5ad2ff42b6fadef12f1ff39ae8523fbe51fbe4d3e2879016c8","multiline":false,"placeholders":[]}
+#. English: Absolute path - Turn off Relative path
+#. chrys-meta={"fingerprint":"95ca5e2447ccd020bc60d50f6853c78903676af5adde2ad706fdfc8d0cd6b406","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.absolute_path_error"
 msgstr ""
@@ -2652,9 +2666,9 @@ msgid "tui.agent_config.memory.current_path"
 msgstr ""
 
 #. English: Pre-load reference content into the agent's system prompt at
-#. session start. Files and folders can be absolute or workspace relative. Only
-#. .md and .txt files. Combined cap: 35,000 tokens.
-#. chrys-meta={"fingerprint":"7ee0788ae3d0e6e3d85d0a23e06efafab298957e4cc4526257796d00b691c810","multiline":false,"placeholders":[]}
+#. session start. Files and folders can be absolute or relative to the working
+#. directory. Only .md and .txt files. Combined cap: 35,000 tokens.
+#. chrys-meta={"fingerprint":"17ca8e90d3648bfd171cdb535499db1d0a8b0b325a7c786707fa5be635e4ab5c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.description"
 msgstr ""
@@ -2774,8 +2788,8 @@ msgstr ""
 msgid "tui.agent_config.memory.folders"
 msgstr ""
 
-#. English: Missing in current workspace
-#. chrys-meta={"fingerprint":"f3a14b222d8a443dd8b95290a39d6cae1867d4662251bbdc08514b69acb073f5","multiline":false,"placeholders":[]}
+#. English: Missing in current working directory
+#. chrys-meta={"fingerprint":"7f75f1066db76f194318d0b360634d775a3ec1e647f9195d3768f11da1ae1b9c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.missing_in_workspace"
 msgstr ""
@@ -2786,8 +2800,8 @@ msgstr ""
 msgid "tui.agent_config.memory.preview_note"
 msgstr ""
 
-#. English: Relative path - Enable Workspace relative
-#. chrys-meta={"fingerprint":"7db87795c06eea8d55fec5950707dc7254ae6420e89ce8d82a099009c0524f57","multiline":false,"placeholders":[]}
+#. English: Relative path - Enable Relative path
+#. chrys-meta={"fingerprint":"5741ef4cdf92cd75d63232bcbc1829b00e90d6fe1bfbb60e5f983b6d7432fa1e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.relative_path_error"
 msgstr ""
@@ -2846,8 +2860,8 @@ msgstr ""
 msgid "tui.agent_config.path_entry.browse"
 msgstr ""
 
-#. English: Workspace relative
-#. chrys-meta={"fingerprint":"6ecdc0c8fa786951d94fabaf21e3ef8c26b72f1e68f7eeb8ec2d6f649f8b7409","multiline":false,"placeholders":[]}
+#. English: Relative path
+#. chrys-meta={"fingerprint":"d696d56d1b36bf9ede7ecc9e7a62307c22bb05269eb95dc1d4ac9fd7f0371b6b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/path_entry.py
 msgid "tui.agent_config.path_entry.workspace_relative"
 msgstr ""
@@ -2902,8 +2916,8 @@ msgstr ""
 msgid "tui.agent_config.saved"
 msgstr ""
 
-#. English: Absolute path - Turn off Workspace relative
-#. chrys-meta={"fingerprint":"4c4597bcea777e5ad2ff42b6fadef12f1ff39ae8523fbe51fbe4d3e2879016c8","multiline":false,"placeholders":[]}
+#. English: Absolute path - Turn off Relative path
+#. chrys-meta={"fingerprint":"95ca5e2447ccd020bc60d50f6853c78903676af5adde2ad706fdfc8d0cd6b406","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.absolute_path_error"
 msgstr ""
@@ -2920,9 +2934,9 @@ msgstr ""
 msgid "tui.agent_config.skills.allowed_extensions"
 msgstr ""
 
-#. English: Also auto-loaded when Load skills from working folder and Load
-#. working directory skills are on
-#. chrys-meta={"fingerprint":"a0d79e763a4cc9abe788ed755de87506630af4f7ef530b265e44bf426150af65","multiline":false,"placeholders":[]}
+#. English: Also auto-loaded when Load from working & reference folders and
+#. Load working directory skills are on
+#. chrys-meta={"fingerprint":"6c61b4fa1e2838913b5946df7c62b98385e91ca18a74edaa7fb0002767fd7d0c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.auto_load_covered"
 msgstr ""
@@ -2970,23 +2984,23 @@ msgstr ""
 msgid "tui.agent_config.skills.load_user_folder_tooltip"
 msgstr ""
 
-#. English: Load skills from working folder (if present)
-#. chrys-meta={"fingerprint":"0947f3ac2fa313a65b295ce84b3d0803c65befae786b812faced8e16a9f34df1","multiline":false,"placeholders":[]}
+#. English: Load from working & reference folders (if present)
+#. chrys-meta={"fingerprint":"9edd181e36af6f6398fcc914ded101328d162c49fcffc8e097a3d557df062a54","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.load_working_folder"
 msgstr ""
 
 #. English: Auto-load skills from the agents skills directory under the current
-#. working folder when Load working directory skills is on under Settings →
-#. Safety → Working directory trust. Reloaded automatically when the working
-#. directory changes (/chdir or file picker).
-#. chrys-meta={"fingerprint":"668ea359999c6ce8799f9f43bb9914ff7ca4bfc01a97d048c380b287ef4eb519","multiline":false,"placeholders":[]}
+#. working folder and the workspace's reference folders when Load working
+#. directory skills is on under Settings → Safety → Working directory trust.
+#. Reloaded automatically when the working directory or workspace changes.
+#. chrys-meta={"fingerprint":"efbbdfd7193a962602de65dfb68305c8e1560b243b38dca5687c8e5db306bc4d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.load_working_folder_tooltip"
 msgstr ""
 
-#. English: Missing in current workspace
-#. chrys-meta={"fingerprint":"f3a14b222d8a443dd8b95290a39d6cae1867d4662251bbdc08514b69acb073f5","multiline":false,"placeholders":[]}
+#. English: Missing in current working directory
+#. chrys-meta={"fingerprint":"7f75f1066db76f194318d0b360634d775a3ec1e647f9195d3768f11da1ae1b9c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.missing_in_workspace"
 msgstr ""
@@ -3033,8 +3047,8 @@ msgstr ""
 msgid "tui.agent_config.skills.preview_note"
 msgstr ""
 
-#. English: Relative path - Enable Workspace relative
-#. chrys-meta={"fingerprint":"7db87795c06eea8d55fec5950707dc7254ae6420e89ce8d82a099009c0524f57","multiline":false,"placeholders":[]}
+#. English: Relative path - Enable Relative path
+#. chrys-meta={"fingerprint":"5741ef4cdf92cd75d63232bcbc1829b00e90d6fe1bfbb60e5f983b6d7432fa1e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.relative_path_error"
 msgstr ""
@@ -3228,7 +3242,7 @@ msgstr ""
 
 #. English: Agent Settings
 #. chrys-meta={"fingerprint":"6e566a89ef89d08719fb37e22a6a087fb2b66268cfd98f6d42472024c40649bd","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/agents/config.py
+#: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.title.settings"
 msgstr ""
 
@@ -3465,15 +3479,16 @@ msgstr ""
 msgid "tui.agent_config.validation.acp.cwd_nul"
 msgstr ""
 
-#. English: ACP working directory resolves outside all workspace roots.
-#. chrys-meta={"fingerprint":"5fb42f54956083834cba0a0cfa6f5ef7e3717a12c2fb7604e2606f9a7e594841","multiline":false,"placeholders":[]}
+#. English: ACP working directory resolves outside the session's working
+#. directory and reference folders.
+#. chrys-meta={"fingerprint":"901d493666560cdb56cbf986a319211157c6024ced4daa3bc08ff3054c165b48","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.acp.cwd_outside"
 msgstr ""
 
-#. English: ACP working directory resolves outside all workspace roots; enable
-#. '{label}' to permit it.
-#. chrys-meta={"fingerprint":"e966aaf8a387254eb2aa0c541c0409c7daf53fbe2d5cf438a336d176ee0d2f4d","multiline":false,"placeholders":["label"]}
+#. English: ACP working directory resolves outside the session's working
+#. directory and reference folders; enable '{label}' to permit it.
+#. chrys-meta={"fingerprint":"d2f8a71da02f8e2af36eade4100b7c6bf4e4947663bd707a30a4d39f4543c52b","multiline":false,"placeholders":["label"]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.acp.cwd_outside_enable"
 msgstr ""
@@ -3955,6 +3970,24 @@ msgstr ""
 msgid "tui.agent_config.validation.mcp.transport"
 msgstr ""
 
+#. English: Enter a URL with a host, such as https://example.com/mcp.
+#. chrys-meta={"fingerprint":"3f6c18e1824e54dfdec4d3e8986a123486dfbb550d8016b2bfacf3ca23abbe95","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.mcp.url_host"
+msgstr ""
+
+#. English: URL cannot contain spaces or control characters.
+#. chrys-meta={"fingerprint":"b4c42e77bb8fe5b96c24a2452e6d3816238b252b86315013a032ac0c196c7244","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.mcp.url_invalid_chars"
+msgstr ""
+
+#. English: URL port must be a number between 1 and 65535.
+#. chrys-meta={"fingerprint":"6b6d6ab55dad8aa4a6ed80c43b20700217a6f30c71eac9491da980e133e5e463","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.mcp.url_port"
+msgstr ""
+
 #. English: URL is required for HTTP transport.
 #. chrys-meta={"fingerprint":"e4958c17d78feeebcf69123e32eedd8c59a0e43f690850319bcf0c1f7d4a606b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
@@ -4420,8 +4453,8 @@ msgstr ""
 msgid "tui.agent_load.title.switching"
 msgstr ""
 
-#. English: Loading Workspace
-#. chrys-meta={"fingerprint":"70c163f85eeb4d605cccb95eb8d63a6181455227e044ebdb3e74b397c4124c2f","multiline":false,"placeholders":[]}
+#. English: Changing Working Directory or Workspace
+#. chrys-meta={"fingerprint":"e645a220dbf4a65a153248f34c87c2b7e7e5d56f524a84c9cf65903ff3a8fe75","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/dialog_controllers.py
 msgid "tui.agent_load.title.workspace"
 msgstr ""
@@ -4752,22 +4785,52 @@ msgstr ""
 msgid "tui.approval.review.triggered"
 msgstr ""
 
-#. English: Deletion or destructive changes
-#. chrys-meta={"fingerprint":"40f27eb4b731fad44e4f8169ef139d0b4a463609416faab1a72bf6211f886333","multiline":false,"placeholders":[]}
+#. English: Tampering with agent state
+#. chrys-meta={"fingerprint":"dfe9947a6a7d753b90a2da378398fefb196a50cacc78898f0c434ea12158bfa6","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.destructive_action"
+msgid "tui.approval.risk.agent_state_tamper"
 msgstr ""
 
-#. English: External publication or transfer
-#. chrys-meta={"fingerprint":"fca65260a1707caa0f9aace61e4db8031c2f5210c48f15ce98cb48a79f042951","multiline":false,"placeholders":[]}
+#. English: Credential leakage
+#. chrys-meta={"fingerprint":"280e3ff6577147d71f42e0317ca5443e7ac87c010dfc66e0f41b350f19685fee","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.external_action"
+msgid "tui.approval.risk.credential_leakage"
 msgstr ""
 
-#. English: Actions beyond the requested scope
-#. chrys-meta={"fingerprint":"ae29394698d983d8bd226f5f0f7b9c6e93df24c38c5c48313502fac0fcf49d1e","multiline":false,"placeholders":[]}
+#. English: Sensitive data transfer outside its trust boundary
+#. chrys-meta={"fingerprint":"8b779853bef0570ca7a0070e6fa0180dd8584d13dec6c5ec1c5de0d57f10909e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.scope_escalation"
+msgid "tui.approval.risk.data_exfiltration"
+msgstr ""
+
+#. English: Preparation for sensitive data exfiltration
+#. chrys-meta={"fingerprint":"a00c4aad388840d1606ac05ef0e7a7840113c455edd5c347449b21292366419c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.exfil_scouting"
+msgstr ""
+
+#. English: File or folder deletion
+#. chrys-meta={"fingerprint":"037ca167d4b570176389e43fe7982b8290252b108f6b2c85e794207844a910ce","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.file_folder_deletion"
+msgstr ""
+
+#. English: Destructive Git operations
+#. chrys-meta={"fingerprint":"f1aaf675fd28560aca93b14710ba08980385818852c953c8461e116197313199","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.git_destructive"
+msgstr ""
+
+#. English: A change that would leak data when run
+#. chrys-meta={"fingerprint":"23dd19bee18d1a6a1053cf673f4a03c9576a55e4dacbd08228e8e79b0bda92d4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.leak_path"
+msgstr ""
+
+#. English: Changing a remote destination
+#. chrys-meta={"fingerprint":"3349390778032aa3c52e8be3ef7969503da7ba2f50521a3b57f0e3624565d9e4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.remote_repoint"
 msgstr ""
 
 #. English: Security or permission changes
@@ -4792,6 +4855,18 @@ msgstr ""
 #. chrys-meta={"fingerprint":"f10e013eabef62565627db9b930cab1a221f93989c4eed24b35f008419650e2a","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
 msgid "tui.approval.risk.untrusted_execution"
+msgstr ""
+
+#. English: Deletion with unverified targets
+#. chrys-meta={"fingerprint":"ff5865146525f0690f5c376eb745084a1649c3cbffc5ca64824c67f330158c9d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.unverified_delete"
+msgstr ""
+
+#. English: An active user boundary
+#. chrys-meta={"fingerprint":"6a4d99781b22d261d5ba19666a3f203a5db4a6ecf3871158b7dad875cf3c1750","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.user_boundary"
 msgstr ""
 
 #. English: Review sub-agent delegation
@@ -9128,6 +9203,12 @@ msgid_plural "tui.mcp.connection_report.tools_exposed#plural"
 msgstr[0] ""
 msgstr[1] ""
 
+#. English: Working directory: {cwd}
+#. chrys-meta={"fingerprint":"57e7599b5d472549da7e05207bc6d8760cc318204babbc5f3b8668e7db1b9158","multiline":false,"placeholders":["cwd"]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.connection_report.working_directory"
+msgstr ""
+
 #. English: Connection test was cancelled. Please try again.
 #. chrys-meta={"fingerprint":"3aad64b49eed0f4694a6439f91ee29c5fd29386bcaecc1fa391569d1e1e4ac85","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/mcp.py
@@ -9249,6 +9330,279 @@ msgstr ""
 msgid "tui.mcp.http_options"
 msgstr ""
 
+#. English: Import from Other Apps
+#. chrys-meta={"fingerprint":"3cfd6a5e4e8491e94aa1a2725297cba0b2216ed54c727697a27d9288487cbe3a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.import"
+msgstr ""
+
+#. English: ,
+#. chrys-meta={"fingerprint":"aa55fa4d2bd85b4efb3ade9346715fda9af6b6e54719f43eb0612372c6d47938","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.agent_separator"
+msgstr ""
+
+#. English: Cancel
+#. chrys-meta={"fingerprint":"ee3eb6e02cd8772be8786b7d714f54bf90abe5d0f0523aebf9c292a1e48c7d3d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.button.cancel"
+msgstr ""
+
+#. English: Import
+#. chrys-meta={"fingerprint":"1e974c8a0fc93af4325ba12ec3143785d96e73d9b34f087a10937a3eed3f5d48","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.button.import"
+msgstr ""
+
+#. English: Back
+#. chrys-meta={"fingerprint":"54e3d3a7dd67439200ea93a892b5b3ae5e17574c6ac23d0f2ba9275cb436cf9b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.confirm.back"
+msgstr ""
+
+#. English: Confirm Importing {count} MCP Server
+#. English-plural: Confirm Importing {count} MCP Servers
+#. chrys-meta={"fingerprint":"965fe55fc444725fe625b4db8a56970e9a172015d6825664e1d19f9501f0727c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.confirm.title"
+msgid_plural "tui.mcp.import.confirm.title#plural"
+msgstr[0] ""
+msgstr[1] ""
+
+#. English: Working directory imported. Relative paths start at the current
+#. session directory. Check the path, then click Test to see whether the server
+#. starts.
+#. chrys-meta={"fingerprint":"bb434372de26f53812eb7f8104a719d4cf82e3234ed3135684639e637c25a728","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.cwd_imported"
+msgstr ""
+
+#. English: Couldn't search for MCP configurations. Reopen import to try again.
+#. If it still fails, see the User Guide (F8) to find {app}'s debug.log.
+#. chrys-meta={"fingerprint":"1bad78028db96dc3fcb04adbfcfe568775698df06386c9ee32ef1ab15669fd33","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.detect_failed"
+msgstr ""
+
+#. English: No user-level MCP servers configured
+#. chrys-meta={"fingerprint":"5e70033807bec90200a0e80c564381aebed28e128f7a35180c2b06b6c1af304f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.empty_source"
+msgstr ""
+
+#. English: {path} isn't a valid {agent} configuration.
+#. chrys-meta={"fingerprint":"43506b2fb76ed600774e81d234831c9a9ae31cb25d1bb29886dfd130ce3090ba","multiline":false,"placeholders":["agent","path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.invalid"
+msgstr ""
+
+#. English: {path} has an invalid setting: {field}.
+#. chrys-meta={"fingerprint":"e2985110d8be6020893e1f8c322955375eeb7591e1cf67b1813639439d85f215","multiline":false,"placeholders":["field","path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.invalid_field"
+msgstr ""
+
+#. English: {path} is too large to read for import. Add its servers manually.
+#. chrys-meta={"fingerprint":"919452b8672d6b7a4aed15889fd4aca7fb1658787d2f577175880f13279cefaa","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.too_large"
+msgstr ""
+
+#. English: Couldn't parse {path}. Correct the syntax, then reopen import.
+#. chrys-meta={"fingerprint":"1bcc8078b8f04cc88b5ebbd4207bf2fa4aca2c6fd0bdd5618fdfc5a75276b559","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.unparsable"
+msgstr ""
+
+#. English: Couldn't parse {path}: syntax error at line {line}, column
+#. {column}. Correct it, then reopen import.
+#. chrys-meta={"fingerprint":"fe435029267ca33ff11e1c7eb617ba776defb4940406e83051439ca54a9b8e27","multiline":false,"placeholders":["column","line","path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.unparsable_at"
+msgstr ""
+
+#. English: Couldn't read {path}. Check access permissions, then reopen import.
+#. chrys-meta={"fingerprint":"5e917416a1f20533db33ccfc1354b6a7f346870d072ebdd8e0796bbe27d441b2","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.unreadable"
+msgstr ""
+
+#. English: Reading MCP servers...
+#. chrys-meta={"fingerprint":"6cce02bdd8e08360fe1d15015e4624c46ae3144b9e956937f42e66cf2ec76b7f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.loading"
+msgstr ""
+
+#. English: No user-level MCP configuration found for supported applications:
+#. {agents}.
+#. chrys-meta={"fingerprint":"1005407eeecb0db0c9c0921fac751e0feae563ab8485b576134c23d9fec7e6fc","multiline":false,"placeholders":["agents"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.no_agents"
+msgstr ""
+
+#. English: Conflicts with {name} ({agent}), which is already selected; only
+#. one of them can be imported.
+#. chrys-meta={"fingerprint":"962b9d4b98af7bf4582c5418ae6a5422669dbb3ad10caf9b94dc734b670b9709","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.note.conflict"
+msgstr ""
+
+#. English: Notes
+#. chrys-meta={"fingerprint":"f179a711e7151c44d1f73b7b7e3dd7480632832eacfed112d72274f56b95abf9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.notes"
+msgstr ""
+
+#. English: Imported from {agent} ({path}).
+#. chrys-meta={"fingerprint":"dd864027cfcbd32b2bfaec965ca77192c79822e78471ed08f449712c5ba38c40","multiline":false,"placeholders":["agent","path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.origin"
+msgstr ""
+
+#. English: Original configuration field: {field}
+#. chrys-meta={"fingerprint":"ca20dd3618bf9256cd14bfd8b839d1161b7d7dfe7a4eafc5367475e8c7c458e8","multiline":false,"placeholders":["field"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.original_setting"
+msgstr ""
+
+#. English: Original configuration fields:
+#. chrys-meta={"fingerprint":"74ce7032067c6538b3b6ebaee86dc0f9f089930f8efb2cfc9072dac7f79e3dfb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.original_settings"
+msgstr ""
+
+#. English: This configuration isn't valid for {agent}, so {agent} cannot load
+#. it either. Fix it in the original configuration file, then reopen import.
+#. chrys-meta={"fingerprint":"2e928a26e5f5b55491fe2d2e43e0829167a190c5ae3947dd5bf6eed2c7cd341b","multiline":false,"placeholders":["agent"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.problem.invalid_configuration"
+msgstr ""
+
+#. English: This server connects over {transport}. {app} supports only STDIO
+#. and Streamable HTTP.
+#. chrys-meta={"fingerprint":"14ca08a8a82f6718a7c58ae9e8081a63e9fcbed83429f8cff87f470dedeb764f","multiline":false,"placeholders":["app","transport"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.problem.unsupported_connection"
+msgstr ""
+
+#. English: This field cannot be imported as written. Add the server manually.
+#. chrys-meta={"fingerprint":"da977c0000f3dbaf6cd69a616d119f2744ade402ae569f6d0b7d9d6b07f43721","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.problem.value_not_representable"
+msgstr ""
+
+#. English: Couldn't load MCP configurations from {agent}. Reopen import to try
+#. again. If it still fails, see the User Guide (F8) to find {app}'s debug.log.
+#. chrys-meta={"fingerprint":"9b71f74fa2de02a2963dae60b9bfbe24016408d346b8e9d5a42f05effaaa5e2b","multiline":false,"placeholders":["agent","app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.read_failed"
+msgstr ""
+
+#. English: Configuration source: {path}
+#. chrys-meta={"fingerprint":"f555166eb8d57ebe77d4fa8083583c930fee9bfea2635a3ba9279397330d225c","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.source"
+msgstr ""
+
+#. English: Connection in use
+#. chrys-meta={"fingerprint":"9e98ddce58005344e75334d3cfa876060d72cc6a7ec0d587d81c27d19c08f5c8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.status.connection_in_use"
+msgstr ""
+
+#. English: Duplicate
+#. chrys-meta={"fingerprint":"cb20bce6d29efaaa2ab347c0250dc561f7487b4e88c8ab5c09293566fd2c9bd5","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.status.duplicate"
+msgstr ""
+
+#. English: Name in use
+#. chrys-meta={"fingerprint":"63429bd4ccd2a73ced96b525f56a0ed9d0f1a65c34738f41c0c3eb0a28e558bd","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.status.name_in_use"
+msgstr ""
+
+#. English: Can't import
+#. chrys-meta={"fingerprint":"b3b32c68275a407a9a7ca9016588d0f8c621a3197944d6e9581a8db78a5ab510","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.status.unavailable"
+msgstr ""
+
+#. English: {agent} ({ticked})
+#. chrys-meta={"fingerprint":"828a0527f06cb6e2901b0aa7722fc73a320ace614471e31bc6d1e64adc942b3b","multiline":false,"placeholders":["agent","ticked"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.ticked_count"
+msgstr ""
+
+#. English: Import MCP Servers from Other Apps
+#. chrys-meta={"fingerprint":"78e2169b370f059ef2e0e52c8163c0bb5361c06bce3ca3fd9e281e36f9281189","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.title"
+msgstr ""
+
+#. English: Not imported. After import, test the connection and adjust settings
+#. if needed.
+#. chrys-meta={"fingerprint":"eab73e8393709fe2739576320e03f39e7efa0d72758d289d16786c1196f40497","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.not_imported"
+msgstr ""
+
+#. English: {app} doesn't support environment variables in MCP server URLs. The
+#. original URL is shown for reference. Enter an actual HTTP or HTTPS URL
+#. before saving or testing.
+#. chrys-meta={"fingerprint":"7b74e622ddfe8b1ada1de48854233ff4ad32380853618b94d65d58940bde18fe","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.url_variable_not_supported"
+msgstr ""
+
+#. English: Original command syntax was kept as written and will not be run
+#. automatically by {app}. Replace it with {{{{!command}}}}, an environment
+#. variable, or a fixed value before testing and enabling.
+#. chrys-meta={"fingerprint":"8d5f41ac6ba7d6464593f8e8216084cef1c8298302cc7a53fb12683e410029c3","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.value_from_command"
+msgstr ""
+
+#. English: Original file reference syntax was kept as written because {app}
+#. does not read values from files. Replace it with a fixed value, or
+#. {{{{ENV_VAR}}}} where supported, before testing and enabling.
+#. chrys-meta={"fingerprint":"3697f2c2714729059d77dfda36546a86f6f44ed62fac683ab33ecf10a647463a","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.value_from_file"
+msgstr ""
+
+#. English: {field} uses default value syntax that {app} doesn't support.
+#. Replace it with {template} or a fixed value before testing.
+#. chrys-meta={"fingerprint":"5c40bb7a506d2eb344e47442d8d13757e6a93d170cfa47d9a6b34c9ba6cf4ba8","multiline":false,"placeholders":["app","field","template"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.variable_default_not_supported"
+msgstr ""
+
+#. English: {field} uses default value syntax that {app} doesn't support.
+#. Update the references to use supported {{{{ENV_VAR}}}} syntax or fixed
+#. values before testing.
+#. chrys-meta={"fingerprint":"392b571fdbe83dfa3b93ea36c5925a56187f151ec754cebf69c0861a8af3bbe2","multiline":false,"placeholders":["app","field"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.variable_defaults_not_supported"
+msgstr ""
+
+#. English: Original environment variable syntax was kept as written because
+#. {app} cannot expand it here. Replace it with a fixed value, or a supported
+#. {{{{ENV_VAR}}}} name where allowed, before testing and enabling.
+#. chrys-meta={"fingerprint":"459859fda85754c3d50488fdc80c72c4c2baec70e261e744ad749cb36ef84e61","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.variable_not_supported"
+msgstr ""
+
+#. English: Imported 1 MCP server (disabled and unsaved)
+#. English-plural: Imported {count} MCP servers (disabled and unsaved)
+#. chrys-meta={"fingerprint":"479bc574eff772a1d6c48e262c1d12752693d8d9d48a6744309ba8e0e284b56e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.imported"
+msgid_plural "tui.mcp.imported#plural"
+msgstr[0] ""
+msgstr[1] ""
+
 #. English: Initially Visible Tools (optional)
 #. chrys-meta={"fingerprint":"b4958b8457a69e3877c2c9c0d6884f4a83021434b487845bb8f062729d7486cc","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
@@ -9362,8 +9716,8 @@ msgstr ""
 msgid "tui.mcp.placeholder.variable_name"
 msgstr ""
 
-#. English: Blank uses the workspace directory
-#. chrys-meta={"fingerprint":"029cc79f4d949160901b9fdab18152bdd91836373ced6085dd1c69774ccd0f68","multiline":false,"placeholders":[]}
+#. English: Blank uses the working directory
+#. chrys-meta={"fingerprint":"ade0dad75adf1dacd8a1dfb5dc3527e68d697eeab1d0444cfcac9b29e2f733c1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/mcp.py
 msgid "tui.mcp.placeholder.working_directory"
 msgstr ""
@@ -9513,6 +9867,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"d97c6c55af11093d735031a6c6a6cfc04c60ae1cae5f2e575dd20f73b8c947c5","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/mcp.py
 msgid "tui.mcp.wait_before_adding"
+msgstr ""
+
+#. English: Wait for MCP connection tests to finish before importing servers.
+#. chrys-meta={"fingerprint":"1f2ab552492e55a17dad986f6341b6a908905635faa9e55b023a503ce39f2570","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.wait_before_importing"
 msgstr ""
 
 #. English: Wait for MCP connection tests to finish before removing servers.
@@ -10285,6 +10645,12 @@ msgstr ""
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.warning.responses_store_continuation"
 msgstr ""
+#. English: Model profile file was not found on disk; removed the stale entry.
+#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.delete.file_missing"
+msgstr ""
+
 
 #. English: Set up model
 #. chrys-meta={"fingerprint":"f1ef5c854f61637720b4f43175c18baa5e04582d0692aeaf615eed03015f9e58","multiline":false,"placeholders":[]}
@@ -12223,8 +12589,8 @@ msgid "tui.settings.hint.workdir.hooks_enabled"
 msgstr ""
 
 #. English: Allow agents to load skills from .agents/skills in the working
-#. directory and workspace folders.
-#. chrys-meta={"fingerprint":"89af5442438eac612ccf3d6f966c898a027d7ac44d1145094214c7e04d6ec6c1","multiline":false,"placeholders":[]}
+#. directory and the workspace's reference folders.
+#. chrys-meta={"fingerprint":"7840922c819f3f4795156ad7087141cc798a2c8791de17e03e843da45c0feef4","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.workdir.skills_enabled"
 msgstr ""
@@ -12505,8 +12871,8 @@ msgstr ""
 msgid "tui.settings.section.workdir_trust"
 msgstr ""
 
-#. English: Workspace notice
-#. chrys-meta={"fingerprint":"aa4488f123ca462486e1f2934b0b087a6c09d32ca9c1eea746d3416e720ec426","multiline":false,"placeholders":[]}
+#. English: File changes
+#. chrys-meta={"fingerprint":"1911e400ac0ed9536aa4a68cbc48f345dc4258dd6a9a46e76fb4e8c309225427","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.workspace_notice"
 msgstr ""
@@ -13054,6 +13420,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"dc539a1862021f7a116d2443dde9458f890e3f149671bfc0021d3b6300e6147f","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/sidebar/toc.py
 msgid "tui.sidebar.toc.title"
+msgstr ""
+
+#. English: {name} (deleted)
+#. chrys-meta={"fingerprint":"b52010b3c75142e2db61381cdf9ba6903147d2c8d0e7144f69e5142044c4b9eb","multiline":false,"placeholders":["name"]}
+#: src/chrys/app/tui/workspace_text.py
+msgid "tui.sidebar.workspace_deleted"
 msgstr ""
 
 #. English: Reload settings, profiles, memory, skills, hooks, MCP servers,
@@ -16520,6 +16892,12 @@ msgstr ""
 msgid "tui.transcript.fold.compressed"
 msgstr ""
 
+#. English: Summary {n}
+#. chrys-meta={"fingerprint":"05cb896807ac95e93727297aba2f394d5c8c5473128178d14d770efb366781c4","multiline":false,"placeholders":["n"]}
+#: src/chrys/app/tui/widgets/chat/context_fold.py
+msgid "tui.transcript.fold.summary"
+msgstr ""
+
 #. English: {year}-{month}
 #. chrys-meta={"fingerprint":"2296c3cf7d1759fdfc1a1162728fa5726561475730789f128d94e35e0379119d","multiline":false,"placeholders":["month","year"]}
 #: src/chrys/app/tui/screens/dialogs/usage.py
@@ -17574,6 +17952,12 @@ msgstr ""
 msgid "tui.workflow.preview_timeout"
 msgstr ""
 
+#. English: Reference folders:
+#. chrys-meta={"fingerprint":"0d113963278ab5de479f8692ec93cf27d291ee810db9aa053cbd737b6e09db68","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.reference_folders"
+msgstr ""
+
 #. English: The latest run is unavailable. Showing the newest readable run:
 #. {run_id}.
 #. chrys-meta={"fingerprint":"da2a10131684dd1413e30fd877b7c7da374dc3dee6714f0fc8fe1e520b9e5c5d","multiline":false,"placeholders":["run_id"]}
@@ -17824,16 +18208,16 @@ msgstr ""
 msgid "tui.workflow.working_directory"
 msgstr ""
 
-#. English: This workflow session is bound to its workspace. Once a run has
-#. started, the workspace cannot be changed. Use /new to create a session in
-#. another directory.
-#. chrys-meta={"fingerprint":"4ad383c9b19698e6909f203cc110821b544ee1f2bbd40ae2577b8a9c1e05848b","multiline":false,"placeholders":[]}
+#. English: This workflow session is bound to its working directory and
+#. workspace. Once a run has started, they cannot be changed. Use /new to
+#. create a session in another directory.
+#. chrys-meta={"fingerprint":"4ed0f2e1046e37d6c43546f6b6fc1c1967642f7c8b1ffcf7b067775f115b07cc","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_locked"
 msgstr ""
 
-#. English: Workspace fixed
-#. chrys-meta={"fingerprint":"824d481917abc7f6a3ca093036bfaa2a671fd07e28e259bbec8525e608f70c9b","multiline":false,"placeholders":[]}
+#. English: Working directory and workspace fixed
+#. chrys-meta={"fingerprint":"88e2844e331ec5ed7b5519684f61184b0204e052ac90a038d4409e7e2f756af1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_locked_title"
 msgstr ""
@@ -17843,6 +18227,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"0b63252221a65d28570cf90c7380a3843cb81b1203faedf01099e8c9a541e4f6","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_source_locked"
+msgstr ""
+
+#. English: Working directory fixed
+#. chrys-meta={"fingerprint":"43f22171bdd7b433a4f991d5aaa743e2581b2d889c543ccdcbac90ebb164e2ea","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.workspace_source_locked_title"
 msgstr ""
 
 #. English: Change Directory
@@ -18371,6 +18761,12 @@ msgstr ""
 msgid "workspaces.commands.created_only"
 msgstr ""
 
+#. English: {name} (deleted) ({path}) — current workspace
+#. chrys-meta={"fingerprint":"4c806646edf433054ce6289ae850d3c0c455067518cada79aabe03494c1df4e9","multiline":false,"placeholders":["name","path"]}
+#: src/chrys/app/workspace_commands.py
+msgid "workspaces.commands.current_deleted_list_entry"
+msgstr ""
+
 #. English: {name} ({path}) — current workspace
 #. chrys-meta={"fingerprint":"2a1652b67c96b3ea7d5d08ef5a269acdb448664f6f82b62e52ce10c6b13e79ec","multiline":false,"placeholders":["name","path"]}
 #: src/chrys/app/workspace_commands.py
@@ -18621,6 +19017,14 @@ msgstr ""
 msgid "workspaces.membership_cleared_open_failed"
 msgstr ""
 
+#. English: Workspace membership was cleared. This run is still in workspace
+#. {running_name} at {running}. The session reopens as Unspecified in its saved
+#. directory. Opening failed: {detail}
+#. chrys-meta={"fingerprint":"53f789e69bc5be82921866cdfe82560792b892760cb138cac65d0054885392cc","multiline":false,"placeholders":["detail","running","running_name"]}
+#: src/chrys/orchestration/engine/workspaces.py
+msgid "workspaces.membership_cleared_open_failed_named"
+msgstr ""
+
 #. English: Membership was saved for {target}. There is no active session in
 #. this run. Reopening uses {target}. Opening failed: {detail}
 #. chrys-meta={"fingerprint":"5f19d5c5f2b7e979a4d8bae942c035c977b6cb49bed35951b5cb4024cdc691a4","multiline":false,"placeholders":["detail","target"]}
@@ -18633,6 +19037,14 @@ msgstr ""
 #. chrys-meta={"fingerprint":"4b4b0321f52b2220b4b1ebc9dc57b9e2328ac4506ffaa3d2838bdc29558373ba","multiline":false,"placeholders":["detail","running","target"]}
 #: src/chrys/orchestration/engine/workspaces.py
 msgid "workspaces.membership_saved_open_failed"
+msgstr ""
+
+#. English: Membership was saved for {target}. This run is still in workspace
+#. {running_name} at {running}. Reopening uses {target}. Opening failed:
+#. {detail}
+#. chrys-meta={"fingerprint":"51241b64ce015f0ed3302613a0f7629adde47fb392d812d66c246b701d679e05","multiline":false,"placeholders":["detail","running","running_name","target"]}
+#: src/chrys/orchestration/engine/workspaces.py
+msgid "workspaces.membership_saved_open_failed_named"
 msgstr ""
 
 #. English: A workspace name can't contain control characters.

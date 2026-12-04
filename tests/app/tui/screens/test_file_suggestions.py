@@ -21,7 +21,9 @@ from chrys.app.tui.screens.main import suggestions as suggestions_module
 from chrys.app.tui.screens.main.suggestions import SuggestionHandler
 from chrys.app.tui.widgets.chrome.file_index import WorkdirPathIndex, WorkspacePathIndex
 from chrys.app.tui.widgets.chrome.file_scanner import WorkdirPathScanResult, WorkdirPathSuggestion
+from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionItem, SuggestionList
+from chrys.foundation.text.mentions import iter_mention_tokens
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import (
     DeferredWorker,
@@ -177,6 +179,7 @@ async def test_file_trigger_opens_loading_popup_before_cold_scan_is_ready(
     screen = make_suggestion_screen()
     screen._set_workspace_cwd("/repo")
     handler = make_suggestion_handler(screen)
+    screen.input_bar.value = "@"
     gate = _hold_cold_scan(monkeypatch, paths=["ready.py"])
 
     handler.on_file_triggered()
@@ -242,18 +245,33 @@ def test_file_suggestions_show_no_file_rows_for_empty_scan(monkeypatch) -> None:
     assert _file_rows(handler) == []
 
 
-def test_file_suggestion_enter_without_selection_does_not_submit_text() -> None:
-    screen = make_suggestion_screen()
-    screen.input_bar.value = "@missing"
-    screen.suggestion_list.is_visible = True
-    handler = make_suggestion_handler(screen)
-    handler._suggestion_mode = "files"
+@pytest.mark.parametrize("continue_turn", [False, True], ids=["send", "continue"])
+async def test_enter_on_an_empty_file_list_submits_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, continue_turn: bool
+) -> None:
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test() as pilot:
+        main = await _ready_main_screen(app, pilot)
+        bar = main.query_one(InputBar)
+        popup = main.query_one(SuggestionList)
+        handler = main._suggestions
+        _install_file_rows(handler, handler._current_file_root(), _rows("other.py"))
+        bar.retry_mode = continue_turn
+        posted = []
+        post_message = bar.post_message
 
-    assert handler.on_suggestion_select(execute=True) is True
+        def capture(message):
+            if isinstance(message, (InputBar.RetryRequested, InputBar.UserSubmitted)):
+                posted.append((type(message), message.text))
+                return True
+            return post_message(message)
 
-    assert screen.input_bar.value == "@missing"
-    assert screen.submitted == []
-    assert screen.suggestion_list.is_visible is True
+        monkeypatch.setattr(bar, "post_message", capture)
+        await pilot.press(*"@missing")
+        await wait_for(lambda: popup.is_visible and popup._values == [None], pilot=pilot, description="no matches")
+        await pilot.press("enter")
+        assert not popup.is_visible
+        assert posted == [(InputBar.RetryRequested if continue_turn else InputBar.UserSubmitted, "@missing")]
 
 
 def test_file_suggestions_discard_scan_when_cwd_changes_mid_scan(monkeypatch) -> None:
@@ -724,6 +742,7 @@ def test_selecting_file_status_suggestion_is_ignored() -> None:
 def _screen_at(root: str) -> SuggestionScreen:
     screen = make_suggestion_screen()
     screen._set_workspace_cwd(root)
+    screen.input_bar.value = "@"
     return screen
 
 
@@ -1078,6 +1097,81 @@ async def _ready_main_screen(app: ChrysApp, pilot: Pilot[None]) -> MainScreen:
     main = app._main_screen
     assert main is not None
     return main
+
+
+@pytest.mark.parametrize(
+    ("prefix", "query", "filename", "inserted"),
+    [
+        ("看", "@logo@2x", ' logo@2x "v".png', r'@" logo@2x \"v\".png"'),
+        ("看", "\uff20logo@2x", ' logo@2x "v".png', r'@" logo@2x \"v\".png"'),
+        ("请\uff20小李看看", "@截图", "截图.png。", '@"截图.png。"'),
+    ],
+)
+async def test_file_pick_preserves_the_whole_name_in_the_draft_and_on_send(
+    tmp_path: Path, prefix: str, query: str, filename: str, inserted: str
+) -> None:
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test(size=(120, 40)) as pilot:
+        main = await _ready_main_screen(app, pilot)
+        handler = main._suggestions
+        _install_file_rows(handler, handler._current_file_root(), _rows(filename, "other@2x.png"))
+        popup = main.query_one(SuggestionList)
+        editor = main.query_one("#chat-input", TextArea)
+        editor.post_message(events.Paste(prefix))
+        for char in query:
+            editor.post_message(events.Key(char, char))
+        await wait_for(lambda: popup._values == [filename], pilot=pilot, description="full filename query matched")
+        await pilot.press("enter")
+        assert not popup.is_visible
+        assert editor.text == prefix + inserted + " "
+        assert [token.value for token in iter_mention_tokens(editor.text)] == [filename]
+
+
+def _type(editor: TextArea, text: str) -> None:
+    """Key by key, as a person types: each mark opens or filters the list as it arrives."""
+    for char in text:
+        editor.post_message(events.Key("space" if char == " " else char, char))
+
+
+@pytest.mark.parametrize(
+    ("typed", "edit", "expected"),
+    [
+        # A second reference takes over from the first, typed in one go.
+        ("@readme.md @pho", None, "@readme.md @photo.png "),
+        # Editing the prose before the reference keeps what the list matched.
+        ("See @pho", "x", "xSee @photo.png "),
+    ],
+    ids=["second-reference", "prose-edit"],
+)
+async def test_the_list_completes_the_reference_at_the_end_of_the_draft(
+    tmp_path: Path, typed: str, edit: str | None, expected: str
+) -> None:
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test(size=(120, 40)) as pilot:
+        main = await _ready_main_screen(app, pilot)
+        handler = main._suggestions
+        _install_file_rows(handler, handler._current_file_root(), _rows("photo.png", "readme.md"))
+        editor = main.query_one("#chat-input", TextArea)
+        popup = main.query_one(SuggestionList)
+        _type(editor, typed)
+        await wait_for(lambda: popup._values == ["photo.png"], pilot=pilot, description="last reference matched")
+        if edit is not None:
+            revision = handler._file_query_revision
+            await pilot.press("home", *edit, "end")
+            await wait_for(
+                lambda: (
+                    handler._file_query_revision > revision
+                    and handler._file_query_pending is None
+                    and handler._file_query_worker is not None
+                    and handler._file_query_worker.is_finished
+                ),
+                pilot=pilot,
+                description="query after the edit answered",
+            )
+            assert popup._values == ["photo.png"]
+        await pilot.press("enter")
+        assert editor.text == expected
+        assert [token.value for token in iter_mention_tokens(editor.text)][-1] == "photo.png"
 
 
 @pytest.mark.parametrize("query", ["", "py"], ids=["head", "query"])

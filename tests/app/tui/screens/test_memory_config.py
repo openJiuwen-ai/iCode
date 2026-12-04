@@ -347,7 +347,7 @@ async def test_memory_file_validate_rejects_absolute_path_when_relative_checked(
 
         errors = panel.validate()
 
-    assert "Memory File 1: '/abs/notes.md' is absolute; turn off Workspace relative." in errors
+    assert "Memory File 1: '/abs/notes.md' is absolute; turn off Relative path." in errors
 
 
 @pytest.mark.asyncio
@@ -361,7 +361,7 @@ async def test_memory_file_validate_rejects_relative_path_when_unchecked() -> No
 
         errors = panel.validate()
 
-    assert "Memory File 1: 'notes.md' is relative; enable Workspace relative." in errors
+    assert "Memory File 1: 'notes.md' is relative; enable Relative path." in errors
 
 
 @pytest.mark.asyncio
@@ -376,7 +376,7 @@ async def test_memory_folder_validate_rejects_absolute_path_when_relative_checke
 
         errors = panel.validate()
 
-    assert "Memory Folder 1: '/abs/notes' is absolute; turn off Workspace relative." in errors
+    assert "Memory Folder 1: '/abs/notes' is absolute; turn off Relative path." in errors
 
 
 @pytest.mark.asyncio
@@ -391,7 +391,7 @@ async def test_memory_folder_validate_rejects_relative_path_when_unchecked() -> 
 
         errors = panel.validate()
 
-    assert "Memory Folder 1: 'notes' is relative; enable Workspace relative." in errors
+    assert "Memory Folder 1: 'notes' is relative; enable Relative path." in errors
 
 
 @pytest.mark.asyncio
@@ -436,7 +436,7 @@ async def test_memory_file_preview_handles_resolve_errors(monkeypatch: pytest.Mo
         preview = cards[0].query_one("#mem-file-preview-0", Label)
         expected_path = str(Path("/repo") / "notes.md")
         assert f"Current: {expected_path}" in str(preview.content)
-        assert "Missing in current workspace" in str(preview.content)
+        assert "Missing in current working directory" in str(preview.content)
 
 
 @pytest.mark.asyncio
@@ -448,7 +448,7 @@ async def test_memory_file_foreign_absolute_preview_reports_missing(lexical_prev
         preview = cards[0].query_one("#mem-file-preview-0", Label)
 
         assert "File does not exist" in str(preview.content)
-        assert "Missing in current workspace" not in str(preview.content)
+        assert "Missing in current working directory" not in str(preview.content)
 
 
 @pytest.mark.asyncio

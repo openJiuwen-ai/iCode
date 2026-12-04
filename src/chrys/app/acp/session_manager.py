@@ -26,6 +26,7 @@ from chrys.app.features.session_title.updater import SessionTitleUpdater
 from chrys.app.workspace_commands import (
     ACP_ALREADY_IN_WORKSPACE,
     ACP_CREATED_AND_MOVED,
+    ACP_CURRENT_DELETED_LIST_ENTRY,
     ACP_CURRENT_LIST_ENTRY,
     ACP_CURRENT_UNSPECIFIED,
     ACP_LIST_ENTRY,
@@ -123,7 +124,11 @@ from chrys.service.state.store import (
 )
 from chrys.service.tools.names import chrys_reserved_tool_names
 from chrys.service.trajectory.state import TurnRecord
-from chrys.service.workspaces.paths import NAMED_PRIMARY_MISSING, MissingWorkspacePrimary, resolve_workspace_directory
+from chrys.service.workspaces.paths import (
+    NAMED_PRIMARY_MISSING,
+    MissingWorkspacePrimary,
+    resolve_workspace_directory,
+)
 from chrys.service.workspaces.registry import (
     UNSPECIFIED,
     RegistrySnapshot,
@@ -882,7 +887,11 @@ class AcpSessionManager:
                 )
                 workspace = (
                     await run_abandonable(
-                        "icode-acp-workspace", _workspace_from_dirs, resolved_cwd, additional_directories
+                        "icode-acp-workspace",
+                        _workspace_from_dirs,
+                        resolved_cwd,
+                        additional_directories,
+                        keep_missing=True,
                     )
                     if additional_directories is not None
                     else None
@@ -981,7 +990,7 @@ class AcpSessionManager:
 
         ``additional_directories`` is an exact, ordered additional-root filter for
         Unspecified sessions: when supplied with at least one root, such a session
-        matches only if its saved extra roots equal the request exactly. Workspace
+        matches only if its current (or, when closed, saved) extra roots equal the request. Workspace
         sessions skip this filter because their roots come from the workspace
         definition. When omitted or empty, all sessions for ``cwd`` are returned
         (their roots are reported back via ``additionalDirectories``).
@@ -990,9 +999,9 @@ class AcpSessionManager:
             return [], None
         sessions = cast(list[ChatSessionMeta], await self._state_store.list_sessions(kind="chat"))
         active = {
-            meta.session_id: _installed_workspace(host)
+            meta.session_id: (session.cwd, session.host.engine.workspace)
             for meta in sessions
-            if (host := self._sessions.get(meta.session_id)) is not None
+            if (session := self._sessions.get(meta.session_id)) is not None
         }
         return await run_abandonable(
             "icode-acp-workspace",
@@ -1007,7 +1016,7 @@ class AcpSessionManager:
     def _list_sessions_for_workspace(
         self,
         sessions: list[ChatSessionMeta],
-        active: dict[str, Workspace | None],
+        active: dict[str, tuple[str, Workspace | None]],
         cwd: str | None,
         cursor: str | None,
         additional_directories: list[str] | None,
@@ -1015,10 +1024,13 @@ class AcpSessionManager:
         requested_cwd = self._resolve_requested_cwd(cwd)
         snapshot = store_workspace_snapshot(self._state_store)
         matches = []
+        registered_roots: dict[str, list[str]] = {}
         for meta in sessions:
             registered = snapshot.session_workspace(meta.session_id)
-            workspace = active.get(meta.session_id, registered)
-            catalog_cwd = _catalog_cwd(meta.primary_cwd, workspace)
+            active_location = active.get(meta.session_id)
+            location_cwd, scope = active_location if active_location is not None else (meta.primary_cwd, registered)
+            workspace = scope if scope is not None and scope.id else None
+            catalog_cwd = _catalog_cwd(location_cwd, workspace)
             if workspace is not None:
                 if (resolved_cwd := resolve_workspace_directory(catalog_cwd)) is None:
                     continue
@@ -1031,7 +1043,14 @@ class AcpSessionManager:
                 ):
                     catalog_cwd = registered_cwd
             if _workspace_cwd_matches(catalog_cwd, requested_cwd, has_workspace=workspace is not None):
-                roots = _workspace_extra_dirs(workspace) if workspace is not None else _session_extra_dirs(meta)
+                if active_location is None and workspace is not None:
+                    if workspace.id not in registered_roots:
+                        registered_roots[workspace.id] = _reference_roots(workspace, _reference_paths(workspace))
+                    roots = registered_roots[workspace.id]
+                elif scope is not None:
+                    roots = _reference_paths(scope)
+                else:
+                    roots = [] if active_location is not None else _session_extra_dirs(meta)
                 matches.append((meta, catalog_cwd, workspace is not None, roots))
         if additional_directories and (not matches or any(not has_workspace for _, _, has_workspace, _ in matches)):
             resolved_additional = [_resolve_dir(path) for path in additional_directories]
@@ -1631,7 +1650,8 @@ class AcpSessionManager:
                 return WorkspaceCommandReply((snapshot.error.display_message,), error=True), None
             workspaces = tuple(item for item in snapshot.workspaces if not is_unspecified_workspace_name(item.name))
             session.shown_workspaces.update((item.name.casefold(), item) for item in workspaces)
-            return list_workspaces(workspaces, current), None
+            deleted = current is not None and snapshot.workspace(current.id) is None
+            return list_workspaces(workspaces, current, current_deleted=deleted), None
         else:
             cwd, session_id = session.cwd, session.session_id
             has_messages = command.action == "switch" and bool(session.host.engine.history_messages)
@@ -1761,7 +1781,7 @@ class AcpSessionManager:
             session = self._sessions.get(canonical_id)
             active_cwd = session.cwd if session is not None else None
             installed = _installed_workspace(session) if session is not None else None
-            if session is not None and installed is not None:
+            if session is not None:
                 await self._validate_active_cwd(session, resolved_cwd)
             else:
                 await run_abandonable(
@@ -1769,7 +1789,6 @@ class AcpSessionManager:
                     self._validate_saved_cwd,
                     meta,
                     resolved_cwd,
-                    snapshot=RegistrySnapshot() if session is not None else None,
                 )
             if self._sessions.get(canonical_id) is not session or (
                 session is not None and (session.cwd != active_cwd or _installed_workspace(session) != installed)
@@ -2093,7 +2112,8 @@ async def _shutdown_after_failed_start(
             await title_updater.shutdown()
 
 
-def _resolve_dir(path: str) -> str:
+def _resolve_dir(path: str, *, allow_missing: bool = False) -> str:
+    """*allow_missing* returns an absent absolute path as given, for its caller to skip."""
     # A folder name may begin or end with spaces; only a blank path means none.
     raw = path or ""
     if not raw.strip():
@@ -2108,7 +2128,12 @@ def _resolve_dir(path: str) -> str:
         raise AcpSessionError(msg)
     try:
         resolved = expanded.resolve(strict=True)
-    except FileNotFoundError, NotADirectoryError:
+    except FileNotFoundError:
+        if allow_missing:
+            return os.fspath(expanded)
+        msg = f"cwd does not exist: {surrogate_safe_text(raw)}"
+        raise AcpSessionError(msg) from None
+    except NotADirectoryError:
         msg = f"cwd does not exist: {surrogate_safe_text(raw)}"
         raise AcpSessionError(msg) from None
     except OSError:
@@ -2139,10 +2164,14 @@ def _workspace_cwd_matches(left: str, right: str, *, has_workspace: bool) -> boo
     return _same_dir(left, right)
 
 
-def _workspace_from_dirs(primary_cwd: str, additional_directories: list[str] | None) -> Workspace:
+def _workspace_from_dirs(
+    primary_cwd: str, additional_directories: list[str] | None, *, keep_missing: bool = False
+) -> Workspace:
+    """*keep_missing* passes absent folders on, so opening skips them with its usual warning."""
     dirs = [WorkingDir(path=primary_cwd, is_primary=True)]
     for path in additional_directories or []:
-        resolved = _resolve_dir(path)
+        resolved = _resolve_dir(path, allow_missing=keep_missing)
+        # An absent folder is never the primary, so it is always passed on.
         if not _same_dir(resolved, primary_cwd):
             dirs.append(WorkingDir(path=resolved))
     return Workspace(primary_cwd=primary_cwd, working_dirs=dirs)
@@ -2249,13 +2278,17 @@ def _extra_dirs_match(requested: list[str], roots: list[str]) -> bool:
     )
 
 
-def list_workspaces(workspaces: tuple[Workspace, ...], current: Workspace | None) -> WorkspaceCommandReply:
+def list_workspaces(
+    workspaces: tuple[Workspace, ...], current: Workspace | None, *, current_deleted: bool
+) -> WorkspaceCommandReply:
     rows = [
         (ACP_CURRENT_LIST_ENTRY if current is not None and current.id == item.id else ACP_LIST_ENTRY).bind(
             name=item.name, path=DisplayPath(item.primary_cwd)
         )
         for item in workspaces
     ]
+    if current is not None and current_deleted:
+        rows.insert(0, ACP_CURRENT_DELETED_LIST_ENTRY.bind(name=current.name, path=DisplayPath(current.primary_cwd)))
     rows.append((ACP_CURRENT_UNSPECIFIED if current is None else UNSPECIFIED).bind())
     return WorkspaceCommandReply((*rows, ACP_LIST_FOOTER.bind()), list_count=len(rows))
 
@@ -2378,9 +2411,8 @@ def _installed_workspace(session: ManagedSession) -> Workspace | None:
     return workspace if workspace is not None and workspace.id else None
 
 
-def _workspace_extra_dirs(workspace: Workspace) -> list[str]:
-    """Return the reference roots a load with them would install: available, physical, not the primary."""
-    return _reference_roots(workspace, [d.path for d in workspace.working_dirs if not d.is_primary])
+def _reference_paths(workspace: Workspace) -> list[str]:
+    return [row.path for row in workspace.working_dirs if not row.is_primary]
 
 
 def _reference_roots(workspace: Workspace, paths: list[str]) -> list[str]:
@@ -2393,10 +2425,16 @@ def _reference_roots(workspace: Workspace, paths: list[str]) -> list[str]:
 
 
 def _workspace_extra_dirs_match(requested: list[str], workspace: Workspace) -> bool:
-    # Both sides go through the same rule, so whatever list reports loads again unchanged.
+    installed = _reference_paths(workspace)
+    if requested == installed:
+        return True
+    # Accept equivalent spellings of installed paths, including an explicitly supplied primary.
     if not all(os.path.isabs(path) and resolve_workspace_directory(path) is not None for path in requested):
         return False
-    wanted, saved = _reference_roots(workspace, requested), _workspace_extra_dirs(workspace)
+    wanted, saved = (
+        _reference_roots(workspace, requested),
+        [root for root in installed if not same_directory(root, workspace.primary_cwd)],
+    )
     return len(wanted) == len(saved) and all(
         same_directory(path, root) for path, root in zip(wanted, saved, strict=True)
     )

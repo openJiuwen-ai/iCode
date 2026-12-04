@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
 
 _BROWSE = msg("tui.agent_config.path_entry.browse", fallback="Browse")
-WORKSPACE_RELATIVE = msg("tui.agent_config.path_entry.workspace_relative", fallback="Workspace relative")
+WORKSPACE_RELATIVE = msg("tui.agent_config.path_entry.workspace_relative", fallback="Relative path")
 
 
 class PathEntryCard(ConfigCard):

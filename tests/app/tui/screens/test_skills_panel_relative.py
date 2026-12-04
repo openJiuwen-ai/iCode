@@ -126,7 +126,7 @@ async def test_validate_rejects_absolute_path_when_relative_checked() -> None:
 
         errors = panel.validate()
 
-    assert "Skill Directory 1: '/abs/skills' is absolute; turn off Workspace relative." in errors
+    assert "Skill Directory 1: '/abs/skills' is absolute; turn off Relative path." in errors
 
 
 @pytest.mark.parametrize("path", ["/definitely/missing", r"C:\definitely\missing"])
@@ -149,7 +149,7 @@ async def test_missing_absolute_preview_says_path_does_not_exist(
         preview = cards[0].query_one("#sk-preview-0", Label)
 
         assert "Path does not exist" in str(preview.content)
-        assert "Missing in current workspace" not in str(preview.content)
+        assert "Missing in current working directory" not in str(preview.content)
 
 
 @pytest.mark.parametrize("name", ["a\x1b[31mred", "bad\udcff"], ids=["escape-sequence", "undecodable-byte"])
@@ -188,7 +188,7 @@ async def test_skill_dir_preview_handles_resolve_errors(monkeypatch: pytest.Monk
         preview = cards[0].query_one("#sk-preview-0", Label)
         expected_path = str(Path("/repo") / "skills")
         assert f"Current: {expected_path}" in str(preview.content)
-        assert "Missing in current workspace" in str(preview.content)
+        assert "Missing in current working directory" in str(preview.content)
 
 
 @pytest.mark.asyncio
@@ -213,7 +213,7 @@ async def test_validate_rejects_relative_path_when_unchecked() -> None:
 
         errors = panel.validate()
 
-    assert "Skill Directory 1: 'skills' is relative; enable Workspace relative." in errors
+    assert "Skill Directory 1: 'skills' is relative; enable Relative path." in errors
 
 
 @pytest.mark.parametrize(

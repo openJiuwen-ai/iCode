@@ -1659,8 +1659,8 @@ class MainScreenViewAdapter:
     def expand_prompt_in_input(self, draft: ChatDraft) -> None:
         self._screen.query_one(InputBar).expand_prompt(draft)
 
-    def submit_input(self) -> None:
-        self._screen.query_one(InputBar).submit_input()
+    def submit_from_input(self) -> None:
+        self._screen.query_one(InputBar).submit_from_input()
 
     # -------------------------------------------------------------- #
     # Shell mode, focus, and paste

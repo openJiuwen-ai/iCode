@@ -567,7 +567,7 @@ class WorkflowCoordinator:
             bus=self._bus,
             persistence=self._persistence,
             session_id=event.session_id or "",
-            workspace=event.target.workspace.materialize(),
+            workspace=event.target.workspace,
         )
         active.owner = owner
         active.session_id = owner.session.session_id or ""

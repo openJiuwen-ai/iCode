@@ -111,6 +111,7 @@ def test_tools_includes_list_workspace_dirs(tmp_path: Path) -> None:
     shell = ShellTools(_runtime_with_dirs(tmp_path))
     names = [t.name for t in shell.tools()]
     assert "list_workspace_dirs" in names
+    assert shell.list_workspace_dirs.parameters()["properties"] == {}
 
 
 def test_tools_excludes_list_workspace_dirs_when_empty(runtime: SessionEnvironment) -> None:
@@ -121,12 +122,12 @@ def test_tools_excludes_list_workspace_dirs_when_empty(runtime: SessionEnvironme
     assert "list_workspace_dirs" not in names
 
 
-def test_list_workspace_dirs_no_workspace(runtime: SessionEnvironment) -> None:
+async def test_list_workspace_dirs_no_workspace(runtime: SessionEnvironment) -> None:
     """Empty workspace → falls back to ``Current directory`` line."""
     cwd = runtime.cwd + os.sep + _UNUSUAL_PATH_COMPONENT
     rt = replace(runtime, cwd=cwd)
 
-    (line,) = ShellTools(rt).list_workspace_dirs().splitlines()
+    (line,) = (await ShellTools(rt).list_workspace_dirs()).splitlines()
 
     assert line.startswith("No workspace active. Current directory: ")
     assert json.loads(line.removeprefix("No workspace active. Current directory: ")) == cwd
@@ -134,10 +135,10 @@ def test_list_workspace_dirs_no_workspace(runtime: SessionEnvironment) -> None:
     line.encode("utf-8")
 
 
-def test_list_workspace_dirs_lists_entries(tmp_path: Path) -> None:
+async def test_list_workspace_dirs_lists_entries(tmp_path: Path) -> None:
     """Lists each dir with label, primary marker, and exists status."""
     rt = _runtime_with_dirs(tmp_path)
-    out = ShellTools(rt).list_workspace_dirs()
+    out = await ShellTools(rt).list_workspace_dirs()
 
     assert "Workspace directories" in out
     assert "[main]" in out
@@ -147,18 +148,26 @@ def test_list_workspace_dirs_lists_entries(tmp_path: Path) -> None:
     assert " ok" in out
 
 
-def test_list_workspace_dirs_missing_dir(tmp_path: Path) -> None:
+async def test_installed_reference_goes_offline(tmp_path):
+    rt = _runtime_with_dirs(tmp_path)
+    (tmp_path / "secondary").rmdir()
+    output = await ShellTools(rt).list_workspace_dirs()
+    assert "[extra] MISSING" in output and "[main] (primary) ok" in output
+    assert "skipped" not in output
+
+
+async def test_list_workspace_dirs_missing_dir(tmp_path: Path) -> None:
     """Non-existent dir is marked MISSING."""
     ws = Workspace(
         primary_cwd=str(tmp_path),
         working_dirs=[WorkingDir(path=str(tmp_path / "gone"), label="", is_primary=True)],
     )
     rt = SessionEnvironment.capture(workspace=ws)
-    out = ShellTools(rt).list_workspace_dirs()
+    out = await ShellTools(rt).list_workspace_dirs()
     assert "MISSING" in out
 
 
-def test_list_workspace_dirs_quotes_paths_on_single_lines(runtime: SessionEnvironment) -> None:
+async def test_list_workspace_dirs_quotes_paths_on_single_lines(runtime: SessionEnvironment) -> None:
     cwd = runtime.cwd + os.sep + _UNUSUAL_PATH_COMPONENT
     available = WorkingDir(runtime.cwd, label="main\nlabel\x85here", is_primary=True)
     missing = cwd + os.sep + "缺失"
@@ -169,14 +178,21 @@ def test_list_workspace_dirs_quotes_paths_on_single_lines(runtime: SessionEnviro
         missing_working_dirs=(missing,),
     )
 
-    lines = ShellTools(rt).list_workspace_dirs().splitlines()
+    lines = (await ShellTools(rt).list_workspace_dirs()).splitlines()
 
     assert len(lines) == 3
     assert "项目" in lines[0]
     assert json.loads(lines[0].removeprefix("Workspace directories (cwd: ").removesuffix("):")) == cwd
     assert lines[1].endswith(" [main label here] (primary) ok")
     assert json.loads(lines[1].removeprefix("  ").removesuffix(" [main label here] (primary) ok")) == available.path
-    assert json.loads(lines[2].removeprefix("  ").removesuffix(" MISSING")) == missing
+    assert (
+        json.loads(
+            lines[2]
+            .removeprefix("  ")
+            .removesuffix(" UNAVAILABLE (skipped when this session opened; reopen the session to use it)")
+        )
+        == missing
+    )
     assert "缺失" in lines[2]
     "\n".join(lines).encode("utf-8")
 

@@ -117,17 +117,20 @@ class _FakeQuery:
     def __init__(self, children: list[Widget] | None = None) -> None:
         self.children = children or []
 
-    def mounted_tool_groups(self) -> list[object]:
+    def mounted_tool_groups(self) -> list[ToolGroup]:
         return []
 
-    def mounted_agent_messages(self) -> list[object]:
+    def mounted_agent_messages(self) -> list[AgentMessage]:
         return []
 
-    def mounted_user_messages(self) -> list[object]:
+    def mounted_user_messages(self) -> list[UserMessage]:
         return []
 
     def direct_children(self) -> list[Widget]:
         return list(self.children)
+
+    def last_transcript_content(self) -> Widget | None:
+        return next(reversed(self.children), None)
 
     def transcript_content_children(self) -> list[Widget]:
         return list(self.children)

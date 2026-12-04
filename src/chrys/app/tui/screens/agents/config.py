@@ -27,7 +27,7 @@ from chrys.app.tui.binding_display import CANCEL_BINDING, localized_binding
 from chrys.app.tui.i18n import render_str, widget_locale_controller, widget_localizer
 from chrys.app.tui.screens.agents.agent_draft_store import AgentDraftStore, mcp_draft_errors_by_server
 from chrys.app.tui.screens.agents.prompt_editor import CLONE_AND_EDIT, LOCKED_MESSAGE, LOCKED_TITLE, PromptTextArea
-from chrys.app.tui.screens.agents.validation_messages import FIX_VALIDATION_ERRORS
+from chrys.app.tui.screens.agents.validation_messages import AGENT_SETTINGS_TITLE, FIX_VALIDATION_ERRORS
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.widgets import Checkbox
 from chrys.app.tui.widgets import EnhancedInput as Input
@@ -89,7 +89,6 @@ _PANELS_READ_ERROR = msg(
 )
 
 _AGENT_TITLE = msg("tui.agent_config.title.agent", fallback="Agent")
-_AGENT_SETTINGS_TITLE = msg("tui.agent_config.title.settings", fallback="Agent Settings")
 _VALIDATION_ERROR_TITLE = msg("tui.agent_config.title.validation_error", fallback="Validation Error")
 _SAVE_ERROR_TITLE = msg("tui.agent_config.title.save_error", fallback="Save Error")
 _LAST_AGENT = msg(
@@ -888,6 +887,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             "mem-add-folder",
             "sk-add-btn",
             "mcp-add-btn",
+            "mcp-import-btn",
             "acp-add-arg",
             "acp-add-env",
             "acp-add-option",
@@ -1118,7 +1118,7 @@ class AgentsConfigScreen(BaseDialog[str]):
 
     @staticmethod
     def _is_config_mutation_button(button_id: str) -> bool:
-        # MCP add/delete presses may only open a dialog; CardListChanged marks
+        # MCP add/delete/import presses may only open a dialog; CardListChanged marks
         # the draft dirty once an actual insertion or confirmed deletion lands.
         if button_id in {
             "sa-add-btn",
@@ -1469,7 +1469,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             self._load_profile(next_key)
         self.notify(
             self._render_toast((_AGENT_DELETED if draft.original_name is not None else _AGENT_REMOVED).bind()),
-            title=self._render_toast(_AGENT_SETTINGS_TITLE.bind()),
+            title=self._render_toast(AGENT_SETTINGS_TITLE.bind()),
             severity="information",
             timeout=3,
             markup=False,
@@ -1551,7 +1551,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             return
         self.notify(
             self._render_toast(_AGENT_PROFILE_SAVED.bind()),
-            title=self._render_toast(_AGENT_SETTINGS_TITLE.bind()),
+            title=self._render_toast(AGENT_SETTINGS_TITLE.bind()),
             severity="information",
             timeout=3,
             markup=False,

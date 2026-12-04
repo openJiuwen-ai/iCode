@@ -87,6 +87,9 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         # sub-agent's Retry/Abort. An ACP client says so in its handshake; a
         # frontend that can't would leave the paused child waiting forever.
         self.pause_failed_sub_agents = pause_failed_sub_agents
+        # Launch policy: names the frontend's own slash commands take, so a
+        # message starting with one never invokes a same-named skill.
+        self.reserved_slash_names: frozenset[str] = frozenset()
         self.workspace_plan: WorkspacePlan | None = None
         if workspace_plan is not None:
             self.install_workspace(workspace_plan)

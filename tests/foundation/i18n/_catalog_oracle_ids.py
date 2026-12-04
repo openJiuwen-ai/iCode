@@ -9,6 +9,7 @@ from tests.foundation.i18n._buddy_catalog_oracle_ids import BUDDY_MESSAGE_IDS
 from tests.foundation.i18n._error_catalog_oracle_ids import ERROR_MESSAGE_IDS
 from tests.foundation.i18n._help_catalog_oracle_ids import HELP_MESSAGE_IDS
 from tests.foundation.i18n._hook_panel_catalog_oracle_ids import HOOK_PANEL_MESSAGE_IDS
+from tests.foundation.i18n._mcp_import_catalog_oracle_ids import MCP_IMPORT_MESSAGE_IDS
 from tests.foundation.i18n._profile_config_catalog_oracle_ids import PROFILE_CONFIG_MESSAGE_IDS
 from tests.foundation.i18n._prompt_catalog_oracle_ids import PROMPT_MESSAGE_IDS
 from tests.foundation.i18n._settings_catalog_oracle_ids import SETTINGS_MESSAGE_IDS
@@ -222,6 +223,8 @@ _message_ids: set[str | tuple[str, str]] = {
     "run.model_profile_not_found_with_available",
     "run.session_cwd_missing_hint",
     "session.restart_failed",
+    "session.restore_folder_changed",
+    "session.restore_workspace_changed",
     "session.restored_hook_failed",
     "session_host.agent_profile_not_found",
     "session_host.agent_profile_not_found_with_available",
@@ -746,6 +749,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.mcp.title",
     "tui.mcp.wait_before_adding",
     "tui.mcp.wait_before_removing",
+    "tui.model_config.delete.file_missing",
     "tui.model_config.saved",
     "tui.model_config.title.save_error",
     "tui.model_config.title.settings",
@@ -1045,6 +1049,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.tool_view.copy.output_too_large",
     "tui.tool_view.copy.output_unavailable",
     "tui.transcript.fold.compressed",
+    "tui.transcript.fold.summary",
     "tui.vision_unsupported.button.ok",
     "tui.vision_unsupported.button.use_paths",
     "tui.vision_unsupported.title",
@@ -1130,6 +1135,7 @@ _message_ids.update(
         "tui.mcp.connection_report.prompt_loading_disabled",
         ("tui.mcp.connection_report.prompts_exposed", "tui.mcp.connection_report.prompts_exposed#plural"),
         ("tui.mcp.connection_report.tools_exposed", "tui.mcp.connection_report.tools_exposed#plural"),
+        "tui.mcp.connection_report.working_directory",
         "tui.mcp.connection_test.error.cancelled",
         "tui.mcp.connection_test.error.configuration_conflict",
         "tui.mcp.connection_test.error.failed",
@@ -1310,6 +1316,7 @@ EXPECTED_MESSAGE_IDS: frozenset[str | tuple[str, str]] = (
     | HELP_MESSAGE_IDS
     | WEB_MESSAGE_IDS
     | HOOK_PANEL_MESSAGE_IDS
+    | MCP_IMPORT_MESSAGE_IDS
     | ERROR_MESSAGE_IDS
     | SETTINGS_MESSAGE_IDS
     | TOOL_CARD_MESSAGE_IDS

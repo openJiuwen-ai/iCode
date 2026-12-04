@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -35,7 +35,7 @@ from chrys.orchestration.startup import RuntimeBootstrap
 from tests.support.platform_fakes import platform_with_config_dir
 from tests.support.symlinks import junction_or_skip, symlink_or_skip
 from tests.support.toasts import shown_toasts
-from tests.support.tui_app_harness import await_engine_startup
+from tests.support.tui_app_harness import ShutdownOnlyEngine, await_engine_startup, make_chrys_app
 from tests.support.tui_helpers import main_screen_parts
 from tests.support.workspace_registry import default_workspace_registry as default_workspace_registry
 from tests.support.workspace_registry import move_profile_to_legacy_path, retarget_workdir_alias, save_chat_session
@@ -1338,6 +1338,7 @@ async def test_start_engine_flushes_deferred_settings_warnings_when_falling_back
         ("zh-Hans", "failed", "重新启动"),
         ("zh-Hans", "declined", "重新启动"),
         ("zh-Hans", "no-success", ""),
+        ("zh-Hans", "workspace-changed", "请重新打开会话"),
         ("zh-Hans", "fresh", ""),
         ("zh-Hans", "fresh-missing", "重新启动"),
     ],
@@ -1368,6 +1369,13 @@ async def test_workspace_startup_error_is_localized(tmp_path, locale, outcome, r
     screen = create_autospec(MainScreen, instance=True)
     if outcome == "declined":
         screen.restore_startup_session.return_value = "declined"
+    elif outcome == "workspace-changed":
+        from chrys.foundation.events.types import Error
+        from chrys.orchestration.engine.session_lifecycle import _RESTORE_WORKSPACE_CHANGED
+
+        screen.restore_startup_session.return_value = Error(
+            code="session_workspace_changed", display_message=_RESTORE_WORKSPACE_CHANGED.bind()
+        )
     elif outcome == "no-success":
         screen.restore_startup_session.return_value = "failed"
     else:
@@ -1389,6 +1397,9 @@ async def test_workspace_startup_error_is_localized(tmp_path, locale, outcome, r
         app._engine.start.assert_awaited_once()
         assert message.splitlines()[0] == tui_i18n.render_str(app.localizer, failure.display_message)
         assert restart_text in message
+    elif outcome == "workspace-changed":
+        assert restart_text in message
+        app._engine.start.assert_not_awaited()
     elif outcome == "no-success":
         assert "无法恢复会话" in message
         app._engine.start.assert_not_awaited()
@@ -1557,7 +1568,8 @@ def test_tui_argv_restore_ignores_workdir_until_replacement_is_chosen(
 
 
 @pytest.mark.parametrize(
-    "outcome", ["new", "missing", "move", "refused", "saved-open-failed", "installed-restore-failed"]
+    "outcome",
+    ["new", "missing", "move", "refused", "selected-folder-gone", "saved-open-failed", "installed-restore-failed"],
 )
 def test_tui_workspace_argv(registry, workspace_argv, monkeypatch, tmp_path, outcome):
     from chrys.foundation.config.spec import Source
@@ -1616,7 +1628,19 @@ def test_tui_workspace_argv(registry, workspace_argv, monkeypatch, tmp_path, out
 
         monkeypatch.setattr(SessionLifecycle, "_restore_terminal_fsm_from_history", fail_after_install)
 
-    failing = outcome in {"refused", "saved-open-failed", "installed-restore-failed"}
+    if outcome == "selected-folder-gone":
+        from chrys.service.state.locks import ActiveSessionGuard
+
+        acquire = ActiveSessionGuard.acquire_for_restore
+
+        def move_then_lock(guard, session_id, *, timeout):
+            os.chdir(tmp_path)
+            primary.rename(tmp_path / "moved")
+            return acquire(guard, session_id, timeout=timeout)
+
+        monkeypatch.setattr(ActiveSessionGuard, "acquire_for_restore", move_then_lock)
+
+    failing = outcome in {"refused", "selected-folder-gone", "saved-open-failed", "installed-restore-failed"}
 
     async def examine(app, pilot):
         if failing:
@@ -1664,7 +1688,10 @@ def test_tui_workspace_argv(registry, workspace_argv, monkeypatch, tmp_path, out
         assert failed.value.code == 1
         assert (store.session_dir(TARGET_SESSION) / "session.json").read_bytes() == before
         assert not report.exists()
-        if outcome == "refused":
+        if outcome == "selected-folder-gone":
+            assert any(str(primary) in message and "does not exist" in message for message in messages)
+            assert registry.snapshot().workspace_id_for_session(TARGET_SESSION) == previous.id
+        elif outcome == "refused":
             assert any("membership disk full" in message for message in messages)
             assert registry.snapshot().workspace_id_for_session(TARGET_SESSION) == previous.id
             assert original_path.read_bytes() == profile_bytes
@@ -1724,3 +1751,18 @@ async def test_failed_startup_build_settles_workspace_sidebar_after_dismissal(tm
             pilot=pilot,
         )
         assert not any(notice.title == "Agent startup failed" for notice in app._notifications)
+
+
+async def test_main_screen_reserves_its_slash_command_names_on_the_engine(tmp_path: Path) -> None:
+    """A message the TUI sends never invokes a skill its own command shadows, aliases included."""
+
+    class _Engine(ShutdownOnlyEngine):
+        reserved: frozenset[str] = frozenset()
+
+        def reserve_slash_names(self, names: Iterable[str]) -> None:
+            self.reserved = frozenset(names)
+
+    engine = _Engine()
+    app = make_chrys_app(tmp_path, engine=engine)
+    async with app.run_test():
+        assert {"help", "btw", "exit", "quit"} <= engine.reserved
