@@ -465,6 +465,7 @@ class BtwInputRow(Vertical):
         if self._queued == queued:
             return
         self._queued = queued
+        self.set_class(queued, "-queued")
         input = self.query_one(BtwFollowUpInput)
         input.read_only = queued
         input.set_class(queued, "-locked")
@@ -508,6 +509,12 @@ async def _await_update(task: asyncio.Task[None]) -> None:
 
 _ROOMY_HEIGHT = 4
 """Rows a card needs for its border, the controls' row under its title and one row of content."""
+
+_COMPACT_INPUT_HEIGHT = 12
+"""Rows a card needs to fit the full 4-line composer box, its top gap and the queued note (2+2+1+6+1)."""
+
+_TIGHT_INPUT_HEIGHT = 8
+"""Below this height even a 2-line composer box crowds the page; cap the composer to 1 text row."""
 
 
 class BtwPanel(Vertical):
@@ -584,6 +591,19 @@ class BtwPanel(Vertical):
         background: $foreground 25%; color: $text-muted;
     }
     BtwPanel #btw-queued { height: 1; margin: 0; padding: 0 1; color: $text-muted; }
+    /* On short cards (e.g. an 80x24 terminal where the card is 8-9 rows tall), drop the
+       input row's top gap and cap its box so multi-line drafts scroll internally instead of
+       clipping the box's bottom border or the queued notice off the card. */
+    BtwPanel.-compact-input #btw-input-row { margin: 0; }
+    BtwPanel.-compact-input #btw-input-box { max-height: 4; }
+    BtwPanel.-compact-input #btw-input-box > BtwFollowUpInput,
+    BtwPanel.-compact-input #btw-input-box > BtwFollowUpInput:focus { max-height: 2; }
+    BtwPanel.-compact-input #btw-input-row.-queued #btw-input-box,
+    BtwPanel.-tight-input #btw-input-box { max-height: 3; }
+    BtwPanel.-compact-input #btw-input-row.-queued #btw-input-box > BtwFollowUpInput,
+    BtwPanel.-compact-input #btw-input-row.-queued #btw-input-box > BtwFollowUpInput:focus,
+    BtwPanel.-tight-input #btw-input-box > BtwFollowUpInput,
+    BtwPanel.-tight-input #btw-input-box > BtwFollowUpInput:focus { max-height: 1; }
     """
 
     class Closed(Message):
@@ -683,7 +703,10 @@ class BtwPanel(Vertical):
 
     def on_resize(self) -> None:
         # Measured with the border and the controls' row, so giving the row up cannot undo itself.
-        self.set_class(self.region.height < _ROOMY_HEIGHT, "-cramped")
+        height = self.region.height
+        self.set_class(height < _ROOMY_HEIGHT, "-cramped")
+        self.set_class(height < _COMPACT_INPUT_HEIGHT, "-compact-input")
+        self.set_class(height < _TIGHT_INPUT_HEIGHT, "-tight-input")
         self.keep_text_clear_of_controls()
 
     def keep_text_clear_of_controls(self) -> None:

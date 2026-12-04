@@ -1613,3 +1613,43 @@ async def test_follow_up_quote_units_language_switch_and_inline_paste_rules(
         await _settle(app, pilot)
         assert composer.text == str(img)
         assert not panel.draft().references
+
+
+async def test_short_80x24_card_keeps_multiline_composer_border_and_queued_note_unclipped(tmp_path: Any) -> None:
+    """On an 80x24 terminal, multi-line follow-ups and the queued notice stay inside the card's bottom frame."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(80, 24)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "First answer.", "t-1")
+        await panel.show_thread("open", (first,), "t-1")
+        await _settle(app, pilot)
+
+        assert panel.has_class("-compact-input")
+        assert not panel.has_class("-cramped")
+        box = panel.query_one("#btw-input-box")
+        composer = _composer(panel)
+        queued_note = panel.query_one("#btw-queued", Static)
+
+        composer.load_text("\n".join(f"line {index}" for index in range(6)))
+        await _settle(app, pilot)
+        assert box.region.height == 4  # round border plus 2 text rows
+        assert box.region.bottom <= panel.content_region.bottom
+        assert composer.show_vertical_scrollbar is True
+
+        panel.show_queued_text("queued line 1\nqueued line 2\nqueued line 3")
+        await _settle(app, pilot)
+        assert box.region.height == 3  # round border plus 1 text row while queued note shows
+        assert queued_note.display is True
+        assert box.region.bottom <= panel.content_region.bottom
+        assert queued_note.region.bottom <= panel.content_region.bottom
+
+
+async def test_follow_up_composer_enforces_message_editor_paste_token_cap(tmp_path: Any) -> None:
+    """BtwFollowUpInput caps huge pastes at MESSAGE_EDITOR_PASTE_MAX_TOKENS, matching the main input bar."""
+    from chrys.app.tui.widgets.text_area import MESSAGE_EDITOR_PASTE_MAX_TOKENS
+
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)):
+        panel = app.screen.query_one(BtwPanel)
+        composer = _composer(panel)
+        assert composer._max_paste_tokens == MESSAGE_EDITOR_PASTE_MAX_TOKENS

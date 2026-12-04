@@ -364,10 +364,10 @@ async def test_newest_turn_question_that_cannot_fit_fails_the_call(
         await _answer_with_thread(monkeypatch, profile=profile, question="Why?", context="snap", thread_history=thread)
 
 
-async def test_giant_old_question_squeezes_only_its_own_answer(
+async def test_giant_old_question_is_dropped_rather_than_exceeding_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P3 accepted boundary: an old question rides verbatim, its answer is omitted wholesale."""
+    """An old turn whose question exceeds its share is dropped with older turns so total tokens stay in budget."""
     profile = _thread_profile(10_000)
     giant = "Q" * 20_000
     thread = (
@@ -379,11 +379,25 @@ async def test_giant_old_question_squeezes_only_its_own_answer(
         monkeypatch, profile=profile, question="Why?", context="snap", thread_history=thread
     )
     texts = [message.text for message in messages]
-    assert giant in texts
-    assert side_question._ANSWER_OMITTED in texts
-    # The sibling turns keep verbatim questions and untruncated answers.
-    assert thread[0].answer in texts
+    assert giant not in texts
+    assert thread[2].question in texts
     assert thread[2].answer in texts
+    assert side_question._DROPPED_TURNS_NOTE in messages[0].text
+
+
+def test_allocate_thread_omits_answer_when_question_fills_its_exact_share() -> None:
+    """When a retained turn's question exactly matches its water-fill share, the answer is omitted."""
+    q0 = "q" * 4_000  # 1,000 tokens (keeps room // 2 >= TURN_MIN=512 so L3 retains both turns)
+    a0 = "a" * 4_000  # 1,000 tokens
+    q1 = "r" * 400  # 100 tokens
+    a1 = "b" * 400  # 100 tokens
+    thread = (_entry(q0, a0, offset_minutes=1), _entry(q1, a1, offset_minutes=2))
+    prefix_tokens = _tokens(side_question._REFERENCE_PREFIX)
+    # After snapshot (empty -> 0) and turn 1 (200 tokens), turn 0 receives exactly 1,000 tokens == _tokens(q0).
+    budget = prefix_tokens + _tokens(q0) + _tokens(q1) + _tokens(a1)
+    _reference, carried, note = side_question._allocate_thread(budget, "", thread)
+    assert carried == ((q0, side_question._ANSWER_OMITTED), (q1, a1))
+    assert note == ""
 
 
 def test_call_preview_matches_the_first_question_prompt_without_history() -> None:
@@ -531,3 +545,18 @@ def test_allocate_thread_accounts_for_reference_prefix_at_exact_budget_edge() ->
     assert reference == context
     assert carried == ((thread[0].question, thread[0].answer),)
     assert note == ""
+
+
+def test_allocate_thread_drops_older_turn_whose_question_exceeds_its_share() -> None:
+    """L2+L3 must check every retained turn's question against its share, not only the newest turn."""
+    budget = 4_000
+    huge_old_question = "old " * 5_500  # ~5,500 tokens — larger than the entire budget
+    thread = (
+        _entry(huge_old_question, "old answer", offset_minutes=1),
+        _entry("short newest question?", "short newest answer.", offset_minutes=2),
+    )
+    reference, carried, note = side_question._allocate_thread(budget, "small snapshot", thread)
+    assert [question for question, _ in carried] == ["short newest question?"]
+    assert note == side_question._DROPPED_TURNS_NOTE
+    total = _tokens(side_question._REFERENCE_PREFIX + reference) + sum(_tokens(q) + _tokens(a) for q, a in carried)
+    assert total <= budget

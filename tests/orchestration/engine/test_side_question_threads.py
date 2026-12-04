@@ -559,3 +559,29 @@ async def test_prior_round_finally_keeps_pending_when_newer_round_is_active(
         ("Second?", "q1"),
         ("Third?", "q1"),
     ]
+
+
+async def test_cancelling_active_before_first_step_emits_ended_and_dequeues_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling an active task before its first step must still emit Ended and drain _pending."""
+    harness = _Harness(monkeypatch)
+    r1 = await harness.submit("q1", "First?")
+    assert r1.accepted and not r1.queued
+    # Queue a follow-up and cancel q1 on the same tick before q1's task has ever stepped into _run.
+    r2 = await harness.submit("q2", "Second?", thread_id="q1")
+    assert r2.accepted and r2.queued
+    assert harness.side._active is not None and harness.side._active.started is False
+
+    await harness.cancel("q1")
+    assert harness.ended_for("q1")
+    assert any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
+        for event in harness.bus.events
+    )
+
+    await harness.settle()
+    assert harness.side._active is None
+    assert harness.side._pending is None
+    assert harness.side.blocks_takeover is False
+    assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [("Second?", "q1")]

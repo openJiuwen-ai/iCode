@@ -80,6 +80,8 @@ class _Question:
     """The thread this round belongs to; equals the round's own id for a first question."""
     follow_up: bool = False
     """True when the user submitted this round as a follow-up on an existing thread."""
+    started: bool = False
+    """True once ``_run`` has entered its ``try``/``finally`` cleanup boundary."""
 
 
 class SideQuestions:
@@ -335,6 +337,7 @@ class SideQuestions:
         session_dir: Path | None,
         trajectory: TrajectoryContext | None,
     ) -> None:
+        active.started = True
         delivered = False
         try:
             if not self._is_current(active):
@@ -504,7 +507,12 @@ class SideQuestions:
             and event.request_id == active.emitter.origin.invocation_id
         ):
             # Keep cleanup owned for session teardown, while immediately admitting a replacement.
-            self._cancel_active()
+            cancelled = self._cancel_active()
+            if cancelled is not None and not cancelled.started:
+                # A task cancelled before its first step never enters _run's finally: emit its
+                # terminal event and drain any queued follow-up here so _pending cannot strand.
+                await cancelled.emitter.publish(InvocationSideQuestionEnded(origin=cancelled.emitter.origin))
+                await self._dequeue_pending()
             return
         pending = self._pending
         if (

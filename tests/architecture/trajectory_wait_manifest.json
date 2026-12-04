@@ -1999,6 +1999,10 @@
         ["awaitable", "await self._bus.publish(SideQuestionsReset(session_id=self._session.session_id))", "execution-state-notification"],
         ["multi_wait", "await asyncio.wait(tasks, timeout=_CLEANUP_TIMEOUT_SECONDS)", "side-question-background"]
       ],
+      "SideQuestions.cancel": [
+        ["awaitable", "await cancelled.emitter.publish(InvocationSideQuestionEnded(origin=cancelled.emitter.origin))", "execution-state-notification"],
+        ["wrapper", "await self._dequeue_pending()", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._dequeue_pending"]
+      ],
       "SideQuestions.close": [
         ["wrapper", "await self.quiesce()", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions.quiesce"]
       ],

@@ -242,11 +242,12 @@ def _allocate_thread(
         return reference, tuple((entry.question, entry.answer) for entry in turns), _DROPPED_TURNS_NOTE
     if turn_costs[-1][0] > room:
         raise ValueError("The side question thread no longer fits the model context allowance")
-    # L2 + L3 rescue: redistribute short turns' unused shares before thinning; if the newest
-    # question still exceeds its share while older turns remain, drop oldest turns first.
+    # L2 + L3 rescue: redistribute short turns' unused shares before thinning; if any
+    # retained turn's question still exceeds its share while older turns remain, drop
+    # oldest turns first so questions never push total tokens past the budget.
     while True:
         shares = _water_fill_shares(room, [q + a for q, a in turn_costs])
-        if turn_costs[-1][0] <= shares[-1]:
+        if all(q <= share for (q, _), share in zip(turn_costs, shares, strict=True)):
             break
         if len(turns) == 1:
             raise ValueError("The side question thread no longer fits the model context allowance")

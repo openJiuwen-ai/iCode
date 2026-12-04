@@ -378,7 +378,12 @@ async def test_clicking_chat_text_still_returns_the_keyboard_to_the_main_input(
     async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
         panel = session.main.query_one(BtwPanel)
         session.chat.load_text("Main question.")
-        await session.pilot.press("enter")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: bool(session.seen.of(ev.UserMessage)),
+            pilot=session.pilot,
+            description="main turn submitted",
+        )
         await turn_finished(session)
         session.chat.load_text("/btw Side?")
         session.bar.submit_input()
@@ -414,7 +419,12 @@ async def test_a_finished_main_turn_keeps_focus_in_the_card_composer(
         hold = session.hold()
         session.model.hold = hold
         session.chat.load_text("Fix retries.")
-        await session.pilot.press("enter")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: bool(session.seen.of(ev.UserMessage)),
+            pilot=session.pilot,
+            description="main turn submitted",
+        )
         session.chat.load_text("/btw Why bounded?")
         await wait_for(
             lambda: session.bar.query_one("#running-send-btn", Button).display,
