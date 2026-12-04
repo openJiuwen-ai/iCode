@@ -20,6 +20,7 @@ from chrys.kernel.exchanges import DictAccessor, iter_exchanges
 from chrys.service.approval.actions import OPERATIONS, PARSE_VERSION
 from chrys.service.approval.baselines import Evidence, Rule, path_pattern
 from chrys.service.session.sub_agent_transcript import complete_kernel_messages
+from chrys.service.trajectory.state import user_message_origins
 from chrys.service.workspaces.registry import RegistrySnapshot
 
 _PREFERENCE = re.compile(
@@ -197,17 +198,23 @@ def _original_messages(state: dict) -> list[dict]:
 
 
 def _withdrawn_calls(
-    query: str, calls: list[Example], turn: int, *, message_id: str | None, session: str
+    query: str, calls: list[Example], turn: int, *, message_id: str | None, session: str | None
 ) -> list[Example]:
     """Resolve explicit file references first. A bare back-reference needs one possible action."""
     if not calls or len(query) > 8000:
         return []
     # A bare filename can itself be permission wording (e.g. a file named "never").
     # Require backticks to distinguish such single words from the instruction.
+    quoted_paths = set(re.findall(r"`([^`]+)`", query))
+    unquoted = re.sub(r"`[^`]+`", " ", query)
     explicit = [
         call
         for call in calls
-        if f"`{call.path}`" in query or (("/" in call.path or "." in call.path) and call.path in query)
+        if call.path in quoted_paths
+        or (
+            ("/" in call.path or "." in call.path)
+            and re.search(rf"(?<![A-Za-z0-9_./\\-]){re.escape(call.path)}(?![A-Za-z0-9_/\\-]|\.[\w./-])", unquoted)
+        )
     ]
     scoped = _SESSION_SCOPE.search(query) or _WORKSPACE_SCOPE.search(query)
     targets = explicit or (calls if _REFER_BACK.search(query) or scoped else [])
@@ -222,6 +229,7 @@ def _withdrawn_calls(
     instruction = _REFER_BACK.sub(" ", instruction).replace("\u2019", "'")
     local = bool(_SESSION_SCOPE.search(instruction))
     shared = bool(_WORKSPACE_SCOPE.search(instruction))
+    session_id = normalized_session_id(session) if isinstance(session, str) else None
     if local and shared:
         return []
     instruction = _WORKSPACE_SCOPE.sub(" ", _SESSION_SCOPE.sub(" ", instruction))
@@ -235,7 +243,7 @@ def _withdrawn_calls(
                 call,
                 id=f"{call.id}:correction:{message_id or turn}",
                 user_message_refs=(message_id,) if message_id else (),
-                session_id=normalized_session_id(session),
+                session_id=session_id,
                 turn=turn,
                 query=query,
                 source="negative",
@@ -243,6 +251,7 @@ def _withdrawn_calls(
                 session_only=local or (call.session_only and not shared),
             )
             for call in targets
+            if session_id or not (local or (call.session_only and not shared))
         ]
     return []
 
@@ -349,6 +358,9 @@ def read_examples(
         and not (msg.get("additional_properties") or {}).get(HistoryMarkerKind.CONTINUATION_KEY)
         and (item_id := read_analytics_item_id(msg.get("additional_properties")))
     }
+    origins = user_message_origins(
+        envelope["state"], texts, session_id=session, is_fork=bool(meta.get("parent_session_id"))
+    )
     responses = {i for exchange in iter_exchanges(messages, accessor) for i in exchange.response_indices}
     for index, message in enumerate(messages):
         if accessor.has_marker(message):
@@ -376,7 +388,8 @@ def read_examples(
             if item_ref:
                 refs = (*refs, item_ref)
             # A following correction counts even if the agent makes no further tool call.
-            result.extend(_withdrawn_calls(text, turn_calls, index, message_id=item_ref, session=session))
+            origin = origins.get(item_ref) if item_ref else (None if meta.get("parent_session_id") else session)
+            result.extend(_withdrawn_calls(text, turn_calls, index, message_id=item_ref, session=origin))
             if not injected:
                 turn_calls.clear()
             continue

@@ -758,9 +758,9 @@
         ["shield", "await asyncio.shield(task)", "unresolved"]
       ],
       "AgentEngine._release_resources": [
+        ["awaitable", "await self._turns.turn_state.baseline_learner.close()", "unresolved"],
         ["awaitable", "await self._side_questions.close()", "unresolved"],
         ["awaitable", "await self._lifecycle.shutdown()", "unresolved"],
-        ["awaitable", "await self._turns.turn_state.baseline_learner.drain()", "unresolved"],
         ["awaitable", "await self._hook_confirmations.close()", "unresolved"],
         ["awaitable", "await self._sandbox_hold.release()", "unresolved"]
       ],
@@ -4371,8 +4371,11 @@
       ]
     },
     "chrys.service.approval.auto_learning": {
+      "AutoBaselineLearner.close": [
+        ["multi_wait", "await asyncio.wait({task}, timeout=_CLOSE_TIMEOUT_SECONDS)", "unresolved"]
+      ],
       "AutoBaselineLearner.drain": [
-        ["shield", "await asyncio.shield(task)", "unresolved"]
+        ["multi_wait", "await asyncio.wait({task})", "unresolved"]
       ],
       "AutoBaselineLearner.submit": [
         ["wrapper", "await self.drain()", "unresolved", "chrys.service.approval.auto_learning.AutoBaselineLearner.drain"],
@@ -4446,10 +4449,11 @@
     },
     "chrys.service.approval.session_learning": {
       "learn_examples": [
+        ["thread_pool", "await asyncio.to_thread(store.update, [], conflicts=conflicts, session_withdrawals=withdrawals)", "unresolved"],
         ["wrapper", "async with scoped_client(profile)", "unresolved", "chrys.service.llm.clients.scoped_client"],
         ["wrapper", "await learn(examples, anchors, extract, previous=await asyncio.to_thread(store.load))", "unresolved", "chrys.service.approval.baseline_learning.learn"],
         ["thread_pool", "await asyncio.to_thread(store.load)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(store.update, rules, conflicts=conflicts, session_withdrawals=withdrawals)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(store.update, rules)", "unresolved"]
       ],
       "learn_examples.extract": [
         ["wrapper", "await get_final_response(client, [Message('system', [PROMPT]), Message('user', [payload])], stream=profile.stream, options=effective_chat_options(profile), timeout=profile.http_read_timeout)", "unresolved", "chrys.service.llm.one_shot.get_final_response"]

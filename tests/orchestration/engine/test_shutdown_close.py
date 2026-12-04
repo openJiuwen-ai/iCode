@@ -841,3 +841,42 @@ async def test_new_session_reuses_mcp_cache_and_final_shutdown_closes_it(tmp_pat
         await engine.shutdown()
 
     assert fake_mcp.exit_count == 1
+
+
+async def test_engine_shutdown_cancels_pending_baseline_learning(monkeypatch, tmp_path):
+    from chrys.service.approval import session_learning
+    from tests.support.waiting import wait_for
+
+    engine = assemble_agent_engine(EventBus(), settings=Settings())
+    learner = engine.turns.turn_state.baseline_learner
+    started, cleaned, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    model_tasks = []
+
+    async def stalled(*args):
+        model_tasks.append(asyncio.current_task())
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            cleaned.set()
+
+    monkeypatch.setattr(session_learning, "learn_examples", stalled)
+    reads = []
+
+    def snapshot(*args):
+        reads.append(args)
+        return [object()]
+
+    monkeypatch.setattr(session_learning, "saved_examples", snapshot)
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    await learner.submit(tmp_path, tmp_path, "0123456789ab", profile)
+    try:
+        await wait_for(started.is_set)
+        await asyncio.wait_for(engine.shutdown(), timeout=5)
+        assert cleaned.is_set() and model_tasks[0].cancelled()
+        await learner.close()
+        await learner.submit(tmp_path, tmp_path, "0123456789ab", profile)
+        assert len(reads) == len(model_tasks) == 1
+    finally:
+        release.set()
+        await learner.close()

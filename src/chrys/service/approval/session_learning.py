@@ -45,6 +45,14 @@ async def learn_examples(
     missing = sum(e.context == "missing" for e in examples)
     if not examples:
         return LearningResult(0, 0, 0)
+    negatives = [x for x in examples if x.source == "negative" and x.context != "missing"]
+    if negatives:
+        conflicts = tuple((x.root, x.workspace, x.operation, x.path) for x in negatives if not x.session_only)
+        withdrawals = tuple(x.session_withdrawal() for x in negatives if x.session_only)
+        await asyncio.to_thread(store.update, [], conflicts=conflicts, session_withdrawals=withdrawals)
+        if len(negatives) == len(examples):
+            return LearningResult(len(examples), missing, 0)
+
     async with scoped_client(profile) as client:
 
         async def extract(payload: str) -> str:
@@ -58,9 +66,6 @@ async def learn_examples(
             return response.text or ""
 
         rules = await learn(examples, anchors, extract, previous=await asyncio.to_thread(store.load))
-    negatives = [x for x in examples if x.source == "negative" and x.context != "missing"]
-    conflicts = tuple((x.root, x.workspace, x.operation, x.path) for x in negatives if not x.session_only)
-    withdrawals = tuple(x.session_withdrawal() for x in negatives if x.session_only)
-    if rules or negatives:
-        await asyncio.to_thread(store.update, rules, conflicts=conflicts, session_withdrawals=withdrawals)
+    if rules:
+        await asyncio.to_thread(store.update, rules)
     return LearningResult(len(examples), missing, len(rules))

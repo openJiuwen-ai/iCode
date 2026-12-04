@@ -700,3 +700,29 @@ async def test_baseline_lookup_respects_sensitive_and_expired_calls(tmp_path, mo
         assert middleware.drain_decisions() == []
     finally:
         await middleware.close()
+
+
+def test_cli_widening_a_revoked_session_rule_requires_exact_reactivation(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(approval_baselines, "bootstrap_runtime", lambda **kwargs: None)
+    config = get_platform().config_dir
+    store = BaselineStore(config)
+    session = "0123456789ab"
+    folder = resolve_sessions_dir(config) / session
+    folder.mkdir()
+    atomic_write_owner_only_text(folder / "session.json", json.dumps({"meta": {"session_id": session}}))
+    rule = Rule(str(tmp_path), "docs", "file.edit", "docs/a.md", path_pattern("docs/a.md"), "candidate", ("a",))
+    other = replace(rule, selector="docs/b.md", pattern=path_pattern("docs/b.md"), evidence=("b",))
+    store.update([rule, other])
+    for exact in (rule, other):
+        assert approval_baselines.main(["revoke", exact.id, "--session", session]) == 0
+    selected = replace(rule, session_id=session)
+    before = store.load()
+    widen = ["activate", selected.id, "--selector", "docs/*.md"]
+    assert approval_baselines.main(widen) == 1
+    assert selected.id in capsys.readouterr().err
+    assert store.load() == before
+    assert approval_baselines.main(["activate", selected.id]) == 0
+    assert approval_baselines.main(widen) == 0
+    for path in ("docs/a.md", "docs/c.md"):
+        assert store.matching(rule.root, "docs", "file.edit", path, session)
+    assert not store.matching(rule.root, "docs", "file.edit", "docs/b.md", session)

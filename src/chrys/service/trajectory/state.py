@@ -19,6 +19,7 @@ without one.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -143,7 +144,25 @@ def legacy_turn_records(state: dict[str, Any] | None) -> list[TurnRecord] | None
     return turn_records(state)
 
 
-def fork_turn_registry(state: dict[str, Any], *, origin_session_id: str) -> None:
+def user_message_origins(
+    state: dict[str, Any], item_ids: Iterable[str], *, session_id: str, is_fork: bool
+) -> dict[str, str | None]:
+    """Resolve authorship by user item, including injections appended to an inherited turn."""
+    registry = state.get(TRAJECTORY_STATE_KEY)
+    inherited = registry.get("inherited_user_items") if isinstance(registry, dict) else None
+    if isinstance(inherited, dict):
+        return {item: inherited.get(item, session_id) for item in item_ids}
+    if not is_fork:
+        return dict.fromkeys(item_ids, session_id)
+    # Old forks recorded the origin of openers only. An unregistered message
+    # could be either inherited or local, including an injection on a retry.
+    openers = {turn.opening_item_id: turn.origin_session_id or session_id for turn in turn_records(state)}
+    return {item: openers.get(item) for item in item_ids}
+
+
+def fork_turn_registry(
+    state: dict[str, Any], *, origin_session_id: str, inherited_user_items: dict[str, str | None] | None = None
+) -> None:
     """Carry the turn registry into a fork, restating where each turn came from.
 
     The fork records into a log of its own, so the sequences point into the
@@ -164,6 +183,8 @@ def fork_turn_registry(state: dict[str, Any], *, origin_session_id: str) -> None
         carried["origin_session_id"] = origin if origin is not None else origin_session_id
         forked.append(carried)
     registry: dict[str, Any] = {_TURN_LOG_KEY: forked}
+    if inherited_user_items is not None:
+        registry["inherited_user_items"] = inherited_user_items
     if needs_ordinal_check:
         registry[_LEGACY_RETRY_GUARD_KEY] = True
     state[TRAJECTORY_STATE_KEY] = registry

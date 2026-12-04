@@ -300,6 +300,8 @@ class BaselineStore:
                     pattern = path_pattern(selector)
                     if not activate or "*" in rule.selector or not re.fullmatch(pattern, rule.selector):
                         raise ValueError("Choose a selector covering the selected exact path")
+                    if rule.state == "revoked" and rule.session_id is not None and rule.id in rules:
+                        raise ValueError(f"Activate the exact session rule {rule.id} before widening its selector")
                     wider = replace(rule, selector=selector, pattern=pattern, user_selected_scope=True)
                     if any(
                         root == wider.root and ws == wider.workspace and wider.matches(op, path)

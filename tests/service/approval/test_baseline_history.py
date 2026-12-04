@@ -426,3 +426,167 @@ async def test_saved_learning_count_survives_resume_resets_on_fork_and_rolls_bac
     assert await save_counted_reply(resumed, _SESSION, 2, save) == (True, True)
     fork = deserialize_state(serialize_state(state))
     assert await save_counted_reply(fork, "123456789abc", 2, save) == (True, False)
+
+
+@pytest.mark.parametrize("failure", ["invalid", "timeout", "client"])
+@pytest.mark.parametrize("local", [True, False])
+async def test_withdrawals_survive_failed_candidate_extraction(session, tmp_path, monkeypatch, failure, local):
+    from chrys.service.approval.baseline_learning import Example
+    from chrys.service.approval.session_learning import learn_examples
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, _, _, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "doc.md", path_pattern("doc.md"), "active", ("old",))
+    store.update([rule])
+    withdrawal = Example("w", 1, "ask me", rule.root, "docs", "file.edit", "doc.md", "negative", _SESSION, local)
+    positive = replace(withdrawal, id="p", path="other.md", source="user")
+    if failure == "invalid":
+        model.return_value = SimpleNamespace(text="{")
+        error = ValueError
+    elif failure == "timeout":
+        model.side_effect = TimeoutError()
+        error = TimeoutError
+    else:
+
+        def unavailable(_profile):
+            raise ConnectionError()
+
+        monkeypatch.setattr("chrys.service.llm.clients.scoped_client", unavailable)
+        error = ConnectionError
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    with pytest.raises(error):
+        await learn_examples([positive, withdrawal], store, profile, "both")
+    assert not store.matching(rule.root, "docs", "file.edit", "doc.md", _SESSION)
+    assert store.matching(rule.root, "docs", "file.edit", "doc.md", "000000000001") == ((rule.id,) if local else ())
+    assert not any(r.selector == "other.md" for r in store.load())
+
+
+@pytest.mark.parametrize("quoted", [True, False])
+@pytest.mark.parametrize("targets", [("docs/README.md",), ("README.md",), ("README.md", "docs/README.md")])
+def test_whole_paths_disambiguate_withdrawals(session, tmp_path, quoted, targets):
+    _, folder, history, _ = session
+    refs = " and ".join(f"`{p}`" if quoted else p for p in targets)
+    history.messages.extend(
+        [
+            Message("user", ["Update both guides"]),
+            _call(tmp_path, "README.md", "root", "baseline_approved"),
+            _call(tmp_path, "docs/README.md", "nested", "baseline_approved"),
+        ]
+    )
+    history.insert_turn_marker()
+    history.messages.append(Message("user", [f"Ask me before editing {refs}."]))
+    _save(folder, history)
+    assert [e.path for e in read_examples(folder) if e.source == "negative"] == (
+        list(targets) if len(targets) == 1 else []
+    )
+
+
+@pytest.mark.parametrize("inherited_correction", [True, False])
+async def test_fork_keeps_withdrawal_with_the_message_author(session, tmp_path, inherited_correction):
+    from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+    from chrys.foundation.util.session_ids import session_id_key
+    from chrys.service.state.store import JsonFileStateStore
+
+    config, _, history, _ = session
+    sessions = JsonFileStateStore(tmp_path / "histories")
+    opener = Message("user", ["Update the guide"])
+    operation = new_analytics_id()
+    call = _call(tmp_path, "doc.md", operation, "user_approved")
+    approval = call.contents[0].additional_properties["_approval"]
+    approval["authorization"] = json.dumps(
+        {
+            "schema_version": 1,
+            "origin_evidence_id": operation,
+            "origin_session_id": _SESSION,
+            "turn_id": new_analytics_id(),
+            "call_id": operation,
+            "decision_source": "user",
+            "decision": "approved",
+            "arguments_modified": False,
+            "user_message_refs": [ensure_analytics_item_id(opener.additional_properties)],
+            "approved_action": json.loads(approval["baseline_action"]),
+        }
+    )
+    history.messages.extend([opener, call])
+    history.insert_turn_marker()
+    correction = Message("user", ["For this session, ask me before editing doc.md."])
+    if inherited_correction:
+        history.messages.append(correction)
+    stamp_history_item_ids(history.state)
+    CompressibleHistoryProvider.compress(history.state, "turn_1", "summary")
+    await sessions.save_session(_SESSION, history.state)
+    child = sessions.fork_session(_SESSION)
+    child_state = await sessions.load_session(child)
+    assert child_state is not None
+    if not inherited_correction:
+        child_state["messages"].append(correction)
+    stamp_history_item_ids(child_state)
+    await sessions.save_session(child, child_state)
+    grandchild = sessions.fork_session(child)
+    owner = _SESSION if inherited_correction else session_id_key(child)
+    store = BaselineStore(config)
+    shared = Rule(str(tmp_path), "docs", "file.edit", "doc.md", path_pattern("doc.md"), "active", ("old",))
+    store.update([shared])
+    evidence = []
+    for sid in (child, grandchild, child):
+        rows = read_examples(sessions.session_dir(sid))
+        positive, negative = rows
+        assert positive.session_id == _SESSION
+        assert negative.source == "negative" and negative.session_id == owner
+        evidence.append((negative.id, negative.user_message_refs))
+        store.update([], session_withdrawals=(negative.session_withdrawal(),))
+    assert len(set(evidence)) == 1
+    for sid in (_SESSION, child, grandchild):
+        expected = () if session_id_key(sid) == owner else (shared.id,)
+        assert store.matching(shared.root, "docs", "file.edit", "doc.md", sid) == expected
+
+
+def test_legacy_fork_only_attributes_registered_opening_messages():
+    from chrys.service.trajectory.state import TurnRecord, append_turn, user_message_origins
+
+    child = "000000000001"
+    state = {}
+    append_turn(state, TurnRecord(1, "old", opening_item_id="parent-opener", origin_session_id=_SESSION))
+    append_turn(state, TurnRecord(2, "new", opening_item_id="child-opener"))
+    assert user_message_origins(
+        state, ["parent-opener", "child-opener", "unregistered"], session_id=child, is_fork=True
+    ) == {"parent-opener": _SESSION, "child-opener": child, "unregistered": None}
+
+
+async def test_learner_honors_close_deadline_during_model_cleanup(session, tmp_path, monkeypatch):
+    import asyncio
+
+    from chrys.service.approval import auto_learning
+    from chrys.service.profiles.models.schema import ModelProfile
+    from tests.support.waiting import wait_for
+
+    config, folder, history, model = session
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    model_tasks = []
+
+    async def slow_cleanup(*args, **kwargs):
+        model_tasks.append(asyncio.current_task())
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+            raise
+
+    model.side_effect = slow_cleanup
+    history.messages.extend([Message("user", ["update"]), _call(tmp_path, "doc.md", "op", "user_approved")])
+    _save(folder, history)
+    learner = auto_learning.AutoBaselineLearner()
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    monkeypatch.setattr(auto_learning, "_CLOSE_TIMEOUT_SECONDS", 0)
+    await learner.submit(config, folder, _SESSION, profile)
+    try:
+        await wait_for(entered.is_set)
+        await asyncio.wait_for(learner.close(), timeout=2)
+        await wait_for(model_tasks[0].done)
+        assert cancelled.is_set() and model_tasks[0].cancelled()
+    finally:
+        release.set()
+        await learner.close()
