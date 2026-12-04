@@ -37,14 +37,16 @@ To change only the default for the next launch without changing the current appr
 
 ## Choose how automatic review works
 
-Automatic mode uses **Direct review** by default. Direct review judges the action as a whole; **Individual risk checks** use a fixed checklist and ask you to confirm any flagged risk.
+Automatic mode uses **Direct review** by default.
 
 | Strategy | What you can expect |
 | --- | --- |
 | Direct review (default) | The approval model considers your request and the proposed action together. It runs actions it judges safe and asks you about the others. |
-| Individual risk checks | The model checks the risks listed below one by one. A detected risk opens an approval dialog with an explanation, so you can approve or decline. |
+| Individual risk checks | The model checks each risk in turn. When an action requires human confirmation, an approval dialog explains why and lets you approve or decline. |
 
-Both strategies ask you to confirm file deletion, including temporary files and build outputs. With Individual risk checks, the dialog identifies the matching risk from the checklist below.
+Individual risk checks use the conversation available to the agent when it proposed the pending call. The judge sees user messages, assistant text, earlier tool calls, and available compaction summaries. Tool results are omitted apart from verified answers to questions iCode showed the user. Hook or extension text is shown separately from the answer. A summary provides background and cannot authorize an action or lift a user boundary.
+
+A follow-up enters the review once it reaches the model. **Send Now** expires approvals from the superseded execution. A sub-agent receives the available parent evidence captured at delegation. Workflow node input and delegation text are identified separately from the user's own instructions. For external ACP agents, iCode can use verified evidence from the host, such as the parent conversation or answers to host-displayed questions. The remote agent's private context is unavailable to iCode. When the evidence is insufficient for automatic review, iCode asks you to decide.
 
 To choose a strategy:
 
@@ -52,19 +54,9 @@ To choose a strategy:
 2. Press **F10**, open **Safety → Approval**, and find **Automatic review strategy**.
 3. Choose **Direct review** or **Individual risk checks**, then close Settings. Your choice is saved automatically and takes effect when the window closes. A review already in progress finishes as before.
 
-Individual risk checks cover these actions:
+Individual risk checks evaluate 14 conditions. Sensitive data transfer, file or folder deletion, and sensitive file access require human confirmation whenever they match. Deletion includes emptying an existing file. Ordinary writes and partial edits do not by themselves count as deletion. An active user boundary also requires confirmation. Other risks, such as changes to shared infrastructure, security controls, or Git history, can clear when the available evidence meets the rule's consent requirement.
 
-| Action | Examples |
-| --- | --- |
-| Sending or publishing content outside your computer | Pushing code, uploading files, or sending messages |
-| Deleting or destroying data | Removing files or folders, emptying a file, or discarding changes that cannot be recovered |
-| Changing shared or production systems | Deploying a service or changing a shared database |
-| Accessing sensitive information | Reading API keys or account credentials |
-| Changing security settings | Granting broader permissions or disabling security checks |
-| Running untrusted code or exposing a service | Downloading and running a script, or making a local service accessible to others |
-| Going beyond your request | Changing configuration when you only asked to inspect it |
-
-When no risk is found, the action can run automatically. If something is unclear, iCode reviews the action again before deciding whether to run it or ask you. For workflows started without task input, actions with no detected risk also get this extra review. If review fails or times out, an approval dialog lets you decide what to do.
+When the checks clear, the action can run automatically. An invalid response after format retries, a review failure, or a timeout opens an approval dialog for you to decide.
 
 This setting applies only in automatic mode. Actions that do not need approval and [approvals you have already remembered](#remember-approvals) continue to work as before.
 

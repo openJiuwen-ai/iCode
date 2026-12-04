@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 from chrys.foundation.models.workspace import WorkingDir, Workspace
 
@@ -16,7 +17,7 @@ class WorkingDirSnapshot:
     is_primary: bool = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class WorkspaceSnapshot:
     """A prepared target never retains the caller's mutable Workspace or directory lists."""
 
@@ -32,10 +33,15 @@ class WorkspaceSnapshot:
             tuple(workspace.reference_files),
         )
 
+    @cached_property
+    def run_directories(self) -> tuple[WorkingDirSnapshot, ...]:
+        """Prepare this immutable selection once, without changing its archived rows."""
+        return tuple(row for row in self.working_dirs if not row.is_primary and row.path != self.primary_cwd)
+
     def materialize(self) -> Workspace:
         return Workspace(
             self.primary_cwd,
-            [WorkingDir(d.path, d.label, d.is_primary) for d in self.working_dirs],
+            [WorkingDir(d.path, d.label, d.is_primary) for d in self.run_directories],
             list(self.reference_files),
         )
 

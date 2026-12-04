@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeSkillDetails
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from chrys.foundation.config.settings_store import PreparedSettings
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.kernel import Agent, LoopRecorder
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
     from chrys.service.agent_middleware.injection import ConsumedInjection, InjectionMiddleware
     from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
     from chrys.service.approval.judge import ApprovalJudge
+    from chrys.service.approval.policy import ApprovalMode
     from chrys.service.context.compaction import UnifiedContextStrategy
     from chrys.service.context.compaction.last_words_state import LastWordsState
     from chrys.service.mcp.adapter import MCPAdapter
@@ -58,6 +61,12 @@ class LoadedAgent:
     async def aclose(self) -> None:
         """Close the owner of all resources in this build."""
         await self.prepared.aclose()
+
+    def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
+        prejudge_path = self.bindings.approval.set_approval_mode(mode)
+        if self.sub_agent_tools is not None:
+            self.sub_agent_tools.set_approval_mode(mode)
+        return prejudge_path
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

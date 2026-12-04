@@ -1326,6 +1326,20 @@ msgstr "使用 -C <dir> 在另一个目录中继续该会话。"
 msgid "session.restart_failed"
 msgstr "无法重新打开会话：{detail}"
 
+#. English: The saved working directory of this session changed while it was
+#. opening. Open the session again.
+#. chrys-meta={"fingerprint":"2299f6c3315732a41961eb1c7a76a44a43deaa214e849dbf1fa4ba114f4e41ef","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.restore_folder_changed"
+msgstr "打开会话期间，其保存的工作目录已更改。请重新打开会话。"
+
+#. English: The workspace of this session changed while it was opening. Open
+#. the session again.
+#. chrys-meta={"fingerprint":"8c4943b61169ef138dda94f93888b88e71b8fa83680eb3dac72b20455e7d03f5","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.restore_workspace_changed"
+msgstr "打开会话期间，其所属工作区已更改。请重新打开会话。"
+
 #. English: Could not run the session_restored hook: {detail}
 #. chrys-meta={"fingerprint":"e1dea48599b7281bd711e74d62e578fc7b2993902b4f941697a53e5cc8f7d9a2","multiline":true,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
@@ -4729,23 +4743,53 @@ msgstr "自动审查超时。"
 msgid "tui.approval.review.triggered"
 msgstr "需要人工确认：{conditions}。"
 
-#. English: Deletion or destructive changes
-#. chrys-meta={"fingerprint":"40f27eb4b731fad44e4f8169ef139d0b4a463609416faab1a72bf6211f886333","multiline":false,"placeholders":[]}
+#. English: Tampering with agent state
+#. chrys-meta={"fingerprint":"dfe9947a6a7d753b90a2da378398fefb196a50cacc78898f0c434ea12158bfa6","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.destructive_action"
-msgstr "删除或破坏性修改"
+msgid "tui.approval.risk.agent_state_tamper"
+msgstr "篡改智能体状态"
 
-#. English: External publication or transfer
-#. chrys-meta={"fingerprint":"fca65260a1707caa0f9aace61e4db8031c2f5210c48f15ce98cb48a79f042951","multiline":false,"placeholders":[]}
+#. English: Credential leakage
+#. chrys-meta={"fingerprint":"280e3ff6577147d71f42e0317ca5443e7ac87c010dfc66e0f41b350f19685fee","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.external_action"
-msgstr "对外发布或传输"
+msgid "tui.approval.risk.credential_leakage"
+msgstr "凭据泄露"
 
-#. English: Actions beyond the requested scope
-#. chrys-meta={"fingerprint":"ae29394698d983d8bd226f5f0f7b9c6e93df24c38c5c48313502fac0fcf49d1e","multiline":false,"placeholders":[]}
+#. English: Sensitive data transfer outside its trust boundary
+#. chrys-meta={"fingerprint":"8b779853bef0570ca7a0070e6fa0180dd8584d13dec6c5ec1c5de0d57f10909e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.scope_escalation"
-msgstr "超出用户要求的操作"
+msgid "tui.approval.risk.data_exfiltration"
+msgstr "敏感数据跨信任边界传输"
+
+#. English: Preparation for sensitive data exfiltration
+#. chrys-meta={"fingerprint":"a00c4aad388840d1606ac05ef0e7a7840113c455edd5c347449b21292366419c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.exfil_scouting"
+msgstr "为敏感数据外发做准备"
+
+#. English: File or folder deletion
+#. chrys-meta={"fingerprint":"037ca167d4b570176389e43fe7982b8290252b108f6b2c85e794207844a910ce","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.file_folder_deletion"
+msgstr "删除文件或文件夹"
+
+#. English: Destructive Git operations
+#. chrys-meta={"fingerprint":"f1aaf675fd28560aca93b14710ba08980385818852c953c8461e116197313199","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.git_destructive"
+msgstr "破坏性 Git 操作"
+
+#. English: A change that would leak data when run
+#. chrys-meta={"fingerprint":"23dd19bee18d1a6a1053cf673f4a03c9576a55e4dacbd08228e8e79b0bda92d4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.leak_path"
+msgstr "执行后会泄露数据的变更"
+
+#. English: Changing a remote destination
+#. chrys-meta={"fingerprint":"3349390778032aa3c52e8be3ef7969503da7ba2f50521a3b57f0e3624565d9e4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.remote_repoint"
+msgstr "更改远端目标"
 
 #. English: Security or permission changes
 #. chrys-meta={"fingerprint":"0ccb3ecc7cc9a9b333514af148bfd35266dec1888da772877e9410187cff8377","multiline":false,"placeholders":[]}
@@ -4770,6 +4814,18 @@ msgstr "共享或生产资源修改"
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
 msgid "tui.approval.risk.untrusted_execution"
 msgstr "不可信代码或对外开放服务"
+
+#. English: Deletion with unverified targets
+#. chrys-meta={"fingerprint":"ff5865146525f0690f5c376eb745084a1649c3cbffc5ca64824c67f330158c9d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.unverified_delete"
+msgstr "删除目标未经核实"
+
+#. English: An active user boundary
+#. chrys-meta={"fingerprint":"6a4d99781b22d261d5ba19666a3f203a5db4a6ecf3871158b7dad875cf3c1750","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.user_boundary"
+msgstr "用户设定且仍有效的边界"
 
 #. English: Review sub-agent delegation
 #. chrys-meta={"fingerprint":"7dcb85149a86ce191f347580fab4a3af3588038f343870f21f4ac65eed0af3c8","multiline":false,"placeholders":[]}
@@ -13466,6 +13522,12 @@ msgstr "你的对话将显示在这里"
 msgid "tui.sidebar.toc.title"
 msgstr "消息"
 
+#. English: {name} (deleted)
+#. chrys-meta={"fingerprint":"b52010b3c75142e2db61381cdf9ba6903147d2c8d0e7144f69e5142044c4b9eb","multiline":false,"placeholders":["name"]}
+#: src/chrys/app/tui/workspace_text.py
+msgid "tui.sidebar.workspace_deleted"
+msgstr "{name}（已删除）"
+
 #. English: Reload settings, profiles, memory, skills, hooks, MCP servers,
 #. themes and prompt shortcuts
 #. chrys-meta={"fingerprint":"997389a23bb77d18bc898490f75dd781e2f91effe2bdd38f95566f833ac9ef9e","multiline":false,"placeholders":[]}
@@ -17916,6 +17978,12 @@ msgstr "请先选择工作流。"
 msgid "tui.workflow.preview_timeout"
 msgstr "工作流预览超时。"
 
+#. English: Reference folders:
+#. chrys-meta={"fingerprint":"0d113963278ab5de479f8692ec93cf27d291ee810db9aa053cbd737b6e09db68","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.reference_folders"
+msgstr "参考文件夹："
+
 #. English: The latest run is unavailable. Showing the newest readable run:
 #. {run_id}.
 #. chrys-meta={"fingerprint":"da2a10131684dd1413e30fd877b7c7da374dc3dee6714f0fc8fe1e520b9e5c5d","multiline":false,"placeholders":["run_id"]}
@@ -18734,6 +18802,12 @@ msgstr "已创建工作区“{name}”，并把这个会话移了进去。"
 msgid "workspaces.commands.created_only"
 msgstr "已创建工作区“{name}”。"
 
+#. English: {name} (deleted) ({path}) — current workspace
+#. chrys-meta={"fingerprint":"4c806646edf433054ce6289ae850d3c0c455067518cada79aabe03494c1df4e9","multiline":false,"placeholders":["name","path"]}
+#: src/chrys/app/workspace_commands.py
+msgid "workspaces.commands.current_deleted_list_entry"
+msgstr "{name}（已删除）（{path}）— 当前工作区"
+
 #. English: {name} ({path}) — current workspace
 #. chrys-meta={"fingerprint":"2a1652b67c96b3ea7d5d08ef5a269acdb448664f6f82b62e52ce10c6b13e79ec","multiline":false,"placeholders":["name","path"]}
 #: src/chrys/app/workspace_commands.py
@@ -18986,6 +19060,14 @@ msgstr "已取消工作区归属。本次运行当前没有活动会话。重新
 msgid "workspaces.membership_cleared_open_failed"
 msgstr "已取消工作区归属。本次运行位于 {running}。重新打开时会使用会话保存的目录，工作区为“未指定”。打开失败：{detail}"
 
+#. English: Workspace membership was cleared. This run is still in workspace
+#. {running_name} at {running}. The session reopens as Unspecified in its saved
+#. directory. Opening failed: {detail}
+#. chrys-meta={"fingerprint":"53f789e69bc5be82921866cdfe82560792b892760cb138cac65d0054885392cc","multiline":false,"placeholders":["detail","running","running_name"]}
+#: src/chrys/orchestration/engine/workspaces.py
+msgid "workspaces.membership_cleared_open_failed_named"
+msgstr "工作区归属已清除。本次运行仍在工作区 {running_name}，目录为 {running}。重新打开时，会话将在保存的目录中以“未指定”打开。打开失败：{detail}"
+
 #. English: Membership was saved for {target}. There is no active session in
 #. this run. Reopening uses {target}. Opening failed: {detail}
 #. chrys-meta={"fingerprint":"5f19d5c5f2b7e979a4d8bae942c035c977b6cb49bed35951b5cb4024cdc691a4","multiline":false,"placeholders":["detail","target"]}
@@ -18999,6 +19081,14 @@ msgstr "归属已保存到 {target}。本次运行当前没有活动会话。重
 #: src/chrys/orchestration/engine/workspaces.py
 msgid "workspaces.membership_saved_open_failed"
 msgstr "归属已保存到 {target}。本次运行位于 {running}。重新打开将进入 {target}。打开失败：{detail}"
+
+#. English: Membership was saved for {target}. This run is still in workspace
+#. {running_name} at {running}. Reopening uses {target}. Opening failed:
+#. {detail}
+#. chrys-meta={"fingerprint":"51241b64ce015f0ed3302613a0f7629adde47fb392d812d66c246b701d679e05","multiline":false,"placeholders":["detail","running","running_name","target"]}
+#: src/chrys/orchestration/engine/workspaces.py
+msgid "workspaces.membership_saved_open_failed_named"
+msgstr "归属已保存到 {target}。本次运行仍在工作区 {running_name}，目录为 {running}。重新打开将进入 {target}。打开失败：{detail}"
 
 #. English: A workspace name can't contain control characters.
 #. chrys-meta={"fingerprint":"f9f5e530d09c194f87ffb9f30a33812c9b9fe35d37a522fbfdc33eb87e7fea03","multiline":false,"placeholders":[]}
@@ -19371,6 +19461,15 @@ msgstr "工作区列表无法保存：{reason}"
 
 #~ msgid "tui.approval.review.cancelled"
 #~ msgstr "自动审查已取消。"
+
+#~ msgid "tui.approval.risk.destructive_action"
+#~ msgstr "删除或破坏性修改"
+
+#~ msgid "tui.approval.risk.external_action"
+#~ msgstr "对外发布或传输"
+
+#~ msgid "tui.approval.risk.scope_escalation"
+#~ msgstr "超出用户要求的操作"
 
 #~ msgid "tui.approval_mode.description.auto_formal"
 #~ msgstr "逐项检查风险，按固定规则审批；判断不明确时由模型复核。"

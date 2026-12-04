@@ -88,7 +88,9 @@ async def test_acp_session_catalog_probes_do_not_block_unrelated_sessions(
     if operation == "active-load":
         await server.load_session("saved", cwd=str(primary))
 
-    path_to_hold = str(reference if operation in {"list", "active-load"} else primary)
+    # An active load that names the installed roots verbatim needs no disk check; another spelling does.
+    reference_spelling = os.path.join(str(reference), ".")
+    path_to_hold = {"list": str(reference), "active-load": reference_spelling}.get(operation, str(primary))
     entered, release = Event(), Event()
     loop_thread = current_thread()
     resolve = session_manager.resolve_workspace_directory
@@ -106,7 +108,9 @@ async def test_acp_session_catalog_probes_do_not_block_unrelated_sessions(
         "list": lambda: server.list_sessions(cwd=str(primary)),
         "list-disjoint": lambda: server.list_sessions(cwd=str(unrelated_cwd)),
         "cold-load": lambda: server.load_session("saved", cwd=str(primary)),
-        "active-load": lambda: server.load_session("saved", cwd=str(primary), additional_directories=[str(reference)]),
+        "active-load": lambda: server.load_session(
+            "saved", cwd=str(primary), additional_directories=[reference_spelling]
+        ),
         "delete": lambda: server.delete_session("saved", cwd=str(primary)),
     }[operation]()
     async with running_task(request) as pending:

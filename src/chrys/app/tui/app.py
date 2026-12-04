@@ -1392,6 +1392,8 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             return SESSION_NOT_FOUND.bind(session_id=selector)
         if workspace_start:
             # --workspace never falls back to another folder or workspace: it exits.
+            if isinstance(outcome, Error) and outcome.display_message is not None:
+                raise RuntimeError(render_str(self.localizer, outcome.display_message))
             if outcome == "declined":
                 status = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_DECLINED.bind())
                 restart = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_RESTART.bind())

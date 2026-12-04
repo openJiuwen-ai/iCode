@@ -64,6 +64,9 @@ class _FakeExecutor:
         self.scope_fingerprint: str | None = None
         self.ask_user_evidence = AskUserEvidenceRegistry()
 
+    def set_approval_mode(self, mode) -> None:
+        self.approval_mode = mode
+
     def set_service_prefix(self, state: object) -> None:
         self.service_prefix = state
 
