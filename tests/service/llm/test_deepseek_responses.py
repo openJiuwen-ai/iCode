@@ -599,3 +599,181 @@ def test_deepseek_forced_stateless_search_history_round_trip() -> None:
             "action": {"type": "search", "query": "Chrys"},
         }
     ]
+
+
+_PADDED_REASONING = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": " "}]}
+
+
+def _call_with_id(call_id: str) -> Content:
+    return Content.from_function_call(
+        call_id,
+        "lookup",
+        arguments="{}",
+        additional_properties={"fc_id": f"fc_{call_id}"},
+    )
+
+
+def _result_with_id(call_id: str, output: str = "ok") -> Content:
+    return Content.from_function_result(call_id, result=output)
+
+
+def test_deepseek_pads_missing_reasoning_on_trailing_tool_call() -> None:
+    history = [
+        Message("user", [Content.from_text("ask me")]),
+        Message("assistant", [_call_with_id("call_1")]),
+        Message("tool", [_result_with_id("call_1", "Error: Tool execution was interrupted.")]),
+    ]
+
+    replayed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+
+    assert _item_types(replayed) == ["message", "reasoning", "function_call", "function_call_output"]
+    assert replayed[1] == _PADDED_REASONING
+
+
+def test_deepseek_pads_before_assistant_text_and_tool_call() -> None:
+    history = [
+        Message("user", [Content.from_text("go")]),
+        Message("assistant", [Content.from_text("calling tool"), _call_with_id("call_1")]),
+        Message("tool", [_result_with_id("call_1")]),
+    ]
+
+    replayed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+
+    assert _item_types(replayed) == ["message", "reasoning", "message", "function_call", "function_call_output"]
+    assert replayed[1] == _PADDED_REASONING
+    assert replayed[2]["role"] == "assistant"
+
+
+def test_deepseek_pads_only_missing_step_in_multi_step_trailing_turn() -> None:
+    history = [
+        Message("user", [Content.from_text("go")]),
+        Message("assistant", [_reasoning(text="real thinking", reasoning_text=True), _call_with_id("call_1")]),
+        Message("tool", [_result_with_id("call_1")]),
+        Message("assistant", [_call_with_id("call_2")]),
+        Message("tool", [_result_with_id("call_2")]),
+    ]
+
+    replayed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+
+    assert _item_types(replayed) == [
+        "message",
+        "reasoning",
+        "function_call",
+        "function_call_output",
+        "reasoning",
+        "function_call",
+        "function_call_output",
+    ]
+    assert replayed[1]["content"] == [{"type": "reasoning_text", "text": "real thinking"}]
+    assert replayed[4] == _PADDED_REASONING
+
+
+def test_deepseek_pads_once_for_parallel_tool_calls() -> None:
+    history = [
+        Message("user", [Content.from_text("go")]),
+        Message("assistant", [_call_with_id("call_1"), _call_with_id("call_2")]),
+        Message("tool", [_result_with_id("call_1"), _result_with_id("call_2")]),
+    ]
+
+    replayed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+
+    assert _item_types(replayed) == [
+        "message",
+        "reasoning",
+        "function_call",
+        "function_call",
+        "function_call_output",
+        "function_call_output",
+    ]
+    assert replayed[1] == _PADDED_REASONING
+
+
+def test_deepseek_pads_after_dropping_foreign_chat_completions_reasoning_in_trailing_turn() -> None:
+    foreign = _reasoning(text="kimi thought", marker="reasoning_content")
+    history = [
+        Message("user", [Content.from_text("go")]),
+        Message("assistant", [foreign, _call_with_id("call_1")]),
+        Message("tool", [_result_with_id("call_1")]),
+    ]
+
+    replayed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+
+    assert _item_types(replayed) == ["message", "reasoning", "function_call", "function_call_output"]
+    assert replayed[1] == _PADDED_REASONING
+
+
+def test_deepseek_does_not_pad_earlier_completed_turns() -> None:
+    history = [
+        Message("user", [Content.from_text("turn 1")]),
+        Message("assistant", [_call_with_id("call_1")]),
+        Message("tool", [_result_with_id("call_1")]),
+        Message("assistant", [Content.from_text("done")]),
+        Message("user", [Content.from_text("turn 2")]),
+        Message("assistant", [_call_with_id("call_2")]),
+        Message("tool", [_result_with_id("call_2")]),
+    ]
+
+    replayed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES, request_has_tools=True)
+
+    assert _item_types(replayed) == [
+        "message",
+        "function_call",
+        "function_call_output",
+        "message",
+        "message",
+        "reasoning",
+        "function_call",
+        "function_call_output",
+    ]
+    assert replayed[5] == _PADDED_REASONING
+
+
+def test_deepseek_does_not_pad_without_user_message() -> None:
+    no_user = [
+        Message("assistant", [_call_with_id("call_1")]),
+        Message("tool", [_result_with_id("call_1")]),
+    ]
+
+    assert _item_types(
+        encode_input(no_user, service_side=False, variant=DEEPSEEK_RESPONSES, request_has_tools=True)
+    ) == ["function_call", "function_call_output"]
+
+
+def test_deepseek_does_not_pad_under_service_side() -> None:
+    # Assistant text survives service_side encoding (unlike function_call), so
+    # this directly exercises the `not service_side` guard.
+    history = [
+        Message("user", [Content.from_text("go")]),
+        Message("assistant", [Content.from_text("partial reply")]),
+    ]
+
+    assert _item_types(
+        encode_input(history, service_side=True, variant=DEEPSEEK_RESPONSES, request_has_tools=True)
+    ) == ["message", "message"]
+
+
+def test_deepseek_pads_trailing_assistant_text_only_when_tools_present() -> None:
+    history = [
+        Message("user", [Content.from_text("go")]),
+        Message("assistant", [Content.from_text("partial reply")]),
+    ]
+    tool_spec = {"type": "function", "name": "ping", "parameters": {"type": "object", "properties": {}}}
+
+    with_tools = build_request(history, {"tools": [tool_spec]}, model=_MODEL, variant=DEEPSEEK_RESPONSES)
+    without_tools = build_request(history, {}, model=_MODEL, variant=DEEPSEEK_RESPONSES)
+
+    assert _item_types(with_tools["input"]) == ["message", "reasoning", "message"]
+    assert with_tools["input"][1] == _PADDED_REASONING
+    assert _item_types(without_tools["input"]) == ["message", "message"]
+
+
+def test_openai_responses_does_not_pad_trailing_reasoning() -> None:
+    history = [
+        Message("user", [Content.from_text("go")]),
+        Message("assistant", [_call_with_id("call_1")]),
+        Message("tool", [_result_with_id("call_1")]),
+    ]
+
+    replayed = encode_input(history, service_side=False, variant=OPENAI_RESPONSES, request_has_tools=True)
+
+    assert _item_types(replayed) == ["message", "function_call", "function_call_output"]

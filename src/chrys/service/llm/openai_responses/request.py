@@ -88,7 +88,14 @@ def build_request(
     if not request.get("include"):
         request.pop("include", None)
 
-    request_input = encode_input(messages, service_side=service_side, variant=variant, origin=origin)
+    tools = encode_tools(options.get("tools"))
+    request_input = encode_input(
+        messages,
+        service_side=service_side,
+        variant=variant,
+        origin=origin,
+        request_has_tools=bool(tools),
+    )
     if not request_input:
         raise ChatClientInvalidRequestException("Messages are required for chat completions")
     request["input"] = request_input
@@ -103,7 +110,7 @@ def build_request(
         handle = "conversation" if conversation_id.startswith("conv_") else "previous_response_id"
         request[handle] = conversation_id
 
-    if tools := encode_tools(options.get("tools")):
+    if tools:
         request["tools"] = tools
         if (choice := options.get("tool_choice")) and (mode := validate_tool_mode(choice)) is not None:
             request["tool_choice"] = _tool_choice(mode)

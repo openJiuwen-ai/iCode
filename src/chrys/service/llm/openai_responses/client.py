@@ -75,13 +75,24 @@ class ResponsesVariant:
     encrypted_reasoning: bool
     # Usage reports DeepSeek's prompt-cache hits.
     reports_prompt_cache_hits: bool
+    # Trailing-turn assistant steps require a non-empty ``reasoning_text``
+    # item when tools are in play (DeepSeek thinking mode rejects missing
+    # or empty ``reasoning_text`` with HTTP 400).
+    pad_trailing_reasoning: bool = False
 
 
 OPENAI_RESPONSES = ResponsesVariant(
-    hosted_provider="openai", stateless=False, encrypted_reasoning=True, reports_prompt_cache_hits=False
+    hosted_provider="openai",
+    stateless=False,
+    encrypted_reasoning=True,
+    reports_prompt_cache_hits=False,
 )
 DEEPSEEK_RESPONSES = ResponsesVariant(
-    hosted_provider="deepseek-openai", stateless=True, encrypted_reasoning=False, reports_prompt_cache_hits=True
+    hosted_provider="deepseek-openai",
+    stateless=True,
+    encrypted_reasoning=False,
+    reports_prompt_cache_hits=True,
+    pad_trailing_reasoning=True,
 )
 
 
