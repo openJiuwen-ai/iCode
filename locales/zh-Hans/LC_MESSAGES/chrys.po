@@ -5346,11 +5346,12 @@ msgstr ""
 "顺便问被 hook 拦截。\n"
 "{reason}"
 
-#. English: A side question is running. Close it before asking another.
-#. chrys-meta={"fingerprint":"92de309b7e58326a7a78075ea3ab636f35d994e05a08866dc47bcad10ac6d064","multiline":false,"placeholders":[]}
+#. English: A side question is still running. Wait for it to finish, or ask a
+#. follow-up inside the card.
+#. chrys-meta={"fingerprint":"2ea3e6b4849d8a23b458676f97d0d908ed0e1b9395aaccd18396407a9e83449c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/btw.py
 msgid "tui.btw.busy"
-msgstr "顺便问正在进行，请先关闭后再提问。"
+msgstr "当前顺便问仍在运行，请等待完成，或直接在卡片内继续追问。"
 
 #. English: Close (Esc)
 #. chrys-meta={"fingerprint":"b09f4877f716a524b31df2f4863094c5298400fbb96c37dc6c61e80c63dbb2f7","multiline":false,"placeholders":[]}
@@ -10204,6 +10205,12 @@ msgstr "连接选项"
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.correction_separator"
 msgstr "，"
+
+#. English: Model profile file was not found on disk; removed the stale entry.
+#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.delete.file_missing"
+msgstr "模型配置文件在磁盘上已不存在，已从列表中移除过时条目。"
 
 #. English: Extra Options
 #. chrys-meta={"fingerprint":"b731f916669e207f09e253cf50283ccb867c089c766b049a2d5d59f0ee8ac345","multiline":false,"placeholders":[]}
@@ -20082,9 +20089,3 @@ msgstr "工作区列表无法保存：{reason}"
 #~ msgid "workspaces.registry_invalid_row"
 #~ msgstr "无法读取 {path} 中的工作区列表。第 {row} 条的 {field} 字段有误：{reason}"
 
-
-#. English: Model profile file was not found on disk; removed the stale entry.
-#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/models/screen.py
-msgid "tui.model_config.delete.file_missing"
-msgstr "模型配置文件在磁盘上已不存在，已从列表中移除过时条目。"

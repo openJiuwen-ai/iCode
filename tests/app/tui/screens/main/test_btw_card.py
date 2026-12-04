@@ -1143,3 +1143,89 @@ async def test_a_card_of_one_row_keeps_its_text_clear_of_the_controls(
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         assert panel.has_class("-cramped")
         assert page.content_region.right <= controls.region.x
+
+
+@pytest.mark.parametrize("focus_target", ["composer", "page"])
+async def test_page_keys_scroll_the_side_card_while_it_has_focus(tmp_path: Path, focus_target: str) -> None:
+    """PageUp, PageDown and Ctrl+End scroll the card — not the main chat — while focus is inside the card."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        chat = app.screen.query_one(ChatPanel)
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        composer = panel.query_one(BtwFollowUpInput)
+
+        for index in range(25):
+            await chat.add_user_message(f"chat line {index}\n" * 3)
+        await wait_for(lambda: chat.max_scroll_y > 0 and screen_is_settled(app, app.screen), pilot=pilot)
+        chat.scroll_end(animate=False)
+
+        answer = "\n\n".join(f"side line {index}" for index in range(40))
+        await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "Why?", answer))
+        await wait_for(
+            lambda: page.max_scroll_y > 0 and page.scroll_y > 0 and screen_is_settled(app, app.screen),
+            pilot=pilot,
+            description="side card overflows and lands near bottom",
+        )
+
+        if focus_target == "composer":
+            assert panel.focus_composer() is True
+            await wait_for(lambda: app.focused is composer, pilot=pilot)
+        else:
+            page.focus()
+            await wait_for(lambda: app.focused is page, pilot=pilot)
+
+        chat_y = chat.scroll_y
+        card_y = page.scroll_y
+        await pilot.press("pageup")
+        await wait_for(lambda: page.scroll_y < card_y, pilot=pilot, description="PageUp scrolled the side card")
+        assert chat.scroll_y == chat_y
+
+        after_up = page.scroll_y
+        await pilot.press("pagedown")
+        await wait_for(lambda: page.scroll_y > after_up, pilot=pilot, description="PageDown scrolled the side card")
+        assert chat.scroll_y == chat_y
+
+        page.scroll_home(animate=False)
+        await wait_for(lambda: page.scroll_y == 0, pilot=pilot)
+        await pilot.press("ctrl+end")
+        await wait_for(
+            lambda: page.scroll_y == page.max_scroll_y,
+            pilot=pilot,
+            description="Ctrl+End jumped the side card to the bottom",
+        )
+        assert chat.scroll_y == chat_y
+
+        # Returning focus to the main input restores PageUp to the main chat.
+        app.screen.query_one("#chat-input", TextArea).focus()
+        await wait_for(lambda: app.focused is app.screen.query_one("#chat-input", TextArea), pilot=pilot)
+        card_bottom = page.scroll_y
+        await pilot.press("pageup")
+        await wait_for(lambda: chat.scroll_y < chat_y, pilot=pilot, description="PageUp scrolled the main chat")
+        assert page.scroll_y == card_bottom
+
+
+async def test_page_keys_in_a_short_side_card_do_not_scroll_the_main_chat(tmp_path: Path) -> None:
+    """When the focused card fits without scrolling, PageUp stays a no-op instead of scrolling the chat behind it."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 44)) as pilot:
+        chat = app.screen.query_one(ChatPanel)
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        composer = panel.query_one(BtwFollowUpInput)
+
+        for index in range(25):
+            await chat.add_user_message(f"chat line {index}\n" * 3)
+        await wait_for(lambda: chat.max_scroll_y > 0 and screen_is_settled(app, app.screen), pilot=pilot)
+        chat.scroll_end(animate=False)
+
+        await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "Short?", "Yes."))
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        assert page.max_scroll_y == 0
+        assert panel.focus_composer() is True
+        await wait_for(lambda: app.focused is composer, pilot=pilot)
+
+        chat_y = chat.scroll_y
+        await pilot.press("pageup")
+        await pilot.pause()
+        assert chat.scroll_y == chat_y

@@ -5310,8 +5310,9 @@ msgstr ""
 msgid "tui.btw.blocked"
 msgstr ""
 
-#. English: A side question is running. Close it before asking another.
-#. chrys-meta={"fingerprint":"92de309b7e58326a7a78075ea3ab636f35d994e05a08866dc47bcad10ac6d064","multiline":false,"placeholders":[]}
+#. English: A side question is still running. Wait for it to finish, or ask a
+#. follow-up inside the card.
+#. chrys-meta={"fingerprint":"2ea3e6b4849d8a23b458676f97d0d908ed0e1b9395aaccd18396407a9e83449c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/btw.py
 msgid "tui.btw.busy"
 msgstr ""
@@ -9986,6 +9987,12 @@ msgstr ""
 msgid "tui.model_config.correction_separator"
 msgstr ""
 
+#. English: Model profile file was not found on disk; removed the stale entry.
+#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.delete.file_missing"
+msgstr ""
+
 #. English: Extra Options
 #. chrys-meta={"fingerprint":"b731f916669e207f09e253cf50283ccb867c089c766b049a2d5d59f0ee8ac345","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/models/screen.py
@@ -10585,12 +10592,6 @@ msgstr ""
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.warning.responses_store_continuation"
 msgstr ""
-#. English: Model profile file was not found on disk; removed the stale entry.
-#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/models/screen.py
-msgid "tui.model_config.delete.file_missing"
-msgstr ""
-
 
 #. English: Set up model
 #. chrys-meta={"fingerprint":"f1ef5c854f61637720b4f43175c18baa5e04582d0692aeaf615eed03015f9e58","multiline":false,"placeholders":[]}

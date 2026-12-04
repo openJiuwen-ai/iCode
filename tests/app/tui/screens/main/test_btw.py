@@ -398,14 +398,10 @@ async def test_clicking_chat_text_still_returns_the_keyboard_to_the_main_input(
         )
 
 
-async def test_a_finished_main_turn_takes_the_keyboard_back_from_the_card(
+async def test_a_finished_main_turn_keeps_focus_in_the_card_composer(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The main bar outranks the card: a finished main turn takes the keyboard back.
-
-    The handback is a turn-end event, not a lock — afterwards a click on the card's
-    text returns to the card's composer again.
-    """
+    """Finishing a main turn does not yank keyboard focus away from the side card's composer."""
     side = SideAnswer()
     monkeypatch.setattr(side_questions, "answer_side_question", side)
     async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 36)) as session:
@@ -429,22 +425,27 @@ async def test_a_finished_main_turn_takes_the_keyboard_back_from_the_card(
             description="the card took the keyboard while the main turn ran",
         )
 
+        composer.load_text("and what about backoff")
         hold.release()
         await turn_finished(session)
         await wait_for(
-            lambda: session.chat.has_focus,
+            lambda: not session.main._state.run.agent_running,
             pilot=session.pilot,
-            description="the finished main turn takes the keyboard back",
+            description="main turn stopped",
         )
+        assert session.app.focused is composer
+        assert composer.text == "and what about backoff"
         assert panel.running
 
         await click_when_settled(
-            session.pilot, panel.query_one(BtwQuestion).query_one(VirtualizedMarkdown), offset=(3, 0)
+            session.pilot,
+            session.main.query_one(ChatPanel).query_one(UserMessage).query_one(VirtualizedMarkdown),
+            offset=(2, 0),
         )
         await wait_for(
-            lambda: session.app.focused is composer,
+            lambda: session.chat.has_focus,
             pilot=session.pilot,
-            description="a click on the card's text returns to its composer",
+            description="clicking the main chat still returns focus to the main input",
         )
 
 

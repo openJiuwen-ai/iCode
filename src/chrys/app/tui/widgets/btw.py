@@ -193,6 +193,20 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         bottom = min(max(target.virtual_region.bottom - height, 0), self.max_scroll_y)
         self.scroll_to(y=bottom, animate=False, immediate=True)
 
+    def user_scroll_page(self, direction: int) -> None:
+        """Scroll one viewport page in *direction* (-1 up, +1 down), dropping pending auto-positioning."""
+        self._reveal_target = self._reveal_row = None
+        self._pull_target = None
+        base = self.scroll_target_y if self.app.animator.is_being_animated(self, "scroll_y") else self.scroll_y
+        distance = direction * self.scrollable_content_region.height
+        self.scroll_to(y=base + distance, animate=False, immediate=True)
+
+    def jump_to_bottom(self) -> None:
+        """Jump straight to the bottom of the card's transcript, dropping pending auto-positioning."""
+        self._reveal_target = self._reveal_row = None
+        self._pull_target = None
+        self.scroll_to(y=self.max_scroll_y, animate=False, immediate=True)
+
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
         if new_value != min(self._reveal_scroll_y, self.max_scroll_y):

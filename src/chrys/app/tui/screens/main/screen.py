@@ -1339,7 +1339,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if action == "go_back":
             return self._dashboard_visible()
         suggestions_active = (
-            self._suggestions_active_for_bindings()
+            self._active_btw_page() is None and self._suggestions_active_for_bindings()
             if action in {"chat_page_up", "chat_page_down", "chat_scroll_bottom"}
             else False
         )
@@ -2172,16 +2172,37 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         self._input_flow.submit_user_text(text, draft)
 
+    def _active_btw_page(self) -> BtwPage | None:
+        """Return the open side-question page when keyboard focus sits inside its card."""
+        focused = self.focused
+        if focused is None:
+            return None
+        # Walk the focused widget's ancestor chain (O(depth)) instead of querying the
+        # screen DOM, so refresh_bindings()/check_action never scan ChatPanel's messages.
+        panel = next((node for node in focused.ancestors_with_self if isinstance(node, BtwPanel)), None)
+        if panel is None or not panel.display:
+            return None
+        return panel.query_one_optional(BtwPage)
+
     def action_chat_page_up(self) -> None:
-        """Scroll the transcript up one page, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) up one page."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.user_scroll_page(-1)
+            return
         self.query_one(ChatPanel).user_scroll_page(-1)
 
     def action_chat_page_down(self) -> None:
-        """Scroll the transcript down one page, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) down one page."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.user_scroll_page(1)
+            return
         self.query_one(ChatPanel).user_scroll_page(1)
 
     def action_chat_scroll_bottom(self) -> None:
-        """Scroll the transcript to the bottom, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) to the bottom."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.jump_to_bottom()
+            return
         self.query_one(ChatPanel).jump_to_bottom()
 
     # ------------------------------------------------------------------ #
@@ -3204,7 +3225,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _apply_agent_running_state(self, running: bool) -> None:
         was_running = self._state.run.agent_running
         self._state.run.agent_running = running
-        turn_ended = False
         if running:
             self._state.run.turn_end_check_pending = True
             if not was_running:
@@ -3226,8 +3246,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             # workspace switch discards the snapshot instead (see
             # ``on_workspace_updated``).
             self._suggestions.mark_file_index_stale()
-            turn_ended = self._state.run.turn_end_check_pending
-            if turn_ended:
+            if self._state.run.turn_end_check_pending:
                 self._state.run.turn_end_check_pending = False
                 self._workspace_actions.check_after_turn()
         input_bar = self.query_one(InputBar)
@@ -3238,14 +3257,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._state.pending_injection.clear()
             if input_bar.locked:
                 input_bar.unlock_and_keep()
-            elif turn_ended and isinstance(self.focused, BtwFollowUpInput):
-                # A turn that just finished takes the keyboard back from the card's
-                # composer: the main bar outranks the side question card, and the
-                # user's next word goes there. ``turn_ended`` gates this to the one
-                # stop that ends a real turn — a redundant stop delivery (a
-                # session-in-use error arrives with no turn of its own) must not
-                # yank the keyboard while the card's follow-up is being typed.
-                input_bar.focus_input()
         self.refresh_bindings()
         # Auto-dismiss interrupt confirmation when agent stops
         if not running and self._state.overlays.interrupt_confirm_active:

@@ -31,7 +31,10 @@ if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.models.side_questions import SideQuestionEntry
 
-BTW_BUSY = msg("tui.btw.busy", fallback="A side question is running. Close it before asking another.")
+BTW_BUSY = msg(
+    "tui.btw.busy",
+    fallback="A side question is still running. Wait for it to finish, or ask a follow-up inside the card.",
+)
 
 
 class BtwController:
