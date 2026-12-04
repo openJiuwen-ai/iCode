@@ -20,7 +20,7 @@ from chrys.app.tui.screens.sessions.presenter import (
     directory_display,
 )
 from chrys.app.tui.screens.sessions.screen import SessionsScreen, _SessionTable
-from chrys.app.tui.util.formatting import elide_end, elide_middle, elide_middle_whole
+from chrys.app.tui.util.formatting import elide_end, elide_middle
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
 from chrys.foundation.config.settings import Settings
 from chrys.service.state.store import WorkflowSessionMeta
@@ -43,6 +43,9 @@ from tests.support.workspace_registry import registry as registry
 
 _WIDE = (160, 40)
 """A screen where the table leaves the Workspace column its whole 16-cell cap."""
+
+ELLIPSIS = "…"
+"""The mark ``elide_middle`` puts where it removed text."""
 
 
 def _assigned(registry: WorkspaceRegistry, store: FakeSessionStore, index: int, workspace_id: str | None) -> None:
@@ -591,14 +594,20 @@ async def test_opening_starts_listing_before_the_registry_read_finishes(registry
         ("ab👨\u200d👩\u200d👧-👨\u200d👩\u200d👧cd", 7, "ab…cd"),
     ],
 )
-def test_a_narrowed_directory_keeps_whole_graphemes_within_its_cells(text, width, middle):
-    assert elide_middle_whole(text, width) == middle
+def test_a_narrowed_directory_stays_within_its_cells_without_showing_half_a_glyph(text, width, middle):
+    """A narrowed directory cell never overruns its cells and never shows half a visible glyph.
+
+    "Half a glyph" is about what a person sees: an emoji sequence or a flag pair is
+    kept or dropped whole. A joiner left hanging on the cut is stripped instead of
+    printed, because it draws nothing on its own.
+    """
+    assert elide_middle(text, width) == middle
     for budget in range(cell_len(text) + 1):
-        assert cell_len(elide_middle_whole(text, budget)) <= budget
+        assert cell_len(elide_middle(text, budget)) <= budget
 
 
 async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_path):
-    """The 24-cell directory keeps whole graphemes; the narrowed cell starts from the folder name."""
+    """The 24-cell directory keeps its flag whole; the narrowed cell starts from the folder name."""
     registry.create("Team", str(tmp_path))
     store = FakeSessionStore(1)
     store.sessions[0].primary_cwd = "/work/workbench-data-🇨🇳-build2026"
@@ -608,7 +617,7 @@ async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_pat
         await wait_for_load_idle(screen, pilot)
         row = screen._rows[0]
         directory = row.cells["directory"]
-        # The flag is one grapheme, so the cell holds it whole or not at all.
+        # A flag is one visible glyph, so the text holds it whole or not at all.
         assert cell_len(directory) <= 24
         assert directory.count("🇨") == directory.count("🇳"), f"{directory!r} kept half a flag"
         screen._column_widths["directory"] = 23
@@ -617,7 +626,7 @@ async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_pat
 
 
 async def test_a_directory_fragment_still_finds_its_session_after_narrowing(registry):
-    """The Directory cell holds the 24-cell text the search reads, cut at whole graphemes."""
+    """The Directory cell holds the 24-cell text the search reads, with no half flag in it."""
     store = FakeSessionStore(2)
     store.sessions[0].primary_cwd = "/work/workbench-☀️x-build-output"
     screen = SessionsScreen(store, workspaces=registry)
@@ -638,13 +647,15 @@ async def test_a_directory_fragment_still_finds_its_session_after_narrowing(regi
         assert list(table.rows) == ["session-0"]
 
 
-async def test_the_stored_directory_text_keeps_whole_clusters(registry):
-    """The 24-cell text the search reads must come from the whole-cluster cut.
+async def test_the_stored_directory_text_fits_its_cells_with_whole_flags(registry):
+    """The 24-cell text the search reads spends at most its budget and holds no half flag.
 
-    ``elide_middle`` may split a cluster to spend the budget exactly; the listing must
-    not, or a query could match half a flag that the cell never shows.
+    Behaviour, not implementation: the flag here straddles the cut, so a cut that
+    split the pair would leave a lone regional indicator — a visible half flag —
+    and the parity check catches it. The budget is an upper bound because a
+    two-cell cluster cannot always be made to end exactly on the cap.
     """
-    cwd = "/work/abcdefghija\u200d🇨🇳yyyyyyyyyyyy"
+    cwd = "/work/" + "🇨🇳\ufe0f" * 13
     store = FakeSessionStore(1)
     store.sessions[0].primary_cwd = cwd
     screen = SessionsScreen(store, workspaces=registry)
@@ -654,12 +665,9 @@ async def test_the_stored_directory_text_keeps_whole_clusters(registry):
         await wait_for_row_count(table, pilot, 1)
         name = directory_display(cwd)
         directory = screen._rows[0].cells["directory"]
-        # This name is what tells the two cuts apart: elide_middle strips the dangling
-        # joiner and spends the cells on the flag split that whole clusters refuse.
-        assert elide_middle(name, 24) != elide_middle_whole(name, 24), "the fixture no longer discriminates"
-        assert directory == elide_middle_whole(name, 24), f"{directory!r} is not the whole-cluster cut"
-        assert directory != elide_middle(name, 24), f"{directory!r} came from the budget-exact cut"
-        assert cell_len(directory) <= 24
+        assert cell_len(directory) <= 24, f"{directory!r} spends {cell_len(directory)} of its 24 cells"
+        assert directory.count("🇨") == directory.count("🇳"), f"{directory!r} kept half a flag"
+        assert ELLIPSIS in directory and directory != name, f"{directory!r} was not elided"
 
 
 async def test_a_squeezed_directory_column_still_finds_its_session(registry, tmp_path):

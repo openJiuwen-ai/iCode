@@ -59,7 +59,7 @@ from chrys.app.tui.screens.sessions.presenter import (
     surface_label,
     workflow_status_labels,
 )
-from chrys.app.tui.util.formatting import elide_end, elide_middle_whole, title_display
+from chrys.app.tui.util.formatting import elide_end, elide_middle, title_display
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
 from chrys.app.tui.widgets import (
     Checkbox,
@@ -827,10 +827,11 @@ class SessionsScreen(BaseDialog[SessionPick | None]):
         if column.key == "workspace" and (width := self._column_widths.get("workspace")) is not None:
             cell = elide_end(cell, width)
         if column.key == "directory" and (width := self._column_widths.get("directory")) is not None:
-            # From the whole folder name, not the stored 24-cell text: both cut at
-            # whole clusters, so the cell never shows half of one and never inherits
-            # the stored text's ellipsis. Widths match; the head can be one cell shorter.
-            cell = elide_middle_whole(_shown_cell(directory_display(row.cwd)), width)
+            # Same function and budget as the 24-cell text the search reads, so a
+            # narrow cell's head is a prefix of the stored head and its tail a suffix
+            # of the stored tail. Cutting from the whole folder name keeps the stored
+            # text's own ellipsis out of the cell.
+            cell = elide_middle(_shown_cell(directory_display(row.cwd)), width)
         value = Text(cell, justify="right" if column.numeric else "left")
         if highlight:
             if column.searched:

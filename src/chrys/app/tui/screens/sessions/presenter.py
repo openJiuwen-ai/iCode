@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from chrys.app.tui.util.formatting import elide_middle_whole, format_byte_size, title_display
+from chrys.app.tui.util.formatting import elide_middle, format_byte_size, title_display
 from chrys.app.tui.util.time_ago import time_ago
 from chrys.foundation.i18n import MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
@@ -221,7 +221,7 @@ def column_by_key(key: str, *, workflow: bool = False) -> SessionColumn:
 def _identity_cells(meta: SessionMeta, cwd: str) -> dict[str, str]:
     return {
         "id": session_short_id(meta.session_id),
-        "directory": elide_middle_whole(directory_display(cwd), _DIRECTORY_MAX_WIDTH),
+        "directory": elide_middle(directory_display(cwd), _DIRECTORY_MAX_WIDTH),
     }
 
 
@@ -272,8 +272,12 @@ def _searchable_haystack(cells: dict[str, str]) -> str:
 
     These are the cells before the table fits them to the window: the full
     title and workspace name, and the directory name already capped at
-    ``_DIRECTORY_MAX_WIDTH``. Text the window then hides is still found; the
-    row tooltip shows it whole, with the match highlighted.
+    ``_DIRECTORY_MAX_WIDTH`` cells. Text the window then hides is still found;
+    the row tooltip shows it whole, with the match highlighted.
+
+    The directory cap is a budget, not a guarantee: it is cut at grapheme
+    clusters, so a two-cell flag is kept whole or dropped whole and the result
+    can come out one cell short of 24 rather than split a cluster on the cut.
 
     Deliberately NOT the full session UUID or full cwd path — matching text
     the table doesn't display reads as a false positive (a row appears with

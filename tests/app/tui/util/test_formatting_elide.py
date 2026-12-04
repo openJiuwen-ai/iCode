@@ -18,7 +18,7 @@ import pytest
 from rich.cells import cell_len, split_graphemes
 from rich.text import Text
 
-from chrys.app.tui.util.formatting import _cell_width, elide_middle, elide_middle_whole
+from chrys.app.tui.util.formatting import _cell_width, elide_middle
 
 ZWJ = "\u200d"
 ELLIPSIS = "…"
@@ -300,14 +300,6 @@ CORPUS = [
 ]
 
 
-@pytest.mark.parametrize("length", [10, 24, 25, 40, 100, 255])
-@pytest.mark.parametrize("width", [3, 5, 12, 24])
-def test_whole_cluster_elision_matches_for_ascii(length: int, width: int) -> None:
-    """A printable ASCII name cuts identically either way, so the fast path stays honest."""
-    text = "x" * length
-    assert elide_middle_whole(text, width) == elide_middle(text, width)
-
-
 @pytest.mark.parametrize("max_width", list(range(1, 31)))
 def test_the_invariants_hold_across_a_corpus(max_width: int) -> None:
     """Budget, flag parity, and "head is a prefix, tail is a suffix" -- for every width.
@@ -466,6 +458,24 @@ def test_a_shaping_zwj_is_only_spared_after_a_virama() -> None:
     assert not head.endswith(ZWJ), f"{head!r} left a dangling joiner against the ellipsis"
 
 
+def test_a_joiner_before_a_flag_is_stripped_and_the_cell_budget_is_still_spent() -> None:
+    """A hanging joiner is removed without also discarding the letter it followed.
+
+    The neighbour above only says "no joiner at the cut", which a result that
+    dropped the whole ``a{ZWJ}`` cluster satisfies just as well.  This one pins the
+    letter down: the ``a`` stays, the joiner goes, and the 24-cell budget of the
+    text the search reads is still spent in full -- 12 cells of head, the ellipsis,
+    11 cells of tail.  The two-cell flag after the joiner must not fit either end.
+    """
+    text = "x" * 11 + f"a{ZWJ}" + FLAG_CHINA + "y" * 20
+
+    result = elide_middle(text, 24)
+
+    assert result == "x" * 11 + "a" + ELLIPSIS + "y" * 11, f"{result!r} did not keep the letter or the budget"
+    assert ZWJ not in result.split(ELLIPSIS)[0], f"{result!r} left a dangling joiner against the ellipsis"
+    assert cell_len(result) == 24, f"{result!r} spends {cell_len(result)} of its 24 cells"
+
+
 PRINTABLE_ASCII_CASES = [
     # (text, max_width, expected)
     ("", 0, ""),
@@ -524,6 +534,9 @@ WIDTH_CONSISTENCY_CORPUS = [
     "e\u0301" * 9,  # combining acute
     "a" * 40,  # printable ASCII, the fast path
     " /usr/local/bin/" * 3,  # printable ASCII with spaces
+    # 13 flags (26 cells): the pair straddling the head/tail cut must be kept or
+    # dropped together, never left as a lone indicator opening the tail.
+    "\U0001f1e8\U0001f1f3\ufe0f" * 13,
 ]
 
 
