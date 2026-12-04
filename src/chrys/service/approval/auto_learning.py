@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_CLOSE_TIMEOUT_SECONDS = 1.0
 
 
 async def save_counted_reply(
@@ -48,6 +49,7 @@ class AutoBaselineLearner:
     """Allow one model extraction per engine, with a snapshot per trigger."""
 
     def __init__(self) -> None:
+        self._closed = False
         self._task: asyncio.Task[None] | None = None
 
     async def submit(self, config_dir: Path, folder: Path, session_id: str, profile: ModelProfile) -> None:
@@ -55,9 +57,13 @@ class AutoBaselineLearner:
         from chrys.service.approval.session_learning import learn_examples, saved_examples
 
         # Bound model concurrency and memory without dropping an experiment's learning intervals.
+        if self._closed:
+            return
         await self.drain()
+        if self._closed:
+            return
         examples = await asyncio.to_thread(saved_examples, config_dir, folder, session_id_key(session_id))
-        if not examples:
+        if self._closed or not examples:
             return
 
         async def extract() -> None:
@@ -72,4 +78,19 @@ class AutoBaselineLearner:
     async def drain(self) -> None:
         task = self._task
         if task is not None:
-            await asyncio.shield(task)
+            await asyncio.wait({task})
+            if not task.cancelled():
+                task.result()
+
+    async def close(self) -> None:
+        """Stop scheduling and give the in-flight model client a bounded cleanup window."""
+        task = self._task
+        if not self._closed:
+            self._closed = True
+            if task is not None:
+                task.cancel()
+        if task is not None and not task.done():
+            _, pending = await asyncio.wait({task}, timeout=_CLOSE_TIMEOUT_SECONDS)
+            if pending:
+                task.cancel()
+                logger.warning("Baseline learner exceeded its shutdown grace period")

@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +24,7 @@ from chrys.foundation.platform.files import (
 )
 from chrys.foundation.text.mentions import format_file_mention, iter_mention_tokens
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.service.mutations.snapshot_files import rollback_snapshot_paths
 from chrys.service.session.side_questions import BTW_FILE_NAME, load_side_questions, write_side_questions
 from chrys.service.session.sub_agent_logs import (
@@ -58,7 +59,7 @@ from chrys.service.state._session_files import (
 from chrys.service.state._session_meta import resolve_session_kind
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
 from chrys.service.tools.session_artifacts import reharden_document_image_artifacts
-from chrys.service.trajectory.state import fork_turn_registry
+from chrys.service.trajectory.state import fork_turn_registry, user_message_origins
 
 logger = logging.getLogger(__name__)
 
@@ -610,6 +611,7 @@ class SessionForkMixin:
         meta = envelope.get("meta")
         if not isinstance(meta, dict):
             raise SessionForkError("Session envelope is missing metadata")
+        parent_is_fork = bool(meta.get("parent_session_id"))
         meta["session_id"] = new_session_id
         meta["parent_session_id"] = parent_session_id
         meta["updated_at"] = updated_at
@@ -631,12 +633,32 @@ class SessionForkMixin:
             # rollback here name a range that never existed, so they are
             # cleared. The turns themselves carry over — the fork inherits the
             # conversation — restated with the session that first ran them.
-            fork_turn_registry(state, origin_session_id=parent_session_id)
+            item_ids = []
+            for message in cls._user_messages(state):
+                props = message.get("additional_properties")
+                if not isinstance(props, dict):
+                    props = message["additional_properties"] = {}
+                item_ids.append(ensure_analytics_item_id(props))
+            origins = user_message_origins(state, item_ids, session_id=parent_session_id, is_fork=parent_is_fork)
+            fork_turn_registry(state, origin_session_id=parent_session_id, inherited_user_items=origins)
             cls._rewrite_clipboard_mentions_in_state(
                 state,
                 parent_clipboard_root=parent_clipboard_root,
                 fork_clipboard_root=fork_clipboard_root,
             )
+
+    @staticmethod
+    def _user_messages(state: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        """Visit every saved copy, including archive twins and pre-compaction messages."""
+        groups = [state.get("messages")]
+        blocks = state.get("compressed_msgs")
+        if isinstance(blocks, list):
+            groups.extend(block.get("messages") for block in blocks if isinstance(block, dict))
+        for messages in groups:
+            if isinstance(messages, list):
+                for message in messages:
+                    if isinstance(message, dict) and message.get("role") == "user":
+                        yield message
 
     @classmethod
     def _rewrite_clipboard_mentions_in_state(
@@ -646,38 +668,7 @@ class SessionForkMixin:
         parent_clipboard_root: Path,
         fork_clipboard_root: Path,
     ) -> None:
-        messages = state.get("messages")
-        if isinstance(messages, list):
-            cls._rewrite_clipboard_mentions_in_messages(
-                messages,
-                parent_clipboard_root=parent_clipboard_root,
-                fork_clipboard_root=fork_clipboard_root,
-            )
-        compressed_blocks = state.get("compressed_msgs")
-        if not isinstance(compressed_blocks, list):
-            return
-        for block in compressed_blocks:
-            if not isinstance(block, dict):
-                continue
-            block_messages = block.get("messages")
-            if isinstance(block_messages, list):
-                cls._rewrite_clipboard_mentions_in_messages(
-                    block_messages,
-                    parent_clipboard_root=parent_clipboard_root,
-                    fork_clipboard_root=fork_clipboard_root,
-                )
-
-    @classmethod
-    def _rewrite_clipboard_mentions_in_messages(
-        cls,
-        messages: list[Any],
-        *,
-        parent_clipboard_root: Path,
-        fork_clipboard_root: Path,
-    ) -> None:
-        for message in messages:
-            if not isinstance(message, dict) or message.get("role") != "user":
-                continue
+        for message in cls._user_messages(state):
             contents = message.get("contents")
             if not isinstance(contents, list):
                 continue
