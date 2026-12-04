@@ -5,22 +5,43 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import json
+from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 from unittest.mock import create_autospec
 
 import httpx
 import pytest
 
+from chrys.foundation.models.approval_evidence import (
+    ApprovalEvidence,
+    EvidenceMessage,
+    EvidencePart,
+    RequestEvidenceSnapshot,
+)
 from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
-from chrys.service.approval.predicate import TruthValue, load_default_asset
+from chrys.service.approval.predicate import load_default_asset
+from chrys.service.approval.review_types import ApprovalJudgeInput, ApprovalReviewRequest
 from chrys.service.llm import clients
 from chrys.service.profiles.models.schema import ModelProfile
 from tests.support.gc_isolation import earlier_tests_heap_frozen
 
 
-def predicate_values(value: TruthValue = False) -> dict[str, TruthValue]:
-    return dict.fromkeys((principle.id for principle in load_default_asset().principles), value)
+def predicate_values() -> dict[str, bool]:
+    return dict.fromkeys((principle.id for principle in load_default_asset().principles), False)
+
+
+def structured_response(matches: Mapping[str, object] | None = None, *, authorized: Collection[str] = ()) -> str:
+    """Build a response with false defaults and optional match and consent overrides."""
+    matches = matches or {}
+    fields = {
+        principle.id: {"matches": matches.get(principle.id, False)}
+        | ({"consent_bar_met": principle.id in authorized} if principle.consent_bar else {})
+        for principle in load_default_asset().principles
+    }
+    return json.dumps({"predicates": fields})
 
 
 @asynccontextmanager
@@ -91,5 +112,47 @@ async def judge_client(
         assert all(client.is_closed for client in http_clients)
 
 
+def approval_request(
+    user_message: str = "Inspect source",
+    tool_name: str = "read_file",
+    tool_kind: str = "filesystem.read",
+    args: dict[str, Any] | None = None,
+    workspace_roots: list[str] | None = None,
+    *,
+    request_id: str = "",
+    log_dir: Path | None = None,
+    user_messages: list[str] | None = None,
+    evidence: ApprovalEvidence | None = None,
+) -> ApprovalReviewRequest:
+    """Build a request with independently replaceable Direct and Formal context."""
+    if evidence is None:
+        messages = tuple(
+            EvidenceMessage(
+                str(index),
+                "user",
+                "human_user",
+                (EvidencePart(str(index), "text", "human_user", text=text),),
+            )
+            for index, text in enumerate([user_message] if user_messages is None else user_messages)
+            if text.strip()
+        )
+        evidence = ApprovalEvidence(
+            request_snapshot=RequestEvidenceSnapshot("model-request", messages), completeness="complete"
+        )
+    return ApprovalReviewRequest(
+        judge_input=ApprovalJudgeInput(
+            tool_name=tool_name,
+            tool_kind=tool_kind,
+            args={"path": "main.py"} if args is None else args,
+            user_message=user_message,
+            user_messages=[user_message] if user_messages is None else user_messages,
+            workspace_roots=["/workspace"] if workspace_roots is None else workspace_roots,
+        ),
+        evidence=evidence,
+        request_id=request_id,
+        log_dir=log_dir,
+    )
+
+
 async def evaluate_judge(judge: ApprovalJudge) -> JudgeVerdict:
-    return await judge.evaluate("Inspect source", "read_file", "filesystem.read", {"path": "main.py"}, ["/workspace"])
+    return await judge.evaluate_request(approval_request())

@@ -14,7 +14,7 @@ Choose an installation location based on where the skill should be available and
 | `.agents/skills` in a workspace folder | Available to conversations in the workspace | Requires “Load working directory skills” and the agent’s working-folder skills option |
 | Custom directory | Load skills from a specific location | Must be added manually to the corresponding agent's configuration |
 
-Here, `<working-directory>` is the current working directory. Skills in a working directory come with the repository, so iCode does not load them until you turn on “Load working directory skills” under “Settings → Safety → Working directory trust” (`workdir.skills_enabled`). When the working directory has skills that are not loaded, iCode shows a notice. When you switch working directories, iCode reloads the skills from the new working directory.
+Here, `<working-directory>` is the current working directory. Skills in a working directory come with the repository, so iCode does not load them until you turn on “Load working directory skills” under “Settings → Safety → Working directory trust” (`workdir.skills_enabled`). When the working directory has skills that are not loaded, iCode shows a notice. When the working directory or workspace changes, iCode reloads these skills.
 
 The two user-level skills directories have the following paths on each platform:
 
@@ -39,12 +39,12 @@ To check or adjust an agent's skill configuration:
 2. Confirm that the source corresponding to the skill's location is enabled:
 
    * "Load skills from user folder (if present)" corresponds to the Agent Skills shared directory.
-   * "Load skills from working folder (if present)" corresponds to `<working-directory>/.agents/skills`. It takes effect only while “Load working directory skills” is on in “Settings → Safety → Working directory trust”.
+   * "Load from working & reference folders (if present)" corresponds to `<working-directory>/.agents/skills` and `.agents/skills` in the workspace's reference folders. It takes effect only while “Load working directory skills” is on in “Settings → Safety → Working directory trust”.
 
 3. If the skill is in another directory, click "+ Add" and enter the directory containing the skill:
 
-   * For a path relative to the working directory, select "Workspace relative".
-   * For an absolute path, clear "Workspace relative".
+   * For a path relative to the working directory, select "Relative path".
+   * For an absolute path, clear "Relative path".
 
 4. If the skill includes scripts, confirm that their extensions are listed in "Allowed Script Extensions". The defaults are `.py`, `.sh`, and `.ps1`; other available extensions include `.ts`, `.js`, and `.rb`. The interpreters required to run the scripts must already be installed. On Windows, `.sh` scripts need a Windows `bash`, such as the one Git for Windows installs; WSL's `bash` is not used.
 5. To adjust the maximum runtime for skill scripts, enter a positive integer in "Script Execution Timeout (seconds)".
@@ -79,7 +79,7 @@ Skills usually do not need to be invoked manually. When a task matches a skill's
 Draft release notes based on the changes in the current repository since the previous release.
 ```
 
-You can also explicitly invoke a loaded skill by starting a message with `/skill-name`. For example:
+To invoke a loaded skill, start the message with `/skill-name` and separate the name from your instructions with whitespace. Fullwidth `／` and fullwidth spaces work too. For example:
 
 ```text
 /release-notes Draft release notes based on the changes in the current repository since the previous release.

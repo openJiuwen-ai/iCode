@@ -362,9 +362,11 @@ class WorkspacePanel(Widget, can_focus=False):
         """Ask the main screen, the sole physical-path ordering owner, for a fresh order."""
 
     class SessionSelected(Message):
-        def __init__(self, session_id: str) -> None:
+        def __init__(self, session_id: str, snapshot: RegistrySnapshot | None = None) -> None:
             super().__init__()
             self.session_id = session_id
+            self.snapshot = snapshot
+            """The registry read this row was grouped from, so opening it can tell whether membership changed since."""
 
     class NewSessionRequested(Message):
         def __init__(self, workspace_id: str | None) -> None:
@@ -1200,6 +1202,14 @@ class WorkspacePanel(Widget, can_focus=False):
         opening indent and occupies the tree's clear final column.
         """
         workspace = self._group_nodes[data]
+        deleted = (
+            self._workspaces is not None
+            and self._registry_error is None
+            and workspace is not None
+            and self._workspace is not None
+            and workspace.id == self._workspace.id
+            and not any(item.id == workspace.id for item in self._ordered or self._workspaces or ())
+        )
         if workspace is None:
             name = self._render_message(labels.UNSPECIFIED.bind())
             current = bool(self._current_id) and self._workspace is None
@@ -1210,11 +1220,15 @@ class WorkspacePanel(Widget, can_focus=False):
         title = Text(sanitize_legacy_scalar(name), style=self._highlight_style() if current else "")
         arrow = " ▸" if _group_key(workspace) in self._collapsed else " ▾"
         actions = (("new_session", " + "), ("edit", " ✎ ")) if workspace is not None else (("new_session", " + "),)
+        if deleted:
+            actions = ()
+        # The deleted mark wraps whatever part of the name fits, in the order the language puts it.
+        deleted_cells = cell_len(self._render_message(labels.DELETED.bind(name=""))) if deleted else 0
         room = self._rows_width
         label = Text(_GROUP_INDENT, style=self._group_style())
         if room:
             # The name comes first: a symbol is shown only while the name still shows enough to say whose it is.
-            fixed = label.cell_len + cell_len(arrow) + 1
+            fixed = label.cell_len + cell_len(arrow) + deleted_cells + 1
             readable = min(title.cell_len, _MIN_TITLE_CELLS)
             while actions and room - fixed - sum(cell_len(symbol) for _, symbol in actions) < readable:
                 actions = actions[:-1]
@@ -1222,8 +1236,11 @@ class WorkspacePanel(Widget, can_focus=False):
             if title_width > 0:
                 title.truncate(title_width, overflow="ellipsis")
             else:
-                title = Text()
+                title = Text(style=title.style)
         suffix_width = sum(cell_len(symbol) for _, symbol in actions)
+        if deleted:
+            marked = self._render_message(labels.DELETED.bind(name=title.plain))
+            title = Text(marked if title.plain else marked.strip(), style=title.style)
         label.append_text(title)
         label.append(arrow)
         label.append(" " * max(1, room - label.cell_len - suffix_width))
@@ -1509,7 +1526,10 @@ class WorkspacePanel(Widget, can_focus=False):
         elif data in self._group_nodes:
             self._toggle_group(data)
         elif self.can_restore_session(data):
-            self.post_message(self.SessionSelected(data))
+            snapshot = self._loaded_snapshot
+            self.post_message(
+                self.SessionSelected(data, snapshot if snapshot is not None and snapshot.error is None else None)
+            )
 
     def _toggle_group(self, data: str) -> None:
         key = _group_key(self._group_nodes[data])

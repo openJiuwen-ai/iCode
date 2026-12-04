@@ -263,7 +263,10 @@ async def test_remote_windows_copy_paste_never_reads_host_text_or_bitmap(
         if editor_kind == "input":
             editor = EnhancedInput()
         elif editor_kind == "chat":
-            editor = _ChatTextArea(capture_submit=lambda: pytest.fail("paste must not submit"))
+            editor = _ChatTextArea(
+                capture_submit=lambda: pytest.fail("paste must not submit"),
+                request_shell_mode=lambda: pytest.fail("paste must not open the shell"),
+            )
             editor.set_clipboard_image_dir(image_dir)
         else:
             editor = DraftEditor(

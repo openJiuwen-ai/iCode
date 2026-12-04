@@ -413,7 +413,7 @@ async def test_a_judge_without_a_model_of_its_own_runs_on_its_nodes_model(
 async def test_workflow_judge_uses_run_strategy_and_shares_matching_profiles(tmp_path, auto_review):
     from chrys.foundation.config.settings import Settings
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.models.workspace import Workspace
+    from chrys.foundation.models.workflow_session import WorkspaceSnapshot
     from chrys.orchestration.workflows.session import WorkflowSessionOwner
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.session.persistence import SessionPersistence
@@ -429,7 +429,7 @@ async def test_workflow_judge_uses_run_strategy_and_shares_matching_profiles(tmp
         bus=bus,
         persistence=SessionPersistence(JsonFileStateStore(tmp_path / "sessions"), bus),
         session_id="workflow-test",
-        workspace=Workspace.from_cwd(str(tmp_path)),
+        workspace=WorkspaceSnapshot(str(tmp_path)),
     )
     settings = Settings(
         model_profile=main.id, approval_judge_model_profile=judge_profile.id, approval_auto_review=auto_review

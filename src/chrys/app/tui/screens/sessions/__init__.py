@@ -2,7 +2,7 @@
 
 """Sessions browser modal."""
 
-from chrys.app.tui.screens.sessions.presenter import WorkflowSessionPick
+from chrys.app.tui.screens.sessions.presenter import ChatSessionPick, SessionPick, WorkflowSessionPick
 from chrys.app.tui.screens.sessions.screen import SessionsScreen
 
-__all__ = ["SessionsScreen", "WorkflowSessionPick"]
+__all__ = ["ChatSessionPick", "SessionPick", "SessionsScreen", "WorkflowSessionPick"]

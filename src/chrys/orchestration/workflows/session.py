@@ -80,14 +80,15 @@ class WorkflowSessionOwner:
         bus: EventBus,
         persistence: SessionPersistence,
         session_id: str,
-        workspace: Workspace | None,
+        workspace: WorkspaceSnapshot | None,
     ) -> None:
         self.restoring = bool(session_id)
         self.persistence = persistence
+        self._workspace_snapshot = workspace
         self.session = SessionResources(
             runtime_meta=SessionUsageMetadata(),
             persistence=persistence,
-            workspace=deepcopy(workspace),
+            workspace=workspace.materialize() if workspace is not None else None,
             session_id=session_id or str(uuid4()),
         )
         self.usage = SessionUsagePublisher(bus=bus, session=self.session)
@@ -159,11 +160,14 @@ class WorkflowSessionOwner:
             if state is None:
                 raise WorkflowSessionNotFound("The workflow session no longer exists. Start a new session.")
             self.state = state
-            if session.workspace is not None and WorkspaceSnapshot.capture(session.workspace) != self.state.workspace:
+            archived_workspace = state.workspace.materialize()
+            if session.workspace is not None and session.workspace != archived_workspace:
                 raise WorkflowWorkspaceLocked(
                     "This workflow session's workspace is fixed. Start a new session to change it."
                 )
-            session.present_workflow_workspace(self.state.workspace.materialize())
+            self._workspace_snapshot = state.workspace
+            if session.workspace is None:
+                session.present_workflow_workspace(archived_workspace)
             if reconcile:
                 await finish_close(asyncio.create_task(asyncio.to_thread(self._reconcile_storage)))
         if session.workspace is None:
@@ -185,11 +189,13 @@ class WorkflowSessionOwner:
         session = self.session
         session_id = self.require_session_id()
         session_dir = self.require_session_dir()
-        workspace = self.require_workspace()
+        workspace = self._workspace_snapshot
+        if workspace is None:
+            raise RuntimeError("The workflow session has no workspace.")
         if self.state is not None and self.state.identity != identity:
             raise ValueError("This session belongs to another workflow. Start a new session.")
         if self.state is None:
-            self.state = WorkflowSessionState(identity, WorkspaceSnapshot.capture(workspace))
+            self.state = WorkflowSessionState(identity, workspace)
         self.title = title
         self.state.run_count += 1
         self.state.latest_run_id = run_id

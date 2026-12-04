@@ -130,24 +130,29 @@ Omitting the field (`null`/absent) restores those roots for an inactive session.
 When a load reuses an active Unspecified session, omit the field to keep its
 installed roots: any explicit list, including `[]`, or MCP overlays is rejected,
 so close the session first. For Unspecified sessions, `session/list` treats a non-empty
-`additionalDirectories` list as an exact, ordered filter on the saved extra roots.
+`additionalDirectories` list as an exact, ordered filter on the session’s reported extra roots.
 Omitting the filter or sending an empty list includes all sessions for the `cwd`.
 Each session reports its own roots via `additionalDirectories` in the response.
 
-For Unspecified sessions, list and delete use the saved cwd. Load, history and
-turn details for an active Unspecified session check its current cwd.
+Active Unspecified sessions are listed at their current cwd with their installed extra roots.
+Load, history, turn details and delete check that current cwd. Closed Unspecified sessions
+are listed and deleted at their saved cwd.
 For workspace sessions, list, load, history and delete use the installed scope
 while the session is active and the registered scope when it is closed.
 A cwd pointing to the same physical directory is
 accepted, including a case alias on a case-insensitive volume. List reports the
-physical paths of the primary folder and available reference folders, with the
-references in `additionalDirectories`. It skips the additional-directory
+primary folder's physical path. A closed workspace session lists existing
+reference folders in `additionalDirectories`. An active session lists its
+installed reference folders, including ones that have since gone offline.
+List skips the additional-directory
 filter for workspace sessions. If any candidate is Unspecified, list validates
 the requested directories as usual. An invalid directory then fails the request.
 A cold load checks the resolved request `cwd` against the registered primary and
 runs in the validated directory. Omitting `additionalDirectories` keeps the
 registered reference folders. An explicit list sets the roots for that load, and
-`[]` clears them for that load. The registered definition stays on disk. An active
+`[]` clears them for that load. A listed folder that no longer exists does not fail a
+cold load: a workspace session skips it with a warning, and an Unspecified session keeps
+it in its folder list. The registered definition stays on disk. An active
 load accepts omission or the same ordered roots that list reports. Close the
 session before loading it with different roots.
 Changing the physical directory of an active session with `session/set_workspace`
@@ -156,10 +161,6 @@ workspace and the directory stays the same, it keeps the workspace and skips
 the soft restart. For an Unspecified session, the agent soft-restarts on every
 call. The returned `primaryCwd` uses the installed path spelling.
 The returned `workingDirs` lists the session's installed reference folders.
-Once an Unspecified session's current scope is saved, `session/list`
-reports the same folders in `additionalDirectories`.
-After a move makes the session Unspecified, reload the active session under
-its new cwd. List and delete continue to use the saved cwd until the next save.
 
 ### Workspace slash commands (standard)
 
@@ -346,7 +347,9 @@ All routed through `ext_method`.
 
 `session/set_config_option` accepts `key="approval_allow_git_writes"` (environment alias `CHRYS_APPROVAL_ALLOW_GIT_WRITES`), a boolean defaulting to `true`. Turning it off removes the Git file-write exemption; the current approval mode then applies. The session that set it reloads once its turn ends; other open sessions follow when they reload. The returned `value` is the one written, as text (`"1"` on, `"0"` off, `""` once removed). In `settings/options`, `value` is the text the settings file holds, which a hand edit can spell another way, and `sessionValue` is the one in effect (`"1"` or `"0"`), where the environment variable still wins.
 
-`session/set_config_option` accepts `key="approval_auto_review"` with `value="direct"` or `value="formal"`. It writes the user setting `approval.auto_review` (environment alias `CHRYS_APPROVAL_AUTO_REVIEW`), reloads settings, and applies only when the session uses `auto`. The default is `direct`. Individual risk checks use the configured approval model for both checks and any uncertain-action review. This is a global user setting, not a session-local mode; in-flight reviews keep their bound strategy.
+`session/set_config_option` accepts `key="approval_auto_review"` with `value="direct"` or `value="formal"`. It writes the user setting `approval.auto_review` (environment alias `CHRYS_APPROVAL_AUTO_REVIEW`), reloads settings, and applies only when the session uses `auto`. The default is `direct`. This is a global setting. In-flight reviews keep the strategy selected when they started.
+
+Formal evaluates individual risk checks using the configured approval model and the available runtime evidence. If evidence is insufficient, a rule requires confirmation, the model still returns an invalid response after format retries, or the review fails or times out, the ACP client asks the user to decide.
 
 For external ACP agents used as sub-agents or workflow nodes, individual risk
 checks append local audit entries to `acp_state.translated_updates`. Each entry

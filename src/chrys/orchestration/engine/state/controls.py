@@ -172,14 +172,18 @@ _CONTROLS_MODEL_SWITCH_NOT_READY = msg(
 )
 _CONTROLS_WORKSPACE_SWITCH_NOT_READY = msg(
     "controls.workspace_switch_not_ready",
-    fallback="No active agent — cannot change workspace",
+    fallback="No active agent — cannot change the working directory or workspace",
 )
 _CONTROLS_WORKSPACE_MISSING = msg(
     "controls.workspace_missing",
     fallback="Cannot change the working directory: {path} does not exist.",
 )
-_WORKSPACE_CHANGE_FAILED = msg("controls.workspace_change_failed", fallback="Could not change workspace: {detail}")
-_WORKSPACE_CHANGE_CANCELLED = msg("controls.workspace_change_cancelled", fallback="Workspace change was cancelled.")
+_WORKSPACE_CHANGE_FAILED = msg(
+    "controls.workspace_change_failed", fallback="Could not change the working directory or workspace: {detail}"
+)
+_WORKSPACE_CHANGE_CANCELLED = msg(
+    "controls.workspace_change_cancelled", fallback="Changing the working directory or workspace was cancelled."
+)
 _WORKSPACE_SESSION_CHANGED = msg("controls.workspace_session_changed", fallback="The active session changed.")
 _CONTROLS_SETTINGS_RESTART_REQUIRED = msg(
     "controls.settings_restart_required",
@@ -286,11 +290,7 @@ class RuntimeControls:
             return
         self._session.approval_mode = mode
         if self._current.loaded is not None:
-            self._current.loaded.bindings.approval.set_approval_mode(mode)
-        # Propagate to sub-agent tools so each fresh sub-agent invocation
-        # constructs its ApprovalMiddleware with the live mode.
-        if self._current.loaded is not None and self._current.loaded.sub_agent_tools is not None:
-            self._current.loaded.sub_agent_tools.set_approval_mode(mode)
+            self._current.loaded.set_approval_mode(mode)
         self._workflows.set_approval_mode(mode)
         updated = ApprovalModeUpdated(mode=mode.value, session_id=self._session.session_id)
         if event.persist == "frontend":
@@ -1102,8 +1102,8 @@ class RuntimeControls:
         """Describe a workspace change refused before it committed."""
         if missing is None:
             code = "runtime_mutation_not_ready"
-            message = "No active agent — cannot change workspace"
             display_message = _CONTROLS_WORKSPACE_SWITCH_NOT_READY.bind()
+            message = format_message(display_message)
         else:
             code = "workspace_change_failed"
             message = f"Working directory does not exist: {surrogate_safe_text(missing)}"

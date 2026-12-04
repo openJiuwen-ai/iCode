@@ -11,6 +11,7 @@ from enum import StrEnum
 
 from chrys.app.tui.screens.agents.agent_draft_store import mcp_draft_errors_by_server
 from chrys.foundation.text.reading_order import reading_order
+from chrys.service.mcp.validation import normalize_mcp_http_url
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
 
 
@@ -32,7 +33,8 @@ def comparable_mcp_config(config: MCPServerConfig) -> MCPServerConfig:
             verify_ssl=True,
             bypass_proxy=False,
         )
-    return replace(normalized, command="", args=[], encoding=None, env={}, cwd="")
+    url = normalize_mcp_http_url(config.url) if isinstance(config.url, str) else config.url
+    return replace(normalized, url=url, command="", args=[], encoding=None, env={}, cwd="")
 
 
 @dataclass(frozen=True)
@@ -151,20 +153,30 @@ def mcp_choice_conflict(candidate: MCPServerConfig, current: Sequence[MCPServerC
     """
     normalized = comparable_mcp_config(candidate)
     for config in current:
+        if not isinstance(config.name, str):
+            continue
         if mcp_name_key(config.name) == normalized.name:
             kind = MCPConflictKind.ADDED if comparable_mcp_config(config) == normalized else MCPConflictKind.NAME
             return MCPConflict(kind, config.name)
     for config in current:
         if (
-            config.transport != candidate.transport
+            not isinstance(config.name, str)
+            or config.transport != candidate.transport
+            or not isinstance(config.tool_name_prefix, str)
             or config.tool_name_prefix.strip() != candidate.tool_name_prefix.strip()
         ):
             continue
-        same_connection = (
-            config.command.strip() == candidate.command.strip() and config.args == candidate.args
-            if candidate.transport == "stdio"
-            else config.url.strip() == candidate.url.strip()
-        )
+        if candidate.transport == "stdio":
+            same_connection = (
+                isinstance(config.command, str)
+                and isinstance(config.args, list)
+                and config.command.strip() == candidate.command.strip()
+                and config.args == candidate.args
+            )
+        else:
+            same_connection = isinstance(config.url, str) and (
+                normalize_mcp_http_url(config.url) == normalize_mcp_http_url(candidate.url)
+            )
         if not same_connection or config.allowed_tools == [] or candidate.allowed_tools == []:
             continue
         if (

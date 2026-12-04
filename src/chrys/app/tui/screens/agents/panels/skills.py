@@ -51,7 +51,7 @@ _ALL_EXTENSIONS = [".py", ".ts", ".js", ".sh", ".rb", ".ps1"]
 
 _AUTO_LOAD_COVERED = msg(
     "tui.agent_config.skills.auto_load_covered",
-    fallback="Also auto-loaded when Load skills from working folder and Load working directory skills are on",
+    fallback="Also auto-loaded when Load from working & reference folders and Load working directory skills are on",
 )
 _SKILL_DIRECTORIES = msg("tui.agent_config.skills.title", fallback="Skill Directories")
 _SKILL_DIRECTORIES_DESCRIPTION = msg(
@@ -68,14 +68,14 @@ _LOAD_USER_FOLDER_TOOLTIP = msg(
 )
 _LOAD_WORKING_FOLDER = msg(
     "tui.agent_config.skills.load_working_folder",
-    fallback="Load skills from working folder (if present)",
+    fallback="Load from working & reference folders (if present)",
 )
 _LOAD_WORKING_FOLDER_TOOLTIP = msg(
     "tui.agent_config.skills.load_working_folder_tooltip",
     fallback=(
-        "Auto-load skills from the agents skills directory under the current working folder when Load working directory "
-        "skills is on under Settings → Safety → Working directory trust. Reloaded automatically when the working directory "
-        "changes (/chdir or file picker)."
+        "Auto-load skills from the agents skills directory under the current working folder and the workspace's "
+        "reference folders when Load working directory skills is on under Settings → Safety → Working directory trust. "
+        "Reloaded automatically when the working directory or workspace changes."
     ),
 )
 _ADD = msg("tui.agent_config.skills.add", fallback="+ Add")

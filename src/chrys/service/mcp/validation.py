@@ -6,12 +6,74 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection
+from enum import StrEnum
+from urllib.parse import urlsplit
 
 MAX_MCP_EXPOSED_TOOL_NAME_LENGTH = 64
 MCP_PROGRESSIVE_CONTROL_TOOL_NAMES = ("list_mcp_tools", "load_tool", "unload_tool")
 
 _PROVIDER_SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _TOOL_NAME_PREFIX_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$")
+_URL_AUTHORITY_RE = re.compile(r"[^/?#]*")
+
+
+class McpHttpUrlError(StrEnum):
+    REQUIRED = "required"
+    SCHEME = "scheme"
+    INVALID_CHARS = "invalid_chars"
+    HOST = "host"
+    PORT = "port"
+
+
+def normalize_mcp_http_url(url: str) -> str:
+    """Strip outer whitespace and lowercase an HTTP/HTTPS scheme and host."""
+    raw = url.strip()
+    scheme, colon, rest = raw.partition(":")
+    if not colon or scheme.lower() not in ("http", "https"):
+        return raw
+    normalized = scheme.lower() + colon + rest
+    if not rest.startswith("//"):
+        return normalized
+    after_slashes = rest[2:]
+    authority_match = _URL_AUTHORITY_RE.match(after_slashes)
+    authority = authority_match.group(0) if authority_match is not None else ""
+    if not authority or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in authority):
+        return normalized
+    userinfo, at, hostport = authority.rpartition("@")
+    if "{" in hostport or "}" in hostport:
+        return normalized
+    lowered_authority = f"{userinfo}{at}{hostport.lower()}"
+    if lowered_authority == authority:
+        return normalized
+    return f"{scheme.lower()}://{lowered_authority}{after_slashes[len(authority) :]}"
+
+
+def validate_mcp_http_url(url: object) -> McpHttpUrlError | None:
+    """Check the minimum URL requirements for an editable HTTP server."""
+    if not isinstance(url, str) or not url or url.isspace():
+        return McpHttpUrlError.REQUIRED
+    if not url.lower().startswith(("http://", "https://")):
+        return McpHttpUrlError.SCHEME
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return McpHttpUrlError.INVALID_CHARS
+    try:
+        parsed = urlsplit(url)
+        if not parsed.hostname:
+            return McpHttpUrlError.HOST
+    except ValueError:
+        return McpHttpUrlError.HOST
+    try:
+        port = parsed.port
+    except ValueError:
+        return McpHttpUrlError.PORT
+    if port is not None and not (1 <= port <= 65535):
+        return McpHttpUrlError.PORT
+    return None
+
+
+def is_blank_mcp_stdio_command(command: object) -> bool:
+    """Whether the executable name is missing, non-string, or consists only of whitespace."""
+    return not isinstance(command, str) or not command or command.isspace()
 
 
 def validate_mcp_exposed_tool_name(value: object) -> str | None:

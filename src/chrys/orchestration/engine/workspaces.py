@@ -56,10 +56,12 @@ def validate_workspace_primary(path: str, *, workspace_name: str | None = None) 
 def _resolve_reference_dirs(workspace: Workspace) -> tuple[Workspace, tuple[str, ...]]:
     working_dirs = []
     missing = []
+    primary = resolve_workspace_directory(workspace.primary_cwd) if workspace.working_dirs else None
     for directory in workspace.working_dirs:
         if (resolved := resolve_workspace_directory(directory.path)) is None:
             missing.append(directory.path)
-        else:
+        elif primary is None or not same_directory(resolved, primary):
+            # The same physical folder as the primary, under any spelling, is not an extra root.
             working_dirs.append(replace(directory, path=resolved))
     return replace(workspace, working_dirs=working_dirs), tuple(missing)
 
@@ -109,6 +111,10 @@ _DELETED_OPEN_FAILED = msg(
     fallback="Workspace “{target}” was deleted, but applying it to this session failed: {detail}",
 )
 
+_MEMBERSHIP_SAVED_OPEN_FAILED_NAMED = msg(
+    "workspaces.membership_saved_open_failed_named",
+    fallback="Membership was saved for {target}. This run is still in workspace {running_name} at {running}. Reopening uses {target}. Opening failed: {detail}",
+)
 _MEMBERSHIP_SAVED_OPEN_FAILED = msg(
     "workspaces.membership_saved_open_failed",
     fallback="Membership was saved for {target}. This run is at {running}. Reopening uses {target}. Opening failed: {detail}",
@@ -116,6 +122,10 @@ _MEMBERSHIP_SAVED_OPEN_FAILED = msg(
 _MEMBERSHIP_SAVED_NO_RUNTIME = msg(
     "workspaces.membership_saved_no_runtime",
     fallback="Membership was saved for {target}. There is no active session in this run. Reopening uses {target}. Opening failed: {detail}",
+)
+_MEMBERSHIP_CLEARED_OPEN_FAILED_NAMED = msg(
+    "workspaces.membership_cleared_open_failed_named",
+    fallback="Workspace membership was cleared. This run is still in workspace {running_name} at {running}. The session reopens as Unspecified in its saved directory. Opening failed: {detail}",
 )
 _MEMBERSHIP_CLEARED_OPEN_FAILED = msg(
     "workspaces.membership_cleared_open_failed",
@@ -347,12 +357,23 @@ class MembershipWrite:
             target = self.workspace.name
             if current is None:
                 detail = _MEMBERSHIP_SAVED_NO_RUNTIME.bind(target=target, detail=str(cause))
+            elif current.id:
+                detail = _MEMBERSHIP_SAVED_OPEN_FAILED_NAMED.bind(
+                    target=target,
+                    running_name=current.name,
+                    running=DisplayPath(current.primary_cwd),
+                    detail=str(cause),
+                )
             else:
                 detail = _MEMBERSHIP_SAVED_OPEN_FAILED.bind(
                     target=target, running=DisplayPath(current.primary_cwd), detail=str(cause)
                 )
         elif current is None:
             detail = _MEMBERSHIP_CLEARED_NO_RUNTIME.bind(detail=str(cause))
+        elif current.id:
+            detail = _MEMBERSHIP_CLEARED_OPEN_FAILED_NAMED.bind(
+                running_name=current.name, running=DisplayPath(current.primary_cwd), detail=str(cause)
+            )
         else:
             detail = _MEMBERSHIP_CLEARED_OPEN_FAILED.bind(running=DisplayPath(current.primary_cwd), detail=str(cause))
         return WorkspaceRegistryError(format_message(detail), detail, code="workspace_membership_saved_open_failed")

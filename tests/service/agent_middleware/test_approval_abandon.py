@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -29,9 +28,10 @@ from chrys.foundation.events.types import (
     ApprovalReviewed,
     Event,
 )
+from chrys.foundation.models.approval_evidence import PendingResponsePrefix, RequestEvidenceSnapshot
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.event_types import EventType
-from chrys.kernel import ChatResponse, Message
+from chrys.kernel import KERNEL_APPROVAL_EVIDENCE_KEY, ChatResponse, Message
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval import judge as judge_module
 from chrys.service.approval.judge import JudgeVerdict
@@ -39,7 +39,7 @@ from chrys.service.approval.policy import ApprovalMode
 from chrys.service.hooks.manager import HookManager
 from tests.service.agent_middleware.test_approval import _ctx, _require_all_policy
 from tests.service.trajectory._fakes import FakeSink, make_context
-from tests.support.formal_approval import judge_client, predicate_values
+from tests.support.formal_approval import approval_request, judge_client, structured_response
 from tests.support.waiting import wait_for
 
 _SESSION_ID = "sess-1"
@@ -135,9 +135,13 @@ async def _owned(
     *,
     tool: Callable[[], Awaitable[None]] = _tool_must_not_run,
     gates: tuple[asyncio.Event, ...] = (),
+    snapshot: RequestEvidenceSnapshot | None = None,
 ) -> AsyncIterator[asyncio.Task[None]]:
     """Run one call; on exit open *gates*, then cancel and reap the call and close *mw*."""
-    task = asyncio.create_task(mw.process(_write_call(), tool))
+    context = _write_call()
+    if snapshot is not None:
+        context.metadata[KERNEL_APPROVAL_EVIDENCE_KEY] = (snapshot, PendingResponsePrefix())
+    task = asyncio.create_task(mw.process(context, tool))
     try:
         yield task
     finally:
@@ -359,7 +363,7 @@ async def test_formal_cancellation_on_either_side_of_request_write_ack(monkeypat
     async def response(client, messages, *, stream, options, timeout):
         reviewing.set()
         await release.wait()
-        return ChatResponse(messages=[Message("assistant", [json.dumps(predicate_values())])])
+        return ChatResponse(messages=[Message("assistant", [structured_response()])])
 
     respond = create_autospec(judge_module.get_final_response, side_effect=response)
     monkeypatch.setattr(judge_module, "get_final_response", respond)
@@ -367,9 +371,9 @@ async def test_formal_cancellation_on_either_side_of_request_write_ack(monkeypat
     recorder = await _Recorder.attach(bus)
     async with judge_client(monkeypatch, []) as (judge, _):
         mw = _middleware(bus, judge=judge)
-        mw.set_user_message("Inspect the file")
+        snapshot = approval_request("Inspect the file").evidence.request_snapshot
         with trajectory_scope(make_context(sink)):
-            async with _owned(mw, gates=(written, release)) as task:
+            async with _owned(mw, gates=(written, release), snapshot=snapshot) as task:
                 await wait_for(writing.is_set, description="approval request write acknowledgement held")
                 respond.assert_not_awaited()
                 assert not task.done()
@@ -402,16 +406,16 @@ async def test_formal_terminal_keeps_audit_when_human_or_interrupt_wins(monkeypa
             await release.wait()
         else:
             await bus.publish(ApprovalResponse(request_id=recorder.request().request_id, approved=False))
-        return ChatResponse(messages=[Message("assistant", [json.dumps(predicate_values())])])
+        return ChatResponse(messages=[Message("assistant", [structured_response()])])
 
     monkeypatch.setattr(
         judge_module, "get_final_response", create_autospec(judge_module.get_final_response, side_effect=response)
     )
     async with judge_client(monkeypatch, []) as (judge, _):
         mw = _middleware(bus, judge=judge)
-        mw.set_user_message("Inspect the file")
+        snapshot = approval_request("Inspect the file").evidence.request_snapshot
         with trajectory_scope(make_context(sink)):
-            async with _owned(mw, gates=(release,)) as task:
+            async with _owned(mw, gates=(release,), snapshot=snapshot) as task:
                 await wait_for(lambda: entered.is_set() or task.done(), description="Formal request started")
                 if interrupt:
                     assert not task.done()

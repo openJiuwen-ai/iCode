@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -852,6 +852,16 @@ class AgentEngine:
         keeps the live value instead of reverting to the env default.
         """
         self._session.ask_user_timeout_pinned = True
+
+    def reserve_slash_names(self, names: Iterable[str]) -> None:
+        """Keep *names*, the frontend's own slash commands, from naming a same-named skill.
+
+        The TUI runs its commands itself; a message it sends with one of these
+        names in front (a multi-line draft is never a command) stays a message.
+        The names live on this engine's session for its lifetime: a frontend sets
+        them once when it mounts, and again for any engine it builds later.
+        """
+        self._session.reserved_slash_names = frozenset(names)
 
     def pin_model_profile(self) -> None:
         """Mark the model selection as caller-owned across reloads.

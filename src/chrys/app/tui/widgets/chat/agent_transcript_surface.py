@@ -949,5 +949,9 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
     def direct_children(self) -> list[Widget]:
         return list(self.children)
 
+    def last_transcript_content(self) -> Widget | None:
+        """Every direct child on this surface is transcript content."""
+        return next(reversed(self.children), None)
+
     def transcript_content_children(self) -> list[Widget]:
         return list(self.children)

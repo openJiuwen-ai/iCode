@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -36,9 +37,11 @@ from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
 from chrys.foundation.events.types import (
     BackgroundTasksChanged,
+    Error,
     SessionNew,
     SessionReady,
     UserMessage,
+    Warning,
     WorkspaceChange,
     WorkspaceChangeFinished,
     WorkspaceOperation,
@@ -62,7 +65,7 @@ from tests.support.waiting import (
     wait_for,
     with_wait_deadline,
 )
-from tests.support.workspace_registry import retarget_workdir_alias
+from tests.support.workspace_registry import choose_before_restore_lock, retarget_workdir_alias, save_chat_session
 
 
 def _picker_ready(app) -> bool:
@@ -148,6 +151,169 @@ async def test_populated_main_workspace_overlays_do_not_restyle_recompose_or_rel
     styles.assert_not_called()
     layout.assert_not_called()
     recompose.assert_not_called()
+
+
+async def test_restore_refuses_workspace_change_after_user_confirmed_directory(live_workspace_chat, monkeypatch):
+    pilot, main, engine, registry, current, target = live_workspace_chat
+    store = main._services.state_store
+    sid = "saved-chat"
+    await save_chat_session(store, sid, Path(target.primary_cwd))
+    registry.set_session_workspace(sid, target.id)
+    original_id = engine.session_id
+    runtime = engine.current.require_loaded()
+    errors = await capture_events(engine.event_bus, Error)
+    acquire = engine.session.guard.acquire_for_restore
+
+    def move_then_lock(session_id, *, timeout=None):
+        choose_before_restore_lock(store, registry, session_id, current.id)
+        return acquire(session_id, timeout=timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.session.guard, "acquire_for_restore", move_then_lock)
+        async with running_task(main._sessions.do_session_restore(sid, primary_cwd=current.primary_cwd)) as restoring:
+            await wait_for(
+                lambda: isinstance(pilot.app.screen, ConfirmDialog) and pilot.app.screen.is_mounted, pilot=pilot
+            )
+            await click_when_settled(pilot, "#confirm-yes")
+            await restoring
+
+    (error,) = errors
+    assert (error.session_id, error.code) == (sid, "session_workspace_changed")
+    await wait_for(
+        lambda: (
+            pilot.app.screen is main
+            and any(
+                notice.message == "The workspace of this session changed while it was opening. Open the session again."
+                for notice in pilot.app._notifications
+            )
+        ),
+        pilot=pilot,
+    )
+    assert engine.session_id == main.chat_session_id == original_id
+    assert engine.current.require_loaded() is runtime
+    assert registry.snapshot().workspace_id_for_session(sid) == current.id
+    assert not main._state.session.restoring_session and not main._state.run.agent_loading
+    assert main._state.session.load_owner is None
+
+    await main._sessions.do_session_restore(sid)
+    assert main.chat_session_id == engine.session_id == sid
+
+
+async def test_hover_coalesces_inflight_folder_reads(workspace_main, monkeypatch):
+    from chrys.app.tui import workspace_text
+
+    _, pilot, main = workspace_main
+    calls = []
+    release = threading.Event()
+    key = main._workspace_indicator_folder_key
+    await wait_for(lambda: key not in main._workspace_probes, pilot=pilot)
+
+    def probe(paths):
+        calls.append(paths)
+        assert release.wait(timeout=ENGINE_TURN_TIMEOUT)
+        return frozenset()
+
+    monkeypatch.setattr(workspace_text, "find_missing_tooltip_folders", probe)
+    try:
+        main._on_workspace_hovered()
+        await wait_for(lambda: bool(calls), pilot=pilot)
+        for _ in range(4):
+            main._on_workspace_hovered()
+        workers = [w for w in main.workers if w.group == "workspace-tooltip"]
+        assert len(workers) == 1
+    finally:
+        release.set()
+    await workers[0].wait()
+    main._on_workspace_hovered()
+    await wait_for(lambda: len(calls) == 2 and key not in main._workspace_probes, pilot=pilot)
+    assert calls == [key[1], key[1]]
+
+
+async def test_hover_rechecks_installed_reference(workspace_main, tmp_path):
+    _, pilot, main = workspace_main
+    reference = tmp_path / "removable"
+    reference.mkdir()
+    current = main._state.workspace.membership
+    main._state.workspace.membership = replace(current, working_dirs=[WorkingDir(str(reference))])
+    main._refresh_workspace()
+    (probe,) = [worker for worker in main.workers if worker.group == "workspace-tooltip" and not worker.is_cancelled]
+    await probe.wait()
+    assert str(reference) not in main._missing_workspace_folders
+    reference.rmdir()
+    await pilot.hover("#workspace-tag")
+    await wait_for(lambda: str(reference) in main._missing_workspace_folders, pilot=pilot)
+    assert f"{reference} (missing)" in main.query_one("#workspace-tag", Static).tooltip.plain
+
+
+async def test_tui_quits_while_workspace_switch_reads_side_questions(open_workspace_chat, monkeypatch):
+    from tests.support.threads import HeldWorkspaceRead
+
+    held = HeldWorkspaceRead()
+    try:
+        async with open_workspace_chat() as (pilot, main, engine, _, _, target):
+            monkeypatch.setattr("chrys.orchestration.engine.side_questions.load_side_questions", held)
+            composer = main.query_one(InputBar)
+            composer.value = f"/workspace switch {target.name}"
+            await composer.action_submit()
+            await held.wait_for_heartbeat()
+            await pilot.press("ctrl+q")
+        assert engine.current.loaded is None
+        assert not held.finished.is_set()
+    finally:
+        held.release.set()
+
+
+@pytest.mark.parametrize("read_fails", [False, True])
+async def test_workspace_switch_offers_new_for_saved_side_question_only(live_workspace_chat, monkeypatch, read_fails):
+    from chrys.foundation.models.side_questions import SideQuestionEntry
+    from chrys.service.session.side_questions import SideQuestionSessionSeed
+
+    pilot, main, engine, _, current, target = live_workspace_chat
+    await main._services.state_store.save_side_question(
+        engine.session_id,
+        SideQuestionEntry("2026-11-01T15:08:47+00:00", "Why?", "Because."),
+        SideQuestionSessionSeed(agent_profile="Code", primary_cwd=current.primary_cwd),
+    )
+    if read_fails:
+
+        def denied(*args):
+            raise PermissionError("archive unavailable")
+
+        monkeypatch.setattr("chrys.orchestration.engine.side_questions.load_side_questions", denied)
+    assert not main.has_messages_state
+    composer = main.query_one(InputBar)
+    composer.value = f"/workspace switch {target.name}"
+    await composer.action_submit()
+    await wait_for(lambda: isinstance(pilot.app.screen, ConfirmDialog) and pilot.app.screen.is_mounted, pilot=pilot)
+    assert str(pilot.app.screen.query_one("#confirm-alternate", Button).label) == "New session"
+    await pilot.press("escape")
+    assert engine.session.workspace_id == current.id
+
+
+async def test_workspace_switch_answers_from_side_answers_in_memory_without_reading_the_archive(
+    live_workspace_chat, monkeypatch
+):
+    from chrys.foundation.models.side_questions import SideQuestionEntry
+
+    pilot, main, engine, _, current, target = live_workspace_chat
+    side_questions = engine._side_questions
+    side_questions._memory_session = engine.session_id
+    side_questions._memory_entries = tuple(
+        SideQuestionEntry(f"2026-11-01T15:{index // 60:02d}:{index % 60:02d}+00:00", "Why?", "Because.")
+        for index in range(3000)
+    )
+    reads: list[object] = []
+    monkeypatch.setattr(
+        "chrys.orchestration.engine.side_questions.load_side_questions", lambda *args: reads.append(args) or ()
+    )
+    composer = main.query_one(InputBar)
+    composer.value = f"/workspace switch {target.name}"
+    await composer.action_submit()
+    await wait_for(lambda: isinstance(pilot.app.screen, ConfirmDialog) and pilot.app.screen.is_mounted, pilot=pilot)
+    assert str(pilot.app.screen.query_one("#confirm-alternate", Button).label) == "New session"
+    assert reads == []
+    await pilot.press("escape")
+    assert engine.session.workspace_id == current.id
 
 
 async def test_workspace_tag_resize_and_refresh_do_not_probe_directories(workspace_main, tmp_path, monkeypatch):
@@ -745,6 +911,31 @@ async def test_entering_workspace_toasts_once_about_missing_references(live_work
         expected = f"{warning_prefix}：{path}"  # noqa: RUF001 - exact localized prose
     warnings = [notice for notice in pilot.app._notifications if notice.message.startswith(warning_prefix)]
     assert [(notice.message, notice.severity) for notice in warnings] == ([(expected, "warning")] if missing else [])
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="Needs POSIX permissions for a non-root user")
+async def test_existing_reference_without_list_permission_is_installed(live_workspace_chat, tmp_path):
+    pilot, main, engine, registry, _, target = live_workspace_chat
+    reference = tmp_path / "private-reference"
+    reference.mkdir()
+    registry.update(target.id, name=target.name, primary=target.primary_cwd, folders=[str(reference)], expected=target)
+    original_mode = reference.stat().st_mode
+    warnings = await capture_events(engine.event_bus, Warning)
+    reference.chmod(0)
+    try:
+        await engine.event_bus.publish(
+            WorkspaceChange(workspace_operation=WorkspaceOperation.SELECT, workspace_id=target.id),
+            raise_handler_errors=True,
+        )
+        runtime = engine.current.require_loaded().runtime
+        assert not runtime.missing_working_dirs
+        assert [row.path for row in runtime.working_dirs] == [str(reference)]
+        assert not [event for event in warnings if event.code == "workspace_reference_missing"]
+        tag = main.query_one("#workspace-tag", Static)
+        await wait_for(lambda: isinstance(tag.tooltip, Content) and str(reference) in tag.tooltip.plain, pilot=pilot)
+        assert "(missing)" not in tag.tooltip.plain
+    finally:
+        reference.chmod(original_mode)
 
 
 async def test_buddy_name_completion_fills_the_composer_for_the_argument(workspace_main):

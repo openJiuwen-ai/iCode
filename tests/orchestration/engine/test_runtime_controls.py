@@ -766,7 +766,10 @@ async def test_runtime_mutation_without_agent_publishes_not_ready_error(mutation
 
     if mutation == "workspace_change":
         await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(tmp_path)))
-        message, key = "No active agent — cannot change workspace", "controls.workspace_switch_not_ready"
+        message, key = (
+            "No active agent — cannot change the working directory or workspace",
+            "controls.workspace_switch_not_ready",
+        )
     else:
         await engine._on_set_model_profile(SetModelProfile(profile_id="model-1"))
         message, key = "No active agent — cannot switch model", "controls.model_switch_not_ready"

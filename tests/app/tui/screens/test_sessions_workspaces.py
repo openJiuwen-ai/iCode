@@ -13,7 +13,7 @@ from rich.cells import cell_len
 from textual.widgets import DataTable, Input
 
 from chrys.app.tui.i18n import LocaleController
-from chrys.app.tui.screens.sessions.presenter import WORKFLOW_COLUMNS, column_by_key
+from chrys.app.tui.screens.sessions.presenter import WORKFLOW_COLUMNS, ChatSessionPick, column_by_key
 from chrys.app.tui.screens.sessions.screen import SessionsScreen, _elide_middle_whole, _SessionTable
 from chrys.app.tui.util.formatting import elide_end
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
@@ -93,7 +93,8 @@ async def test_an_unreadable_registry_hides_the_workspace_column_and_warns_once(
     screen = SessionsScreen(store, workspaces=registry)
 
     async with SessionsHostApp().run_test(size=_WIDE) as pilot:
-        await pilot.app.push_screen(screen)
+        results = []
+        await pilot.app.push_screen(screen, results.append)
         table = screen.query_one("#sessions", _SessionTable)
         await wait_for_load_idle(screen, pilot)
 
@@ -105,6 +106,8 @@ async def test_an_unreadable_registry_hides_the_workspace_column_and_warns_once(
         screen._request_page(1)
         await wait_for_load_idle(screen, pilot)
         assert len(shown_toasts(pilot.app)) == 1
+        screen._resume("session-0")
+        await wait_for(lambda: results == ["session-0"], pilot=pilot)
 
 
 @pytest.mark.parametrize(
@@ -129,7 +132,8 @@ async def test_the_running_session_uses_its_effective_workspace_for_display_sear
         store, current_session_id="session-0", workspaces=registry, current_workspace_name="Alpha" if assigned else None
     )
     async with SessionsHostApp().run_test(size=_WIDE) as pilot:
-        await pilot.app.push_screen(screen)
+        results = []
+        await pilot.app.push_screen(screen, results.append)
         await wait_for_load_idle(screen, pilot)
         table = screen.query_one("#sessions", _SessionTable)
         if registry_state != "readable":
@@ -148,6 +152,12 @@ async def test_the_running_session_uses_its_effective_workspace_for_display_sear
         screen.query_one("#search", Input).value = expected
         await wait_for(lambda: bool(table.get_row("session-0")[0].spans), pilot=pilot)
         assert table.get_row("session-0")[0].plain == expected
+        screen._resume("session-0")
+        await wait_for(lambda: len(results) == 1, pilot=pilot)
+        (pick,) = results
+        assert isinstance(pick, ChatSessionPick) and pick.session_id == "session-0"
+        # Opening compares registry reads, so the pick carries disk membership, not the workspace the row shows.
+        assert pick.workspace_snapshot.workspace_id_for_session("session-0") == (None if assigned else workspace.id)
 
 
 async def test_the_directory_column_shows_the_folder_a_restore_opens(

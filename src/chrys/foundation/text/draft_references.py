@@ -44,7 +44,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from chrys.foundation.text.mentions import format_file_mention
+from chrys.foundation.text.mentions import format_file_mention, is_mention_boundary
 
 type ReferenceKind = Literal["image", "quote", "paste"]
 
@@ -274,15 +274,13 @@ def image_labels_to_paths(text: str, references: DraftReferences) -> str:
     return _replace_labels(text, labels, lambda entry: entry.content)
 
 
-# An ``@`` opens a file mention at the start or after whitespace; ``!`…``` is a
-# prompt-shortcut command anywhere. A backslash before either keeps it text.
-_ACTING_MENTION_RE = re.compile(r"(?<!\S)@")
 _ACTING_COMMAND = "!`"
 
 
 def inert_quote(text: str) -> str:
     """*text* as a quote sends it: every ``@file`` mention and ``!`command``` in it escaped, so none acts."""
-    return _ACTING_MENTION_RE.sub(r"\\@", text).replace(_ACTING_COMMAND, "\\" + _ACTING_COMMAND)
+    escaped = re.sub("@", lambda match: r"\@" if is_mention_boundary(text, match.start()) else "@", text)
+    return escaped.replace(_ACTING_COMMAND, "\\" + _ACTING_COMMAND)
 
 
 def quote_form(text: str, label: ReferenceLabel) -> str:

@@ -62,7 +62,7 @@ def resolve_acp_spec(
             return False
 
     if not config.allow_external_cwd and not any(is_within_root(root) for root in resolved_roots):
-        raise AcpConfigError("ACP cwd resolves outside the active workspace.")
+        raise AcpConfigError("ACP cwd resolves outside the session's working directory and its other folders.")
     depth_raw = os.environ.get("CHRYS_ACP_SUBAGENT_DEPTH", "0")
     try:
         depth = max(0, int(depth_raw))

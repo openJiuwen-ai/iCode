@@ -105,7 +105,7 @@ class _FakeExecutor:
 
     @property
     def approval(self):
-        return self
+        return self.approval_middleware
 
     @property
     def tool_events(self):
@@ -370,6 +370,28 @@ async def test_agent_rebuild_closes_previous_executor_approval_handler() -> None
 
 
 @pytest.mark.asyncio
+async def test_install_reapplies_mode_changed_while_building() -> None:
+    bus = EventBus()
+    engine = _LoaderFixture(bus, _FakeExecutor(_fresh_approval(bus)))
+    children = MagicMock()
+    approval = _fresh_approval(bus)
+
+    async def build(**_kwargs: object) -> AgentBuildResult:
+        result = _make_build_result(approval)
+        result.sub_agent_tools = children
+        return result
+
+    loader = engine.make_loader(build)
+    completed = await loader.build(AgentProfile(name="Code"), _stage(engine))
+    assert approval.approval_mode is ApprovalMode.AUTO
+    engine.session.approval_mode = ApprovalMode.MANUAL
+    replaced = await loader._install_candidate(completed)
+    assert approval.approval_mode is ApprovalMode.MANUAL
+    children.set_approval_mode.assert_called_once_with(ApprovalMode.MANUAL)
+    await loader.release(replaced)
+
+
+@pytest.mark.asyncio
 async def test_agent_rebuild_retargets_workspace_after_install_before_awaited_cleanup(tmp_path: Path) -> None:
     bus = EventBus()
     old_approval = _fresh_approval(bus)
@@ -389,8 +411,11 @@ async def test_agent_rebuild_retargets_workspace_after_install_before_awaited_cl
             workspace: Workspace | None,
             *,
             resolve_scope: bool = True,
+            freeze_baseline: bool = False,
         ) -> WorkspaceRetarget:
-            resolved.append(super().resolve_retarget(workspace, resolve_scope=resolve_scope))
+            resolved.append(
+                super().resolve_retarget(workspace, resolve_scope=resolve_scope, freeze_baseline=freeze_baseline)
+            )
             return resolved[-1]
 
         def apply_retarget(self, retarget: WorkspaceRetarget) -> None:
@@ -437,9 +462,9 @@ async def test_agent_build_retargets_with_the_installed_notice_setting(tmp_path:
         def take_pending_notice(self) -> None:
             return None
 
-        def resolve_retarget(self, workspace, *, resolve_scope=True):
+        def resolve_retarget(self, workspace, *, resolve_scope=True, freeze_baseline: bool = False):
             seen.append(resolve_scope)
-            return super().resolve_retarget(workspace, resolve_scope=resolve_scope)
+            return super().resolve_retarget(workspace, resolve_scope=resolve_scope, freeze_baseline=freeze_baseline)
 
     engine.workspace_change_tracker = _Tracker()  # type: ignore[assignment]
 
