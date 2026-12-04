@@ -12,7 +12,10 @@ from rich.text import Text
 from textual import events
 from textual.widgets import Button, Static
 
+from chrys.app.tui import i18n as tui_i18n
+from chrys.app.tui.screens.dialogs.reference_preview import ReferencePreviewDialog
 from chrys.app.tui.widgets.btw import BtwAnswer, BtwFollowUpInput, BtwInputRow, BtwPage, BtwPanel, BtwThinking
+from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
 from chrys.foundation.events.types import (
     InvocationContentDelta,
     InvocationContentFinished,
@@ -26,6 +29,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.text.draft_references import DraftReference
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.waiting import wait_for
@@ -361,7 +365,7 @@ async def test_newline_shortcuts_insert_line_breaks_and_enter_submits(tmp_path: 
         # The harness app carries no model of its own; the submit path checks one.
         app.screen._model_unconfigured = lambda: False
         original = controller.submit_follow_up
-        controller.submit_follow_up = lambda thread_id, text: submitted.append(text)
+        controller.submit_follow_up = lambda thread_id, text, *, draft=None: submitted.append(text)
         try:
             await pilot.press("enter")
             await wait_for(lambda: bool(submitted), pilot=pilot)
@@ -761,7 +765,7 @@ async def test_close_question_cancels_pending_before_active_and_preserves_draft(
         assert cancelled_ids == ["r2", "r1"]
         assert controller._pending_id == ""
         assert not controller.busy
-        assert panel._drafts.get("t-1") == "Queued text?"
+        assert panel._drafts.get("t-1") == ChatDraft("Queued text?")
 
 
 async def test_escape_from_main_bar_interrupts_dequeued_round_after_started(tmp_path: Any) -> None:
@@ -895,7 +899,7 @@ async def test_draft_survives_card_close_and_reopen_including_edits(tmp_path: An
         _composer(panel).load_text("initial draft")
         panel.close_question()
         await _settle(app, pilot)
-        assert panel._drafts.get("t-1") == "initial draft"
+        assert panel._drafts.get("t-1") == ChatDraft("initial draft")
 
         await panel.show_thread("open-2", (first,), "t-1")
         await _settle(app, pilot)
@@ -937,7 +941,7 @@ async def test_submitted_draft_does_not_reappear_after_thread_switch_or_reopen(
         await panel.show_thread("open-2", (second,), "t-2")
         await panel.show_thread("open-3", (first,), "t-1")
         await _settle(app, pilot)
-        assert panel._drafts.get("t-1") == "cached draft"
+        assert panel._drafts.get("t-1") == ChatDraft("cached draft")
 
         if queue_follow_ups:
             panel.begin("running", "Running?", thread_id="t-1", append=True)
@@ -984,7 +988,7 @@ async def test_cleared_draft_does_not_reappear_after_thread_switch_or_reopen(tmp
         await panel.show_thread("open-2", (second,), "t-2")
         await panel.show_thread("open-3", (first,), "t-1")
         await _settle(app, pilot)
-        assert panel._drafts.get("t-1") == "stale draft"
+        assert panel._drafts.get("t-1") == ChatDraft("stale draft")
 
         if clear_mode == "escape":
             assert controller.handle_escape(composer_focused=True) is True
@@ -1401,3 +1405,211 @@ async def test_batched_enter_events_do_not_duplicate_follow_up_submission(
         await _settle(app, pilot)
         requests = [event for event in bus.published if isinstance(event, SideQuestionRequested)]
         assert [req.question for req in requests] == ["Same question?", "Retry after load?"]
+
+
+async def test_follow_up_quote_expands_on_submit_and_undo_restores_live_label(tmp_path: Any) -> None:
+    """Submitting a follow-up with [Quote #1] sends a Markdown block quote and Ctrl+Z restores the live draft."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        app.screen._model_unconfigured = lambda: False
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "Line A\nLine B", "t-1")
+        await panel.show_thread("open", (first,), "t-1")
+        await _settle(app, pilot)
+
+        composer = _composer(panel)
+        assert panel.insert_quote("Line A\nLine B") == "[Quote #1]"
+        await pilot.press(*"why?")
+        assert composer.text == "[Quote #1] why?"
+        assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "Line A\nLine B")
+
+        await pilot.press("enter")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        await _settle(app, pilot)
+
+        (req,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        expected_expanded = "> Line A\n> Line B\n\n why?"
+        assert req.question == expected_expanded
+        assert _shown_questions(panel)[-1] == expected_expanded
+        assert composer.text == ""
+        assert not panel.draft().references
+
+        # Ctrl+Z brings the sent draft back whole with its live reference table.
+        await pilot.press("ctrl+z")
+        await _settle(app, pilot)
+        assert composer.text == "[Quote #1] why?"
+        assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "Line A\nLine B")
+
+
+async def test_queued_follow_up_preserves_quote_label_on_cancel_and_expands_on_dequeue(tmp_path: Any) -> None:
+    """Queued follow-ups keep compact [Quote #1] labels, restore them on cancel, and expand them when run."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        app.screen._model_unconfigured = lambda: False
+        bus = _AdmittingBus(queue_follow_ups=True)
+        _swap_bus(controller, bus)
+
+        panel.begin("r1", "Initial?")
+        await _settle(app, pilot)
+        composer = _composer(panel)
+        assert panel.insert_quote("quoted excerpt") == "[Quote #1]"
+        await pilot.press(*"explain")
+        await pilot.press("enter")
+        await wait_for(lambda: panel.query_one(BtwInputRow).queued, pilot=pilot, description="follow-up queued")
+
+        # While queued, the composer stays compact and read-only, while the backend received expanded text.
+        (queued_req,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        assert queued_req.question == "> quoted excerpt\n\n explain"
+        assert composer.text == "[Quote #1] explain"
+        assert composer.read_only is True
+        assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "quoted excerpt")
+
+        # Clicking the queued label still opens its preview dialog.
+        await pilot.click(composer, offset=(2, 0))
+        await wait_for(lambda: isinstance(app.screen, ReferencePreviewDialog) and app.screen.is_mounted, pilot=pilot)
+        await pilot.press("escape")
+        await wait_for(
+            lambda: app.screen is not None and not isinstance(app.screen, ReferencePreviewDialog), pilot=pilot
+        )
+
+        # Cancelling via Esc returns the live [Quote #1] draft untouched.
+        await pilot.press("escape")
+        await wait_for(lambda: not panel.query_one(BtwInputRow).queued, pilot=pilot, description="queue cancelled")
+        assert composer.text == "[Quote #1] explain"
+        assert composer.read_only is False
+        assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "quoted excerpt")
+
+        # Re-queue and let the engine dequeue it: BtwQuestion shows the expanded block quote.
+        await pilot.press("enter")
+        await wait_for(lambda: panel.query_one(BtwInputRow).queued, pilot=pilot)
+        reqs = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        second_req = reqs[-1]
+        await controller.on_started(
+            InvocationSideQuestionStarted(origin=_side_origin("s1", second_req.request_id, thread_id="r1"))
+        )
+        await _settle(app, pilot)
+        assert _shown_questions(panel)[-1] == "> quoted excerpt\n\n explain"
+        assert composer.text == ""
+
+
+async def test_thread_switching_and_session_reset_manage_quote_references(tmp_path: Any) -> None:
+    """Each thread keeps its own [Quote #n] references across switches; session reset clears text, refs and undo."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        t1 = SideQuestionEntry("2026-11-10T10:00:00+00:00", "Q1?", "A1.", "t-1")
+        t2 = SideQuestionEntry("2026-11-10T10:01:00+00:00", "Q2?", "A2.", "t-2")
+        await panel.show_thread("open-1", (t1,), "t-1")
+        await _settle(app, pilot)
+        composer = _composer(panel)
+        assert panel.insert_quote("from thread 1") == "[Quote #1]"
+        await pilot.press(*"check")
+        assert composer.text == "[Quote #1] check"
+
+        await panel.show_thread("open-2", (t2,), "t-2")
+        await _settle(app, pilot)
+        assert composer.text == ""
+        assert not panel.draft().references
+        assert panel.insert_quote("from thread 2") == "[Quote #1]"
+        assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "from thread 2")
+
+        # Switching back restores thread 1's exact draft and reference table.
+        await panel.show_thread("open-1b", (t1,), "t-1")
+        await _settle(app, pilot)
+        assert composer.text == "[Quote #1] check"
+        assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "from thread 1")
+
+        # Session reset clears drafts and undo history so Ctrl+Z cannot revive a prior session's quote.
+        panel.clear_drafts()
+        await _settle(app, pilot)
+        assert composer.text == ""
+        assert not panel.draft().references
+        await pilot.press("ctrl+z")
+        await _settle(app, pilot)
+        assert composer.text == ""
+        assert not panel.draft().references
+
+        # Switching threads after a submitted draft (leave_draft) clears undo across the thread boundary,
+        # and parking a draft prunes quote payloads whose labels were deleted from the text.
+        await panel.show_thread("open-3", (t1,), "t-1")
+        await _settle(app, pilot)
+        assert panel.insert_quote("temporary quote") == "[Quote #1]"
+        await pilot.press("backspace", "backspace")
+        await pilot.press(*"plain note")
+        assert composer.text == "plain note"
+        await panel.show_thread("open-4", (t2,), "t-2")
+        await _settle(app, pilot)
+        cached = panel._drafts.get("t-1")
+        assert cached is not None
+        assert cached.text == "plain note"
+        assert not cached.references
+
+        assert panel.insert_quote("sent on t2") == "[Quote #1]"
+        panel.clear_composer_text()
+        await panel.show_thread("open-5", (t1,), "t-1")
+        await _settle(app, pilot)
+        composer.focus()
+        await pilot.press("ctrl+z")
+        await _settle(app, pilot)
+        assert composer.text == "plain note"
+        assert not panel.draft().references
+
+        # Switching to a thread with an empty draft after leave_draft also resets undo.
+        panel.clear_composer_text()
+        await panel.show_thread("open-6", (t2,), "t-2")
+        await _settle(app, pilot)
+        composer.focus()
+        await pilot.press("ctrl+z")
+        await _settle(app, pilot)
+        assert composer.text == ""
+        assert not panel.draft().references
+
+
+async def test_follow_up_quote_units_language_switch_and_inline_paste_rules(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Quote labels are atomic, survive locale changes, and long/image pastes stay plain text (no folding/images)."""
+    monkeypatch.setattr(tui_i18n, "persist_locale", lambda _locale: None)
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "Q1?", "A1.", "t-1")
+        await panel.show_thread("open", (first,), "t-1")
+        await _settle(app, pilot)
+        composer = _composer(panel)
+
+        assert panel.insert_quote("english quote") == "[Quote #1]"
+        assert composer.text == "[Quote #1] "
+        # Switching locale keeps [Quote #1] live and labels the next quote in Chinese.
+        app.locale_controller.switch_locale("zh-Hans")
+        assert panel.insert_quote("chinese quote") == "[引用 #2]"
+        assert composer.text == "[Quote #1] [引用 #2] "
+        assert panel.draft().sent_text() == "> english quote\n\n \n> chinese quote"
+
+        # Backspace at the end of a label removes the trailing space, then deletes the entire label atomically.
+        await pilot.press("backspace")
+        await pilot.press("backspace")
+        assert composer.text == "[Quote #1] "
+
+        # Long pastes stay inline (FOLD_PASTES=False) and image file paths stay plain text.
+        img = tmp_path / "shot.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        long_text = "x" * 1000
+        composer.post_message(events.Paste(long_text))
+        await _settle(app, pilot)
+        assert long_text in composer.text
+        assert all(entry.kind == "quote" for entry in panel.draft().references.entries)
+
+        composer.load_text("")
+        composer.post_message(events.Paste(str(img)))
+        await _settle(app, pilot)
+        assert composer.text == str(img)
+        assert not panel.draft().references

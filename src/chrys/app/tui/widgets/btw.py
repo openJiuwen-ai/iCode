@@ -27,10 +27,13 @@ from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.removal import finish_shielded, remove_all_shielded
 from chrys.app.tui.util.source_text import sanitize_source_text
 from chrys.app.tui.widgets.chat.messages import AgentMessage, UserMessage
+from chrys.app.tui.widgets.chrome.draft_text_area import DRAFT_COMPONENT_CLASSES, DraftTextArea, draft_text_area_css
+from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
 from chrys.app.tui.widgets.loading import RunningTitle
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
-from chrys.app.tui.widgets.text_area import NEWLINE_SHORTCUT_KEYS, EnhancedTextArea
+from chrys.app.tui.widgets.text_area import MESSAGE_EDITOR_PASTE_MAX_TOKENS, NEWLINE_SHORTCUT_KEYS, EnhancedTextArea
 from chrys.foundation.i18n import DisplayBlock, msg
+from chrys.foundation.text.draft_references import DraftReferences
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -41,6 +44,7 @@ if TYPE_CHECKING:
 
     from chrys.app.tui.i18n import LocaleController
     from chrys.foundation.models.side_questions import SideQuestionEntry
+    from chrys.foundation.text.draft_references import DraftReference
 
 _CLOSE = msg("tui.btw.close", fallback="Close (Esc)")
 _PREVIOUS = msg("tui.btw.previous", fallback="Previous side question")
@@ -278,12 +282,32 @@ class _BtwControls(Horizontal):
             parent.keep_text_clear_of_controls()
 
 
-class BtwFollowUpInput(EnhancedTextArea):
+class BtwFollowUpInput(DraftTextArea, EnhancedTextArea):
     """The follow-up composer: Enter submits, explicit shortcuts newline — the main bar's contract.
 
     Bare Enter posts :class:`BtwInputRow.Submitted`; the newline shortcuts insert a line
-    break themselves, the way every other composer in this app does.
+    break themselves, the way every other composer in this app does. Live ``[Quote #n]``
+    labels share :class:`DraftTextArea`'s atomic-unit, preview and expansion rules; long
+    text pastes stay inline (capped by token count) and image pastes are disabled because
+    side questions carry text only.
     """
+
+    FOLD_PASTES: ClassVar[bool] = False
+    COMPONENT_CLASSES: ClassVar[set[str]] = set(DRAFT_COMPONENT_CLASSES)
+    DEFAULT_CSS = draft_text_area_css("BtwFollowUpInput")
+
+    def __init__(self, *args, **kwargs) -> None:
+        kwargs.setdefault("max_paste_tokens", MESSAGE_EDITOR_PASTE_MAX_TOKENS)
+        super().__init__(*args, **kwargs)
+
+    def _image_paste_text(self, text: str) -> None:
+        return None
+
+    def action_paste(self) -> None:
+        """Paste clipboard text only; side questions do not accept image attachments."""
+        if self.read_only:
+            return
+        EnhancedTextArea.action_paste(self)
 
     async def _on_key(self, event: events.Key) -> None:
         if event.key in NEWLINE_SHORTCUT_KEYS:
@@ -299,9 +323,13 @@ class BtwFollowUpInput(EnhancedTextArea):
             event.prevent_default()
             if not self.read_only:
                 parent_row = self.parent.parent if self.parent is not None else None
-                text = parent_row.begin_submit() if isinstance(parent_row, BtwInputRow) else self.text.strip() or None
-                if text:
-                    self.post_message(BtwInputRow.Submitted(self, text))
+                if isinstance(parent_row, BtwInputRow):
+                    draft = parent_row.begin_submit()
+                else:
+                    candidate = self.chat_draft()
+                    draft = candidate if candidate.text.strip() else None
+                if draft is not None:
+                    self.post_message(BtwInputRow.Submitted(self, draft))
             return
         await super()._on_key(event)
 
@@ -311,11 +339,12 @@ class BtwInputRow(Vertical):
     input bar's, with its action button inside the same border and the queue note below."""
 
     class Submitted(Message):
-        """Enter (or the idle button) submitted the composer's text."""
+        """Enter (or the idle button) submitted the composer's draft."""
 
-        def __init__(self, input: BtwFollowUpInput, text: str) -> None:
+        def __init__(self, input: BtwFollowUpInput, draft: ChatDraft | str) -> None:
             self.input = input
-            self.text = text
+            self.draft = draft if isinstance(draft, ChatDraft) else ChatDraft(draft)
+            self.text = self.draft.sent_text()
             super().__init__()
 
     def __init__(self) -> None:
@@ -358,13 +387,31 @@ class BtwInputRow(Vertical):
     def draft(self) -> str:
         return self.query_one(BtwFollowUpInput).text
 
-    def load_draft(self, text: str) -> None:
-        """Set the composer's whole text; switching threads owns it, editing does not."""
+    def chat_draft(self) -> ChatDraft:
+        return self.query_one(BtwFollowUpInput).chat_draft()
+
+    def load_draft(self, draft: ChatDraft | str, *, preserve_history: bool = False) -> None:
+        """Set the composer's whole draft; switching threads resets undo, same-thread queue swaps keep it."""
         self._submitting = False
         input = self.query_one(BtwFollowUpInput)
-        if input.text == text:
+        target = draft if isinstance(draft, ChatDraft) else ChatDraft(draft)
+        if input.chat_draft() == target:
+            if not preserve_history:
+                input.history.clear()
             return
-        input.load_text(text)
+        if target.text or target.references:
+            input.write_draft(target)
+            input.history.clear()
+        else:
+            input.load_text("")
+            input.history.clear()
+
+    def reset_draft(self) -> None:
+        """Drop draft text, references and undo history across a session boundary."""
+        self._submitting = False
+        input = self.query_one(BtwFollowUpInput)
+        input.load_text("")
+        input.history.clear()
 
     def clear_draft(self) -> bool:
         """Erase a non-empty draft; False when there was nothing to erase."""
@@ -372,21 +419,33 @@ class BtwInputRow(Vertical):
         input = self.query_one(BtwFollowUpInput)
         if not input.text.strip():
             return False
-        input.load_text("")
+        input.clear()
         return True
 
-    def begin_submit(self) -> str | None:
+    def leave_draft(self) -> None:
+        """Empty the composer as one undo step after a follow-up starts running."""
+        self._submitting = False
+        self.query_one(BtwFollowUpInput).leave_draft()
+
+    def insert_quote(self, content: str) -> str | None:
+        """Insert a live ``[Quote #n]`` label into the composer, or None while unavailable."""
+        input = self.query_one(BtwFollowUpInput)
+        if input.disabled or input.read_only:
+            return None
+        return input.insert_reference("quote", content)
+
+    def begin_submit(self) -> ChatDraft | None:
         """Claim one in-flight follow-up submission so batched Enter/clicks cannot duplicate it."""
         if self._queued or self._submitting:
             return None
         input = self.query_one(BtwFollowUpInput)
         if input.read_only:
             return None
-        text = input.text.strip()
-        if not text:
+        draft = input.chat_draft()
+        if not draft.text.strip():
             return None
         self._submitting = True
-        return text
+        return draft
 
     def set_submitting(self, submitting: bool) -> None:
         self._submitting = submitting
@@ -424,6 +483,16 @@ class BtwInputRow(Vertical):
         if self._queued:
             # Repaint the queued note in the new locale; the idempotent setter would skip it.
             self.query_one("#btw-queued", Static).update(render_text(widget_localizer(self), _QUEUED.bind()))
+
+
+def _prune_unused_references(draft: ChatDraft) -> ChatDraft:
+    """Drop deleted quote payloads before parking a draft in the per-thread cache."""
+    if not draft.references:
+        return draft
+    live = tuple(entry for entry in draft.references.entries if entry.label in draft.text)
+    if len(live) == len(draft.references.entries):
+        return draft
+    return ChatDraft(draft.text, draft.fields, draft.owner, DraftReferences(live))
 
 
 async def _await_update(task: asyncio.Task[None]) -> None:
@@ -528,9 +597,17 @@ class BtwPanel(Vertical):
     class FollowUpSubmitted(Message):
         """The composer submitted a follow-up on the thread the card shows."""
 
-        def __init__(self, thread_id: str, text: str) -> None:
+        def __init__(self, thread_id: str, text: str, draft: ChatDraft | None = None) -> None:
             self.thread_id = thread_id
+            self.draft = draft if draft is not None else ChatDraft(text)
             self.text = text
+            super().__init__()
+
+    class ReferenceOpened(Message):
+        """The user clicked a live quote label in the card's composer."""
+
+        def __init__(self, reference: DraftReference) -> None:
+            self.reference = reference
             super().__init__()
 
     class InterruptRequested(Message):
@@ -554,7 +631,7 @@ class BtwPanel(Vertical):
         self._content_tasks: set[asyncio.Task[None]] = set()
         self._content_lock = asyncio.Lock()
         self._answer_updates = 0
-        self._drafts: dict[str, str] = {}
+        self._drafts: dict[str, ChatDraft] = {}
         """Per-thread follow-up drafts (P1): they survive the card closing, not the session."""
         self._round_appends = False
         """Whether the running round appends after this thread's turns (a follow-up) or replaces."""
@@ -761,6 +838,20 @@ class BtwPanel(Vertical):
         if composed_live(self) and messages:
             self.post_message(GcReclaimRequested(GcReclaimReason.STABLE_CONTENT_REMOVED, prompt=False))
 
+    def draft(self) -> ChatDraft:
+        """The composer's live draft: text and quote references."""
+        return self.query_one(BtwInputRow).chat_draft()
+
+    def insert_quote(self, content: str) -> str | None:
+        """Insert a live ``[Quote #n]`` label into the card's composer and focus it."""
+        if not composed_live(self) or not self.display or not self.children or not self.thread_id:
+            return None
+        label = self.query_one(BtwInputRow).insert_quote(content)
+        if label is None:
+            return None
+        self.focus_composer()
+        return label
+
     def _save_current_draft(self) -> None:
         """Persist or drop the shown thread's draft so cache and composer stay in sync."""
         if not self.thread_id or not composed_live(self) or not self.children:
@@ -768,9 +859,9 @@ class BtwPanel(Vertical):
         row = self.query_one(BtwInputRow)
         if row.queued:
             return
-        draft = row.draft
-        if draft.strip():
-            self._drafts[self.thread_id] = draft
+        draft = row.chat_draft()
+        if draft.text.strip():
+            self._drafts[self.thread_id] = _prune_unused_references(draft)
         else:
             self._drafts.pop(self.thread_id, None)
 
@@ -782,12 +873,12 @@ class BtwPanel(Vertical):
             return
         self._save_current_draft()
         self.thread_id = thread_id
-        row.load_draft(self._drafts.get(thread_id, ""))
+        row.load_draft(self._drafts.get(thread_id, ChatDraft("")))
 
     def clear_drafts(self) -> None:
         """The session ended: no draft follows it into the next one."""
         self._drafts.clear()
-        self.query_one(BtwInputRow).load_draft("")
+        self.query_one(BtwInputRow).reset_draft()
 
     def set_composer_sending(self, sending: bool) -> None:
         self.query_one(BtwInputRow).set_sending(sending)
@@ -798,14 +889,14 @@ class BtwPanel(Vertical):
         self.query_one(BtwInputRow).set_queued(queued)
         self._sync_pager_buttons()
 
-    def show_queued_text(self, text: str) -> None:
+    def show_queued_text(self, draft: ChatDraft | str) -> None:
         """Keep the queued follow-up visible, muted and read-only; drop its unsaved draft cache."""
         if self.thread_id:
             self._drafts.pop(self.thread_id, None)
         if not composed_live(self) or not self.children:
             return
         row = self.query_one(BtwInputRow)
-        row.load_draft(text)
+        row.load_draft(draft, preserve_history=True)
         row.set_queued(True)
         self._sync_pager_buttons()
 
@@ -832,16 +923,17 @@ class BtwPanel(Vertical):
     def clear_composer_text(self) -> None:
         if self.thread_id:
             self._drafts.pop(self.thread_id, None)
-        self.query_one(BtwInputRow).load_draft("")
+        self.query_one(BtwInputRow).leave_draft()
 
-    def return_pending_to_draft(self, text: str) -> None:
+    def return_pending_to_draft(self, draft: ChatDraft | str) -> None:
         """A cancelled pending round comes back to the composer it left."""
         row = self.query_one(BtwInputRow)
-        row.load_draft(text)
+        target = draft if isinstance(draft, ChatDraft) else ChatDraft(draft)
         row.set_queued(False)
+        row.load_draft(target, preserve_history=True)
         if self.thread_id:
-            if text.strip():
-                self._drafts[self.thread_id] = text
+            if target.text.strip():
+                self._drafts[self.thread_id] = _prune_unused_references(target)
             else:
                 self._drafts.pop(self.thread_id, None)
         self._sync_pager_buttons()
@@ -1102,11 +1194,16 @@ class BtwPanel(Vertical):
         event.stop()
         self.post_message(self.Navigate(1))
 
+    @on(DraftTextArea.ReferenceClicked)
+    def _reference_clicked(self, event: DraftTextArea.ReferenceClicked) -> None:
+        event.stop()
+        self.post_message(BtwPanel.ReferenceOpened(event.reference))
+
     @on(BtwInputRow.Submitted)
     def _follow_up_submitted(self, event: BtwInputRow.Submitted) -> None:
         """Enter in the composer: a follow-up on the thread shown, queued if a round still runs."""
         event.stop()
-        self.post_message(BtwPanel.FollowUpSubmitted(self.thread_id, event.text))
+        self.post_message(BtwPanel.FollowUpSubmitted(self.thread_id, event.text, event.draft))
 
     @on(Button.Pressed, "#btw-follow-up-send")
     def _follow_up_send_pressed(self, event: Button.Pressed) -> None:
@@ -1114,5 +1211,5 @@ class BtwPanel(Vertical):
         if self.running:
             self.post_message(BtwPanel.InterruptRequested())
             return
-        if text := self.query_one(BtwInputRow).begin_submit():
-            self.post_message(BtwPanel.FollowUpSubmitted(self.thread_id, text))
+        if (draft := self.query_one(BtwInputRow).begin_submit()) is not None:
+            self.post_message(BtwPanel.FollowUpSubmitted(self.thread_id, draft.sent_text(), draft))

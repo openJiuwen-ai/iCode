@@ -1056,7 +1056,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._btw.panel.finish_follow_up_submit()
             self._show_model_unconfigured_dialog()
             return
-        self._btw.submit_follow_up(event.thread_id, event.text)
+        self._btw.submit_follow_up(event.thread_id, event.text, draft=event.draft)
 
     @on(BtwPanel.InterruptRequested)
     def _on_btw_interrupt_requested(self, event: BtwPanel.InterruptRequested) -> None:
@@ -1764,6 +1764,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         if event.action == "copy":
             self._view_adapter.copy_text(text, message=COPIED_TITLE.bind(), title="")
+        elif isinstance(area, BtwPage):
+            if not self.query_one(BtwPanel).insert_quote(text.strip()):
+                self.notify(
+                    render_str(self._language_localizer(), QUOTE_INPUT_UNAVAILABLE.bind()),
+                    severity="warning",
+                    markup=False,
+                )
         elif not self.query_one(InputBar).insert_reference("quote", text.strip()):
             self.notify(
                 render_str(self._language_localizer(), QUOTE_INPUT_UNAVAILABLE.bind()),
@@ -1774,6 +1781,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     @on(InputBar.ReferenceOpened)
     def _on_reference_opened(self, event: InputBar.ReferenceOpened) -> None:
         """Show what a clicked draft label stands for."""
+        event.stop()
+        self._open_reference_preview(event.reference)
+
+    @on(BtwPanel.ReferenceOpened)
+    def _on_btw_reference_opened(self, event: BtwPanel.ReferenceOpened) -> None:
+        """Show what a clicked quote label in the side-question card stands for."""
         event.stop()
         self._open_reference_preview(event.reference)
 

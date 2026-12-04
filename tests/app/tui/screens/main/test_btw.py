@@ -23,7 +23,6 @@ from chrys.app.tui.widgets.btw import (
     BtwThinking,
     ChatColumn,
 )
-from chrys.app.tui.widgets.chat.messages import UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
@@ -389,8 +388,13 @@ async def test_clicking_chat_text_still_returns_the_keyboard_to_the_main_input(
             description="side answer shown",
         )
 
-        message = session.main.query_one(ChatPanel).query(UserMessage)[-1]
-        await click_when_settled(session.pilot, message.query_one(VirtualizedMarkdown), offset=(2, 0))
+        await wait_for(
+            lambda: bool(session.main.query_one(ChatPanel).query("UserMessage VirtualizedMarkdown")),
+            pilot=session.pilot,
+            description="main chat user message rendered",
+        )
+        body = session.main.query_one(ChatPanel).query("UserMessage VirtualizedMarkdown")[-1]
+        await click_when_settled(session.pilot, body, offset=(2, 0))
         await wait_for(
             lambda: session.chat.has_focus,
             pilot=session.pilot,
@@ -437,9 +441,14 @@ async def test_a_finished_main_turn_keeps_focus_in_the_card_composer(
         assert composer.text == "and what about backoff"
         assert panel.running
 
+        await wait_for(
+            lambda: bool(session.main.query_one(ChatPanel).query("UserMessage VirtualizedMarkdown")),
+            pilot=session.pilot,
+            description="main chat user message rendered",
+        )
         await click_when_settled(
             session.pilot,
-            session.main.query_one(ChatPanel).query_one(UserMessage).query_one(VirtualizedMarkdown),
+            session.main.query_one(ChatPanel).query("UserMessage VirtualizedMarkdown")[-1],
             offset=(2, 0),
         )
         await wait_for(

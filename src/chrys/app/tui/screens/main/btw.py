@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
 from chrys.foundation.events.types import (
     InvocationContentDelta,
     InvocationContentFinished,
@@ -54,6 +55,7 @@ class BtwController:
         self._pending_id = ""
         self._pending_thread = ""
         self._pending_text = ""
+        self._pending_draft: ChatDraft | None = None
 
     async def subscribe(self) -> None:
         await self._bus.subscribe(InvocationSideQuestionStarted, self.on_started)
@@ -84,9 +86,11 @@ class BtwController:
             self._request(SideQuestionRequested(session_id=session_id, request_id=request_id, question=question))
         )
 
-    def submit_follow_up(self, thread_id: str, text: str) -> None:
-        """Submit the composer's text as a follow-up on the thread the card shows."""
-        if not text.strip() or not thread_id:
+    def submit_follow_up(self, thread_id: str, text: str, *, draft: ChatDraft | None = None) -> None:
+        """Submit the composer's draft as a follow-up on the thread the card shows."""
+        source_draft = draft if draft is not None else ChatDraft(text)
+        sent = source_draft.sent_text() if draft is not None else text
+        if not sent.strip() or not thread_id:
             self.panel.finish_follow_up_submit()
             return
         if self._pending_id:
@@ -95,12 +99,13 @@ class BtwController:
             return
         request_id = uuid4().hex
         if not self.panel.running:
-            self.panel.begin(request_id, text, thread_id=thread_id, append=self.panel.display)
+            self.panel.begin(request_id, sent, thread_id=thread_id, append=self.panel.display)
         self._start(
             self._request(
                 SideQuestionRequested(
-                    session_id=self._session_id, request_id=request_id, question=text, thread_id=thread_id
-                )
+                    session_id=self._session_id, request_id=request_id, question=sent, thread_id=thread_id
+                ),
+                draft=source_draft,
             )
         )
 
@@ -170,7 +175,8 @@ class BtwController:
         self._index = index
         await self._show_current(uuid4().hex)
 
-    async def _request(self, event: SideQuestionRequested) -> None:
+    async def _request(self, event: SideQuestionRequested, *, draft: ChatDraft | None = None) -> None:
+        draft_to_restore = draft if draft is not None else ChatDraft(event.question)
         try:
             await self._bus.publish(event)
             if event.thread_id:
@@ -191,20 +197,21 @@ class BtwController:
                         # and read-only queued text untouched; only surface the pending notice.
                         self.panel.notify_follow_up_pending()
                     else:
-                        # The follow-up never left: its text returns to the composer it came from.
+                        # The follow-up never left: its draft returns to the composer it came from.
                         # The round it would have continued shows why it was refused; while one runs,
                         # the card keeps showing it, so the refusal lands as its own notice.
-                        self.panel.return_pending_to_draft(event.question)
+                        self.panel.return_pending_to_draft(draft_to_restore)
                         self.panel.unavailable(event.request_id)
                 else:
                     self.panel.fail(event.request_id)
                 return
             if event.queued:
-                # The single pending slot: keep the queued text visible, muted and read-only.
+                # The single pending slot: keep the queued draft visible, muted and read-only.
                 self._pending_id = event.request_id
                 self._pending_thread = event.thread_id
                 self._pending_text = event.question
-                self.panel.show_queued_text(event.question)
+                self._pending_draft = draft_to_restore
+                self.panel.show_queued_text(draft_to_restore)
                 return
             if event.thread_id:
                 self.panel.clear_composer_text()
@@ -219,20 +226,22 @@ class BtwController:
             if event.thread_id:
                 self.panel.finish_follow_up_submit()
 
-    def _take_pending(self) -> tuple[str, str, str]:
+    def _take_pending(self) -> tuple[str, str, str, ChatDraft | None]:
         """Clear the local pending mirror and hide its indicator, returning the cleared tuple."""
         pending_id = self._pending_id
         pending_thread = self._pending_thread
         pending_text = self._pending_text
+        pending_draft = self._pending_draft
         self._pending_id = ""
         self._pending_thread = ""
         self._pending_text = ""
+        self._pending_draft = None
         self.panel.set_composer_queued(False)
-        return pending_id, pending_thread, pending_text
+        return pending_id, pending_thread, pending_text, pending_draft
 
     def _promote_pending(self, invocation_id: str) -> bool:
         """Move the card's identity onto the dequeued pending round when still showing its thread."""
-        _pending_id, pending_thread, pending_text = self._take_pending()
+        _pending_id, pending_thread, pending_text, _pending_draft = self._take_pending()
         if not self.panel.display or not pending_thread or pending_thread != self.panel.thread_id:
             return False
         self._text = ""
@@ -250,11 +259,11 @@ class BtwController:
             await self._bus.publish(SideQuestionCancelled(session_id=self._session_id, request_id=request_id))
 
     def cancel_pending(self) -> bool:
-        """Esc or the indicator cancelled the queued round; its text returns to the composer."""
+        """Esc or the indicator cancelled the queued round; its draft returns to the composer."""
         if not self._pending_id:
             return False
-        request_id, _thread_id, text = self._take_pending()
-        self.panel.return_pending_to_draft(text)
+        request_id, _thread_id, text, draft = self._take_pending()
+        self.panel.return_pending_to_draft(draft if draft is not None else text)
         self._start(self._cancel_requests(request_id))
         return True
 
@@ -265,8 +274,8 @@ class BtwController:
         request_id = self.panel.request_id
         pending_id = ""
         if self._pending_id:
-            pending_id, _thread_id, pending_text = self._take_pending()
-            self.panel.return_pending_to_draft(pending_text)
+            pending_id, _thread_id, pending_text, pending_draft = self._take_pending()
+            self.panel.return_pending_to_draft(pending_draft if pending_draft is not None else pending_text)
         # Cancel the pending slot before the running round so its finally never dequeues it.
         self._start(self._cancel_requests(pending_id, request_id))
         self.panel.interrupted(request_id)
@@ -298,11 +307,11 @@ class BtwController:
         if not request_id and not pending_id:
             return False
         if pending_id:
-            pending_id, pending_thread, pending_text = self._take_pending()
+            pending_id, pending_thread, pending_text, pending_draft = self._take_pending()
             # Closing returns a cancelled queued follow-up to that thread's draft before
             # panel.close_question() snapshots it for reopening (design §4.4/§4.8).
             if self.panel.display and pending_thread == self.panel.thread_id and pending_text:
-                self.panel.return_pending_to_draft(pending_text)
+                self.panel.return_pending_to_draft(pending_draft if pending_draft is not None else pending_text)
         if focus:
             self._focus_input()
         self.panel.close_question()
@@ -399,10 +408,10 @@ class BtwController:
             self.panel.interrupted(event.origin.invocation_id)
         elif self._matches_pending(event):
             # Dropped before it began running (for instance, a dequeue gate refused it):
-            # clear the queue state and give the unrun text back to the composer.
-            _pending_id, pending_thread, pending_text = self._take_pending()
+            # clear the queue state and give the unrun draft back to the composer.
+            _pending_id, pending_thread, pending_text, pending_draft = self._take_pending()
             if self.panel.display and pending_thread == self.panel.thread_id and pending_text:
-                self.panel.return_pending_to_draft(pending_text)
+                self.panel.return_pending_to_draft(pending_draft if pending_draft is not None else pending_text)
 
     async def on_failed(self, event: InvocationSideQuestionFailed) -> None:
         if event.kind == "save":
