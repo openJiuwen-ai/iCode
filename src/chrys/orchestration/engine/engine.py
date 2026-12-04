@@ -610,6 +610,7 @@ class AgentEngine:
                 await self._side_questions.close()
             finally:
                 await self._lifecycle.shutdown()
+            await self._turns.turn_state.baseline_learner.drain()
         finally:
             if self._hook_confirmations is not None:
                 # After the release: what still waits on a question ends unavailable, and no answer is taken after.

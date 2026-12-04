@@ -156,3 +156,64 @@ Press **F10** → **Settings** → **Safety**, then set **Human approval timeout
 With a positive timeout configured, the TUI timer starts when the approval dialog is shown and the call is ready for a human decision. Waiting behind another approval dialog and preparing its content (including file diffs) do not use up the timeout. In ACP, timing starts when the server sends the human approval request. If no response arrives before the timeout, iCode rejects that tool call.
 
 Without a timeout, a request waits until you approve or decline it, it is cancelled, or the session closes. Stopping the ACP server also ends any approval that is still waiting.
+
+## Personalized approval baselines
+
+The main agent checks active baselines after native fast paths and remembered grants, before requesting a model or human decision. Each user-owned rule matches the physical working directory, workspace identity, operation and full relative file path. A selector can name one file or direct children such as `docs/*.md`. The initial store is empty.
+
+To learn automatically after every main-agent reply, add this to your user settings:
+
+```yaml
+approval:
+  baseline_learn_every: 1
+```
+
+The default is `0` (manual learning only). Set it to `3` to learn after the third, sixth and ninth successfully saved replies in each session. Resuming a session continues its count. A new session starts at zero. Tool calls and interrupted runs do not count. Run `/reload` after editing the file in the TUI, or change the interval under **Safety → Approval** in Settings.
+
+At each interval iCode reads the saved session so far, then extracts candidates in the background with the current model profile and both anchors. If a previous extraction is still running at the next interval, that interval waits for it. New rules still require manual activation.
+
+Extract preferences using a saved session ID and a configured iCode model profile ID:
+
+```sh
+icode approval baseline learn --session SESSION_ID --model MODEL_PROFILE_ID --anchors both
+icode approval baseline list
+icode approval baseline activate RULE_ID
+icode approval baseline revoke RULE_ID
+```
+
+Choose `query` for preference-bearing user instructions, `call` for approved calls, or `both` to combine them. Overlapping anchors in one turn and workspace share a slice. Learning sends the selected user text, actions, paths and decision sources to the chosen model. Rejections, changed arguments and follow-up corrections supply counterexamples. Older sessions with missing historical state or decision provenance provide limited candidate evidence. A baseline match never reinforces its own rule. Inspect the selector, regex, operation and evidence IDs with list before activating a candidate.
+
+Learning reads the original calls and approval decisions from saved history, including compressed turns. A clear instruction in the next turn can withdraw an earlier approval, even after an interruption. For example, “Ask me before editing `docs/guide.md`” counts as a counterexample. “Don’t ask me before editing `docs/guide.md`; allow it directly” preserves the approval. For a file with a single-word name, use backticks when referring to it. A reference such as “that action” needs a single identifiable target. Conditional or ambiguous wording does not create a durable counterexample.
+
+A single manual approval, judge approval or native auto-approval can support a candidate with no quoted preference. The learner labels a preference inferred from decisions as `inferred`, an explicit standing preference as `ongoing`, and a one-time permission as `once`. A repeated permission limited to the current session is labeled `session`. The inferred, ongoing and session durations can produce candidates after validation. One-time suggestions are skipped. Every new rule needs manual activation. Relearning merges evidence and preserves existing active or revoked states. Entries live in `approval-baselines.json` in the user configuration directory.
+
+Each candidate in `list` shows its proposed `scope` and `session_id`. Plain `activate RULE_ID` uses that scope. The default covers future sessions in the same named workspace and physical root, or the same root outside named workspaces. For a shared candidate, use the following commands to limit your decision to one saved session. Both accept the short ID shown by iCode or its full UUID.
+
+```bash
+icode approval baseline activate RULE_ID --session SESSION_ID
+icode approval baseline revoke RULE_ID --session SESSION_ID
+```
+
+A session decision has its own rule ID. Activating a shared candidate for one session leaves the shared candidate available for later review. Revoking a shared rule for one session makes matching calls fall back to native approval there, even when another personalized allow rule overlaps. Other sessions keep their decisions. To undo the exception, activate the revoked session rule by ID. Session decisions follow the saved session when resumed. A fork or a new session has a different ID.
+
+After `learn`, “For this session, ask me before editing `docs/guide.md`” creates an exception for the observed path. “For this project, ask me before editing `docs/guide.md`” withdraws matching grants in that workspace. The config file retains session records for inspection after the session is deleted. The store reads versions 1 and 2 and writes version 3 when rules have evidence metadata. Older builds then fall back to native approval for personalized matches.
+
+For older records the learner uses the recorded workspace ID when available. Otherwise it looks up the saved session in the iCode workspace registry and verifies the primary directory. Without a reliable binding, the rule applies only to sessions in the same directory outside a named workspace. To use a previously stored rule with an empty `workspace` in a named workspace, run `icode approval baseline activate RULE_ID --workspace "Workspace name"`. A workspace ID also works. The primary directories must match. After binding, use `list` to find the new rule ID. The previous unscoped rule appears as `revoked`.
+
+Version one recognizes built-in write_file creation or overwrite, edit_file edits, and single literal heredoc redirects in POSIX Bash:
+
+```bash
+cat <<'END' > docs/guide.md
+literal text
+END
+```
+
+An approved literal uses a descriptor-bound file write after the shell tool's filter. Static relative paths and `>>` appends are supported. Command chains, dynamic targets, symlink destinations, missing parent directories and explicit shell working directories go through ordinary approval.
+
+### Review the evidence behind a selector
+
+`approval baseline list` shows each decision source (human, judge, native policy or unknown), the observed file and references to the original guidance. Rules report `ongoing` for explicit standing grants and `inferred` for behavior-based suggestions. A candidate stays inactive until you activate it.
+
+One observed approval can support an exact file. A suggested direct-child wildcard requires a matching explicit grant or independent human approvals for two different matching files in the same scope. Inspect `generalization` and the cited evidence IDs. To choose a wider scope yourself, run `icode approval baseline activate RULE_ID --selector 'docs/*.md'` on an exact candidate.
+
+New decisions keep their original identity and message references across compression, restore and fork. One-off instructions still apply after mid-turn guidance. Learning skips records whose original guidance is unavailable. Edited approval parameters are recorded separately from the proposal and tool execution.

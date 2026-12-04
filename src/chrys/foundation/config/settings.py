@@ -697,6 +697,9 @@ _LABEL_UI_EDITOR_KEYMAP = msg("settings.ui.editor.keymap.label", fallback="Edito
 _LABEL_WORKSPACE_MRU_MAX_ENTRIES = msg(
     "settings.workspace.mru_max_entries.label", fallback="Recent working directories to keep"
 )
+_LABEL_BASELINE_LEARN_EVERY = msg(
+    "settings.approval.baseline_learn_every.label", fallback="Learn approval baselines every N replies (0 = off)"
+)
 _LABEL_APPROVAL_TIMEOUT_SECONDS = msg(
     "settings.approval.timeout_seconds.label", fallback="Human approval timeout (seconds)"
 )
@@ -1190,6 +1193,19 @@ class Settings:
             group="approval",
             kind=Kind.ENUM,
             invalid_policy=InvalidPolicy.SAFE_DEFAULT,
+        ),
+    )
+
+    approval_baseline_learn_every: int = field(
+        default=0,
+        metadata=spec(
+            key="approval.baseline_learn_every",
+            label=_LABEL_BASELINE_LEARN_EVERY,
+            env="CHRYS_APPROVAL_BASELINE_LEARN_EVERY",
+            coerce=int_coercer(minimum=0),
+            apply=Apply.LIVE,
+            group="approval",
+            kind=Kind.INT,
         ),
     )
 

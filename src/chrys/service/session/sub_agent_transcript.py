@@ -163,7 +163,7 @@ def project_agent_transcript(envelope: dict[str, Any]) -> PersistedSubAgentTrans
             return None
         if not isinstance(state.get("messages"), list):
             return None
-        canonical = _complete_kernel_messages(
+        canonical = complete_kernel_messages(
             state,
             occurrence_identity=meta.get("transcript_occurrence_identity"),
         )
@@ -246,7 +246,7 @@ def _acp_successful_attempt_updates(raw_updates: Any, *, successful_attempt: Any
     return [item for item in raw_updates if isinstance(item, dict) and item.get("attempt") == successful_attempt]
 
 
-def _complete_kernel_messages(
+def complete_kernel_messages(
     state: dict[str, Any],
     *,
     occurrence_identity: Any = None,

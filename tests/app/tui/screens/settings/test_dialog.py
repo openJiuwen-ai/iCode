@@ -84,7 +84,7 @@ async def test_mounting_the_dialog_writes_nothing_and_focuses_a_control() -> Non
         assert ports.notification_ports.saved == []
         assert isinstance(dialog.focused, Select)
         rows = dialog.rows()
-        assert len(rows) == ROW_COUNT == 39
+        assert len(rows) == ROW_COUNT == 40
         assert all(row.spec.key != "trajectory.verify_commands" for row in rows)
         assert dialog.query_one(TabbedContent).active == pane_id(GENERAL_TAB_ID)
 
@@ -416,6 +416,19 @@ async def test_input_rows_commit_through_the_field_coercer(
             if error:
                 assert _hint(row) == error
             assert field.value == displayed, typed
+
+
+async def test_baseline_interval_input_commits_to_the_live_writer() -> None:
+    ports = StubPorts()
+    async with Host().run_test(size=(100, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        row = _rows(dialog)["approval.baseline_learn_every"]
+        field = row.query_one(Input)
+        for value in (3, 0):
+            field.value = str(value)
+            row.commit_pending()
+            await pilot.pause()
+            assert ports.live[-1] == ("approval.baseline_learn_every", value)
 
 
 @pytest.mark.asyncio
