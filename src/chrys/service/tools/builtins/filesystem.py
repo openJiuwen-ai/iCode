@@ -28,7 +28,12 @@ from chrys.foundation.platform.paths import resolve_existing_path, resolve_works
 from chrys.foundation.text.images import MAX_IMAGE_BYTES, ImageProcessingError, load_image_file
 from chrys.foundation.text.lines import normalize_line_endings, split_lines
 from chrys.kernel import Content, FunctionTool
-from chrys.service.tools.approval_targets import ApprovedTargets, approved_write_path, file_write_target
+from chrys.service.tools.approval_targets import (
+    ApprovedTargets,
+    approved_create_only,
+    approved_write_path,
+    file_write_target,
+)
 from chrys.service.tools.kinds import KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE, tool
 from chrys.service.tools.result_metadata import tool_error
 from chrys.service.tools.session_artifacts import (
@@ -189,7 +194,11 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
                     raise RuntimeError("A POSIX atomic write requires a target file mode.")
                 os.fchmod(f.fileno(), target_mode)
             os.fsync(f.fileno())
-        replace_with_retry(tmp_path, approved_write_path(path))
+        if approved_create_only():
+            os.link(tmp_path, path)
+            os.unlink(tmp_path)
+        else:
+            replace_with_retry(tmp_path, approved_write_path(path))
     except BaseException:
         # Clean up the temp file on any failure
         if fd is not None:

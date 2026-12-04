@@ -1460,6 +1460,12 @@ msgstr ""
 msgid "settings.approval.auto_review.label"
 msgstr ""
 
+#. English: Learn approval baselines every N replies (0 = off)
+#. chrys-meta={"fingerprint":"c277586caf1d6a0677447bb69a351d23df01b0297a40bd1b8ba4635615ebb153","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.approval.baseline_learn_every.label"
+msgstr ""
+
 #. English: Default approval mode
 #. chrys-meta={"fingerprint":"c8e65280cb85901d51d8d710a52c18865fd88c7247b342d14df96d915ed2b0fa","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py

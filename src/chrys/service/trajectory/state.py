@@ -68,6 +68,20 @@ def confirm_resumed_turn(state: dict[str, Any]) -> None:
     state[TRAJECTORY_STATE_KEY].pop(_LEGACY_RETRY_GUARD_KEY, None)
 
 
+def approval_guidance(state: dict[str, Any], turn_id: str, item_id: str | None, *, resumed: bool) -> list[str | None]:
+    """Bind to the turn's saved, ordered user item ids. None marks a missing historical prefix."""
+    entry = next((row for row in reversed(_entries_for_write(state)) if row.get("turn_id") == turn_id), None)
+    if entry is None:
+        return [None]
+    refs = entry.get("approval_user_item_ids")
+    if not isinstance(refs, list):
+        refs = [None] if resumed else []
+        entry["approval_user_item_ids"] = refs
+    if item_id and item_id not in refs:
+        refs.append(item_id)
+    return refs
+
+
 def mark_turn_sequence(state: dict[str, Any], logical_turn_id: str, sequence: int) -> None:
     """Record where *logical_turn_id*'s ``turn.started`` landed in this session's log.
 

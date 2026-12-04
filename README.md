@@ -9,6 +9,10 @@
 
 English | [简体中文](README.zh.md)
 
+## Personalized approvals on this branch
+
+The main agent can reuse a user's approval preferences for file operations in the same workspace. Start a learning run with `icode approval baseline learn` to extract rules from a saved session. See the [branch README (中文)](README.personalized-approval.md) or the [English usage guide](docs/en/guides/configuration/approval.md#personalized-approval-baselines).
+
 > **Work in progress.** Interfaces, file formats, and defaults still change between
 > releases.
 

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from chrys.kernel import FunctionTool
+from chrys.service.approval.actions import PARSE_VERSION, FileAction, parse_action
+from chrys.service.approval.baselines import BaselineStore
 from chrys.service.approval.command_identity import normalize_simple_command
 from chrys.service.approval.grant_store import GRANTS_FILE, ApprovalGrantStore, session_grants_path
 from chrys.service.approval.reuse import (
@@ -23,7 +25,7 @@ from chrys.service.approval.reuse import (
     workdir_path,
 )
 from chrys.service.approval.safety_classifier import target_may_access_sensitive_data
-from chrys.service.tools.approval_targets import ApprovedTargets
+from chrys.service.tools.approval_targets import ApprovedTargets, AuthorizedLiteral
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
 
@@ -43,6 +45,8 @@ class PreparedReuse:
     targets: ApprovedTargets
     candidate: Candidate | None = None
     grant_ids: tuple[str, ...] = ()
+    observation: dict[str, str | int] | None = None
+    baseline_ids: tuple[str, ...] = ()
 
 
 class ApprovalReuseBinding:
@@ -65,6 +69,7 @@ class ApprovalReuseBinding:
         self.workspace_id = workspace_id
         self._tools = {tool.name: tool for tool in tools if isinstance(tool, FunctionTool)}
         config_dir = runtime.platform.config_dir
+        self.baselines = BaselineStore(config_dir)
         self.service = ApprovalReuseService(
             ApprovalGrantStore(config_dir / GRANTS_FILE),
             ApprovalGrantStore(session_grants_path(config_dir, self.session_id)),
@@ -102,9 +107,53 @@ class ApprovalReuseBinding:
         if targets is None:
             targets = self.targets(context)
         candidate = self._candidate(context, targets) if reusable else None
-        if candidate is None:
-            return PreparedReuse(targets)
-        return PreparedReuse(targets, candidate, self.service.match(candidate))
+        grants = self.service.match(candidate) if candidate is not None else ()
+        if grants:
+            return PreparedReuse(targets, candidate, grants)
+        action = self.action(context)
+        if action is None:
+            return PreparedReuse(targets, candidate)
+        observation = self.observation(action)
+        if not reusable:
+            return PreparedReuse(targets, candidate, observation=observation)
+        matches = self.baselines.applicable_rules(
+            action.root, self.workspace_id or "", action.operation, action.path, self.session_id
+        )
+        if matches:
+            observation["baseline_scope"] = matches[0].scope
+            if matches[0].state == "revoked":
+                return PreparedReuse(targets, candidate, observation=observation)
+            literal = action.literal
+            if literal is not None:
+                targets = ApprovedTargets(
+                    cwd=action.root,
+                    literal=AuthorizedLiteral(
+                        literal.command, action.path, literal.text, literal.append, action.existed
+                    ),
+                )
+            else:
+                targets = ApprovedTargets(files=(action.target,), existed=action.existed)
+        return PreparedReuse(
+            targets, candidate, observation=observation, baseline_ids=tuple(rule.id for rule in matches)
+        )
+
+    def action(self, context: FunctionInvocationContext, *, arguments: dict | None = None) -> FileAction | None:
+        if not self.supports(context) or not isinstance(context.arguments, dict):
+            return None
+        owner = context.function.bound_instance
+        shell = owner.shell.name if isinstance(owner, ShellTools) else ""
+        return parse_action(
+            context.function.name, context.arguments if arguments is None else arguments, self.runtime.cwd, shell=shell
+        )
+
+    def observation(self, action: FileAction) -> dict[str, str | int]:
+        return {
+            "version": PARSE_VERSION,
+            "operation": action.operation,
+            "path": action.path,
+            "root": action.root,
+            "workspace": self.workspace_id or "",
+        }
 
     def _candidate(self, context: FunctionInvocationContext, targets: ApprovedTargets) -> Candidate | None:
         args = context.arguments

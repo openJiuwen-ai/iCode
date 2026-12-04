@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, NotRequired, Self, TypedDict, cast
 
+BASELINE_REPLY_COUNT_KEY = "chrys_baseline_reply_count"
 LAST_USAGE_KEY = "last_usage"
 TOTAL_SESSION_TOKENS_KEY = "total_session_tokens"
 TOTAL_SESSION_INPUT_TOKENS_KEY = "total_session_input_tokens"

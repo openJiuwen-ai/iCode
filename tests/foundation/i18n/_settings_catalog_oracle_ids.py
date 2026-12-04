@@ -36,6 +36,7 @@ SETTINGS_MESSAGE_IDS: frozenset[str | tuple[str, str]] = frozenset(
         "tui.settings.hint.approval.auto_review",
         "tui.settings.approval.auto_review.direct",
         "tui.settings.approval.auto_review.formal",
+        "settings.approval.baseline_learn_every.label",
         "settings.approval.timeout_seconds.label",
         "tui.settings.hint.approval.timeout_seconds",
         "settings.context.warn_threshold_pct.label",

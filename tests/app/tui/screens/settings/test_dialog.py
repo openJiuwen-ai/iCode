@@ -421,6 +421,19 @@ async def test_input_rows_commit_through_the_field_coercer(
             assert field.value == displayed, typed
 
 
+async def test_baseline_interval_input_commits_to_the_live_writer() -> None:
+    ports = StubPorts()
+    async with Host().run_test(size=(100, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        row = _rows(dialog)["approval.baseline_learn_every"]
+        field = row.query_one(Input)
+        for value in (3, 0):
+            field.value = str(value)
+            row.commit_pending()
+            await pilot.pause()
+            assert ports.live[-1] == ("approval.baseline_learn_every", value)
+
+
 @pytest.mark.asyncio
 async def test_closing_commits_a_pending_input_edit_then_tells_the_ports() -> None:
     ports = StubPorts()

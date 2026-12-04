@@ -637,6 +637,7 @@ class AgentEngine:
                 await self._side_questions.close()
             finally:
                 await self._lifecycle.shutdown()
+            await self._turns.turn_state.baseline_learner.drain()
         finally:
             try:
                 if self._hook_confirmations is not None:

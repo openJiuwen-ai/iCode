@@ -716,3 +716,48 @@ async def test_disabled_workspace_notice_invalidates_before_save() -> None:
     ).finalize()
 
     assert order.index("invalidate") < order.index("save")
+
+
+@pytest.mark.parametrize(
+    ("interval", "completed", "saved", "expected"),
+    [
+        (0, [True, True], [True, True], []),
+        (1, [True, True], [True, True], [1, 2]),
+        (2, [True, False, True, True, True, True], [True, True, False, True, True, True], [4, 6]),
+    ],
+)
+async def test_baseline_learning_only_counts_saved_successes(tmp_path, interval, completed, saved, expected):
+    from unittest.mock import AsyncMock
+
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    host = _Host([])
+    host._history.state = {}
+    profile = ModelProfile(id="mock", name="Mock", provider="mock")
+    install_loaded_agent(host, active_profile=profile)
+    host._persistence.state_store = SimpleNamespace(session_dir=lambda _: tmp_path)
+    submit = AsyncMock()
+    host._turn_state.baseline_learner.submit = submit
+    finalizer = make_turn_finalizer(
+        current=host.current,
+        session=host.session,
+        turn_state=host._turn_state,
+        writer=host.writer,
+        bus=host._bus,
+        fsm=host._fsm,
+        history=host._history,
+        trajectory_recorder=host._trajectory_recorder,
+        workspace_change_tracker=host._workspace_change_tracker,
+        persistence=host._persistence,
+        on_successful_turn=host._on_successful_turn,
+        settings_handle=SimpleNamespace(settings=Settings(approval_baseline_learn_every=interval)),
+    )
+    triggered = []
+    for n, (success, persisted) in enumerate(zip(completed, saved, strict=True), 1):
+        host.save_result = persisted
+        await finalizer._save_and_drain_hooks(failed=not success, drained_scopes=[], waited_hook_operation_ids=[])
+        if submit.await_count:
+            assert submit.await_args.args[1:] == (tmp_path, host.session.session_id, profile)
+            triggered.append(n)
+            submit.reset_mock()
+    assert triggered == expected

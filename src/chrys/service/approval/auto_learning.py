@@ -1,0 +1,75 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Schedule offline approval learning at saved main-agent reply boundaries."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextvars import Context
+from typing import TYPE_CHECKING, Any
+
+from chrys.foundation.util.session_ids import session_id_key
+from chrys.service.session.runtime_metadata import BASELINE_REPLY_COUNT_KEY
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+    from pathlib import Path
+
+    from chrys.service.profiles.models.schema import ModelProfile
+
+
+logger = logging.getLogger(__name__)
+
+
+async def save_counted_reply(
+    state: dict[str, Any], session_id: str, interval: int, save: Callable[[], Awaitable[bool]]
+) -> tuple[bool, bool]:
+    """Commit the cadence with the reply. A fork starts its own count."""
+    owner = session_id_key(session_id)
+    previous = state.get(BASELINE_REPLY_COUNT_KEY)
+    count = previous.get("replies", 0) if isinstance(previous, dict) and previous.get("session") == owner else 0
+    count = count if type(count) is int and count >= 0 else 0
+    due = count + 1 >= interval
+    state[BASELINE_REPLY_COUNT_KEY] = {"session": owner, "replies": 0 if due else count + 1}
+    saved = False
+    try:
+        saved = await save()
+        return saved, saved and due
+    finally:
+        if not saved:
+            if previous is None:
+                state.pop(BASELINE_REPLY_COUNT_KEY, None)
+            else:
+                state[BASELINE_REPLY_COUNT_KEY] = previous
+
+
+class AutoBaselineLearner:
+    """Allow one model extraction per engine, with a snapshot per trigger."""
+
+    def __init__(self) -> None:
+        self._task: asyncio.Task[None] | None = None
+
+    async def submit(self, config_dir: Path, folder: Path, session_id: str, profile: ModelProfile) -> None:
+        from chrys.service.approval.baselines import BaselineStore
+        from chrys.service.approval.session_learning import learn_examples, saved_examples
+
+        # Bound model concurrency and memory without dropping an experiment's learning intervals.
+        await self.drain()
+        examples = await asyncio.to_thread(saved_examples, config_dir, folder, session_id_key(session_id))
+        if not examples:
+            return
+
+        async def extract() -> None:
+            try:
+                result = await learn_examples(examples, BaselineStore(config_dir), profile, "both")
+                logger.info("Baseline learning for %s validated %d suggestion(s)", session_id, result.suggestions)
+            except Exception:
+                logger.exception("Automatic baseline learning failed for session %s", session_id)
+
+        self._task = asyncio.create_task(extract(), name="chrys.approval.learn", context=Context())
+
+    async def drain(self) -> None:
+        task = self._task
+        if task is not None:
+            await asyncio.shield(task)

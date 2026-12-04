@@ -223,6 +223,16 @@ async def test_the_approval_deferral_choice_applies_at_once_and_saves_without_a_
     assert h.coordinator.reload_dirty() is False
 
 
+async def test_baseline_interval_updates_the_running_handle_and_persists(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = _Harness(monkeypatch)
+    await h.install_engine()
+    h.coordinator.apply_live("approval.baseline_learn_every", 3)
+    assert h.handle.settings.approval_baseline_learn_every == 3
+    await h.close_and_settle()
+    assert h.recorder.calls == [({"approval.baseline_learn_every": 3}, ())]
+    assert h.reloads == 0
+
+
 async def test_written_values_project_until_the_live_settings_catch_up(monkeypatch: pytest.MonkeyPatch) -> None:
     h = _Harness(monkeypatch)
     assert h.coordinator.projected_value(_RELOAD_KEY) is True

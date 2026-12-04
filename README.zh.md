@@ -9,6 +9,10 @@
 
 简体中文 | [English](README.md)
 
+## 本分支的个性化权限审批
+
+主智能体可以在同一工作区复用用户对文件操作的审批偏好。手动运行 `icode approval baseline learn`，即可从已保存的会话中提取规则。试用步骤和支持范围见[个性化审批分支 README](README.personalized-approval.md)。
+
 > **开发中。** 接口、文件格式和默认设置在不同版本之间仍会变化。
 
 > **请使用现代终端。** iCode 在现代终端模拟器中效果最佳，例如 Windows 上的 [Windows Terminal](https://github.com/microsoft/terminal)，或 macOS 和 Linux 上的 [Ghostty](https://ghostty.org)。
