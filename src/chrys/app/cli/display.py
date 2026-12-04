@@ -49,13 +49,19 @@ def escaped(text: str) -> str:
     ``one_line`` maps newline, tab, NEL, the Unicode line separators and lone
     surrogates all to ``U+FFFD``, so a damaged directory name and a healthy one
     that spells that character would print identically. Spelling the offending
-    characters instead keeps the two apart on one line.
+    characters instead keeps the two apart on one line. A backslash is spelled
+    too: without that, a name holding a real newline and a name holding the two
+    characters ``\\x0a`` would both print as ``\\x0a``. The result is a display
+    form, not the file name: callers must say so, and must never hand it back to
+    the filesystem or a shell.
     """
-    if text.isprintable():
+    if text.isprintable() and "\\" not in text:
         return text
     spelled: list[str] = []
     for character in text:
-        if character.isprintable():
+        if character == "\\":
+            spelled.append("\\\\")
+        elif character.isprintable():
             spelled.append(character)
         elif ord(character) <= 0xFF:
             spelled.append(f"\\x{ord(character):02x}")

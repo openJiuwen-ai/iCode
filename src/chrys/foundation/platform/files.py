@@ -351,8 +351,8 @@ def digest_bytes(raw: bytes | None) -> str | None:
     return None if raw is None else hashlib.sha256(raw).hexdigest()
 
 
-def _validate_link_free_parent(path: Path) -> None:
-    """Reject symlink/reparse-point components in the existing parent chain."""
+def _linked_parent(path: Path) -> tuple[Path, str] | None:
+    """The first ancestor of *path* that is a link, and which kind it is."""
     resolved = path.absolute()
     current = Path(resolved.anchor)
     for part in resolved.parts[1:-1]:
@@ -362,11 +362,20 @@ def _validate_link_free_parent(path: Path) -> None:
         except FileNotFoundError:
             continue
         if stat.S_ISLNK(info.st_mode):
-            msg = f"Secure file parent is a symbolic link: {current}"
-            raise SecureFileError(msg)
+            return current, "symbolic link"
         if _is_windows() and _windows_stat_file_attributes(info) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            msg = f"Secure file parent is a reparse point: {current}"
-            raise SecureFileError(msg)
+            return current, "reparse point"
+    return None
+
+
+def _validate_link_free_parent(path: Path) -> None:
+    """Reject symlink/reparse-point components in the existing parent chain."""
+    linked = _linked_parent(path)
+    if linked is None:
+        return
+    current, kind = linked
+    msg = f"Secure file parent is a {kind}: {current}"
+    raise SecureFileError(msg)
 
 
 def _darwin_acl_api() -> _DarwinAclAPI:
@@ -1393,25 +1402,40 @@ def replace_blocker(path: Path) -> str | None:
     through the parent's handle, which sees a missing or traversally denied directory but
     not the fine-grained NTFS rights that deny adding entries to a reachable one.
     """
+    blocker = replace_blocker_target(path)
+    return None if blocker is None else blocker[0]
+
+
+def replace_blocker_target(path: Path) -> tuple[str, Path] | None:
+    """Why *path* could not be replaced atomically, and the entry that blocks it.
+
+    Same checks as :func:`replace_blocker`.  The second element is what a repair hint
+    must name: an ancestor when the parent chain or the parent's permission is the
+    obstacle, *path* itself when only its own mode is.  Naming the leaf for a parent
+    blocker sends the user to delete a file that is not in the way.
+    """
     try:
         _validate_link_free_parent(path)
     except SecureFileError as error:
-        return str(error)
+        # The validator owns the wording; the walk here only says which component it
+        # named, so a caller that patches the validator out disables both at once.
+        linked = _linked_parent(path)
+        return str(error), path.parent if linked is None else linked[0]
     if _is_windows():
         if not _windows_parent_accepts_new_entry(path):
-            return f"Parent directory is not writable: {path.parent}"
+            return f"Parent directory is not writable: {path.parent}", path.parent
         if path.exists() and not os.access(path, os.W_OK):
             # On Windows this reports the read-only attribute, the one mode the platform
             # does honour for replacement; NTFS rights on the leaf are not observable.
-            return f"File is read-only: {path}"
+            return f"File is read-only: {path}", path
         return None
     try:
         directory_fd, _name = _open_posix_parent(path)
     except OSError as error:
-        return f"Parent directory cannot be opened: {path.parent} ({error})"
+        return f"Parent directory cannot be opened: {path.parent} ({error})", path.parent
     try:
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory_fd, effective_ids=True):
-            return f"Parent directory is not writable: {path.parent}"
+            return f"Parent directory is not writable: {path.parent}", path.parent
     finally:
         os.close(directory_fd)
     try:
@@ -1421,7 +1445,7 @@ def replace_blocker(path: Path) -> str | None:
     except FileNotFoundError:
         return None
     except OSError as error:
-        return f"Approval store cannot be inspected: {path} ({error})"
+        return f"Approval store cannot be inspected: {path} ({error})", path
     return None
 
 

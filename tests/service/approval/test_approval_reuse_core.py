@@ -494,6 +494,27 @@ def test_clear_reports_a_lock_leaf_that_is_not_a_regular_file(service):
         leftover.rmdir()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+def test_clear_reports_a_write_only_lock(service):
+    """``FileLock`` opens the sidecar ``O_RDWR``, so a 0200 lock fails like a 0400 one."""
+    assert service.remember(command(), "EXACT_WORKSPACE")
+    store = service.store
+    lock = store.lock_path
+    lock.unlink(missing_ok=True)
+    lock.write_bytes(b"")
+    lock.chmod(0o200)
+    if os.access(lock, os.R_OK):
+        pytest.skip("this user may read a mode-0200 file, so the lock is not write-only")
+    try:
+        problem = store.target_problem()
+        assert problem is not None and "write-only" in problem and str(lock) in problem
+        assert store.clear_or_reason() is not None
+        assert store.load()  # grants untouched
+    finally:
+        lock.chmod(0o600)
+        lock.unlink(missing_ok=True)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="POSIX opens the lock with O_NOFOLLOW")
 def test_windows_clear_allows_a_lock_symlink_to_a_regular_file(service):
     """Windows opens the lock without O_NOFOLLOW, so a link to a file is a usable lock."""

@@ -20,6 +20,7 @@ import pytest
 
 from chrys.foundation.platform import files
 from tests.support.secure_files import plant_owner_only_bytes
+from tests.support.symlinks import symlink_or_skip
 from tests.support.windows_replace import briefly_held_unlink, briefly_locked_rename
 
 
@@ -1205,6 +1206,44 @@ def test_replace_blocker_reports_a_read_only_parent(tmp_path) -> None:
         assert "not writable" in (files.replace_blocker(target) or "")
     finally:
         tmp_path.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+def test_replace_blocker_target_names_the_unwritable_parent(tmp_path) -> None:
+    """The repair hint must name the parent: deleting the store would not help."""
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    target = tmp_path / "store.json"
+    target.write_text("{}", encoding="utf-8")
+    tmp_path.chmod(0o500)
+    try:
+        blocker = files.replace_blocker_target(target)
+        assert blocker is not None
+        problem, blocked = blocker
+        assert "not writable" in problem
+        assert blocked == tmp_path
+        # The thin wrapper keeps reporting exactly the text it always did.
+        assert files.replace_blocker(target) == problem
+    finally:
+        tmp_path.chmod(0o700)
+
+
+def test_replace_blocker_target_names_the_linked_parent(tmp_path) -> None:
+    """A link in the parent chain blocks the replace, and the link is what to remove."""
+    real = tmp_path / "real"
+    real.mkdir()
+    target = real / "store.json"
+    target.write_text("{}", encoding="utf-8")
+    link = tmp_path / "link"
+    symlink_or_skip(link, real, target_is_directory=True)
+
+    blocker = files.replace_blocker_target(link / "store.json")
+    assert blocker is not None
+    problem, blocked = blocker
+    assert "symbolic link" in problem or "reparse point" in problem
+    assert blocked.samefile(link)
+    assert blocked != link / "store.json"
+    assert files.replace_blocker(link / "store.json") == problem
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")

@@ -17,7 +17,7 @@ from chrys.foundation.models.workdir_migration import BackupOriginal, ReportRead
 from chrys.foundation.platform.files import (
     SecureFileError,
     atomic_write_owner_only_bytes,
-    replace_blocker,
+    replace_blocker_target,
     require_writable_file,
     secure_open_owner_only_binary,
     verify_owner_identity_path,
@@ -211,12 +211,19 @@ class ApprovalGrantStore:
             raise SecureFileError(f"Approval store owner could not be verified: {self.path} ({error})") from error
 
     def target_blocker(self) -> tuple[str, Path] | None:
-        """Why ``clear`` cannot replace a leaf, and the leaf that actually blocks it.
+        """Why ``clear`` cannot replace a leaf, and the entry that actually blocks it.
 
         The reasoning for the leaf mirror lives on :meth:`target_problem`; this method
         additionally tells the caller *which* file to name in a repair hint, because a
         blocker in the lock file and a blocker in the store are repaired differently.
+        The second element is the path the reason itself names, so a hint never sends
+        the user to delete a file that is not in the way.
         """
+        blocker = replace_blocker_target(self.path)
+        if blocker is not None:
+            # Parent chain first: a linked or unwritable parent is repaired at the
+            # parent, and `_verify_target_repairable` can only describe the leaf.
+            return blocker
         try:
             self._verify_target_repairable()
         except (OSError, ValueError) as error:
@@ -243,10 +250,14 @@ class ApprovalGrantStore:
                 # The lock is opened `O_RDWR`, so an existing read-only lock fails the
                 # clear even though the store itself could be replaced. On Windows this
                 # reports the read-only attribute; NTFS rights are not observable here,
-                # which is the same lower bound `replace_blocker` accepts for the store.
+                # which is the same lower bound `replace_blocker_target` accepts for the
+                # store.
                 return f"Approval lock is read-only: {lock}", lock
-        blocker = replace_blocker(self.path)
-        return None if blocker is None else (blocker, self.path)
+            if not os.access(lock, os.R_OK):
+                # `FileLock` opens the sidecar `O_RDWR`, so a write-only (0200) lock
+                # fails the clear at `os.open` exactly like a read-only one.
+                return f"Approval lock is write-only: {lock}", lock
+        return None
 
     def target_problem(self) -> str | None:
         """Return why ``clear`` cannot replace this store's leaf, or None when it may.

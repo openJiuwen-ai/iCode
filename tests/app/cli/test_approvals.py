@@ -17,6 +17,7 @@ import pytest
 
 import chrys.service.approval.grant_store as grant_store
 from chrys.app.cli import app, approvals
+from chrys.app.cli.display import escaped
 from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.models.session_env import SessionEnvironment
@@ -30,6 +31,7 @@ from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.workspaces.registry import WorkspaceRegistry
+from tests.support.symlinks import symlink_or_skip
 
 
 @pytest.fixture
@@ -360,7 +362,7 @@ def test_cli_scopes_the_recovery_hint_for_a_broken_session_store(grants, capsys)
     assert "No remembered approvals." not in streams.out
     assert "could not be read" in streams.err
     assert "clear --session abcdef012345" not in streams.err
-    assert str(broken / GRANTS_FILE) in streams.err
+    assert escaped(str(broken / GRANTS_FILE)) in streams.err
     assert stored_scopes(healthy) == ["SESSION"]
 
 
@@ -402,7 +404,7 @@ def test_cli_keeps_session_grants_when_a_shared_store_holds_a_directory(grants, 
 
     assert approvals.main(["list"]) == 1
     streams = capsys.readouterr()
-    assert str(shared) in streams.err
+    assert escaped(str(shared)) in streams.err
     assert "not a regular file" in streams.err
     assert "clear --all" not in streams.err
 
@@ -410,7 +412,7 @@ def test_cli_keeps_session_grants_when_a_shared_store_holds_a_directory(grants, 
     streams = capsys.readouterr()
     assert streams.out == ""
     assert "could not be cleared" in streams.err
-    assert str(shared) in streams.err
+    assert escaped(str(shared)) in streams.err
     assert shared.is_dir()
     assert stored_scopes(healthy) == ["SESSION"]
 
@@ -426,14 +428,14 @@ def test_cli_does_not_suggest_a_clear_when_the_lock_leaf_is_a_directory(grants, 
     try:
         assert approvals.main(["list"]) == 1
         err = capsys.readouterr().err
-        assert str(shared) in err
+        assert escaped(str(shared)) in err
         assert "Fix or remove" in err
         assert "clear --all" not in err
         # The repair line names the sidecar, not the store: deleting the store here
         # would be harmless but would leave every clear failing.
         [fix] = [line for line in err.splitlines() if "Fix or remove" in line]
-        assert str(leftover) in fix
-        assert f"{shared} by hand" not in fix
+        assert escaped(str(leftover)) in fix
+        assert f"{escaped(str(shared))} by hand" not in fix
 
         # And the command it declined to suggest really would have failed.
         assert approvals.main(["clear", "--all"]) == 1
@@ -470,8 +472,8 @@ def test_cli_names_a_read_only_lock_as_the_blocker(grants, capsys):
         assert approvals.main(["list"]) == 1
         err = capsys.readouterr().err
         [fix] = [line for line in err.splitlines() if "Fix or remove" in line]
-        assert str(lock) in fix
-        assert f"{shared} by hand" not in fix
+        assert escaped(str(lock)) in fix
+        assert f"{escaped(str(shared))} by hand" not in fix
 
         # The predicted failure is real: clearing this store reports the lock error.
         assert approvals.main(["clear", "--all"]) == 1
@@ -531,6 +533,11 @@ def test_cli_does_not_suggest_a_clear_that_cannot_be_written(grants, capsys):
         streams = capsys.readouterr()
         assert "not writable" in streams.err or "cannot be opened" in streams.err
         assert "clear --all" not in streams.err
+        # The obstacle is the parent, so the repair line must send the user there.
+        # Deleting the store would change nothing: the parent is what refuses the entry.
+        [fix] = [line for line in streams.err.splitlines() if "Fix or remove" in line]
+        assert escaped(str(directory)) in fix
+        assert escaped(str(shared)) not in fix
 
         assert approvals.main(["clear", "--all"]) == 1
         streams = capsys.readouterr()
@@ -539,6 +546,59 @@ def test_cli_does_not_suggest_a_clear_that_cannot_be_written(grants, capsys):
         assert "Some approval stores could not be cleared." not in streams.err
     finally:
         directory.chmod(0o700)
+
+
+def test_escaped_spells_a_backslash_so_a_spelled_escape_cannot_pass_for_it():
+    damaged, healthy = "evil\nsession", "evil" + "\\" + "x0asession"
+
+    assert escaped(damaged) == "evil\\x0asession"
+    assert escaped(healthy) == "evil\\\\x0asession"
+    assert escaped(damaged) != escaped(healthy)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
+def test_cli_keeps_a_real_newline_distinct_from_its_literal_spelling(grants, capsys):
+    """``evil\\nfolder`` and ``evil\\x0afolder`` are two directories, so two repair lines.
+
+    Both names are damaged stores, so the pair also proves the diagnostics stay one
+    per store: collapsing them would drop a repair and leave that store unfixable.
+    """
+    binding, _ = grants
+    newline_named = session_folder(binding, "evil\nfolder")
+    literal_named = session_folder(binding, "evil" + "\\" + "x0afolder")
+    for folder in (newline_named, literal_named):
+        folder.mkdir(parents=True)
+        atomic_write_owner_only_text(folder / GRANTS_FILE, "{")
+    literal_before = (literal_named / GRANTS_FILE).read_bytes()
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    repairs = [line for line in err.splitlines() if line.startswith("Repair ")]
+    assert len(repairs) == 2
+    # Spelling the backslash is what keeps the two apart; before that both said `\x0a`.
+    assert len(set(repairs)) == 2
+    assert escaped(str(newline_named / GRANTS_FILE)) in err
+    assert escaped(str(literal_named / GRANTS_FILE)) in err
+    assert (literal_named / GRANTS_FILE).read_bytes() == literal_before
+
+
+def test_target_blocker_names_the_linked_directory_not_the_store(grants):
+    """A link in the parent chain is repaired at the link, not at the file below it."""
+    binding, _ = grants
+    outside = Path(binding.runtime.platform.config_dir).parent / "linked-outside"
+    outside.mkdir()
+    atomic_write_owner_only_text(outside / GRANTS_FILE, "{")
+    link = session_folder(binding, "linked-session")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    symlink_or_skip(link, outside, target_is_directory=True)
+
+    store = ApprovalGrantStore(link / GRANTS_FILE)
+    blocker = store.target_blocker()
+    assert blocker is not None
+    problem, blocked = blocker
+    assert "symbolic link" in problem
+    assert blocked.samefile(link)
+    assert store.path != blocked
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
@@ -642,7 +702,7 @@ def test_cli_refuses_a_session_name_that_needs_shell_quoting(grants, capsys):
     assert no_session_clear_command(err)
     assert "would need shell quoting" in err
     assert "Repair" in err
-    assert str(broken / GRANTS_FILE) in err
+    assert escaped(str(broken / GRANTS_FILE)) in err
 
     # The refusal is the only thing standing between the user and a broken command:
     # the name does map back to this store, so every older check accepted it.

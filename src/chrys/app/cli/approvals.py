@@ -39,6 +39,17 @@ offered when the name needs no quoting on any shell.
 """
 
 
+def _diagnostic(message: str, *, as_json: bool) -> str:
+    """Escaped on the text line; raw in JSON, where ``json.dumps`` already spells both.
+
+    A path spelled for display cannot be read back: ``\\x0a`` is four characters, so
+    two different stores would arrive as the same string and neither would name a
+    real path. ``json.dumps`` escapes the backslash and the control character
+    losslessly, so the structured branch passes the path through untouched.
+    """
+    return message if as_json else escaped(message)
+
+
 def _stores(config_dir: Path, session: str | None, *, shared_only: bool) -> list[ApprovalGrantStore]:
     if session is not None:
         path = session_grants_path(config_dir, session)
@@ -165,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
         if failed:
             for store, reason in failed:
                 write_error(
-                    escaped(f"Approval store could not be cleared: {store.path} ({reason})"),
+                    _diagnostic(f"Approval store could not be cleared: {store.path} ({reason})", as_json=args.json),
                     as_json=args.json,
                     code="approval_store_not_cleared",
                 )
@@ -193,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         # One structured record per store, so a batch runner never has to parse prose.
         for store in ([shared_store] if shared_store is not None else []) + unreadable_sessions:
             write_error(
-                escaped(f"Approval store could not be read: {store.path}"),
+                _diagnostic(f"Approval store could not be read: {store.path}", as_json=True),
                 as_json=True,
                 code="approval_store_unreadable",
             )
@@ -202,7 +213,8 @@ def main(argv: list[str] | None = None) -> int:
         # and the suggested repair must match the store that actually failed. Paths and
         # reasons come from the filesystem, so each line spells its odd characters out
         # instead of flattening them: one diagnostic stays one line, and two different
-        # names never print the same.
+        # names never print the same. Every path below is escaped at most once — a
+        # second pass would spell the backslash of the first.
         sys.stderr.write(escaped("Some approval stores could not be read:") + "\n")
         if shared_store is not None:
             sys.stderr.write(escaped(f"  shared store: {shared_store.path}") + "\n")
@@ -217,8 +229,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
                 sys.stderr.write(
                     escaped(
-                        f"Fix or remove {shlex.quote(escaped(str(blocked)))} by hand: "
-                        "it cannot be replaced automatically."
+                        f"Fix or remove {shlex.quote(str(blocked))} by hand "
+                        "(the path is escaped for display): it cannot be replaced automatically."
                     )
                     + "\n"
                 )
@@ -238,7 +250,8 @@ def main(argv: list[str] | None = None) -> int:
                     # the path is then the only repair that is certain to hit this store.
                     sys.stderr.write(
                         escaped(
-                            f"Repair {shlex.quote(escaped(str(store.path)))} by hand: {refusal}, so "
+                            f"Repair {shlex.quote(str(store.path))} by hand "
+                            f"(the path is escaped for display): {refusal}, so "
                             "`clear --session` would not reach this store."
                         )
                         + "\n"
@@ -259,8 +272,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
                 sys.stderr.write(
                     escaped(
-                        f"Fix or remove {shlex.quote(escaped(str(blocked)))} by hand: "
-                        "it cannot be replaced automatically."
+                        f"Fix or remove {shlex.quote(str(blocked))} by hand "
+                        "(the path is escaped for display): it cannot be replaced automatically."
                     )
                     + "\n"
                 )
