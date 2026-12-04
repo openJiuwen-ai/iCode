@@ -728,22 +728,28 @@ def test_deepseek_does_not_pad_earlier_completed_turns() -> None:
     assert replayed[5] == _PADDED_REASONING
 
 
-def test_deepseek_does_not_pad_without_user_message_or_under_service_side() -> None:
+def test_deepseek_does_not_pad_without_user_message() -> None:
     no_user = [
         Message("assistant", [_call_with_id("call_1")]),
         Message("tool", [_result_with_id("call_1")]),
-    ]
-    with_user = [
-        Message("user", [Content.from_text("go")]),
-        *no_user,
     ]
 
     assert _item_types(
         encode_input(no_user, service_side=False, variant=DEEPSEEK_RESPONSES, request_has_tools=True)
     ) == ["function_call", "function_call_output"]
+
+
+def test_deepseek_does_not_pad_under_service_side() -> None:
+    # Assistant text survives service_side encoding (unlike function_call), so
+    # this directly exercises the `not service_side` guard.
+    history = [
+        Message("user", [Content.from_text("go")]),
+        Message("assistant", [Content.from_text("partial reply")]),
+    ]
+
     assert _item_types(
-        encode_input(with_user, service_side=True, variant=DEEPSEEK_RESPONSES, request_has_tools=True)
-    ) == ["message", "function_call_output"]
+        encode_input(history, service_side=True, variant=DEEPSEEK_RESPONSES, request_has_tools=True)
+    ) == ["message", "message"]
 
 
 def test_deepseek_pads_trailing_assistant_text_only_when_tools_present() -> None:
