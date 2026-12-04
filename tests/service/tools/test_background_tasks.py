@@ -14,6 +14,7 @@ import pytest
 
 from chrys.foundation.models.background_tasks import BackgroundTaskView
 from chrys.foundation.platform.output_capture import CapturedOutput
+from chrys.foundation.platform.process import decode_subprocess_output
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.service.tools.background import MAIN_SCOPE, BackgroundTask, BackgroundTasks, TaskScope, stop_command
 from chrys.service.tools.background import crash as crash_mod
@@ -496,6 +497,46 @@ async def test_log_keeps_a_character_split_between_writes(tmp_path: Path, monkey
     await log.close("[icode] process exited with code 0")
 
     assert _log(log.path) == "a\n你\n[icode] process exited with code 0\n"
+
+
+@pytest.mark.parametrize("character", ["é", "中", "😀"])
+async def test_log_splits_a_long_line_without_cutting_a_character(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, character: str
+) -> None:
+    monkeypatch.setattr(log_mod, "_FLUSH_DELAY", 0)
+    raw = character.encode()
+    log = TaskLog(tmp_path / "bg-1.log")
+    log.start(())
+    # The line crosses its limit exactly where the character is cut short.
+    log.feed(0, b"a" * (65_538 - len(raw)) + raw[:-1])
+    log.feed(0, raw[-1:] + b"\n")
+    await log.close("[icode] process exited with code 0")
+
+    assert _log(log.path) == f"{'a' * (65_538 - len(raw))}\n{character}\n[icode] process exited with code 0\n"
+
+
+async def test_log_splits_a_long_line_with_invalid_bytes_still_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(log_mod, "_FLUSH_DELAY", 0)
+    log = TaskLog(tmp_path / "bg-1.log")
+    log.start(())
+    log.feed(0, b"a" * 65_536 + b"\xff")
+    log.feed(0, b"done\n")
+    await log.close("[icode] process exited with code 0")
+
+    head = decode_subprocess_output(b"a" * 65_536 + b"\xff")
+    assert _log(log.path) == f"{head}\ndone\n[icode] process exited with code 0\n"
+
+
+async def test_log_replaces_a_character_the_stream_ends_inside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(log_mod, "_FLUSH_DELAY", 0)
+    log = TaskLog(tmp_path / "bg-1.log")
+    log.start(())
+    log.feed(0, b"tail " + "中".encode()[:2])
+    await log.close("[icode] process exited with code 0")
+
+    assert _log(log.path) == "tail \ufffd\n[icode] process exited with code 0\n"
 
 
 async def test_log_counts_output_it_could_not_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -49,6 +49,22 @@ def _clean_line(raw: bytes) -> str:
     return _clean_text(decode_subprocess_output(raw.rstrip(b"\r")))
 
 
+def _incomplete_utf8_tail(data: bytes) -> int:
+    """Trailing bytes of *data* that begin a UTF-8 character but do not finish it.
+
+    Zero when the tail already finishes, or cannot finish, a character, so a
+    forced line split carries only the bytes the next chunk may still
+    complete, and truly invalid bytes keep the replacement they get anywhere
+    else.
+    """
+    for keep in range(1, min(len(data), 4) + 1):
+        lead = data[-keep]
+        if 0xC0 <= lead <= 0xF7:
+            size = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+            return 0 if keep >= size else keep
+    return 0
+
+
 class TaskLog:
     """Cleaned output of one background command, appended off the event loop.
 
@@ -183,8 +199,11 @@ class TaskLog:
         *lines, rest = bytes(pending).split(b"\n")
         finished = [f"{_clean_line(line)}\n" for line in lines]
         if len(rest) > _LINE_LIMIT:
-            finished.append(f"{_clean_line(rest)}\n")
-            rest = b""
+            # Carry the cut character's own bytes over: decoded now, its halves
+            # would each turn into a replacement character.
+            keep = _incomplete_utf8_tail(rest)
+            finished.append(f"{_clean_line(rest[: len(rest) - keep])}\n")
+            rest = rest[len(rest) - keep :]
         pending[:] = rest
         return finished
 
