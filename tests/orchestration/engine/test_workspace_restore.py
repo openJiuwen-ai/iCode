@@ -256,7 +256,7 @@ async def test_btw_only_workspace_choice_survives_shutdown_and_recovery_restore(
     """N9/G5: a newer recovery copy must retain the choice made in a btw-only conversation."""
     project = workspace_case.registry.create("Selected", str(tmp_path))
     store = workspace_case.store
-    entry = SideQuestionEntry("2026-11-01T15:08:47+00:00", "Side question", "Side answer")
+    entry = SideQuestionEntry("2026-11-01T15:08:47+00:00", "Side question", "Side answer", "btw-thread")
     await store.save_side_question(
         "target",
         entry,

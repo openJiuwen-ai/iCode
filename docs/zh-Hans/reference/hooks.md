@@ -117,7 +117,7 @@ iCode 可以分别从全局配置目录和当前工作目录加载一个钩子�
 
 | 事件 | 运行时机 | 额外字段 |
 | --- | --- | --- |
-| `user_prompt_submit` | 用户提交开始新一轮的消息、在智能体运行期间提交补充消息，或提交 `/btw` 顺便问时。 | `text`：用户提交的文本；顺便问为不带 `/btw` 前缀的问题<br>`injected`：`true` 表示发送给运行中主轮次的补充消息；`false` 表示开始主对话新一轮的消息或顺便问<br>`side_question`：顺便问为 `true`；主对话消息省略该字段（缺失时按 `false` 处理）<br>`usage`：token 用量，见下<br>`system_prompt`：本轮模型调用最前面的系统提示：智能体的指令，加上 `AGENTS.md` 等记忆文件渲染出的内容，顺序与模型收到的一致；智能体还未加载时为空字符串。顺便问给出的是这次顺便问自己的调用所用的提示，因为它不带工具、也不以主智能体的身份回答 |
+| `user_prompt_submit` | 用户提交开始新一轮的消息、在智能体运行期间提交补充消息，或提交 `/btw` 顺便问时。 | `text`：用户提交的文本；顺便问为不带 `/btw` 前缀的问题<br>`injected`：`true` 表示发送给运行中主轮次的补充消息；`false` 表示开始主对话新一轮的消息或顺便问<br>`side_question`：顺便问为 `true`；主对话消息省略该字段（缺失时按 `false` 处理）<br>`side_question_follow_up`：对已有顺便问线程的追问轮为 `true`；开启新线程的顺便问省略该字段（缺失时按 `false` 处理）<br>`usage`：token 用量，见下<br>`system_prompt`：本轮模型调用最前面的系统提示：智能体的指令，加上 `AGENTS.md` 等记忆文件渲染出的内容，顺序与模型收到的一致；智能体还未加载时为空字符串。顺便问给出的是这次顺便问自己的调用所用的提示，因为它不带工具、也不以主智能体的身份回答——追问轮为多轮版提示，含为适配上下文窗口而省略线程轮次的说明 |
 | `user_interrupt` | 用户中断当前轮后。 | 无 |
 
 判断消息是否开始主对话的新一轮时，应同时检查 `not payload.get("injected", False)` 和 `not payload.get("side_question", False)`。顺便问发送 `injected: false` 和 `side_question: true`，不会开始主对话轮次，也不会触发 `before_turn` / `after_turn`。仅输入 `/btw` 查看已保存的顺便问不会触发 `user_prompt_submit`。

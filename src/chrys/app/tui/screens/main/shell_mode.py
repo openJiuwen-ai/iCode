@@ -94,7 +94,14 @@ class ShellModeController:
             if isinstance(ancestor, Widget) and ancestor.has_class(ASK_USER_INTERACTIVE_CLASS):
                 return
         for ancestor in ancestors:
-            if isinstance(ancestor, ChatPanel | BtwPage | SidebarPanel):
+            if isinstance(ancestor, BtwPage):
+                # The card is an interactive panel of its own: focus that lands in its transcript
+                # returns to its composer, falling back to the main input only when the card
+                # cannot take the keyboard.
+                if not self._focus_view.focus_side_question_composer():
+                    self._focus_view.focus_input()
+                return
+            if isinstance(ancestor, ChatPanel | SidebarPanel):
                 self._focus_view.focus_input()
                 return
 

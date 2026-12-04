@@ -88,6 +88,8 @@ async def _run_side_question(monkeypatch: pytest.MonkeyPatch, runtime_meta: Any)
         operation=SimpleNamespace(invalidate=lambda _reason: None),
         cancelled=False,
         writes_cancelled=threading.Event(),
+        thread_id="q1",
+        follow_up=False,
     )
     side._active = active  # the question has to be the live one for the run to start
     await side._run(
@@ -112,6 +114,8 @@ async def test_a_side_question_payload_carries_usage_and_system_prompt(monkeypat
     assert payload["injected"] is False
     assert payload["usage"]["input_tokens"] == 100
     assert payload["usage"]["total_tokens"] == 150
+    # A first question says nothing about follow-ups: a missing marker reads as false.
+    assert "side_question_follow_up" not in payload
 
 
 async def test_a_side_question_reports_the_prompt_its_own_call_reads(monkeypatch: pytest.MonkeyPatch) -> None:
