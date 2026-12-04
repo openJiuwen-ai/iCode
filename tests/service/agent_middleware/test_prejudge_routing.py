@@ -859,6 +859,13 @@ async def test_macos_xargs_case_alias_requires_approval(monkeypatch, caplog, cas
     [
         pytest.param("bash -c - 'printenv PR_DEC03_FIXTURE'", "bash", "source", id="dash"),
         pytest.param("bash -c -- 'printenv PR_DEC03_FIXTURE'", "bash", "source", id="double-dash"),
+        pytest.param("bash -c + -o posix 'printenv PR_DEC04_FIXTURE'", "bash", "source", id="plus-options"),
+        pytest.param(
+            "bash + -c 'printf fixture' 'printenv PR_DEC04_FIXTURE'",
+            "bash",
+            "clear",
+            id="plus-options-positional",
+        ),
         pytest.param("bash -co posix + 'printenv PR_DEC03_FIXTURE'", "bash", "source", id="group-value"),
         pytest.param("timeout 5 bash -c - 'printenv PR_DEC03_FIXTURE'", "timeout", "source", id="wrapped"),
         pytest.param("echo \"$(bash -c - 'printenv PR_DEC03_FIXTURE')\"", "echo", "source", id="nested"),

@@ -725,8 +725,12 @@ def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePay
     index = 0
     while index < len(args):
         option = args[index]
+        # A standalone Bash plus is ignored; further options may follow.
+        if bash and option == "+":
+            index += 1
+            continue
         # Bash consumes these terminators before selecting its script or -c operand.
-        if option == "--" or (bash and option in {"-", "+"}):
+        if option == "--" or (bash and option == "-"):
             index += 1
             break
         if option == "-":
