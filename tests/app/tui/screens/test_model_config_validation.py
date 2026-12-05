@@ -284,6 +284,105 @@ async def test_model_config_validate_rejects_known_typed_chat_options() -> None:
     assert not any("top_k" in error for error in ignored_provider_option_errors)
 
 
+@pytest.mark.parametrize("key", ["temperature", "top_p", "frequency_penalty", "presence_penalty"])
+async def test_model_config_validate_ranges_integers_past_the_float_range(key: str) -> None:
+    """A JSON integer too large for ``float()`` is a range error, not an OverflowError.
+
+    ``float(10**309)`` raises before any finite/range check can report, so the
+    float chat-option validator must compare an int as an int.
+    """
+
+    registry, profile = single_profile_registry()
+
+    async with open_model_config(registry, global_default_profile_id=profile.id) as (screen, _pilot):
+        option_row = screen.query_one("#mc-options-list").query_one(".mc-kv-item-row")
+        key_input = option_row.query_one(".mc-kv-key-input", Input)
+        value_input = option_row.query_one(".mc-kv-value-input", Input)
+        key_input.value = key
+
+        value_input.value = str(10**309)
+        positive = screen._validate()
+
+        value_input.value = str(-(10**309))
+        negative = screen._validate()
+
+        # An in-range int stays accepted: the bounds are floats, the value is not
+        # converted, and int/float comparison is exact.
+        value_input.value = "1"
+        in_range_int = screen._validate()
+
+        value_input.value = "NaN"
+        not_a_number = screen._validate()
+
+        value_input.value = "Infinity"
+        infinite = screen._validate()
+
+        value_input.value = "true"
+        boolean = screen._validate()
+
+    clause = f"Chat Options row 1: '{key}' must be a JSON number between"
+    assert any(clause in error for error in positive)
+    assert any(clause in error for error in negative)
+    assert not any(key in error for error in in_range_int)
+    assert any(clause in error for error in not_a_number)
+    assert any(clause in error for error in infinite)
+    assert any(clause in error for error in boolean)
+
+
+async def test_model_config_validate_ranges_logit_bias_integers_past_the_float_range() -> None:
+    """``logit_bias`` applies the same rule to every token's bias value."""
+
+    registry, profile = single_profile_registry()
+
+    async with open_model_config(registry, global_default_profile_id=profile.id) as (screen, _pilot):
+        option_row = screen.query_one("#mc-options-list").query_one(".mc-kv-item-row")
+        option_row.query_one(".mc-kv-key-input", Input).value = "logit_bias"
+        value_input = option_row.query_one(".mc-kv-value-input", Input)
+
+        value_input.value = f'{{"42": {10**309}}}'
+        positive = screen._validate()
+
+        value_input.value = f'{{"42": {-(10**309)}}}'
+        negative = screen._validate()
+
+        value_input.value = '{"42": 5}'
+        in_range_int = screen._validate()
+
+        value_input.value = '{"42": -Infinity}'
+        infinite = screen._validate()
+
+        value_input.value = '{"42": true}'
+        boolean = screen._validate()
+
+    clause = "Chat Options row 1: 'logit_bias' value for token '42' must be a JSON number between -100 and 100."
+    assert any(clause in error for error in positive)
+    assert any(clause in error for error in negative)
+    assert not any("logit_bias" in error for error in in_range_int)
+    assert any(clause in error for error in infinite)
+    assert any(clause in error for error in boolean)
+
+
+async def test_model_config_save_rejects_integers_past_the_float_range(tmp_path: Path) -> None:
+    """Pressing Save with such a value reports the range error and writes nothing."""
+
+    registry, profile = single_profile_registry()
+
+    async with open_model_config(registry, global_default_profile_id=profile.id) as (screen, pilot):
+        option_row = screen.query_one("#mc-options-list").query_one(".mc-kv-item-row")
+        option_row.query_one(".mc-kv-key-input", Input).value = "temperature"
+        option_row.query_one(".mc-kv-value-input", Input).value = str(10**309)
+        captured = _capture_notifications(screen)
+        screen.query_one("#mc-save", Button).press()
+        await pilot.pause()
+
+    assert (
+        "error",
+        "Chat Options row 1: 'temperature' must be a JSON number between 0.0 and 2.0.",
+    ) in captured
+    assert not (tmp_path / "models" / "model-a.yaml").exists()
+    assert registry.get("model-a") is profile
+
+
 async def test_model_config_save_rejects_output_not_less_than_context(tmp_path: Path) -> None:
     registry, profile = single_profile_registry()
 
