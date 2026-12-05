@@ -342,6 +342,7 @@ class StateStore(Protocol):
         *,
         last_surface: SessionSurface | None = None,
         check_cancelled: Callable[[], None] | None = None,
+        cursor_id: str | None = None,
     ) -> str: ...
     async def delete_session(self, session_id: str, *, allow_active: bool = False) -> None: ...
 
