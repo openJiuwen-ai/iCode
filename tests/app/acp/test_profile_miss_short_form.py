@@ -189,6 +189,74 @@ def test_wall_of_selector_keeps_the_parse_reason(tmp_path: Path) -> None:
     assert "x" * 520 not in compact
 
 
+_SURROGATE_SELECTOR = "\udcff" * 520
+"""A client may send a lone surrogate in JSON; on the wire each one spends six characters."""
+
+
+def test_a_wall_of_surrogates_still_keeps_the_reason(tmp_path: Path) -> None:
+    """Counting code points would let 520 surrogates escape to 3120 characters and eat the reason.
+
+    The budget is spent on the escaped text, so the selector has to be measured after
+    ``json_text`` spelled it — this is the case that showed a message of exactly 500
+    characters with no reason in it at all.
+    """
+    scan = _unreadable_scan(tmp_path, ("broken.yaml", "Invalid YAML at line 1, column 2"))
+
+    compact = session_manager_module._compact_profile_miss("Model profile", _SURROGATE_SELECTOR, scan)
+    message = str(invalid_params({"message": compact, "details": "Model profile not found."}))
+
+    assert fits_message(compact)
+    assert len(message) <= 500
+    assert "Invalid YAML" in message
+    assert "broken.yaml" in message
+
+
+def test_a_path_with_undecodable_bytes_still_fits(tmp_path: Path) -> None:
+    """A POSIX name with undecodable bytes reaches the message as lone surrogates, six characters each."""
+    files = tuple((f"broken-{index:02}-\udcff\udcff.yaml", "Invalid YAML at line 1, column 2") for index in range(10))
+    scan = _unreadable_scan(tmp_path, *files)
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
+
+    assert fits_message(compact)
+    assert "Invalid YAML" in compact
+
+
+def test_a_note_longer_than_the_budget_keeps_its_reason(tmp_path: Path) -> None:
+    """One note can outgrow the whole budget on its own, and ``(reason)`` is at its end."""
+    scan = _unreadable_scan(tmp_path, ("z" * 400 + ".yaml", "Invalid YAML at line 1, column 2"))
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
+
+    assert fits_message(compact)
+    assert "Invalid YAML at line 1, column 2)" in compact
+
+
+@pytest.mark.parametrize("note_count", [0, 1, 10, 50])
+@pytest.mark.parametrize(
+    "selector",
+    ["ghost", "x" * 79, "x" * 80, "x" * 81, "x" * 520, _SURROGATE_SELECTOR, "😀" * 300],
+)
+def test_the_compact_form_always_fits_the_wire(tmp_path: Path, selector: str, note_count: int) -> None:
+    """Whatever a selector or a note list grows into, the cut must never be what shortens it.
+
+    A structural guard rather than a single case: it holds for every combination of
+    the shapes the two inputs take, so adding a field to the sentence later fails here
+    instead of silently pushing the reason past 500 characters again.
+    """
+    scan = _unreadable_scan(
+        tmp_path, *((f"broken-{index:02}.yaml", "Invalid YAML at line 1, column 2") for index in range(note_count))
+    )
+
+    compact = session_manager_module._compact_profile_miss("Model profile", selector, scan if note_count else None)
+
+    assert fits_message(compact)
+    if note_count:
+        # Fitting is not enough: the fallback that keeps a sentence short also drops the
+        # reason, so the reason is what tells a shrunken budget from a working one.
+        assert "Invalid YAML" in compact
+
+
 async def test_full_sentence_keeps_available_list_when_it_fits() -> None:
     """A typo costs one character; the names a reader might have meant cost a sentence.
 

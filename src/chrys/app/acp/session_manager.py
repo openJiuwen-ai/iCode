@@ -11,7 +11,7 @@ import os
 import tempfile
 import threading
 import uuid
-from collections.abc import AsyncGenerator, Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
@@ -22,7 +22,7 @@ from acp import schema as acp_schema
 
 from chrys.app.acp.errors import _MAX_MESSAGE_CHARS, fits_message
 from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
-from chrys.app.acp.json_values import JsonValue, to_json_object
+from chrys.app.acp.json_values import JsonValue, json_text, to_json_object
 from chrys.app.features.session_title.updater import SessionTitleUpdater
 from chrys.app.workspace_commands import (
     ACP_ALREADY_IN_WORKSPACE,
@@ -207,11 +207,71 @@ class AcpSessionError(RuntimeError):
 
 
 _SELECTOR_SHOWN = 80
-"""How much of the selector a compact summary keeps.
+"""How many wire characters of the selector a compact summary keeps.
 
 The tail of the sentence is user input and the reason after it is not, so the
-selector is what gets shortened when the whole sentence cannot be sent.
+selector is what gets shortened when the whole sentence cannot be sent.  Wire
+characters, not code points: an unpaired surrogate is spelled ``\\udcXX`` and
+costs six, so code points would hand the cut a budget the wire never had.
 """
+
+_SURROGATE_WIRE_COST = 6
+"""What ``json_text`` spends on one unpaired surrogate: the six characters of ``\\udcXX``."""
+
+
+def _wire_len(text: str) -> int:
+    """How many characters *text* costs once ``json_text`` has spelled it for the wire.
+
+    The 500-character budget is spent on the escaped text, so a length counted in
+    code points would overstate the room left and the cut it allows lands on the
+    parse reason.
+    """
+    return len(json_text(text))
+
+
+def _character_wire_len(character: str) -> int:
+    """What one character costs on the wire; a surrogate in a ``str`` is always unpaired."""
+    return _SURROGATE_WIRE_COST if "\ud800" <= character <= "\udfff" else 1
+
+
+def _longest_run(characters: Iterable[str], room: int) -> list[str]:
+    """As many of *characters*, in order, as *room* wire characters can hold."""
+    kept: list[str] = []
+    used = 0
+    for character in characters:
+        cost = _character_wire_len(character)
+        if used + cost > room:
+            break
+        kept.append(character)
+        used += cost
+    return kept
+
+
+def _shown_selector(folded: str) -> str:
+    """*folded*, cut to ``_SELECTOR_SHOWN`` wire characters with an ellipsis marking the cut."""
+    kept = _longest_run(folded, _SELECTOR_SHOWN - _wire_len("…"))
+    return folded if len(kept) == len(folded) else "".join(kept) + "…"
+
+
+def _reason_tail(note: str, room: int) -> str:
+    """The longest end of *note* that fits *room* wire characters, ellipsis excluded.
+
+    A note reads ``<path> (<reason>)``, so the end is where the reason is: keeping
+    the end of an over-long note is what keeps the part the reader cannot guess.
+    """
+    return "".join(reversed(_longest_run(reversed(note), room)))
+
+
+def _fitted(sentence: str, kind: str) -> str:
+    """*sentence* when the wire shows it whole, else the shortest form that still names the miss.
+
+    The branches that build *sentence* already reserve the room, so this is a guard
+    against a later change (a new field, a new note shape) handing the wire a
+    sentence it would cut: a cut lands mid-word and reads as a different message.
+    """
+    if fits_message(sentence):
+        return sentence
+    return f'{kind} not found: "…".'
 
 
 def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | None) -> str:
@@ -222,30 +282,33 @@ def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | 
     File names are reduced to their base name for the same reason, and the reason
     is what survives when even one note is too long to keep whole.
 
-    Everything is rendered through :func:`profile_miss_sentence` so a name that
-    carries a control character or a Unicode line break still cannot break the
-    message, exactly as in the full sentence.
+    Every budget here is counted in wire characters (:func:`_wire_len`), because
+    that is the text the cut sees; counting code points spends room the message
+    does not have.  Everything is rendered through :func:`profile_miss_sentence` so
+    a name that carries a control character or a Unicode line break still cannot
+    break the message, exactly as in the full sentence.
     """
     folded = " ".join(selector.split())
-    shown = folded if len(folded) <= _SELECTOR_SHOWN else folded[: _SELECTOR_SHOWN - 1] + "…"
+    shown = _shown_selector(folded)
     # Quoted so ``profile_miss_sentence``'s ``base.rstrip(".")`` cannot eat a period
     # the user typed: ``"ghost."`` and ``"ghost"`` must not read as the same selector.
     base = f'{kind} not found: "{shown}"'
+    bare = profile_miss_sentence(
+        ProfileMissFacts(selector=shown, available=(), unreadable=()), base=base, include_available=False
+    )
     notes = unreadable_notes(scan, basenames=True) if scan is not None else None
     if notes is None or not notes.values:
-        return profile_miss_sentence(
-            ProfileMissFacts(selector=shown, available=(), unreadable=()), base=base, include_available=False
-        )
+        return _fitted(bare, kind)
     # A parse reason is the one that explains a file the reader expected to work, so
     # it is kept first when the budget cannot hold every note.
     ordered = sorted(notes.values, key=lambda note: (0 if "Invalid YAML" in str(note) else 1, str(note)))
     head = f"{base}. Could not read these profile files: "
-    budget = _MAX_MESSAGE_CHARS - len(head) - 1
+    budget = _MAX_MESSAGE_CHARS - _wire_len(head) - 1
     kept: list[str] = []
     used = 0
     for note in ordered:
         text = str(note)
-        cost = len(text) + (2 if kept else 0)
+        cost = _wire_len(text) + (2 if kept else 0)
         if used + cost <= budget:
             kept.append(text)
             used += cost
@@ -254,24 +317,27 @@ def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | 
         if omitted:
             # Spelled as one more note so the reader knows the list is partial.
             crowded = f"(+{omitted} more)"
-            if used + len(crowded) + 2 <= budget:
+            if used + _wire_len(crowded) + 2 <= budget:
                 kept.append(crowded)
-        return profile_miss_sentence(
-            ProfileMissFacts(selector=shown, available=(), unreadable=tuple(kept)),
-            base=base,
-            include_available=False,
+        return _fitted(
+            profile_miss_sentence(
+                ProfileMissFacts(selector=shown, available=(), unreadable=tuple(kept)),
+                base=base,
+                include_available=False,
+            ),
+            kind,
         )
     # Not even one note fits whole: keep its tail, because the reason sits there.
-    only = str(ordered[0])
-    room = budget - 1
-    if room < 1:
-        return profile_miss_sentence(
-            ProfileMissFacts(selector=shown, available=(), unreadable=()), base=base, include_available=False
-        )
-    return profile_miss_sentence(
-        ProfileMissFacts(selector=shown, available=(), unreadable=("…" + only[-room:],)),
-        base=base,
-        include_available=False,
+    tail = _reason_tail(str(ordered[0]), budget - _wire_len("…"))
+    if not tail:
+        return _fitted(bare, kind)
+    return _fitted(
+        profile_miss_sentence(
+            ProfileMissFacts(selector=shown, available=(), unreadable=("…" + tail,)),
+            base=base,
+            include_available=False,
+        ),
+        kind,
     )
 
 
