@@ -827,10 +827,13 @@ class SessionsScreen(BaseDialog[SessionPick | None]):
         if column.key == "workspace" and (width := self._column_widths.get("workspace")) is not None:
             cell = elide_end(cell, width)
         if column.key == "directory" and (width := self._column_widths.get("directory")) is not None:
-            # Same function and budget as the 24-cell text the search reads, so a
-            # narrow cell's head is a prefix of the stored head and its tail a suffix
-            # of the stored tail. Cutting from the whole folder name keeps the stored
-            # text's own ellipsis out of the cell.
+            # Same function and budget as the 24-cell text the search reads, so a narrow
+            # cell keeps the head and the tail the stored text kept -- except where a
+            # control character or a lone surrogate was replaced. The stored text is cut
+            # from the raw folder name while this cell cuts the sanitized rendering of
+            # it, so a name holding only such characters can differ at the cut. Cutting
+            # from the whole folder name keeps the stored text's own ellipsis out of the
+            # cell.
             cell = elide_middle(_shown_cell(directory_display(row.cwd)), width)
         value = Text(cell, justify="right" if column.numeric else "left")
         if highlight:

@@ -20,7 +20,7 @@ from chrys.app.tui.screens.sessions.presenter import (
     directory_display,
 )
 from chrys.app.tui.screens.sessions.screen import SessionsScreen, _SessionTable
-from chrys.app.tui.util.formatting import elide_end, elide_middle
+from chrys.app.tui.util.formatting import _cell_width, elide_end, elide_middle
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
 from chrys.foundation.config.settings import Settings
 from chrys.service.state.store import WorkflowSessionMeta
@@ -647,15 +647,32 @@ async def test_a_directory_fragment_still_finds_its_session_after_narrowing(regi
         assert list(table.rows) == ["session-0"]
 
 
-async def test_the_stored_directory_text_fits_its_cells_with_whole_flags(registry):
+@pytest.mark.parametrize(
+    "cwd",
+    [
+        # A flag whose second indicator carries VS16: Rich reports the pair as two
+        # clusters of one cell each, so a cut between them shows half a flag.
+        "/work/" + "🇨🇳\ufe0f" * 13,
+        # A ZWJ chain before a flag.  ``elide_middle`` drops the dangling joiner and
+        # the flag with it, so the chain never reaches either end here.
+        "/work/abcdefghija\u200d🇨🇳yyyyyyyyyyyy",
+        # A ZWJ run glued to a wide glyph, inside the head: Rich charges the cluster
+        # one cell where the terminal spends three, so a budget measured Rich's way
+        # returns a 26-cell text against the 24-cell cap.
+        "/work/" + "a" + "\u200d" * 3 + "中" + "x" * 40,
+    ],
+    ids=["vs16-flags", "zwj-chain", "zwj-chain-in-head"],
+)
+async def test_the_stored_directory_text_fits_its_cells_with_whole_flags(registry, cwd):
     """The 24-cell text the search reads spends at most its budget and holds no half flag.
 
     Behaviour, not implementation: the flag here straddles the cut, so a cut that
     split the pair would leave a lone regional indicator — a visible half flag —
     and the parity check catches it. The budget is an upper bound because a
-    two-cell cluster cannot always be made to end exactly on the cap.
+    two-cell cluster cannot always be made to end exactly on the cap, and it is
+    checked on both width measures because they disagree on a ZWJ chain the way
+    the terminal does not.
     """
-    cwd = "/work/" + "🇨🇳\ufe0f" * 13
     store = FakeSessionStore(1)
     store.sessions[0].primary_cwd = cwd
     screen = SessionsScreen(store, workspaces=registry)
@@ -666,6 +683,7 @@ async def test_the_stored_directory_text_fits_its_cells_with_whole_flags(registr
         name = directory_display(cwd)
         directory = screen._rows[0].cells["directory"]
         assert cell_len(directory) <= 24, f"{directory!r} spends {cell_len(directory)} of its 24 cells"
+        assert _cell_width(directory) <= 24, f"{directory!r} is really {_cell_width(directory)} cells"
         assert directory.count("🇨") == directory.count("🇳"), f"{directory!r} kept half a flag"
         assert ELLIPSIS in directory and directory != name, f"{directory!r} was not elided"
 
