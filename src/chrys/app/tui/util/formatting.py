@@ -143,7 +143,16 @@ def format_elapsed(seconds: float) -> str:
 
 
 def iter_cell_graphemes(value: str) -> Iterator[tuple[str, int]]:
-    """Use the renderer's graphemes, keeping regional-indicator flag pairs together."""
+    """Use the renderer's graphemes, keeping regional-indicator flag pairs together.
+
+    Each cluster is charged the larger of the two width measures, never the one
+    ``split_graphemes`` reports alone: that one calls a leading ZWJ run zero cells,
+    so a 1-cell budget returned three, while the project's :func:`_cell_width` calls
+    a VS16 sequence after a combining mark one cell where a terminal spends two.  A
+    charge below either measure overruns the budget the caller prints against, so the
+    larger of the two is the only safe one.  The flag merge below only decides where
+    a cluster ends; what it spans is measured as everywhere else in this module.
+    """
     spans, _ = split_graphemes(value)
     index = 0
     while index < len(spans):
@@ -153,7 +162,8 @@ def iter_cell_graphemes(value: str) -> Iterator[tuple[str, int]]:
             if next_end == next_start + 1 and 0x1F1E6 <= ord(value[next_start]) <= 0x1F1FF:
                 end, cells = next_end, cells + next_cells
                 index += 1
-        yield value[start:end], cells
+        cluster = value[start:end]
+        yield cluster, max(cells, _cell_width(cluster))
         index += 1
 
 

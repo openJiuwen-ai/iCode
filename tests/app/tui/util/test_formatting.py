@@ -9,6 +9,7 @@ from rich.cells import cell_len
 from rich.text import Text
 
 from chrys.app.tui.util.formatting import (
+    _cell_width,
     elapsed_parts,
     elide_end,
     format_byte_size,
@@ -16,6 +17,7 @@ from chrys.app.tui.util.formatting import (
     format_elapsed,
     format_token_count,
     format_typed_count,
+    take_cells,
     with_count_hint,
 )
 
@@ -182,3 +184,76 @@ def test_elide_end_keeps_whole_graphemes_within_the_cell_budget(text, end):
     assert elide_end(text, 4) == end
     for width in range(8):
         assert cell_len(elide_end(text, width)) <= width
+
+
+CELL_BUDGET_CORPUS = [
+    # A leading ZWJ run: ``split_graphemes`` charges the whole cluster zero cells
+    # though it renders as the two cells of 中.
+    "\u200d\u200d中" + "a" * 30,
+    # A leading run of zero-width spaces, which renders nothing at all.
+    "\u200b" * 4 + "中" + "a" * 30,
+    # An interior joiner run before a CJK glyph: no emoji anywhere to join.
+    "a" + "\u200d" * 3 + "中" + "a" * 30,
+    # 12 hearts whose VS16 follows a combining mark: ``_cell_width`` calls each one
+    # cell where Rich and the terminal spend two, so a charge taken from that
+    # measure alone lets a 24-cell budget print 36.
+    "\u2764\u0301\ufe0f" * 12 + "x" * 30,
+    # 13 flags with VS16: 26 cells, and Rich splits each pair across two spans.
+    "\U0001f1e8\U0001f1f3\ufe0f" * 13,
+    # Flags between plain letters, so the run does not start the string.
+    "a\U0001f1e8\U0001f1f3b" * 8,
+]
+"""Text where Rich's own cluster width is smaller than what the terminal spends."""
+
+TAKE_CELLS_CORPUS = [
+    *CELL_BUDGET_CORPUS,
+    # Three Chillu N followed by letters: Rich merges the run *and* the first ``x``
+    # into one cluster of one cell where ``_cell_width`` spends four.  The other
+    # direction, which only ever leaves ``take_cells`` under its budget.  Kept out
+    # of the ``elide_end`` cases: its guard returns the text whole when *Rich's*
+    # measure fits, and truncating a Malayalam cluster Rich counts as one cell
+    # would cut text that renders inside the cell.
+    "\u0d28\u0d4d\u200d" * 3 + "x" * 20,
+]
+"""Text for the ``take_cells`` budget, including a cluster Rich over-measures."""
+
+
+def _fits(text: str, width: int) -> bool:
+    """Whether *text* stays inside *width* on both width measures."""
+    return max(cell_len(text), _cell_width(text)) <= width
+
+
+@pytest.mark.parametrize("text", TAKE_CELLS_CORPUS)
+@pytest.mark.parametrize("width", range(1, 31))
+@pytest.mark.parametrize("tail", [False, True], ids=["head", "tail"])
+def test_take_cells_never_overruns_its_budget(text: str, width: int, tail: bool) -> None:
+    """A cluster costs what it renders, not what ``split_graphemes`` says it costs.
+
+    Rich reports a leading ZWJ run as zero cells, so charging a cluster its span
+    width let a 1-cell budget return three cells.  Both measures are checked
+    because they disagree in both directions, and the caller prints the string the
+    terminal measures, not the one Rich budgets for.
+    """
+    taken = take_cells(text, width, tail=tail)
+
+    assert _fits(taken, width), f"{taken!r} takes {max(cell_len(taken), _cell_width(taken))} of {width} cells"
+
+
+@pytest.mark.parametrize("text", CELL_BUDGET_CORPUS)
+@pytest.mark.parametrize("width", range(1, 31))
+def test_elide_end_never_overruns_its_budget(text: str, width: int) -> None:
+    """``elide_end`` inherits the same budget rule, through ``take_cells``."""
+    elided = elide_end(text, width)
+
+    assert _fits(elided, width), f"{elided!r} takes {max(cell_len(elided), _cell_width(elided))} of {width} cells"
+
+
+def test_a_leading_zwj_run_is_charged_the_cells_it_renders() -> None:
+    """The reported symptom: a 1-cell budget must not return the two-cell cluster."""
+    text = "\u200d\u200d中" + "a" * 30
+
+    assert take_cells(text, 1) == "", "a 1-cell budget kept a cluster that renders as two cells"
+    assert _cell_width(take_cells(text, 2)) == 2, "a 2-cell budget no longer keeps the cluster whole"
+    elided = elide_end(text, 24)
+    assert _cell_width(elided) == 24, f"{elided!r} spends {_cell_width(elided)} of its 24 cells"
+    assert cell_len(elided) <= 24, f"{elided!r} renders at {cell_len(elided)} cells"
