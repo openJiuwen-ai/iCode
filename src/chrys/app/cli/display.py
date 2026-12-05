@@ -43,6 +43,27 @@ def one_line(text: str) -> str:
     return sanitize_legacy_scalar(surrogate_safe_text(text)).replace("\u2028", "\ufffd").replace("\u2029", "\ufffd")
 
 
+def escaped(text: str) -> str:
+    """*text* on one line without collapsing different names into the same one.
+
+    ``one_line`` maps newline, tab, NEL, the Unicode line separators and lone
+    surrogates all to ``U+FFFD``, so a damaged directory name and a healthy one
+    that spells that character would print identically. Spelling the offending
+    characters instead keeps the two apart on one line.
+    """
+    if text.isprintable():
+        return text
+    spelled: list[str] = []
+    for character in text:
+        if character.isprintable():
+            spelled.append(character)
+        elif ord(character) <= 0xFF:
+            spelled.append(f"\\x{ord(character):02x}")
+        else:
+            spelled.append(f"\\u{ord(character):04x}")
+    return "".join(spelled)
+
+
 def counted(number: int, noun: str) -> str:
     """*number* and *noun*, plural unless *number* is 1: ``1 file``, ``2 files``."""
     return f"{number} {noun}" if number == 1 else f"{number} {noun}s"

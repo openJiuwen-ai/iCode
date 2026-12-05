@@ -8,15 +8,19 @@ import errno
 import json
 import logging
 import os
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.models.workdir_migration import BackupOriginal, ReportReadError
 from chrys.foundation.platform.files import (
+    SecureFileError,
     atomic_write_owner_only_bytes,
+    replace_blocker,
     require_writable_file,
     secure_open_owner_only_binary,
+    verify_owner_identity_path,
 )
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import session_short_id
@@ -28,6 +32,9 @@ logger = logging.getLogger(__name__)
 GRANTS_FILE = "approval-grants.json"
 MAX_GRANTS = 1000
 MAX_BYTES = 4 * 1024 * 1024
+
+_WINDOWS_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 
 
 def _grants_edit(original: object, *, validate: bool = False) -> dict[str, Any] | None:
@@ -99,9 +106,30 @@ def session_grants_path(config_dir: Path, session_id: str) -> Path:
     return resolve_sessions_dir(config_dir, create=False) / short_id / GRANTS_FILE
 
 
+def _scope_edit(scope_key: tuple[str, str]) -> Callable[[list[dict[str, Any]]], list[dict[str, Any]] | None]:
+    """Build the edit that drops every grant matching *scope_key*; None when nothing matched."""
+
+    def edit(rules: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        kept = []
+        for rule in rules:
+            row = _grants_edit(rule)
+            if row is None or not grant_matches_scope(
+                row.get("scope"), row.get("scope_id"), row.get("workdir"), scope_key
+            ):
+                kept.append(rule)
+        return kept if len(kept) < len(rules) else None
+
+    return edit
+
+
 class ApprovalGrantStore:
     def __init__(self, path: Path) -> None:
         self.path = path
+        # Set by `load`: an unreadable store is not an empty one, and callers must not
+        # report it as "no grants" without saying so.
+        self.unreadable = False
+        # Every match re-reads the store, so warn once per broken spell, not per call.
+        self._warned_unreadable = False
 
     @property
     def lock_path(self) -> Path:
@@ -129,33 +157,166 @@ class ApprovalGrantStore:
         return raw, rules
 
     def load(self) -> list[dict[str, Any]]:
+        self.unreadable = False
         try:
             _, rules = self._read()
-            return [row for rule in rules if (row := _grants_edit(rule)) is not None]
+            rows = [row for rule in rules if (row := _grants_edit(rule)) is not None]
         except OSError, ValueError, RecursionError:
-            logger.debug("Approval grants could not be read; no grants reused", exc_info=True)
+            self.unreadable = True
+            if not self._warned_unreadable:
+                self._warned_unreadable = True
+                # The line stays readable in a terminal; the traceback is one `debug` away.
+                logger.warning("Approval grants could not be read; no grants reused")
+                logger.debug("Approval grants could not be read", exc_info=True)
             return []
+        self._warned_unreadable = False
+        return rows
+
+    def _verify_target_repairable(self) -> None:
+        """Refuse a leaf that clearing must not replace, checked under the file lock.
+
+        Repairing an unreadable store is only safe when the path names a regular
+        file owned by the current user — or nothing at all, so a store that was
+        never written can be created. Mode and content are deliberately not
+        checked: a world-readable or unparsable file is exactly what ``clear``
+        exists to repair. A symlink, FIFO, socket, reparse point or directory is
+        rejected, and on POSIX a file owned by someone else is rejected as well,
+        instead of being swapped out by the atomic replace that follows.
+        """
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return
+        if os.name == "nt":
+            # st_file_attributes exists only on the Windows stat_result; reading it
+            # through getattr keeps this module type-checkable on Linux and macOS.
+            self._verify_windows_target(getattr(info, "st_file_attributes", 0))
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise SecureFileError(f"Approval store is not a regular file: {self.path}")
+        if info.st_uid != os.geteuid():
+            raise SecureFileError(f"Approval store is not owned by the current user: {self.path}")
+
+    def _verify_windows_target(self, attributes: int) -> None:
+        """Reject a Windows leaf that clearing must not replace, owner SID included."""
+        if attributes & (_WINDOWS_FILE_ATTRIBUTE_DIRECTORY | _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT):
+            raise SecureFileError(f"Approval store is not a regular file: {self.path}")
+        # The read path verifies the owner SID; replacing the file must too, or a
+        # writable directory lets `clear` overwrite another user's grants. The
+        # identity-only open asks for no data access, so a DACL that denies reading
+        # the file — which `clear` exists to repair — does not block the repair.
+        try:
+            verify_owner_identity_path(self.path)
+        except OSError as error:
+            raise SecureFileError(f"Approval store owner could not be verified: {self.path} ({error})") from error
+
+    def target_blocker(self) -> tuple[str, Path] | None:
+        """Why ``clear`` cannot replace a leaf, and the leaf that actually blocks it.
+
+        The reasoning for the leaf mirror lives on :meth:`target_problem`; this method
+        additionally tells the caller *which* file to name in a repair hint, because a
+        blocker in the lock file and a blocker in the store are repaired differently.
+        """
+        try:
+            self._verify_target_repairable()
+        except (OSError, ValueError) as error:
+            return str(error) or error.__class__.__name__, self.path
+        lock = self.lock_path
+        try:
+            # On Windows the lock is opened without O_NOFOLLOW, so a link to a regular
+            # file is a usable lock and must not be reported. On POSIX the open itself
+            # refuses a link, so the link is exactly what fails.
+            lock_info = lock.stat() if os.name == "nt" else lock.lstat()
+        except FileNotFoundError:
+            lock_info = None
+        except OSError as error:
+            return f"Approval lock cannot be inspected: {lock} ({error})", lock
+        if lock_info is not None:
+            if not stat.S_ISREG(lock_info.st_mode):
+                # A directory or FIFO — and on POSIX a link — where the lock file belongs
+                # makes every clear fail at `os.open`, before a single rule is read or
+                # written. Only the leaf kind is checked: opening an existing `.lock` for
+                # read/write creates no new entry, so the parent's writability is not a
+                # precondition here.
+                return f"Approval lock is not a regular file: {lock}", lock
+            if not os.access(lock, os.W_OK):
+                # The lock is opened `O_RDWR`, so an existing read-only lock fails the
+                # clear even though the store itself could be replaced. On Windows this
+                # reports the read-only attribute; NTFS rights are not observable here,
+                # which is the same lower bound `replace_blocker` accepts for the store.
+                return f"Approval lock is read-only: {lock}", lock
+        blocker = replace_blocker(self.path)
+        return None if blocker is None else (blocker, self.path)
+
+    def target_problem(self) -> str | None:
+        """Return why ``clear`` cannot replace this store's leaf, or None when it may.
+
+        Mirrors the whole write path, not just the leaf: a repair hint is only worth
+        printing when the command it names could actually succeed.
+        """
+        blocker = self.target_blocker()
+        return None if blocker is None else blocker[0]
+
+    def _write_rules(self, rules: list[dict[str, Any]]) -> bool:
+        return self._write_rules_or_reason(rules) is None
+
+    def _write_rules_or_reason(self, rules: list[dict[str, Any]]) -> str | None:
+        """Rewrite the store without reading it; the caller owns the whole payload."""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._write_lock():
+                return self._write_rules_locked(rules)
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            logger.warning("Approval grants could not be written")
+            return str(error) or error.__class__.__name__
+
+    def _write_rules_locked(self, rules: list[dict[str, Any]]) -> str | None:
+        """Rewrite the store while the caller holds the write lock.
+
+        Repairing unreadable content is not the same thing as following a planted
+        link or replacing a special file: the leaf is re-verified under the lock
+        so a concurrent swap cannot slip past the check before the atomic write.
+        """
+        try:
+            self._verify_target_repairable()
+            payload = json.dumps({"version": 1, "rules": rules}, ensure_ascii=True, allow_nan=False, indent=2) + "\n"
+            self._commit(payload, len(rules))
+            self._warned_unreadable = False
+            return None
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            logger.warning("Approval grants could not be written")
+            return str(error) or error.__class__.__name__
 
     def _update(
         self, edit: Callable[[list[dict[str, Any]]], list[dict[str, Any]] | None], *, unchanged_ok: bool = False
     ) -> bool:
         """Rewrite the locked, re-read rules with *edit*; None from *edit* writes nothing."""
+        return self._update_or_reason(edit, unchanged_ok=unchanged_ok) is None
+
+    def _update_or_reason(
+        self, edit: Callable[[list[dict[str, Any]]], list[dict[str, Any]] | None], *, unchanged_ok: bool = False
+    ) -> str | None:
+        """Rewrite the locked, re-read rules with *edit*; None from *edit* writes nothing."""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self._write_lock():
                 _, current = self._read()
+                # A successful re-read proves the file is readable again, whether or
+                # not *edit* matches anything: otherwise a later breakage stays silent.
+                self._warned_unreadable = False
                 rules = edit(current)
                 if rules is None:
-                    return unchanged_ok
+                    return None if unchanged_ok else "No matching grant"
                 payload = (
                     json.dumps({"version": 1, "rules": rules}, ensure_ascii=True, allow_nan=False, indent=2) + "\n"
                 )
                 self._commit(payload, len(rules))
-        except OSError, ValueError, TypeError, RecursionError:
+            self._warned_unreadable = False
+        except (OSError, ValueError, TypeError, RecursionError) as error:
             logger.warning("Approval grants could not be updated")
-            return False
+            return str(error) or error.__class__.__name__
 
-        return True
+        return None
 
     def _commit(self, payload: str, count: int, *, before_write: Callable[[], None] | None = None) -> None:
         encoded = payload.encode("utf-8")
@@ -226,19 +387,39 @@ class ApprovalGrantStore:
         return bool(rule_id) and self._update(edit)
 
     def clear(self, *, scope_key: tuple[str, str] | None = None) -> bool:
-        def edit(rules: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-            if scope_key is None:
-                return [] if rules else None
-            kept = []
-            for rule in rules:
-                row = _grants_edit(rule)
-                if row is None or not grant_matches_scope(
-                    row.get("scope"), row.get("scope_id"), row.get("workdir"), scope_key
-                ):
-                    kept.append(rule)
-            return kept if len(kept) < len(rules) else None
+        return self.clear_or_reason(scope_key=scope_key) is None
 
-        return self._update(edit, unchanged_ok=True)
+    def clear_or_reason(self, *, scope_key: tuple[str, str] | None = None) -> str | None:
+        """Clear grants; return why the store could not be repaired, or None on success.
+
+        Clearing everything needs no knowledge of what is stored, so it must never
+        depend on a readable store: otherwise an unreadable file is also unrepairable.
+        An already-empty store is decided under the write lock, so a concurrent writer
+        that is mid-commit cannot make the clear report success before its grants land.
+        """
+        if scope_key is not None:
+            return self._update_or_reason(_scope_edit(scope_key), unchanged_ok=True)
+        return self._clear_everything_or_reason()
+
+    def _clear_everything_or_reason(self) -> str | None:
+        """Empty the store under one lock; an already-empty readable store is not rewritten."""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._write_lock():
+                try:
+                    _, rules = self._read()
+                except OSError, ValueError, RecursionError:
+                    # Unreadable content is what the repair path exists for.
+                    return self._write_rules_locked([])
+                if not rules:
+                    # Nothing to change and nothing to write: a read-only parent or a
+                    # lock held elsewhere cannot fail a clear that has no work to do.
+                    self._warned_unreadable = False
+                    return None
+                return self._write_rules_locked([])
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            logger.warning("Approval grants could not be written")
+            return str(error) or error.__class__.__name__
 
 
 def _identity(rule: dict[str, Any] | None) -> list[object]:
