@@ -526,7 +526,10 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
         assert list(data) == ["session_id", "items"]
         assert data["session_id"] == original
         assert [entry["question"] for entry in data["items"]] == ["First?", "Second?"]
-        assert all(set(entry) == {"created_at", "question", "answer"} for entry in data["items"])
+        assert all(
+            set(entry) == {"created_at", "question", "answer", "turn_number", "is_mid_turn"} for entry in data["items"]
+        )
+        assert [(entry["turn_number"], entry["is_mid_turn"]) for entry in data["items"]] == [(0, False), (0, False)]
         assert len(await store.list_sessions()) == 1
         assert await store.load_session(original) == {"messages": [], "compressed_msgs": [], "turn_counter": 0}
 

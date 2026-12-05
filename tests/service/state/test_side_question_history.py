@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.models.side_questions import SideQuestionEntry, SideQuestionPosition
 from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.foundation.util.lock import FileLock
 from chrys.kernel import Message
@@ -224,3 +224,85 @@ def test_legacy_completion_order_is_read_in_question_order(tmp_path: Path) -> No
     before = path.read_bytes()
     assert [entry.question for entry in load_side_questions(tmp_path, "main")] == ["First?", "Second?"]
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("turn_number", "is_mid_turn", "last_item_id"),
+    [(0, False, None), (4, True, "a" * 32), (4, False, None)],
+)
+async def test_turn_positions_round_trip_and_fork_with_legacy_entries(
+    tmp_path: Path, turn_number: int, is_mid_turn: bool, last_item_id: str | None
+) -> None:
+    store = JsonFileStateStore(tmp_path)
+    seed = SideQuestionSessionSeed()
+    await store.save_side_question("parent", _FIRST, seed)
+    directory = store.session_dir("parent")
+    legacy_item = {"created_at": _FIRST.created_at, "question": _FIRST.question, "answer": _FIRST.answer}
+    entry = SideQuestionEntry(
+        _SECOND.created_at,
+        _SECOND.question,
+        _SECOND.answer,
+        position=SideQuestionPosition(turn_number, is_mid_turn, last_item_id=last_item_id),
+    )
+    await store.save_side_question("parent", entry, seed)
+    expected_items = [
+        legacy_item,
+        {
+            "created_at": entry.created_at,
+            "question": entry.question,
+            "answer": entry.answer,
+            "turn_number": turn_number,
+            "is_mid_turn": is_mid_turn,
+            **({"last_item_id": last_item_id} if last_item_id is not None else {}),
+        },
+    ]
+    assert json.loads((directory / BTW_FILE_NAME).read_text(encoding="utf-8")) == {
+        "session_id": "parent",
+        "items": expected_items,
+    }
+    assert load_side_questions(directory, "parent") == (_FIRST, entry)
+    fork = await asyncio.to_thread(store.fork_session, "parent")
+    fork_dir = store.session_dir(fork)
+    assert load_side_questions(fork_dir, fork) == (_FIRST, entry)
+    assert json.loads((fork_dir / BTW_FILE_NAME).read_text(encoding="utf-8")) == {
+        "session_id": fork,
+        "items": expected_items,
+    }
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"turn_number": True, "is_mid_turn": False}, "Invalid side question turn position"),
+        ({"turn_number": 1, "is_mid_turn": 0}, "Invalid side question turn position"),
+        ({"turn_number": -1, "is_mid_turn": False}, "Invalid side question turn position"),
+        ({"turn_number": 0, "is_mid_turn": True}, "Invalid side question turn position"),
+        ({"turn_number": 1, "is_mid_turn": False, "last_item_id": "bad"}, "Invalid side question item id"),
+        ({"turn_number": 1, "is_mid_turn": False, "last_item_id": "A" * 32}, "Invalid side question item id"),
+    ],
+)
+def test_side_question_position_rejects_invalid_values(kwargs: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        SideQuestionPosition(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("extra", "match"),
+    [
+        ({"turn_number": None, "is_mid_turn": None}, "Invalid side question turn position"),
+        ({"turn_number": 1}, "Invalid side question turn position"),
+        ({"is_mid_turn": False}, "Invalid side question turn position"),
+        ({"turn_number": 0, "is_mid_turn": True}, "Invalid side question turn position"),
+        ({"last_item_id": "a" * 32}, "Invalid side question turn position"),
+        ({"last_item_id": None}, "Invalid side question item id"),
+        ({"turn_number": 1, "is_mid_turn": False, "last_item_id": None}, "Invalid side question item id"),
+        ({"turn_number": 1, "is_mid_turn": False, "last_item_id": "bad"}, "Invalid side question item id"),
+    ],
+)
+def test_load_side_questions_rejects_malformed_or_explicit_null_fields(
+    tmp_path: Path, extra: dict[str, object], match: str
+) -> None:
+    item = {"created_at": _FIRST.created_at, "question": _FIRST.question, "answer": _FIRST.answer, **extra}
+    atomic_write_owner_only_text(tmp_path / BTW_FILE_NAME, json.dumps({"session_id": "main", "items": [item]}))
+    with pytest.raises(ValueError, match=match):
+        load_side_questions(tmp_path, "main")
