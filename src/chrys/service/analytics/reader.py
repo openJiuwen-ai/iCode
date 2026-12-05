@@ -278,15 +278,24 @@ def scan_event_types(
     JSON string takes a fraction of that, and text that merely mentions a type
     is decoded and dropped. Nothing else is accounted for: no sequence checks,
     no digest, and a line that does not decode is skipped.
+
+    Cancellation is honoured as the full scan honours it: on entry, between
+    lines, while discarding an over-budget line, and before returning.
     """
+    raise_if_cancelled(cancel_event)
     needles = tuple(f'"{event_type}"'.encode() for event_type in event_types)
     with path.open("rb") as handle:
         while line := handle.readline(LINE_BUDGET_BYTES):
             raise_if_cancelled(cancel_event)
             if not line.endswith(b"\n"):
                 # Over the write-side budget, or a torn tail: never a whole event.
-                while (rest := handle.readline(LINE_BUDGET_BYTES)) and not rest.endswith(b"\n"):
-                    pass
+                # Check before each read so a cancelled scan stops inside the line
+                # instead of consuming all of it.
+                while True:
+                    raise_if_cancelled(cancel_event)
+                    rest = handle.readline(LINE_BUDGET_BYTES)
+                    if not rest or rest.endswith(b"\n"):
+                        break
                 continue
             if not any(needle in line for needle in needles):
                 continue
@@ -296,6 +305,7 @@ def scan_event_types(
                 continue
             if event.schema_version <= SCHEMA_VERSION and event.event_type in event_types:
                 consumer(event)
+    raise_if_cancelled(cancel_event)
 
 
 def verify_prefix(
