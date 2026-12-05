@@ -225,11 +225,14 @@ def main(argv: list[str] | None = None) -> int:
             blocker = store.target_blocker()
             if blocker is not None:
                 # Naming the command here would suggest a repair that cannot work.
+                # This line is prose, not a command: quoting the path would promise a
+                # pasteability that its escaped display form cannot deliver, and the
+                # outer call already spells the path once.
                 problem, blocked = blocker
                 sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
                 sys.stderr.write(
                     escaped(
-                        f"Fix or remove {shlex.quote(str(blocked))} by hand "
+                        f"Fix or remove {blocked} by hand "
                         "(the path is escaped for display): it cannot be replaced automatically."
                     )
                     + "\n"
@@ -250,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
                     # the path is then the only repair that is certain to hit this store.
                     sys.stderr.write(
                         escaped(
-                            f"Repair {shlex.quote(str(store.path))} by hand "
+                            f"Repair {store.path} by hand "
                             f"(the path is escaped for display): {refusal}, so "
                             "`clear --session` would not reach this store."
                         )
@@ -268,11 +271,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 # Naming `clear --all` here would suggest a repair that cannot work.
+                # Prose again, so the path is spelled but never shell-quoted.
                 problem, blocked = blocker
                 sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
                 sys.stderr.write(
                     escaped(
-                        f"Fix or remove {shlex.quote(str(blocked))} by hand "
+                        f"Fix or remove {blocked} by hand "
                         "(the path is escaped for display): it cannot be replaced automatically."
                     )
                     + "\n"

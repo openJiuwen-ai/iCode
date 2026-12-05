@@ -31,6 +31,14 @@ class SecureFileError(OSError):
     """Raised when an owner-only file cannot be opened or verified securely."""
 
 
+class _LinkedParentError(SecureFileError):
+    """The parent chain holds a link; ``entry`` is the component the message names."""
+
+    def __init__(self, message: str, entry: Path) -> None:
+        super().__init__(message)
+        self.entry = entry
+
+
 @dataclass(frozen=True)
 class _DarwinAclAPI:
     """Typed handle for the lazily loaded Darwin ACL library."""
@@ -374,8 +382,7 @@ def _validate_link_free_parent(path: Path) -> None:
     if linked is None:
         return
     current, kind = linked
-    msg = f"Secure file parent is a {kind}: {current}"
-    raise SecureFileError(msg)
+    raise _LinkedParentError(f"Secure file parent is a {kind}: {current}", current)
 
 
 def _darwin_acl_api() -> _DarwinAclAPI:
@@ -1416,11 +1423,15 @@ def replace_blocker_target(path: Path) -> tuple[str, Path] | None:
     """
     try:
         _validate_link_free_parent(path)
+    except _LinkedParentError as error:
+        # The entry the message names, from the same walk: a second walk could see a
+        # different chain and hand the hint a path the reason never mentions.
+        return str(error), error.entry
     except SecureFileError as error:
-        # The validator owns the wording; the walk here only says which component it
-        # named, so a caller that patches the validator out disables both at once.
-        linked = _linked_parent(path)
-        return str(error), path.parent if linked is None else linked[0]
+        # Any other refusal from the validator is about the leaf's neighbourhood and
+        # names no entry of its own. The validator is the single owner of the wording,
+        # so a caller that patches it out disables both checks at once.
+        return str(error), path.parent
     if _is_windows():
         if not _windows_parent_accepts_new_entry(path):
             return f"Parent directory is not writable: {path.parent}", path.parent

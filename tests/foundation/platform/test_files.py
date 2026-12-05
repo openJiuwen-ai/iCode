@@ -1241,6 +1241,9 @@ def test_replace_blocker_target_names_the_linked_parent(tmp_path) -> None:
     assert blocker is not None
     problem, blocked = blocker
     assert "symbolic link" in problem or "reparse point" in problem
+    # The reason and the hint target come from one walk, so they name one component
+    # even if the chain changes between the check and the report.
+    assert str(blocked) in problem
     assert blocked.samefile(link)
     assert blocked != link / "store.json"
     assert files.replace_blocker(link / "store.json") == problem
@@ -1298,3 +1301,40 @@ def test_replace_blocker_posix_branch_ignores_the_leaf_mode(tmp_path, monkeypatc
         assert files.replace_blocker(target) is None
     finally:
         target.chmod(0o600)
+
+
+def test_replace_blocker_names_the_parent_when_windows_refuses_a_new_entry(tmp_path, monkeypatch) -> None:
+    """The Windows parent branch must hand back the parent, not the leaf below it.
+
+    Runs on any host: the branch is chosen by patching the platform probe, and the
+    refusal by patching the handle-based check it consults. Without this the branch
+    has no test at all -- the POSIX cases reach the other half of the function.
+    """
+    target = tmp_path / "store.json"
+    target.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(files, "_windows_parent_accepts_new_entry", lambda _path: False)
+
+    blocker = files.replace_blocker_target(target)
+
+    assert blocker is not None
+    problem, blocked = blocker
+    assert problem == f"Parent directory is not writable: {tmp_path}"
+    assert blocked == tmp_path, "the hint names a file that is not in the way"
+    assert files.replace_blocker(target) == problem
+
+
+def test_replace_blocker_names_the_leaf_when_windows_calls_it_read_only(tmp_path, monkeypatch) -> None:
+    """The other half of the Windows branch: only the leaf's own mode is the obstacle."""
+    target = tmp_path / "store.json"
+    target.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(files, "_windows_parent_accepts_new_entry", lambda _path: True)
+    monkeypatch.setattr(os, "access", lambda *_args, **_kwargs: False)
+
+    blocker = files.replace_blocker_target(target)
+
+    assert blocker is not None
+    problem, blocked = blocker
+    assert problem == f"File is read-only: {target}"
+    assert blocked == target
