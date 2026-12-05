@@ -414,12 +414,12 @@ class BtwInputRow(Vertical):
         input.history.clear()
 
     def clear_draft(self) -> bool:
-        """Erase a non-empty draft; False when there was nothing to erase."""
+        """Erase a non-empty draft as one undoable step; False when there was nothing to erase."""
         self._submitting = False
         input = self.query_one(BtwFollowUpInput)
         if not input.text.strip():
             return False
-        input.clear()
+        input.leave_draft()
         return True
 
     def leave_draft(self) -> None:

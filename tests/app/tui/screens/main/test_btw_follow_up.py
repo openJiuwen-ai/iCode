@@ -1653,3 +1653,48 @@ async def test_follow_up_composer_enforces_message_editor_paste_token_cap(tmp_pa
         panel = app.screen.query_one(BtwPanel)
         composer = _composer(panel)
         assert composer._max_paste_tokens == MESSAGE_EDITOR_PASTE_MAX_TOKENS
+
+
+async def test_escape_clearing_quoted_draft_preserves_one_step_undo_and_resets_across_threads(tmp_path: Any) -> None:
+    """Esc clears a quoted draft via leave_draft so Ctrl+Z restores text + live references on the same thread."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        t1 = SideQuestionEntry("2026-11-10T10:00:00+00:00", "Q1?", "Answer 1.", "t-1")
+        t2 = SideQuestionEntry("2026-11-10T10:01:00+00:00", "Q2?", "Answer 2.", "t-2")
+        await panel.show_thread("open-1", (t1,), "t-1")
+        await _settle(app, pilot)
+        composer = _composer(panel)
+
+        assert panel.insert_quote("quoted detail") == "[Quote #1]"
+        await pilot.press(*"explain this")
+        assert composer.text == "[Quote #1] explain this"
+        assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "quoted detail")
+
+        # Esc clears both text and active reference table while keeping one-step undo.
+        await pilot.press("escape")
+        await _settle(app, pilot)
+        assert panel.display is True
+        assert composer.text == ""
+        assert not panel.draft().references
+
+        # Ctrl+Z restores the full draft and live quote reference in one step.
+        await pilot.press("ctrl+z")
+        await _settle(app, pilot)
+        assert composer.text == "[Quote #1] explain this"
+        assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "quoted detail")
+        assert panel.draft().sent_text() == "> quoted detail\n\n explain this"
+
+        # Clearing again and inserting a fresh quote re-numbers from #1; switching threads resets undo.
+        await pilot.press("escape")
+        await _settle(app, pilot)
+        assert panel.insert_quote("fresh quote") == "[Quote #1]"
+        await pilot.press("escape")
+        await _settle(app, pilot)
+        await panel.show_thread("open-2", (t2,), "t-2")
+        await _settle(app, pilot)
+        composer.focus()
+        await pilot.press("ctrl+z")
+        await _settle(app, pilot)
+        assert composer.text == ""
+        assert not panel.draft().references
