@@ -4,11 +4,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from chrys.foundation.platform import get_platform
+from tests.support.gc_isolation import earlier_tests_heap_frozen
+
+
+@pytest.fixture
+def frozen_earlier_heap() -> Iterator[None]:
+    """Keep prior tests' heap out of timed engine lifecycle handshakes.
+
+    Reclaim discarded objects before freezing survivors; collections inside
+    the test still cover everything that test allocates, with the same wait budgets.
+    """
+    with earlier_tests_heap_frozen(collect_first=True):
+        yield
 
 
 @pytest.fixture
