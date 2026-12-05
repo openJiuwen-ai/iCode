@@ -348,10 +348,10 @@ def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | 
     if kept:
         omitted = len(ordered) - len(kept)
         while omitted and kept:
-            # Spelled as one more note so the reader knows the list is partial.  The room
-            # comes from giving back the last note, never from dropping the marker: a list
-            # that stops without it reads as complete, which is the reading this whole
-            # short form exists to avoid.
+            # Spelled as one more note so the reader knows the list is partial.  The room is
+            # whatever the fill left over; when that is not enough the last note is given
+            # back instead — never the marker, because a list that stops without it reads
+            # as complete, which is the reading this short form exists to avoid.
             crowded = f"(+{omitted} more)"
             if used + _wire_len(crowded) + 2 <= budget:
                 kept.append(crowded)
@@ -369,7 +369,8 @@ def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | 
             ),
             kind,
         )
-    # Only the first note got skipped for being first: the marker took the rest of the room.
+    # Every note the fill kept had to go back to pay for the marker, so nothing is left
+    # to show whole: the first reason's tail stands in, with the count beside it.
     return _partial_sentence(ordered, budget, base, shown, kind)
 
 

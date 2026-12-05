@@ -238,12 +238,13 @@ def test_a_note_longer_than_the_budget_keeps_its_reason(tmp_path: Path) -> None:
     assert "Invalid YAML at line 1, column 2)" in compact
 
 
-def test_the_omitted_marker_pays_for_itself_by_giving_a_note_back(tmp_path: Path) -> None:
+def test_the_omitted_marker_counts_every_note_it_cannot_show(tmp_path: Path) -> None:
     """A list that stops without ``(+N more)`` reads as complete, and that is the misreading to avoid.
 
-    The marker cannot always fit beside the notes that loaded, so the last of them is
-    given back to make room for it.  With one note left there is nothing to give back,
-    and the sentence falls to the first reason's tail instead (the branch below).
+    Five notes, two of which fit whole.  The marker fits in what the fill left over, so
+    no note is given back here; the shape where the marker does cost a note — and the
+    sentence falls to the tail of the first reason — is
+    :func:`test_the_marker_gives_the_last_note_back_when_it_cannot_sit_beside_it`.
     """
     scan = _unreadable_scan(
         tmp_path,
@@ -258,9 +259,34 @@ def test_the_omitted_marker_pays_for_itself_by_giving_a_note_back(tmp_path: Path
     message = str(invalid_params({"message": compact, "details": "D"}))
 
     assert fits_message(compact)
-    # Three notes gave back their room: the two that stay plus the marker count all five.
+    # The three that do not fit are counted, not dropped; nothing had to give room back.
     assert "(+3 more)" in message
     assert message.count("(Invalid YAML)") == 2
+
+
+def test_the_marker_gives_the_last_note_back_when_it_cannot_sit_beside_it(tmp_path: Path) -> None:
+    """The one shape where the marker costs the note that was already kept.
+
+    The first note fits whole, so the fill keeps it; the marker then does not fit beside
+    it, and paying for the marker empties the kept list.  Nothing is left to show whole,
+    so the first reason's tail stands in, with the count beside it.
+
+    This is the only reachable path whose sentence is built by the final fallback rather
+    than by the "first note does not fit" early return, so without it that branch could
+    lose the reason or the count with every other test still green.
+    """
+    scan = _unreadable_scan(tmp_path, ("a" * 400 + ".yaml", "Invalid YAML"), ("b.yaml", "OSError"))
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
+    message = str(invalid_params({"message": compact, "details": "D"}))
+
+    assert fits_message(compact)
+    # A whole note would follow the colon directly; the ellipsis is what marks the tail.
+    assert "Could not read these profile files: …" in message
+    assert "Invalid YAML" in message
+    assert "(+1 more)" in message
+    # The smaller note explains less, so it is the one the count stands in for.
+    assert "b.yaml" not in message
 
 
 def test_notes_that_never_fit_whole_keep_the_first_reason_and_the_count(tmp_path: Path) -> None:
