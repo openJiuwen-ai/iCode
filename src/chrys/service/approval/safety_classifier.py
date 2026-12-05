@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
-from typing import Any
+from collections.abc import Iterable, Sequence
+from typing import Any, Literal
 
 _SENSITIVE_TARGET_RE = re.compile(
     r"""(?ix)
@@ -84,9 +86,21 @@ _SENSITIVE_ENV_NAME_RE = re.compile(
 _WINDOWS_ENV_REFERENCE_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
 _POSIX_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _POSIX_COMMAND_OPERATORS = frozenset({";", "&", "&&", "|", "|&", "||", "\n"})
-_POSIX_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "tcsh", "csh"})
+POSIX_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "tcsh", "csh"})
+# Keep the expanded shell recognition exclusive to Structured Pre-Judge.
+BUSYBOX_SHELL_APPLETS = frozenset({"ash", "hush", "sh"})
+BUSYBOX_OPAQUE_CARRIER_APPLETS = frozenset({"env", "timeout", "xargs", "nohup", "setsid", "stdbuf", "su", "doas"})
+BUSYBOX_SOURCE_CARRIER_APPLETS = BUSYBOX_SHELL_APPLETS | BUSYBOX_OPAQUE_CARRIER_APPLETS | {"printenv"}
+_COMMAND_REQUIRED_WRAPPERS = frozenset({"nohup", "setsid", "stdbuf", "doas"})
+_PREJUDGE_OPAQUE_WRAPPERS = frozenset({"su"})
+_SOURCE_BUILTINS = frozenset({"source", "."})
+PREJUDGE_SHELL_NAMES = POSIX_SHELL_NAMES | BUSYBOX_SHELL_APPLETS | frozenset({"mksh", "yash", "rbash"})
 _POSIX_SHELL_LONG_OPTIONS_WITH_VALUES = frozenset({"--init-file", "--rcfile"})
 _POSIX_SHELL_SHORT_OPTIONS_WITH_VALUES = frozenset({"-O", "-o", "+O", "+o"})
+_PREJUDGE_BASH_LONG_FLAGS = frozenset({"--noprofile", "--norc", "--posix", "--login", "--restricted", "--verbose"})
+_PREJUDGE_COMMON_SHELL_FLAGS = frozenset("cefilnsuvx")
+_PREJUDGE_BASH_FLAGS = _PREJUDGE_COMMON_SHELL_FLAGS | frozenset("aBCEHhprPtT")
+_STDIN_SCRIPT_PREFIXES = ("/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/")
 _SUDO_OPTIONS_WITH_VALUES = frozenset(
     {
         "-C",
@@ -116,6 +130,66 @@ _SUDO_OPTIONS_WITH_VALUES = frozenset(
 _ENV_OPTIONS_WITH_VALUES = frozenset({"-u", "--unset", "-C", "--chdir"})
 _MAX_SHELL_INDIRECTION_ANALYSIS_CHARS = 8192
 _MAX_SHELL_SENSITIVE_RECURSION = 3
+# Only self-contained integer arithmetic is known not to evaluate child source.
+_LITERAL_ARITHMETIC_RE = re.compile(r"\([ \t]*[0-9]+(?:[ \t]*[+*/%-][ \t]*[0-9]+)*[ \t]*\)")
+_SHELL_BUILTIN_CARRIERS = frozenset({"builtin", "command", "exec"})
+_COMPOUND_HEADS = frozenset(
+    {
+        "!",
+        "{",
+        "}",
+        "if",
+        "then",
+        "elif",
+        "else",
+        "fi",
+        "do",
+        "done",
+        "while",
+        "until",
+        "for",
+        "case",
+        "esac",
+        "select",
+        "function",
+    }
+)
+_CARRIER_OPTIONS = {
+    "builtin": (set(), set()),
+    "command": ({"-p", "-v", "-V"}, set()),
+    "exec": ({"-c", "-l"}, {"-a"}),
+    "time": ({"-p"}, set()),
+    "env": ({"-i", "--ignore-environment", "-0", "--null"}, _ENV_OPTIONS_WITH_VALUES),
+    "nice": (set(), {"-n", "--adjustment"}),
+    "nohup": (set(), set()),
+    "setsid": ({"-c", "--ctty", "-f", "--fork", "-w", "--wait"}, set()),
+    "stdbuf": (set(), {"-i", "--input", "-o", "--output", "-e", "--error"}),
+    "doas": ({"-n"}, {"-u"}),
+    "sudo": (
+        {
+            "-A",
+            "--askpass",
+            "-b",
+            "--background",
+            "-E",
+            "--preserve-env",
+            "-H",
+            "--set-home",
+            "-n",
+            "--non-interactive",
+            "-P",
+            "--preserve-groups",
+            "-S",
+            "--stdin",
+        },
+        _SUDO_OPTIONS_WITH_VALUES - {"--askpass"},
+    ),
+    "timeout": ({"--foreground", "--preserve-status", "-v", "--verbose"}, {"-s", "--signal", "-k", "--kill-after"}),
+    "xargs": (
+        {"-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose", "-x", "--exit"},
+        {"-d", "--delimiter", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars"},
+    ),
+}
 
 
 def target_may_access_sensitive_data(value: str) -> bool:
@@ -176,7 +250,7 @@ def _windows_command_references_sensitive_env(command: str) -> bool:
     return any(_env_name_may_be_sensitive(match.group(1)) for match in _WINDOWS_ENV_REFERENCE_RE.finditer(command))
 
 
-def _read_posix_parenthesized_payload(command: str, start: int) -> tuple[str, int] | None:
+def _read_posix_parenthesized_payload(command: str, start: int, *, decoded_carriers: bool) -> tuple[str, int] | None:
     """Return payload/end index for a POSIX ``$(...)`` or ``<(...)`` body."""
     depth = 1
     in_single = False
@@ -201,9 +275,10 @@ def _read_posix_parenthesized_payload(command: str, start: int) -> tuple[str, in
             in_double = not in_double
             index += 1
             continue
-        if not in_single and char == "(":
+        delimiter = not in_single and (not decoded_carriers or not in_double)
+        if delimiter and char == "(":
             depth += 1
-        elif not in_single and char == ")":
+        elif delimiter and char == ")":
             depth -= 1
             if depth == 0:
                 return command[start:index], index
@@ -211,7 +286,9 @@ def _read_posix_parenthesized_payload(command: str, start: int) -> tuple[str, in
     return None
 
 
-def _read_posix_backtick_payload(command: str, start: int) -> tuple[str, int] | None:
+def _read_posix_backtick_payload(
+    command: str, start: int, *, decoded_carriers: bool, in_double: bool = False
+) -> tuple[str, int] | None:
     """Return payload/end index for a POSIX backtick substitution."""
     escaped = False
     payload: list[str] = []
@@ -219,6 +296,9 @@ def _read_posix_backtick_payload(command: str, start: int) -> tuple[str, int] | 
     while index < len(command):
         char = command[index]
         if escaped:
+            if decoded_carriers and char not in "\\$`" and not (in_double and char == '"'):
+                # In a double-quoted backtick substitution, an escaped double quote is also unescaped.
+                payload.append("\\")
             payload.append(char)
             escaped = False
             index += 1
@@ -234,17 +314,22 @@ def _read_posix_backtick_payload(command: str, start: int) -> tuple[str, int] | 
     return None
 
 
-def _posix_substitution_payloads(command: str) -> list[str]:
-    """Return POSIX command/process substitution payloads that will execute."""
-    payloads: list[str] = []
+def _posix_source_parts(command: str, *, decoded_carriers: bool) -> tuple[list[str], list[str | None]]:
+    """Find substitutions and, for Pre-Judge, split at unquoted command boundaries."""
+    segments: list[str] = []
+    payloads: list[str | None] = []
     in_single = False
     in_double = False
     escaped = False
+    at_word_start = True
     index = 0
+    start = 0
     while index < len(command):
         char = command[index]
         if escaped:
             escaped = False
+            if char != "\n":
+                at_word_start = False
             index += 1
             continue
         if char == "\\" and not in_single:
@@ -253,33 +338,61 @@ def _posix_substitution_payloads(command: str) -> list[str]:
             continue
         if char == "'" and not in_double:
             in_single = not in_single
+            at_word_start = False
             index += 1
             continue
         if char == '"' and not in_single:
             in_double = not in_double
+            at_word_start = False
             index += 1
             continue
         if in_single:
             index += 1
             continue
-        if command.startswith(("$(", "<("), index):
-            payload = _read_posix_parenthesized_payload(command, index + 2)
-            if payload is not None:
-                body, end = payload
+        process_start = (
+            not in_double and command.startswith(("<(", ">("), index)
+            if decoded_carriers
+            else command.startswith("<(", index)
+        )
+        parenthesized = command.startswith("$(", index) or process_start
+        if parenthesized:
+            payload = _read_posix_parenthesized_payload(command, index + 2, decoded_carriers=decoded_carriers)
+        elif char == "`":
+            payload = _read_posix_backtick_payload(
+                command, index + 1, decoded_carriers=decoded_carriers, in_double=in_double
+            )
+        else:
+            payload = None
+        if payload is not None:
+            body, end = payload
+            if not (decoded_carriers and command.startswith("$((", index) and _LITERAL_ARITHMETIC_RE.fullmatch(body)):
+                # Nonliteral arithmetic can evaluate substitutions; keep inspecting it as child source.
                 payloads.append(body)
-                index = end + 1
+            at_word_start = False
+            index = end + 1
+            continue
+        if parenthesized or char == "`":
+            if decoded_carriers:
+                payloads.append(None)
+            break
+
+        if decoded_carriers and not in_double:
+            if char == "#" and at_word_start:
+                segments.append(command[start:index])
+                end = command.find("\n", index)
+                index = len(command) if end == -1 else end + 1
+                start = index
                 continue
-            return payloads
-        if char == "`":
-            payload = _read_posix_backtick_payload(command, index + 1)
-            if payload is not None:
-                body, end = payload
-                payloads.append(body)
-                index = end + 1
-                continue
-            return payloads
+            if char in ";|\r\n" or (
+                char == "&" and command[index - 1 : index] not in {"<", ">"} and command[index + 1 : index + 2] != ">"
+            ):
+                segments.append(command[start:index])
+                start = index + 1
+            at_word_start = char in " \t\r\n;|&<>"
         index += 1
-    return payloads
+    if decoded_carriers:
+        segments.append(command[start:index])
+    return segments, payloads
 
 
 def _posix_newlines_as_operators(command: str) -> str:
@@ -346,7 +459,7 @@ def _posix_command_segments(command: str) -> list[list[str]]:
     return segments
 
 
-def _posix_env_command_target_index(segment: list[str], index: int) -> int:
+def _posix_env_command_target_index(segment: Sequence[str], index: int) -> int:
     """Return index after an ``env`` wrapper and its options/assignments."""
     index += 1
     while index < len(segment):
@@ -364,7 +477,7 @@ def _posix_env_command_target_index(segment: list[str], index: int) -> int:
     return index
 
 
-def _posix_command_builtin_target_index(segment: list[str], index: int) -> int:
+def _posix_command_builtin_target_index(segment: Sequence[str], index: int) -> int:
     """Return index after a POSIX ``command`` wrapper."""
     index += 1
     while index < len(segment):
@@ -390,7 +503,7 @@ def _sudo_option_consumes_value(option: str) -> bool:
     )
 
 
-def _posix_sudo_target_index(segment: list[str], index: int) -> int:
+def _posix_sudo_target_index(segment: Sequence[str], index: int) -> int:
     """Return index after a ``sudo`` wrapper and its options."""
     index += 1
     while index < len(segment):
@@ -411,8 +524,105 @@ def _posix_sudo_target_index(segment: list[str], index: int) -> int:
     return index
 
 
-def _posix_unwrapped_command_index(segment: list[str]) -> int:
-    """Return the command index after leading env/command/sudo wrappers."""
+def _carrier_target_index(segment: Sequence[str], index: int, carrier: str) -> int | None:
+    """Return the command index, len(segment) for a known no-command form, or None."""
+    flags, values = _CARRIER_OPTIONS[carrier]
+    first_argument = index + 1
+    index = first_argument
+    while index < len(segment) and segment[index].startswith("-"):
+        option = segment[index]
+        index += 1
+        if option == "--":
+            break
+        if carrier not in _SHELL_BUILTIN_CARRIERS | {"time"} and option in {"--help", "--version"}:
+            if carrier in _COMMAND_REQUIRED_WRAPPERS and (index != first_argument + 1 or index != len(segment)):
+                return None
+            return len(segment)
+        if (carrier == "nice" and option[1:].isdecimal()) or (carrier == "env" and option == "-"):
+            continue
+        if option == "-":
+            index -= 1
+            break
+
+        value = None
+        takes_value = False
+        if option.startswith("--"):
+            name, separator, attached = option.partition("=")
+            if name in values:
+                takes_value = True
+                value = attached if separator else None
+            elif option not in flags:
+                return None
+        else:
+            for end, char in enumerate(option[1:], start=2):
+                name = "-" + char
+                if name in values:
+                    takes_value = True
+                    value = option[end:] if end < len(option) else None
+                    break
+                if name not in flags:
+                    return None
+                if carrier == "command" and name in {"-v", "-V"}:
+                    return len(segment)
+        if takes_value:
+            if value is None:
+                if index >= len(segment):
+                    return None
+                value = segment[index]
+                index += 1
+            if not value or value == "--":
+                return None
+
+    if carrier in {"env", "sudo"}:
+        while index < len(segment) and _POSIX_ENV_ASSIGNMENT_RE.fullmatch(segment[index]):
+            index += 1
+        if index >= len(segment):
+            return None
+    if carrier == "timeout":
+        if index + 1 >= len(segment) or not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?", segment[index]):
+            return None
+        index += 1
+    if carrier in _COMMAND_REQUIRED_WRAPPERS and index >= len(segment):
+        return None
+    # xargs has a fixed default command (echo). nice and command are inert without a command.
+    return index
+
+
+def normalize_executable_name(word: str) -> str:
+    """Group potential carriers across filesystems, including case-sensitive ones."""
+    return word.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+
+
+def _is_potential_carrier(head: str) -> bool:
+    return (
+        head in _CARRIER_OPTIONS
+        or head in PREJUDGE_SHELL_NAMES
+        or head in _SOURCE_BUILTINS
+        or head in _PREJUDGE_OPAQUE_WRAPPERS
+        or head in {"busybox", "coproc", "eval", "printenv"}
+    )
+
+
+def _is_shell_builtin(segment: Sequence[str], index: int, name: str) -> bool:
+    """Require the literal builtin at a shell position, not an external wrapper's operand."""
+    if segment[index] != name:
+        return False
+    prefix = 0
+    while prefix < index and _POSIX_ENV_ASSIGNMENT_RE.fullmatch(segment[prefix]):
+        prefix += 1
+    while prefix < index:
+        carrier = segment[prefix]
+        if carrier not in {"command", "builtin"} and not (prefix == 0 and carrier == "time"):
+            return False
+        target = _carrier_target_index(segment, prefix, carrier)
+        if target is None or target > index:
+            return False
+        prefix = target
+    return True
+
+
+def _posix_unwrapped_command_index(segment: Sequence[str], *, decoded_carriers: bool) -> int | None:
+    """Return the executable position after recognized wrappers."""
     index = 0
     while index < len(segment):
         while index < len(segment) and _POSIX_ENV_ASSIGNMENT_RE.fullmatch(segment[index]):
@@ -420,7 +630,36 @@ def _posix_unwrapped_command_index(segment: list[str]) -> int:
         if index >= len(segment):
             return index
 
-        wrapper_name = os.path.basename(segment[index])
+        word = segment[index]
+        wrapper_name = normalize_executable_name(word) if decoded_carriers else os.path.basename(word)
+        if decoded_carriers and wrapper_name == "coproc":
+            # A coprocess can contain a named compound command. Do not guess its operand.
+            return None
+        if decoded_carriers and wrapper_name in _CARRIER_OPTIONS:
+            if wrapper_name in _SHELL_BUILTIN_CARRIERS and not _is_shell_builtin(segment, index, wrapper_name):
+                return None
+            if wrapper_name == "time" and (index != 0 or word != "time"):
+                return None
+            if wrapper_name == "env" and all(_POSIX_ENV_ASSIGNMENT_RE.fullmatch(arg) for arg in segment[index + 1 :]):
+                # With no command operand, env prints the environment.
+                return index
+            target = _carrier_target_index(segment, index, wrapper_name)
+            if target is None:
+                return None
+            if target < len(segment) and segment[target].startswith(("$", "`", "<", ">")):
+                return None
+            # Bash's builtin dispatcher never invokes an external command.
+            if (
+                wrapper_name == "builtin"
+                and target < len(segment)
+                and segment[target] not in _SHELL_BUILTIN_CARRIERS | _SOURCE_BUILTINS | {"eval"}
+            ):
+                return len(segment)
+            # The time keyword allows assignments before the command it times.
+            if wrapper_name != "time" and target < len(segment) and _POSIX_ENV_ASSIGNMENT_RE.fullmatch(segment[target]):
+                return target
+            index = target
+            continue
         if wrapper_name == "env":
             index = _posix_env_command_target_index(segment, index)
             continue
@@ -434,16 +673,184 @@ def _posix_unwrapped_command_index(segment: list[str]) -> int:
     return index
 
 
-def _posix_shell_c_payloads(command: str) -> list[tuple[str, str]]:
-    """Return ``(shell_name, payload)`` for POSIX shell ``-c`` invocations."""
-    payloads: list[tuple[str, str]] = []
-    for segment in _posix_command_segments(command):
-        index = _posix_unwrapped_command_index(segment)
+type _SourcePayload = tuple[str, str] | Literal[True] | None
+
+
+def busybox_applet_name(args: Sequence[str], *, complete: bool = True) -> str | None:
+    """Recognize an explicit applet or a standalone listing request."""
+    if not args:
+        return None
+    word = args[0]
+    if complete and len(args) == 1 and word in {"--help", "--list", "--list-full"}:
+        return word
+    if (
+        not word
+        or word.startswith(("-", "+", "<", ">", "("))
+        or any(char in word for char in ("$", "`", "*", "?", "{", "}"))
+        or ("[" in word and word not in {"[", "[["})
+    ):
+        return None
+    return normalize_executable_name(word) or None
+
+
+def _uncertain_script_operand(operand: str) -> bool:
+    """Recognize source operands that may refer to a stream rather than a script file."""
+    path = "/" + posixpath.normpath(operand).lstrip("/") if operand.startswith("/") else operand
+    return (
+        not operand
+        or operand == "-"
+        or path == "/dev/stdin"
+        or path.startswith(_STDIN_SCRIPT_PREFIXES)
+        or re.match(r"/proc/[0-9]+/fd/", path) is not None
+        or operand.startswith(("<", ">", "$", "`", "(", "-", "+"))
+    )
+
+
+def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePayload]:
+    """Locate explicit child source, or preserve approval if it may come from stdin."""
+    if len(args) == 1 and args[0] in {"--help", "--version"}:
+        return []
+    bash = shell in {"bash", "rbash"}
+    # Fish and (t)csh have different option grammars. Only inspect a small,
+    # unambiguous subset; an unknown option is not evidence of a script file.
+    flags = (
+        _PREJUDGE_BASH_FLAGS
+        if bash
+        else frozenset("cs")
+        if shell in {"fish", "csh", "tcsh"}
+        else _PREJUDGE_COMMON_SHELL_FLAGS
+    )
+    command_mode = False
+    stdin_mode = False
+    index = 0
+    while index < len(args):
+        option = args[index]
+        # A standalone Bash plus is ignored; further options may follow.
+        if bash and option == "+":
+            index += 1
+            continue
+        # Bash consumes these terminators before selecting its script or -c operand.
+        if option == "--" or (bash and option == "-"):
+            index += 1
+            break
+        if option == "-":
+            return [None]
+        if not option.startswith(("-", "+")):
+            break
+        if bash and option in _PREJUDGE_BASH_LONG_FLAGS:
+            index += 1
+            continue
+        if bash and option.partition("=")[0] in _POSIX_SHELL_LONG_OPTIONS_WITH_VALUES:
+            if "=" in option:
+                if not option.partition("=")[2]:
+                    return [None]
+                index += 1
+            else:
+                if index + 1 >= len(args) or args[index + 1].startswith(("-", "+")):
+                    return [None]
+                index += 2
+            continue
+        short_options = option[1:] if option.startswith("-") else ""
+        takes_value = (bash and (short_options.endswith(("o", "O")) or option == "+O")) or (
+            shell not in {"fish", "csh", "tcsh"} and option in {"-o", "+o"}
+        )
+        if takes_value:
+            if index + 1 >= len(args) or args[index + 1].startswith(("-", "+")):
+                return [None]
+            short_options = short_options[:-1]
+            index += 1
+        elif not short_options:
+            return [None]
+        if any(char not in flags for char in short_options):
+            return [None]
+        command_mode |= "c" in short_options
+        stdin_mode |= "s" in short_options
+        index += 1
+
+    if index >= len(args):
+        return [None]
+    operand = args[index]
+    if command_mode:
+        # Keep a confirmed positive even when a competing stdin mode is present.
+        payloads: list[_SourcePayload] = [(shell, operand)]
+        if stdin_mode:
+            payloads.append(None)
+        return payloads
+    if stdin_mode or _uncertain_script_operand(operand):
+        return [None]
+    # An explicit ordinary script file is an external-program boundary.
+    return []
+
+
+def _posix_shell_payloads(
+    segments: Iterable[Sequence[str]], *, shell_name: str, decoded_carriers: bool, nested_source: bool = False
+) -> list[_SourcePayload]:
+    """Extract child source, confirmed environment dumps, or unresolved executable forms."""
+    payloads: list[_SourcePayload] = []
+    for segment in segments:
+        index = _posix_unwrapped_command_index(segment, decoded_carriers=decoded_carriers)
+        if index is None:
+            payloads.append(None)
+            continue
         if index >= len(segment):
             continue
 
-        shell_name = os.path.basename(segment[index])
-        if shell_name not in _POSIX_SHELL_NAMES:
+        word = segment[index]
+        nested_shell = normalize_executable_name(word) if decoded_carriers else os.path.basename(word)
+        if decoded_carriers and nested_source and (word in _COMPOUND_HEADS or "(" in word or ")" in word):
+            # The coarse source lexer cannot establish command positions in compound syntax.
+            # At the top level the AST already supplies executable nodes; inside child source it does not.
+            payloads.append(None)
+            continue
+        if decoded_carriers and nested_shell == "busybox":
+            applet = busybox_applet_name(segment[index + 1 :])
+            if applet == "env" and all(_POSIX_ENV_ASSIGNMENT_RE.fullmatch(arg) for arg in segment[index + 2 :]):
+                payloads.append(True)
+                continue
+            if applet is None or applet in BUSYBOX_OPAQUE_CARRIER_APPLETS:
+                # BusyBox applets have their own option grammar; do not assume GNU semantics.
+                payloads.append(None)
+                continue
+            if applet not in BUSYBOX_SOURCE_CARRIER_APPLETS:
+                continue
+            nested_shell = applet
+            index += 1
+        if decoded_carriers and nested_shell in {"env", "printenv"}:
+            payloads.append(True)
+            continue
+        if decoded_carriers and nested_shell == "eval":
+            if not _is_shell_builtin(segment, index, "eval"):
+                payloads.append(None)
+                continue
+            args = segment[index + 1 :]
+            if args and args[0] == "--":
+                args = args[1:]
+            if args:
+                # The Bash eval builtin explicitly joins its arguments as source.
+                payloads.append((shell_name, " ".join(args)))
+            continue
+
+        if decoded_carriers:
+            if nested_shell in _SOURCE_BUILTINS:
+                if not _is_shell_builtin(segment, index, nested_shell):
+                    payloads.append(None)
+                    continue
+                args = segment[index + 1 :]
+                if args and args[0] == "--":
+                    args = args[1:]
+                if not args or _uncertain_script_operand(args[0]):
+                    payloads.append(None)
+                continue
+            if nested_shell in _PREJUDGE_OPAQUE_WRAPPERS:
+                args = segment[index + 1 :]
+                if len(args) != 1 or args[0] not in {"--help", "--version"}:
+                    payloads.append(None)
+                continue
+            if nested_shell in PREJUDGE_SHELL_NAMES:
+                payloads.extend(_prejudge_shell_payloads(nested_shell, segment[index + 1 :]))
+            continue
+
+        if nested_shell not in POSIX_SHELL_NAMES:
             continue
 
         option_index = index + 1
@@ -451,7 +858,9 @@ def _posix_shell_c_payloads(command: str) -> list[tuple[str, str]]:
             option = segment[option_index]
             if option == "-c" or (option.startswith("-") and not option.startswith("--") and "c" in option[1:]):
                 if option_index + 1 < len(segment):
-                    payloads.append((shell_name, segment[option_index + 1]))
+                    payloads.append((nested_shell, segment[option_index + 1]))
+                elif decoded_carriers:
+                    payloads.append(None)
                 break
             if option == "--":
                 break
@@ -468,42 +877,185 @@ def _posix_shell_c_payloads(command: str) -> list[tuple[str, str]]:
     return payloads
 
 
-def _posix_command_indirection_may_access_sensitive_data(command: str, *, shell_name: str, depth: int) -> bool:
+def _source_payloads_may_access_sensitive_data(
+    payloads: Iterable[_SourcePayload], *, depth: int, decoded_carriers: bool
+) -> bool | None:
+    unresolved = False
+    for payload in payloads:
+        if payload is True:
+            return True
+        if payload is None:
+            unresolved = True
+            continue
+        nested_shell, command = payload
+        sensitive = _shell_command_may_access_sensitive_data(
+            command, shell_name=nested_shell, depth=depth, decoded_carriers=decoded_carriers
+        )
+        if sensitive is True:
+            return True
+        unresolved |= sensitive is None
+    return None if unresolved else False
+
+
+def _certified_child_source_may_access_sensitive_data(command: str, *, shell_name: str, depth: int) -> bool | None:
+    """Do not trust a negative coarse-lexer result without certified child argv."""
+    if not command.strip(" \t\n"):
+        return False
+
+    try:
+        # Pre-Judge requires this grammar, while legacy inspection stays parser-free.
+        # analyze() does not call the classifier.
+        from chrys.service.approval.prejudge_v2 import analyze
+
+        analysis = analyze(command, dialect=shell_name)
+    except Exception:
+        # A failed boundary check is uncertainty, never a negative finding.
+        return None
+    unresolved = (
+        not analysis.syntax_valid
+        or not analysis.executable_nodes
+        or any(reason != "opaque_carrier" for reason in analysis.unsupported)
+    )
+    for node in analysis.executable_nodes:
+        if node.argv is None:
+            unresolved = True
+            continue
+        classified = _decoded_argv_may_access_sensitive_data(
+            node.argv, shell_name=shell_name, complete=True, depth=depth + 1
+        )
+        if classified is True:
+            return True
+        unresolved |= classified is None
+    return None if unresolved else False
+
+
+def _posix_command_indirection_may_access_sensitive_data(
+    command: str, *, shell_name: str, depth: int, decoded_carriers: bool
+) -> bool | None:
     """Return True if shell indirection executes sensitive env access."""
     if depth >= _MAX_SHELL_SENSITIVE_RECURSION:
-        return False
+        return None if decoded_carriers else False
     if len(command) > _MAX_SHELL_INDIRECTION_ANALYSIS_CHARS:
         return True
-    for payload in _posix_substitution_payloads(command):
-        if _shell_command_may_access_sensitive_data(payload, shell_name=shell_name, depth=depth + 1):
-            return True
-    for nested_shell_name, payload in _posix_shell_c_payloads(command):
-        if _shell_command_may_access_sensitive_data(payload, shell_name=nested_shell_name, depth=depth + 1):
-            return True
-    return False
+    source_segments, substitutions = _posix_source_parts(command, decoded_carriers=decoded_carriers)
+    if decoded_carriers:
+        segments: list[list[str]] = []
+        for segment in source_segments:
+            if depth > 0 and re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*\s+\(\s*\)", segment):
+                # A spaced function declaration also hides its command positions.
+                substitutions.append(None)
+                continue
+            lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            words: list[str] = []
+            try:
+                words.extend(lexer)
+            except ValueError:
+                # Keep the known prefix so a malformed carrier is still unresolved.
+                head = next((word for word in words if not _POSIX_ENV_ASSIGNMENT_RE.fullmatch(word)), "")
+                if depth > 0 or _is_potential_carrier(normalize_executable_name(head)):
+                    substitutions.append(None)
+            else:
+                segments.append(words)
+    else:
+        segments = _posix_command_segments(command)
+    payloads = _posix_shell_payloads(
+        segments, shell_name=shell_name, decoded_carriers=decoded_carriers, nested_source=depth > 0
+    )
+    payloads.extend(None if payload is None else (shell_name, payload) for payload in substitutions)
+    classified = _source_payloads_may_access_sensitive_data(
+        payloads, depth=depth + 1, decoded_carriers=decoded_carriers
+    )
+    if classified is False and decoded_carriers and depth > 0:
+        # A coarse lexer cannot certify command boundaries or argument expansion.
+        # Only Bash/Git Bash have an AST boundary check in this version. Do not
+        # treat another shell (including sh, which may not be Bash) as certified.
+        if shell_name not in {"bash", "git_bash"}:
+            return None
+        return _certified_child_source_may_access_sensitive_data(command, shell_name=shell_name, depth=depth)
+    return classified
 
 
-def _shell_command_may_access_sensitive_data(command: str, *, shell_name: str, depth: int) -> bool:
+def _shell_command_may_access_sensitive_data(
+    command: str, *, shell_name: str, depth: int, decoded_carriers: bool = False
+) -> bool | None:
     """Recursive implementation for shell sensitive-data classification."""
     powershell_env_access = shell_name in ("pwsh", "powershell") and _POWERSHELL_ENV_ACCESS_RE.search(command)
-    posix_env_access = shell_name in ("", "bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "git_bash")
+    posix_env_access = (
+        shell_name in ("", "git_bash")
+        or shell_name in POSIX_SHELL_NAMES
+        or (decoded_carriers and shell_name in PREJUDGE_SHELL_NAMES)
+    )
     windows_env_access = shell_name in ("", "cmd")
-    return bool(
+    if (
         _ENV_DUMP_RE.search(command)
         or powershell_env_access
         or (posix_env_access and _posix_command_references_sensitive_env(command))
-        or (
-            posix_env_access
-            and _posix_command_indirection_may_access_sensitive_data(command, shell_name=shell_name, depth=depth)
-        )
         or (windows_env_access and _windows_command_references_sensitive_env(command))
         or target_may_access_sensitive_data(command)
-    )
+    ):
+        return True
+    if posix_env_access:
+        return _posix_command_indirection_may_access_sensitive_data(
+            command, shell_name=shell_name, depth=depth, decoded_carriers=decoded_carriers
+        )
+    return False
 
 
 def shell_command_may_access_sensitive_data(command: str, *, shell_name: str = "") -> bool:
     """Return True when a read-only-looking shell command should still be judged."""
-    return _shell_command_may_access_sensitive_data(command, shell_name=shell_name, depth=0)
+    return _shell_command_may_access_sensitive_data(command, shell_name=shell_name, depth=0) is True
+
+
+def prejudge_source_may_access_sensitive_data(command: str, *, shell_name: str) -> bool | None:
+    """Inspect source with Pre-Judge's carrier rules and preserve uncertainty."""
+    return _shell_command_may_access_sensitive_data(
+        command, shell_name=shell_name, depth=0, decoded_carriers=shell_name in {"bash", "git_bash"}
+    )
+
+
+def shell_argv_may_access_sensitive_data(
+    argv: tuple[str, ...], *, shell_name: str, complete: bool = True
+) -> bool | None:
+    """Inspect decoded argv, returning None when a carrier's command cannot be located."""
+    return _decoded_argv_may_access_sensitive_data(argv, shell_name=shell_name, complete=complete, depth=1)
+
+
+def _decoded_argv_may_access_sensitive_data(
+    argv: tuple[str, ...], *, shell_name: str, complete: bool, depth: int
+) -> bool | None:
+    """Share the recursion budget with inspection of certified child commands."""
+    head = normalize_executable_name(argv[0]) if argv and shell_name in {"bash", "git_bash"} else ""
+    if not complete:
+        # A certified non-shell BusyBox applet is not a shell carrier.
+        if head == "busybox":
+            applet = busybox_applet_name(argv[1:], complete=False)
+            return False if applet is not None and applet not in BUSYBOX_SOURCE_CARRIER_APPLETS else None
+        if _is_potential_carrier(head):
+            return None
+        return False
+    for token in argv:
+        if target_may_access_sensitive_data(token):
+            return True
+        if shell_name in {"powershell", "pwsh", "git_bash"}:
+            # A drive prefix, provider qualifier or stream suffix may border a path component.
+            normalized = "/".join(part.rstrip(" .") for part in re.split(r"[/:\\]", token))
+            if target_may_access_sensitive_data(normalized):
+                return True
+    if head:
+        if head == "printenv":
+            return True
+        if head == "env":
+            target = next((arg for arg in argv[1:] if not _POSIX_ENV_ASSIGNMENT_RE.fullmatch(arg)), "")
+            if not target or target.startswith("-") or normalize_executable_name(target) in {"env", "printenv"}:
+                return True
+        return _source_payloads_may_access_sensitive_data(
+            _posix_shell_payloads((argv,), shell_name=shell_name, decoded_carriers=True),
+            depth=depth,
+            decoded_carriers=True,
+        )
+    return False
 
 
 def _parsed_args(raw_args: Any) -> dict[str, Any]:

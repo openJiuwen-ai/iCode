@@ -96,6 +96,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_PREJUDGE_UNAVAILABLE = msg(
+    "controls.prejudge_unavailable",
+    fallback="Structured Pre-Judge is disabled. Check the YAML at {path} and the parser installation, then restart iCode.",
+)
+
 _RELOAD_DONE = msg(
     "controls.reload_done",
     fallback="Reloaded settings, profiles, memory, skills, hooks, MCP servers, themes and prompt shortcuts.",
@@ -289,8 +294,9 @@ class RuntimeControls:
             logger.warning("Unknown approval mode: %r", event.mode)
             return
         self._session.approval_mode = mode
+        prejudge_path = None
         if self._current.loaded is not None:
-            self._current.loaded.set_approval_mode(mode)
+            prejudge_path = self._current.loaded.set_approval_mode(mode)
         self._workflows.set_approval_mode(mode)
         updated = ApprovalModeUpdated(mode=mode.value, session_id=self._session.session_id)
         if event.persist == "frontend":
@@ -309,6 +315,16 @@ class RuntimeControls:
                 )
             else:
                 updated.saved_as_default = True
+        if prejudge_path is not None:
+            display = _PREJUDGE_UNAVAILABLE.bind(path=DisplayPath(str(prejudge_path)))
+            prejudge_warning = Warning(
+                code="prejudge_unavailable",
+                message=format_message(display),
+                display_message=display,
+                session_id=self._session.session_id,
+            )
+            updated.prejudge_warning = prejudge_warning
+            await self._bus.publish(prejudge_warning)
         await self._bus.publish(updated)
 
     async def on_profile_switch(self, event: AgentProfileSwitch) -> None:
