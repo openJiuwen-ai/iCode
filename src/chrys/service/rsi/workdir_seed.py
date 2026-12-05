@@ -402,8 +402,11 @@ def _run_git(
     cwd: Path | None,
     check: bool,
     ceiling: Path | None = None,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", *args]
+    if timeout is None:
+        timeout = int(os.environ.get("CHRS_WORKDIR_GIT_TIMEOUT", "120"))
     try:
         result = subprocess.run(  # noqa: S603
             command,
@@ -415,6 +418,7 @@ def _run_git(
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=timeout,
             **windows_hidden_subprocess_kwargs(),
         )
     except FileNotFoundError as exc:
