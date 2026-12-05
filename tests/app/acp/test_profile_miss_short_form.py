@@ -263,11 +263,12 @@ def test_the_omitted_marker_pays_for_itself_by_giving_a_note_back(tmp_path: Path
     assert message.count("(Invalid YAML)") == 2
 
 
-def test_notes_that_never_fit_whole_still_keep_the_first_reason(tmp_path: Path) -> None:
-    """When no whole note fits, the marker cannot be paid for either; the reason still wins.
+def test_notes_that_never_fit_whole_keep_the_first_reason_and_the_count(tmp_path: Path) -> None:
+    """When no whole note fits, the tail of the first reason stands in for the list.
 
-    The list collapses to the first reason's tail — the branch that exists for this —
-    instead of a sentence that names the miss and no file at all.
+    The reason sits at the end of a note, so its tail is what a reader can act on; the
+    other two files are counted rather than dropped, because a list that stops without
+    the count reads as complete.
     """
     scan = _unreadable_scan(tmp_path, _note_sized(500, "n1"), _note_sized(500, "n2"), _note_sized(500, "n3"))
 
@@ -276,7 +277,61 @@ def test_notes_that_never_fit_whole_still_keep_the_first_reason(tmp_path: Path) 
     assert fits_message(compact)
     assert "Could not read these profile files: …" in compact
     assert "Invalid YAML" in compact
-    assert "more)" not in compact
+    assert "(+2 more)" in compact
+
+
+def test_a_note_too_big_to_show_whole_is_not_replaced_by_a_smaller_one(tmp_path: Path) -> None:
+    """The sort puts the parse reason first; a note that does not fit whole must not lose its place.
+
+    Filling the budget with the smaller ``OSError`` note would answer with a file that
+    explains less than the one the reviewer came for, which is the same lost reason the
+    long-selector case had — reached through the note instead of the selector.
+    """
+    scan = _unreadable_scan(
+        tmp_path,
+        ("a" * 440 + ".yaml", "Invalid YAML at line 2, column 1"),
+        ("b.yaml", "OSError: no such file"),
+    )
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
+
+    message = str(invalid_params({"message": compact, "details": "D"}))
+    assert fits_message(compact)
+    assert "Invalid YAML at line 2, column 1" in message
+    assert "more)" in message
+    # The smaller note explains less, so it is the one that has to go.
+    assert "b.yaml" not in message
+
+
+def test_one_note_that_never_fits_gets_no_count(tmp_path: Path) -> None:
+    """With nothing to count there is no marker, and the sentence still names the file."""
+    scan = _unreadable_scan(tmp_path, ("z" * 480 + ".yaml", "Invalid YAML at line 2, column 1"))
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
+
+    message = str(invalid_params({"message": compact, "details": "D"}))
+    assert fits_message(compact)
+    assert "Invalid YAML at line 2, column 1" in message
+    assert "(+" not in message
+    assert not message.endswith("Could not read these profile files: ")
+
+
+def test_a_first_note_that_fits_keeps_the_rest_counted(tmp_path: Path) -> None:
+    """The ordinary path: as many notes as fit, the first one included, and the rest counted."""
+    scan = _unreadable_scan(
+        tmp_path,
+        ("broken.yaml", "Invalid YAML at line 1, column 2"),
+        *((f"{tag}-{'o' * 180}.yaml", "OSError") for tag in ("n1", "n2", "n3", "n4")),
+    )
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
+
+    message = str(invalid_params({"message": compact, "details": "D"}))
+    assert fits_message(compact)
+    assert "Invalid YAML at line 1, column 2" in message
+    assert "broken.yaml" in message
+    assert "n1-" in message
+    assert "more)" in message
 
 
 @pytest.mark.parametrize("note_count", [0, 1, 10, 50])

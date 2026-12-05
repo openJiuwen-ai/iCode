@@ -11,7 +11,7 @@ import os
 import tempfile
 import threading
 import uuid
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
@@ -262,6 +262,33 @@ def _reason_tail(note: str, room: int) -> str:
     return "".join(reversed(_longest_run(reversed(note), room)))
 
 
+def _tail_note(ordered: Sequence[str], budget: int) -> tuple[str, ...]:
+    """The tail of the first note and a count of the rest, or ``()`` when nothing fits.
+
+    The reason sits at the end of a note, so the tail is what a reader can act on.  The
+    count is paid for out of the same budget rather than dropped: a list that stops
+    without it reads as complete, which is the reading this short form exists to avoid.
+    """
+    omitted = len(ordered) - 1
+    marker = f"(+{omitted} more)" if omitted else ""
+    reserved = _wire_len(marker) + (2 if marker else 0)
+    tail = _reason_tail(ordered[0], budget - _wire_len("…") - reserved)
+    if not tail:
+        return ()
+    return ("…" + tail, marker) if marker else ("…" + tail,)
+
+
+def _partial_sentence(ordered: Sequence[str], budget: int, base: str, shown: str, kind: str) -> str:
+    """:func:`_tail_note`'s rendering, for both places a whole note cannot be shown."""
+    unreadable = _tail_note(ordered, budget)
+    return _fitted(
+        profile_miss_sentence(
+            ProfileMissFacts(selector=shown, available=(), unreadable=unreadable), base=base, include_available=False
+        ),
+        kind,
+    )
+
+
 def _fitted(sentence: str, kind: str) -> str:
     """*sentence* when the wire shows it whole, else the shortest form that still names the miss.
 
@@ -302,13 +329,18 @@ def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | 
         return _fitted(bare, kind)
     # A parse reason is the one that explains a file the reader expected to work, so
     # it is kept first when the budget cannot hold every note.
-    ordered = sorted(notes.values, key=lambda note: (0 if "Invalid YAML" in str(note) else 1, str(note)))
+    ordered = sorted((str(note) for note in notes.values), key=lambda text: (0 if "Invalid YAML" in text else 1, text))
     head = f"{base}. Could not read these profile files: "
     budget = _MAX_MESSAGE_CHARS - _wire_len(head) - 1
+    if _wire_len(ordered[0]) > budget:
+        # The note carrying the parse reason does not fit whole. Filling the budget with
+        # the smaller notes would answer with a file that explains less, and the sort put
+        # this one first for exactly that reason, so its tail is what survives — the
+        # reason sits at the end of a note.
+        return _partial_sentence(ordered, budget, base, shown, kind)
     kept: list[str] = []
     used = 0
-    for note in ordered:
-        text = str(note)
+    for text in ordered:
         cost = _wire_len(text) + (2 if kept else 0)
         if used + cost <= budget:
             kept.append(text)
@@ -337,18 +369,8 @@ def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | 
             ),
             kind,
         )
-    # Not even one note fits whole: keep its tail, because the reason sits there.
-    tail = _reason_tail(str(ordered[0]), budget - _wire_len("…"))
-    if not tail:
-        return _fitted(bare, kind)
-    return _fitted(
-        profile_miss_sentence(
-            ProfileMissFacts(selector=shown, available=(), unreadable=("…" + tail,)),
-            base=base,
-            include_available=False,
-        ),
-        kind,
-    )
+    # Only the first note got skipped for being first: the marker took the rest of the room.
+    return _partial_sentence(ordered, budget, base, shown, kind)
 
 
 def _agent_profile_not_found(name: str, registry: AgentProfileRegistry) -> AcpSessionError:
