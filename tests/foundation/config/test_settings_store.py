@@ -580,3 +580,12 @@ def test_bad_edit_keeps_last_document_across_readers_and_refuses_writes(config_d
     assert isinstance(persist_theme("chrys"), ConfigDocumentError)
     assert path.read_bytes() == poison
     assert backup_path_for(path).read_text(encoding="utf-8") == "tools.ask_user.timeout_seconds: 50\n"
+
+
+def test_auto_learning_interval_loads_from_user_settings_and_environment(config_dir: Path) -> None:
+    key = "approval.baseline_learn_every"
+    freeze_process_env()
+    assert load_settings(env={}).settings.approval_baseline_learn_every == 0
+    assert persist({key: 3}).written == {key: 3}
+    assert load_settings().settings.approval_baseline_learn_every == 3
+    assert load_settings(env={"CHRYS_APPROVAL_BASELINE_LEARN_EVERY": "1"}).settings.approval_baseline_learn_every == 1

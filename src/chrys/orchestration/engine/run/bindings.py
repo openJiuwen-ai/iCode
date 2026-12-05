@@ -33,6 +33,7 @@ from chrys.foundation.retry import (
     StreamStall,
 )
 from chrys.foundation.trajectory.envelope import Link, LinkRelation
+from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.foundation.util.time import parse_created_at
 from chrys.kernel import (
     RESPONSE_READY_KWARG,
@@ -107,7 +108,7 @@ if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.models.invocations import ContentStatus
     from chrys.foundation.trajectory.context import TrajectoryContext
-    from chrys.kernel import AgentResponse, ChatResponse, LoopRecorder
+    from chrys.kernel import AgentResponse, ChatResponse, LoopRecorder, Message
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
     from chrys.service.agent_middleware.injection import InjectionMiddleware, QueuedInjection
     from chrys.service.context.compaction import UnifiedContextStrategy
@@ -546,8 +547,15 @@ class TurnBindings:
         if wire_retry_policy is not None:
             client_kwargs["wire_retry_policy"] = wire_retry_policy
         client_kwargs[RESPONSE_READY_KWARG] = self._response_ready
+
+        def take_consumed() -> list[Message]:
+            messages = self._injection.drain_consumed_injection_messages()
+            for message in messages:
+                self.approval.consume_guidance(read_analytics_item_id(message.additional_properties))
+            return messages
+
         client_kwargs["consumed_injection_message_probe"] = ConsumedInjectionMessageProbe(
-            drain_consumed_injection_messages=self._injection.drain_consumed_injection_messages,
+            drain_consumed_injection_messages=take_consumed,
             commit_consumed_injections=self._injection.commit_logical_call,
         )
         # Chain order is pinned (first = outermost): everything sits inside tool_events,

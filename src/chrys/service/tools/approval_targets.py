@@ -11,6 +11,7 @@ approval (or a remembered grant) never covers a different place.
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -31,11 +32,22 @@ class FileWriteTarget:
 
 
 @dataclass(frozen=True)
+class AuthorizedLiteral:
+    command: str
+    relative_path: str
+    data: str
+    append: bool
+    existed: bool
+
+
+@dataclass(frozen=True)
 class ApprovedTargets:
     """What one approval covers; None leaves that kind of target unchecked."""
 
     files: tuple[FileWriteTarget, ...] | None = None
     cwd: str | None = None
+    existed: bool | None = None
+    literal: AuthorizedLiteral | None = None
 
 
 _approved: ContextVar[ApprovedTargets | None] = ContextVar("approved_targets", default=None)
@@ -81,9 +93,58 @@ def approved_write_path(path: str, *, base_cwd: str | None = None) -> str:
     if approved is None or approved.files is None:
         return path
     target = file_write_target(path, base_cwd=base_cwd)
+    if approved.existed is not None and (
+        os.path.isfile(target.path) != approved.existed or not os.path.isdir(os.path.dirname(target.path))
+    ):
+        raise ValueError(CHANGED_AFTER_APPROVAL.format(target="File destination"))
     if target not in approved.files:
         raise ValueError(CHANGED_AFTER_APPROVAL.format(target="File destination"))
     return target.path
+
+
+def approved_create_only() -> bool:
+    approved = _approved.get()
+    return approved is not None and approved.existed is False
+
+
+def authorized_literal() -> AuthorizedLiteral | None:
+    approved = _approved.get()
+    return approved.literal if approved else None
+
+
+def write_authorized_literal(plan: AuthorizedLiteral, command: str, cwd: str) -> None:
+    """Implement the one approved literal redirection on pinned POSIX descriptors.
+
+    Open every directory without following links and verify the opened regular file
+    before truncating. The shell's filter runs before reaching this boundary.
+    """
+    if command != plan.command or os.name != "posix":
+        raise ValueError("Literal write no longer matches the approved call")
+    parts = (cwd.rstrip("/") + "/" + plan.relative_path).split("/")[1:]
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/", flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        mode = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if not plan.existed:
+            mode |= os.O_CREAT | os.O_EXCL
+        if plan.append:
+            mode |= os.O_APPEND
+        # Encode before opening a new file; encoding failure must leave it untouched.
+        data = plan.data.encode("utf-8")
+        fd = os.open(parts[-1], mode, 0o666, dir_fd=directory)
+        with os.fdopen(fd, "wb") as handle:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Literal write target changed after approval")
+            if plan.existed and not plan.append:
+                os.ftruncate(fd, 0)
+            handle.write(data)
+    finally:
+        os.close(directory)
 
 
 def approved_cwd() -> str | None:
