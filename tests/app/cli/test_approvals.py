@@ -434,8 +434,9 @@ def test_cli_does_not_suggest_a_clear_when_the_lock_leaf_is_a_directory(grants, 
         # The repair line names the sidecar, not the store: deleting the store here
         # would be harmless but would leave every clear failing.
         [fix] = [line for line in err.splitlines() if "Fix or remove" in line]
-        assert escaped(str(leftover)) in fix
-        assert f"{escaped(str(shared))} by hand" not in fix
+        # The path is the last token, so the end of the line delimits it: a directory
+        # whose own name reads like prose cannot spill into the sentence before it.
+        assert fix.endswith(escaped(str(leftover)))
 
         # And the command it declined to suggest really would have failed.
         assert approvals.main(["clear", "--all"]) == 1
@@ -472,8 +473,7 @@ def test_cli_names_a_read_only_lock_as_the_blocker(grants, capsys):
         assert approvals.main(["list"]) == 1
         err = capsys.readouterr().err
         [fix] = [line for line in err.splitlines() if "Fix or remove" in line]
-        assert escaped(str(lock)) in fix
-        assert f"{escaped(str(shared))} by hand" not in fix
+        assert fix.endswith(escaped(str(lock)))
 
         # The predicted failure is real: clearing this store reports the lock error.
         assert approvals.main(["clear", "--all"]) == 1
@@ -536,7 +536,7 @@ def test_cli_does_not_suggest_a_clear_that_cannot_be_written(grants, capsys):
         # The obstacle is the parent, so the repair line must send the user there.
         # Deleting the store would change nothing: the parent is what refuses the entry.
         [fix] = [line for line in streams.err.splitlines() if "Fix or remove" in line]
-        assert escaped(str(directory)) in fix
+        assert fix.endswith(escaped(str(directory)))
         assert escaped(str(shared)) not in fix
 
         assert approvals.main(["clear", "--all"]) == 1

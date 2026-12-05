@@ -226,14 +226,15 @@ def main(argv: list[str] | None = None) -> int:
             if blocker is not None:
                 # Naming the command here would suggest a repair that cannot work.
                 # This line is prose, not a command: quoting the path would promise a
-                # pasteability that its escaped display form cannot deliver, and the
-                # outer call already spells the path once.
+                # pasteability its escaped form cannot deliver. The path goes last so
+                # the end of the line delimits it -- a name that itself reads "x by
+                # hand y" would otherwise hide where the name starts and ends.
                 problem, blocked = blocker
                 sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
                 sys.stderr.write(
                     escaped(
-                        f"Fix or remove {blocked} by hand "
-                        "(the path is escaped for display): it cannot be replaced automatically."
+                        "Fix or remove this by hand (the path is escaped for display; "
+                        f"it cannot be replaced automatically): {blocked}"
                     )
                     + "\n"
                 )
@@ -253,9 +254,8 @@ def main(argv: list[str] | None = None) -> int:
                     # the path is then the only repair that is certain to hit this store.
                     sys.stderr.write(
                         escaped(
-                            f"Repair {store.path} by hand "
-                            f"(the path is escaped for display): {refusal}, so "
-                            "`clear --session` would not reach this store."
+                            "Repair this by hand (the path is escaped for display; "
+                            f"{refusal}, so `clear --session` would not reach this store): {store.path}"
                         )
                         + "\n"
                     )
@@ -271,13 +271,13 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 # Naming `clear --all` here would suggest a repair that cannot work.
-                # Prose again, so the path is spelled but never shell-quoted.
+                # Prose again, so the path is spelled, never shell-quoted, and last.
                 problem, blocked = blocker
                 sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
                 sys.stderr.write(
                     escaped(
-                        f"Fix or remove {blocked} by hand "
-                        "(the path is escaped for display): it cannot be replaced automatically."
+                        "Fix or remove this by hand (the path is escaped for display; "
+                        f"it cannot be replaced automatically): {blocked}"
                     )
                     + "\n"
                 )

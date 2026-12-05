@@ -1249,6 +1249,28 @@ def test_replace_blocker_target_names_the_linked_parent(tmp_path) -> None:
     assert files.replace_blocker(link / "store.json") == problem
 
 
+def test_replace_blocker_names_the_link_above_the_store(tmp_path) -> None:
+    """A link two levels up is still the entry the reason names and the hint hands back.
+
+    The existing cases put the link on the store's own parent, where the entry and the
+    parent are the same path and a walk that answered with ``path.parent`` would look
+    identical.  Here they differ, so the pair has to come from one walk.
+    """
+    real = tmp_path / "outside"
+    (real / "deep").mkdir(parents=True)
+    (real / "deep" / "store.json").write_text("{}", encoding="utf-8")
+    link = tmp_path / "link"
+    symlink_or_skip(link, real, target_is_directory=True)
+
+    blocker = files.replace_blocker_target(link / "deep" / "store.json")
+
+    assert blocker is not None
+    problem, blocked = blocker
+    assert str(blocked) in problem, "the reason and the target name different components"
+    assert blocked.samefile(link)
+    assert blocked != (link / "deep" / "store.json").parent
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
 def test_replace_blocker_accepts_a_read_only_file_on_posix(tmp_path) -> None:
     """``rename(2)`` needs a writable parent only, so the leaf mode cannot block it."""

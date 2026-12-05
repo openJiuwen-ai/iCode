@@ -1428,9 +1428,10 @@ def replace_blocker_target(path: Path) -> tuple[str, Path] | None:
         # different chain and hand the hint a path the reason never mentions.
         return str(error), error.entry
     except SecureFileError as error:
-        # Any other refusal from the validator is about the leaf's neighbourhood and
-        # names no entry of its own. The validator is the single owner of the wording,
-        # so a caller that patches it out disables both checks at once.
+        # No refusal from the validator takes this branch today: it has one reason, and
+        # that one names its entry. This is a guard, not a live path -- without it a
+        # second reason added later would escape as a traceback from a function that
+        # promises a reason string.
         return str(error), path.parent
     if _is_windows():
         if not _windows_parent_accepts_new_entry(path):
