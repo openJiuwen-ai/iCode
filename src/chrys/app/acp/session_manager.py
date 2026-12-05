@@ -265,13 +265,14 @@ def _reason_tail(note: str, room: int) -> str:
 def _fitted(sentence: str, kind: str) -> str:
     """*sentence* when the wire shows it whole, else the shortest form that still names the miss.
 
-    The branches that build *sentence* already reserve the room, so this is a guard
-    against a later change (a new field, a new note shape) handing the wire a
-    sentence it would cut: a cut lands mid-word and reads as a different message.
+    The branches that build *sentence* already reserve the room, so with the two
+    ``kind`` literals this is a net rather than a path.  The fallback is cut with the
+    same wire measure anyway: a net that overruns the budget is itself cut, which is
+    the outcome it exists to stop.
     """
     if fits_message(sentence):
         return sentence
-    return f'{kind} not found: "…".'
+    return "".join(_longest_run(f'{kind} not found: "…".', _MAX_MESSAGE_CHARS))
 
 
 def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | None) -> str:
@@ -314,11 +315,20 @@ def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | 
             used += cost
     if kept:
         omitted = len(ordered) - len(kept)
-        if omitted:
-            # Spelled as one more note so the reader knows the list is partial.
+        while omitted and kept:
+            # Spelled as one more note so the reader knows the list is partial.  The room
+            # comes from giving back the last note, never from dropping the marker: a list
+            # that stops without it reads as complete, which is the reading this whole
+            # short form exists to avoid.
             crowded = f"(+{omitted} more)"
             if used + _wire_len(crowded) + 2 <= budget:
                 kept.append(crowded)
+                break
+            # The popped note's own separation was charged only if something preceded it,
+            # so read ``kept`` after the pop: an empty list means it went first, unseparated.
+            used -= _wire_len(kept.pop()) + (2 if kept else 0)
+            omitted += 1
+    if kept:
         return _fitted(
             profile_miss_sentence(
                 ProfileMissFacts(selector=shown, available=(), unreadable=tuple(kept)),

@@ -45,6 +45,12 @@ def _unreadable_scan(tmp_path: Path, *files: tuple[str, str]) -> ProfileDirScan[
     return scan
 
 
+def _note_sized(note_len: int, tag: str) -> tuple[str, str]:
+    """A file whose note ``<name> (Invalid YAML)`` is exactly *note_len* characters long."""
+    suffix = " (Invalid YAML)"
+    return (f"{tag}{'a' * (note_len - len(tag) - len(suffix) - len('.yaml'))}.yaml", "Invalid YAML")
+
+
 def _model_registry(directory: Path) -> ModelProfileRegistry:
     """A registry loaded from *directory* that keeps it as its user directory."""
     registry = ModelProfileRegistry()
@@ -232,6 +238,47 @@ def test_a_note_longer_than_the_budget_keeps_its_reason(tmp_path: Path) -> None:
     assert "Invalid YAML at line 1, column 2)" in compact
 
 
+def test_the_omitted_marker_pays_for_itself_by_giving_a_note_back(tmp_path: Path) -> None:
+    """A list that stops without ``(+N more)`` reads as complete, and that is the misreading to avoid.
+
+    The marker cannot always fit beside the notes that loaded, so the last of them is
+    given back to make room for it.  With one note left there is nothing to give back,
+    and the sentence falls to the first reason's tail instead (the branch below).
+    """
+    scan = _unreadable_scan(
+        tmp_path,
+        _note_sized(200, "n1"),
+        _note_sized(205, "n2"),
+        _note_sized(28, "n3"),
+        _note_sized(28, "n4"),
+        _note_sized(28, "n5"),
+    )
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
+    message = str(invalid_params({"message": compact, "details": "D"}))
+
+    assert fits_message(compact)
+    # Three notes gave back their room: the two that stay plus the marker count all five.
+    assert "(+3 more)" in message
+    assert message.count("(Invalid YAML)") == 2
+
+
+def test_notes_that_never_fit_whole_still_keep_the_first_reason(tmp_path: Path) -> None:
+    """When no whole note fits, the marker cannot be paid for either; the reason still wins.
+
+    The list collapses to the first reason's tail — the branch that exists for this —
+    instead of a sentence that names the miss and no file at all.
+    """
+    scan = _unreadable_scan(tmp_path, _note_sized(500, "n1"), _note_sized(500, "n2"), _note_sized(500, "n3"))
+
+    compact = session_manager_module._compact_profile_miss("Model profile", "ghost", scan)
+
+    assert fits_message(compact)
+    assert "Could not read these profile files: …" in compact
+    assert "Invalid YAML" in compact
+    assert "more)" not in compact
+
+
 @pytest.mark.parametrize("note_count", [0, 1, 10, 50])
 @pytest.mark.parametrize(
     "selector",
@@ -254,7 +301,11 @@ def test_the_compact_form_always_fits_the_wire(tmp_path: Path, selector: str, no
     if note_count:
         # Fitting is not enough: the fallback that keeps a sentence short also drops the
         # reason, so the reason is what tells a shrunken budget from a working one.
-        assert "Invalid YAML" in compact
+        assert "Invalid YAML" in compact, (
+            "fits_message is only 'not cut': the fallback shortens the sentence by "
+            "dropping the reason, so a compact form can fit and still lose the one "
+            "thing it exists to carry. Do not delete this as redundant."
+        )
 
 
 async def test_full_sentence_keeps_available_list_when_it_fits() -> None:
