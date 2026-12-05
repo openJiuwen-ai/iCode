@@ -283,7 +283,7 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
     monkeypatch: pytest.MonkeyPatch,
     agent_engine: Any,
 ) -> None:
-    chrys = shutil.which("chrys", path=str(Path(sys.executable).parent))
+    chrys = shutil.which("icode", path=str(Path(sys.executable).parent))
     assert chrys is not None
     workspace = tmp_path / "workspace"
     workspace.mkdir()

@@ -308,6 +308,15 @@ _STATUS_CLASSES = {"complete": "-success", "error": "-error", "rejected": "-reje
         pytest.param(
             "custom_read",
             KIND_FILESYSTEM_READ,
+            {"path": "outside.txt"},
+            "Tool execution was blocked by sandbox.",
+            {"metadata": {TOOL_ERROR_KIND_METADATA_KEY: "sandbox_denied", TOOL_FAILED_METADATA_KEY: True}},
+            "rejected",
+            id="sandbox-denial-renders-rejected",
+        ),
+        pytest.param(
+            "custom_read",
+            KIND_FILESYSTEM_READ,
             {"path": "missing.txt"},
             "Error: file not found",
             {},

@@ -94,3 +94,38 @@ def open_launch_workspace(selector: str) -> tuple[Workspace, RegistrySnapshot, s
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise MissingWorkspacePrimary(selected.primary_cwd, workspace_name=selected.name) from exc
     return selected, snapshot, os.getcwd()
+
+
+def restored_launch_roots(selector: str) -> list[str]:
+    """Resolve saved settings/grant roots synchronously, before guard activation.
+
+    Use the same selector lookup as runtime restore, including short-ID
+    ambiguity and recovery metadata. Live workspace membership takes priority
+    over stale saved roots. Do not start an event loop or executor before the
+    process guard. Normal command handling reports invalid/unreadable sessions.
+    """
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings import resolve_sessions_dir
+    from chrys.service.state.store import JsonFileStateStore
+
+    # This policy lookup precedes runtime bootstrap. Opt into the same file
+    # layers now, or the shared resolver sees only env/default storage.
+    # Bootstrap reuses this snapshot; no runtime or threads are started here.
+    freeze_process_env()
+    try:
+        directory = resolve_sessions_dir(create=False)
+        if not directory.is_dir():
+            return []
+        store = JsonFileStateStore(directory)
+        meta = store.resolve_startup_session_sync(selector)
+        if meta is None:
+            return []
+        workspace = WorkspaceRegistry().snapshot().session_workspace(meta.session_id)
+        if workspace is not None:
+            primary = resolve_workspace_directory(workspace.primary_cwd) or workspace.primary_cwd
+            return list(dict.fromkeys((primary, *(item.path for item in workspace.working_dirs))))
+        primary = meta.primary_cwd or os.getcwd()
+        return list(dict.fromkeys((primary, *meta.working_dirs)))
+    except OSError, ValueError:
+        # No guessed terminal-cwd policy for a session we could not resolve.
+        return []

@@ -1964,6 +1964,8 @@ class SubAgentTools:
                                 extension_hooks=self._extension_hooks.get(tool_name),
                                 inherited_context=child_inherited_context,
                                 ask_user_registry=sub_session.ask_user_evidence,
+                                # A child shares its parent's read grants but can't ask for new ones.
+                                sandbox_can_request=False,
                             ),
                         )
                         approval_mw.bind_publisher(emitter)

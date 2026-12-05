@@ -193,6 +193,16 @@ def _isolated_textual_dispatch_plans() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_process_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test starts as a fresh process, including its inherited launch policy."""
+    from chrys.foundation import guard
+
+    monkeypatch.setattr(guard, "_current", guard._NoGuard())
+    monkeypatch.setattr(guard, "_launch_decision", None)
+    monkeypatch.setattr(guard, "_process_confined", False)
+
+
+@pytest.fixture(autouse=True)
 def _settled_pilot_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Pilot wait also drains what its handlers posted, and a timeout names the widgets holding it.
 
