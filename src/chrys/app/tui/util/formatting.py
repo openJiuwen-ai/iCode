@@ -190,8 +190,15 @@ def elide_end(text: str, max_width: int) -> str:
     The head survives: for names that differ by their start, a short column
     keeps the distinguishing prefix readable.  Widths are measured in cells
     so CJK names don't overflow the cap.
+
+    The early exit asks the larger of the two measures, never Rich's
+    :func:`rich.cells.cell_len` alone: that one skips the code point after
+    every ZWJ, so a string joined by joiners reads short (``"a\\u200d中" * 10``
+    is 10 cells to it and 30 to a terminal) and would be returned whole at a
+    12-cell budget.  Charging the larger can only under-spend the budget, so it
+    is the safe measure to return early on.
     """
-    if cell_len(text) <= max_width:
+    if max(cell_len(text), _cell_width(text)) <= max_width:
         return text
     if max_width <= 0:
         # Not even the ellipsis fits.
@@ -544,6 +551,14 @@ def elide_middle(text: str, max_width: int) -> str:
     wider; a side that overflows its own share is shrunk on that side alone, so
     an overrun in the head never eats the tail.
 
+    The early exit below takes every measure of a string at once: the whole
+    text is returned untouched only when :func:`_cell_width`, :func:`rich.cells.cell_len`
+    and :class:`rich.text.Text` all call it no wider than the budget.  Rich's
+    ``cell_len`` skips the code point after every ZWJ, so on its own it returns
+    a joiner-joined string whole at a budget it renders well over; the other two
+    catch the shapes where it reads short, and taking the largest of them can
+    only under-spend, never over-spend.
+
     Printable ASCII spends exactly one cell per character, so it is sliced
     directly instead of being measured and clustered first; that is the shape of
     most directory paths and hook ids, which this is called on every frame.  A
@@ -563,7 +578,7 @@ def elide_middle(text: str, max_width: int) -> str:
         tail_budget = budget // 2
         head_budget = budget - tail_budget
         return f"{text[:head_budget]}…{text[len(text) - tail_budget :]}"
-    if _cell_width(text) <= max_width and Text(text).cell_len <= max_width:
+    if _cell_width(text) <= max_width and max(cell_len(text), Text(text).cell_len) <= max_width:
         return text
     budget = max_width - 1  # the ellipsis cell
     tail_budget = budget // 2

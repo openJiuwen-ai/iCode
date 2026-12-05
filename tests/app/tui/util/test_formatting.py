@@ -202,6 +202,12 @@ CELL_BUDGET_CORPUS = [
     "\U0001f1e8\U0001f1f3\ufe0f" * 13,
     # Flags between plain letters, so the run does not start the string.
     "a\U0001f1e8\U0001f1f3b" * 8,
+    # A ZWJ between a letter and a wide glyph: ``cell_len`` measures the whole
+    # string at 10 cells where it renders at 30, so a guard taken from that
+    # measure alone returns 30 cells for a 12-cell budget.
+    "a\u200d中" * 10,
+    # The same shape between two flags: 18 cells by ``cell_len``, 24 by the terminal.
+    "\U0001f1e8\U0001f1f3\u200d\U0001f1e8\U0001f1f3" * 6,
 ]
 """Text where Rich's own cluster width is smaller than what the terminal spends."""
 

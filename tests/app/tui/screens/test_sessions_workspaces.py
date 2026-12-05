@@ -660,8 +660,12 @@ async def test_a_directory_fragment_still_finds_its_session_after_narrowing(regi
         # one cell where the terminal spends three, so a budget measured Rich's way
         # returns a 26-cell text against the 24-cell cap.
         "/work/" + "a" + "\u200d" * 3 + "中" + "x" * 40,
+        # The same under-count on a name Rich already measures as fitting: 10 letters,
+        # joiners and wide glyphs are 20 cells to Rich and 40 to the terminal, so only
+        # the fit check can catch it -- the truncation path never runs.
+        "/work/" + "a\u200d中" * 10,
     ],
-    ids=["vs16-flags", "zwj-chain", "zwj-chain-in-head"],
+    ids=["vs16-flags", "zwj-chain", "zwj-chain-in-head", "zwj-head-fits-rich"],
 )
 async def test_the_stored_directory_text_fits_its_cells_with_whole_flags(registry, cwd):
     """The 24-cell text the search reads spends at most its budget and holds no half flag.
