@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
+from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.foundation.util.chrys_headers import RequestRole
 from chrys.kernel import EXCLUDED_KEY, TOOL_CALL_CONTENT_TYPES, TOOL_RESULT_CONTENT_TYPES, Message
 from chrys.kernel.client import sanitize_side_call_options
@@ -108,8 +109,15 @@ def _result_names(messages: Sequence[Message]) -> dict[tuple[int, int], str]:
 
 def conversation_snapshot(messages: Sequence[Message]) -> str:
     """Copy settled text and tool results to an inert transcript before yielding to the main task."""
+    return conversation_snapshot_with_anchor(messages)[0]
+
+
+def conversation_snapshot_with_anchor(messages: Sequence[Message]) -> tuple[str, str | None]:
+    """Render the snapshot and locate its last rendered message carrying an analytics ID."""
     parts: list[str] = []
+    last_item_id: str | None = None
     seen: set[int] = set()
+    seen_item_ids: set[str] = set()
     names = _result_names(messages)
     for message_index, message in enumerate(messages):
         if (
@@ -133,7 +141,11 @@ def conversation_snapshot(messages: Sequence[Message]) -> str:
                 contents.append(f"[Tool call: {name}({_recall_call_arguments(content)})]")
         if contents:
             parts.append(f"[{message.role}]\n" + "\n".join(contents))
-    return "\n\n".join(parts)
+            item_id = read_analytics_item_id(message.additional_properties)
+            if item_id is not None and item_id not in seen_item_ids:
+                seen_item_ids.add(item_id)
+                last_item_id = item_id
+    return "\n\n".join(parts), last_item_id
 
 
 def _bounded_context(text: str, budget: int) -> str:

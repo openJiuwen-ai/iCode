@@ -23,7 +23,8 @@ from chrys.foundation.events.types import (
     SideQuestionsReset,
 )
 from chrys.foundation.models.invocations import InvocationOrigin
-from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.models.side_questions import SideQuestionEntry, SideQuestionPosition
+from chrys.foundation.models.turns import completed_turn_count, has_unclosed_turn
 from chrys.foundation.models.workspace import session_workdirs
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
@@ -36,7 +37,7 @@ from chrys.service.hooks.manager import check_operation
 from chrys.service.hooks.operation import HookOperation
 from chrys.service.llm.side_question import (
     answer_side_question,
-    conversation_snapshot,
+    conversation_snapshot_with_anchor,
     side_question_call_preview,
 )
 from chrys.service.session.side_questions import (
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
 
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.trajectory.context import TrajectoryContext
+    from chrys.orchestration.engine.build.loaded import LoadedAgent
     from chrys.orchestration.engine.execution import ExecutionLease
     from chrys.orchestration.engine.state.active_session import ActiveSession
     from chrys.orchestration.engine.state.current_agent import CurrentAgent
@@ -65,6 +67,14 @@ logger = logging.getLogger(__name__)
 _CLEANUP_TIMEOUT_SECONDS = 0.25
 
 
+@dataclass(frozen=True, slots=True)
+class SideQuestionCapture:
+    """One immutable snapshot of the conversation reference and its run-start position."""
+
+    context: str
+    position: SideQuestionPosition
+
+
 @dataclass
 class _Question:
     emitter: BoundEmitter
@@ -72,6 +82,8 @@ class _Question:
     seed: SideQuestionSessionSeed
     operation: HookOperation
     writes_cancelled: threading.Event
+    position: SideQuestionPosition | None = None
+    """Captured at run-start time (same instant as the context snapshot) so queued follow-ups stay consistent."""
     task: asyncio.Task[None] | None = None
     cancelled: bool = False
     question: str = ""
@@ -137,6 +149,34 @@ class SideQuestions:
         await self._bus.subscribe(SideQuestionCancelled, self.cancel)
         await self._bus.subscribe(SideQuestionHistoryRequested, self.read_history)
         await self._bus.subscribe(RollbackResult, self.reset)
+
+    def _capture_context(self, loaded: LoadedAgent) -> SideQuestionCapture:
+        """Freeze the reference transcript and turn position in one synchronous pass."""
+        messages = list(self._history.messages)
+        has_active_pass = loaded.bindings.backend.active_handle is not None
+        # The history provider commits a run at its end. The recorder already holds the current
+        # input and landed exchanges in chronological order, never the response still on the wire.
+        if has_active_pass:
+            messages.extend(loaded.loop_recorder.live_messages())
+        # ``has_started_wire_call`` stays true once the active pass has entered its first wire
+        # call (covering Responses store=True incremental calls and whole-run retry backoff).
+        is_mid_turn = has_unclosed_turn(messages) or (has_active_pass and loaded.loop_recorder.has_started_wire_call)
+        state = self._history.state
+        compressed_msgs = state.get("compressed_msgs")
+        completed = completed_turn_count(
+            state.get("turn_counter"),
+            (message.additional_properties for message in self._history.messages),
+            (block.turn_range for block in (compressed_msgs if isinstance(compressed_msgs, list) else ())),
+        )
+        context, last_item_id = conversation_snapshot_with_anchor(messages)
+        return SideQuestionCapture(
+            context=context,
+            position=SideQuestionPosition(
+                turn_number=completed + (1 if is_mid_turn else 0),
+                is_mid_turn=is_mid_turn,
+                last_item_id=last_item_id,
+            ),
+        )
 
     async def request(self, event: SideQuestionRequested) -> None:
         session_id = self._session.session_id
@@ -204,7 +244,7 @@ class SideQuestions:
                 # The main bar never queues: a new thread waits for the user to resubmit.
                 return
             # A follow-up queues in the single pending slot. Zero snapshot work happens
-            # here (design D2): the dequeue captures at its own run-start moment.
+            # here (design D2): the dequeue captures context and position at its own run-start moment.
             self._pending = active
             event.accepted = True
             event.queued = True
@@ -213,31 +253,26 @@ class SideQuestions:
         event.accepted = True
 
     def _start(self, active: _Question, profile: ModelProfile) -> None:
-        """Admit a round to run now; the snapshot capture is this round's run-start moment."""
-        context = self._capture_context()
+        """Admit a round to run now; the snapshot and position capture share this run-start moment."""
+        capture = self._capture_context(self._current.require_loaded())
+        active.position = capture.position
         profile = copy.deepcopy(profile)
         self._remember_thread_roots((active.thread_id,))
         self._active = active
         task = asyncio.create_task(
-            self._run(active, profile, active.question, context, self._session.session_dir, self._recorder.context()),
+            self._run(
+                active,
+                profile,
+                active.question,
+                capture.context,
+                self._session.session_dir,
+                self._recorder.context(),
+            ),
             name=f"chrys.side-question.{active.emitter.origin.invocation_id}",
         )
         active.task = task
         self._run_tasks.add(task)
         task.add_done_callback(self._run_tasks.discard)
-
-    def _capture_context(self) -> str:
-        """Copy the main conversation synchronously: no await separates this from admission."""
-        messages = list(self._history.messages)
-        loaded = self._current.require_loaded()
-        if loaded.bindings.backend.active_handle is not None:
-            # The history provider commits a run at its end. The recorder already holds the current
-            # input and landed exchanges, but never the response still arriving on the wire.
-            recorder = loaded.loop_recorder
-            messages.extend(recorder.snapshot().captured or ())
-            messages.extend(recorder.loop_messages or ())
-            messages.extend(recorder.landed_response or ())
-        return conversation_snapshot(messages)
 
     def _remember_thread_roots(self, thread_ids: Iterable[str]) -> None:
         """Record thread roots admitted or shown for this session; a session switch clears them."""
@@ -402,7 +437,9 @@ class SideQuestions:
                     thread_history=thread_history,
                 )
             if self._is_current(active):
-                entry = SideQuestionEntry(active.created_at, question, answer, active.thread_id)
+                entry = SideQuestionEntry(
+                    active.created_at, question, answer, active.thread_id, position=active.position
+                )
                 session_id = active.emitter.origin.session_id
                 if self._memory_session != session_id:
                     self._memory_session, self._memory_entries = session_id, ()

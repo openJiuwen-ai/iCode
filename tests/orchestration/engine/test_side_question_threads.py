@@ -20,7 +20,10 @@ from chrys.foundation.events.types import (
     SideQuestionCancelled,
     SideQuestionRequested,
 )
-from chrys.kernel import Message
+from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.side_questions import SideQuestionPosition
+from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
+from chrys.kernel import LoopRecorder, Message
 from chrys.orchestration.engine import side_questions
 from chrys.service.hooks.schema import HookDecision
 from tests.support.waiting import wait_for
@@ -49,6 +52,11 @@ class _Harness:
         self.block_questions: set[str] = set()
         """Questions whose round a hook refuses: the check blocks them when they run."""
         self.history_messages: list[Any] = [Message("user", ["main before"])]
+        self.history_state: dict[str, Any] = {
+            "messages": self.history_messages,
+            "compressed_msgs": [],
+            "turn_counter": 0,
+        }
         session = SimpleNamespace(
             session_id="s1",
             shutting_down=False,
@@ -68,7 +76,7 @@ class _Harness:
             max_output_tokens=4_096,
         )
         loaded = SimpleNamespace(
-            bindings=SimpleNamespace(backend=SimpleNamespace(active_handle=None)), loop_recorder=None
+            bindings=SimpleNamespace(backend=SimpleNamespace(active_handle=None)), loop_recorder=LoopRecorder()
         )
         current = SimpleNamespace(manifest=SimpleNamespace(active_profile=profile), loaded=loaded)
         current.require_loaded = lambda: loaded
@@ -77,7 +85,7 @@ class _Harness:
             session=session,
             current=current,
             permits=SimpleNamespace(agent_loading=False),
-            history=SimpleNamespace(messages=self.history_messages),
+            history=SimpleNamespace(messages=self.history_messages, state=self.history_state),
             recorder=SimpleNamespace(context=lambda: None),
             state_store=None,
             lease=SimpleNamespace(session_operations=False, workflow=None),
@@ -184,9 +192,17 @@ async def test_running_round_queues_a_follow_up_without_capturing(monkeypatch: p
     assert len(harness.captured) == 1  # zero model calls beyond the running round
     assert harness.side.blocks_takeover is True  # a queued round blocks session takeover
 
-    # Dequeue: the pending round runs only after the running one settles, captures at its own
-    # run start (the history moved on), and sees the just-finished turn.
-    harness.history_messages.append(Message("user", ["main after"]))
+    # Dequeue: the pending round runs only after the running one settles, captures context and
+    # position at its own run start (the history moved on), and sees the just-finished turn.
+    assert harness.side._pending.position is None
+    harness.history_messages.extend(
+        [
+            Message("assistant", ["first done"], additional_properties={ANALYTICS_ITEM_ID_KEY: "a" * 32}),
+            Message("assistant", [], additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.TURN, "_turn": 1}),
+            Message("user", ["main after"], additional_properties={ANALYTICS_ITEM_ID_KEY: "b" * 32}),
+        ]
+    )
+    harness.history_state["turn_counter"] = 1
     harness.release.set()
     await harness.settle()
     (first, second) = harness.captured
@@ -199,6 +215,8 @@ async def test_running_round_queues_a_follow_up_without_capturing(monkeypatch: p
         ("What language?", "q1"),
         ("Why that one?", "q1"),
     ]
+    assert entries[0].position == SideQuestionPosition(1, True, last_item_id=None)
+    assert entries[1].position == SideQuestionPosition(2, True, last_item_id="b" * 32)
     # The queued round's created_at is its submit moment, not its dequeue moment.
     assert entries[1].created_at == receipt.timestamp.isoformat()
 
