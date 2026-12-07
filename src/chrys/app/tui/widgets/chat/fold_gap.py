@@ -59,8 +59,7 @@ class FoldGap(GuideHoverMixin):
     def set_gap_hover(self, color: Color | None) -> None:
         """Repaint only the short guide's row."""
         self._gap_above_hover_color = color
-        gutter = self.styles.gutter
-        self.refresh(Region(gutter.left, gutter.top, self.content_size.width, FOLD_GAP_ROWS), layout=False)
+        self.refresh(Region(0, 0, self.content_size.width, FOLD_GAP_ROWS), layout=False)
 
     def takes_fold_gap(self) -> bool:
         """Whether a gap parts it from a folded row above it."""

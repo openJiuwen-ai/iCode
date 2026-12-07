@@ -843,12 +843,14 @@ async def test_terminal_content_lands_on_the_newest_rounds_end(tmp_path: Path) -
         )
         await panel.show_thread("shown", entries, "t-1")
         await wait_for(
-            lambda: screen_is_settled(app, app.screen) and page.max_scroll_y > 0,
+            lambda: (
+                screen_is_settled(app, app.screen)
+                and page.max_scroll_y > 0
+                and _lands_on_its_bottom(page, panel.query(BtwAnswer)[-1])
+            ),
             pilot=pilot,
-            description="the tall thread is laid out",
+            description="the reopened thread lands on its newest round's end",
         )
-        # Reopened on its latest round, the page lands on that round's end.
-        assert _lands_on_its_bottom(page, panel.query(BtwAnswer)[-1])
 
         # The reader scrolled back up; a follow-up round's answer still lands on its end.
         page.scroll_to(y=0, animate=False)

@@ -509,7 +509,10 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         # and after-turn hooks even after the UI has rendered its terminal.
         if isinstance(self._engine, AgentEngine) and self._engine.is_turn_lifecycle_active:
             return GcFreezeBlockReason.BACKEND_TURN_LIFECYCLE
-        if self._main_screen is None or self.screen is not self._main_screen:
+        # A watchdog tick can land after Textual removes the last screen,
+        # before on_unmount closes the coordinator. The screen property raises there.
+        screens = self.screen_stack
+        if self._main_screen is None or not screens or screens[-1] is not self._main_screen:
             return GcFreezeBlockReason.TOP_SCREEN
         return self._main_screen.gc_freeze_block_reason()
 

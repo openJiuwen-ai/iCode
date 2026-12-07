@@ -27,9 +27,34 @@ from chrys.service.state.store import JsonFileStateStore
 from tests.support.paths import SRC_ROOT
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import EmptyAgentRegistry, ShutdownOnlyEngine, make_chrys_app
-from tests.support.waiting import wait_for, wait_until, wait_until_quiet
+from tests.support.waiting import MAIN_SCREEN_BUILD_TIMEOUT, wait_for, wait_until, wait_until_quiet
 
 _CHRYS_CSS = SRC_ROOT / "chrys" / "app" / "tui" / "chrys.tcss"
+
+
+async def test_gc_freeze_top_screen_gate_tolerates_empty_stack_during_teardown(
+    tmp_path: Path,
+) -> None:
+    from chrys.app.tui.support.gc_freeze import GcFreezeBlockReason
+
+    app = make_chrys_app(tmp_path, gc_freeze_enabled=False)
+    async with app.run_test() as pilot:
+        await wait_for(
+            lambda: app._main_screen is not None and app._main_screen.is_mounted,
+            pilot=pilot,
+            timeout=MAIN_SCREEN_BUILD_TIMEOUT,
+            description="main screen mounted before teardown gate probe",
+        )
+        # Textual removes the last screen before ChrysApp.on_unmount closes GC.
+        # Expose that boundary synchronously, without dismantling the live test App.
+        screens = app.screen_stack
+        stack = app._screen_stack
+        stack.clear()
+        try:
+            assert not app.screen_stack
+            assert app.freeze_block_reason() is GcFreezeBlockReason.TOP_SCREEN
+        finally:
+            stack.extend(screens)
 
 
 async def test_gc_freeze_opt_out_is_inert(
