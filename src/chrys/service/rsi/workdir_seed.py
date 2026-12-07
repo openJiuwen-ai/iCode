@@ -427,7 +427,7 @@ def _run_git(
     cwd: Path | None,
     check: bool,
     ceiling: Path | None = None,
-    timeout: int | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", *args]
     if timeout is None:
