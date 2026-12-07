@@ -60,6 +60,10 @@ Sessions used through an ACP client also appear in the TUI's "Chat Sessions" win
 
 Shell commands that the agent moved to the background keep running across turns, and stop when the client closes the session or iCode exits. See [Commands that keep running in the background](../configuration/tools.md#commands-that-keep-running-in-the-background).
 
+## Branch to a new chat
+
+While a chat is idle, an ACP client can create an independent conversation from its history. A client that supports fork cursors can also branch through a completed reply when iCode offers that position. The new conversation has its own ID and continues in the same working directory.
+
 ## Interact through the client
 
 iCode sends agent replies and tool call status to the client. A reply reaches the client as the model writes it. When the model service returns the model's reasoning as readable text, iCode sends it as the agent's thoughts, also when it replays a restored session; reasoning of sub-agents is not sent. If a reply fails partway, the client keeps the part it already showed, and the error follows. When you retry, iCode first tells the client to remove the part of the reply that was cut off, and tool calls stay. A retry with a message goes on from that message; one without writes the reply again. When the client cancels a task, iCode interrupts the current task.
