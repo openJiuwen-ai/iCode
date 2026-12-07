@@ -284,6 +284,38 @@ async def test_model_config_validate_rejects_known_typed_chat_options() -> None:
     assert not any("top_k" in error for error in ignored_provider_option_errors)
 
 
+@pytest.mark.parametrize("text", ["nan", "inf", "-inf", "0", "-1"])
+async def test_model_config_rejects_non_finite_or_non_positive_timeouts(text: str) -> None:
+    """``nan``/``inf`` compare false against the old ``<= 0`` test and slipped through."""
+
+    registry, profile = single_profile_registry()
+
+    async with open_model_config(registry, global_default_profile_id=profile.id) as (screen, _pilot):
+        read_timeout = screen.query_one("#mc-read-timeout", Input)
+        read_timeout.value = text
+        refused = screen._validate()
+
+        read_timeout.value = "45"
+        accepted = screen._validate()
+
+    assert "HTTP Read Timeout must be a finite positive number." in refused
+    assert not any("HTTP Read Timeout" in error for error in accepted)
+
+
+async def test_model_config_save_rejects_a_non_finite_timeout(tmp_path: Path) -> None:
+    registry, profile = single_profile_registry()
+
+    async with open_model_config(registry, global_default_profile_id=profile.id) as (screen, pilot):
+        screen.query_one("#mc-read-timeout", Input).value = "nan"
+        captured = _capture_notifications(screen)
+        screen.query_one("#mc-save", Button).press()
+        await pilot.pause()
+
+    assert ("error", "HTTP Read Timeout must be a finite positive number.") in captured
+    assert not (tmp_path / "models" / "model-a.yaml").exists()
+    assert registry.get("model-a") is profile
+
+
 async def test_model_config_save_rejects_output_not_less_than_context(tmp_path: Path) -> None:
     registry, profile = single_profile_registry()
 
