@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -34,6 +35,8 @@ class WaitOutcome:
     TIMED_OUT = "timed_out"
     CANCELLED = "cancelled"
     FAILED = "failed"
+    ABANDONED = "abandoned"
+    """The recorder closed while the wait was still open; its start is settled instead of left open."""
 
 
 class WaitTrace:
@@ -43,9 +46,10 @@ class WaitTrace:
         "_category",
         "_context",
         "_finished",
+        "_lock",
         "_operation_id",
         "_server_name",
-        "_started",
+        "_start_committed",
         "_started_ns",
         "_target_operation_id",
     )
@@ -64,8 +68,9 @@ class WaitTrace:
         self._server_name = server_name
         self._operation_id = new_analytics_id()
         self._started_ns = time.monotonic_ns()
-        self._started = False
+        self._start_committed = False
         self._finished = False
+        self._lock = threading.Lock()
 
     @classmethod
     def open(
@@ -109,7 +114,22 @@ class WaitTrace:
         payload = self._payload()
 
         def _commit(_sequence: int) -> Mapping[str, Any]:
-            self._started = True
+            # Runs on the thread taking the sequence — the lazy-activation
+            # thread when this is the recorder's first event — while the caller
+            # may already be cancelled and claiming the finish. Whichever gets
+            # the lock first decides: a finished wait refuses its start, and a
+            # committed start registers the settlement close must run.
+            with self._lock:
+                if self._finished:
+                    raise RuntimeError("Wait observation ended before wait start")
+                self._start_committed = True
+                try:
+                    self._context.finalizers.add(self._abandon)
+                except RuntimeError:
+                    # Close won the race with a lazy-activation submission.
+                    # Refuse a start that would come after settlement.
+                    self._start_committed = False
+                    raise
             return payload
 
         try:
@@ -141,12 +161,22 @@ class WaitTrace:
             measurements={"/payload/duration_ms": measurement(MeasurementSource.MONOTONIC_CLOCK, method_version=1)},
         )
 
+    def _abandon(self) -> None:
+        self.finished_soon(outcome=WaitOutcome.ABANDONED)
+
+    def _claim_finish(self) -> bool:
+        # The lazy-activation thread can still be committing the start while
+        # the event-loop task is cancelled or the recorder is closing.
+        with self._lock:
+            if self._finished:
+                return False
+            self._finished = True
+            self._context.finalizers.discard(self._abandon)
+            return self._start_committed
+
     async def finished(self, *, outcome: str = WaitOutcome.COMPLETED, **codes: str) -> None:
         """Close the wait; *codes* are extra closed-code fields its category defines (never free text)."""
-        if self._finished:
-            return
-        self._finished = True
-        if not self._started:
+        if not self._claim_finish():
             return
         try:
             await self._context.sink.emit(self._finished_draft(outcome=outcome, codes=codes))
@@ -155,10 +185,10 @@ class WaitTrace:
 
     def finished_soon(self, *, outcome: str, **codes: str) -> None:
         """Close without awaiting the ack (cancellation paths)."""
-        if self._finished:
-            return
-        self._finished = True
-        if not self._started:
+        if not self._claim_finish():
+            # A wait whose start never took a sequence is dropped; the delayed
+            # submission then refuses the start instead of leaving a wait with
+            # no observer left to finish it.
             return
         try:
             self._context.sink.emit_soon(self._finished_draft(outcome=outcome, codes=codes))
