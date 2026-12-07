@@ -528,6 +528,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         elif (
                             not isinstance(shell_tool := context.function.bound_instance, ShellTools)
                             or shell_tool.shell.name != tool_name
+                            or not shell_tool.uses_host_shell
                             or not supports_isolated_launch(shell_tool.shell)
                         ):
                             reason = "unsupported_shell_configuration"

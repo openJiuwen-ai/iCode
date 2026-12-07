@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, create_autospec
 import pytest
 from pydantic import BaseModel
 
+from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, ApprovalReviewed, InvocationToolCallResult
 from chrys.foundation.models.approval_evidence import InheritedApprovalContext, current_approval_evidence
@@ -42,16 +43,17 @@ from tests.support.prejudge import bound_bash_tool, require_grammars, set_fixtur
 
 
 @pytest.mark.parametrize(
-    ("mode", "suggestion", "expected_executions", "expected_requests"),
+    ("mode", "suggestion", "sandbox", "expected_executions", "expected_requests"),
     [
-        ("enforce", Route.ALLOW, 1, 0),
-        ("enforce", Route.DEFER, 1, 1),
-        ("shadow", Route.ALLOW, 1, 1),
-        ("shadow", Route.DEFER, 1, 1),
+        ("enforce", Route.ALLOW, False, 1, 0),
+        ("enforce", Route.ALLOW, True, 1, 1),
+        ("enforce", Route.DEFER, False, 1, 1),
+        ("shadow", Route.ALLOW, False, 1, 1),
+        ("shadow", Route.DEFER, False, 1, 1),
     ],
 )
 async def test_shell_allow_and_defer_follow_existing_approval(
-    tmp_path, monkeypatch, mode, suggestion, expected_executions, expected_requests
+    tmp_path, monkeypatch, mode, suggestion, sandbox, expected_executions, expected_requests
 ):
     monkeypatch.setattr(approval_module, "load_policy", lambda _: Policy(mode, "pilot", ()))
     monkeypatch.setattr(
@@ -61,6 +63,8 @@ async def test_shell_allow_and_defer_follow_existing_approval(
     )
     await set_fixture_search_path(monkeypatch, tmp_path)
     tool = bound_bash_tool()
+    if sandbox:
+        monkeypatch.setattr(tool.bound_instance, "_settings", Settings(sandbox_enabled=True))
     bus = EventBus()
     requests = []
 
@@ -79,6 +83,8 @@ async def test_shell_allow_and_defer_follow_existing_approval(
 
     async def execute():
         nonlocal executed
+        if sandbox:
+            assert isolated_shell_call.get() is None
         executed += 1
 
     try:
@@ -91,7 +97,7 @@ async def test_shell_allow_and_defer_follow_existing_approval(
 
 
 @pytest.mark.parametrize(
-    "outcome", ["launched", "gate_expired", "args_changed", "launch_expired", "cancelled", "failed"]
+    "outcome", ["launched", "gate_expired", "args_changed", "launch_expired", "sandbox_changed", "cancelled", "failed"]
 )
 async def test_structured_allow_respects_commit_and_launch_lifetime(tmp_path, monkeypatch, outcome):
     require_grammars("tree_sitter", "tree_sitter_bash")
@@ -128,6 +134,11 @@ async def test_structured_allow_respects_commit_and_launch_lifetime(tmp_path, mo
     async def issue_launch() -> None:
         nonlocal launch_calls
         approved = isolated_shell_call.get()
+        if outcome == "sandbox_changed":
+            monkeypatch.setattr(shell, "_settings", Settings(sandbox_enabled=True))
+            result = await shell.execute(command, "fixture")
+            assert "Shell execution path changed after structured approval." in result
+            return
         assert approved is not None and approved.claim(shell.shell, command)
         if outcome == "launch_expired":
             latch.invalidate("before shell launch")

@@ -1,7 +1,7 @@
 # Simplified Chinese translations for Chrys.
 msgid ""
 msgstr ""
-"Project-Id-Version: Chrys 0.38.0\n"
+"Project-Id-Version: Chrys 0.39.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-01-01 00:00+0000\n"
 "PO-Revision-Date: 2026-01-01 00:00+0000\n"
@@ -1314,6 +1314,20 @@ msgstr "未找到模型配置：{model}"
 msgid "run.model_profile_not_found_with_available"
 msgstr "未找到模型配置：{model}。可用模型配置：{available}"
 
+#. English: Model profile not found: {model}. Available model profiles:
+#. {available}. Could not read these profile files: {files}
+#. chrys-meta={"fingerprint":"80c9f87eb462b5b65ad5f063aaeca979fb8586e49dffb11a50ebceeec5d0c042","multiline":false,"placeholders":["available","files","model"]}
+#: src/chrys/app/cli/run.py
+msgid "run.model_profile_not_found_with_available_and_unreadable"
+msgstr "未找到模型配置：{model}。可用模型配置：{available}。以下配置文件无法读取：{files}"
+
+#. English: Model profile not found: {model}. Could not read these profile
+#. files: {files}
+#. chrys-meta={"fingerprint":"264a7540b8c50bdf5637a5652622199067865b264f47adc003d6ad0686703f5a","multiline":false,"placeholders":["files","model"]}
+#: src/chrys/app/cli/run.py
+msgid "run.model_profile_unreadable"
+msgstr "未找到模型配置：{model}。以下配置文件无法读取：{files}"
+
 #. English: Pass -C <dir> to continue it in another directory.
 #. chrys-meta={"fingerprint":"cf403302bf53005778ba686af15e573154017a629880c6d102e3de389c674a5b","multiline":false,"placeholders":[]}
 #: src/chrys/app/cli/run.py
@@ -1357,6 +1371,20 @@ msgstr "未找到智能体配置：{name}"
 #: src/chrys/orchestration/session_host.py
 msgid "session_host.agent_profile_not_found_with_available"
 msgstr "未找到智能体配置：{name}。可用智能体配置：{available}"
+
+#. English: Agent profile not found: {name}. Available profiles: {available}.
+#. Could not read these profile files: {files}
+#. chrys-meta={"fingerprint":"095c4e27890634e9f890ddfdf0f6b65b16d8aeca27bba664d5729d2ea4dffbca","multiline":false,"placeholders":["available","files","name"]}
+#: src/chrys/orchestration/session_host.py
+msgid "session_host.agent_profile_not_found_with_available_and_unreadable"
+msgstr "未找到智能体配置：{name}。可用智能体配置：{available}。以下配置文件无法读取：{files}"
+
+#. English: Agent profile not found: {name}. Could not read these profile
+#. files: {files}
+#. chrys-meta={"fingerprint":"984647473f2d11d3cd636181b209bfb226ca13558c9694dcd149ec6a3ef5aed1","multiline":false,"placeholders":["files","name"]}
+#: src/chrys/orchestration/session_host.py
+msgid "session_host.agent_profile_unreadable"
+msgstr "未找到智能体配置：{name}。以下配置文件无法读取：{files}"
 
 #. English: Agent requested user input in headless mode: {detail}
 #. chrys-meta={"fingerprint":"dc6ab80f7040708ecb8cdea4985cc926f3695b4b65fa3ef01ce0ceaf962ecd60","multiline":true,"placeholders":["detail"]}
@@ -1753,6 +1781,30 @@ msgstr "已忽略 {source}={raw}：工作目录设置只能收紧此键。"
 #: src/chrys/foundation/config/settings.py
 msgid "settings.rollback.snapshots_keep.label"
 msgstr "保留的回滚快照数"
+
+#. English: Run shell in a sandbox
+#. chrys-meta={"fingerprint":"657cf33cf0779cc7ba4bdd5ac818e4bdcb3c9eb68e84f1656073ef2f4b2b6daa","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.enabled.label"
+msgstr "在沙箱中运行 Shell"
+
+#. English: Sandbox token
+#. chrys-meta={"fingerprint":"fb01cf744e7cbf30227f8366288b899adfcb9468b30eb2e6259a75818ba90ff3","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.token.label"
+msgstr "沙箱令牌"
+
+#. English: Sandbox URL
+#. chrys-meta={"fingerprint":"82d115c91c602ac97d2fa33891aa432bcd5d66d09497312a25a92c6aaadb9e1d","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.url.label"
+msgstr "沙箱地址"
+
+#. English: Sandbox network
+#. chrys-meta={"fingerprint":"1e8683a7a0b48c600e821be0b086e79289fc50cbaabb94d13e2ce9e24c6b112e","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.network.label"
+msgstr "沙箱网络"
 
 #. English: Auto-generate session titles
 #. chrys-meta={"fingerprint":"cd2486f2b154cb5b2fd8d6f71b221150a4099c93a305280eb5e73b2ea8bae622","multiline":false,"placeholders":[]}
@@ -5353,11 +5405,12 @@ msgstr ""
 "顺便问被 hook 拦截。\n"
 "{reason}"
 
-#. English: A side question is running. Close it before asking another.
-#. chrys-meta={"fingerprint":"92de309b7e58326a7a78075ea3ab636f35d994e05a08866dc47bcad10ac6d064","multiline":false,"placeholders":[]}
+#. English: A side question is still running. Wait for it to finish, or ask a
+#. follow-up inside the card.
+#. chrys-meta={"fingerprint":"2ea3e6b4849d8a23b458676f97d0d908ed0e1b9395aaccd18396407a9e83449c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/btw.py
 msgid "tui.btw.busy"
-msgstr "顺便问正在进行，请先关闭后再提问。"
+msgstr "当前顺便问仍在运行，请等待完成，或直接在卡片内继续追问。"
 
 #. English: Close (Esc)
 #. chrys-meta={"fingerprint":"b09f4877f716a524b31df2f4863094c5298400fbb96c37dc6c61e80c63dbb2f7","multiline":false,"placeholders":[]}
@@ -5371,11 +5424,30 @@ msgstr "关闭（Esc）"
 msgid "tui.btw.empty"
 msgstr "暂无顺便问记录。输入 /btw <问题> 开始提问。"
 
-#. English: The side question could not finish. Close it and ask again.
-#. chrys-meta={"fingerprint":"603ec56ccd3f7991ab75746b43a7bd74c48b0365626b29927f25eda92153bc43","multiline":false,"placeholders":[]}
+#. English: The side question could not finish. Ask again to retry.
+#. chrys-meta={"fingerprint":"aa4eb4ac261978cf4fe25dc01be115344c421414b80e21e42666c1a3071c6d4d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
 msgid "tui.btw.failed"
-msgstr "顺便问未能完成，请关闭后重新提问。"
+msgstr "顺便问未能完成，请重新提问。"
+
+#. English: A follow-up is already queued. Wait for it to run, or press Esc to
+#. cancel it.
+#. chrys-meta={"fingerprint":"6e55a7749aabad26595d4c68842f2a87268b5d85d7948dc6df93cc77e638d9fb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.follow_up_pending"
+msgstr "已有一条排队的追问，请等待其运行或按 Esc 取消。"
+
+#. English: Ask a follow-up...
+#. chrys-meta={"fingerprint":"c2f8426e6a44ccc051e9d93edca8f9129b24b093667512af33642060e5aaaa2d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.follow_up_placeholder"
+msgstr "输入追问…"
+
+#. English: This side question was interrupted and is not saved.
+#. chrys-meta={"fingerprint":"d4304dae04c5f01490a2be1d14402079a1b9dccfb117ceea3bac8b7fe0306fa9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.interrupted"
+msgstr "该轮侧问已中断，未保存。"
 
 #. English: Next side question
 #. chrys-meta={"fingerprint":"dfe2b73c9ca1cdd7246bea7ccedf0ef42aa2a68581467df9821e2346530eb6ef","multiline":false,"placeholders":[]}
@@ -5401,6 +5473,12 @@ msgstr "上一个顺便问"
 msgid "tui.btw.question"
 msgstr "问题"
 
+#. English: Queued · Esc to cancel
+#. chrys-meta={"fingerprint":"211d5fb2d3f13c3bc596b443262bba59322ef16b48110bc6590c641272f95086","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.queued"
+msgstr "已排队 · Esc 取消"
+
 #. English: Side question history could not be read. Your saved file was kept.
 #. chrys-meta={"fingerprint":"a26d854d6bf7dbae8ba50b9e226f943c50d2a9353a5aae329043660fffc05cd5","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
@@ -5425,6 +5503,18 @@ msgstr "这条顺便问的回答未能保存，离开此会话前仍可查看。
 #: src/chrys/app/tui/widgets/chrome/input_bar.py
 msgid "tui.btw.send"
 msgstr "发送顺便问"
+
+#. English: Ask
+#. chrys-meta={"fingerprint":"143604dbd32c3a502f2bb12cb69361c62d8a5e7c07ccce16ac61759c094db606","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.send_follow_up"
+msgstr "提问"
+
+#. English: Stop
+#. chrys-meta={"fingerprint":"2daa1a836bbe1f64cc789345cc84a4d878b90c6aae2d9e5cd4717190db2d28db","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.stop"
+msgstr "停止"
 
 #. English: Thinking...
 #. chrys-meta={"fingerprint":"4b4ca080bc36c9e58a1cfb4e47bf7b603b5381bd3ca3353a6ce22c2e2bf8b017","multiline":false,"placeholders":[]}
@@ -10174,6 +10264,12 @@ msgstr "连接选项"
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.correction_separator"
 msgstr "，"
+
+#. English: Model profile file was not found on disk; removed the stale entry.
+#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.delete.file_missing"
+msgstr "模型配置文件在磁盘上已不存在，已从列表中移除过时条目。"
 
 #. English: Extra Options
 #. chrys-meta={"fingerprint":"b731f916669e207f09e253cf50283ccb867c089c766b049a2d5d59f0ee8ac345","multiline":false,"placeholders":[]}
@@ -20052,9 +20148,3 @@ msgstr "工作区列表无法保存：{reason}"
 #~ msgid "workspaces.registry_invalid_row"
 #~ msgstr "无法读取 {path} 中的工作区列表。第 {row} 条的 {field} 字段有误：{reason}"
 
-
-#. English: Model profile file was not found on disk; removed the stale entry.
-#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/models/screen.py
-msgid "tui.model_config.delete.file_missing"
-msgstr "模型配置文件在磁盘上已不存在，已从列表中移除过时条目。"

@@ -170,11 +170,20 @@ class UserMessage(Event):
 
 @dataclass
 class SideQuestionRequested(Event):
-    """Ask once beside the main turn, without adding to its history."""
+    """Ask once beside the main turn, without adding to its history.
+
+    ``thread_id`` empty asks a brand-new side question (the thread root is
+    this request's ``request_id``); non-empty follows up on that thread, which
+    the engine admits only while it knows the thread. ``queued`` is the
+    engine's receipt: the request entered the single pending slot instead of
+    starting to run, because another side question is still running.
+    """
 
     request_id: str = ""
     question: str = ""
+    thread_id: str = ""
     accepted: bool = field(default=False, compare=False)
+    queued: bool = field(default=False, compare=False)
 
 
 @dataclass
@@ -198,6 +207,11 @@ class SideQuestionHistoryRequested(Event):
     failed: bool = field(default=False, compare=False)
     presence_only: bool = field(default=False, compare=False)
     """Only whether any entry exists: ``entries`` then holds at most one, unordered."""
+
+
+@dataclass(kw_only=True)
+class InvocationSideQuestionStarted(InvocationEvent):
+    """A queued side question dequeued and began running on the backend."""
 
 
 @dataclass(kw_only=True)

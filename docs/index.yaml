@@ -62,6 +62,8 @@ topics:
         path: guides/configuration/approval.md
       - id: prejudge
         path: guides/configuration/prejudge.md
+      - id: sandbox
+        path: guides/configuration/sandbox.md
       - id: memory
         path: guides/configuration/memory.md
       - id: compaction

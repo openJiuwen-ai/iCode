@@ -827,6 +827,18 @@ async def test_sanitize_title_strips_quotes_labels_and_punctuation() -> None:
     assert _sanitize_title("multi\nline   title") == "multi line title"
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Fix login bug ! ?", "Fix login bug"),
+        ("修复登录问题 。", "修复登录问题"),
+        ("x" * 78 + " .z", "x" * 78),
+    ],
+)
+async def test_sanitize_title_cleans_trailing_spaces_and_punctuation(text: str, expected: str) -> None:
+    assert _sanitize_title(text) == expected
+
+
 async def test_sanitize_title_extracts_a_single_model_return_wrapper() -> None:
     assert _sanitize_title(" <existing-title>new title string</existing-title>\n") == "new title string"
     assert _sanitize_title("Title:\n<TITLE>\nFix login bug\n</TITLE>") == "Fix login bug"
