@@ -352,7 +352,9 @@ def _host_unix_sockets() -> list[tuple[str, str]]:
     A sandbox with its own network namespace cannot reach abstract sockets
     (``@name``), only the socket files its mounts show. A relative path
     cannot be placed and is left out, as is any socket bound in another
-    network namespace: this table does not list them.
+    network namespace: this table does not list them. A second name for a
+    listed socket, a hard link or a bind mount of its directory elsewhere,
+    is not found either: the table holds only the path it was bound at.
     """
     try:
         with open(_PROC_NET_UNIX, encoding="utf-8", errors="surrogateescape") as table:

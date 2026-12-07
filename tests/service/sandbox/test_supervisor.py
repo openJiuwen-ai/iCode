@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from collections.abc import AsyncIterator, Awaitable, Iterator
 from contextlib import asynccontextmanager
@@ -415,6 +416,135 @@ async def test_a_failed_start_removes_its_socket_directory(monkeypatch: pytest.M
         await supervisor.ensure_started()
     assert len(made) == 1
     assert not Path(made[0]).exists()
+
+
+async def test_what_a_thread_makes_after_its_caller_is_cancelled_is_undone_by_the_thread() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    undone: list[str] = []
+    finished = threading.Event()
+
+    def make() -> str:
+        entered.set()
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise AssertionError("the test never released the maker")
+        return "made"
+
+    def undo(made: str) -> None:
+        undone.append(made)
+        finished.set()
+
+    task = asyncio.create_task(supervisor._made_in_thread(make, undo))
+    assert await asyncio.to_thread(entered.wait, ENGINE_TURN_TIMEOUT)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert undone == []
+    release.set()
+    assert await asyncio.to_thread(finished.wait, ENGINE_TURN_TIMEOUT)
+    assert undone == ["made"]
+
+
+def test_a_result_the_caller_never_received_is_undone_once_when_it_gives_up() -> None:
+    undone: list[str] = []
+    made = supervisor._ThreadMade(lambda: "made", undone.append)
+    assert made.run() == "made"
+    made.abandon()
+    made.abandon()
+    assert undone == ["made"]
+
+
+async def test_a_delivered_result_is_kept_and_a_failed_make_has_nothing_to_undo() -> None:
+    undone: list[str] = []
+    assert await supervisor._made_in_thread(lambda: "made", undone.append) == "made"
+
+    def fail() -> str:
+        raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        await supervisor._made_in_thread(fail, undone.append)
+    assert undone == []
+
+
+async def test_a_start_cancelled_while_its_engine_home_is_made_leaves_no_home_lock_or_socket_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from chrys.foundation.platform import get_platform
+
+    listen_dirs: list[str] = []
+
+    def new_dir() -> str:
+        listen_dirs.append(tempfile.mkdtemp(dir=tmp_path))
+        return listen_dirs[-1]
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_sweep = supervisor._sweep_stale_engine_homes
+
+    def held_sweep(root: Path) -> None:
+        entered.set()
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise AssertionError("the test never released the home")
+        real_sweep(root)
+
+    removed = threading.Event()
+    real_remove = supervisor._remove_engine_home_now
+
+    def remove(home: str) -> None:
+        real_remove(home)
+        removed.set()
+
+    monkeypatch.setattr(supervisor, "_new_listen_dir", new_dir)
+    monkeypatch.setattr(supervisor, "_sweep_stale_engine_homes", held_sweep)
+    monkeypatch.setattr(supervisor, "_remove_engine_home_now", remove)
+    start = asyncio.create_task(supervisor.ensure_started())
+    assert await asyncio.to_thread(entered.wait, ENGINE_TURN_TIMEOUT)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert len(listen_dirs) == 1
+    assert not Path(listen_dirs[0]).exists()
+    release.set()
+    assert await asyncio.to_thread(removed.wait, ENGINE_TURN_TIMEOUT)
+    assert sorted((get_platform().config_dir / "sandbox-engine").iterdir()) == []
+    assert supervisor._engine_home_locks == {}
+
+
+async def test_a_start_cancelled_while_its_socket_directory_is_made_leaves_no_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    listen_dirs: list[str] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def held_new_dir() -> str:
+        listen_dirs.append(tempfile.mkdtemp(dir=tmp_path))
+        entered.set()
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise AssertionError("the test never released the directory")
+        return listen_dirs[-1]
+
+    removed = threading.Event()
+    real_remove = supervisor._remove_listen_dir
+
+    def remove(directory: str) -> None:
+        real_remove(directory)
+        removed.set()
+
+    monkeypatch.setattr(supervisor, "_new_listen_dir", held_new_dir)
+    monkeypatch.setattr(supervisor, "_remove_listen_dir", remove)
+    start = asyncio.create_task(supervisor.ensure_started())
+    assert await asyncio.to_thread(entered.wait, ENGINE_TURN_TIMEOUT)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert Path(listen_dirs[0]).is_dir()
+    release.set()
+    assert await asyncio.to_thread(removed.wait, ENGINE_TURN_TIMEOUT)
+    assert not Path(listen_dirs[0]).exists()
+    assert supervisor._engine_home_locks == {}
 
 
 def test_child_env_sets_policy_listen_and_token(monkeypatch: pytest.MonkeyPatch):

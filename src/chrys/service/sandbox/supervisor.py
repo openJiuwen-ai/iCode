@@ -51,6 +51,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -198,6 +199,54 @@ def _sweep_stale_engine_homes(root: Path) -> None:
             shutil.rmtree(home, ignore_errors=True)
         finally:
             _release_engine_home_lock(lock)
+
+
+class _ThreadMade[T]:
+    """What one worker thread makes, handed to its awaiting caller or undone.
+
+    Cancelling ``asyncio.to_thread`` does not stop the thread, and a
+    result the loop has not delivered yet is dropped with the cancelled
+    await, so whatever the thread made would have no owner. Whichever side
+    finds the caller gone undoes it: the thread when it finishes later,
+    the caller when the thread has already finished.
+    """
+
+    def __init__(self, make: Callable[[], T], undo: Callable[[T], object]) -> None:
+        self._make = make
+        self._undo = undo
+        self._lock = threading.Lock()
+        self._abandoned = False
+        self._undelivered: list[T] = []
+
+    def run(self) -> T:
+        made = self._make()
+        with self._lock:
+            if not self._abandoned:
+                self._undelivered.append(made)
+                return made
+        self._undo(made)
+        return made
+
+    def abandon(self) -> None:
+        with self._lock:
+            self._abandoned = True
+            undelivered, self._undelivered = self._undelivered, []
+        for made in undelivered:
+            self._undo(made)
+
+
+async def _made_in_thread[T](make: Callable[[], T], undo: Callable[[T], object]) -> T:
+    """``make()`` in a worker thread; if this await ends first, what it made is undone."""
+    made = _ThreadMade(make, undo)
+    try:
+        return await asyncio.to_thread(made.run)
+    except BaseException:
+        made.abandon()
+        raise
+
+
+def _remove_listen_dir(directory: str) -> None:
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 async def _remove_engine_home(home: str) -> None:
@@ -705,10 +754,10 @@ async def _current_server(network_mode: str, health_timeout: float) -> _RunningS
     proc: _LauncherProcess | None = None
     stack = contextlib.AsyncExitStack()
     try:
-        listen_dir = await asyncio.to_thread(_new_listen_dir)
-        stack.callback(shutil.rmtree, listen_dir, ignore_errors=True)
+        listen_dir = await _made_in_thread(_new_listen_dir, _remove_listen_dir)
+        stack.callback(_remove_listen_dir, listen_dir)
         listen = _choose_listen_url(listen_dir)
-        home = await asyncio.to_thread(_new_engine_home)
+        home = await _made_in_thread(_new_engine_home, _remove_engine_home_now)
         # Registered first, so it runs after the child's close.
         stack.push_async_callback(_remove_engine_home, home)
         env = _child_env(policy_path, listen, token, network_mode=network_mode, home=home)

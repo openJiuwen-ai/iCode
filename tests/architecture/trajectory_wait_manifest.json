@@ -5588,8 +5588,8 @@
       ],
       "_current_server": [
         ["wrapper", "await _retire_current()", "unresolved", "chrys.service.sandbox.supervisor._retire_current"],
-        ["thread_pool", "await asyncio.to_thread(_new_listen_dir)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(_new_engine_home)", "unresolved"],
+        ["wrapper", "await _made_in_thread(_new_listen_dir, _remove_listen_dir)", "unresolved", "chrys.service.sandbox.supervisor._made_in_thread"],
+        ["wrapper", "await _made_in_thread(_new_engine_home, _remove_engine_home_now)", "unresolved", "chrys.service.sandbox.supervisor._made_in_thread"],
         ["awaitable", "await stack.enter_async_context(_spawn_launcher(env))", "unresolved"],
         ["wrapper", "await _wait_until_healthy(listen, token, proc, health_timeout=health_timeout)", "unresolved", "chrys.service.sandbox.supervisor._wait_until_healthy"],
         ["wrapper", "await _discard(stack, proc)", "unresolved", "chrys.service.sandbox.supervisor._discard"]
@@ -5610,6 +5610,9 @@
       "_health_ok": [
         ["wrapper", "async with open_client(base_url, token, _PROBE_TIMEOUT_SECONDS, trust_env=False)", "unresolved", "chrys.service.sandbox.client.open_client"],
         ["queue", "await client.get('/health')", "unresolved"]
+      ],
+      "_made_in_thread": [
+        ["thread_pool", "await asyncio.to_thread(made.run)", "unresolved"]
       ],
       "_pump_stream": [
         ["awaitable", "await stream.read(_READ_CHUNK_BYTES)", "unresolved"]

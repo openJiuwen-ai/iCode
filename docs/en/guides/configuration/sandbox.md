@@ -77,9 +77,18 @@ The sandbox limits the command's process. It is not a restore point for the work
 
 - `guarded`, the default: the command is not on this computer's network. Programs that use `HTTP_PROXY` can reach public addresses, so package installs still work. The proxy refuses this computer, private networks, and the cloud metadata address `169.254.169.254`. A proxy connection with no data moving in either direction for five minutes is closed; a slow download that keeps moving is not cut off. The proxy serves up to 128 connections at once for each sandbox, and 512 for all sandboxes of one sandbox service; a connection over that limit is answered with an error (`503`) until another one closes. A program that ignores the proxy has no network.
 - `host`: the command uses this computer's network. It can reach services on this computer and addresses on the internet, including a cloud instance's metadata address.
-- `offline`: the command has no network. It cannot reach services on this computer, the internet, or the proxy.
+- `offline`: the command has no network. It cannot reach services on this computer over the network, the internet, or the proxy. Socket files are covered below.
 
-With `guarded` and `offline`, a command also cannot connect to a socket file that a program on this computer listens on, such as Docker's control socket, where the sandbox can see that file, for example in the workspace. The sandbox covers each such file when it starts. When a program on this computer starts listening on such a file later, the next Shell command gets a new sandbox, and commands still running in the old one, background commands included, are stopped; until that next command, the commands already running can reach the new socket. Socket files that a program in another container listens on are not covered.
+With `guarded` and `offline`, the sandbox also tries to keep commands from connecting to programs on this computer through a socket file, such as Docker's control socket. This is a best effort, not a guarantee. When a sandbox starts, it covers each socket file it can see that a program on this computer listens on. When a program starts listening on such a file later, the next Shell command gets a new sandbox, and commands still running in the old one, background commands included, are stopped.
+
+A command can still connect to a program on this computer, when it can see the socket file and this account may use it, if the socket is:
+
+- created while a command is already running: until the next Shell command, running commands can connect to it;
+- created by the program under a relative name, such as `control.sock` in its own folder;
+- reached under a second name: a hard link to the socket file, or a folder mounted a second time somewhere else;
+- listened on by a program in another container or network namespace.
+
+To keep a program out of reach of Shell commands, put its socket where the sandbox cannot see it, or make the socket file usable only by accounts other than yours: Shell commands run as your account. The sandbox cannot see your home directory, `/tmp`, `/run`, `/var/run` or `/root`, except where they are inside the workspace or a working directory you added. It can see the rest of this computer's files, such as `/var` and `/srv`, read-only.
 
 With `host`, this is not a read-isolated sandbox. The sandbox does not mount the rest of your home directory or `/root`, also when they are somewhere else, such as under `/var/home` on Fedora Silverblue. A command can still read other files this account can already read, such as files under `/usr` and `/etc`, and send what it read out over this computer's network.
 
