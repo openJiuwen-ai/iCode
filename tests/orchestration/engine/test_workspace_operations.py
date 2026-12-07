@@ -39,6 +39,7 @@ from chrys.orchestration.engine import workspaces as engine_workspaces
 from chrys.service.llm import side_question
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.state.store import JsonFileStateStore
+from chrys.service.workspaces import paths as workspace_paths
 from chrys.service.workspaces import registry as registry_module
 from chrys.service.workspaces.paths import MissingWorkspacePrimary
 from tests.support.async_tasks import running_task, wait_for_completion, wait_for_started
@@ -687,7 +688,7 @@ async def test_switch_plans_reference_folders_off_the_event_loop(workspace_case,
     loop_thread = threading.get_ident()
     entered, release = threading.Event(), threading.Event()
     on_loop: list[bool] = []
-    resolve = engine_workspaces.resolve_workspace_directory
+    resolve = workspace_paths.resolve_workspace_directory
 
     def held_resolve(path):
         if path == str(reference):
@@ -696,7 +697,7 @@ async def test_switch_plans_reference_folders_off_the_event_loop(workspace_case,
             release.wait(ENGINE_TURN_TIMEOUT)
         return resolve(path)
 
-    monkeypatch.setattr(engine_workspaces, "resolve_workspace_directory", held_resolve)
+    monkeypatch.setattr(workspace_paths, "resolve_workspace_directory", held_resolve)
     try:
         task = asyncio.create_task(engine.event_bus.publish(workspace_selection(target.id)))
         await wait_for(lambda: entered.is_set() or task.done())
