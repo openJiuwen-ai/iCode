@@ -63,7 +63,7 @@ _SAVE_FAILED = msg(
 )
 _TITLE = msg("tui.btw.title", fallback="Side Questions")
 _THINKING = msg("tui.btw.thinking", fallback="Thinking...")
-_FAILED = msg("tui.btw.failed", fallback="The side question could not finish. Close it and ask again.")
+_FAILED = msg("tui.btw.failed", fallback="The side question could not finish. Ask again to retry.")
 _QUESTION = msg("tui.btw.question", fallback="Question")
 _ANSWER = msg("tui.btw.answer", fallback="Answer")
 _FOLLOW_UP_PLACEHOLDER = msg("tui.btw.follow_up_placeholder", fallback="Ask a follow-up...")
@@ -824,6 +824,11 @@ class BtwPanel(Vertical):
                                 self._discarded_question_ids.difference_update(removed_discarded_ids)
                             if not current():
                                 return
+                            if question is not None and request_id and request_id in self._discarded_question_ids:
+                                self._discarded_question_ids.discard(request_id)
+                                if not any(page.query_children("BtwQuestion, BtwAnswer")):
+                                    page.start_at_top()
+                                return
                         if question is not None and (
                             not append or (old and not any(page.query_children("BtwQuestion, BtwAnswer")))
                         ):
@@ -932,6 +937,11 @@ class BtwPanel(Vertical):
         """The session ended: no draft follows it into the next one."""
         self._drafts.clear()
         self.query_one(BtwInputRow).reset_draft()
+
+    def discard_thread_draft(self, thread_id: str) -> None:
+        """Drop any cached draft for an unadmitted thread that can never be reopened."""
+        if thread_id:
+            self._drafts.pop(thread_id, None)
 
     def set_composer_sending(self, sending: bool) -> None:
         self.query_one(BtwInputRow).set_sending(sending)
