@@ -21,7 +21,11 @@ from unittest.mock import patch
 
 import pytest
 
-from chrys.foundation.platform.process import decode_subprocess_output, subprocess_output_utf16_codec
+from chrys.foundation.platform.process import (
+    decode_subprocess_output,
+    subprocess_output_incomplete_tail,
+    subprocess_output_utf16_codec,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -406,3 +410,61 @@ class TestSurrogateThresholdRegression:
 
         assert "中" in result
         assert "\ufffd" not in result
+
+
+# ---------------------------------------------------------------------------
+# The tail a forced line split carries over
+# ---------------------------------------------------------------------------
+
+
+class TestIncompleteTail:
+    """The bytes a forced split keeps follow the codec that reads the line.
+
+    A background log cuts an unfinished line every 64 KiB. What it carries over
+    must be the start of a character in the codec the line is decoded with, or
+    the two halves turn into replacement characters.
+    """
+
+    def test_complete_ascii_has_no_tail(self) -> None:
+        assert subprocess_output_incomplete_tail(b"hello") == 0
+
+    def test_empty_input_has_no_tail(self) -> None:
+        assert subprocess_output_incomplete_tail(b"") == 0
+
+    def test_complete_character_has_no_tail(self) -> None:
+        assert subprocess_output_incomplete_tail("a中".encode()) == 0
+
+    @pytest.mark.parametrize(
+        ("raw", "kept"),
+        [("é".encode()[:1], 1), ("中".encode()[:2], 2), ("😀".encode()[:3], 3)],
+        ids=["two_byte", "three_byte", "four_byte"],
+    )
+    def test_truncated_utf8_character_is_kept(self, raw: bytes, kept: int) -> None:
+        assert subprocess_output_incomplete_tail(b"a" + raw) == kept
+
+    def test_bytes_that_cannot_start_a_character_are_not_kept(self) -> None:
+        assert subprocess_output_incomplete_tail(b"hello\xff") == 0
+
+    def test_unix_reads_utf8_only(self) -> None:
+        with _patch_unix():
+            assert subprocess_output_incomplete_tail("测试".encode("gbk")) == 0
+
+    def test_windows_code_page_keeps_a_complete_character_whole(self) -> None:
+        # UTF-8 would cut "中" (d6 d0) after its second byte; the code page the
+        # line is decoded with reads it as one complete character.
+        raw = "测试".encode("gbk") * 2 + "中".encode("gbk")
+        with _patch_windows_legacy_cp():
+            assert subprocess_output_incomplete_tail(raw) == 0
+
+    def test_windows_code_page_keeps_a_cut_character(self) -> None:
+        raw = "测试".encode("gbk") * 2 + "中".encode("gbk")[:1]
+        with _patch_windows_legacy_cp():
+            assert subprocess_output_incomplete_tail(raw) == 1
+
+    def test_utf8_body_keeps_its_own_cut_character_on_a_windows_code_page(self) -> None:
+        # The bytes are valid UTF-8 apart from the cut character, the reading
+        # decode_subprocess_output prefers; the code page would read the same
+        # bytes as a complete character of its own.
+        raw = b"a" * 8 + "中".encode()[:2]
+        with _patch_windows_legacy_cp():
+            assert subprocess_output_incomplete_tail(raw) == 2

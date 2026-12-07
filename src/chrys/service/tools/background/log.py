@@ -13,7 +13,11 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from chrys.foundation.platform.files import replace_with_retry, secure_open_owner_only_append
-from chrys.foundation.platform.process import decode_subprocess_output, subprocess_output_utf16_codec
+from chrys.foundation.platform.process import (
+    decode_subprocess_output,
+    subprocess_output_incomplete_tail,
+    subprocess_output_utf16_codec,
+)
 from chrys.foundation.text.tool_output import process_carriage_returns, strip_ansi
 from chrys.foundation.trajectory.keys import ensure_owner_only_directory
 
@@ -183,8 +187,12 @@ class TaskLog:
         *lines, rest = bytes(pending).split(b"\n")
         finished = [f"{_clean_line(line)}\n" for line in lines]
         if len(rest) > _LINE_LIMIT:
-            finished.append(f"{_clean_line(rest)}\n")
-            rest = b""
+            # Carry the cut character's own bytes over: the codec the line is
+            # read with has not finished it, and decoding the halves separately
+            # would turn each into a replacement character.
+            keep = subprocess_output_incomplete_tail(rest)
+            finished.append(f"{_clean_line(rest[: len(rest) - keep])}\n")
+            rest = rest[len(rest) - keep :]
         pending[:] = rest
         return finished
 
