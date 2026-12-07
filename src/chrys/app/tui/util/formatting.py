@@ -310,23 +310,19 @@ def _is_emoji_base(character: str) -> bool:
 def _joined_glyph_length(text: str, index: int) -> int:
     """Code points of the emoji glyph at *index* a ZWJ can join, or zero if it is none.
 
-    A joined glyph is a wide emoji, or a narrow character carrying the VS16 or
-    the skin tone that gives it an emoji presentation: ``🏴‍☠️``,
-    ``👩‍❤️‍💋‍👨`` and ``👩‍🏌🏽`` put such a character after a joiner, and the
-    whole sequence still spends two cells.  Joined to an emoji, a narrow
-    character spends nothing of its own either -- ``🏌‍♀`` is one glyph, not a
-    golfer and a female sign -- so it counts as a joined glyph by itself.
+    A joined glyph is either a wide emoji already, or a narrow character its own
+    VS16 turns into one: ``🏴‍☠️`` and ``👩‍❤️‍💋‍👨`` put such a character after a
+    joiner, and the whole sequence still spends two cells.  A narrow character
+    without its selector does not count: ``👩‍❤`` and ``🏌🏽‍♀`` are not emoji ZWJ
+    sequences, so a terminal draws the two glyphs it has, and the one after the
+    joiner spends its own cell.
     """
     if index >= len(text):
         return 0
     if _is_emoji_part(text[index]):
         return 1
-    if text[index] in _NARROW_TO_WIDE:
-        if index + 1 < len(text) and text[index + 1] == "\ufe0f":
-            return 2
-        if index + 1 < len(text) and text[index + 1] in _SKIN_TONE_MODIFIERS:
-            return 2
-        return 1
+    if text[index] in _NARROW_TO_WIDE and index + 1 < len(text) and text[index + 1] == "\ufe0f":
+        return 2
     return 0
 
 
@@ -343,10 +339,11 @@ def _cell_width(text: str) -> int:
     character it directly follows.
 
     A skin tone modifier does what VS16 does: carried by a narrow emoji base it
-    spends the second cell, so ``🏌🏽`` is two cells where ``rich`` says one.  The
-    same base joined to a glyph by a ZWJ spends two as well -- the sequence is one
-    emoji glyph -- so ``🏌‍♀️`` is two cells, not a golfer plus a female sign plus
-    a selector.
+    spends the second cell, so ``🏌🏽`` is two cells where ``rich`` says one.  A
+    narrow base joined to a glyph that carries its own VS16 spends two as well --
+    ``🏌‍♀️`` is one emoji sequence, not a golfer plus a female sign plus a
+    selector -- while a joined glyph with no selector is not a sequence at all,
+    so ``👩‍❤`` and ``🏌🏽‍♀`` keep the two glyphs a terminal draws and spend three.
     """
     total = 0
     last_measured_character: str | None = None
@@ -362,7 +359,7 @@ def _cell_width(text: str) -> int:
             joined = _joined_glyph_length(text, index + 1) if prev_is_emoji else 0
             if joined:
                 # A narrow base spends the second cell once a glyph joins it: the
-                # sequence renders as one emoji glyph, so it is two cells wide.
+                # pair renders as one emoji glyph, so it is two cells wide.
                 if last_measured_character is not None and last_measured_character in _NARROW_TO_WIDE:
                     total += 1
                 index += joined

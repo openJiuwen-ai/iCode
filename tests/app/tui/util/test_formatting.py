@@ -211,6 +211,9 @@ CELL_BUDGET_CORPUS = [
     "\U0001f1e8\U0001f1f3\u200d\U0001f1e8\U0001f1f3" * 6,
     # A narrow emoji base carrying a skin tone: ``cell_len`` charges the base one cell
     # though the presentation the modifier gives it spends two.
+    # These entries do not catch that bug on their own: the wrong measure is an extra
+    # cell, which only under-spends a budget, so ``never_overruns`` stays green under
+    # it.  The explicit ``_cell_width(...) == 2`` cases are what bite.
     "\U0001f3cc\U0001f3fd\u200d\u2640\ufe0f" * 4,
     "\u26f9\U0001f3fd\u200d\u2640\ufe0f" * 4,
     # Its wide-base counterpart, where a third cell would be the error.

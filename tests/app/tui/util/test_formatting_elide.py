@@ -288,13 +288,25 @@ def test_a_skin_tone_without_a_joiner_still_spends_the_second_cell() -> None:
     assert _cell_width("\U0001f3cc" + SKIN_TONE) == 2, "the narrow base kept rich's one cell"
 
 
-def test_a_joined_narrow_glyph_after_a_toned_base_spends_nothing_itself() -> None:
-    """``🏌🏽‍♀`` is still one glyph: the toned base pays, the joined ``♀`` adds nothing.
+def test_a_joined_glyph_without_its_selector_is_a_second_glyph() -> None:
+    """``🏌🏽‍♀`` is two glyphs, three cells: the toned base and a text-presentation ``♀``.
 
-    One charge for the base, one for its presentation, and nothing for the glyph a
-    joiner swallowed: three would be a cell over what the sequence renders.
+    A narrow character without its VS16 is no emoji ZWJ sequence, so the joiner
+    joins nothing and the terminal draws the golfer (two cells with its tone) and
+    the female sign (one) side by side.
     """
-    assert _cell_width("\U0001f3cc" + SKIN_TONE + ZWJ + "\u2640") == 2
+    assert _cell_width("\U0001f3cc" + SKIN_TONE + ZWJ + "\u2640") == 3
+
+
+def test_a_joined_toned_glyph_after_a_wide_emoji_is_a_second_glyph() -> None:
+    """``👩‍🏌🏽`` is four cells: ``👩`` (two) and ``🏌🏽`` (two) are drawn apart.
+
+    ``👩‍🏌`` is not an RGI ZWJ sequence either, so the joiner joins nothing: the
+    skin tone widens the golfer, not the sequence.  ``rich`` calls the whole string
+    two cells because it skips the code point after the joiner; the terminal spends
+    the woman's two and the toned golfer's two.
+    """
+    assert _cell_width("\U0001f469" + ZWJ + "\U0001f3cc" + SKIN_TONE) == 4
 
 
 def test_a_toned_emoji_survives_an_end_elision_at_its_own_width() -> None:
@@ -305,14 +317,14 @@ def test_a_toned_emoji_survives_an_end_elision_at_its_own_width() -> None:
     assert _cell_width(result) <= 16, f"{result!r} is {_cell_width(result)} cells against a cap of 16"
 
 
-def test_a_narrow_emoji_joins_the_sequence_even_without_its_selector() -> None:
-    """``👩\\u200d❤`` is one grapheme, and rich paints it in two cells.
+def test_a_narrow_emoji_without_its_selector_does_not_join() -> None:
+    """``👩\\u200d❤`` is no sequence at all: the terminal draws a woman and a heart, three cells."""
+    assert _cell_width("\U0001f469\u200d\u2764") == 3
 
-    The selector decides the presentation of a glyph already joined; it does not
-    decide whether the joiner joins.  Charging the woman and the heart separately
-    measured a one-glyph sequence as three cells and made an elision drop it whole.
-    """
-    assert _cell_width("\U0001f469\u200d\u2764") == 2
+
+def test_a_narrow_emoji_with_its_selector_is_one_glyph() -> None:
+    """``👩\\u200d❤️`` is the RGI sequence: one glyph, two cells."""
+    assert _cell_width("\U0001f469\u200d\u2764\ufe0f") == 2
 
 
 @pytest.mark.parametrize(
@@ -594,6 +606,9 @@ WIDTH_CONSISTENCY_CORPUS = [
     "\U0001f1e8\U0001f1f3\ufe0f" * 13,
     # A narrow emoji base carrying a skin tone: rich charges the base one cell, the
     # terminal two, so a budget spent on rich's measure overruns by one per glyph.
+    # These entries cannot catch that on their own: the wrong measure is an extra
+    # cell, which under-spends a budget, so a "never overruns" style assertion stays
+    # green under the bug.  Only the explicit ``_cell_width(...) == 2`` cases bite.
     "\U0001f3cc\U0001f3fd\u200d\u2640\ufe0f" * 4,
     "\u26f9\U0001f3fd\u200d\u2640\ufe0f" * 4,
     # Its wide-base counterpart, where the modifier must not charge a third cell.
