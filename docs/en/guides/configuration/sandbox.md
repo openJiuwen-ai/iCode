@@ -6,6 +6,8 @@ This setting applies to Shell commands. Other tools are unchanged.
 
 This switch controls Shell execution through jiuwenbox. The optional file-access guard uses separate `sandbox.files.*` settings and `CHRYS_FILE_SANDBOX`; enabling either switch does not enable the other. `sandbox.enabled` changes apply when the agent is rebuilt, while file-access guard changes require restarting iCode. The proposed versioned profiles are not yet wired into production backend selection.
 
+The two implementations are alternatives in this release. While the file-access guard is active (including in an inherited confined process), requesting jiuwenbox Shell execution fails before starting its bundled server or contacting a configured service. There is no host-shell fallback. To use jiuwenbox, restart iCode with `--no-sandbox`; to use the file-access guard, leave `sandbox.enabled: false` and enable `sandbox.files.enabled` or `--sandbox`. Changing a setting cannot remove confinement from a running process. A remote service is also outside the file-access guard’s local filesystem policy, so it is not treated as a way to combine the two protections.
+
 ## Turn the sandbox on
 
 The sandbox is off until you turn it on in your user settings file, `~/.chrys/settings.yaml`. On Windows, that file is `%APPDATA%\chrys\settings.yaml`.
