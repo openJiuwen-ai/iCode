@@ -5,7 +5,8 @@
 The directory can be deleted or moved outside the app mid-session. A tool whose
 path depends on it says so in one wording that tells the model to stop, instead
 of a misleading "not found" about the shell, the file or the search root; paths
-that never resolve against it keep working.
+that never resolve against it keep working, except that a write outside every
+session folder still needs approval for that exact path.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import pytest
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.tool_result_metadata import TOOL_ERROR_DETAILS_METADATA_KEY, TOOL_ERROR_KIND_METADATA_KEY
+from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets, file_write_target
 from chrys.service.tools.builtins import search
 from chrys.service.tools.builtins.doc_converter import DocConverterTools
 from chrys.service.tools.builtins.filesystem import FilesystemTools
@@ -253,15 +255,22 @@ def test_write_file_does_not_recreate_a_deleted_session_cwd(
     assert not gone.exists()
 
 
-def test_filesystem_absolute_paths_still_work_after_the_session_cwd_is_deleted(
-    gone_runtime: SessionEnvironment, elsewhere: Path
+def test_filesystem_absolute_paths_elsewhere_still_work_after_the_session_cwd_is_deleted(
+    gone_runtime: SessionEnvironment, gone: Path, elsewhere: Path
 ) -> None:
+    """Reads elsewhere keep working; a write elsewhere is outside the session's folders, so it needs approval."""
     tools = FilesystemTools(gone_runtime)
     target = elsewhere / "notes.txt"
+    approved = ApprovedTargets(files=(file_write_target(str(target), base_cwd=str(gone)),))
 
-    assert "Written" in tools.write_file(str(target), "alpha\n")
+    assert "outside the working directory" in tools.write_file(str(target), "alpha\n")
+    assert not target.exists()
+    with approved_targets(approved):
+        assert "Written" in tools.write_file(str(target), "alpha\n")
     assert "1|alpha" in tools.read_file(str(target))
-    assert "Error" not in tools.edit_file(str(target), "alpha", "beta")
+    assert "outside the working directory" in tools.edit_file(str(target), "alpha", "beta")
+    with approved_targets(approved):
+        assert "Error" not in tools.edit_file(str(target), "alpha", "beta")
     assert target.read_text(encoding="utf-8") == "beta\n"
 
 

@@ -24,6 +24,12 @@ from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
 from chrys.foundation.text.images import LoadedImage
+from chrys.service.tools.approval_targets import (
+    ApprovedTargets,
+    approved_targets,
+    bypass_write_containment,
+    file_write_target,
+)
 from chrys.service.tools.builtins.filesystem import (
     _MAX_LINE_DISPLAY_CHARS,
     EditFilePlan,
@@ -32,7 +38,9 @@ from chrys.service.tools.builtins.filesystem import (
     WriteFilePlan,
     _default_eol_for_new_file,
     _detect_line_ending,
+    _edit_file_impl,
     _replace_surrogate_escapes,
+    _write_file_impl,
     edit_file,
     plan_edit_file,
     plan_write_file,
@@ -42,6 +50,7 @@ from chrys.service.tools.builtins.filesystem import (
 )
 from chrys.service.tools.session_artifacts import make_document_artifact_handle
 from tests.support.images import image_bytes
+from tests.support.symlinks import directory_link_or_skip, symlink_or_skip
 from tests.support.windows_replace import briefly_locked_rename
 
 if TYPE_CHECKING:
@@ -976,6 +985,199 @@ def test_write_file_creates_parent_dirs(tmp_path: Path) -> None:
     result = write_file(str(f), "deep\n")
     assert "Written" in result
     assert f.exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "target_name"),
+    [
+        ("{outside}/absolute.txt", "absolute.txt"),
+        ("../../outside/traversal.txt", "traversal.txt"),
+        ("~/.chrys-test-home/expanded.txt", "expanded.txt"),
+    ],
+    ids=["absolute", "traversal", "home"],
+)
+def test_write_file_requires_exact_approval_outside_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, target_name: str
+) -> None:
+    workspace = tmp_path / "root" / "project"
+    outside = tmp_path / "outside"
+    home = tmp_path / "home"
+    workspace.mkdir(parents=True)
+    outside.mkdir()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    target = home / ".chrys-test-home" / "expanded.txt" if path.startswith("~") else outside / target_name
+
+    result = _write_file_impl(path.format(outside=outside), "blocked", base_cwd=str(workspace))
+
+    assert result.startswith("Error: ")
+    assert "outside the working directory" in result
+    assert not target.exists()
+
+    with approved_targets(ApprovedTargets(files=(file_write_target(str(target), base_cwd=str(workspace)),))):
+        approved_result = _write_file_impl(str(target), "approved", base_cwd=str(workspace))
+
+    assert approved_result.startswith("Written ")
+    assert target.read_text(encoding="utf-8") == "approved"
+
+
+def test_edit_file_requires_exact_approval_outside_the_working_directory(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "outside.txt"
+    target.write_text("before", encoding="utf-8")
+
+    blocked = _edit_file_impl(str(target), "before", "after", base_cwd=str(workspace))
+
+    assert "outside the working directory" in blocked
+    assert target.read_text(encoding="utf-8") == "before"
+    with approved_targets(ApprovedTargets(files=(file_write_target(str(target), base_cwd=str(workspace)),))):
+        result = _edit_file_impl(str(target), "before", "after", base_cwd=str(workspace))
+    assert "Replaced 1" in result
+    assert target.read_text(encoding="utf-8") == "after"
+
+
+def test_explicit_bypass_preserves_external_file_writes(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "outside.txt"
+    with bypass_write_containment():
+        result = _write_file_impl(str(target), "bypass", base_cwd=str(workspace))
+    assert "Written" in result
+    assert target.read_text(encoding="utf-8") == "bypass"
+
+
+def test_an_approved_external_path_cannot_be_replaced_after_preview(tmp_path: Path) -> None:
+    from chrys.service.tools.approval_targets import approved_write_path
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    approved_path = tmp_path / "approved.txt"
+    other_path = tmp_path / "other.txt"
+    with (
+        approved_targets(ApprovedTargets(files=(file_write_target(str(approved_path)),))),
+        pytest.raises(ValueError, match="changed after approval"),
+    ):
+        approved_write_path(str(other_path))
+    assert not approved_path.exists()
+    assert not other_path.exists()
+
+
+def test_write_and_edit_into_a_registered_workspace_root_need_no_external_approval(tmp_path: Path) -> None:
+    """Every folder the session registered is part of the workspace."""
+    workspace = tmp_path / "workspace"
+    registered = tmp_path / "registered"
+    outside = tmp_path / "outside"
+    for folder in (workspace, registered, outside):
+        folder.mkdir()
+    roots = (str(registered),)
+    target = registered / "notes.txt"
+    external = outside / "notes.txt"
+    external.write_text("before", encoding="utf-8")
+
+    assert "Written" in _write_file_impl(str(target), "hello", base_cwd=str(workspace), workspace_roots=roots)
+    assert target.read_text(encoding="utf-8") == "hello"
+    assert "Replaced 1" in _edit_file_impl(str(target), "hello", "hi", base_cwd=str(workspace), workspace_roots=roots)
+    assert target.read_text(encoding="utf-8") == "hi"
+
+    # A sibling folder that was never registered still needs a person.
+    assert "outside the working directory" in _write_file_impl(
+        str(external), "blocked", base_cwd=str(workspace), workspace_roots=roots
+    )
+    assert "outside the working directory" in _edit_file_impl(
+        str(external), "before", "blocked", base_cwd=str(workspace), workspace_roots=roots
+    )
+    assert external.read_text(encoding="utf-8") == "before"
+
+
+def test_a_folder_link_out_of_the_workspace_does_not_make_the_outside_writable(tmp_path: Path) -> None:
+    """A link inside the workspace that leads outside it names a place outside it."""
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (outside / "existing.txt").write_text("before", encoding="utf-8")
+    directory_link_or_skip(workspace / "link", outside)
+    roots = (str(workspace),)
+
+    blocked = _write_file_impl("link/pwned.txt", "blocked", base_cwd=str(workspace), workspace_roots=roots)
+    assert "outside the working directory" in blocked
+    assert not (outside / "pwned.txt").exists()
+    blocked_edit = _edit_file_impl(
+        str(workspace / "link" / "existing.txt"), "before", "after", base_cwd=str(workspace), workspace_roots=roots
+    )
+    assert "outside the working directory" in blocked_edit
+    assert (outside / "existing.txt").read_text(encoding="utf-8") == "before"
+
+    # Only the person's approval of that destination, shown as the place it really is, lets it through.
+    destination = file_write_target(str(workspace / "link" / "pwned.txt"), base_cwd=str(workspace))
+    assert destination.path == os.path.join(os.path.realpath(str(outside)), "pwned.txt")
+    with approved_targets(ApprovedTargets(files=(destination,))):
+        approved = _write_file_impl("link/pwned.txt", "approved", base_cwd=str(workspace), workspace_roots=roots)
+    assert approved.startswith("Written ")
+    assert (outside / "pwned.txt").read_text(encoding="utf-8") == "approved"
+
+
+def test_a_workspace_reached_through_a_folder_link_is_writable(tmp_path: Path) -> None:
+    """A session folder may be a link; its real location is what counts as inside."""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    directory_link_or_skip(link, real)
+    registered = tmp_path / "registered"
+    registered.mkdir()
+    directory_link_or_skip(tmp_path / "alias", registered)
+
+    assert "Written" in _write_file_impl("notes.txt", "hello", base_cwd=str(link), workspace_roots=(str(link),))
+    assert (real / "notes.txt").read_text(encoding="utf-8") == "hello"
+    assert "Written" in _write_file_impl(
+        str(tmp_path / "alias" / "notes.txt"), "hi", base_cwd=str(link), workspace_roots=(str(tmp_path / "alias"),)
+    )
+    assert (registered / "notes.txt").read_text(encoding="utf-8") == "hi"
+
+
+def test_a_final_link_inside_the_workspace_is_replaced_not_followed(tmp_path: Path) -> None:
+    """The entry a write replaces sits in the workspace; the file it points to is not written."""
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (outside / "victim.txt").write_text("original", encoding="utf-8")
+    symlink_or_skip(workspace / "leaf.txt", outside / "victim.txt")
+
+    result = _write_file_impl(str(workspace / "leaf.txt"), "replaced", overwrite=True, base_cwd=str(workspace))
+
+    assert result.startswith("Written ")
+    assert not (workspace / "leaf.txt").is_symlink()
+    assert (workspace / "leaf.txt").read_text(encoding="utf-8") == "replaced"
+    assert (outside / "victim.txt").read_text(encoding="utf-8") == "original"
+
+
+def test_an_absolute_path_stays_outside_the_workspace_after_the_cwd_is_deleted(tmp_path: Path) -> None:
+    """Losing the working directory shrinks the workspace; it does not open every other folder."""
+    workspace = tmp_path / "deleted"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "allowed.txt"
+    assert not workspace.exists()
+
+    blocked = _write_file_impl(str(target), "blocked", base_cwd=str(workspace))
+    assert "outside the working directory" in blocked
+    assert not target.exists()
+
+    with approved_targets(ApprovedTargets(files=(file_write_target(str(target), base_cwd=str(workspace)),))):
+        written = _write_file_impl(str(target), "recovery", base_cwd=str(workspace))
+        edited = _edit_file_impl(str(target), "recovery", "recovered", base_cwd=str(workspace))
+    assert written.startswith("Written ")
+    assert edited.startswith("Replaced 1")
+    assert target.read_text(encoding="utf-8") == "recovered"
+
+    assert "working directory no longer exists" in _write_file_impl(
+        "../outside/blocked.txt", "blocked", base_cwd=str(workspace)
+    )
+    assert "outside the working directory" in _write_file_impl("~/blocked.txt", "blocked", base_cwd=str(workspace))
+    assert not (outside / "blocked.txt").exists()
 
 
 def test_write_file_preserves_crlf_on_overwrite(tmp_path: Path) -> None:

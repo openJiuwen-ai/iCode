@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 
 from chrys.service.tools.builtins.shell_command_filtering.readonly.git import _is_safe_git
+from chrys.service.tools.builtins.shell_command_filtering.tokenizer import _ShellToken, strip_shell_expansions
 
 _VERSION_HELP_ARGS_BY_COMMAND = {
     "cargo": frozenset({("--version",), ("-V",), ("--help",), ("-h",), ("help",), ("version",)}),
@@ -261,11 +262,34 @@ def _consume_find_exec(args: list[str], start: int) -> int | None:
     return end + 1
 
 
-def _is_safe_find(args: list[str]) -> bool:
+_FIND_EXPANSION_ACTION_WORDS = _FIND_BLOCKED_ACTIONS | _FIND_BLOCKED_WRITE_ACTIONS | frozenset({"-exec"})
+
+
+def _find_arg_may_be_action(arg: str, *, quoted: bool, shell_name: str) -> bool:
+    """Return whether a shell expansion could turn *arg* into a find action.
+
+    An expansion's value is known only to the executing shell. Outside quotes
+    it can also split one written argument into several words, so an argument
+    carrying one is never trusted; inside quotes the static text around it is
+    still compared with the actions ``find`` acts on, which catches
+    ``-ex${EMPTY}ec``.
+    """
+    merged, expanded = strip_shell_expansions(arg, shell_name=shell_name)
+    if not expanded:
+        return False
+    if not quoted:
+        return True
+    return any(word in _FIND_EXPANSION_ACTION_WORDS for word in merged.split())
+
+
+def _is_safe_find(args: list[str], *, arg_tokens: list[_ShellToken] | None = None, shell_name: str = "") -> bool:
     i = 0
     while i < len(args):
         arg = args[i]
         if arg in _FIND_BLOCKED_ACTIONS or arg in _FIND_BLOCKED_WRITE_ACTIONS:
+            return False
+        quoted = bool(arg_tokens[i].quoted) if arg_tokens is not None and i < len(arg_tokens) else False
+        if _find_arg_may_be_action(arg, quoted=quoted, shell_name=shell_name):
             return False
         if arg == "-exec":
             next_i = _consume_find_exec(args, i)
@@ -392,13 +416,19 @@ def _is_safe_awk(args: list[str]) -> bool:
     )
 
 
-def _is_safe_special_command(command: str, args: list[str]) -> bool:
+def _is_safe_special_command(
+    command: str,
+    args: list[str],
+    *,
+    arg_tokens: list[_ShellToken] | None = None,
+    shell_name: str = "",
+) -> bool:
     if command == "awk":
         return _is_safe_awk(args)
     if command == "env":
         return _is_safe_env(args)
     if command == "find":
-        return _is_safe_find(args)
+        return _is_safe_find(args, arg_tokens=arg_tokens, shell_name=shell_name)
     if command == "git":
         return _is_safe_git(args)
     if command in {"pip", "pip3"}:

@@ -75,3 +75,74 @@ def test_env_template_exclusions_are_not_sensitive_but_env_is(path: str) -> None
 def test_shell_args_json_payload_classifies_and_malformed_json_fails_open() -> None:
     assert shell_arg_may_access_sensitive_data('{"command": "echo $API_KEY"}') is True
     assert shell_arg_may_access_sensitive_data('{"command":') is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ~/.ssh/i''d_rsa",
+        'cat ~/.ssh/i""d_rsa',
+        "cat .e''nv",
+        "cat $'~/.ssh/id_rsa'",
+        'cat $"~/.ssh/id_rsa"',
+        "cat ~/.ssh/i\\d_rsa",
+        "cat ~/.ssh/$'id_rsa'",
+        "cat ~/.ssh/$'id_'$'rsa'",
+    ],
+)
+def test_shell_sensitive_targets_use_decoded_posix_words(command: str) -> None:
+    """Quote removal cannot make the read-only and sensitive checks disagree."""
+    assert shell_command_may_access_sensitive_data(command, shell_name="bash") is True
+
+
+def test_shell_sensitive_tokens_do_not_split_at_quoted_spaces() -> None:
+    assert shell_command_may_access_sensitive_data("echo 'id_rsa harmless'", shell_name="bash") is True
+    assert shell_command_may_access_sensitive_data("echo 'not_a_secret'", shell_name="bash") is False
+
+
+def test_unsupported_or_malformed_posix_quoting_fails_closed() -> None:
+    assert shell_command_may_access_sensitive_data("cat $'~/.ssh/i\\x64_rsa'", shell_name="bash") is True
+    assert shell_command_may_access_sensitive_data("cat 'unterminated", shell_name="bash") is True
+
+
+@pytest.mark.parametrize(
+    ("shell_name", "command"),
+    [
+        # PowerShell has no POSIX escape character: doubled quotes and backticks splice a name.
+        ("pwsh", "Get-Content $HOME/.ssh/id''_rsa"),
+        ("pwsh", "Get-Content $HOME/.ssh/id`_rsa"),
+        ("powershell", "Get-Content $HOME/.ssh/id''_rsa"),
+        # An expansion's value is unknown; the static text around it still names a target.
+        ("pwsh", "cat ~/i${EMPTY}d_rsa"),
+        ("pwsh", "cat ~/.e${EMPTY}nv"),
+        ("pwsh", "cat ~/.ss${EMPTY}h/id_rsa"),
+        ("pwsh", "cat ~/.ssh/$env:FILE"),
+        ("pwsh", "cat ~/.ssh/$FILE"),
+        ("bash", "cat ~/i${EMPTY}d_rsa"),
+        ("bash", "cat ~/.ssh/$FILE"),
+        ("bash", "cat ~/.ssh/$(echo id_rsa)"),
+        ("bash", "cat ~/.ssh/`echo id_rsa`"),
+        ("cmd", "type C:\\Users\\x\\.aws\\credentials"),
+        ("cmd", "type %USERPROFILE%\\.aws\\credentials"),
+    ],
+)
+def test_shell_sensitive_targets_in_every_shell_and_around_expansions(shell_name: str, command: str) -> None:
+    """Decoded words are checked in every shell; no expansion can hide a sensitive target."""
+    assert shell_command_may_access_sensitive_data(command, shell_name=shell_name) is True
+
+
+@pytest.mark.parametrize(
+    ("shell_name", "command"),
+    [
+        ("pwsh", "Get-Content README.md"),
+        ("pwsh", "Get-ChildItem"),
+        ("pwsh", "Compare-Object $a $b"),
+        ("pwsh", "Write-Output $HOME"),
+        ("pwsh", "Get-Content $HOME/README.md"),
+        ("bash", "cat $HOME"),
+        ("bash", 'cat "$d/README.md"'),
+        ("cmd", "type README.md"),
+    ],
+)
+def test_shell_expansions_without_sensitive_text_are_not_flagged(shell_name: str, command: str) -> None:
+    assert shell_command_may_access_sensitive_data(command, shell_name=shell_name) is False

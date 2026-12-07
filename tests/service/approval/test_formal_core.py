@@ -139,11 +139,17 @@ async def test_direct_strategy_uses_original_prompt_without_formal_audit(monkeyp
         assert verdict.audit is None
         messages = json.loads(calls[0].content)["messages"]
         assert messages[0]["content"] == _SYSTEM_PROMPT
-        assert messages[1]["content"] == (
-            'Current time: fixed\n\nWorkspace directories: "/workspace"\n\n'
-            "Current-turn user prompts:\n1. Inspect source\n\nLatest user prompt:\nInspect source\n\n"
-            'Proposed action:\nTool: read_file (kind: filesystem.read)\nArguments:\n{\n  "path": "main.py"\n}'
-        )
+        prompt = messages[1]["content"]
+        data = json.loads(prompt.removeprefix("<untrusted_review_data>\n").removesuffix("\n</untrusted_review_data>"))
+        assert data["current_time"] == "Current time: fixed"
+        assert data["workspace_directories"] == '"/workspace"'
+        assert data["current_turn_user_prompts"] == "1. Inspect source"
+        assert data["latest_user_prompt"] == "Inspect source"
+        assert data["proposed_action"] == {
+            "tool_name": "read_file",
+            "tool_kind": "filesystem.read",
+            "arguments": {"path": "main.py"},
+        }
 
 
 @pytest.mark.parametrize("tool", ["", " "])

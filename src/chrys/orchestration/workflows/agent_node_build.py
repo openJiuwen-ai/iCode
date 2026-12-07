@@ -70,6 +70,7 @@ from chrys.service.agent_middleware.control.sleep import SleepMiddleware
 from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
 from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalPolicy
+from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME, sub_agent_dropped_turn_relative_path
 from chrys.service.context.compaction.strategy import UnifiedContextStrategy
@@ -488,6 +489,7 @@ async def _build_kernel_node(
     approval = await create_approval(
         conversation,
         ApprovalInputs(
+            reuse=ApprovalReuseBinding(environment, tools, session_id=session_id, workspace_id=res.workspace.id),
             approval_policy=ApprovalPolicy(profile.approval, tools=tools),
             event_bus=res.bus,
             session_id=session_id,

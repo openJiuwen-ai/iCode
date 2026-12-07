@@ -236,6 +236,58 @@ async def test_workflow_write_without_a_preview_writes_and_tracks_nothing(
         await host.shutdown()
 
 
+@pytest.mark.parametrize("tool_name", ["write_file", "edit_file"])
+@pytest.mark.parametrize("delegate", [False, True], ids=["node", "node-child"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_a_workflow_person_approves_the_external_path_the_tools_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delegate: bool, tool_name: str
+) -> None:
+    """The assembled node and its child execute the path the person confirmed."""
+    project = make_workdir(tmp_path)
+    target = tmp_path / "approved-outside.txt"
+    target.write_text("original", encoding="utf-8")
+    args: dict[str, object] = {"path": str(target)}
+    if tool_name == "write_file":
+        args.update(content="changed", overwrite=True)
+    else:
+        args.update(old_string="original", new_string="changed")
+    writer = MockChatClient(
+        responses=[MockResponse(tool_calls=[(tool_name, "external-write", args)]), MockResponse(text="writer done")]
+    )
+    node = MockChatClient(responses=[_delegate("write"), MockResponse(text="done")]) if delegate else writer
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+    builtins = ["filesystem.write"]
+    profile = _delegating_profile() if delegate else make_profile(builtins=builtins)
+    profiles = [profile]
+    if delegate:
+        profile.approval.overrides["sub_agent"] = "auto"
+        child = _child_profile()
+        child.tools = ToolsConfig(builtins=builtins)
+        profiles.append(child)
+        _hand_out_child_client(monkeypatch, writer)
+    for asked in profiles:
+        asked.approval.overrides["filesystem.write"] = "require"
+    write_workflow(project, "write", _WORKFLOW)
+    host = make_host(
+        tmp_path, project=project, profiles=profiles, approval_mode=ApprovalMode.MANUAL, allow_user_interaction=True
+    )
+    requests: list[ApprovalRequest] = []
+
+    async def answer(request: ApprovalRequest) -> None:
+        requests.append(request)
+        await host.event_bus.publish(ApprovalResponse(request_id=request.request_id, approved=True))
+
+    await host.event_bus.subscribe(ApprovalRequest, answer)
+    try:
+        await confirm(host, "write")
+        result, _events = await run(host, "write", input_text="write")
+        assert result.outcome.value == "completed"
+        assert target.read_text(encoding="utf-8") == "changed"
+        assert len(requests) == 1 and requests[0].args["path"] == str(target)
+    finally:
+        await host.shutdown()
+
+
 async def test_a_node_delegates_to_its_profile_sub_agents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     node_client = MockChatClient(responses=[_delegate("inspect the tree"), MockResponse(text="node done")])
     child_client = MockChatClient(responses=[MockResponse(text="child says the tree is fine")])

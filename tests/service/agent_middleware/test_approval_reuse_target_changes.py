@@ -17,7 +17,7 @@ from chrys.foundation.models.workspace import Workspace
 from chrys.kernel import FunctionTool
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
-from chrys.service.approval.policy import ApprovalPolicy
+from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.profiles.agents.schema import ApprovalConfig
 from chrys.service.tools.builtins import filesystem
@@ -61,6 +61,40 @@ def file_context(tools, operation):
     else:
         args.update(old_string="original", new_string="changed")
     return FunctionInvocationContext(tool, args)
+
+
+async def test_external_write_authorization_is_bound_to_the_approved_target(setup, tmp_path):
+    tools, binding, bus, policy = setup
+    workspace = tmp_path
+    outside = workspace.parent / "outside"
+    outside.mkdir()
+    context = file_context(tools, "write_file")
+    context.arguments["path"] = "../outside/result.txt"
+    (outside / "result.txt").write_text("original", encoding="utf-8")
+    middleware = ApprovalMiddleware(
+        policy,
+        bus,
+        reuse=binding,
+        approval_mode=ApprovalMode.AUTO,
+        approval_judge=AsyncMock(),
+        workspace_cwd=str(workspace),
+        workspace_roots=[str(workspace)],
+    )
+
+    async def respond(event):
+        assert event.judging is False
+        await bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+    async def execute():
+        context.result = await context.function.invoke(context=context, skip_parsing=True)
+
+    await bus.subscribe(ApprovalRequest, respond)
+    try:
+        await middleware.process(context, execute)
+        assert (outside / "result.txt").read_text(encoding="utf-8") == "changed"
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, respond)
 
 
 @pytest.mark.parametrize("operation", ["write_file", "edit_file"])

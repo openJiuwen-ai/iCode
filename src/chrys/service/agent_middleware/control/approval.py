@@ -79,9 +79,10 @@ from chrys.service.approval.safety_classifier import (
     shell_command_may_access_sensitive_data,
     target_may_access_sensitive_data,
 )
-from chrys.service.tools.approval_targets import approved_targets
+from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets, bypass_write_containment
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.result_metadata import tool_error
+from chrys.service.tools.workspace_paths import is_write_within
 from chrys.service.trajectory.approvals import ApprovalTrace
 from chrys.service.trajectory.tools import tool_operation_id
 
@@ -205,6 +206,38 @@ def _decision(
         # Approval decisions are typed as dict[str, str] for persistence handoff.
         decision["tool_order"] = str(tool_order)
     return decision
+
+
+def _file_write_needs_workspace_approval(
+    arguments: object, workspace_roots: list[str], *, base_cwd: str | None
+) -> bool:
+    """Keep model decisions from becoming authorization for an external path.
+
+    A path is external by where its folders really are: a link inside the
+    workspace that leads out of it is outside, and a deleted working directory
+    does not make an absolute path elsewhere part of the workspace.
+    """
+    path = arguments.get("path") if isinstance(arguments, dict) else None
+    if not isinstance(path, str) or not base_cwd or not workspace_roots:
+        return False
+    return not is_write_within(resolve_workspace_path(path, base_cwd=base_cwd), workspace_roots)
+
+
+def _approved_call_targets(
+    context: FunctionInvocationContext, binding: ApprovalReuseBinding | None
+) -> ApprovedTargets | None:
+    """Pin a person's decision to this call, independently of remembered grants.
+
+    Remembering is optional, but a one-time approval still authorizes exactly
+    the destination shown in its dialog. None means there is no trusted
+    built-in tool to resolve a target, never a blanket external-write grant.
+    """
+    if binding is not None and binding.supports(context):
+        return binding.targets(context)
+    writer = FilesystemTools.writer_of(context.function)
+    if writer is not None and isinstance(context.arguments, dict):
+        return writer.approval_targets(context.arguments)
+    return ApprovedTargets()
 
 
 def _approval_level(*, policy: bool, dev_sub_agent_review: bool, sensitive: bool) -> str:
@@ -422,6 +455,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         sensitive_filesystem_write = tool_kind == KIND_FILESYSTEM_WRITE and path_arg_may_access_sensitive_data(
             context.arguments
         )
+        outside_workspace_write = tool_kind == KIND_FILESYSTEM_WRITE and _file_write_needs_workspace_approval(
+            context.arguments, self._workspace_roots, base_cwd=self._workspace_cwd
+        )
         policy_requires_approval = self._policy.should_require_approval(
             tool_name, tool_kind, tool_requires_approval=declares_requires_approval(context.function)
         )
@@ -431,6 +467,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             and not sensitive_shell
             and not sensitive_filesystem_read
             and not sensitive_filesystem_write
+            and not outside_workspace_write
         ):
             validity.require_valid()
             await call_next()
@@ -524,7 +561,8 @@ class ApprovalMiddleware(FunctionMiddleware):
                     tool_order=tool_order,
                 )
             )
-            await call_next()
+            with bypass_write_containment():
+                await call_next()
             return
 
         # Tool needs approval — parse args and publish request.
@@ -624,6 +662,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         self._approval_mode is ApprovalMode.AUTO
                         and self._approval_judge is not None
                         and not dev_sub_agent_review
+                        and not outside_workspace_write
                     )
                     if judging:
                         # Frontends may synchronously block auto-fulfilment while handling
@@ -736,7 +775,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             if attempt.no_preview and writer is not None:
                 # Nobody decided, so the decision stays pending (unrecorded) and the tool is not run:
                 # it only says, for the confirmed targets, which error it would end in.
-                with approved_targets(reuse.targets if reuse is not None else None):
+                with approved_targets(await asyncio.to_thread(_approved_call_targets, context, binding)):
                     failure = await run_abandonable(
                         "icode-write-check",
                         contextvars.copy_context().run,
@@ -761,7 +800,11 @@ class ApprovalMiddleware(FunctionMiddleware):
             attempt.set_resolution_details(reason=reason, arguments_modified=bool(modified_args))
 
             if approved:
-                targets = reuse.targets if reuse is not None else None
+                targets = (
+                    reuse.targets
+                    if reuse is not None
+                    else await asyncio.to_thread(_approved_call_targets, context, binding)
+                )
                 if modified_args:
                     context.arguments = {**parsed_args, **modified_args}
                     if not attempt.try_start_hook("modified_args"):
@@ -822,10 +865,16 @@ class ApprovalMiddleware(FunctionMiddleware):
                         # finalize the trace as approved-but-blocked and skip ``call_next``.
                         attempt.finalize_blocked("post_approval_hook_blocked")
                         return
-                    if binding is not None:
-                        # An edit is approved once, for where the edited call acts now.
-                        targets = await asyncio.to_thread(binding.targets, context)
+                    if _file_write_needs_workspace_approval(
+                        context.arguments, self._workspace_roots, base_cwd=self._workspace_cwd
+                    ):
+                        # An edit that crosses the workspace boundary needs its
+                        # own human decision; the judge may never supply it.
                         validity.require_valid()
+                        raise asyncio.CancelledError("edited external write requires a new approval")
+                    # An edit is approved once, for where the edited call acts now.
+                    targets = await asyncio.to_thread(_approved_call_targets, context, binding)
+                    validity.require_valid()
                 elif remember_choice and binding is not None and reuse is not None and reuse.candidate is not None:
                     # Linearization point: verify validity and claim the remember
                     # permit synchronously, then create and register the write

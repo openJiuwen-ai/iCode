@@ -14,7 +14,7 @@ The three approval modes behave as follows:
 | AUTO | An approval judge model evaluates tool calls. Calls judged safe are approved automatically; suspicious calls are flagged for a person to decide. |
 | BYPASS | Tool calls run without asking, even when the agent configuration or safety rules require approval. |
 
-**Approval judge model**: In automatic mode, iCode calls the approval judge model and sends it the current time, the workspace directories, all user prompts of the current turn and the latest of them, and the tool name, tool kind, and arguments. By default, the approval judge uses the current session's model. To change it, press **F10** to open **Settings**, select the **Models & Agents** tab, and change **Approval judge model** in the **Model roles** section.
+**Approval judge model**: In automatic mode, iCode calls the approval judge model and sends it the current time, the workspace directories, all user prompts of the current turn and the latest of them, and the tool name, tool kind, and arguments. The review input is serialized as untrusted data: text embedded in tool arguments cannot authorize a call or change the judge's decision. A verdict must be one complete JSON response, rather than an object copied from arguments or embedded in explanatory text. By default, the approval judge uses the current session's model. To change it, press **F10** to open **Settings**, select the **Models & Agents** tab, and change **Approval judge model** in the **Model roles** section.
 
 > **Tip**
 >
@@ -119,9 +119,13 @@ The following operations usually run without an approval dialog:
 - Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`.
 - File writes inside a Git repository in the session's folders that do not access sensitive targets. Turn off **Allow file edits in Git repositories** in **Settings → Safety → Approval** to use the current approval mode for these writes; `auto` and `skip` rules and remembered approvals still run them directly.
 
+`write_file` and `edit_file` require approval before writing outside the session's working directory and configured workspace folders. This includes absolute paths, `..` traversal, and paths beginning with `~`, as well as paths that pass through a symbolic link or a Windows directory junction inside the workspace to a folder outside it: the destination is judged by where it really is. That still applies after the working directory has been deleted, so an absolute path elsewhere does not become writable without that approval. The dialog shows the resolved destination: approving it authorizes that exact path only. An approval judge's decision cannot substitute for this human confirmation. Bypass mode deliberately skips this protection.
+
 In the TUI, when an edit or write cannot be applied to the file, for example because the text to replace is not in it, there is no diff to ask about: the error goes back to the model without asking, and nothing is written. If the agent may not read that file without asking, the call goes through approval as usual.
 
 Shell commands and file reads or writes that access sensitive targets such as `.env` files, credentials, and private keys still go through approval, even for read-only operations or writes within a Git working directory. This protection applies in manual and automatic modes. Bypass mode skips these approval protections.
+
+The sensitive-target check reads Shell words the way the executing shell does, in every shell including PowerShell and cmd. Quote splicing (such as `id''_rsa`), escape characters and shell expansions (`$name`, `${name}`, `$env:name`, `%NAME%`, command substitution) cannot hide a `.env` file, a credential or a private key. In the same way, a Shell variable or command substitution is never auto-approved as read-only when it could stand for a destructive `find` action such as `-delete` or `-exec`; the command asks for approval instead.
 
 Skill scripts run locally with the current user's permissions, without sandbox isolation, so they request approval by default. When the session uses bypass mode, skill scripts run without asking. Before installing or running a third-party skill, review its `SKILL.md`, scripts, and related files to make sure they are trustworthy.
 

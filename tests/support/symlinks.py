@@ -35,3 +35,11 @@ def junction_or_skip(link: Path, target: Path) -> None:
     import _winapi
 
     _winapi.CreateJunction(str(target), str(link))
+
+
+def directory_link_or_skip(link: Path, target: Path) -> None:
+    """A folder link that leads to *target* on every host: a junction on Windows, a symlink elsewhere."""
+    if sys.platform == "win32":
+        junction_or_skip(link, target)
+    else:
+        symlink_or_skip(link, target, target_is_directory=True)

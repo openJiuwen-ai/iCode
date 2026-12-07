@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.tools.builtins.shell_filter import (
@@ -590,6 +592,58 @@ def test_safe_readonly_find_exec_blocked() -> None:
 def test_safe_readonly_find_exec_allows_readonly_commands() -> None:
     assert is_safe_readonly_command("find src/chrys -name '*.py' -exec wc -l {} + | tail -1")
     assert is_safe_readonly_command("find src/chrys -name '*.py' -exec cat {} + | wc -l")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . $'-exec' sh -c 'id' ';'",
+        "find . $'-delete'",
+        "find . $'-exe'c sh -c 'id' ';'",
+        'find . $"-exec" sh -c "id" ";"',
+        "find . $'-exec' 'sh' '-c' 'id' $';'",
+        "find . $'-exec' sh -c 'id' $'\\x3b'",
+        "find . $'-e\\x78ec' sh -c 'id' ';'",
+        'echo $"-delete"',
+    ],
+)
+def test_safe_readonly_ansi_c_quoting_cannot_hide_dangerous_arguments(command: str) -> None:
+    """ANSI-C words are decoded before command and argument allowlist checks."""
+    assert not is_safe_readonly_command(command, shell_name="bash")
+
+
+def test_safe_readonly_decodes_static_ansi_c_words() -> None:
+    assert is_safe_readonly_command("echo $'hello world'", shell_name="bash")
+    assert is_safe_readonly_command("printf $'%s\\n' \"hello\"", shell_name="bash")
+    assert is_safe_readonly_command("echo $'safe; rm file'", shell_name="bash")
+
+
+def test_safe_readonly_rejects_unterminated_ansi_c_quote() -> None:
+    assert not is_safe_readonly_command("echo $'unterminated", shell_name="bash")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -ex${EMPTY}ec sh -c 'id' ';'",
+        "find . -exec${IFS}rm {} ';'",
+        'find . "-ex${EMPTY}ec" sh -c "id" ";"',
+        "find . -name $pattern",
+        "find . $D -name '*.py'",
+        "find . -name '*.py' $(echo -delete)",
+        "find . -name '*.py' `echo -delete`",
+    ],
+)
+def test_safe_readonly_shell_expansions_cannot_hide_find_actions(command: str) -> None:
+    """An expansion's value is unknown, so it may not stand where a find action could appear."""
+    assert not is_safe_readonly_command(command, shell_name="bash")
+    assert not is_safe_readonly_command(command)
+
+
+def test_safe_readonly_keeps_expansions_that_cannot_be_find_actions() -> None:
+    assert is_safe_readonly_command('find "$d" -name "*.py"', shell_name="bash")
+    assert is_safe_readonly_command('find . -name "$pattern" -type f', shell_name="bash")
+    assert is_safe_readonly_command("find . -exec wc -l {} +", shell_name="bash")
 
 
 def test_safe_readonly_find_execdir_blocked() -> None:

@@ -39,6 +39,17 @@ class ApprovedTargets:
 
 
 _approved: ContextVar[ApprovedTargets | None] = ContextVar("approved_targets", default=None)
+_bypass_writes: ContextVar[bool] = ContextVar("bypass_writes", default=False)
+
+
+@contextmanager
+def bypass_write_containment() -> Generator[None]:
+    """Record the explicit Bypass decision at the tool execution boundary."""
+    token = _bypass_writes.set(True)
+    try:
+        yield
+    finally:
+        _bypass_writes.reset(token)
 
 
 def physical_dir(path: str) -> str:
@@ -75,8 +86,29 @@ def approved_targets(targets: ApprovedTargets | None) -> Generator[None]:
         _approved.reset(token)
 
 
-def approved_write_path(path: str, *, base_cwd: str | None = None) -> str:
-    """Check a write against its approval and pin the path the whole operation uses."""
+def approved_write_path(path: str, *, base_cwd: str | None = None, workspace_roots: tuple[str, ...] = ()) -> str:
+    """Pin a write to the workspace or the exact external target a person approved.
+
+    Every folder the session registered is part of the workspace, so a write
+    there needs no external approval. Auto-approval by a model is not a
+    person's authorization for a write outside all of them. Explicit Bypass
+    remains the documented exception to containment. A working directory that
+    was deleted leaves the workspace smaller, not larger: a path outside every
+    folder still needs that approval, which the dialog can offer because the
+    destination is resolved without the working directory.
+    """
+    from chrys.service.tools.workspace_paths import is_write_within
+
+    resolved = resolve_workspace_path(path, base_cwd=base_cwd)
+    roots = (base_cwd, *workspace_roots) if base_cwd else workspace_roots
+    if roots and not is_write_within(resolved, roots):
+        approved = _approved.get()
+        if approved is not None and approved.files is not None:
+            target = file_write_target(path, base_cwd=base_cwd)
+            if target in approved.files:
+                return target.path
+        if not _bypass_writes.get():
+            raise ValueError("Path is outside the working directory; ask the user to approve that exact path.")
     approved = _approved.get()
     if approved is None or approved.files is None:
         return path

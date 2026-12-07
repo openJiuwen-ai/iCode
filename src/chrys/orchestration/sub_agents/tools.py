@@ -103,6 +103,7 @@ from chrys.service.agent_middleware import (
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
+from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.context.compaction.last_words_state import DropRoundBreakerState
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME, sub_agent_dropped_turn_relative_path
@@ -295,6 +296,7 @@ class _SubAgentRegistration:
     chat_options: dict[str, Any] | None
     model_provenance: SubAgentModelProvenance
     approval_policy: ApprovalPolicy
+    approval_reuse: ApprovalReuseBinding
     extension_hooks: ExtensionToolHooks | None
     tool_kinds: dict[str, str]
     display_name: str
@@ -415,6 +417,7 @@ class SubAgentTools:
         self._chat_options_by_tool: dict[str, dict[str, Any] | None] = {}  # tool_name → agent.run(options=...)
         self._model_provenance_by_tool: dict[str, SubAgentModelProvenance] = {}
         self._approval_policies: dict[str, ApprovalPolicy] = {}  # tool_name → ApprovalPolicy
+        self._approval_reuse: dict[str, ApprovalReuseBinding] = {}  # tool_name → its own built-in tools
         self._extension_hooks: dict[str, ExtensionToolHooks | None] = {}  # tool_name → its extensions' tool hooks
         self._tool_kinds: dict[str, dict[str, str]] = {}  # tool_name → {fn_name → kind}
         self._display_names: dict[str, str] = {}  # tool_name → human-readable agent name
@@ -1057,6 +1060,7 @@ class SubAgentTools:
                 chat_options=chat_options,
                 model_provenance=model_provenance,
                 approval_policy=ApprovalPolicy(approval_config, tools=tools),
+                approval_reuse=ApprovalReuseBinding(runtime, tools, session_id=self._session_id),
                 extension_hooks=extensions.tool_hooks,
                 tool_kinds={t.name: k for t in tools if (k := get_tool_kind(t))},
                 display_name=profile.display_name or profile.name,
@@ -1082,6 +1086,7 @@ class SubAgentTools:
         self._chat_options_by_tool[tool_name] = record.chat_options
         self._model_provenance_by_tool[tool_name] = record.model_provenance
         self._approval_policies[tool_name] = record.approval_policy
+        self._approval_reuse[tool_name] = record.approval_reuse
         self._extension_hooks[tool_name] = record.extension_hooks
         self._tool_kinds[tool_name] = record.tool_kinds
         self._display_names[tool_name] = record.display_name
@@ -1964,6 +1969,7 @@ class SubAgentTools:
                                 extension_hooks=self._extension_hooks.get(tool_name),
                                 inherited_context=child_inherited_context,
                                 ask_user_registry=sub_session.ask_user_evidence,
+                                reuse=self._approval_reuse.get(tool_name),
                             ),
                         )
                         approval_mw.bind_publisher(emitter)
@@ -2588,6 +2594,7 @@ class SubAgentTools:
         self._mcp_adapters.clear()
         self._agents.clear()
         self._acp_profiles.clear()
+        self._approval_reuse.clear()
         self._chat_options_by_tool.clear()
         self._tools.clear()
         self._agent_active.clear()

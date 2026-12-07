@@ -61,6 +61,22 @@ _POWERSHELL_ENV_ACCESS_RE = re.compile(
     )
     """
 )
+# Static text around a shell expansion can still name a sensitive target; the
+# expansion itself is unknowable, so its presence only ever adds a check.
+_EXPANSION_SENSITIVE_FRAGMENT_RE = re.compile(
+    r"""(?ix)
+    (
+        \.(?:ssh|aws|azure|gnupg|kube|docker|npmrc|pypirc|netrc|envrc)
+        | \.env
+        | \.git(?:[/\\]|$)
+        | \.config[/\\](?:gcloud|gh)
+        | (?:^|[/\\])id_(?:rsa|ed25519|ecdsa|dsa)
+        | credential
+        | cookie
+        | keychain
+    )
+    """
+)
 _SENSITIVE_ENV_NAME_RE = re.compile(
     r"""(?ix)
     (^|_)
@@ -483,6 +499,37 @@ def _posix_command_indirection_may_access_sensitive_data(command: str, *, shell_
     return False
 
 
+def _tokens_may_access_sensitive_data(command: str, *, shell_name: str) -> bool:
+    """Check shell words after quote removal, as the executing shell sees them.
+
+    This deliberately uses the read-only analyzer's tokenizer: quote splicing,
+    ANSI-C quotes and expansions must not make its approval and sensitive-data
+    decisions describe different commands. A word whose static text still names
+    a sensitive target once its expansions are removed is sensitive as well:
+    ``i${EMPTY}d_rsa`` reaches the same file as ``id_rsa``. Malformed or complex
+    quoting is judged here; the read-only allowlist separately refuses to
+    auto-approve it.
+    """
+    from chrys.service.tools.builtins.shell_command_filtering.tokenizer import (
+        _operator_tokens,
+        strip_shell_expansions,
+    )
+
+    try:
+        tokens = _operator_tokens(command, shell_name=shell_name)
+    except ValueError:
+        return True
+    for token in tokens:
+        if target_may_access_sensitive_data(token.text):
+            return True
+        stripped, expanded = strip_shell_expansions(token.text, shell_name=shell_name)
+        if expanded and (
+            target_may_access_sensitive_data(stripped) or _EXPANSION_SENSITIVE_FRAGMENT_RE.search(stripped)
+        ):
+            return True
+    return False
+
+
 def _shell_command_may_access_sensitive_data(command: str, *, shell_name: str, depth: int) -> bool:
     """Recursive implementation for shell sensitive-data classification."""
     powershell_env_access = shell_name in ("pwsh", "powershell") and _POWERSHELL_ENV_ACCESS_RE.search(command)
@@ -497,6 +544,7 @@ def _shell_command_may_access_sensitive_data(command: str, *, shell_name: str, d
             and _posix_command_indirection_may_access_sensitive_data(command, shell_name=shell_name, depth=depth)
         )
         or (windows_env_access and _windows_command_references_sensitive_env(command))
+        or _tokens_may_access_sensitive_data(command, shell_name=shell_name)
         or target_may_access_sensitive_data(command)
     )
 

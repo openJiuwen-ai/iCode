@@ -232,7 +232,7 @@ def _is_safe_env_assignment_token(token: _ShellToken) -> bool:
     return name in _SAFE_ENV_ASSIGNMENT_NAMES or name.startswith(_SAFE_ENV_ASSIGNMENT_PREFIXES)
 
 
-def _segment_command_and_args(segment: list[_ShellToken]) -> tuple[str, list[str]] | None:
+def _segment_command_and_args(segment: list[_ShellToken]) -> tuple[str, list[_ShellToken]] | None:
     idx = 0
     while idx < len(segment) and _is_env_assignment_token(segment[idx]):
         if not _is_safe_env_assignment_token(segment[idx]):
@@ -240,10 +240,10 @@ def _segment_command_and_args(segment: list[_ShellToken]) -> tuple[str, list[str
         idx += 1
     if idx >= len(segment):
         return None
-    return segment[idx].text, [token.text for token in segment[idx + 1 :]]
+    return segment[idx].text, segment[idx + 1 :]
 
 
-def _tokens_are_safe_readonly(tokens: list[_ShellToken]) -> bool:
+def _tokens_are_safe_readonly(tokens: list[_ShellToken], *, shell_name: str = "") -> bool:
     segments = _command_token_segments_from_tokens(tokens)
     if not segments:
         return False
@@ -252,10 +252,15 @@ def _tokens_are_safe_readonly(tokens: list[_ShellToken]) -> bool:
         parsed = _segment_command_and_args(segment)
         if parsed is None:
             return False
-        cmd, args = parsed
+        cmd, arg_tokens = parsed
         if cmd in _SAFE_READONLY_COMMANDS:
             continue
-        if not _is_safe_special_command(cmd, args):
+        if not _is_safe_special_command(
+            cmd,
+            [token.text for token in arg_tokens],
+            arg_tokens=arg_tokens,
+            shell_name=shell_name,
+        ):
             return False
 
     return not any(token.text in _DANGEROUS_ARGUMENTS for token in tokens)
@@ -304,11 +309,11 @@ def _is_safe_simple_posix_for(tokens: list[_ShellToken], *, shell_name: str) -> 
     body_tokens = tokens[body_start : done_index - 1]
     if any(not token.quoted and token.text in _POSIX_CONTROL_WORDS for token in body_tokens):
         return False
-    if not _tokens_are_safe_readonly(body_tokens):
+    if not _tokens_are_safe_readonly(body_tokens, shell_name=shell_name):
         return False
 
     trailing_tokens = tokens[done_index + 1 :]
-    if trailing_tokens and not _tokens_are_safe_readonly(trailing_tokens):
+    if trailing_tokens and not _tokens_are_safe_readonly(trailing_tokens, shell_name=shell_name):
         return False
 
     return not any(token.text in _DANGEROUS_ARGUMENTS for token in tokens)
@@ -355,4 +360,4 @@ def is_safe_readonly_command(command: str, *, shell_name: str = "") -> bool:
     if tokens and _is_unquoted_token(tokens[0], "for"):
         return _is_safe_simple_posix_for(tokens, shell_name=shell_name)
 
-    return _tokens_are_safe_readonly(tokens)
+    return _tokens_are_safe_readonly(tokens, shell_name=shell_name)

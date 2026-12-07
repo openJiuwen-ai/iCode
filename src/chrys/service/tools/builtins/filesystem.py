@@ -648,6 +648,7 @@ def _write_file_impl(
     overwrite: bool = False,
     *,
     base_cwd: str | None = None,
+    workspace_roots: tuple[str, ...] = (),
     dry_run: bool = False,
 ) -> str:
     # Checked first: a relative write would otherwise recreate the deleted
@@ -656,13 +657,14 @@ def _write_file_impl(
     if missing_base is not None:
         return missing_base
     try:
-        path = approved_write_path(path, base_cwd=base_cwd)
+        path = approved_write_path(path, base_cwd=base_cwd, workspace_roots=workspace_roots)
         with contextlib.nullcontext() if dry_run else _fs_write_lock(path, base_cwd):
             plan = plan_write_file(path, content, overwrite=overwrite, base_cwd=base_cwd)
             if isinstance(plan, FileToolPreviewError):
                 return plan.message
             if dry_run:
                 return ""
+            path = approved_write_path(plan.resolved_path, base_cwd=base_cwd, workspace_roots=workspace_roots)
 
             # Ensure parent directory exists
             parent = os.path.dirname(plan.resolved_path)
@@ -905,21 +907,26 @@ def _edit_file_impl(
     replace_all: bool = False,
     *,
     base_cwd: str | None = None,
+    workspace_roots: tuple[str, ...] = (),
     dry_run: bool = False,
 ) -> str:
     missing_base = missing_base_cwd_error(path, base_cwd)
     if missing_base is not None:
         return missing_base
     try:
-        path = approved_write_path(path, base_cwd=base_cwd)
+        path = approved_write_path(path, base_cwd=base_cwd, workspace_roots=workspace_roots)
         with contextlib.nullcontext() if dry_run else _fs_write_lock(path, base_cwd):
             plan = plan_edit_file(path, old_string, new_string, replace_all=replace_all, base_cwd=base_cwd)
             if isinstance(plan, FileToolPreviewError):
                 return plan.message
             if dry_run:
                 return ""
-
-            _atomic_write(plan.resolved_path, plan.write_content, encoding=plan.encoding, errors=plan.decode_errors)
+            _atomic_write(
+                approved_write_path(plan.resolved_path, base_cwd=base_cwd, workspace_roots=workspace_roots),
+                plan.write_content,
+                encoding=plan.encoding,
+                errors=plan.decode_errors,
+            )
 
         plural = "s" if plan.replacements != 1 else ""
         return (
@@ -992,13 +999,17 @@ class FilesystemTools:
         own = isinstance(owner, cls) and function.func in (cls.write_file.func, cls.edit_file.func)
         return owner if own else None
 
+    def _write_roots(self) -> tuple[str, ...]:
+        """The session's other folders; a write inside one is inside the workspace."""
+        return tuple(directory.path for directory in self._runtime.working_dirs)
+
     def failure_without_writing(self, function: FunctionTool, arguments: dict[str, Any]) -> str:
         """The error a write or edit call would end in right now; empty when it would succeed.
 
         Like every read it takes no write lock: abandoned while it hangs, it must not hold up the next write.
         """
         impl = _edit_file_impl if function.func is FilesystemTools.edit_file.func else _write_file_impl
-        return impl(**arguments, base_cwd=self._runtime.cwd, dry_run=True)
+        return impl(**arguments, base_cwd=self._runtime.cwd, workspace_roots=self._write_roots(), dry_run=True)
 
     def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
         """The entries a write/edit replaces; an unresolved path authorizes no write."""
@@ -1063,7 +1074,9 @@ class FilesystemTools:
         Use \\n for line breaks. Existing line endings and POSIX rwx bits are preserved.
         New files use extension/platform line endings; POSIX modes are 0644, or 0755
         for shell/shebang scripts, filtered by umask."""
-        return _write_file_impl(path, content, overwrite=overwrite, base_cwd=self._runtime.cwd)
+        return _write_file_impl(
+            path, content, overwrite=overwrite, base_cwd=self._runtime.cwd, workspace_roots=self._write_roots()
+        )
 
     @tool(kind=KIND_FILESYSTEM_WRITE)
     def edit_file(
@@ -1095,4 +1108,11 @@ class FilesystemTools:
 
         By default old_string must occur exactly once; replace_all=true replaces every match.
         Use \\n for line breaks. Existing line endings and POSIX rwx bits are preserved."""
-        return _edit_file_impl(path, old_string, new_string, replace_all=replace_all, base_cwd=self._runtime.cwd)
+        return _edit_file_impl(
+            path,
+            old_string,
+            new_string,
+            replace_all=replace_all,
+            base_cwd=self._runtime.cwd,
+            workspace_roots=self._write_roots(),
+        )
