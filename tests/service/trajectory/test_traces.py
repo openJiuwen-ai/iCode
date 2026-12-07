@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -67,6 +68,7 @@ from tests.service.trajectory._fakes import (
     FakeSink,
     make_context,
 )
+from tests.support.waiting import wait_for
 
 MONOTONIC = {"source": MeasurementSource.MONOTONIC_CLOCK, "method_version": 1}
 
@@ -979,6 +981,104 @@ async def test_wait_finished_soon_is_idempotent_and_failures_are_swallowed() -> 
     sink.fail_next = True
     await failing.finished()
     assert len(sink.drafts) == 2
+
+
+@pytest.mark.asyncio
+async def test_wait_cancel_before_a_late_start_commit_refuses_the_start() -> None:
+    """The recorder's activation thread can commit a start after the caller is gone."""
+
+    class _LateStartSink(FakeSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.commit_entered = threading.Event()
+            self.allow_commit = threading.Event()
+            self.refused = threading.Event()
+
+        async def emit(
+            self,
+            draft: EventDraft,
+            *,
+            payload_factory: Callable[[int], Mapping[str, Any]] | None = None,
+        ) -> EmitResult:
+            if draft.event_type == EventType.WAIT_STARTED:
+                # Activation rides a worker thread: cancelling the caller does
+                # not stop it from taking the sequence and committing.
+                await asyncio.to_thread(self._commit_late, draft, payload_factory)
+                return EmitResult.WRITTEN
+            return self._record(draft, payload_factory)
+
+        def _commit_late(
+            self,
+            draft: EventDraft,
+            payload_factory: Callable[[int], Mapping[str, Any]] | None,
+        ) -> None:
+            self.commit_entered.set()
+            assert self.allow_commit.wait(10.0), "test did not release the late wait start"
+            try:
+                self._record(draft, payload_factory)
+            except RuntimeError:
+                self.refused.set()
+
+    sink = _LateStartSink()
+    trace = WaitTrace(make_context(sink), category=WaitCategory.MCP_CONNECT, target_operation_id=None)
+    caller = asyncio.create_task(trace.started())
+    try:
+        await wait_for(sink.commit_entered.is_set, description="the wait start reached its commit")
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        trace.finished_soon(outcome=WaitOutcome.CANCELLED)
+        assert sink.drafts == []
+
+        sink.allow_commit.set()
+        await wait_for(sink.refused.is_set, description="the late wait start was refused")
+        assert sink.drafts == []
+        assert not trace._start_committed
+        sink.assert_operations_settled()
+    finally:
+        sink.allow_commit.set()
+
+
+@pytest.mark.asyncio
+async def test_wait_cancel_after_the_start_commit_records_its_terminal() -> None:
+    sink = FakeSink()
+    trace = WaitTrace(make_context(sink), category=WaitCategory.USER_INPUT, target_operation_id=None)
+    await trace.started()
+    trace.finished_soon(outcome=WaitOutcome.CANCELLED)
+
+    assert sink.only(EventType.WAIT_FINISHED).payload["outcome"] == WaitOutcome.CANCELLED
+    sink.assert_operations_settled()
+
+
+@pytest.mark.asyncio
+async def test_wait_recorder_close_settles_a_committed_start() -> None:
+    sink = FakeSink()
+    context = make_context(sink)
+    trace = WaitTrace(context, category=WaitCategory.HOOK_CONFIRMATION, target_operation_id=None)
+    await trace.started()
+
+    context.finalizers.close()
+
+    finished = sink.only(EventType.WAIT_FINISHED)
+    assert finished.payload["outcome"] == WaitOutcome.ABANDONED
+    sink.assert_operations_settled()
+    await trace.finished()
+    assert len(sink.of_type(EventType.WAIT_FINISHED)) == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_finish_leaves_nothing_for_close_to_settle() -> None:
+    sink = FakeSink()
+    context = make_context(sink)
+    trace = WaitTrace(context, category=WaitCategory.USER_INPUT, target_operation_id=None)
+    await trace.started()
+    await trace.finished()
+
+    context.finalizers.close()
+
+    assert len(sink.of_type(EventType.WAIT_FINISHED)) == 1
+    sink.assert_operations_settled()
 
 
 # ---------------------------------------------------------------------- SubAgentTrace
