@@ -94,6 +94,10 @@ class _Question:
     """True when the user submitted this round as a follow-up on an existing thread."""
     started: bool = False
     """True once ``_run`` has entered its ``try``/``finally`` cleanup boundary."""
+    generation: int = 0
+    """Monotonic run generation assigned when this round starts."""
+    queued_behind_generation: int = 0
+    """Run generation of the active round this pending follow-up was queued behind."""
 
 
 class SideQuestions:
@@ -124,6 +128,7 @@ class SideQuestions:
         self._memory_entries: tuple[SideQuestionEntry, ...] = ()
         self._active: _Question | None = None
         self._pending: _Question | None = None
+        self._generation = 0
         self._known_thread_session = ""
         self._known_thread_roots: set[str] = set()
         self._run_tasks: set[asyncio.Task[None]] = set()
@@ -245,6 +250,7 @@ class SideQuestions:
                 return
             # A follow-up queues in the single pending slot. Zero snapshot work happens
             # here (design D2): the dequeue captures context and position at its own run-start moment.
+            active.queued_behind_generation = self._active.generation
             self._pending = active
             event.accepted = True
             event.queued = True
@@ -258,6 +264,8 @@ class SideQuestions:
         active.position = capture.position
         profile = copy.deepcopy(profile)
         self._remember_thread_roots((active.thread_id,))
+        self._generation += 1
+        active.generation = self._generation
         self._active = active
         task = asyncio.create_task(
             self._run(
@@ -314,25 +322,30 @@ class SideQuestions:
         merged = (*entries, *(entry for entry in memory if entry not in entries))
         return tuple(entry for entry in order_side_questions(merged) if entry_thread_id(entry) == thread_id)
 
-    async def _drop_pending(self, *, notify: bool) -> None:
-        """Clear the pending slot; ``notify`` ends the queued round without running it."""
-        pending, self._pending = self._pending, None
-        if pending is not None and notify:
+    async def _drop_pending(self, *, notify: bool, owner_generation: int | None = None) -> None:
+        """Clear the pending slot (scoped to *owner_generation* when given); ``notify`` ends it without running."""
+        pending = self._pending
+        if pending is None:
+            return
+        if owner_generation is not None and pending.queued_behind_generation != owner_generation:
+            return
+        self._pending = None
+        if notify:
             await pending.emitter.publish(InvocationSideQuestionEnded(origin=pending.emitter.origin))
 
-    async def _dequeue_pending(self) -> None:
-        """Start the queued round once the running one reached its terminal state.
+    async def _dequeue_pending(self, *, owner_generation: int) -> None:
+        """Start the queued round once its owning running round completed successfully.
 
-        Called from ``_run``'s finally only: the terminal event has been
-        published and the slot is still held, so a main-bar submission in
-        between saw the pending round as busy (design D4). If a newer round
-        already took ``_active`` while this round's terminal handler awaited
-        UI/history work, leave ``_pending`` intact for that active round's own
-        finally. Any other gate failing here drops the round with an ``Ended``
-        receipt instead of stranding a queued indicator no later trigger would clear.
+        Called from ``_run``'s finally only after a completed answer: the
+        terminal event has been published and the slot is still held, so a
+        main-bar submission in between saw the pending round as busy (design
+        D4). Scoping by ``owner_generation`` guarantees a finishing earlier
+        round never dequeues or drops a follow-up queued behind a newer round.
+        Any other gate failing here drops the round with an ``Ended`` receipt
+        instead of stranding a queued indicator no later trigger would clear.
         """
         pending = self._pending
-        if pending is None or self._active is not None:
+        if pending is None or self._active is not None or pending.queued_behind_generation != owner_generation:
             return
         session_id = self._session.session_id
         profile = self._current.manifest.active_profile
@@ -348,7 +361,7 @@ class SideQuestions:
             or self._current.loaded is None
             or (self._store is not None and not self._session.guard.owns(session_id))
         ):
-            await self._drop_pending(notify=True)
+            await self._drop_pending(notify=True, owner_generation=owner_generation)
             return
         self._pending = None
         self._start(pending, profile)
@@ -374,6 +387,7 @@ class SideQuestions:
     ) -> None:
         active.started = True
         delivered = False
+        completed = False
         try:
             if not self._is_current(active):
                 return
@@ -457,6 +471,7 @@ class SideQuestions:
                     self._active = None
                     await projector.finish("completed")
                     delivered = True
+                    completed = True
         except Exception:
             logger.debug("Side question failed", exc_info=True)
             if self._is_current(active):
@@ -473,7 +488,13 @@ class SideQuestions:
                 self._active = None
             if not delivered:
                 await active.emitter.publish(InvocationSideQuestionEnded(origin=active.emitter.origin))
-            await self._dequeue_pending()
+            if completed:
+                await self._dequeue_pending(owner_generation=active.generation)
+            else:
+                # A failed or cancelled round never auto-runs its own queued follow-up: return it
+                # to the composer so the user can inspect the failure and edit or resubmit, without
+                # touching any follow-up queued behind a newer round.
+                await self._drop_pending(notify=True, owner_generation=active.generation)
 
     async def _persist(self, active: _Question, entry: SideQuestionEntry) -> None:
         if self._store is None or active.writes_cancelled.is_set():
@@ -547,9 +568,9 @@ class SideQuestions:
             cancelled = self._cancel_active()
             if cancelled is not None and not cancelled.started:
                 # A task cancelled before its first step never enters _run's finally: emit its
-                # terminal event and drain any queued follow-up here so _pending cannot strand.
+                # terminal event and drop any queued follow-up back to the composer without running it.
                 await cancelled.emitter.publish(InvocationSideQuestionEnded(origin=cancelled.emitter.origin))
-                await self._dequeue_pending()
+                await self._drop_pending(notify=True, owner_generation=cancelled.generation)
             return
         pending = self._pending
         if (

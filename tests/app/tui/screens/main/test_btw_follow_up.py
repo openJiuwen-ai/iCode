@@ -1699,3 +1699,282 @@ async def test_escape_clearing_quoted_draft_preserves_one_step_undo_and_resets_a
         await _settle(app, pilot)
         assert composer.text == ""
         assert not panel.draft().references
+
+
+@pytest.mark.parametrize("outcome", ["interrupted", "failed", "blocked", "unavailable"])
+async def test_submitting_next_follow_up_clears_previous_unanswered_question(tmp_path: Any, outcome: str) -> None:
+    """An unanswered round stays visible while typing, and is cleared atomically when the next follow-up is submitted."""
+    from textual.selection import Selection
+
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", "First answer.", "t-1")
+        await panel.show_thread("open", (first,), "t-1")
+        await _settle(app, pilot)
+
+        panel.begin("r2", "Unanswered?", thread_id="t-1", append=True)
+        await _settle(app, pilot)
+        if outcome == "interrupted":
+            panel.interrupted("r2")
+        elif outcome == "failed":
+            panel.fail("r2")
+        elif outcome == "blocked":
+            panel.fail("r2", blocked_reason="blocked by policy")
+        else:
+            panel.unavailable("r2")
+        await _settle(app, pilot)
+
+        # Typing into the composer does not clear the unanswered question or its error notice yet.
+        composer = _composer(panel)
+        composer.focus()
+        composer.load_text("Retry?")
+        await _settle(app, pilot)
+        assert _shown_questions(panel) == ["First?", "Unanswered?"]
+        assert panel.query_one("#btw-error", Static).display is True
+
+        # Selecting text inside the unanswered question must be cleared safely when the next submit removes it.
+        unanswered_widget = [w for w in panel.query("BtwQuestion") if not w._pruning][-1]
+        app.screen.selections = {unanswered_widget: Selection((0, 0), (0, 4))}
+
+        controller.submit_follow_up("t-1", "Retry?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        await _settle(app, pilot)
+        assert _shown_questions(panel) == ["First?", "Retry?"]
+        assert unanswered_widget not in app.screen.selections
+        assert panel._discarded_question_ids == set()
+
+        (req,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        origin = _side_origin("s1", req.request_id, thread_id="t-1")
+        await controller.on_delta(
+            InvocationContentDelta(
+                origin=origin, agent_name="", segment_id="s1", channel="answer", text="Retry answer."
+            )
+        )
+        await controller.on_finished(
+            InvocationContentFinished(
+                origin=origin, agent_name="", segment_id="s1", channel="answer", status="completed"
+            )
+        )
+        await _settle(app, pilot)
+        assert _shown_questions(panel) == ["First?", "Retry?"]
+        assert _shown_answers(panel) == ["First answer.", "Retry answer."]
+
+
+async def test_interrupted_first_question_clears_and_resets_scroll_on_resubmit(tmp_path: Any) -> None:
+    """Retrying after an interrupted first question replaces it cleanly and resets scroll when no earlier turns exist."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        long_first = "\n\n".join(f"Long question line {index}" for index in range(25))
+        panel.begin("r1", long_first)
+        await _settle(app, pilot)
+        panel.interrupted("r1")
+        await _settle(app, pilot)
+        page = panel.query_one(BtwPage)
+        assert page.scroll_y > 0
+        assert _shown_questions(panel) == [long_first]
+
+        controller.submit_follow_up("r1", "Short retry?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        await _settle(app, pilot)
+        assert _shown_questions(panel) == ["Short retry?"]
+        assert page.scroll_y == 0
+
+
+async def test_rapid_consecutive_interrupts_before_mount_leave_only_latest_question(tmp_path: Any) -> None:
+    """Interrupting and resubmitting repeatedly before intermediate mounts finish leaves no orphaned questions."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        panel.begin("r1", "First?", thread_id="t-1")
+        await _settle(app, pilot)
+
+        panel.interrupted("r1")
+        panel.begin("r2", "Second?", thread_id="t-1", append=True)
+        # Interrupt r2 and start r3 on the same tick before r2's DOM mount runs.
+        panel.interrupted("r2")
+        panel.begin("r3", "Third?", thread_id="t-1", append=True)
+        await _settle(app, pilot)
+
+        assert _shown_questions(panel) == ["Third?"]
+        assert panel._discarded_question_ids == set()
+
+
+async def test_interrupt_during_answer_markdown_parse_does_not_discard_answered_question(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once finish() has received an answer, a late interrupt during markdown parsing must not discard its question."""
+    r1_parse_entered = asyncio.Event()
+    r1_parse_release = asyncio.Event()
+    original_show_text = BtwAnswer.show_text
+
+    async def gated_show_text(self: BtwAnswer, text: str) -> None:
+        if text == "Answer 1.":
+            r1_parse_entered.set()
+            await r1_parse_release.wait()
+        await original_show_text(self, text)
+
+    monkeypatch.setattr(BtwAnswer, "show_text", gated_show_text)
+
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+        controller._session_id = "s1"
+        bus = _AdmittingBus()
+        _swap_bus(controller, bus)
+
+        panel.begin("r1", "First?", thread_id="t-1")
+        await _settle(app, pilot)
+        controller._text = "Answer 1."
+        finish_r1 = asyncio.create_task(controller.on_finished(_finished("s1", "r1")))
+        await wait_for(r1_parse_entered.is_set, pilot=pilot)
+
+        # User clicks Stop while A1 is still parsing markdown, then immediately submits R2.
+        panel.interrupted("r1")
+        controller.submit_follow_up("t-1", "Second?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        (r2_req,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+
+        r1_parse_release.set()
+        await finish_r1
+
+        r2_origin = _side_origin("s1", r2_req.request_id, thread_id="t-1")
+        await controller.on_delta(
+            InvocationContentDelta(origin=r2_origin, agent_name="", segment_id="s2", channel="answer", text="Answer 2.")
+        )
+        await controller.on_finished(
+            InvocationContentFinished(
+                origin=r2_origin, agent_name="", segment_id="s2", channel="answer", status="completed"
+            )
+        )
+        await _settle(app, pilot)
+        assert _shown_questions(panel) == ["First?", "Second?"]
+        assert _shown_answers(panel) == ["Answer 1.", "Answer 2."]
+
+
+async def test_interrupted_during_old_question_removal_skips_redundant_mount(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 #1: if r2 is interrupted and superseded by r3 while removing r1, r2 never mounts at all."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        panel.begin("r1", "First?", thread_id="t-1")
+        await _settle(app, pilot)
+        panel.interrupted("r1")
+
+        removal_entered = asyncio.Event()
+        removal_release = asyncio.Event()
+        original_remove = panel._remove_messages
+        mounted_questions: list[str] = []
+        original_mount = page.mount
+
+        async def gated_remove(messages: list[Any]) -> None:
+            if any(getattr(widget, "request_id", "") == "r1" for widget in messages):
+                removal_entered.set()
+                await removal_release.wait()
+            await original_remove(messages)
+
+        def spy_mount(*widgets: Any, **kwargs: Any) -> Any:
+            for widget in widgets:
+                if type(widget).__name__ == "BtwQuestion":
+                    mounted_questions.append(widget.text)
+            return original_mount(*widgets, **kwargs)
+
+        monkeypatch.setattr(panel, "_remove_messages", gated_remove)
+        monkeypatch.setattr(page, "mount", spy_mount)
+
+        panel.begin("r2", "Second?", thread_id="t-1", append=True)
+        await wait_for(removal_entered.is_set, pilot=pilot, description="r2 paused inside _remove_messages(r1)")
+
+        # Interrupt r2 and submit r3 while r2 is suspended removing r1.
+        panel.interrupted("r2")
+        panel.begin("r3", "Third?", thread_id="t-1", append=True)
+        removal_release.set()
+        await _settle(app, pilot)
+
+        assert mounted_questions == ["Third?"]
+        assert _shown_questions(panel) == ["Third?"]
+        assert panel._discarded_question_ids == set()
+
+
+async def test_refused_first_question_shows_unavailable_and_can_retry_in_card(tmp_path: Any) -> None:
+    """P2 #2: a refused first question shows unavailable, returns text to the composer, and retries as a fresh thread."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        controller = app.screen._btw
+
+        class _ToggleBus(_AdmittingBus):
+            def __init__(self) -> None:
+                super().__init__()
+                self.accept = False
+
+            async def publish(self, event: Any) -> None:
+                self.published.append(event)
+                if isinstance(event, SideQuestionRequested):
+                    event.accepted = self.accept
+
+        bus = _ToggleBus()
+        _swap_bus(controller, bus)
+
+        controller.ask("s1", "Initial?")
+        await wait_for(lambda: any(isinstance(e, SideQuestionRequested) for e in bus.published), pilot=pilot)
+        await _settle(app, pilot)
+
+        (first_req,) = [e for e in bus.published if isinstance(e, SideQuestionRequested)]
+        error = panel.query_one("#btw-error", Static)
+        assert error.display is True
+        assert "unavailable" in str(error.content)
+        assert not panel.running
+        assert _composer(panel).text == "Initial?"
+        assert controller._unadmitted_thread_id == first_req.request_id
+
+        # Once the engine is ready, retrying directly from the card starts a fresh thread (empty thread_id).
+        bus.accept = True
+        composer = _composer(panel)
+        composer.focus()
+        assert panel.query_one(BtwInputRow).begin_submit() is not None
+        controller.submit_follow_up(panel.thread_id, "Initial?")
+        await wait_for(
+            lambda: len([e for e in bus.published if isinstance(e, SideQuestionRequested)]) == 2,
+            pilot=pilot,
+        )
+        await _settle(app, pilot)
+
+        second_req = [e for e in bus.published if isinstance(e, SideQuestionRequested)][-1]
+        assert second_req.thread_id == ""
+        assert controller._unadmitted_thread_id == ""
+        assert first_req.request_id not in panel._drafts
+        assert _composer(panel).text == ""
+        assert panel.query_one(BtwInputRow)._submitting is False
+        assert _shown_questions(panel) == ["Initial?"]
+
+        origin = _side_origin("s1", second_req.request_id)
+        await controller.on_delta(
+            InvocationContentDelta(
+                origin=origin, agent_name="", segment_id="s1", channel="answer", text="Ready answer."
+            )
+        )
+        await controller.on_finished(
+            InvocationContentFinished(
+                origin=origin, agent_name="", segment_id="s1", channel="answer", status="completed"
+            )
+        )
+        await _settle(app, pilot)
+        assert _shown_questions(panel) == ["Initial?"]
+        assert _shown_answers(panel) == ["Ready answer."]
+        assert not panel.running

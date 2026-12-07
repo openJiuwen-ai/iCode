@@ -63,7 +63,7 @@ _SAVE_FAILED = msg(
 )
 _TITLE = msg("tui.btw.title", fallback="Side Questions")
 _THINKING = msg("tui.btw.thinking", fallback="Thinking...")
-_FAILED = msg("tui.btw.failed", fallback="The side question could not finish. Close it and ask again.")
+_FAILED = msg("tui.btw.failed", fallback="The side question could not finish. Ask again to retry.")
 _QUESTION = msg("tui.btw.question", fallback="Question")
 _ANSWER = msg("tui.btw.answer", fallback="Answer")
 _FOLLOW_UP_PLACEHOLDER = msg("tui.btw.follow_up_placeholder", fallback="Ask a follow-up...")
@@ -132,9 +132,17 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         header. As the chat pulls to an answer or error that lands after its reader scrolled up, it brings this
         one in once; scrolling away afterwards ends the following.
         """
+        # Sync the expected baseline to the current scroll position so a viewport growth clamp
+        # (e.g. hiding #btw-queued or clearing a multi-line composer) does not trip watch_scroll_y
+        # into mistaking the clamp for a user scroll and aborting this reveal.
+        self._reveal_scroll_y = self.scroll_y
         self._reveal_target = target
         self._reveal_row = row or target
         self.call_later(self._reveal_output)
+
+    def clear_pending_pull(self) -> None:
+        """Retire any prior round's unconsumed bottom pull when a new round begins."""
+        self._pull_target = None
 
     def on_resize(self) -> None:
         self.call_later(self._reveal_output)
@@ -151,8 +159,9 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         if not composed_live(self) or target is None or row is None or not composed_live(row) or not target.display:
             return
         top = target.virtual_region
-        if not top.width or not row.region.width:
-            # Just shown, not laid out yet: its place reads as the page's top. Look again once it is.
+        if not top.width or not row.region.width or top.bottom > self.virtual_size.height:
+            # Just shown, or its rows are not yet reflected in the page's own virtual_size:
+            # wait for layout/virtual_size so we do not clamp against a stale max_scroll_y.
             if self.region.width:
                 self.call_after_refresh(self._reveal_output)
             return
@@ -195,6 +204,7 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         # trailing margin leaves below it: a cramped card keeps the newest text in view.
         height = self.scrollable_content_region.height
         bottom = min(max(target.virtual_region.bottom - height, 0), self.max_scroll_y)
+        self._reveal_scroll_y = bottom
         self.scroll_to(y=bottom, animate=False, immediate=True)
 
     def user_scroll_page(self, direction: int) -> None:
@@ -220,6 +230,10 @@ class BtwPage(VerticalScroll, can_focus_children=False):
 
 class BtwQuestion(UserMessage):
     """The question, shown as the main chat shows what the user sent, under a plain label."""
+
+    def __init__(self, text: str, *, request_id: str = "") -> None:
+        super().__init__(text)
+        self.request_id = request_id
 
     def _copy_label(self) -> str:
         return render_str(widget_localizer(self), _QUESTION.bind())
@@ -655,6 +669,12 @@ class BtwPanel(Vertical):
         """Per-thread follow-up drafts (P1): they survive the card closing, not the session."""
         self._round_appends = False
         """Whether the running round appends after this thread's turns (a follow-up) or replaces."""
+        self._unanswered_request_id = ""
+        """Trailing round that ended without an answer (interrupted/failed/unavailable); cleared on next submit."""
+        self._discarded_question_ids: set[str] = set()
+        """Superseded unanswered round ids whose questions are removed (or skipped) on the next submit."""
+        self._answered_request_id = ""
+        """Current round whose completed answer entered finish(); protects it from late interrupt marking."""
         self._history_index: int | None = None
         self._history_total = 0
 
@@ -786,19 +806,44 @@ class BtwPanel(Vertical):
                 async with self._content_lock:
                     if not current():
                         return
+                    if question is not None and request_id and request_id in self._discarded_question_ids:
+                        self._discarded_question_ids.discard(request_id)
+                        return
                     with self.app.batch_update():
                         # A record's own answer replaces any it showed, as a repeated completion does.
                         kinds = "BtwQuestion, BtwAnswer" if question is not None else "BtwAnswer"
-                        old = [] if append else list(page.query_children(kinds))
+                        old: list[Widget]
+                        removed_discarded_ids: tuple[str, ...] = ()
+                        if not append:
+                            old = list(page.query_children(kinds))
+                        elif question is not None and self._discarded_question_ids:
+                            discarded = [
+                                widget
+                                for widget in page.query_children(BtwQuestion)
+                                if widget.request_id and widget.request_id in self._discarded_question_ids
+                            ]
+                            old = list(discarded)
+                            removed_discarded_ids = tuple(widget.request_id for widget in discarded)
+                        else:
+                            old = []
                         # A replaced answer takes a selection in it along, as a new record does with the page's.
                         page.clear_selection_in(old)
                         if old:
                             await self._remove_messages(old)
+                            if removed_discarded_ids:
+                                self._discarded_question_ids.difference_update(removed_discarded_ids)
                             if not current():
                                 return
-                        if question is not None and not append:
+                            if question is not None and request_id and request_id in self._discarded_question_ids:
+                                self._discarded_question_ids.discard(request_id)
+                                if not any(page.query_children("BtwQuestion, BtwAnswer")):
+                                    page.start_at_top()
+                                return
+                        if question is not None and (
+                            not append or (old and not any(page.query_children("BtwQuestion, BtwAnswer")))
+                        ):
                             page.start_at_top()
-                        shown: list[Widget] = [BtwQuestion(question)] if question else []
+                        shown: list[Widget] = [BtwQuestion(question, request_id=request_id)] if question else []
                         # Parse only after mounting: failures belong to this card, not the App.
                         if answer is not None:
                             reply = BtwAnswer()
@@ -903,6 +948,11 @@ class BtwPanel(Vertical):
         self._drafts.clear()
         self.query_one(BtwInputRow).reset_draft()
 
+    def discard_thread_draft(self, thread_id: str) -> None:
+        """Drop any cached draft for an unadmitted thread that can never be reopened."""
+        if thread_id:
+            self._drafts.pop(thread_id, None)
+
     def set_composer_sending(self, sending: bool) -> None:
         self.query_one(BtwInputRow).set_sending(sending)
 
@@ -975,7 +1025,19 @@ class BtwPanel(Vertical):
         input.focus()
         return True
 
+    def _reset_round_tracking(self) -> None:
+        self._unanswered_request_id = ""
+        self._discarded_question_ids.clear()
+        self._answered_request_id = ""
+
     def begin(self, request_id: str, question: str, *, thread_id: str = "", append: bool = False) -> None:
+        if append:
+            if self._unanswered_request_id:
+                self._discarded_question_ids.add(self._unanswered_request_id)
+                self._unanswered_request_id = ""
+            self._answered_request_id = ""
+        else:
+            self._reset_round_tracking()
         self.request_id = request_id
         self.running = True
         self._round_appends = append
@@ -984,6 +1046,7 @@ class BtwPanel(Vertical):
             self.set_history_position(None, 0)
         else:
             self._sync_pager_buttons()
+        self.query_one(BtwPage).clear_pending_pull()
         self.query_one("#btw-error").display = False
         thinking = self.query_one(BtwThinking)
         thinking.display = True
@@ -995,6 +1058,9 @@ class BtwPanel(Vertical):
     async def finish(self, request_id: str, answer: str) -> None:
         if self.request_id != request_id:
             return
+        self._answered_request_id = request_id
+        if self._unanswered_request_id == request_id:
+            self._unanswered_request_id = ""
         # The thinking row stays until the answer takes its place: with neither, the page would jump to its top.
         if (task := self._show(None, answer, request_id, append=self._round_appends)) is not None:
             await _await_update(task)
@@ -1006,6 +1072,9 @@ class BtwPanel(Vertical):
     def fail(self, request_id: str, *, blocked_reason: str | None = None) -> None:
         if self.request_id != request_id:
             return
+        if self._answered_request_id == request_id:
+            self._answered_request_id = ""
+        self._unanswered_request_id = request_id
         self.running = False
         self._stop_thinking()
         self.set_composer_sending(False)
@@ -1019,6 +1088,8 @@ class BtwPanel(Vertical):
         """The running round was stopped: the card stays open, its question kept."""
         if self.request_id != request_id:
             return
+        if self._answered_request_id != request_id:
+            self._unanswered_request_id = request_id
         self.running = False
         self._stop_thinking()
         self.set_composer_sending(False)
@@ -1032,6 +1103,9 @@ class BtwPanel(Vertical):
         """Admission refused the round (the engine busy, an unknown thread): it never ran."""
         if self.request_id != request_id:
             return
+        if self._answered_request_id == request_id:
+            self._answered_request_id = ""
+        self._unanswered_request_id = request_id
         self.running = False
         self._stop_thinking()
         self.set_composer_sending(False)
@@ -1042,6 +1116,7 @@ class BtwPanel(Vertical):
         self.query_one(BtwPage).pull_to_bottom(self.query_one("#btw-error"))
 
     def show_history_notice(self, request_id: str, *, loading: bool = False, reveal: bool = True) -> None:
+        self._reset_round_tracking()
         self.request_id = request_id
         self.running = False
         self._stop_thinking()
@@ -1073,6 +1148,7 @@ class BtwPanel(Vertical):
 
     async def show_thread(self, request_id: str, entries: Sequence[SideQuestionEntry], thread_id: str) -> None:
         """Show one saved thread's turns in order; drafts swap with the thread."""
+        self._reset_round_tracking()
         self.request_id = request_id
         self.running = False
         self._stop_thinking()
@@ -1188,6 +1264,7 @@ class BtwPanel(Vertical):
 
     def close_question(self) -> None:
         self._save_current_draft()
+        self._reset_round_tracking()
         self.request_id = ""
         self.thread_id = ""
         self.running = False
