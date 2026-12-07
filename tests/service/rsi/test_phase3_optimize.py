@@ -413,6 +413,38 @@ def test_synthesize_passing_case_keeps_regexes_valid(tmp_path: Path) -> None:
     assert judged.passed, judged.findings
 
 
+@pytest.mark.parametrize(
+    ("expect", "expected_response"),
+    [
+        # A ^-anchored regex only passes when its literal precedes the contains
+        # text; the fixed-base construction could not express that ordering.
+        (
+            ScriptExpect(response_contains=("bar",), response_regex=("foo", "^foo")),
+            "foo bar",
+        ),
+        # Beyond the permutation cap, reversing the contains text dodges a
+        # forbidden "a b" that the declaration order otherwise always emits.
+        (
+            ScriptExpect(
+                response_contains=("a", "b", "c", "d", "e", "f", "g"),
+                response_not_contains=("a b",),
+                response_regex=("g",),
+            ),
+            "g f e d c b a",
+        ),
+    ],
+)
+def test_synthesize_passing_case_reorders_segments(
+    tmp_path: Path, expect: ScriptExpect, expected_response: str
+) -> None:
+    case = RsiCase(case_id="c1", prompt="p", expect=expect)
+    result = _synthesize_passing_case(case, tmp_path)
+    assert result.error is None
+    assert result.response_text == expected_response
+    judged = judge_case(case, response_text=result.response_text, workdir=tmp_path, dataset_dir=tmp_path)
+    assert judged.passed, judged.findings
+
+
 def test_synthesize_response_skips_orderings_when_preferred_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     """A passing preferred response returns before any alternate ordering is built."""
 

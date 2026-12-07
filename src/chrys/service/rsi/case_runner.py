@@ -204,6 +204,28 @@ def _compose_segments(segments: tuple[_Segment, ...] | list[_Segment], *, fallba
     return text
 
 
+def _compose_ordered(segments: tuple[_Segment, ...] | list[_Segment], *, fallback: str = "ok") -> str:
+    """Compose segments in the exact order given, skipping satisfied literals.
+
+    ``_compose_segments`` keeps contain texts as a fixed base so duplicate
+    literals survive in the preferred text; this variant honors the segment
+    order, so a regex literal may land before a contain text (e.g. an anchored
+    ``^foo`` before ``bar``).  A contain literal is appended only when it is not
+    already a substring, and a regex literal only when the text built so far
+    does not match it.  Callers re-validate the result against the full response
+    checks.
+    """
+    text = ""
+    for kind, value in segments:
+        if kind == "contains":
+            if value in text:
+                continue
+        elif re.search(value, text) is not None:
+            continue
+        text = f"{text} {value}" if text else value
+    return text or fallback
+
+
 def _segments(contains: list[str], patterns: list[str], *, dedup: bool = True) -> list[_Segment]:
     """Build the segment list; ``dedup`` drops repeated literals for orderings."""
     if dedup:
@@ -258,12 +280,22 @@ def _candidate_orderings(contains: list[str], patterns: list[str]) -> Iterator[s
         for order in itertools.permutations(segments):
             for fallback in fallbacks:
                 yield _compose_segments(order, fallback=fallback)
+        # The fixed-base construction always puts contain texts first, which
+        # cannot satisfy an anchored regex when a contain text must follow it.
+        # Fall back to order-respecting compositions (regex may precede text).
+        for order in itertools.permutations(segments):
+            for fallback in fallbacks:
+                yield _compose_ordered(order, fallback=fallback)
         return
-    # Too many segments for every permutation.  Keep ``response_contains`` in
-    # declaration order and only reverse the regex literals: contains text is
-    # independent, while one regex literal can invalidate another.
+    # Too many segments for every permutation.  Yield the declaration order and
+    # its reversals (regex and contain text independently): contain order rarely
+    # matters, but reversing it can dodge a ``response_not_contains`` that only
+    # matches the declaration order, while one regex literal can invalidate
+    # another.
     contains_segments = [segment for segment in segments if segment[0] == "contains"]
     regex_segments = [segment for segment in segments if segment[0] == "regex"]
     for fallback in fallbacks:
         yield _compose_segments([*contains_segments, *regex_segments], fallback=fallback)
         yield _compose_segments([*contains_segments, *reversed(regex_segments)], fallback=fallback)
+        yield _compose_segments([*reversed(contains_segments), *regex_segments], fallback=fallback)
+        yield _compose_segments([*reversed(contains_segments), *reversed(regex_segments)], fallback=fallback)
