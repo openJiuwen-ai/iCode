@@ -204,9 +204,13 @@ def _compose_segments(segments: tuple[_Segment, ...] | list[_Segment], *, fallba
     return text
 
 
-def _segments(contains: list[str], patterns: list[str]) -> list[_Segment]:
-    segments: list[_Segment] = [("contains", value) for value in dict.fromkeys(contains)]
-    segments.extend(("regex", value) for value in dict.fromkeys(patterns))
+def _segments(contains: list[str], patterns: list[str], *, dedup: bool = True) -> list[_Segment]:
+    """Build the segment list; ``dedup`` drops repeated literals for orderings."""
+    if dedup:
+        contains = list(dict.fromkeys(contains))
+        patterns = list(dict.fromkeys(patterns))
+    segments: list[_Segment] = [("contains", value) for value in contains]
+    segments.extend(("regex", value) for value in patterns)
     return segments
 
 
@@ -222,7 +226,9 @@ def _synthesize_response(expect: ScriptExpect) -> str:
     contains = list(expect.response_contains)
     patterns = list(expect.response_regex)
 
-    legacy = _compose_segments(_segments(contains, patterns))
+    # Preserve duplicate literals so a previously passing case keeps its exact
+    # text (e.g. response_contains=["done", "done"] with regex "^done done$").
+    legacy = _compose_segments(_segments(contains, patterns, dedup=False))
     if _response_satisfies(expect, legacy):
         return legacy
 

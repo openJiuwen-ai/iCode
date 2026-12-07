@@ -385,6 +385,11 @@ async def test_optimize_stub_synthesizes_regex_response(tmp_path: Path) -> None:
             ),
             "status details result format 2026 1 ok(?!.*\\d)",
         ),
+        # Duplicate contains are preserved so the preferred text keeps matching.
+        (
+            ScriptExpect(response_contains=("done", "done"), response_regex=("^done done$",)),
+            "done done",
+        ),
     ],
 )
 def test_synthesize_passing_case_keeps_existing_response(
