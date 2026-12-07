@@ -29,6 +29,7 @@ Isolation rules:
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import shutil
 import stat
@@ -396,6 +397,30 @@ def _require_git_repo(path: Path) -> None:
         raise RsiBadRequest(f"workdir strategy requires a git repository at {path}; use strategy=copy for plain trees")
 
 
+def _git_timeout_from_env() -> float:
+    """Resolve the git timeout, tolerating malformed input.
+
+    ``int(os.environ.get(...))`` used to raise a bare ``ValueError`` for values
+    like ``"120s"``, ``"2m"`` or ``""`` (exported-but-empty), and that error
+    escaped ``_run_git``'s "git failures become RsiBadRequest" contract. A
+    non-positive value is also rejected up front: ``timeout<=0`` makes
+    ``subprocess.run`` treat the call as instantly expired, which is never
+    what an operator means by "0".
+    """
+    raw = os.environ.get("CHRS_WORKDIR_GIT_TIMEOUT", "120")
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise RsiBadRequest(
+            f"CHRS_WORKDIR_GIT_TIMEOUT must be a number of seconds, got {raw!r}"
+        ) from exc
+    if not math.isfinite(value) or value <= 0:
+        raise RsiBadRequest(
+            f"CHRS_WORKDIR_GIT_TIMEOUT must be a positive number of seconds, got {raw!r}"
+        )
+    return value
+
+
 def _run_git(
     args: list[str],
     *,
@@ -406,7 +431,7 @@ def _run_git(
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", *args]
     if timeout is None:
-        timeout = int(os.environ.get("CHRS_WORKDIR_GIT_TIMEOUT", "120"))
+        timeout = _git_timeout_from_env()
     try:
         result = subprocess.run(  # noqa: S603
             command,
@@ -421,6 +446,14 @@ def _run_git(
             timeout=timeout,
             **windows_hidden_subprocess_kwargs(),
         )
+    except subprocess.TimeoutExpired as exc:
+        # TimeoutExpired 继承 SubprocessError -> Exception，不是 OSError 子类，
+        # 下面两个 except 都接不住。不转换的话异常会穿过 _run_git 的
+        # "git 失败一律 RsiBadRequest" 契约，调用方（evaluator._run_case 等只捕
+        # RsiBadRequest）无力处理，超时会中断整套评估并跳过 scorecard 生成。
+        raise RsiBadRequest(
+            f"git {' '.join(args)} timed out after {timeout:g}s"
+        ) from exc
     except FileNotFoundError as exc:
         raise RsiBadRequest("git is required for workdir seeds that hold git repositories") from exc
     except OSError as exc:
