@@ -22,6 +22,8 @@ from chrys.service.state.store import JsonFileStateStore
 from tests.support.engines import AgentEngineFactory
 from tests.support.pipeline_helpers import make_mock_settings_and_registry
 
+pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
+
 
 @pytest.mark.parametrize("stream", [False, True], ids=["blocking", "streaming"])
 async def test_main_usage_inline_shutdown_returns_but_external_shutdown_waits_for_delivery(

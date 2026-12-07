@@ -32,6 +32,7 @@ from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.text.draft_references import DraftReference
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import make_chrys_app
+from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for
 
 
@@ -1473,7 +1474,7 @@ async def test_queued_follow_up_preserves_quote_label_on_cancel_and_expands_on_d
         assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "quoted excerpt")
 
         # Clicking the queued label still opens its preview dialog.
-        await pilot.click(composer, offset=(2, 0))
+        await click_when_settled(pilot, composer, offset=(2, 0))
         await wait_for(lambda: isinstance(app.screen, ReferencePreviewDialog) and app.screen.is_mounted, pilot=pilot)
         await pilot.press("escape")
         await wait_for(
