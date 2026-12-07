@@ -859,3 +859,126 @@ async def test_failed_active_round_returns_queued_follow_up_to_composer_and_clea
         directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
         saved = load_side_questions(directory, session.session_id())
         assert [entry.question for entry in saved] == ["Seed?", expected_sent]
+
+
+async def test_cancelled_round_slow_cleanup_during_next_round_render_keeps_queued_follow_up(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2E regression: R1 finishing cancellation cleanup while R2 parses its answer must not drop R3 queued behind R2."""
+    r1_entered = asyncio.Event()
+    r1_cleanup_entered = asyncio.Event()
+    r1_cleanup_release = asyncio.Event()
+    r2_entered = asyncio.Event()
+    r2_release = asyncio.Event()
+    r2_parse_entered = asyncio.Event()
+    r2_parse_release = asyncio.Event()
+    original_show_text = BtwAnswer.show_text
+
+    async def gated_show_text(self: BtwAnswer, text: str) -> None:
+        if text == "Second answer.":
+            r2_parse_entered.set()
+            await r2_parse_release.wait()
+        await original_show_text(self, text)
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        if question == "First?":
+            r1_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                r1_cleanup_entered.set()
+                await r1_cleanup_release.wait()
+                raise
+        if question == "Second?":
+            r2_entered.set()
+            await r2_release.wait()
+            return "Second answer."
+        return f"Answer to {question}"
+
+    monkeypatch.setattr(BtwAnswer, "show_text", gated_show_text)
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        controller = session.main._btw
+        composer = panel.query_one(BtwFollowUpInput)
+        queued = panel.query_one("#btw-queued", Static)
+        owner = session.engine._side_questions
+
+        try:
+            session.chat.load_text("/btw First?")
+            session.bar.submit_input()
+            await wait_for(r1_entered.is_set, pilot=session.pilot, description="R1 reached model call")
+            r1_task = next(iter(owner._run_tasks))
+
+            # Interrupt R1 so it pauses inside async cancellation cleanup (e.g. client.aclose()).
+            await click_when_settled(session.pilot, "#btw-follow-up-send")
+            await wait_for(
+                lambda: r1_cleanup_entered.is_set() and not panel.running and owner._active is None,
+                pilot=session.pilot,
+                description="R1 interrupted and paused in async cleanup",
+            )
+
+            # Resubmit R2 and queue R3 behind R2.
+            composer.focus()
+            composer.load_text("Second?")
+            await session.pilot.press("enter")
+            await wait_for(r2_entered.is_set, pilot=session.pilot, description="R2 active on engine")
+
+            composer.load_text("Third?")
+            await session.pilot.press("enter")
+            await wait_for(
+                lambda: bool(controller._pending_id) and owner._pending is not None and queued.display,
+                pilot=session.pilot,
+                description="R3 queued behind R2",
+            )
+
+            # Let R2 succeed and pause inside markdown rendering (owner._active is now None, R3 is pending).
+            r2_release.set()
+            await wait_for(
+                lambda: r2_parse_entered.is_set() and owner._active is None,
+                pilot=session.pilot,
+                description="R2 cleared _active and entered markdown rendering",
+            )
+
+            # Now finish R1's cancellation cleanup inside R2's render window.
+            r1_cleanup_release.set()
+            await wait_for(r1_task.done, pilot=session.pilot, description="R1 cleanup task finished")
+            await session.pilot.pause()
+
+            # R3 must remain queued on both engine and UI, never dropped back to draft.
+            assert owner._pending is not None
+            assert bool(controller._pending_id)
+            assert queued.display is True
+            assert composer.read_only is True
+            assert composer.text == "Third?"
+
+            # Finishing R2's markdown render dequeues and completes R3 cleanly.
+            r2_parse_release.set()
+            await wait_for(
+                lambda: not panel.running and not controller.busy and shown_answer(panel) == "Answer to Third?",
+                pilot=session.pilot,
+                description="R3 dequeued after R2 and completed",
+            )
+            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+            assert [message.text for message in panel.query(BtwQuestion) if not message._pruning] == [
+                "Second?",
+                "Third?",
+            ]
+            directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
+            saved = load_side_questions(directory, session.session_id())
+            assert [entry.question for entry in saved] == ["Second?", "Third?"]
+        finally:
+            r1_cleanup_release.set()
+            r2_release.set()
+            r2_parse_release.set()
+            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()), return_exceptions=True)

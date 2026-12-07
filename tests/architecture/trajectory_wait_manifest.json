@@ -1969,7 +1969,7 @@
     },
     "chrys.orchestration.engine.side_questions": {
       "SideQuestions._dequeue_pending": [
-        ["wrapper", "await self._drop_pending(notify=True)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"],
+        ["wrapper", "await self._drop_pending(notify=True, owner_generation=owner_generation)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"],
         ["awaitable", "await pending.emitter.publish(InvocationSideQuestionStarted(origin=pending.emitter.origin))", "execution-state-notification"]
       ],
       "SideQuestions._drop_pending": [
@@ -1992,8 +1992,8 @@
         ["awaitable", "await projector.finish('completed')", "execution-state-notification"],
         ["awaitable", "await active.emitter.publish(InvocationSideQuestionFailed(origin=active.emitter.origin, session_id=active.emitter.origin.session_id))", "execution-state-notification"],
         ["awaitable", "await active.emitter.publish(InvocationSideQuestionEnded(origin=active.emitter.origin))", "execution-state-notification"],
-        ["wrapper", "await self._dequeue_pending()", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._dequeue_pending"],
-        ["wrapper", "await self._drop_pending(notify=True)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"]
+        ["wrapper", "await self._dequeue_pending(owner_generation=active.generation)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._dequeue_pending"],
+        ["wrapper", "await self._drop_pending(notify=True, owner_generation=active.generation)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"]
       ],
       "SideQuestions._stop": [
         ["awaitable", "await cancelled.emitter.publish(InvocationSideQuestionEnded(origin=cancelled.emitter.origin))", "execution-state-notification"],
@@ -2002,7 +2002,7 @@
       ],
       "SideQuestions.cancel": [
         ["awaitable", "await cancelled.emitter.publish(InvocationSideQuestionEnded(origin=cancelled.emitter.origin))", "execution-state-notification"],
-        ["wrapper", "await self._drop_pending(notify=True)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"]
+        ["wrapper", "await self._drop_pending(notify=True, owner_generation=cancelled.generation)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"]
       ],
       "SideQuestions.close": [
         ["wrapper", "await self.quiesce()", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions.quiesce"]
