@@ -210,3 +210,5 @@ When restoring a session with `icode run -s`, startup reads the saved session's 
 Help, version, read-only workflow listing and workspace management (`workspace` / `workspaces`) do not require the sandbox package. Workspace management edits saved definitions; agent runs in those workspaces still follow the sandbox policy. `workflow validate` executes workflow top-level code and remains protected, as does `workflow run`. A literal `--help` after the argument separator `--` does not bypass protection.
 
 The failure policy uses the settings loader's whitespace and case normalization, so `" warn "` means `warn`. Invalid sandbox environment values produce a diagnostic naming the variable, without echoing its value, and retain the lower-priority policy; they cannot silently turn off an enabled user request.
+
+When resuming with -s and -C, naming the registered workspace’s current primary directory retains its reference directories, including equivalent relative or symbolic-link paths. Choosing another directory leaves that workspace. Temporary sandbox grants end when the logical answer completes or is stopped; steering the same answer does not start a new turn.
