@@ -43,6 +43,17 @@ def order_side_questions(entries: tuple[SideQuestionEntry, ...]) -> tuple[SideQu
     return tuple(sorted(entries, key=lambda entry: datetime.fromisoformat(entry.created_at)))
 
 
+def entry_thread_id(entry: SideQuestionEntry) -> str:
+    """The thread an entry belongs to: its explicit id, else its own creation time.
+
+    Legacy files written before thread ids existed carry no ``thread_id`` (or an
+    empty one); each such entry is its own single-turn thread, identified by the
+    timestamp that is unique within a file. Every grouping or membership check
+    goes through this helper so legacy and threaded entries resolve the same way.
+    """
+    return entry.thread_id or entry.created_at
+
+
 def load_side_questions(directory: Path, session_id: str) -> tuple[SideQuestionEntry, ...]:
     """An absent file is empty; an invalid file must never be silently overwritten."""
     if not session_id:
@@ -68,6 +79,12 @@ def load_side_questions(directory: Path, session_id: str) -> tuple[SideQuestionE
             raise ValueError("Invalid side question entry")
         if datetime.fromisoformat(item["created_at"]).utcoffset() is None:
             raise ValueError("Side question timestamps require a timezone")
+        raw_thread_id = item.get("thread_id", "")
+        # Missing or empty: a legacy single-turn entry, resolved by entry_thread_id.
+        # Present but not a string: the file is invalid.
+        if not isinstance(raw_thread_id, str):
+            raise ValueError("Invalid side question entry")
+        thread_id = raw_thread_id.strip()
         has_turn = "turn_number" in item or "is_mid_turn" in item
         has_item_id = "last_item_id" in item
         if has_item_id and item["last_item_id"] is None:
@@ -81,15 +98,19 @@ def load_side_questions(directory: Path, session_id: str) -> tuple[SideQuestionE
             )
         else:
             position = None
-        entries.append(SideQuestionEntry(item["created_at"], item["question"], item["answer"], position=position))
+        entries.append(
+            SideQuestionEntry(item["created_at"], item["question"], item["answer"], thread_id, position=position)
+        )
     return order_side_questions(tuple(entries))
 
 
 def _entry_dict(entry: SideQuestionEntry) -> dict[str, str | int | bool | None]:
+    """Serialize one entry, materializing any implicit thread id and keeping position fields flat."""
     item: dict[str, str | int | bool | None] = {
         "created_at": entry.created_at,
         "question": entry.question,
         "answer": entry.answer,
+        "thread_id": entry_thread_id(entry),
     }
     if entry.position is not None:
         item.update(turn_number=entry.position.turn_number, is_mid_turn=entry.position.is_mid_turn)

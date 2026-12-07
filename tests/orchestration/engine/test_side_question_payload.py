@@ -109,6 +109,8 @@ async def _run_side_question(monkeypatch: pytest.MonkeyPatch, runtime_meta: Any)
         operation=SimpleNamespace(invalidate=lambda _reason: None),
         cancelled=False,
         writes_cancelled=threading.Event(),
+        thread_id="q1",
+        follow_up=False,
     )
     side._active = active  # the question has to be the live one for the run to start
     await side._run(
@@ -133,6 +135,8 @@ async def test_a_side_question_payload_carries_usage_and_system_prompt(monkeypat
     assert payload["injected"] is False
     assert payload["usage"]["input_tokens"] == 100
     assert payload["usage"]["total_tokens"] == 150
+    # A first question says nothing about follow-ups: a missing marker reads as false.
+    assert "side_question_follow_up" not in payload
 
 
 async def test_a_side_question_reports_the_prompt_its_own_call_reads(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -275,6 +279,7 @@ async def test_side_question_position_matches_its_snapshot(
             request.timestamp.isoformat(),
             "Why?",
             "Side answer",
+            "position",
             position=SideQuestionPosition(*expected, last_item_id=last_item_id),
         ),
     )
@@ -290,7 +295,7 @@ async def test_side_question_keeps_position_while_main_turn_advances(
     await ask(engine, "First task")
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def held_answer(profile, *, session_id, session_dir, question, context, reminders=()):
+    async def held_answer(profile, *, session_id, session_dir, question, context, reminders=(), thread_history=()):
         entered.set()
         await release.wait()
         return "Side answer"
@@ -322,6 +327,7 @@ async def test_side_question_keeps_position_while_main_turn_advances(
                 request.timestamp.isoformat(),
                 "Why?",
                 "Side answer",
+                "held",
                 position=SideQuestionPosition(1, False, last_item_id=last_item_id),
             ),
         )
@@ -431,6 +437,51 @@ async def test_side_question_stays_mid_turn_during_whole_run_retry_backoff(
             request.timestamp.isoformat(),
             "Why?",
             "Side answer",
+            "backoff",
             position=SideQuestionPosition(2, True, last_item_id=None),
         ),
+    )
+
+
+async def test_follow_up_persists_thread_id_and_updated_position_after_main_turn(
+    agent_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = JsonFileStateStore(tmp_path / "sessions")
+    engine = await start_workspace_engine(agent_engine, monkeypatch, tmp_path, store=store)
+    await ask(engine, "First task")
+    answer = create_autospec(side_questions.answer_side_question, return_value="Side answer")
+    monkeypatch.setattr(side_questions, "answer_side_question", answer)
+
+    first = SideQuestionRequested(session_id=engine.session_id, request_id="thread-root", question="First?")
+    await engine.event_bus.publish(first, raise_handler_errors=True)
+    assert first.accepted
+    await side_answer_settled(engine)
+
+    await ask(engine, "Second task")
+    follow_up = SideQuestionRequested(
+        session_id=engine.session_id, request_id="follow-up-1", question="Second?", thread_id="thread-root"
+    )
+    await engine.event_bus.publish(follow_up, raise_handler_errors=True)
+    assert follow_up.accepted
+    await side_answer_settled(engine)
+
+    directory = store.session_dir(engine.session_id)
+    saved = load_side_questions(directory, engine.session_id)
+    assert len(saved) == 2
+    assert [(entry.question, entry.thread_id) for entry in saved] == [
+        ("First?", "thread-root"),
+        ("Second?", "thread-root"),
+    ]
+    assert saved[0].position is not None and saved[1].position is not None
+    assert (saved[0].position.turn_number, saved[0].position.is_mid_turn) == (1, False)
+    assert (saved[1].position.turn_number, saved[1].position.is_mid_turn) == (2, False)
+    assert saved[0].position.last_item_id is not None
+    assert saved[1].position.last_item_id is not None
+    assert saved[0].position.last_item_id != saved[1].position.last_item_id
+    btw = json.loads((directory / "btw.json").read_text(encoding="utf-8"))
+    assert all(
+        set(item) == {"created_at", "question", "answer", "thread_id", "turn_number", "is_mid_turn", "last_item_id"}
+        for item in btw["items"]
     )

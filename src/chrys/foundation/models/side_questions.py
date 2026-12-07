@@ -67,7 +67,13 @@ class SideQuestionPosition:
 
 @dataclass(frozen=True, slots=True)
 class SideQuestionEntry:
-    """A completed side question with optional request-time position metadata.
+    """One completed question/answer turn, with thread identity and optional position metadata.
+
+    ``thread_id`` is the first question's ``request_id`` (a uuid4 hex). Empty
+    on legacy entries written before threads existed: readers derive the
+    thread as the entry's own ``created_at`` via
+    ``chrys.service.session.side_questions.entry_thread_id``; the writer side
+    never persists an empty id for a new turn.
 
     ``position`` is ``None`` for legacy ``btw.json`` entries written before
     position metadata was recorded; on disk the position fields stay flat for
@@ -77,4 +83,5 @@ class SideQuestionEntry:
     created_at: str
     question: str
     answer: str
+    thread_id: str = ""
     position: SideQuestionPosition | None = None
