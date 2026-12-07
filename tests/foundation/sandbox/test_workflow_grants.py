@@ -1,0 +1,89 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Actual workflow scheduling and file tools under the real process sandbox."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from .conftest import Sandbox, needs_kernel
+from .test_tools_and_attacks import TOOLS
+
+pytestmark = needs_kernel
+
+_WORKFLOW = r"""
+from pathlib import Path
+import pytest
+from chrys.service.llm.mock import MockChatClient, MockResponse
+from tests.orchestration.workflows._hosting import (
+    make_workdir, patch_runtime, write_workflow, make_host, make_profile, confirm, run as run_workflow,
+)
+from tests.orchestration.workflows.test_agent_node_retry import _hold_node_deadline, _workflow, _NODE_TIMEOUT
+from tests.support.waiting import wait_for, ENGINE_TURN_TIMEOUT
+
+async def scenario():
+    patch=pytest.MonkeyPatch()
+    project=make_workdir(Path(WS))
+    G=os.path.join(GRANT, 'f.txt')
+    responses=[MockResponse(tool_calls=[('read_file','read-granted',{'path':G})])]
+    if ENDING in ('stop','retry'):
+        responses.append(MockResponse(text='never',delay=3600))
+    responses.append(MockResponse(text='workflow complete'))
+    model=MockChatClient(responses=responses)
+    patch_runtime(patch,[MockChatClient(responses=[]),model],builtin_tools=True)
+    expire=_hold_node_deadline(patch)
+    write_workflow(project,'review',_workflow(max_attempts=2,timeout=_NODE_TIMEOUT))
+    host=make_host(Path(CONFIG),project=project,profiles=[make_profile(builtins=['filesystem.read'])])
+    task=None
+    try:
+        await confirm(host,'review')
+        task=asyncio.create_task(run_workflow(host,'review',input_text='Read @'+G))
+        if ENDING in ('stop','retry'):
+            await wait_for(lambda:len(model.call_history)==2 or task.done(),timeout=ENGINE_TURN_TIMEOUT)
+            assert not task.done()
+            scope=host.workflow_session_id
+            results['during']={'ok':True,'value':[g.kind for g in RT.grants.entries(scope)]}
+            if ENDING=='stop': await host.cancel_workflow()
+            else: expire.set()
+        outcome,events=await task
+        scope=host.workflow_session_id
+        results['outcome']={'ok':True,'value':outcome.outcome.value}
+        results['scope']={'ok':True,'value':scope}
+        results['model_calls']={'ok':True,'value':len(model.call_history)}
+        messages=model.call_history[-1][0]
+        results['read_results']={'ok':True,'value':json.dumps([m.to_dict() for m in messages if any(c.type=='function_result' for c in m.contents)])}
+        results['after']={'ok':True,'value':[g.kind for g in RT.grants.entries(scope)]}
+        # A new operation in the same workflow session cannot reuse the ended grant.
+        fresh=middleware(session=scope)
+        try:
+            ANSWER.update(approved=False)
+            before=len(ASKED)
+            results['fresh_read']={'ok':True,'value':await call(fresh,'read_file',path=G)}
+            results['fresh_prompts']={'ok':True,'value':len(ASKED)-before}
+        finally: await fresh.close()
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+        await host.shutdown()
+        patch.undo()
+run(scenario)
+"""
+
+
+@pytest.mark.parametrize("ending", ["complete", "stop", "retry"])
+def test_real_workflow_grants_end_after_completion_stop_or_retry(sandbox: Sandbox, ending: str) -> None:
+    result = sandbox.run(
+        TOOLS + f"ENDING={ending!r}\n" + _WORKFLOW, env={"PYTHONPATH": str(Path(__file__).resolve().parents[3])}
+    )
+    assert result["__status__"]["value"] == "active", result
+    assert result["outcome"]["value"] == ("cancelled" if ending == "stop" else "completed"), result
+    assert "GRANTED" in str(result["read_results"]["value"]), result
+    if ending != "complete":
+        assert "turn" in result["during"]["value"], result
+    assert result["model_calls"]["value"] == (3 if ending == "retry" else 2), result
+    assert "turn" not in result["after"]["value"], result
+    assert result["fresh_prompts"]["value"] == 1, result
+    assert result["fresh_read"]["value"].startswith("Error: sandbox:"), result

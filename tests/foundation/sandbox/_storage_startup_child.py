@@ -25,6 +25,7 @@ from chrys.orchestration.session_host import ChrysSessionHost
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.schema import ToolsConfig
 from chrys.service.state.store import JsonFileStateStore
+from chrys.service.workspaces.registry import WorkspaceRegistry
 from icode_sandbox import client as sandbox_client
 from tests.orchestration import _session_host_helpers as helpers
 from tests.service.state._store_helpers import legacy_envelope
@@ -39,6 +40,8 @@ def main() -> None:
     saved, outside = root / "workspace", root / "outside"
     store_root = config if case in {"default", "invalid"} else root / "custom storage"
     sessions = store_root / "sessions"
+    reference = root / "reference"
+    registered = case.startswith("registered-")
     if phase == "prepare":
         for path in (config, saved / ".chrys", outside):
             path.mkdir(parents=True, exist_ok=True)
@@ -69,6 +72,14 @@ def main() -> None:
         if case == "explicit-user":
             doc["sandbox.files.enabled"] = True
         plant_owner_only_bytes(config / "settings.yaml", json.dumps(doc).encode())
+        if registered:
+            reference.mkdir()
+            (reference / "reference.txt").write_text("REFERENCE_CANARY")
+            registry = WorkspaceRegistry()
+            workspace = registry.create("Runtime", str(saved), [str(reference)])
+            registry.set_session_workspace(sid, workspace.id)
+            if case == "registered-alias":
+                (root / "workspace-link").symlink_to(saved, target_is_directory=True)
     with pytest.MonkeyPatch.context() as patch:
         if case in {"env", "both"}:
             patch.setenv("CHRYS_SESSION_ROOT_DIR", str(store_root))
@@ -96,17 +107,43 @@ def main() -> None:
             ),
             MockResponse(text="ACTIVE_RESTORE_DONE"),
         ]
+        if registered:
+            responses[0].tool_calls.extend(
+                [
+                    ("read_file", "reference-read", {"path": str(reference / "reference.txt")}),
+                    (
+                        "write_file",
+                        "reference-write",
+                        {"path": str(reference / "created.txt"), "content": "REFERENCE_WRITTEN", "overwrite": True},
+                    ),
+                    (
+                        get_platform().shell.name,
+                        "reference-shell",
+                        {
+                            "command": "cat " + str(reference / "reference.txt"),
+                            "reason": "Verify the reference directory",
+                        },
+                    ),
+                ]
+            )
         model = MockChatClient(responses=responses)
         patch.setattr(builder, "create_client", create_autospec(builder.create_client, return_value=model))
         _, models = helpers._make_settings_and_models()
         profile = helpers._make_profile()
-        profile.tools = ToolsConfig(builtins=["filesystem.read", "filesystem.write"])
+        profile.tools = ToolsConfig(builtins=["filesystem.read", "filesystem.write", "shell"])
         profiles = helpers._make_agent_registry(profile)
         patch.setattr(
             run, "ChrysSessionHost", partial(ChrysSessionHost, agent_registry=profiles, model_registry=models)
         )
         args = ["icode", "run", "-a", "Headless", "Execute the requested checks.", "--json"]
         args += ["-C", str(saved)] if case == "new" and phase == "prepare" else ["-s", sid]
+        if registered and case != "registered-omitted":
+            selected = {
+                "registered-same": str(saved),
+                "registered-relative": "workspace",
+                "registered-alias": str(root / "workspace-link"),
+            }[case]
+            args += ["-C", selected]
         if case == "cli-on":
             args.insert(1, "--sandbox")
         if case == "disabled":
@@ -120,6 +157,7 @@ def main() -> None:
         runtime = sandbox_client.runtime()
         meta = JsonFileStateStore().resolve_startup_session_sync(sid)
         messages = model.call_history[-1][0] if model.call_history else []
+        registered_workspace = WorkspaceRegistry().snapshot().session_workspace(sid)
         sys.stdout.write(
             "@@RESULT@@"
             + json.dumps(
@@ -132,6 +170,9 @@ def main() -> None:
                     "confined": runtime.main_confined if runtime else False,
                     "storage_correct": resolve_sessions_dir(create=False) == sessions,
                     "restored_cwd": meta.primary_cwd if meta else None,
+                    "working_dirs": [item.path for item in registered_workspace.working_dirs]
+                    if registered_workspace is not None
+                    else (meta.working_dirs if meta else []),
                     "model_calls": len(model.call_history),
                     "tool_messages": [message.to_dict() for message in messages],
                 }

@@ -22,7 +22,23 @@ pytestmark = needs_kernel
 
 @pytest.mark.parametrize(
     "case",
-    ["default", "user", "nested", "env", "both", "explicit-user", "cli-on", "new", "invalid", "symlink", "disabled"],
+    [
+        "default",
+        "user",
+        "nested",
+        "env",
+        "both",
+        "explicit-user",
+        "cli-on",
+        "new",
+        "invalid",
+        "symlink",
+        "disabled",
+        "registered-omitted",
+        "registered-same",
+        "registered-relative",
+        "registered-alias",
+    ],
 )
 def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sandbox, case: str) -> None:
     home = sandbox.root / "isolated-home"
@@ -66,6 +82,14 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
         assert (home / "outside/created.txt").exists() == (not active)
         transcript = json.dumps(row["tool_messages"])
         assert "INSIDE_CANARY" in transcript
+        if case.startswith("registered-"):
+            assert str(home / "reference") in row["working_dirs"]
+            assert "REFERENCE_CANARY" in transcript
+            assert (home / "reference/created.txt").read_text() == "REFERENCE_WRITTEN"
+            shell_results = [
+                c for m in row["tool_messages"] for c in m.get("contents", []) if c.get("call_id") == "reference-shell"
+            ]
+            assert shell_results, row
         assert ("OUTSIDE_CANARY" in transcript) == (not active)
         if active:
             assert "sandbox:" in transcript

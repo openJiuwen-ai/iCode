@@ -402,8 +402,9 @@ class Runtime:
     def release_scope(self, key: str) -> None:
         """Drop one owner of *key*; the last one stops its helper and serving its roots.
 
-        Harmless if an owner remains unnoticed: the next scoped call binds the
-        scope again and starts a helper on demand.
+        Live siblings retain their grants. Once no owner remains, temporary
+        grants must not leak into a later owner with the same session key.
+        Session/workdir grants keep their separately defined lifetime.
         """
         with self._state_lock:
             remaining = self._holders.get(key, 0) - 1
@@ -413,9 +414,14 @@ class Runtime:
             self._holders.pop(key, None)
             self._scopes.pop(key, None)
             helper = self._scope_helpers.pop(key, None)
-        if helper is not None:
-            helper.retire()
-        self.unregister_roots(f"scope:{key}")
+            ended = self.grants.end_turn(key)
+            # Keep root removal in the ownership lock so a new owner's roots
+            # cannot be removed by the previous owner's delayed close.
+            self.unregister_roots(f"scope:{key}")
+            if helper is not None:
+                helper.retire()
+        if ended:
+            self.audit("turn_end", scope=key, revoked=[grant.path for grant in ended])
         self.audit("scope_released", scope=key)
 
     def bind_scope(self, scope: policy.Scope) -> None:
