@@ -87,9 +87,14 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
             assert "REFERENCE_CANARY" in transcript
             assert (home / "reference/created.txt").read_text() == "REFERENCE_WRITTEN"
             shell_results = [
-                c for m in row["tool_messages"] for c in m.get("contents", []) if c.get("call_id") == "reference-shell"
+                c
+                for m in row["tool_messages"]
+                for c in m.get("contents", [])
+                if c.get("call_id") == "reference-shell" and c.get("type") == "function_result"
             ]
             assert shell_results, row
+            assert "REFERENCE_CANARY" in json.dumps(shell_results), row
+            assert "[exit_code: 0]" in json.dumps(shell_results), row
         assert ("OUTSIDE_CANARY" in transcript) == (not active)
         if active:
             assert "sandbox:" in transcript

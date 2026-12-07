@@ -17,6 +17,7 @@ _WORKFLOW = r"""
 from pathlib import Path
 import pytest
 from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.foundation.events.types import InvocationToolCallResult
 from tests.orchestration.workflows._hosting import (
     make_workdir, patch_runtime, write_workflow, make_host, make_profile, confirm, run as run_workflow,
 )
@@ -30,6 +31,8 @@ async def scenario():
     responses=[MockResponse(tool_calls=[('read_file','read-granted',{'path':G})])]
     if ENDING in ('stop','retry'):
         responses.append(MockResponse(text='never',delay=3600))
+    if ENDING=='retry':
+        responses.append(MockResponse(tool_calls=[('read_file','read-after-resume',{'path':G})]))
     responses.append(MockResponse(text='workflow complete'))
     model=MockChatClient(responses=responses)
     patch_runtime(patch,[MockChatClient(responses=[]),model],builtin_tools=True)
@@ -37,6 +40,12 @@ async def scenario():
     write_workflow(project,'review',_workflow(max_attempts=2,timeout=_NODE_TIMEOUT))
     host=make_host(Path(CONFIG),project=project,profiles=[make_profile(builtins=['filesystem.read'])])
     task=None
+    observed=[]
+    async def tool_finished(event):
+        if event.tool_name=='read_file':
+            observed.append({'call':event.call_id,'attempt':event.origin.attempt,'result':event.result,
+                             'grants':[g.id for g in RT.grants.entries(host.workflow_session_id) if g.kind=='turn']})
+    await host.event_bus.subscribe(InvocationToolCallResult,tool_finished)
     try:
         await confirm(host,'review')
         task=asyncio.create_task(run_workflow(host,'review',input_text='Read @'+G))
@@ -49,6 +58,7 @@ async def scenario():
             else: expire.set()
         outcome,events=await task
         scope=host.workflow_session_id
+        results['observed']={'ok':True,'value':observed}
         results['outcome']={'ok':True,'value':outcome.outcome.value}
         results['scope']={'ok':True,'value':scope}
         results['model_calls']={'ok':True,'value':len(model.call_history)}
@@ -68,6 +78,7 @@ async def scenario():
             task.cancel()
             await asyncio.gather(task,return_exceptions=True)
         await host.shutdown()
+        await host.event_bus.unsubscribe(InvocationToolCallResult,tool_finished)
         patch.undo()
 run(scenario)
 """
@@ -83,7 +94,17 @@ def test_real_workflow_grants_end_after_completion_stop_or_retry(sandbox: Sandbo
     assert "GRANTED" in str(result["read_results"]["value"]), result
     if ending != "complete":
         assert "turn" in result["during"]["value"], result
-    assert result["model_calls"]["value"] == (3 if ending == "retry" else 2), result
+    assert result["model_calls"]["value"] == (4 if ending == "retry" else 2), result
+    observed = result["observed"]["value"]
+    assert len(observed) == (2 if ending == "retry" else 1), result
+    assert len({item["call"] for item in observed}) == len(observed), "resumption must not replay a completed call"
+    assert all("GRANTED" in item["result"] for item in observed), result
+    assert observed[0]["grants"], result
+    if ending == "retry":
+        assert [item["attempt"] for item in observed] == [1, 2], result
+        assert observed[1]["grants"] == observed[0]["grants"], (
+            "resume must retain the existing grant, not silently regrant it"
+        )
     assert "turn" not in result["after"]["value"], result
     assert result["fresh_prompts"]["value"] == 1, result
     assert result["fresh_read"]["value"].startswith("Error: sandbox:"), result
