@@ -11,9 +11,15 @@ Otherwise, a missing cwd stops the command with a single error message.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from chrys.service.workspaces.paths import MissingWorkspacePrimary, resolve_workspace_directory
+from chrys.service.workspaces.paths import (
+    MissingWorkspacePrimary,
+    keeps_workspace_primary,
+    resolve_reference_dirs,
+    resolve_workspace_directory,
+)
 from chrys.service.workspaces.registry import (
     WORKSPACE_ID_PREFIX,
     RegistrySnapshot,
@@ -96,7 +102,7 @@ def open_launch_workspace(selector: str) -> tuple[Workspace, RegistrySnapshot, s
     return selected, snapshot, os.getcwd()
 
 
-def restored_launch_roots(selector: str) -> list[str]:
+def restored_launch_roots(selector: str, *, workdir: str | None = None) -> list[str]:
     """Resolve saved settings/grant roots synchronously, before guard activation.
 
     Use the same selector lookup as runtime restore, including short-ID
@@ -120,12 +126,27 @@ def restored_launch_roots(selector: str) -> list[str]:
         meta = store.resolve_startup_session_sync(selector)
         if meta is None:
             return []
+        target = None
+        if workdir is not None:
+            target = resolve_workspace_directory(os.path.expanduser(workdir)) or str(
+                Path(workdir).expanduser().absolute()
+            )
         workspace = WorkspaceRegistry().snapshot().session_workspace(meta.session_id)
         if workspace is not None:
-            primary = resolve_workspace_directory(workspace.primary_cwd) or workspace.primary_cwd
+            resolved_primary = resolve_workspace_directory(workspace.primary_cwd)
+            if target is not None and not keeps_workspace_primary(
+                workspace.primary_cwd,
+                target,
+                resolved_primary=resolved_primary,
+            ):
+                return [target]
+            workspace, _missing = resolve_reference_dirs(workspace)
+            primary = target or resolved_primary or workspace.primary_cwd
             return list(dict.fromkeys((primary, *(item.path for item in workspace.working_dirs))))
         primary = meta.primary_cwd or os.getcwd()
-        return list(dict.fromkeys((primary, *meta.working_dirs)))
+        if target is not None and target != primary:
+            return [target]
+        return list(dict.fromkeys((target or primary, *meta.working_dirs)))
     except OSError, ValueError:
         # No guessed terminal-cwd policy for a session we could not resolve.
         return []

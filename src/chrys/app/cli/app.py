@@ -235,13 +235,20 @@ def _sandbox_launch_roots(argv: list[str]) -> list[str]:
             workspace, _snapshot = resolve_workspace_selector(selected.workspace)
         except WorkspaceRegistryError:
             return []
-        return [workspace.primary_cwd, *(directory.path for directory in workspace.working_dirs)]
-    # A headless -C explicitly retargets a restored session. TUI startup
-    # restoration instead follows the saved session (or its live workspace).
-    if selected.session and not (argv and argv[0] == "run" and selected.workdir is not None):
+        from chrys.service.workspaces.paths import resolve_reference_dirs, resolve_workspace_directory
+
+        workspace, _missing = resolve_reference_dirs(workspace)
+        primary = resolve_workspace_directory(workspace.primary_cwd) or workspace.primary_cwd
+        return [primary, *(directory.path for directory in workspace.working_dirs)]
+    # A headless -C keeps reference roots when it names the original primary.
+    # TUI restoration follows the saved session regardless of its launch cwd.
+    if selected.session:
         from chrys.app.cli.launch_cwd import restored_launch_roots
 
-        return restored_launch_roots(selected.session)
+        return restored_launch_roots(
+            selected.session,
+            workdir=selected.workdir if argv and argv[0] == "run" else None,
+        )
     if selected.workdir is not None:
         try:
             return [str(Path(os.path.expanduser(selected.workdir)).absolute())]

@@ -50,7 +50,7 @@ from chrys.foundation.tool_kinds import (
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
 from chrys.foundation.util.abandonable import run_abandonable
-from chrys.foundation.util.once_close import finish_close
+from chrys.foundation.util.once_close import OnceClose, finish_close
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import (
     _APPROVAL_ATTEMPT_KEY,
@@ -312,6 +312,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             "guard_execution_validity", default=None
         )
         self._fallback_commit_tasks = CommitTaskGroup()
+        self._close_once = OnceClose(self._close_owned)
         self._bus = event_bus
         self._session_id = session_id
         self._tool_kinds: dict[str, str] = tool_kinds or {}
@@ -1063,13 +1064,34 @@ class ApprovalMiddleware(FunctionMiddleware):
 
     async def close(self) -> None:
         """Drain any pending remember writes and release EventBus subscriptions."""
+        await self._close_once()
+
+    async def _close_owned(self) -> None:
+        errors: list[BaseException] = []
         try:
             self._guard_calls.close()
-            if self._pass_binding is not None and self._pass_binding.commit_tasks is not None:
-                await self._pass_binding.commit_tasks.drain()
-            await self._fallback_commit_tasks.drain()
-        finally:
+        except BaseException as exc:
+            errors.append(exc)
+        groups = [self._fallback_commit_tasks]
+        if self._pass_binding is not None and self._pass_binding.commit_tasks is not None:
+            groups.insert(0, self._pass_binding.commit_tasks)
+        for group in groups:
+            try:
+                await group.drain()
+            except BaseException as exc:
+                errors.append(exc)
+        try:
             await self._approval_arbiter.close()
+        except BaseException as exc:
+            errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("Approval cleanup failed", errors)
+
+    def end_turn(self) -> None:
+        """Revoke temporary access when the logical turn ends, without clearing its decisions."""
+        self._guard_calls.end_turn()
 
     def drain_decisions(self) -> list[dict[str, str]]:
         """Return and clear collected approval decisions."""
@@ -1086,8 +1108,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._decisions = [dict(decision) for decision in snapshot.decisions]
 
     def reset(self) -> None:
-        """Clear per-run state; a new turn also ends the last turn's grants in the process guard."""
-        self._guard_calls.end_turn()
+        """Clear per-run state; defensively expire any grants from a prior turn."""
+        self.end_turn()
         self._decisions.clear()
         # Keep the EventBus subscription alive across runs; close() owns resource teardown.
         self._approval_arbiter.clear()
