@@ -111,6 +111,7 @@ async def _run_side_question(monkeypatch: pytest.MonkeyPatch, runtime_meta: Any)
         writes_cancelled=threading.Event(),
         thread_id="q1",
         follow_up=False,
+        generation=1,
     )
     side._active = active  # the question has to be the live one for the run to start
     await side._run(

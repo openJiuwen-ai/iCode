@@ -579,10 +579,10 @@ async def test_prior_round_finally_keeps_pending_when_newer_round_is_active(
     ]
 
 
-async def test_cancelling_active_before_first_step_emits_ended_and_dequeues_pending(
+async def test_cancelling_active_before_first_step_emits_ended_and_drops_pending(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancelling an active task before its first step must still emit Ended and drain _pending."""
+    """Cancelling an active task before its first step must emit Ended for both active and pending without running pending."""
     harness = _Harness(monkeypatch)
     r1 = await harness.submit("q1", "First?")
     assert r1.accepted and not r1.queued
@@ -593,13 +593,252 @@ async def test_cancelling_active_before_first_step_emits_ended_and_dequeues_pend
 
     await harness.cancel("q1")
     assert harness.ended_for("q1")
-    assert any(
+    assert harness.ended_for("q2")
+    assert not any(
         isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
         for event in harness.bus.events
     )
 
     await harness.settle()
+    assert harness.captured == []
     assert harness.side._active is None
     assert harness.side._pending is None
     assert harness.side.blocks_takeover is False
-    assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [("Second?", "q1")]
+    assert harness.side._memory_entries == ()
+
+
+@pytest.mark.parametrize("failure_mode", ["model_error", "hook_blocked"])
+async def test_failed_active_round_drops_pending_without_auto_running(
+    monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    """When the running round fails or is blocked by a hook, a queued follow-up is dropped with Ended instead of dequeuing."""
+    harness = _Harness(monkeypatch)
+    hook_entered = asyncio.Event()
+    hook_release = asyncio.Event()
+
+    if failure_mode == "model_error":
+        original_answer = side_questions.answer_side_question
+
+        async def failing_answer(profile: Any, **kwargs: Any) -> str:
+            if kwargs["question"] == "First?":
+                harness.captured.append({"question": kwargs["question"]})
+                await harness.release.wait()
+                raise RuntimeError("provider unavailable")
+            return await original_answer(profile, **kwargs)
+
+        monkeypatch.setattr(side_questions, "answer_side_question", failing_answer)
+        await harness.submit("q1", "First?")
+        await harness.wait_running()
+        receipt = await harness.submit("q2", "Queued follow-up?", thread_id="q1")
+        assert receipt.accepted and receipt.queued
+        harness.release.set()
+    else:
+        original_check = side_questions.check_operation
+
+        async def blocking_check(
+            manager: object, event: object, operation: Any, payload: Any, **kwargs: Any
+        ) -> HookDecision:
+            if operation.input_text == "First?":
+                hook_entered.set()
+                await hook_release.wait()
+                return HookDecision(blocked=True, block_reason="blocked by policy")
+            return await original_check(manager, event, operation, payload, **kwargs)
+
+        monkeypatch.setattr(side_questions, "check_operation", blocking_check)
+        await harness.submit("q1", "First?")
+        await wait_for(hook_entered.is_set, description="first round paused in hook check")
+        receipt = await harness.submit("q2", "Queued follow-up?", thread_id="q1")
+        assert receipt.accepted and receipt.queued
+        hook_release.set()
+
+    await harness.settle()
+    assert any(
+        isinstance(event, InvocationSideQuestionFailed) and event.origin.invocation_id == "q1"
+        for event in harness.bus.events
+    )
+    assert harness.ended_for("q2")
+    assert not any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
+        for event in harness.bus.events
+    )
+    assert all(call["question"] != "Queued follow-up?" for call in harness.captured)
+    assert harness.side._pending is None
+    assert harness.side.blocks_takeover is False
+    assert harness.side._memory_entries == ()
+
+
+async def test_cancelled_running_round_drops_pending_without_auto_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling the running round directly also drops a queued follow-up with Ended instead of auto-running it."""
+    harness = _Harness(monkeypatch)
+    harness.hold_first = True
+    await harness.submit("q1", "First?")
+    await harness.wait_running()
+    receipt = await harness.submit("q2", "Queued follow-up?", thread_id="q1")
+    assert receipt.accepted and receipt.queued
+
+    await harness.cancel("q1")
+    await harness.settle()
+
+    assert harness.ended_for("q1")
+    assert harness.ended_for("q2")
+    assert not any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
+        for event in harness.bus.events
+    )
+    assert len(harness.captured) == 1
+    assert harness.side._pending is None
+    assert harness.side.blocks_takeover is False
+    assert harness.side._memory_entries == ()
+
+
+async def test_slow_cancelled_round_cleanup_does_not_drop_newer_rounds_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 finishing async cancellation cleanup while R2 is inside its completion handler (with _active=None)
+    must not drop R3 queued behind R2."""
+    harness = _Harness(monkeypatch)
+    r1_entered = asyncio.Event()
+    r1_cleanup_entered = asyncio.Event()
+    r1_cleanup_release = asyncio.Event()
+    r2_entered = asyncio.Event()
+    r2_release = asyncio.Event()
+    r2_finish_entered = asyncio.Event()
+    r2_finish_release = asyncio.Event()
+
+    original_answer = side_questions.answer_side_question
+
+    async def gated_answer(profile: Any, **kwargs: Any) -> str:
+        question = kwargs["question"]
+        if question == "First?":
+            r1_entered.set()
+            try:
+                await harness.release.wait()
+            except asyncio.CancelledError:
+                r1_cleanup_entered.set()
+                await r1_cleanup_release.wait()
+                raise
+        if question == "Second?":
+            r2_entered.set()
+            await r2_release.wait()
+        return await original_answer(profile, **kwargs)
+
+    original_publish = harness.bus.publish
+
+    async def gated_publish(event: Any) -> None:
+        await original_publish(event)
+        if isinstance(event, InvocationContentFinished) and event.origin.invocation_id == "q2":
+            r2_finish_entered.set()
+            await r2_finish_release.wait()
+
+    monkeypatch.setattr(side_questions, "answer_side_question", gated_answer)
+    harness.bus.publish = gated_publish  # type: ignore[method-assign]
+
+    # Start R1, cancel it, and pause inside its cancellation cleanup (e.g. client.aclose()).
+    await harness.submit("q1", "First?")
+    await wait_for(r1_entered.is_set, description="R1 reached model call")
+    r1_task = harness.side._active.task if harness.side._active is not None else None
+    assert r1_task is not None
+    await harness.cancel("q1")
+    await wait_for(r1_cleanup_entered.is_set, description="R1 paused in async cancellation cleanup")
+    assert harness.side._active is None
+
+    # Submit R2 and queue R3 behind R2, then let R2 complete into its finish handler (_active is now None).
+    r2 = await harness.submit("q2", "Second?", thread_id="q1")
+    assert r2.accepted and not r2.queued
+    await wait_for(r2_entered.is_set, description="R2 running")
+    r3 = await harness.submit("q3", "Third?", thread_id="q1")
+    assert r3.accepted and r3.queued
+    r2_release.set()
+    await wait_for(r2_finish_entered.is_set, description="R2 paused in completion handler with _active=None")
+    assert harness.side._active is None
+    assert harness.side._pending is not None
+
+    # Now let R1 finish its cancellation finally while R2's finish handler still awaits I/O.
+    r1_cleanup_release.set()
+    await wait_for(r1_task.done, description="R1 cancellation cleanup finished")
+
+    # R3 belongs to R2's generation and must stay pending without receiving Ended.
+    assert harness.side._pending is not None
+    assert harness.side._pending.emitter.origin.invocation_id == "q3"
+    assert not harness.ended_for("q3")
+
+    # Releasing R2's finish handler dequeues and completes R3 cleanly.
+    r2_finish_release.set()
+    await harness.settle()
+    assert any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q3"
+        for event in harness.bus.events
+    )
+    assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [
+        ("Second?", "q1"),
+        ("Third?", "q1"),
+    ]
+
+
+async def test_slow_completed_round_does_not_dequeue_pending_owned_by_failed_newer_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Symmetric ownership guard: R1 completing slowly must not dequeue R3 queued behind R2 while R2 is failing."""
+    harness = _Harness(monkeypatch)
+    r1_finish_entered = asyncio.Event()
+    r1_finish_release = asyncio.Event()
+    r2_entered = asyncio.Event()
+    r2_release = asyncio.Event()
+    r2_failed_entered = asyncio.Event()
+    r2_failed_release = asyncio.Event()
+
+    original_answer = side_questions.answer_side_question
+
+    async def gated_answer(profile: Any, **kwargs: Any) -> str:
+        if kwargs["question"] == "Second?":
+            r2_entered.set()
+            await r2_release.wait()
+            raise RuntimeError("R2 failed")
+        return await original_answer(profile, **kwargs)
+
+    original_publish = harness.bus.publish
+
+    async def gated_publish(event: Any) -> None:
+        await original_publish(event)
+        if isinstance(event, InvocationContentFinished) and event.origin.invocation_id == "q1":
+            r1_finish_entered.set()
+            await r1_finish_release.wait()
+        elif isinstance(event, InvocationSideQuestionFailed) and event.origin.invocation_id == "q2":
+            r2_failed_entered.set()
+            await r2_failed_release.wait()
+
+    monkeypatch.setattr(side_questions, "answer_side_question", gated_answer)
+    harness.bus.publish = gated_publish  # type: ignore[method-assign]
+
+    await harness.submit("q1", "First?")
+    await wait_for(r1_finish_entered.is_set, description="R1 paused inside finish handler")
+    r1_task = next(iter(harness.side._run_tasks))
+
+    # Start R2, queue R3 behind R2, then fail R2 so it pauses inside publish(Failed) with _active=None.
+    await harness.submit("q2", "Second?", thread_id="q1")
+    await wait_for(r2_entered.is_set, description="R2 running")
+    r3 = await harness.submit("q3", "Third?", thread_id="q1")
+    assert r3.accepted and r3.queued
+    r2_release.set()
+    await wait_for(r2_failed_entered.is_set, description="R2 paused inside Failed handler with _active=None")
+    assert harness.side._active is None
+
+    # R1 now exits finally (completed=True): it must NOT dequeue R3 owned by R2.
+    r1_finish_release.set()
+    await wait_for(r1_task.done, description="R1 exited finally")
+    assert harness.side._pending is not None
+    assert harness.side._pending.emitter.origin.invocation_id == "q3"
+    assert not any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q3"
+        for event in harness.bus.events
+    )
+
+    # R2 exits finally (completed=False) and drops its own queued R3 with Ended.
+    r2_failed_release.set()
+    await harness.settle()
+    assert harness.ended_for("q3")
+    assert not any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q3"
+        for event in harness.bus.events
+    )
+    assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [("First?", "q1")]

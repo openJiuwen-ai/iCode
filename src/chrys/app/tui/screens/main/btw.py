@@ -56,6 +56,7 @@ class BtwController:
         self._pending_thread = ""
         self._pending_text = ""
         self._pending_draft: ChatDraft | None = None
+        self._unadmitted_thread_id = ""
 
     async def subscribe(self) -> None:
         await self._bus.subscribe(InvocationSideQuestionStarted, self.on_started)
@@ -78,8 +79,12 @@ class BtwController:
     def ask(self, session_id: str, question: str) -> None:
         self._session_id = session_id
         self._text = ""
+        unadmitted = self._unadmitted_thread_id
+        self._unadmitted_thread_id = ""
         request_id = uuid4().hex
         self.panel.begin(request_id, question)
+        if unadmitted:
+            self.panel.discard_thread_draft(unadmitted)
         # A new question opens a thread the composer can continue: the card takes the keyboard.
         self.panel.focus_composer()
         self._start(
@@ -98,6 +103,21 @@ class BtwController:
             self.panel.notify_follow_up_pending()
             return
         request_id = uuid4().hex
+        if thread_id == self._unadmitted_thread_id:
+            # The initial question was refused before the engine registered its thread root:
+            # retrying from the card starts a fresh thread instead of sending an unknown thread_id.
+            unadmitted = self._unadmitted_thread_id
+            self._unadmitted_thread_id = ""
+            self.panel.begin(request_id, sent)
+            self.panel.discard_thread_draft(unadmitted)
+            self._start(
+                self._request(
+                    SideQuestionRequested(session_id=self._session_id, request_id=request_id, question=sent),
+                    draft=source_draft,
+                    from_composer=True,
+                )
+            )
+            return
         if not self.panel.running:
             self.panel.begin(request_id, sent, thread_id=thread_id, append=self.panel.display)
         self._start(
@@ -106,6 +126,7 @@ class BtwController:
                     session_id=self._session_id, request_id=request_id, question=sent, thread_id=thread_id
                 ),
                 draft=source_draft,
+                from_composer=True,
             )
         )
 
@@ -113,6 +134,11 @@ class BtwController:
         if self.busy:
             return
         self._session_id = session_id
+        unadmitted = self._unadmitted_thread_id
+        self._unadmitted_thread_id = ""
+        if unadmitted:
+            self.panel.clear_composer_text()
+            self.panel.discard_thread_draft(unadmitted)
         self._entries = ()
         self._threads = []
         self._index = -1
@@ -172,11 +198,15 @@ class BtwController:
         index = self._index + delta
         if self.busy or not self.panel.request_id or not 0 <= index < len(self._threads):
             return
+        self._unadmitted_thread_id = ""
         self._index = index
         await self._show_current(uuid4().hex)
 
-    async def _request(self, event: SideQuestionRequested, *, draft: ChatDraft | None = None) -> None:
+    async def _request(
+        self, event: SideQuestionRequested, *, draft: ChatDraft | None = None, from_composer: bool = False
+    ) -> None:
         draft_to_restore = draft if draft is not None else ChatDraft(event.question)
+        composer_submit = from_composer or bool(event.thread_id)
         try:
             await self._bus.publish(event)
             if event.thread_id:
@@ -203,7 +233,11 @@ class BtwController:
                         self.panel.return_pending_to_draft(draft_to_restore)
                         self.panel.unavailable(event.request_id)
                 else:
-                    self.panel.fail(event.request_id)
+                    # The initial question was refused before the engine registered its thread root:
+                    # return its draft to the composer and mark the root unadmitted so retrying works.
+                    self._unadmitted_thread_id = event.request_id
+                    self.panel.return_pending_to_draft(draft_to_restore)
+                    self.panel.unavailable(event.request_id)
                 return
             if event.queued:
                 # The single pending slot: keep the queued draft visible, muted and read-only.
@@ -213,9 +247,9 @@ class BtwController:
                 self._pending_draft = draft_to_restore
                 self.panel.show_queued_text(draft_to_restore)
                 return
-            if event.thread_id:
+            if composer_submit:
                 self.panel.clear_composer_text()
-                if self.panel.request_id != event.request_id:
+                if event.thread_id and self.panel.request_id != event.request_id:
                     # The prior round finished between submit and admission so this follow-up
                     # started immediately instead of queueing: move the card onto it now.
                     self._text = ""
@@ -223,7 +257,7 @@ class BtwController:
                         event.request_id, event.question, thread_id=event.thread_id, append=self.panel.display
                     )
         finally:
-            if event.thread_id:
+            if composer_submit:
                 self.panel.finish_follow_up_submit()
 
     def _take_pending(self) -> tuple[str, str, str, ChatDraft | None]:
@@ -314,7 +348,11 @@ class BtwController:
                 self.panel.return_pending_to_draft(pending_draft if pending_draft is not None else pending_text)
         if focus:
             self._focus_input()
+        unadmitted = self._unadmitted_thread_id
+        self._unadmitted_thread_id = ""
         self.panel.close_question()
+        if unadmitted:
+            self.panel.discard_thread_draft(unadmitted)
         self._text = ""
         self._entries = ()
         self._threads = []
@@ -427,6 +465,7 @@ class BtwController:
     async def on_reset(self, event: SideQuestionsReset) -> None:
         if event.session_id == self._session_id:
             self._take_pending()
+            self._unadmitted_thread_id = ""
             self._text = ""
             self.panel.clear_drafts()
             self.close_question(focus=False)

@@ -5417,11 +5417,11 @@ msgstr "关闭（Esc）"
 msgid "tui.btw.empty"
 msgstr "暂无顺便问记录。输入 /btw <问题> 开始提问。"
 
-#. English: The side question could not finish. Close it and ask again.
-#. chrys-meta={"fingerprint":"603ec56ccd3f7991ab75746b43a7bd74c48b0365626b29927f25eda92153bc43","multiline":false,"placeholders":[]}
+#. English: The side question could not finish. Ask again to retry.
+#. chrys-meta={"fingerprint":"aa4eb4ac261978cf4fe25dc01be115344c421414b80e21e42666c1a3071c6d4d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
 msgid "tui.btw.failed"
-msgstr "顺便问未能完成，请关闭后重新提问。"
+msgstr "顺便问未能完成，请重新提问。"
 
 #. English: A follow-up is already queued. Wait for it to run, or press Esc to
 #. cancel it.

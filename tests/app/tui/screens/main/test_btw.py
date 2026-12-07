@@ -1877,7 +1877,7 @@ async def test_hook_drain_fails_side_question_without_blocking_or_calling_model(
             error = panel.query_one("#btw-error", Static)
             if transition == "workspace":
                 assert panel.display and error.display
-                assert str(error.content) == "The side question could not finish. Close it and ask again."
+                assert str(error.content) == "The side question could not finish. Ask again to retry."
             else:
                 assert not panel.display and not error.display
             history = ev.SideQuestionHistoryRequested(session_id=session_id)
