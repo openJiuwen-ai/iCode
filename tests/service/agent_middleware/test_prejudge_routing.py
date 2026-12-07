@@ -717,6 +717,28 @@ async def test_reported_substitution_enforces_approval(monkeypatch, caplog, mode
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
+@pytest.mark.parametrize(
+    ("command", "head", "detected", "clear_reason"),
+    [
+        pytest.param("cat .e'n'v *.txt", "cat", "decoded", "dynamic_word", id="literal-before-glob"),
+        pytest.param("cat *.txt .e'n'v", "cat", "decoded", "dynamic_word", id="literal-after-glob"),
+        pytest.param("cat *.txt", "cat", "clear", "dynamic_word", id="ordinary-glob"),
+        pytest.param("(xargs -Z printf fixture); echo 'café'", "xargs", "unresolved", "", id="missing-ast"),
+        pytest.param("(echo xargs); echo 'café'", "echo", "clear", "unsupported_input", id="unicode-literal"),
+        pytest.param(r"echo $'\''$(xargs -Z printf fixture)", "echo", "unresolved", "", id="argument-substitution"),
+        pytest.param(r"echo $'\''$(printf fixture)", "echo", "clear", "dynamic_word", id="ordinary-substitution"),
+        pytest.param("""bash -c 'trap "printf fixture" EXIT'""", "bash", "unresolved", "", id="trap-handler"),
+        pytest.param("bash -c 'trap -p'", "bash", "clear", "opaque_carrier", id="trap-list"),
+    ],
+)
+async def test_review_p2_dec07_approval(monkeypatch, caplog, mode, matches, command, head, detected, clear_reason):
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, matches, command, head, detected, clear_reason=clear_reason
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True])
 async def test_plain_arithmetic_does_not_require_approval(monkeypatch, caplog, mode, matches):
     await _assert_carrier_sensitivity(

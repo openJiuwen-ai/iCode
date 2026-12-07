@@ -320,6 +320,7 @@ def _posix_source_parts(command: str, *, decoded_carriers: bool) -> tuple[list[s
     payloads: list[str | None] = []
     in_single = False
     in_double = False
+    in_ansi_c = False
     escaped = False
     at_word_start = True
     index = 0
@@ -332,12 +333,18 @@ def _posix_source_parts(command: str, *, decoded_carriers: bool) -> tuple[list[s
                 at_word_start = False
             index += 1
             continue
-        if char == "\\" and not in_single:
+        if char == "\\" and (not in_single or in_ansi_c):
             escaped = True
             index += 1
             continue
+        if decoded_carriers and not in_single and not in_double and command.startswith("$'", index):
+            in_single = in_ansi_c = True
+            at_word_start = False
+            index += 2
+            continue
         if char == "'" and not in_double:
             in_single = not in_single
+            in_ansi_c = False
             at_word_start = False
             index += 1
             continue
@@ -599,8 +606,23 @@ def _is_potential_carrier(head: str) -> bool:
         or head in PREJUDGE_SHELL_NAMES
         or head in _SOURCE_BUILTINS
         or head in _PREJUDGE_OPAQUE_WRAPPERS
-        or head in {"busybox", "coproc", "eval", "printenv"}
+        or head in {"busybox", "coproc", "eval", "printenv", "trap"}
     )
+
+
+def _carrier_after_compound_prefix(segment: Sequence[str]) -> bool:
+    """Recognize carrier evidence in a possible command position when no AST was available."""
+    compound = False
+    for word in segment:
+        if word in {"!", "{", "if", "elif", "then", "else", "do", "while", "until"}:
+            compound = True
+            continue
+        head = word.removeprefix("(")
+        compound |= head != word
+        if not head or _POSIX_ENV_ASSIGNMENT_RE.fullmatch(head):
+            continue
+        return compound and _is_potential_carrier(normalize_executable_name(head))
+    return False
 
 
 def _is_shell_builtin(segment: Sequence[str], index: int, name: str) -> bool:
@@ -652,7 +674,7 @@ def _posix_unwrapped_command_index(segment: Sequence[str], *, decoded_carriers: 
             if (
                 wrapper_name == "builtin"
                 and target < len(segment)
-                and segment[target] not in _SHELL_BUILTIN_CARRIERS | _SOURCE_BUILTINS | {"eval"}
+                and segment[target] not in _SHELL_BUILTIN_CARRIERS | _SOURCE_BUILTINS | {"eval", "trap"}
             ):
                 return len(segment)
             # The time keyword allows assignments before the command it times.
@@ -831,6 +853,15 @@ def _posix_shell_payloads(
             continue
 
         if decoded_carriers:
+            if nested_shell == "trap" and _is_shell_builtin(segment, index, "trap"):
+                args = segment[index + 1 :]
+                if args and args[0] in {"-l", "-p"}:
+                    continue
+                if args and args[0] == "--":
+                    args = args[1:]
+                if len(args) > 1 and args[0] not in {"", "-"}:
+                    payloads.append(None)
+                continue
             if nested_shell in _SOURCE_BUILTINS:
                 if not _is_shell_builtin(segment, index, nested_shell):
                     payloads.append(None)
@@ -917,20 +948,22 @@ def _certified_child_source_may_access_sensitive_data(command: str, *, shell_nam
         or any(reason != "opaque_carrier" for reason in analysis.unsupported)
     )
     for node in analysis.executable_nodes:
-        if node.argv is None:
-            unresolved = True
-            continue
+        complete = node.argv is not None
         classified = _decoded_argv_may_access_sensitive_data(
-            node.argv, shell_name=shell_name, complete=True, depth=depth + 1
+            node.argv or node.prefix,
+            shell_name=shell_name,
+            complete=complete,
+            depth=depth + 1,
+            trailing_literals=node.trailing_literals,
         )
         if classified is True:
             return True
-        unresolved |= classified is None
+        unresolved |= not complete or classified is None
     return None if unresolved else False
 
 
 def _posix_command_indirection_may_access_sensitive_data(
-    command: str, *, shell_name: str, depth: int, decoded_carriers: bool
+    command: str, *, shell_name: str, depth: int, decoded_carriers: bool, missing_ast: bool
 ) -> bool | None:
     """Return True if shell indirection executes sensitive env access."""
     if depth >= _MAX_SHELL_SENSITIVE_RECURSION:
@@ -958,6 +991,8 @@ def _posix_command_indirection_may_access_sensitive_data(
                     substitutions.append(None)
             else:
                 segments.append(words)
+                if missing_ast and _carrier_after_compound_prefix(words):
+                    substitutions.append(None)
     else:
         segments = _posix_command_segments(command)
     payloads = _posix_shell_payloads(
@@ -978,7 +1013,7 @@ def _posix_command_indirection_may_access_sensitive_data(
 
 
 def _shell_command_may_access_sensitive_data(
-    command: str, *, shell_name: str, depth: int, decoded_carriers: bool = False
+    command: str, *, shell_name: str, depth: int, decoded_carriers: bool = False, missing_ast: bool = False
 ) -> bool | None:
     """Recursive implementation for shell sensitive-data classification."""
     powershell_env_access = shell_name in ("pwsh", "powershell") and _POWERSHELL_ENV_ACCESS_RE.search(command)
@@ -998,7 +1033,7 @@ def _shell_command_may_access_sensitive_data(
         return True
     if posix_env_access:
         return _posix_command_indirection_may_access_sensitive_data(
-            command, shell_name=shell_name, depth=depth, decoded_carriers=decoded_carriers
+            command, shell_name=shell_name, depth=depth, decoded_carriers=decoded_carriers, missing_ast=missing_ast
         )
     return False
 
@@ -1008,24 +1043,41 @@ def shell_command_may_access_sensitive_data(command: str, *, shell_name: str = "
     return _shell_command_may_access_sensitive_data(command, shell_name=shell_name, depth=0) is True
 
 
-def prejudge_source_may_access_sensitive_data(command: str, *, shell_name: str) -> bool | None:
+def prejudge_source_may_access_sensitive_data(
+    command: str, *, shell_name: str, missing_ast: bool = False
+) -> bool | None:
     """Inspect source with Pre-Judge's carrier rules and preserve uncertainty."""
     return _shell_command_may_access_sensitive_data(
-        command, shell_name=shell_name, depth=0, decoded_carriers=shell_name in {"bash", "git_bash"}
+        command,
+        shell_name=shell_name,
+        depth=0,
+        decoded_carriers=shell_name in {"bash", "git_bash"},
+        missing_ast=missing_ast,
     )
 
 
 def shell_argv_may_access_sensitive_data(
-    argv: tuple[str, ...], *, shell_name: str, complete: bool = True
+    argv: tuple[str, ...], *, shell_name: str, complete: bool = True, trailing_literals: tuple[str, ...] = ()
 ) -> bool | None:
     """Inspect decoded argv, returning None when a carrier's command cannot be located."""
-    return _decoded_argv_may_access_sensitive_data(argv, shell_name=shell_name, complete=complete, depth=1)
+    return _decoded_argv_may_access_sensitive_data(
+        argv, shell_name=shell_name, complete=complete, depth=1, trailing_literals=trailing_literals
+    )
 
 
 def _decoded_argv_may_access_sensitive_data(
-    argv: tuple[str, ...], *, shell_name: str, complete: bool, depth: int
+    argv: tuple[str, ...], *, shell_name: str, complete: bool, depth: int, trailing_literals: tuple[str, ...]
 ) -> bool | None:
     """Share the recursion budget with inspection of certified child commands."""
+    # Disconnected literals can identify targets, but cannot establish executable or option positions.
+    for token in (*argv, *trailing_literals):
+        if target_may_access_sensitive_data(token):
+            return True
+        if shell_name in {"powershell", "pwsh", "git_bash"}:
+            # A drive prefix, provider qualifier or stream suffix may border a path component.
+            normalized = "/".join(part.rstrip(" .") for part in re.split(r"[/:\\]", token))
+            if target_may_access_sensitive_data(normalized):
+                return True
     head = normalize_executable_name(argv[0]) if argv and shell_name in {"bash", "git_bash"} else ""
     if not complete:
         # A certified non-shell BusyBox applet is not a shell carrier.
@@ -1035,14 +1087,6 @@ def _decoded_argv_may_access_sensitive_data(
         if _is_potential_carrier(head):
             return None
         return False
-    for token in argv:
-        if target_may_access_sensitive_data(token):
-            return True
-        if shell_name in {"powershell", "pwsh", "git_bash"}:
-            # A drive prefix, provider qualifier or stream suffix may border a path component.
-            normalized = "/".join(part.rstrip(" .") for part in re.split(r"[/:\\]", token))
-            if target_may_access_sensitive_data(normalized):
-                return True
     if head:
         if head == "printenv":
             return True

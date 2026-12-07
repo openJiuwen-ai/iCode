@@ -31,6 +31,7 @@ class CommandNode:
     argv: tuple[str, ...] | None
     prefix: tuple[str, ...]
     text: str
+    trailing_literals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

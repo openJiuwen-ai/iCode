@@ -352,6 +352,7 @@ def _parse_command(node: Any, data: bytes) -> CommandNode:
     children = node.children
     complete = bool(children and children[0].id == head.id and covered(node, data, _HORIZONTAL))
     prefix: list[str] = []
+    trailing_literals: list[str] = []
     for index, word in enumerate(children):
         field = "name" if word.id == head.id else "argument"
         if (
@@ -369,11 +370,14 @@ def _parse_command(node: Any, data: bytes) -> CommandNode:
             complete = False
         elif (field == "name" and not prefix) or complete:
             prefix.append(token)
+        else:
+            trailing_literals.append(token)
     return CommandNode(
         (node.start_byte, node.end_byte),
         tuple(prefix) if complete else None,
         tuple(prefix),
         text,
+        tuple(trailing_literals),
     )
 
 
@@ -584,7 +588,9 @@ def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
     spans: list[tuple[int, int]] = []
     all_allowed = analysis.coverage_complete
     reason = analysis.unsupported[0] if analysis.unsupported else "unmatched_unit"
-    raw = prejudge_source_may_access_sensitive_data(command, shell_name=dialect)
+    raw = prejudge_source_may_access_sensitive_data(
+        command, shell_name=dialect, missing_ast=not analysis.executable_nodes
+    )
     raw_sensitive = raw is True
     argv_sensitive = False
     unresolved_carrier = raw is None
@@ -599,7 +605,10 @@ def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
         if not allowed:
             all_allowed = False
         classified = shell_argv_may_access_sensitive_data(
-            node.argv or node.prefix, shell_name=dialect, complete=node.argv is not None
+            node.argv or node.prefix,
+            shell_name=dialect,
+            complete=node.argv is not None,
+            trailing_literals=node.trailing_literals,
         )
         argv_sensitive |= classified is True
         unresolved_carrier |= classified is None

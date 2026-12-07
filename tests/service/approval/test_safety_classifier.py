@@ -426,6 +426,27 @@ def test_carrier_aware_prejudge_source_analysis(command, enhanced, legacy, shell
     assert shell_command_may_access_sensitive_data(command, shell_name=shell_name) is legacy
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (r"echo $'\''$(xargs -Z printf fixture)", None),
+        (r"echo $'\''$(printf fixture)", False),
+        ("""bash -c 'trap "printf fixture" EXIT'""", None),
+        ("""bash -c 'builtin trap "printf fixture" EXIT'""", None),
+        ("bash -c 'trap -p'", False),
+        ("bash -c 'printf fixture'", False),
+    ],
+)
+def test_review_p2_dec07_child_source(source, expected):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    assert prejudge_source_may_access_sensitive_data(source, shell_name="bash") is expected
+
+
+def test_review_p2_dec07_decoded_prefix_is_checked_before_uncertainty():
+    assert shell_argv_may_access_sensitive_data(("cat", ".env"), shell_name="bash", complete=False) is True
+    assert shell_argv_may_access_sensitive_data(("cat", "fixture.txt"), shell_name="bash", complete=False) is False
+
+
 def test_uncertified_child_source_preserves_approval_on_parser_failure(monkeypatch):
     from chrys.service.approval import prejudge_v2
 
