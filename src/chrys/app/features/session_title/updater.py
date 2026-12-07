@@ -140,10 +140,7 @@ def _sanitize_title(text: str) -> str:
         if title.lower().startswith(prefix):
             title = title[len(prefix) :].strip().strip(_QUOTE_CHARS).strip()
             break
-    title = title.rstrip(_TRAILING_PUNCTUATION)
-    if len(title) > _TITLE_OUTPUT_MAX_CHARS:
-        title = title[:_TITLE_OUTPUT_MAX_CHARS].rstrip()
-    return title
+    return title[:_TITLE_OUTPUT_MAX_CHARS].rstrip(_TRAILING_PUNCTUATION + " ")
 
 
 def _build_title_request(transcript: str, *, existing_title: str) -> str:
