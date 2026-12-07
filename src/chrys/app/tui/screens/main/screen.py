@@ -106,7 +106,7 @@ from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.placement import pin_fixed_placement
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.util.workspace_order import WorkspaceOrder, read_workspace_order, refine_workspace_order
-from chrys.app.tui.widgets.btw import BtwPage, BtwPanel, ChatColumn
+from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPage, BtwPanel, ChatColumn
 from chrys.app.tui.widgets.chat.history_viewport import HistorySelectionRange
 from chrys.app.tui.widgets.chat.messages import (
     ConversationStatusAction,
@@ -1041,7 +1041,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if not question.strip():
             self._btw.open_history(self.query_one(ChatPanel).session_id)
             return
-        if self._btw.panel.running:
+        if self._btw.busy:
             self._warn_slash_command(BTW_BUSY.bind())
             self.query_one(InputBar).restore_draft(f"/btw {question}")
             return
@@ -1049,6 +1049,25 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._show_model_unconfigured_dialog()
             return
         self._btw.ask(self.query_one(ChatPanel).session_id, question)
+
+    @on(BtwPanel.FollowUpSubmitted)
+    def _on_btw_follow_up_submitted(self, event: BtwPanel.FollowUpSubmitted) -> None:
+        """The card's composer submitted a follow-up on the thread it shows."""
+        event.stop()
+        if self._workflow.workflow_mode or self._state.run.agent_loading:
+            self._btw.panel.finish_follow_up_submit()
+            return
+        if self._model_unconfigured():
+            self._btw.panel.finish_follow_up_submit()
+            self._show_model_unconfigured_dialog()
+            return
+        self._btw.submit_follow_up(event.thread_id, event.text, draft=event.draft)
+
+    @on(BtwPanel.InterruptRequested)
+    def _on_btw_interrupt_requested(self, event: BtwPanel.InterruptRequested) -> None:
+        """The composer's button turned to Stop: interrupt the round the card shows."""
+        event.stop()
+        self._btw.interrupt_running()
 
     @on(BtwPanel.Closed)
     def _on_btw_closed(self, event: BtwPanel.Closed) -> None:
@@ -1325,7 +1344,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if action == "go_back":
             return self._dashboard_visible()
         suggestions_active = (
-            self._suggestions_active_for_bindings()
+            self._active_btw_page() is None and self._suggestions_active_for_bindings()
             if action in {"chat_page_up", "chat_page_down", "chat_scroll_bottom"}
             else False
         )
@@ -1756,6 +1775,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         if event.action == "copy":
             self._view_adapter.copy_text(text, message=COPIED_TITLE.bind(), title="")
+        elif isinstance(area, BtwPage):
+            if not self.query_one(BtwPanel).insert_quote(text.strip()):
+                self.notify(
+                    render_str(self._language_localizer(), QUOTE_INPUT_UNAVAILABLE.bind()),
+                    severity="warning",
+                    markup=False,
+                )
         elif not self.query_one(InputBar).insert_reference("quote", text.strip()):
             self.notify(
                 render_str(self._language_localizer(), QUOTE_INPUT_UNAVAILABLE.bind()),
@@ -1766,6 +1792,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     @on(InputBar.ReferenceOpened)
     def _on_reference_opened(self, event: InputBar.ReferenceOpened) -> None:
         """Show what a clicked draft label stands for."""
+        event.stop()
+        self._open_reference_preview(event.reference)
+
+    @on(BtwPanel.ReferenceOpened)
+    def _on_btw_reference_opened(self, event: BtwPanel.ReferenceOpened) -> None:
+        """Show what a clicked quote label in the side-question card stands for."""
         event.stop()
         self._open_reference_preview(event.reference)
 
@@ -2164,16 +2196,37 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         self._input_flow.submit_user_text(text, draft)
 
+    def _active_btw_page(self) -> BtwPage | None:
+        """Return the open side-question page when keyboard focus sits inside its card."""
+        focused = self.focused
+        if focused is None:
+            return None
+        # Walk the focused widget's ancestor chain (O(depth)) instead of querying the
+        # screen DOM, so refresh_bindings()/check_action never scan ChatPanel's messages.
+        panel = next((node for node in focused.ancestors_with_self if isinstance(node, BtwPanel)), None)
+        if panel is None or not panel.display:
+            return None
+        return panel.query_one_optional(BtwPage)
+
     def action_chat_page_up(self) -> None:
-        """Scroll the transcript up one page, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) up one page."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.user_scroll_page(-1)
+            return
         self.query_one(ChatPanel).user_scroll_page(-1)
 
     def action_chat_page_down(self) -> None:
-        """Scroll the transcript down one page, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) down one page."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.user_scroll_page(1)
+            return
         self.query_one(ChatPanel).user_scroll_page(1)
 
     def action_chat_scroll_bottom(self) -> None:
-        """Scroll the transcript to the bottom, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) to the bottom."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.jump_to_bottom()
+            return
         self.query_one(ChatPanel).jump_to_bottom()
 
     # ------------------------------------------------------------------ #
@@ -2503,7 +2556,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if request.runs_commands and slash is not None and slash.name == "btw":
             if not slash.arguments.strip():
                 return "command"
-            if self._btw.panel.running:
+            if self._btw.busy:
                 self._warn_slash_command(BTW_BUSY.bind())
                 return "taken"
             if self._model_unconfigured():
@@ -3258,6 +3311,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             input_bar.unlock_and_keep()
         # Loading hides the trajectory key; nothing else refreshes the footer when it ends.
         self._sync_main_bindings()
+        self._sync_btw_composer()
 
     def _set_has_messages(self, has: bool) -> None:
         if MainScreen._reactive_state_ready(self):
@@ -3704,7 +3758,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._suggestions_active_for_bindings():
             self._suggestions.dismiss_suggestions()
             return
-        if self._chat_foreground() and self._btw.close_question():
+        if self._chat_foreground() and self._btw.handle_escape(
+            composer_focused=isinstance(self.focused, BtwFollowUpInput)
+        ):
             return
         # A prompt shortcut's message on its way (its commands running), once the overlays above are closed.
         if self._input_flow.withdraw_submit():
@@ -3803,7 +3859,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             and not shell.has_live_shell
             and self._can_switch_app_mode()
             and not self._workflow.workflow_mode
-            and not self._btw.panel.running
+            and not self._btw.busy
             and not self._suggestions.buddy_command.busy
             and not any(
                 not worker.is_finished and (worker.node is self or isinstance(worker.node, BuddyPanel))
@@ -3884,6 +3940,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # The approval badge is the same in both app modes: one mode is chosen per launch.
         self.query_one(AppHeader).set_workflow_mode(self._workflow.workflow_mode)
         self._sync_main_bindings()
+        self._sync_btw_composer()
+
+    def _sync_btw_composer(self) -> None:
+        """The card's composer follows the chat's usability: no follow-ups in workflow mode
+        or while the agent is rebuilding (their submits are refused; this says so visually)."""
+        self._btw.panel.set_composer_enabled(not self._workflow.workflow_mode and not self._state.run.agent_loading)
 
     async def _on_execution_changed(self, _event: ExecutionChanged) -> None:
         if not composed_live(self):

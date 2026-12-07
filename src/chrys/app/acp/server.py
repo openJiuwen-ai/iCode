@@ -2446,7 +2446,12 @@ def _request_error(
         data.update(extra)
         return RequestError(exc.code, str(exc), data)
     if isinstance(exc, AcpSessionError):
-        return invalid_params({"details": str(exc), **extra})
+        payload: dict[str, object] = {"details": str(exc), **extra}
+        # A long diagnostic keeps its whole text in ``details``; the shorter
+        # wording is what survives the one-line message unchanged.
+        if exc.short_message:
+            payload["message"] = exc.short_message
+        return invalid_params(payload)
     details = str(exc)
     details = f"{type(exc).__name__}: {details}" if details else type(exc).__name__
     return internal_error({"details": details, **extra})

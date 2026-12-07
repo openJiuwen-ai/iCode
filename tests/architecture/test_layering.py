@@ -1842,7 +1842,7 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "the fork and its project mapping, drained with finish_close so a cancelled caller still leaves the fork mapped",
         ),
-        ("side_questions", "SideQuestions", "request"): (
+        ("side_questions", "SideQuestions", "_start"): (
             1,
             "tracked request; user cancellation, rollback or session end cancels it with a bounded cleanup grace period",
         ),
