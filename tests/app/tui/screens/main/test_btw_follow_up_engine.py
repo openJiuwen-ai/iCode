@@ -106,7 +106,7 @@ async def test_queued_follow_up_failure_clears_queue_and_allows_subsequent_asks(
         saved = load_side_questions(directory, session.session_id())
         assert [entry.question for entry in saved] == ["First?"]
 
-        # Subsequent follow-up and main-bar /btw work again without BTW_BUSY.
+        # Subsequent follow-up and main-bar /btw work again without BTW_BUSY, and the failed round is cleared on submit.
         composer.load_text("Third?")
         await session.pilot.press("enter")
         await wait_for(
@@ -117,6 +117,9 @@ async def test_queued_follow_up_failure_clears_queue_and_allows_subsequent_asks(
         await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
         assert not controller.busy
         assert "Third?" in calls
+        assert [message.text for message in panel.query(BtwQuestion) if not message._pruning] == ["First?", "Third?"]
+        saved_after = load_side_questions(directory, session.session_id())
+        assert [entry.question for entry in saved_after] == ["First?", "Third?"]
 
 
 async def test_closing_card_with_queued_follow_up_never_runs_hook_or_saves(
@@ -672,3 +675,187 @@ async def test_batched_enter_events_only_run_one_follow_up_in_real_session(
         directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
         saved = load_side_questions(directory, session.session_id())
         assert [entry.question for entry in saved] == ["First?", "Follow up?"]
+
+
+async def test_interrupted_first_question_cleans_up_on_resubmit_and_matches_persisted_history(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopping a side question keeps it visible while typing, then clears it on resubmit to match persisted history."""
+    first_entered = asyncio.Event()
+    first_release = asyncio.Event()
+    call_count = 0
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            first_entered.set()
+            await first_release.wait()
+        assert thread_history == ()
+        return "428 test files."
+
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
+        error = panel.query_one("#btw-error", Static)
+        owner = session.engine._side_questions
+
+        session.chat.load_text("/btw 测试有多少?")
+        session.bar.submit_input()
+        await wait_for(first_entered.is_set, pilot=session.pilot, description="first round reaches model")
+
+        await click_when_settled(session.pilot, "#btw-follow-up-send")
+        await wait_for(
+            lambda: not panel.running and panel.display and error.display,
+            pilot=session.pilot,
+            description="Stop button interrupts the running round",
+        )
+        assert [message.text for message in panel.query(BtwQuestion) if not message._pruning] == ["测试有多少?"]
+
+        # Typing a replacement keeps the interrupted question visible until submission.
+        composer.load_text("测试有多少?")
+        await session.pilot.pause()
+        assert [message.text for message in panel.query(BtwQuestion) if not message._pruning] == ["测试有多少?"]
+
+        composer.focus()
+        await session.pilot.press("enter")
+        await wait_for(
+            lambda: not panel.running and shown_answer(panel) == "428 test files.",
+            pilot=session.pilot,
+            description="resubmitted question completes",
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+
+        assert [message.text for message in panel.query(BtwQuestion) if not message._pruning] == ["测试有多少?"]
+        assert [message.text for message in panel.query(BtwAnswer) if not message._pruning and message.display] == [
+            "428 test files."
+        ]
+        directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
+        saved = load_side_questions(directory, session.session_id())
+        assert [(entry.question, entry.answer) for entry in saved] == [("测试有多少?", "428 test files.")]
+
+
+@pytest.mark.parametrize("failure_mode", ["model_error", "hook_blocked"])
+async def test_failed_active_round_returns_queued_follow_up_to_composer_and_cleans_on_resubmit(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    """When the running round fails, a queued follow-up returns editable to the composer instead of auto-running;
+    submitting it clears the failed question so UI and persisted history stay aligned."""
+    r1_entered = asyncio.Event()
+    r1_release = asyncio.Event()
+    model_calls: list[str] = []
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        model_calls.append(question)
+        if question == "Broken?":
+            r1_entered.set()
+            await r1_release.wait()
+            raise RuntimeError("transient provider outage")
+        return f"Answer to {question}"
+
+    original_check = side_questions.check_operation
+
+    async def fake_check(
+        manager: object, event: object, operation: object, payload_factory: object, **kwargs: object
+    ) -> HookDecision:
+        if failure_mode == "hook_blocked" and getattr(operation, "input_text", "") == "Broken?":
+            r1_entered.set()
+            await r1_release.wait()
+            return HookDecision(blocked=True, block_reason="secret token detected")
+        return await original_check(manager, event, operation, payload_factory, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+    monkeypatch.setattr(side_questions, "check_operation", fake_check)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        controller = session.main._btw
+        composer = panel.query_one(BtwFollowUpInput)
+        queued = panel.query_one("#btw-queued", Static)
+        error = panel.query_one("#btw-error", Static)
+        owner = session.engine._side_questions
+
+        # Establish one completed turn first, then start a failing follow-up with a queued follow-up behind it.
+        session.chat.load_text("/btw Seed?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: not panel.running and shown_answer(panel) == "Answer to Seed?",
+            pilot=session.pilot,
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+
+        composer.focus()
+        composer.load_text("Broken?")
+        await session.pilot.press("enter")
+        await wait_for(r1_entered.is_set, pilot=session.pilot, description="failing round entered")
+
+        assert panel.insert_quote("Seed?") == "[Quote #1]"
+        await session.pilot.press(*"follow up")
+        await session.pilot.press("enter")
+        await wait_for(
+            lambda: bool(controller._pending_id) and queued.display and composer.read_only,
+            pilot=session.pilot,
+            description="follow-up queued behind failing round",
+        )
+
+        # Let the active round fail: the queued follow-up must return editable to the composer without running.
+        r1_release.set()
+        await wait_for(
+            lambda: (
+                not panel.running
+                and not controller.busy
+                and error.display
+                and not queued.display
+                and not composer.read_only
+            ),
+            pilot=session.pilot,
+            description="failed round leaves error visible and unlocks queued follow-up back into composer",
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+
+        expected_error = "secret token detected" if failure_mode == "hook_blocked" else "could not finish"
+        assert expected_error in str(error.content)
+        assert composer.text == "[Quote #1] follow up"
+        assert panel.draft().references.get("quote", 1) is not None
+        assert [message.text for message in panel.query(BtwQuestion) if not message._pruning] == ["Seed?", "Broken?"]
+        assert all("follow up" not in call for call in model_calls)
+
+        # User reviews the failure, edits the returned draft, and submits manually -> Broken? is cleaned up.
+        composer.focus()
+        await session.pilot.press(*" edited")
+        await session.pilot.press("enter")
+        expected_sent = "> Seed?\n\n follow up edited"
+        await wait_for(
+            lambda: not panel.running and shown_answer(panel) == f"Answer to {expected_sent}",
+            pilot=session.pilot,
+            description="manually submitted follow-up completes after cleaning failed round",
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+
+        assert [message.text for message in panel.query(BtwQuestion) if not message._pruning] == [
+            "Seed?",
+            expected_sent,
+        ]
+        directory = JsonFileStateStore(tmp_path / "sessions").session_dir(session.session_id())
+        saved = load_side_questions(directory, session.session_id())
+        assert [entry.question for entry in saved] == ["Seed?", expected_sent]

@@ -579,10 +579,10 @@ async def test_prior_round_finally_keeps_pending_when_newer_round_is_active(
     ]
 
 
-async def test_cancelling_active_before_first_step_emits_ended_and_dequeues_pending(
+async def test_cancelling_active_before_first_step_emits_ended_and_drops_pending(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancelling an active task before its first step must still emit Ended and drain _pending."""
+    """Cancelling an active task before its first step must emit Ended for both active and pending without running pending."""
     harness = _Harness(monkeypatch)
     r1 = await harness.submit("q1", "First?")
     assert r1.accepted and not r1.queued
@@ -593,13 +593,99 @@ async def test_cancelling_active_before_first_step_emits_ended_and_dequeues_pend
 
     await harness.cancel("q1")
     assert harness.ended_for("q1")
-    assert any(
+    assert harness.ended_for("q2")
+    assert not any(
         isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
         for event in harness.bus.events
     )
 
     await harness.settle()
+    assert harness.captured == []
     assert harness.side._active is None
     assert harness.side._pending is None
     assert harness.side.blocks_takeover is False
-    assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [("Second?", "q1")]
+    assert harness.side._memory_entries == ()
+
+
+@pytest.mark.parametrize("failure_mode", ["model_error", "hook_blocked"])
+async def test_failed_active_round_drops_pending_without_auto_running(
+    monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    """When the running round fails or is blocked by a hook, a queued follow-up is dropped with Ended instead of dequeuing."""
+    harness = _Harness(monkeypatch)
+    hook_entered = asyncio.Event()
+    hook_release = asyncio.Event()
+
+    if failure_mode == "model_error":
+        original_answer = side_questions.answer_side_question
+
+        async def failing_answer(profile: Any, **kwargs: Any) -> str:
+            if kwargs["question"] == "First?":
+                harness.captured.append({"question": kwargs["question"]})
+                await harness.release.wait()
+                raise RuntimeError("provider unavailable")
+            return await original_answer(profile, **kwargs)
+
+        monkeypatch.setattr(side_questions, "answer_side_question", failing_answer)
+        await harness.submit("q1", "First?")
+        await harness.wait_running()
+        receipt = await harness.submit("q2", "Queued follow-up?", thread_id="q1")
+        assert receipt.accepted and receipt.queued
+        harness.release.set()
+    else:
+        original_check = side_questions.check_operation
+
+        async def blocking_check(
+            manager: object, event: object, operation: Any, payload: Any, **kwargs: Any
+        ) -> HookDecision:
+            if operation.input_text == "First?":
+                hook_entered.set()
+                await hook_release.wait()
+                return HookDecision(blocked=True, block_reason="blocked by policy")
+            return await original_check(manager, event, operation, payload, **kwargs)
+
+        monkeypatch.setattr(side_questions, "check_operation", blocking_check)
+        await harness.submit("q1", "First?")
+        await wait_for(hook_entered.is_set, description="first round paused in hook check")
+        receipt = await harness.submit("q2", "Queued follow-up?", thread_id="q1")
+        assert receipt.accepted and receipt.queued
+        hook_release.set()
+
+    await harness.settle()
+    assert any(
+        isinstance(event, InvocationSideQuestionFailed) and event.origin.invocation_id == "q1"
+        for event in harness.bus.events
+    )
+    assert harness.ended_for("q2")
+    assert not any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
+        for event in harness.bus.events
+    )
+    assert all(call["question"] != "Queued follow-up?" for call in harness.captured)
+    assert harness.side._pending is None
+    assert harness.side.blocks_takeover is False
+    assert harness.side._memory_entries == ()
+
+
+async def test_cancelled_running_round_drops_pending_without_auto_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling the running round directly also drops a queued follow-up with Ended instead of auto-running it."""
+    harness = _Harness(monkeypatch)
+    harness.hold_first = True
+    await harness.submit("q1", "First?")
+    await harness.wait_running()
+    receipt = await harness.submit("q2", "Queued follow-up?", thread_id="q1")
+    assert receipt.accepted and receipt.queued
+
+    await harness.cancel("q1")
+    await harness.settle()
+
+    assert harness.ended_for("q1")
+    assert harness.ended_for("q2")
+    assert not any(
+        isinstance(event, InvocationSideQuestionStarted) and event.origin.invocation_id == "q2"
+        for event in harness.bus.events
+    )
+    assert len(harness.captured) == 1
+    assert harness.side._pending is None
+    assert harness.side.blocks_takeover is False
+    assert harness.side._memory_entries == ()

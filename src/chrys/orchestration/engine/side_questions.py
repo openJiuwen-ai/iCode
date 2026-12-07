@@ -321,15 +321,16 @@ class SideQuestions:
             await pending.emitter.publish(InvocationSideQuestionEnded(origin=pending.emitter.origin))
 
     async def _dequeue_pending(self) -> None:
-        """Start the queued round once the running one reached its terminal state.
+        """Start the queued round once the running one completed successfully.
 
-        Called from ``_run``'s finally only: the terminal event has been
-        published and the slot is still held, so a main-bar submission in
-        between saw the pending round as busy (design D4). If a newer round
-        already took ``_active`` while this round's terminal handler awaited
-        UI/history work, leave ``_pending`` intact for that active round's own
-        finally. Any other gate failing here drops the round with an ``Ended``
-        receipt instead of stranding a queued indicator no later trigger would clear.
+        Called from ``_run``'s finally only after a completed answer: the
+        terminal event has been published and the slot is still held, so a
+        main-bar submission in between saw the pending round as busy (design
+        D4). If a newer round already took ``_active`` while this round's
+        terminal handler awaited UI/history work, leave ``_pending`` intact for
+        that active round's own finally. Any other gate failing here drops the
+        round with an ``Ended`` receipt instead of stranding a queued indicator
+        no later trigger would clear.
         """
         pending = self._pending
         if pending is None or self._active is not None:
@@ -374,6 +375,7 @@ class SideQuestions:
     ) -> None:
         active.started = True
         delivered = False
+        completed = False
         try:
             if not self._is_current(active):
                 return
@@ -457,6 +459,7 @@ class SideQuestions:
                     self._active = None
                     await projector.finish("completed")
                     delivered = True
+                    completed = True
         except Exception:
             logger.debug("Side question failed", exc_info=True)
             if self._is_current(active):
@@ -473,7 +476,12 @@ class SideQuestions:
                 self._active = None
             if not delivered:
                 await active.emitter.publish(InvocationSideQuestionEnded(origin=active.emitter.origin))
-            await self._dequeue_pending()
+            if completed:
+                await self._dequeue_pending()
+            elif self._active is None and active.emitter.origin.session_id == self._session.session_id:
+                # A failed or cancelled round never auto-runs the queued follow-up: return it
+                # to the composer so the user can inspect the failure and edit or resubmit.
+                await self._drop_pending(notify=True)
 
     async def _persist(self, active: _Question, entry: SideQuestionEntry) -> None:
         if self._store is None or active.writes_cancelled.is_set():
@@ -547,9 +555,10 @@ class SideQuestions:
             cancelled = self._cancel_active()
             if cancelled is not None and not cancelled.started:
                 # A task cancelled before its first step never enters _run's finally: emit its
-                # terminal event and drain any queued follow-up here so _pending cannot strand.
+                # terminal event and drop any queued follow-up back to the composer without running it.
                 await cancelled.emitter.publish(InvocationSideQuestionEnded(origin=cancelled.emitter.origin))
-                await self._dequeue_pending()
+                if self._active is None and cancelled.emitter.origin.session_id == self._session.session_id:
+                    await self._drop_pending(notify=True)
             return
         pending = self._pending
         if (
