@@ -11,7 +11,7 @@ import os
 import tempfile
 import threading
 import uuid
-from collections.abc import AsyncGenerator, Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
@@ -20,12 +20,14 @@ from weakref import WeakValueDictionary
 
 from acp import schema as acp_schema
 
+from chrys.app.acp.errors import _MAX_MESSAGE_CHARS, fits_message
 from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
-from chrys.app.acp.json_values import JsonValue, to_json_object
+from chrys.app.acp.json_values import JsonValue, json_text, to_json_object
 from chrys.app.features.session_title.updater import SessionTitleUpdater
 from chrys.app.workspace_commands import (
     ACP_ALREADY_IN_WORKSPACE,
     ACP_CREATED_AND_MOVED,
+    ACP_CURRENT_DELETED_LIST_ENTRY,
     ACP_CURRENT_LIST_ENTRY,
     ACP_CURRENT_UNSPECIFIED,
     ACP_LIST_ENTRY,
@@ -98,18 +100,32 @@ from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.foundation.util.session_ids import SESSION_SHORT_ID_LEN, session_short_id
 from chrys.orchestration.engine.workspaces import registry_unreadable_warning
-from chrys.orchestration.session_host import WORKSPACE_WARNING_CODES, ChrysSessionHost, collect_workspace_warnings
+from chrys.orchestration.session_host import (
+    WORKSPACE_WARNING_CODES,
+    ChrysSessionHost,
+    agent_profile_not_found,
+    collect_workspace_warnings,
+)
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.profiles.agents.loader import AgentProfileLoadError, is_filename_safe_profile_name
 from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_agent_profile_from_yaml
+from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
 from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
 from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.agents.serializer import profile_to_dict as agent_profile_to_dict
 from chrys.service.profiles.agents.serializer import stored_profile_name as stored_agent_profile_name
+from chrys.service.profiles.diagnostics import (
+    ProfileMissFacts,
+    profile_miss_facts,
+    profile_miss_sentence,
+    selectable_model_labels,
+)
+from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
+from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
@@ -123,7 +139,11 @@ from chrys.service.state.store import (
 )
 from chrys.service.tools.names import chrys_reserved_tool_names
 from chrys.service.trajectory.state import TurnRecord
-from chrys.service.workspaces.paths import NAMED_PRIMARY_MISSING, MissingWorkspacePrimary, resolve_workspace_directory
+from chrys.service.workspaces.paths import (
+    NAMED_PRIMARY_MISSING,
+    MissingWorkspacePrimary,
+    resolve_workspace_directory,
+)
 from chrys.service.workspaces.registry import (
     UNSPECIFIED,
     RegistrySnapshot,
@@ -171,6 +191,229 @@ _SUPPORTED_CONFIG_OPTIONS: tuple[AcpConfigOption, ...] = (
 
 class AcpSessionError(RuntimeError):
     """Raised when an ACP session request cannot be fulfilled."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        display_message: MessageRef | None = None,
+        short_message: str | None = None,
+    ) -> None:
+        self.display_message = display_message
+        # What a JSON-RPC ``message`` should show when ``message`` itself is too
+        # long to survive truncation; ``None`` means "use ``message``".
+        self.short_message = short_message
+        super().__init__(message)
+
+
+_SELECTOR_SHOWN = 80
+"""How many wire characters of the selector a compact summary keeps.
+
+The tail of the sentence is user input and the reason after it is not, so the
+selector is what gets shortened when the whole sentence cannot be sent.  Wire
+characters, not code points: an unpaired surrogate is spelled ``\\udcXX`` and
+costs six, so code points would hand the cut a budget the wire never had.
+"""
+
+_SURROGATE_WIRE_COST = 6
+"""What ``json_text`` spends on one unpaired surrogate: the six characters of ``\\udcXX``."""
+
+
+def _wire_len(text: str) -> int:
+    """How many characters *text* costs once ``json_text`` has spelled it for the wire.
+
+    The 500-character budget is spent on the escaped text, so a length counted in
+    code points would overstate the room left and the cut it allows lands on the
+    parse reason.
+    """
+    return len(json_text(text))
+
+
+def _character_wire_len(character: str) -> int:
+    """What one character costs on the wire; a surrogate in a ``str`` is always unpaired."""
+    return _SURROGATE_WIRE_COST if "\ud800" <= character <= "\udfff" else 1
+
+
+def _longest_run(characters: Iterable[str], room: int) -> list[str]:
+    """As many of *characters*, in order, as *room* wire characters can hold."""
+    kept: list[str] = []
+    used = 0
+    for character in characters:
+        cost = _character_wire_len(character)
+        if used + cost > room:
+            break
+        kept.append(character)
+        used += cost
+    return kept
+
+
+def _shown_selector(folded: str) -> str:
+    """*folded*, cut to ``_SELECTOR_SHOWN`` wire characters with an ellipsis marking the cut."""
+    kept = _longest_run(folded, _SELECTOR_SHOWN - _wire_len("…"))
+    return folded if len(kept) == len(folded) else "".join(kept) + "…"
+
+
+def _reason_tail(note: str, room: int) -> str:
+    """The longest end of *note* that fits *room* wire characters, ellipsis excluded.
+
+    A note reads ``<path> (<reason>)``, so the end is where the reason is: keeping
+    the end of an over-long note is what keeps the part the reader cannot guess.
+    """
+    return "".join(reversed(_longest_run(reversed(note), room)))
+
+
+def _tail_note(ordered: Sequence[str], budget: int) -> tuple[str, ...]:
+    """The tail of the first note and a count of the rest, or ``()`` when nothing fits.
+
+    The reason sits at the end of a note, so the tail is what a reader can act on.  The
+    count is paid for out of the same budget rather than dropped: a list that stops
+    without it reads as complete, which is the reading this short form exists to avoid.
+    """
+    omitted = len(ordered) - 1
+    marker = f"(+{omitted} more)" if omitted else ""
+    reserved = _wire_len(marker) + (2 if marker else 0)
+    tail = _reason_tail(ordered[0], budget - _wire_len("…") - reserved)
+    if not tail:
+        return ()
+    return ("…" + tail, marker) if marker else ("…" + tail,)
+
+
+def _partial_sentence(ordered: Sequence[str], budget: int, base: str, shown: str, kind: str) -> str:
+    """:func:`_tail_note`'s rendering, for both places a whole note cannot be shown."""
+    unreadable = _tail_note(ordered, budget)
+    return _fitted(
+        profile_miss_sentence(
+            ProfileMissFacts(selector=shown, available=(), unreadable=unreadable), base=base, include_available=False
+        ),
+        kind,
+    )
+
+
+def _fitted(sentence: str, kind: str) -> str:
+    """*sentence* when the wire shows it whole, else the shortest form that still names the miss.
+
+    The branches that build *sentence* already reserve the room, so with the two
+    ``kind`` literals this is a net rather than a path.  The fallback is cut with the
+    same wire measure anyway: a net that overruns the budget is itself cut, which is
+    the outcome it exists to stop.
+    """
+    if fits_message(sentence):
+        return sentence
+    return "".join(_longest_run(f'{kind} not found: "…".', _MAX_MESSAGE_CHARS))
+
+
+def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | None) -> str:
+    """The one-line form used only when the full sentence cannot fit.
+
+    The available list is what a 500-character cut removes first, so it is dropped
+    here and the parse reason — which the user cannot influence — keeps the space.
+    File names are reduced to their base name for the same reason, and the reason
+    is what survives when even one note is too long to keep whole.
+
+    Every budget here is counted in wire characters (:func:`_wire_len`), because
+    that is the text the cut sees; counting code points spends room the message
+    does not have.  Everything is rendered through :func:`profile_miss_sentence` so
+    a name that carries a control character or a Unicode line break still cannot
+    break the message, exactly as in the full sentence.
+    """
+    folded = " ".join(selector.split())
+    shown = _shown_selector(folded)
+    # Quoted so ``profile_miss_sentence``'s ``base.rstrip(".")`` cannot eat a period
+    # the user typed: ``"ghost."`` and ``"ghost"`` must not read as the same selector.
+    base = f'{kind} not found: "{shown}"'
+    bare = profile_miss_sentence(
+        ProfileMissFacts(selector=shown, available=(), unreadable=()), base=base, include_available=False
+    )
+    notes = unreadable_notes(scan, basenames=True) if scan is not None else None
+    if notes is None or not notes.values:
+        return _fitted(bare, kind)
+    # A parse reason is the one that explains a file the reader expected to work, so
+    # it is kept first when the budget cannot hold every note.
+    ordered = sorted((str(note) for note in notes.values), key=lambda text: (0 if "Invalid YAML" in text else 1, text))
+    head = f"{base}. Could not read these profile files: "
+    budget = _MAX_MESSAGE_CHARS - _wire_len(head) - 1
+    if _wire_len(ordered[0]) > budget:
+        # The note carrying the parse reason does not fit whole. Filling the budget with
+        # the smaller notes would answer with a file that explains less, and the sort put
+        # this one first for exactly that reason, so its tail is what survives — the
+        # reason sits at the end of a note.
+        return _partial_sentence(ordered, budget, base, shown, kind)
+    kept: list[str] = []
+    used = 0
+    for text in ordered:
+        cost = _wire_len(text) + (2 if kept else 0)
+        if used + cost <= budget:
+            kept.append(text)
+            used += cost
+    if kept:
+        omitted = len(ordered) - len(kept)
+        while omitted and kept:
+            # Spelled as one more note so the reader knows the list is partial.  The room is
+            # whatever the fill left over; when that is not enough the last note is given
+            # back instead — never the marker, because a list that stops without it reads
+            # as complete, which is the reading this short form exists to avoid.
+            crowded = f"(+{omitted} more)"
+            if used + _wire_len(crowded) + 2 <= budget:
+                kept.append(crowded)
+                break
+            # The popped note's own separation was charged only if something preceded it,
+            # so read ``kept`` after the pop: an empty list means it went first, unseparated.
+            used -= _wire_len(kept.pop()) + (2 if kept else 0)
+            omitted += 1
+    if kept:
+        return _fitted(
+            profile_miss_sentence(
+                ProfileMissFacts(selector=shown, available=(), unreadable=tuple(kept)),
+                base=base,
+                include_available=False,
+            ),
+            kind,
+        )
+    # Every note the fill kept had to go back to pay for the marker, so nothing is left
+    # to show whole: the first reason's tail stands in, with the count beside it.
+    return _partial_sentence(ordered, budget, base, shown, kind)
+
+
+def _agent_profile_not_found(name: str, registry: AgentProfileRegistry) -> AcpSessionError:
+    """Share the CLI's diagnostic: name any unreadable file beside the available list.
+
+    The wire path still sends ``str(exc)`` via ``invalid_params``; carrying the
+    formatted text means an ACP client finally sees the path and parse reason.  A
+    short form is built only when that sentence cannot survive the one-line cut,
+    because the available list it drops is the only hint a typo gets.
+    """
+    error = agent_profile_not_found(name, registry)
+    user_dir = registry.user_directory
+    # A second directory read, on purpose: `agent_profile_not_found` already scanned
+    # the directory, but this is the error path — one extra listing buys a short form
+    # without reshaping the shared host assembly (and the tests that pin its wording).
+    scan = read_agent_profile_dir(user_dir) if user_dir is not None else None
+    full = error.args[0]
+    short = None if fits_message(full) else _compact_profile_miss("Agent profile", name, scan)
+    return AcpSessionError(full, display_message=error.display_message, short_message=short)
+
+
+def _model_profile_not_found(profile_id: str, registry: ModelProfileRegistry) -> AcpSessionError:
+    """The error both ACP model lookups raise, naming a corrupt file and its reason.
+
+    A file with a YAML error and an id nobody registered both read as "not
+    found", so the directory is re-read to tell the two apart.  The long
+    sentence carries everything for ``data["details"]``; the compact one is only
+    built when the long one would be cut, and then the parse reason keeps the
+    space the available list would have spent.
+    """
+    user_dir = registry.user_directory
+    scan = read_model_profile_dir(user_dir) if user_dir is not None else None
+    # Browsers and Windows serializers turn a long id into a paragraph: it then carries
+    # line breaks into a message that is one line. Collapse them before the budget is
+    # spent, so the parse reason and the file names are not what the 500-character cut
+    # removes.
+    selector = " ".join(profile_id.split())
+    facts = profile_miss_facts(selector, selectable_model_labels(registry.list_profiles()), scan)
+    base = f'Model profile not found: "{selector}"'
+    long = profile_miss_sentence(facts, base=base, available_label="Available model profiles")
+    short = None if fits_message(long) else _compact_profile_miss("Model profile", selector, scan)
+    return AcpSessionError(long, short_message=short)
 
 
 class _WorkspaceChangeError(AcpSessionError):
@@ -351,10 +594,15 @@ class AcpSessionManager:
 
     def load_registries(self) -> None:
         """Load profile registries once for this ACP process."""
+        # Re-read the directory each registry already owns.  ``load_all()`` with no
+        # argument falls back to the host default directory and overwrites
+        # ``user_directory``, so a directory holding only unreadable files would lose
+        # the path the diagnostic needs to name — and a registry an embedder built on
+        # another directory would lose every file it had.
         if not self._agent_registry.list_names():
-            self._agent_registry.load_all()
+            self._agent_registry.load_all(self._agent_registry.user_directory)
         if not self._model_registry.list_ids():
-            self._model_registry.load_all()
+            self._model_registry.load_all(self._model_registry.user_directory)
 
     def list_agent_profiles(self) -> list[dict[str, object]]:
         """Return available agent profile summaries."""
@@ -369,8 +617,7 @@ class AcpSessionManager:
         self.load_registries()
         profile = self._agent_registry.resolve_selector(name)
         if profile is None:
-            msg = f"Agent profile not found: {name}"
-            raise AcpSessionError(msg)
+            raise _agent_profile_not_found(name, self._agent_registry)
         data = jsonable_dataclass(profile)
         if profile.acp is None:
             data.pop("acp", None)
@@ -556,11 +803,12 @@ class AcpSessionManager:
     def get_model_profile(self, profile_id: str) -> ModelProfile:
         """Look up the saved profile used by ACP reads and credential restoration."""
         if not self._model_registry.list_ids():
-            self._model_registry.load_all()
+            # Same reason as ``load_registries``: keep the directory this registry
+            # owns instead of silently adopting the host default.
+            self._model_registry.load_all(self._model_registry.user_directory)
         profile = self._model_registry.get(profile_id)
         if profile is None:
-            msg = f"Model profile not found: {profile_id}"
-            raise AcpSessionError(msg)
+            raise _model_profile_not_found(profile_id, self._model_registry)
         return profile
 
     def read_model_profile(self, profile_id: str) -> dict[str, object]:
@@ -805,8 +1053,7 @@ class AcpSessionManager:
             self.load_registries()
             profile = self._agent_registry.resolve_selector(self._profile_name)
             if profile is None:
-                msg = f"Agent profile not found: {self._profile_name}"
-                raise AcpSessionError(msg)
+                raise _agent_profile_not_found(self._profile_name, self._agent_registry)
             mcp_overlay = _mcp_overlay(mcp_servers)
             # Off-thread: the load reads settings files. Derived per session
             # because each session's cwd names its own project trust domain.
@@ -882,7 +1129,11 @@ class AcpSessionManager:
                 )
                 workspace = (
                     await run_abandonable(
-                        "icode-acp-workspace", _workspace_from_dirs, resolved_cwd, additional_directories
+                        "icode-acp-workspace",
+                        _workspace_from_dirs,
+                        resolved_cwd,
+                        additional_directories,
+                        keep_missing=True,
                     )
                     if additional_directories is not None
                     else None
@@ -981,7 +1232,7 @@ class AcpSessionManager:
 
         ``additional_directories`` is an exact, ordered additional-root filter for
         Unspecified sessions: when supplied with at least one root, such a session
-        matches only if its saved extra roots equal the request exactly. Workspace
+        matches only if its current (or, when closed, saved) extra roots equal the request. Workspace
         sessions skip this filter because their roots come from the workspace
         definition. When omitted or empty, all sessions for ``cwd`` are returned
         (their roots are reported back via ``additionalDirectories``).
@@ -990,9 +1241,9 @@ class AcpSessionManager:
             return [], None
         sessions = cast(list[ChatSessionMeta], await self._state_store.list_sessions(kind="chat"))
         active = {
-            meta.session_id: _installed_workspace(host)
+            meta.session_id: (session.cwd, session.host.engine.workspace)
             for meta in sessions
-            if (host := self._sessions.get(meta.session_id)) is not None
+            if (session := self._sessions.get(meta.session_id)) is not None
         }
         return await run_abandonable(
             "icode-acp-workspace",
@@ -1007,7 +1258,7 @@ class AcpSessionManager:
     def _list_sessions_for_workspace(
         self,
         sessions: list[ChatSessionMeta],
-        active: dict[str, Workspace | None],
+        active: dict[str, tuple[str, Workspace | None]],
         cwd: str | None,
         cursor: str | None,
         additional_directories: list[str] | None,
@@ -1015,10 +1266,13 @@ class AcpSessionManager:
         requested_cwd = self._resolve_requested_cwd(cwd)
         snapshot = store_workspace_snapshot(self._state_store)
         matches = []
+        registered_roots: dict[str, list[str]] = {}
         for meta in sessions:
             registered = snapshot.session_workspace(meta.session_id)
-            workspace = active.get(meta.session_id, registered)
-            catalog_cwd = _catalog_cwd(meta.primary_cwd, workspace)
+            active_location = active.get(meta.session_id)
+            location_cwd, scope = active_location if active_location is not None else (meta.primary_cwd, registered)
+            workspace = scope if scope is not None and scope.id else None
+            catalog_cwd = _catalog_cwd(location_cwd, workspace)
             if workspace is not None:
                 if (resolved_cwd := resolve_workspace_directory(catalog_cwd)) is None:
                     continue
@@ -1031,7 +1285,14 @@ class AcpSessionManager:
                 ):
                     catalog_cwd = registered_cwd
             if _workspace_cwd_matches(catalog_cwd, requested_cwd, has_workspace=workspace is not None):
-                roots = _workspace_extra_dirs(workspace) if workspace is not None else _session_extra_dirs(meta)
+                if active_location is None and workspace is not None:
+                    if workspace.id not in registered_roots:
+                        registered_roots[workspace.id] = _reference_roots(workspace, _reference_paths(workspace))
+                    roots = registered_roots[workspace.id]
+                elif scope is not None:
+                    roots = _reference_paths(scope)
+                else:
+                    roots = [] if active_location is not None else _session_extra_dirs(meta)
                 matches.append((meta, catalog_cwd, workspace is not None, roots))
         if additional_directories and (not matches or any(not has_workspace for _, _, has_workspace, _ in matches)):
             resolved_additional = [_resolve_dir(path) for path in additional_directories]
@@ -1240,11 +1501,7 @@ class AcpSessionManager:
             if profile is None:
                 # Invalid profiles publish an Error rather than ProfileSwitched, so reject
                 # here instead of waiting out the 60s timeout for an event that never comes.
-                msg = f"Agent profile not found: {profile_name}"
-                available = ", ".join(sorted(self._agent_registry.list_names()))
-                if available:
-                    msg = f"{msg}. Available profiles: {available}"
-                raise AcpSessionError(msg)
+                raise _agent_profile_not_found(profile_name, self._agent_registry)
             if session.profile_name == profile.name:
                 return session.host.engine.current_profile_snapshot()
             result = await self._await_runtime_mutation_locked(
@@ -1311,9 +1568,9 @@ class AcpSessionManager:
         session = self.get(session_id)
         async with self._mutating_session(session):
             self.load_registries()
-            if not profile_id or self._model_registry.get(profile_id) is None:
-                msg = f"Model profile not found: {profile_id}"
-                raise AcpSessionError(msg)
+            # Resolve through the shared lookup so a corrupt model file is named
+            # with its path and parse reason here too, not just on read.
+            self.get_model_profile(profile_id)
             return await self._await_runtime_mutation_locked(
                 session,
                 SetModelProfile(profile_id=profile_id, session_id=session.session_id),
@@ -1631,7 +1888,8 @@ class AcpSessionManager:
                 return WorkspaceCommandReply((snapshot.error.display_message,), error=True), None
             workspaces = tuple(item for item in snapshot.workspaces if not is_unspecified_workspace_name(item.name))
             session.shown_workspaces.update((item.name.casefold(), item) for item in workspaces)
-            return list_workspaces(workspaces, current), None
+            deleted = current is not None and snapshot.workspace(current.id) is None
+            return list_workspaces(workspaces, current, current_deleted=deleted), None
         else:
             cwd, session_id = session.cwd, session.session_id
             has_messages = command.action == "switch" and bool(session.host.engine.history_messages)
@@ -1761,7 +2019,7 @@ class AcpSessionManager:
             session = self._sessions.get(canonical_id)
             active_cwd = session.cwd if session is not None else None
             installed = _installed_workspace(session) if session is not None else None
-            if session is not None and installed is not None:
+            if session is not None:
                 await self._validate_active_cwd(session, resolved_cwd)
             else:
                 await run_abandonable(
@@ -1769,7 +2027,6 @@ class AcpSessionManager:
                     self._validate_saved_cwd,
                     meta,
                     resolved_cwd,
-                    snapshot=RegistrySnapshot() if session is not None else None,
                 )
             if self._sessions.get(canonical_id) is not session or (
                 session is not None and (session.cwd != active_cwd or _installed_workspace(session) != installed)
@@ -2093,7 +2350,8 @@ async def _shutdown_after_failed_start(
             await title_updater.shutdown()
 
 
-def _resolve_dir(path: str) -> str:
+def _resolve_dir(path: str, *, allow_missing: bool = False) -> str:
+    """*allow_missing* returns an absent absolute path as given, for its caller to skip."""
     # A folder name may begin or end with spaces; only a blank path means none.
     raw = path or ""
     if not raw.strip():
@@ -2108,7 +2366,12 @@ def _resolve_dir(path: str) -> str:
         raise AcpSessionError(msg)
     try:
         resolved = expanded.resolve(strict=True)
-    except FileNotFoundError, NotADirectoryError:
+    except FileNotFoundError:
+        if allow_missing:
+            return os.fspath(expanded)
+        msg = f"cwd does not exist: {surrogate_safe_text(raw)}"
+        raise AcpSessionError(msg) from None
+    except NotADirectoryError:
         msg = f"cwd does not exist: {surrogate_safe_text(raw)}"
         raise AcpSessionError(msg) from None
     except OSError:
@@ -2139,10 +2402,14 @@ def _workspace_cwd_matches(left: str, right: str, *, has_workspace: bool) -> boo
     return _same_dir(left, right)
 
 
-def _workspace_from_dirs(primary_cwd: str, additional_directories: list[str] | None) -> Workspace:
+def _workspace_from_dirs(
+    primary_cwd: str, additional_directories: list[str] | None, *, keep_missing: bool = False
+) -> Workspace:
+    """*keep_missing* passes absent folders on, so opening skips them with its usual warning."""
     dirs = [WorkingDir(path=primary_cwd, is_primary=True)]
     for path in additional_directories or []:
-        resolved = _resolve_dir(path)
+        resolved = _resolve_dir(path, allow_missing=keep_missing)
+        # An absent folder is never the primary, so it is always passed on.
         if not _same_dir(resolved, primary_cwd):
             dirs.append(WorkingDir(path=resolved))
     return Workspace(primary_cwd=primary_cwd, working_dirs=dirs)
@@ -2249,13 +2516,17 @@ def _extra_dirs_match(requested: list[str], roots: list[str]) -> bool:
     )
 
 
-def list_workspaces(workspaces: tuple[Workspace, ...], current: Workspace | None) -> WorkspaceCommandReply:
+def list_workspaces(
+    workspaces: tuple[Workspace, ...], current: Workspace | None, *, current_deleted: bool
+) -> WorkspaceCommandReply:
     rows = [
         (ACP_CURRENT_LIST_ENTRY if current is not None and current.id == item.id else ACP_LIST_ENTRY).bind(
             name=item.name, path=DisplayPath(item.primary_cwd)
         )
         for item in workspaces
     ]
+    if current is not None and current_deleted:
+        rows.insert(0, ACP_CURRENT_DELETED_LIST_ENTRY.bind(name=current.name, path=DisplayPath(current.primary_cwd)))
     rows.append((ACP_CURRENT_UNSPECIFIED if current is None else UNSPECIFIED).bind())
     return WorkspaceCommandReply((*rows, ACP_LIST_FOOTER.bind()), list_count=len(rows))
 
@@ -2378,9 +2649,8 @@ def _installed_workspace(session: ManagedSession) -> Workspace | None:
     return workspace if workspace is not None and workspace.id else None
 
 
-def _workspace_extra_dirs(workspace: Workspace) -> list[str]:
-    """Return the reference roots a load with them would install: available, physical, not the primary."""
-    return _reference_roots(workspace, [d.path for d in workspace.working_dirs if not d.is_primary])
+def _reference_paths(workspace: Workspace) -> list[str]:
+    return [row.path for row in workspace.working_dirs if not row.is_primary]
 
 
 def _reference_roots(workspace: Workspace, paths: list[str]) -> list[str]:
@@ -2393,10 +2663,16 @@ def _reference_roots(workspace: Workspace, paths: list[str]) -> list[str]:
 
 
 def _workspace_extra_dirs_match(requested: list[str], workspace: Workspace) -> bool:
-    # Both sides go through the same rule, so whatever list reports loads again unchanged.
+    installed = _reference_paths(workspace)
+    if requested == installed:
+        return True
+    # Accept equivalent spellings of installed paths, including an explicitly supplied primary.
     if not all(os.path.isabs(path) and resolve_workspace_directory(path) is not None for path in requested):
         return False
-    wanted, saved = _reference_roots(workspace, requested), _workspace_extra_dirs(workspace)
+    wanted, saved = (
+        _reference_roots(workspace, requested),
+        [root for root in installed if not same_directory(root, workspace.primary_cwd)],
+    )
     return len(wanted) == len(saved) and all(
         same_directory(path, root) for path, root in zip(wanted, saved, strict=True)
     )

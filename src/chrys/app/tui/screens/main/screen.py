@@ -105,7 +105,7 @@ from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.placement import pin_fixed_placement
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.util.workspace_order import WorkspaceOrder, read_workspace_order, refine_workspace_order
-from chrys.app.tui.widgets.btw import BtwPage, BtwPanel, ChatColumn
+from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPage, BtwPanel, ChatColumn
 from chrys.app.tui.widgets.chat.history_viewport import HistorySelectionRange
 from chrys.app.tui.widgets.chat.messages import (
     ConversationStatusAction,
@@ -124,7 +124,7 @@ from chrys.app.tui.widgets.chat.selection_controller import ChatSelectionControl
 from chrys.app.tui.widgets.chat.session_json import SessionJsonPanel
 from chrys.app.tui.widgets.chat.tool_call import ToolViewRequested, is_tool_copy_excluded
 from chrys.app.tui.widgets.chrome.app_header import AppHeader
-from chrys.app.tui.widgets.chrome.commands import is_slash_command_candidate, parse_slash_draft
+from chrys.app.tui.widgets.chrome.commands import is_slash_command_candidate
 from chrys.app.tui.widgets.chrome.footer import ChrysFooter
 from chrys.app.tui.widgets.chrome.hook_indicator import HookIndicator
 from chrys.app.tui.widgets.chrome.input_bar import (
@@ -172,6 +172,7 @@ from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.platform import get_platform, safe_getcwd
 from chrys.foundation.text.draft_references import iter_reference_labels
+from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.models.resolver import model_for_agent
@@ -190,7 +191,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.notifications.settings import NotificationSettings
     from chrys.app.tui.screens.dialogs.editor import EditorDialogResult
     from chrys.app.tui.screens.main.workspace_actions import WorkspaceSwitchChoice
-    from chrys.app.tui.screens.sessions import WorkflowSessionPick
+    from chrys.app.tui.screens.sessions import SessionPick
     from chrys.app.tui.screens.themes import ThemeEditorPanel
     from chrys.app.tui.screens.themes.picker import ThemesScreen
     from chrys.app.tui.theme_loader import UserThemeScan
@@ -465,6 +466,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._workspace_panel: WorkspacePanel | None = None
         self._workspace_refresh_pending = False
         self._workspace_refresh_requested = False
+        self._workspace_probes: set[tuple[str, tuple[str, ...]]] = set()
         self._workspace_indicator_folder_key: tuple[str, tuple[str, ...]] | None = None
         self._missing_workspace_folders: frozenset[str] = frozenset()
         self._runtime_info = RegistryRuntimeInfoProvider(self._services)
@@ -1034,7 +1036,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if not question.strip():
             self._btw.open_history(self.query_one(ChatPanel).session_id)
             return
-        if self._btw.panel.running:
+        if self._btw.busy:
             self._warn_slash_command(BTW_BUSY.bind())
             self.query_one(InputBar).restore_draft(f"/btw {question}")
             return
@@ -1042,6 +1044,25 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._show_model_unconfigured_dialog()
             return
         self._btw.ask(self.query_one(ChatPanel).session_id, question)
+
+    @on(BtwPanel.FollowUpSubmitted)
+    def _on_btw_follow_up_submitted(self, event: BtwPanel.FollowUpSubmitted) -> None:
+        """The card's composer submitted a follow-up on the thread it shows."""
+        event.stop()
+        if self._workflow.workflow_mode or self._state.run.agent_loading:
+            self._btw.panel.finish_follow_up_submit()
+            return
+        if self._model_unconfigured():
+            self._btw.panel.finish_follow_up_submit()
+            self._show_model_unconfigured_dialog()
+            return
+        self._btw.submit_follow_up(event.thread_id, event.text, draft=event.draft)
+
+    @on(BtwPanel.InterruptRequested)
+    def _on_btw_interrupt_requested(self, event: BtwPanel.InterruptRequested) -> None:
+        """The composer's button turned to Stop: interrupt the round the card shows."""
+        event.stop()
+        self._btw.interrupt_running()
 
     @on(BtwPanel.Closed)
     def _on_btw_closed(self, event: BtwPanel.Closed) -> None:
@@ -1133,8 +1154,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         async def _delete_current_and_new(session_id: str) -> None:
             await self._delete_session_and_new(session_id)
 
-        async def _restore_session(session_id: str | WorkflowSessionPick) -> None:
-            await self._restore_session_or_flash(session_id)
+        async def _restore_session(selection: SessionPick) -> None:
+            await self._restore_session_or_flash(selection)
 
         def _cancel_pending_injection() -> bool:
             # Deferred attribute lookup: the navigation controller is built
@@ -1318,7 +1339,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if action == "go_back":
             return self._dashboard_visible()
         suggestions_active = (
-            self._suggestions_active_for_bindings()
+            self._active_btw_page() is None and self._suggestions_active_for_bindings()
             if action in {"chat_page_up", "chat_page_down", "chat_scroll_bottom"}
             else False
         )
@@ -1743,6 +1764,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         if event.action == "copy":
             self._view_adapter.copy_text(text, message=COPIED_TITLE.bind(), title="")
+        elif isinstance(area, BtwPage):
+            if not self.query_one(BtwPanel).insert_quote(text.strip()):
+                self.notify(
+                    render_str(self._language_localizer(), QUOTE_INPUT_UNAVAILABLE.bind()),
+                    severity="warning",
+                    markup=False,
+                )
         elif not self.query_one(InputBar).insert_reference("quote", text.strip()):
             self.notify(
                 render_str(self._language_localizer(), QUOTE_INPUT_UNAVAILABLE.bind()),
@@ -1753,6 +1781,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     @on(InputBar.ReferenceOpened)
     def _on_reference_opened(self, event: InputBar.ReferenceOpened) -> None:
         """Show what a clicked draft label stands for."""
+        event.stop()
+        self._open_reference_preview(event.reference)
+
+    @on(BtwPanel.ReferenceOpened)
+    def _on_btw_reference_opened(self, event: BtwPanel.ReferenceOpened) -> None:
+        """Show what a clicked quote label in the side-question card stands for."""
         event.stop()
         self._open_reference_preview(event.reference)
 
@@ -1869,7 +1903,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self.query_one(ShellPanel),
             self._suggestions,
         )
-        self._suggestions.build_slash_commands()
+        commands = self._suggestions.build_slash_commands()
+        if self._services.engine_provider is not None:
+            # A built-in command shadows a same-named skill in every form, a multi-line message too.
+            self._services.engine_provider().reserve_slash_names(
+                name for command in commands for name in (command.name, *command.aliases)
+            )
 
         self.query_one(SidebarPanel).hooks_panel.bind_source(
             self._hook_runs, self._configured_hook_count, self._hook_runs_dropped
@@ -2146,16 +2185,37 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         self._input_flow.submit_user_text(text, draft)
 
+    def _active_btw_page(self) -> BtwPage | None:
+        """Return the open side-question page when keyboard focus sits inside its card."""
+        focused = self.focused
+        if focused is None:
+            return None
+        # Walk the focused widget's ancestor chain (O(depth)) instead of querying the
+        # screen DOM, so refresh_bindings()/check_action never scan ChatPanel's messages.
+        panel = next((node for node in focused.ancestors_with_self if isinstance(node, BtwPanel)), None)
+        if panel is None or not panel.display:
+            return None
+        return panel.query_one_optional(BtwPage)
+
     def action_chat_page_up(self) -> None:
-        """Scroll the transcript up one page, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) up one page."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.user_scroll_page(-1)
+            return
         self.query_one(ChatPanel).user_scroll_page(-1)
 
     def action_chat_page_down(self) -> None:
-        """Scroll the transcript down one page, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) down one page."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.user_scroll_page(1)
+            return
         self.query_one(ChatPanel).user_scroll_page(1)
 
     def action_chat_scroll_bottom(self) -> None:
-        """Scroll the transcript to the bottom, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) to the bottom."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.jump_to_bottom()
+            return
         self.query_one(ChatPanel).jump_to_bottom()
 
     # ------------------------------------------------------------------ #
@@ -2485,7 +2545,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if request.runs_commands and slash is not None and slash.name == "btw":
             if not slash.arguments.strip():
                 return "command"
-            if self._btw.panel.running:
+            if self._btw.busy:
                 self._warn_slash_command(BTW_BUSY.bind())
                 return "taken"
             if self._model_unconfigured():
@@ -2760,9 +2820,19 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         )
         self.query_one(StatusBar).set_workspace(state)
 
-    @work(exclusive=True, group="workspace-tooltip", exit_on_error=False)
-    async def _check_workspace_indicator_folders(self, key: tuple[str, tuple[str, ...]]) -> None:
-        missing = await run_abandonable("icode-workspace-folders", workspace_text.find_missing_tooltip_folders, key[1])
+    def _check_workspace_indicator_folders(self, key: tuple[str, tuple[str, ...]]) -> None:
+        if key not in self._workspace_probes:
+            self._workspace_probes.add(key)
+            self._probe_workspace_folders(key)
+
+    @work(group="workspace-tooltip", exit_on_error=False)
+    async def _probe_workspace_folders(self, key: tuple[str, tuple[str, ...]]) -> None:
+        try:
+            missing = await run_abandonable(
+                "icode-workspace-folders", workspace_text.find_missing_tooltip_folders, key[1]
+            )
+        finally:
+            self._workspace_probes.discard(key)
         if (
             key == self._workspace_indicator_folder_key
             and missing != self._missing_workspace_folders
@@ -2844,7 +2914,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._view_adapter.flash_submit_still_sending()
             return
         if not self._workspace_picker.busy(workspace_text.SESSION_BUSY):
-            self._start_worker(partial(self._restore_session_or_flash, event.session_id))
+            from chrys.app.tui.screens.sessions import ChatSessionPick
+
+            selection = (
+                event.session_id if event.snapshot is None else ChatSessionPick(event.session_id, event.snapshot)
+            )
+            self._start_worker(partial(self._restore_session_or_flash, selection))
 
     @on(WorkspacePanel.EditRequested)
     def _workspace_edit_requested(self, event: WorkspacePanel.EditRequested) -> None:
@@ -2857,6 +2932,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         event.stop()
         if composed_live(self) and not self._workflow.workflow_mode:
             self._workspace_picker.new_session(event.workspace_id)
+
+    @on(StatusBar.WorkspaceHovered)
+    def _on_workspace_hovered(self) -> None:
+        key = self._workspace_indicator_folder_key
+        if key is not None and key[1]:
+            self._check_workspace_indicator_folders(key)
 
     @on(StatusBar.WorkspaceTagClicked)
     def _on_workspace_tag_clicked(self, _event: StatusBar.WorkspaceTagClicked) -> None:
@@ -3209,6 +3290,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             input_bar.unlock_and_keep()
         # Loading hides the trajectory key; nothing else refreshes the footer when it ends.
         self._sync_main_bindings()
+        self._sync_btw_composer()
 
     def _set_has_messages(self, has: bool) -> None:
         if MainScreen._reactive_state_ready(self):
@@ -3515,8 +3597,15 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """Open the sessions modal (F1)."""
         self._navigation.sessions()
 
-    async def _restore_session_or_flash(self, session_id: str | WorkflowSessionPick) -> None:
-        request = await self._sessions.do_session_restore(session_id)
+    async def _restore_session_or_flash(self, selection: SessionPick) -> None:
+        from chrys.app.tui.screens.sessions import ChatSessionPick
+
+        if isinstance(selection, ChatSessionPick):
+            request = await self._sessions.do_session_restore(
+                selection.session_id, workspace_snapshot=selection.workspace_snapshot
+            )
+        else:
+            request = await self._sessions.do_session_restore(selection)
         if request is RestoreRequest.SKIPPED and self._state.submit.active and composed_live(self):
             self._view_adapter.flash_submit_still_sending()
 
@@ -3648,7 +3737,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._suggestions_active_for_bindings():
             self._suggestions.dismiss_suggestions()
             return
-        if self._chat_foreground() and self._btw.close_question():
+        if self._chat_foreground() and self._btw.handle_escape(
+            composer_focused=isinstance(self.focused, BtwFollowUpInput)
+        ):
             return
         # A prompt shortcut's message on its way (its commands running), once the overlays above are closed.
         if self._input_flow.withdraw_submit():
@@ -3747,7 +3838,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             and not shell.has_live_shell
             and self._can_switch_app_mode()
             and not self._workflow.workflow_mode
-            and not self._btw.panel.running
+            and not self._btw.busy
             and not self._suggestions.buddy_command.busy
             and not any(
                 not worker.is_finished and (worker.node is self or isinstance(worker.node, BuddyPanel))
@@ -3828,6 +3919,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # The approval badge is the same in both app modes: one mode is chosen per launch.
         self.query_one(AppHeader).set_workflow_mode(self._workflow.workflow_mode)
         self._sync_main_bindings()
+        self._sync_btw_composer()
+
+    def _sync_btw_composer(self) -> None:
+        """The card's composer follows the chat's usability: no follow-ups in workflow mode
+        or while the agent is rebuilding (their submits are refused; this says so visually)."""
+        self._btw.panel.set_composer_enabled(not self._workflow.workflow_mode and not self._state.run.agent_loading)
 
     async def _on_execution_changed(self, _event: ExecutionChanged) -> None:
         if not composed_live(self):

@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from chrys.app.tui.screens.main.screen import MainScreen
+from chrys.app.tui.terminal.panel import ShellPanel
 from chrys.app.tui.widgets.chat.messages import MessageRollbackButton, UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.foundation.events.bus import EventBus
@@ -99,6 +100,32 @@ async def test_session_transition_releases_pending_rollback_request(tmp_path: Pa
             )
         assert controller._entry_pending is None
         await pilot.pause()
+
+
+@pytest.mark.parametrize("exists", [True, False])
+async def test_restored_session_moves_the_terminal_only_to_an_existing_folder(
+    workspace_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exists: bool
+) -> None:
+    """A rollback that finishes with a missing-folder warning leaves the hidden terminal where it is."""
+    _app, _pilot, main = workspace_main
+    panel = main.query_one(ShellPanel)
+    moves: list[str] = []
+
+    async def record_move(path: str) -> None:
+        moves.append(path)
+
+    monkeypatch.setattr(panel, "change_directory", record_move)
+    target = tmp_path / "target"
+    if exists:
+        target.mkdir()
+    await main._sessions.on_session_restored(
+        SessionRestored(
+            session_id=main.chat_session_id,
+            primary_cwd=str(target),
+            cwd_warning="" if exists else f"Working directory no longer exists: {target}",
+        )
+    )
+    assert moves == ([str(target)] if exists else [])
 
 
 class _BrokenTargetEngine(ShutdownOnlyEngine):

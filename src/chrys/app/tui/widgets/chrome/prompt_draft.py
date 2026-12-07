@@ -12,7 +12,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from chrys.app.tui.widgets.chrome.commands import parse_slash_draft
 from chrys.foundation.text.draft_references import (
     EMPTY_REFERENCES,
     DraftReferences,
@@ -20,6 +19,7 @@ from chrys.foundation.text.draft_references import (
     iter_reference_labels,
     reference_replacement,
 )
+from chrys.foundation.text.slash import parse_slash_draft
 
 
 @dataclass(frozen=True, slots=True)

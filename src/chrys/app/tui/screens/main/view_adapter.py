@@ -44,6 +44,7 @@ from chrys.app.tui.terminal.widget import Terminal
 from chrys.app.tui.util.diff_comments import DiffComment, DiffDraft
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.widgets import PromptDraft
+from chrys.app.tui.widgets.btw import BtwPanel
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.app.tui.widgets.chat.messages import ERROR_RETRY_ACTION
 from chrys.app.tui.widgets.chat.panel import ChatPanel
@@ -1517,6 +1518,12 @@ class MainScreenViewAdapter:
             else:
                 input_bar.focus_input()
 
+    def focus_side_question_composer(self) -> bool:
+        """Hand the keyboard to the open side question's composer; False when it cannot take it."""
+        with contextlib.suppress(Exception):
+            return self._screen.query_one(BtwPanel).focus_composer()
+        return False
+
     # -------------------------------------------------------------- #
     # Suggestions
     # -------------------------------------------------------------- #
@@ -1659,8 +1666,8 @@ class MainScreenViewAdapter:
     def expand_prompt_in_input(self, draft: ChatDraft) -> None:
         self._screen.query_one(InputBar).expand_prompt(draft)
 
-    def submit_input(self) -> None:
-        self._screen.query_one(InputBar).submit_input()
+    def submit_from_input(self) -> None:
+        self._screen.query_one(InputBar).submit_from_input()
 
     # -------------------------------------------------------------- #
     # Shell mode, focus, and paste

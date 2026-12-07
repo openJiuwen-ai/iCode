@@ -13,6 +13,7 @@ from textual.widgets import Static
 
 from chrys.app.tui.clipboard import wait_for_clipboard
 from chrys.app.tui.i18n import LocaleController
+from chrys.app.tui.screens.dialogs.tool_view import ToolDetailModal
 from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     AgentTranscriptSurface,
     TranscriptToolProgressOp,
@@ -22,6 +23,7 @@ from chrys.app.tui.widgets.chat.agent_transcript_surface import (
 from chrys.app.tui.widgets.chat.messages import (
     AgentMessage,
 )
+from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.app.tui.widgets.chat.tool_call import (
     BaseToolCard,
@@ -45,10 +47,12 @@ from chrys.foundation.tool_result_metadata import (
 )
 from chrys.foundation.util.sub_agent_context import SUB_AGENT_PROGRESS_METADATA_KEY
 from tests.support.tui_helpers import (
+    ChatPanelApp,
     LocalizedWidgetApp,
     click_copy_button,
     header_zone_click,
     mount_sub_agent_detail,
+    open_process_for,
     title_text,
     wait_for_sub_agent_inner_tool,
 )
@@ -70,7 +74,7 @@ async def test_sub_agent_renders_task_prompt_as_markdown_in_dedicated_panel() ->
         assert title == "Task"
 
         task = tc.query_one("#sa-task", VirtualizedMarkdown)
-        assert task.source == prompt
+        assert task.render_line(0).text.strip() == "Investigate"
         assert not list(tc.query("#sa-detail-action"))
         header = tc.query_one(ToolCardHeader)
         assert header.actions_visible is True
@@ -108,6 +112,45 @@ async def test_sub_agent_renders_task_prompt_as_markdown_in_dedicated_panel() ->
         assert isinstance(nested, BaseToolCard)
         assert nested.tool_name == "read_file"
         assert prompt not in [message.text for message in surface.query(AgentMessage)]
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["live", "history"])
+async def test_task_paths_render_as_user_text_on_card_and_in_details(replayed: bool) -> None:
+    prompt = r"C:\Users\a\.agents\_cache or \\server\share"
+    args = {"prompt": prompt}
+    async with ChatPanelApp().run_test(size=(100, 40)) as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        panel.set_tool_kinds({"explore": KIND_SUB_AGENT})
+        if replayed:
+            await panel.replay_history(
+                [
+                    {
+                        "role": "assistant",
+                        "contents": [
+                            {"type": "function_call", "name": "explore", "call_id": "call1", "arguments": args}
+                        ],
+                    },
+                    {"role": "tool", "contents": [{"type": "function_result", "call_id": "call1", "result": "Done"}]},
+                ]
+            )
+        else:
+            await panel.add_tool_start("call1", "explore", KIND_SUB_AGENT, args=args)
+
+        group = panel.query_one(ToolGroup)
+        open_process_for(group)
+        group.collapsed = False
+        await wait_for(lambda: bool(group.query("#sa-task")), pilot=pilot, description="task card mounted")
+        task = group.query_one("#sa-task", VirtualizedMarkdown)
+        await pilot.pause()
+        assert task.render_line(0).text.strip() == prompt
+
+        card = group.query_one(SubAgentToolCall)
+        await pilot.app.push_screen(
+            ToolDetailModal(title="Explore", input_widgets=card._tool_view_input_widgets(), output_widgets=[])
+        )
+        await pilot.pause()
+        detail = pilot.app.screen.query_one("#tool-view-input VirtualizedMarkdown", VirtualizedMarkdown)
+        assert detail.render_line(0).text.strip() == prompt
 
 
 def test_sub_agent_renderer_uses_base_tool_card_contract() -> None:

@@ -97,6 +97,30 @@ validators in ``readonly.commands`` (git, sed, awk, find, env, xargs, sort,
 uniq, python/node/curl version probes, ...).
 """
 
+_GIT_OBJECT_READ_SUBCOMMANDS = frozenset(
+    {
+        "cat-file",
+        "describe",
+        "diff",
+        "for-each-ref",
+        "log",
+        "ls-tree",
+        "merge-base",
+        "name-rev",
+        "rev-list",
+        "rev-parse",
+        "show",
+        "show-branch",
+        "show-ref",
+        "stash",
+    }
+)
+"""Git subcommands that can read objects; a partial clone may fetch missing ones.
+
+Their auto-approval would let a repository start a Git fetch and write the
+object store, so they go through the normal approval path.
+"""
+
 _POSIX_SHELL_BUILTINS = frozenset({"echo", "printf", "pwd", "test", "true", "false", "which"})
 """Safe builtins that must keep shell semantics (for example, ``echo -e``).
 
@@ -134,16 +158,6 @@ class ApprovalShellDecision:
         return self.command is not None
 
 
-def _git_option_present(args: list[str], names: frozenset[str]) -> bool:
-    """Return whether one of *names* is an option before the first ``--``."""
-    for arg in args:
-        if arg == "--":
-            return False
-        if arg in names:
-            return True
-    return False
-
-
 def simple_command_argv(command: str, *, shell_name: str = "") -> tuple[str, ...] | None:
     """Return a simple command's argv, independent of whether it can be auto-approved.
 
@@ -159,6 +173,17 @@ def simple_command_argv(command: str, *, shell_name: str = "") -> tuple[str, ...
     if shell_name == "zsh" and any(arg.startswith("=") for arg in argv):
         return None
     return argv
+
+
+def _git_ref_list_reads_objects(args: list[str]) -> bool:
+    """Whether a branch/tag list form may read commits or tag objects."""
+    object_options = ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format")
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg in {"-v", "-vv", "--verbose", "-n"} or arg.startswith("-n") or arg.startswith(object_options):
+            return True
+    return False
 
 
 def classify_shell_for_approval(command: str, *, shell_name: str = "") -> ApprovalShellDecision:
@@ -199,9 +224,13 @@ def classify_shell_for_approval(command: str, *, shell_name: str = "") -> Approv
                 # Worktree comparisons can run clean/process filters from
                 # attributes and config; read them under approval.
                 return ApprovalShellDecision(reason="not_approval_safe:git-worktree")
-            if subcommand == "diff" and not _git_option_present(stripped[1:], frozenset({"--cached", "--staged"})):
-                # Only index/tree diffs are filter-free; a worktree diff is not.
-                return ApprovalShellDecision(reason="not_approval_safe:git-worktree")
+            if subcommand in _GIT_OBJECT_READ_SUBCOMMANDS:
+                # A partial clone may fetch missing objects and write the object
+                # store; keep these behind approval.
+                return ApprovalShellDecision(reason="not_approval_safe:git-object")
+            if subcommand in {"branch", "tag"} and _git_ref_list_reads_objects(stripped[1:]):
+                # Verbose/format/contains forms read commits or tag objects.
+                return ApprovalShellDecision(reason="not_approval_safe:git-object")
     if name == "env":
         # ``env`` with no child prints the environment, and ``env NAME=`` still
         # dumps it. The read-only filter keeps its best-effort ``env`` rule, but

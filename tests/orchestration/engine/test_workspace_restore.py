@@ -54,6 +54,7 @@ from tests.support.workspace_engine import (
 from tests.support.workspace_engine import workspace_case as workspace_case
 from tests.support.workspace_registry import (
     choose_before_restore_lock,
+    corrupt_workspace_registry,
     make_workdir_alias,
     make_workdirs,
     registry_disk_full,
@@ -62,6 +63,146 @@ from tests.support.workspace_registry import (
 )
 from tests.support.workspace_registry import default_workspace_registry as default_workspace_registry
 from tests.support.workspace_registry import workspace_store as workspace_store
+
+
+@pytest.mark.parametrize("supply_preflight", [False, True], ids=["engine", "tui"])
+async def test_restore_plans_membership_under_target_lock(workspace_case, tmp_path, monkeypatch, supply_preflight):
+    first, second = make_workdirs(tmp_path, "first", "second")
+    registry, store = workspace_case.registry, workspace_case.store
+    a, b = registry.create("A", str(first)), registry.create("B", str(second))
+    await save_chat_session(store, "target", first, profile=PROFILE.name)
+    registry.set_session_workspace("target", a.id)
+    engine = await workspace_case(tmp_path)
+    original_id = engine.session_id
+    request = SessionRestore(
+        session_id="target",
+        workspace_snapshot=registry.snapshot() if supply_preflight else None,
+        opened_cwd=str(first),
+    )
+    acquire = engine.session.guard.acquire_for_restore
+
+    acquired = False
+
+    def move_then_lock(session_id, *, timeout=None):
+        nonlocal acquired
+        choose_before_restore_lock(store, registry, session_id, b.id)
+        lock = acquire(session_id, timeout=timeout)
+        acquired = True
+        return lock
+
+    reads = []
+    read_snapshot = engine.lifecycle.workspaces.read_snapshot
+
+    async def snapshot_after_lock():
+        reads.append(acquired)
+        assert reads == [True]
+        return await read_snapshot()
+
+    monkeypatch.setattr(engine.lifecycle.workspaces, "read_snapshot", snapshot_after_lock)
+    monkeypatch.setattr(engine.session.guard, "acquire_for_restore", move_then_lock)
+    async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
+        await engine.event_bus.publish(request, raise_handler_errors=True)
+    (outcome,) = outcomes
+    assert reads == [True]
+    if supply_preflight:
+        assert isinstance(outcome, Error) and outcome.code == "session_workspace_changed"
+        assert engine.session_id == original_id
+    else:
+        assert isinstance(outcome, SessionRestored)
+        assert engine.session.workspace_id == b.id
+        assert engine.workspace.primary_cwd == str(second.resolve())
+    assert registry.snapshot().workspace_id_for_session("target") == b.id
+
+
+async def test_restore_refuses_frontend_snapshot_with_previous_primary(workspace_case, tmp_path):
+    previous, current = make_workdirs(tmp_path, "previous", "current")
+    registry = workspace_case.registry
+    workspace = registry.create("Team", str(current))
+    await save_chat_session(workspace_case.store, "target", previous, profile=PROFILE.name)
+    registry.set_session_workspace("target", workspace.id)
+    preflight = replace(registry.snapshot(), workspaces=(replace(workspace, primary_cwd=str(previous)),))
+    engine = await workspace_case(tmp_path)
+    original_id = engine.session_id
+
+    async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
+        await engine.event_bus.publish(
+            SessionRestore(session_id="target", workspace_snapshot=preflight, opened_cwd=str(previous)),
+            raise_handler_errors=True,
+        )
+    (error,) = outcomes
+    assert isinstance(error, Error) and error.code == "session_workspace_changed"
+    assert engine.session_id == original_id
+    assert registry.snapshot().session_workspace("target") == workspace
+
+
+async def test_restore_refuses_a_selected_workspace_whose_primary_moved_after_selection(workspace_case, tmp_path):
+    previous, current = make_workdirs(tmp_path, "previous", "current")
+    registry = workspace_case.registry
+    workspace = registry.create("Team", str(current))
+    await save_chat_session(workspace_case.store, "target", previous, profile=PROFILE.name)
+    preflight = replace(registry.snapshot(), workspaces=(replace(workspace, primary_cwd=str(previous)),))
+    engine = await workspace_case(tmp_path)
+    original_id = engine.session_id
+
+    async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
+        await engine.event_bus.publish(
+            SessionRestore(
+                session_id="target",
+                workspace_operation=WorkspaceOperation.SELECT,
+                workspace_id=workspace.id,
+                workspace_snapshot=preflight,
+                opened_cwd=str(previous),
+            ),
+            raise_handler_errors=True,
+        )
+    (error,) = outcomes
+    assert isinstance(error, Error) and error.code == "session_workspace_changed"
+    assert engine.session_id == original_id
+    assert registry.snapshot().session_workspace("target") is None
+
+
+async def test_restore_reports_a_registry_that_became_unreadable_after_selection(workspace_case, tmp_path):
+    (primary,) = make_workdirs(tmp_path, "primary")
+    registry = workspace_case.registry
+    workspace = registry.create("Team", str(primary))
+    await save_chat_session(workspace_case.store, "target", primary, profile=PROFILE.name)
+    registry.set_session_workspace("target", workspace.id)
+    preflight = registry.snapshot()
+    engine = await workspace_case(tmp_path)
+    original_id = engine.session_id
+    corrupt_workspace_registry(registry)
+
+    async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
+        await engine.event_bus.publish(
+            SessionRestore(session_id="target", workspace_snapshot=preflight, opened_cwd=str(primary)),
+            raise_handler_errors=True,
+        )
+    (error,) = outcomes
+    assert isinstance(error, Error) and error.code == "workspace_registry_unreadable"
+    assert engine.session_id == original_id
+
+
+async def test_preflight_directory_removed_before_restore_lock(workspace_case, tmp_path, monkeypatch):
+    (primary,) = make_workdirs(tmp_path, "primary")
+    registry, store = workspace_case.registry, workspace_case.store
+    workspace = registry.create("Team", str(primary))
+    await save_chat_session(store, "target", primary, profile=PROFILE.name)
+    registry.set_session_workspace("target", workspace.id)
+    engine = await workspace_case(tmp_path)
+    original = engine.session_id
+    request = SessionRestore(session_id="target", workspace_snapshot=registry.snapshot(), opened_cwd=str(primary))
+    acquire = engine.session.guard.acquire_for_restore
+
+    def remove_then_lock(session_id, *, timeout=None):
+        primary.rmdir()
+        return acquire(session_id, timeout=timeout)
+
+    monkeypatch.setattr(engine.session.guard, "acquire_for_restore", remove_then_lock)
+    async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
+        await engine.event_bus.publish(request, raise_handler_errors=True)
+    (error,) = outcomes
+    assert isinstance(error, Error) and error.code == "session_cwd_missing"
+    assert engine.session_id == original
 
 
 @pytest.mark.parametrize(
@@ -115,7 +256,7 @@ async def test_btw_only_workspace_choice_survives_shutdown_and_recovery_restore(
     """N9/G5: a newer recovery copy must retain the choice made in a btw-only conversation."""
     project = workspace_case.registry.create("Selected", str(tmp_path))
     store = workspace_case.store
-    entry = SideQuestionEntry("2026-11-01T15:08:47+00:00", "Side question", "Side answer")
+    entry = SideQuestionEntry("2026-11-01T15:08:47+00:00", "Side question", "Side answer", "btw-thread")
     await store.save_side_question(
         "target",
         entry,

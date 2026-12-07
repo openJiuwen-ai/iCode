@@ -17,6 +17,7 @@ from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionVa
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.retry import TRANSIENT_RETRY_BACKOFF_SECONDS, StreamStall
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_SHELL, get_tool_kind
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
 from chrys.kernel import RESPONSE_READY_KWARG, LoopRecorder, ResponseReadyObserver, StallExhaustedAction
 from chrys.orchestration.initialization import AgentInitialization, initialize_dependencies
@@ -343,7 +344,9 @@ async def _build_kernel_node(
     for warn in skill_warnings:
         await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
     # Read once per activation, like the chat agent reads once per build.
-    memory_content = load_memory_content(profile.memory, workspace_cwd=res.workspace.primary_cwd)
+    memory_content = await run_abandonable(
+        "icode-workspace-folders", load_memory_content, profile.memory, workspace_cwd=res.workspace.primary_cwd
+    )
     if memory_content.truncated:
         await res.bus.publish(memory_truncated_warning(memory_content, session_id=session_id))
     instructions = profile.instructions

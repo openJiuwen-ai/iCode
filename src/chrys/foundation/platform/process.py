@@ -1669,6 +1669,62 @@ def subprocess_output_utf16_codec(raw: bytes | bytearray) -> str | None:
     return "utf-16" if bom_length else codec
 
 
+def subprocess_output_incomplete_tail(raw: bytes | bytearray) -> int:
+    """Trailing bytes of *raw* that begin a character its codec has not finished.
+
+    A forced line split keeps those bytes for the next chunk: decoded now, the
+    two halves would each turn into a replacement character. The codec is the
+    one :func:`decode_subprocess_output` reads the line with — UTF-8, or a
+    Windows console code page when the line is not valid UTF-8 — so a complete
+    GBK character at the cut stays whole instead of being split along UTF-8
+    boundaries.
+
+    Zero when the tail is a complete character, holds bytes no codec of the
+    stream can read, or cannot start a character on its own.
+    """
+    data = bytes(raw)
+    if not data:
+        return 0
+    for encoding in _subprocess_output_tail_encodings():
+        try:
+            decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+            decoder.decode(data, False)
+        except UnicodeDecodeError, LookupError:
+            continue
+        buffered, _state = decoder.getstate()
+        if not buffered:
+            return 0
+        if encoding == "utf-8" or _starts_character(buffered, encoding):
+            return len(buffered)
+        return 0
+    return 0
+
+
+def _subprocess_output_tail_encodings() -> tuple[str, ...]:
+    """The codecs a line may be read with, in :func:`decode_subprocess_output`'s order."""
+    if sys.platform != "win32" or _windows_uses_utf8():
+        return ("utf-8",)
+    codec = _windows_console_encoding()
+    return ("utf-8", codec) if codec else ("utf-8",)
+
+
+def _starts_character(kept: bytes, encoding: str) -> bool:
+    """Whether *kept*, an unfinished character of *encoding*, can still become one.
+
+    A code page can defer judgement on a byte that can never lead a character
+    (0xFF on GBK), so completing the tail with a trail byte is what separates a
+    cut character from a byte :func:`decode_subprocess_output` replaces.
+    """
+    for trail in (b"A", b"\x80", b"\xa1"):
+        try:
+            text = (kept + trail).decode(encoding)
+        except UnicodeDecodeError, LookupError:
+            continue
+        if len(text) == 1:
+            return True
+    return False
+
+
 def _decode_utf16_output(raw: bytes | bytearray) -> str | None:
     """Decode subprocess output that is clearly UTF-16 text."""
     data = bytes(raw)

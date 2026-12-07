@@ -937,7 +937,7 @@ PowerShell 不认识 `$'...'`，会把文本原样作为一行传入，其中的
 
 #### JSON 输出
 
-JSON 模式不向 stderr 输出节点状态、`ctx.emit()` 进度或循环迭代消息；警告和错误仍写入 stderr。生成运行结果后，向 stdout 输出一个单行 JSON 对象。下表列出该对象的全部顶层字段；`diagnostics` 和 `outputs` 的内部结构分别在后文说明。
+JSON 模式不向 stderr 输出节点状态、`ctx.emit()` 进度或循环迭代消息；命令启动前 iCode 已有的警告和错误仍以 JSON 对象写入 stderr，运行期间产生的警告（例如 MCP 连接失败、压缩失败）在 JSON 模式下不会写出。生成运行结果后，向 stdout 输出一个单行 JSON 对象。生成运行结果后，向 stdout 输出一个单行 JSON 对象。下表列出该对象的全部顶层字段；`diagnostics` 和 `outputs` 的内部结构分别在后文说明。
 
 | 字段 | 类型与含义 |
 | --- | --- |

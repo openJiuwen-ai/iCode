@@ -378,8 +378,8 @@ class WorkflowBrowser:
         session_id = self.host.session_id
         can_start_new = not self.host.services.execution_busy() and not self.host.awaiting_engine
         dialog = NoticeDialog(
-            title=text.WORKSPACE_LOCKED_TITLE.bind(),
-            message=(text.WORKSPACE_LOCKED if self.host.session_id else text.WORKSPACE_SOURCE_LOCKED).bind(),
+            title=(text.WORKSPACE_LOCKED_TITLE if session_id else text.WORKSPACE_SOURCE_LOCKED_TITLE).bind(),
+            message=(text.WORKSPACE_LOCKED if session_id else text.WORKSPACE_SOURCE_LOCKED).bind(),
             confirm_label=text.NEW_SESSION.bind() if can_start_new else CLOSE_BINDING.bind(),
             cancel_label=CLOSE_BINDING.bind() if can_start_new else None,
             locale_controller=self.host.locale_controller,

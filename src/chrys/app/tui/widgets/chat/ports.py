@@ -101,6 +101,10 @@ class ChatWidgetQueryPort(Protocol):
 
     def direct_children(self) -> list[Widget]: ...
 
+    def last_transcript_content(self) -> Widget | None:
+        """Return the last mounted chat entry, skipping persistent chrome."""
+        ...
+
     def transcript_content_children(self) -> list[Widget]: ...
 
 

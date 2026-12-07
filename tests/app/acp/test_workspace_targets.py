@@ -288,3 +288,19 @@ async def test_acp_workspace_delete_uses_the_identity_from_a_saved_switch_receip
 
     assert "replaced elsewhere" in client.updates[-1].update.content.text
     assert registry.snapshot() == before
+
+
+async def test_acp_switch_does_not_call_a_current_legacy_workspace_deleted(registry, connected_acp, tmp_path):
+    (primary,) = make_workdirs(tmp_path, "legacy")
+    workspace = registry.create("Legacy", str(primary))
+    server, client = connected_acp
+    opened = await server.new_session(cwd=str(primary))
+    await server.prompt([text_block("/workspace switch Legacy")], opened.session_id)
+    contents = json.loads(registry.path.read_text(encoding="utf-8"))
+    contents["workspaces"][0]["name"] = "Unspecified"
+    registry.path.write_text(json.dumps(contents), encoding="utf-8")
+    assert registry.snapshot().workspace(workspace.id) is not None
+
+    await server.prompt([text_block("/workspace switch")], opened.session_id)
+
+    assert "(deleted)" not in client.updates[-1].update.content.text

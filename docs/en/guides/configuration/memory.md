@@ -16,14 +16,14 @@ This guide explains how to configure memory for the main agent.
 
 1. Enter `/agents memory` in the input field to open the current agent's "Memory" tab. To configure another main agent, select it from the list on the left.
 2. Click "+ Add File" in the "Files" section.
-3. Enter a path, or use "Browse" to select a `.md` or `.txt` file. With "Workspace relative" selected, enter a relative path, such as `AGENTS.md` or `docs/context.md`; otherwise, enter an absolute path.
+3. Enter a path, or use "Browse" to select a `.md` or `.txt` file. With "Relative path" selected, enter a relative path, such as `AGENTS.md` or `docs/context.md`; otherwise, enter an absolute path.
 
     > **Note:** Relative paths are resolved against the current working directory when memory loads, rather than the directory where the agent profile was created. This lets the same agent load each working directory’s own `AGENTS.md`. Relative paths must stay inside the working directory; use an absolute path for files outside it.
 4. Click "Save", then close the agent configuration window.
 
 ## Add a memory folder
 
-To load a set of reference files, click "+ Add Folder" in the "Folders" section. With "Workspace relative" selected, enter a relative path; otherwise, enter an absolute path. When finished, click "Save", then close the agent configuration window.
+To load a set of reference files, click "+ Add Folder" in the "Folders" section. With "Relative path" selected, enter a relative path; otherwise, enter an absolute path. When finished, click "Save", then close the agent configuration window.
 
 iCode first loads the `.md` and `.txt` files directly in the folder, then scans subfolders one level at a time. For each configured folder, it scans at most two levels of subfolders and loads at most 100 files. If an important file may fall outside these limits, add it separately in the "Files" section.
 

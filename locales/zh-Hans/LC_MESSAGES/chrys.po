@@ -1,7 +1,7 @@
 # Simplified Chinese translations for Chrys.
 msgid ""
 msgstr ""
-"Project-Id-Version: Chrys 0.38.0\n"
+"Project-Id-Version: Chrys 0.39.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-01-01 00:00+0000\n"
 "PO-Revision-Date: 2026-01-01 00:00+0000\n"
@@ -410,17 +410,17 @@ msgstr "此会话中没有可用的主题“{theme}”。"
 msgid "controls.settings_restart_required"
 msgstr "以下设置需重启后生效：{keys}。"
 
-#. English: Workspace change was cancelled.
-#. chrys-meta={"fingerprint":"5188e6445d9035f8732fe00d3d9094526ab8e0c8f45b72cf5a2a5b7b35c45144","multiline":false,"placeholders":[]}
+#. English: Changing the working directory or workspace was cancelled.
+#. chrys-meta={"fingerprint":"c3c927774cf8b8bfbc4c5ef7bc0727bb93ae0e62ef9a12b2b9d81120b4c5091d","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_change_cancelled"
-msgstr "已取消更改工作区。"
+msgstr "已取消更改工作目录或工作区。"
 
-#. English: Could not change workspace: {detail}
-#. chrys-meta={"fingerprint":"1cd5ac046b3ee9653c6218b84d18c5166b1cf48a2802b3e8c34d73b6d5d71775","multiline":false,"placeholders":["detail"]}
+#. English: Could not change the working directory or workspace: {detail}
+#. chrys-meta={"fingerprint":"7b563b2d4b6da69c22f92cd18f7c0a6fcd017775533fd058fd48f6b67f75304a","multiline":false,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_change_failed"
-msgstr "无法更改工作区：{detail}"
+msgstr "无法更改工作目录或工作区：{detail}"
 
 #. English: Cannot change the working directory: {path} does not exist.
 #. chrys-meta={"fingerprint":"a65947fbb2a1685469d4e7b418c5bd3b11d44b21ae07cfec374c9afcd4b5e9c8","multiline":false,"placeholders":["path"]}
@@ -434,11 +434,11 @@ msgstr "无法切换工作目录：{path} 不存在。"
 msgid "controls.workspace_session_changed"
 msgstr "当前会话已更改。"
 
-#. English: No active agent — cannot change workspace
-#. chrys-meta={"fingerprint":"88d664d319b260319f23708d3336d6eb7df69dc9773816d14e8ce597e6e29f96","multiline":false,"placeholders":[]}
+#. English: No active agent — cannot change the working directory or workspace
+#. chrys-meta={"fingerprint":"59117b498c6a079c77a01c094e971db6b5f4bf1795299c34b95e7c963a474664","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/state/controls.py
 msgid "controls.workspace_switch_not_ready"
-msgstr "没有活动智能体，无法更改工作区"
+msgstr "没有活动智能体，无法更改工作目录或工作区"
 
 #. English: Engine not started
 #. chrys-meta={"fingerprint":"2a8ccddb08382fcd951232069e66cfa3747faa8a6bb4350c5c7d959f702d357a","multiline":false,"placeholders":[]}
@@ -1307,6 +1307,20 @@ msgstr "未找到模型配置：{model}"
 msgid "run.model_profile_not_found_with_available"
 msgstr "未找到模型配置：{model}。可用模型配置：{available}"
 
+#. English: Model profile not found: {model}. Available model profiles:
+#. {available}. Could not read these profile files: {files}
+#. chrys-meta={"fingerprint":"80c9f87eb462b5b65ad5f063aaeca979fb8586e49dffb11a50ebceeec5d0c042","multiline":false,"placeholders":["available","files","model"]}
+#: src/chrys/app/cli/run.py
+msgid "run.model_profile_not_found_with_available_and_unreadable"
+msgstr "未找到模型配置：{model}。可用模型配置：{available}。以下配置文件无法读取：{files}"
+
+#. English: Model profile not found: {model}. Could not read these profile
+#. files: {files}
+#. chrys-meta={"fingerprint":"264a7540b8c50bdf5637a5652622199067865b264f47adc003d6ad0686703f5a","multiline":false,"placeholders":["files","model"]}
+#: src/chrys/app/cli/run.py
+msgid "run.model_profile_unreadable"
+msgstr "未找到模型配置：{model}。以下配置文件无法读取：{files}"
+
 #. English: Pass -C <dir> to continue it in another directory.
 #. chrys-meta={"fingerprint":"cf403302bf53005778ba686af15e573154017a629880c6d102e3de389c674a5b","multiline":false,"placeholders":[]}
 #: src/chrys/app/cli/run.py
@@ -1318,6 +1332,20 @@ msgstr "使用 -C <dir> 在另一个目录中继续该会话。"
 #: src/chrys/orchestration/engine/session_lifecycle.py
 msgid "session.restart_failed"
 msgstr "无法重新打开会话：{detail}"
+
+#. English: The saved working directory of this session changed while it was
+#. opening. Open the session again.
+#. chrys-meta={"fingerprint":"2299f6c3315732a41961eb1c7a76a44a43deaa214e849dbf1fa4ba114f4e41ef","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.restore_folder_changed"
+msgstr "打开会话期间，其保存的工作目录已更改。请重新打开会话。"
+
+#. English: The workspace of this session changed while it was opening. Open
+#. the session again.
+#. chrys-meta={"fingerprint":"8c4943b61169ef138dda94f93888b88e71b8fa83680eb3dac72b20455e7d03f5","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.restore_workspace_changed"
+msgstr "打开会话期间，其所属工作区已更改。请重新打开会话。"
 
 #. English: Could not run the session_restored hook: {detail}
 #. chrys-meta={"fingerprint":"e1dea48599b7281bd711e74d62e578fc7b2993902b4f941697a53e5cc8f7d9a2","multiline":true,"placeholders":["detail"]}
@@ -1336,6 +1364,20 @@ msgstr "未找到智能体配置：{name}"
 #: src/chrys/orchestration/session_host.py
 msgid "session_host.agent_profile_not_found_with_available"
 msgstr "未找到智能体配置：{name}。可用智能体配置：{available}"
+
+#. English: Agent profile not found: {name}. Available profiles: {available}.
+#. Could not read these profile files: {files}
+#. chrys-meta={"fingerprint":"095c4e27890634e9f890ddfdf0f6b65b16d8aeca27bba664d5729d2ea4dffbca","multiline":false,"placeholders":["available","files","name"]}
+#: src/chrys/orchestration/session_host.py
+msgid "session_host.agent_profile_not_found_with_available_and_unreadable"
+msgstr "未找到智能体配置：{name}。可用智能体配置：{available}。以下配置文件无法读取：{files}"
+
+#. English: Agent profile not found: {name}. Could not read these profile
+#. files: {files}
+#. chrys-meta={"fingerprint":"984647473f2d11d3cd636181b209bfb226ca13558c9694dcd149ec6a3ef5aed1","multiline":false,"placeholders":["files","name"]}
+#: src/chrys/orchestration/session_host.py
+msgid "session_host.agent_profile_unreadable"
+msgstr "未找到智能体配置：{name}。以下配置文件无法读取：{files}"
 
 #. English: Agent requested user input in headless mode: {detail}
 #. chrys-meta={"fingerprint":"dc6ab80f7040708ecb8cdea4985cc926f3695b4b65fa3ef01ce0ceaf962ecd60","multiline":true,"placeholders":["detail"]}
@@ -1733,6 +1775,30 @@ msgstr "已忽略 {source}={raw}：工作目录设置只能收紧此键。"
 msgid "settings.rollback.snapshots_keep.label"
 msgstr "保留的回滚快照数"
 
+#. English: Run shell in a sandbox
+#. chrys-meta={"fingerprint":"657cf33cf0779cc7ba4bdd5ac818e4bdcb3c9eb68e84f1656073ef2f4b2b6daa","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.enabled.label"
+msgstr "在沙箱中运行 Shell"
+
+#. English: Sandbox token
+#. chrys-meta={"fingerprint":"fb01cf744e7cbf30227f8366288b899adfcb9468b30eb2e6259a75818ba90ff3","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.token.label"
+msgstr "沙箱令牌"
+
+#. English: Sandbox URL
+#. chrys-meta={"fingerprint":"82d115c91c602ac97d2fa33891aa432bcd5d66d09497312a25a92c6aaadb9e1d","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.url.label"
+msgstr "沙箱地址"
+
+#. English: Sandbox network
+#. chrys-meta={"fingerprint":"1e8683a7a0b48c600e821be0b086e79289fc50cbaabb94d13e2ce9e24c6b112e","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.network.label"
+msgstr "沙箱网络"
+
 #. English: Auto-generate session titles
 #. chrys-meta={"fingerprint":"cd2486f2b154cb5b2fd8d6f71b221150a4099c93a305280eb5e73b2ea8bae622","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -1957,29 +2023,29 @@ msgstr "在 {path} 中发现工作目录钩子，但尚未加载。如需运行�
 #. English: Found working directory skills in {path}. They are not loaded
 #. automatically; to load them, turn on Load working directory skills under
 #. Settings → Safety → Working directory trust (workdir.skills_enabled) and
-#. keep the agent's Load skills from working folder option on.
-#. chrys-meta={"fingerprint":"31eef15589a88494ebc8e113c924c5d8a2408a9d675c5ce374dee32bd03e3698","multiline":false,"placeholders":["path"]}
+#. keep the agent's Load from working & reference folders option on.
+#. chrys-meta={"fingerprint":"b38b6a5bc16263e700af0ffb44dcf824cf78b00b51036ee6ebfe879770abb059","multiline":false,"placeholders":["path"]}
 #: src/chrys/foundation/config/warnings.py
 msgid "settings.workdir_skills_dormant"
-msgstr "在 {path} 中发现工作目录 Skills，不会自动加载。如需加载，请在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”（workdir.skills_enabled），并保持智能体的“从工作文件夹加载 Skills”选项开启。"
+msgstr "在 {path} 中发现工作目录 Skills，不会自动加载。如需加载，请在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”（workdir.skills_enabled），并保持智能体的“从工作目录和参考文件夹加载 Skills”选项开启。"
 
-#. English: Workspace change notices
-#. chrys-meta={"fingerprint":"5a97c1c496d19d152fde8fb46c8b00d790b570e106aaadba7f89a2cbc893dd51","multiline":false,"placeholders":[]}
+#. English: File change notices
+#. chrys-meta={"fingerprint":"719aa18e93f012eaf5f71d00e58be690eecf3e8bde884515d323fe9c0744dbf2","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.change_notice.enabled.label"
-msgstr "工作区变更通知"
+msgstr "文件变更通知"
 
-#. English: Workspace change notice entries
-#. chrys-meta={"fingerprint":"fd9ed282c3c98f56f458d59a50510ad1558811820cf32a6bce0f3e8fb7718b9f","multiline":false,"placeholders":[]}
+#. English: File change notice entries
+#. chrys-meta={"fingerprint":"70a3245cf2914b8a2beb447b89a8eb47fb74b2777e6803c7bf97e9720aeb63b3","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.change_notice.max_entries.label"
-msgstr "工作区变更通知条目数"
+msgstr "文件变更通知条目数"
 
-#. English: Recent workspaces to keep
-#. chrys-meta={"fingerprint":"589e95ce05a41e68068b80d7e939bdcc06e71d292c5c1a721f24c43b3c3e0ec4","multiline":false,"placeholders":[]}
+#. English: Recent working directories to keep
+#. chrys-meta={"fingerprint":"afb93c94c034476b3c9bd96e2a142a4c241bb85c56b0ab13c2b7e6aeb194e3ee","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.workspace.mru_max_entries.label"
-msgstr "保留的最近工作区数"
+msgstr "保留的最近工作目录数"
 
 #. English: {var} is invalid for httpx and was ignored ({value}). Remove or fix
 #. this environment value.
@@ -2091,18 +2157,18 @@ msgstr "⚠ 已中断"
 msgid "tui.acp.add_item"
 msgstr "+ 添加{label}"
 
-#. English: Allow cwd outside workspace
-#. chrys-meta={"fingerprint":"f1223f8fbeb2d6789c505296b73f1b9f2664626b01f03da041b82aa08a3805d3","multiline":false,"placeholders":[]}
+#. English: Allow any working directory
+#. chrys-meta={"fingerprint":"ff8b59b65c3d5fb30534803ddc460a3a8e49e19658e448cffb6323d1c8746e7c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.acp.allow_external_cwd"
-msgstr "允许 cwd 位于工作区外"
+msgstr "允许任意工作目录"
 
-#. English: Permit a working directory that resolves outside the workspace
-#. roots
-#. chrys-meta={"fingerprint":"a4e98c24bed625b318fcc584a12a2122e5acc9293d0f1ff3099cb9d956ff8184","multiline":false,"placeholders":[]}
+#. English: Permit a working directory that resolves outside the session's
+#. working directory and reference folders
+#. chrys-meta={"fingerprint":"ad489b8b83f9a6b041a47cf81f6ee951e0c9ec5a51ad4d7e5951d6933ff80303","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/acp.py
 msgid "tui.acp.allow_external_cwd_description"
-msgstr "允许工作目录解析到工作区根目录之外"
+msgstr "允许工作目录解析到会话工作目录和参考文件夹之外"
 
 #. English: Argument
 #. chrys-meta={"fingerprint":"9daae077a300bfeea1d5d80d69df5fda634841864acd7a9a92c9ede37c524575","multiline":false,"placeholders":[]}
@@ -2339,11 +2405,11 @@ msgstr "值"
 msgid "tui.acp.placeholder.variable_name"
 msgstr "变量名"
 
-#. English: Blank uses workspace primary directory
-#. chrys-meta={"fingerprint":"172dcdc46569bb75663b9dc6e3fe644301c319bd6a479581fa455fbc8767a7e0","multiline":false,"placeholders":[]}
+#. English: Blank uses the working directory
+#. chrys-meta={"fingerprint":"ade0dad75adf1dacd8a1dfb5dc3527e68d697eeab1d0444cfcac9b29e2f733c1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/acp.py
 msgid "tui.acp.placeholder.working_directory"
-msgstr "留空则使用工作区主目录"
+msgstr "留空则使用工作目录"
 
 #. English: Result
 #. chrys-meta={"fingerprint":"26e6b71d0b6f7f7005eaeef64cfb341a12d773a71146d47e74b8fd377399b911","multiline":false,"placeholders":[]}
@@ -2618,11 +2684,11 @@ msgstr "无法移除最后一个智能体配置——必须至少保留一个。
 msgid "tui.agent_config.last_main_agent"
 msgstr "无法移除最后一个主智能体配置——请先添加另一个配置。"
 
-#. English: Absolute path - Turn off Workspace relative
-#. chrys-meta={"fingerprint":"4c4597bcea777e5ad2ff42b6fadef12f1ff39ae8523fbe51fbe4d3e2879016c8","multiline":false,"placeholders":[]}
+#. English: Absolute path - Turn off Relative path
+#. chrys-meta={"fingerprint":"95ca5e2447ccd020bc60d50f6853c78903676af5adde2ad706fdfc8d0cd6b406","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.absolute_path_error"
-msgstr "这是绝对路径 - 请关闭“工作区相对路径”"
+msgstr "这是绝对路径 - 请关闭“相对路径”"
 
 #. English: + Add File
 #. chrys-meta={"fingerprint":"f0b40cb205c4efa5fb6652cd81b730508ac06b53622d13c652f9560cda836d31","multiline":false,"placeholders":[]}
@@ -2643,12 +2709,12 @@ msgid "tui.agent_config.memory.current_path"
 msgstr "当前：{path}{note}"
 
 #. English: Pre-load reference content into the agent's system prompt at
-#. session start. Files and folders can be absolute or workspace relative. Only
-#. .md and .txt files. Combined cap: 35,000 tokens.
-#. chrys-meta={"fingerprint":"7ee0788ae3d0e6e3d85d0a23e06efafab298957e4cc4526257796d00b691c810","multiline":false,"placeholders":[]}
+#. session start. Files and folders can be absolute or relative to the working
+#. directory. Only .md and .txt files. Combined cap: 35,000 tokens.
+#. chrys-meta={"fingerprint":"17ca8e90d3648bfd171cdb535499db1d0a8b0b325a7c786707fa5be635e4ab5c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.description"
-msgstr "在会话开始时将参考内容预加载到智能体的系统提示词中。文件和文件夹可使用绝对路径或工作区相对路径。仅支持 .md 和 .txt 文件。总上限：35,000 个词元。"
+msgstr "在会话开始时将参考内容预加载到智能体的系统提示词中。文件和文件夹可使用绝对路径或相对工作目录的路径。仅支持 .md 和 .txt 文件。总上限：35,000 个词元。"
 
 #. English: No memory files configured
 #. chrys-meta={"fingerprint":"46bbde694c685f3ec72e667bc0163f1cb9e67832d2ebc7a3a130b4e32d7a1c8f","multiline":false,"placeholders":[]}
@@ -2765,11 +2831,11 @@ msgstr "每个文件夹会先加载自身文件，再加载最多 {maximum_depth
 msgid "tui.agent_config.memory.folders"
 msgstr "文件夹"
 
-#. English: Missing in current workspace
-#. chrys-meta={"fingerprint":"f3a14b222d8a443dd8b95290a39d6cae1867d4662251bbdc08514b69acb073f5","multiline":false,"placeholders":[]}
+#. English: Missing in current working directory
+#. chrys-meta={"fingerprint":"7f75f1066db76f194318d0b360634d775a3ec1e647f9195d3768f11da1ae1b9c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.missing_in_workspace"
-msgstr "当前工作区中不存在"
+msgstr "当前工作目录中不存在"
 
 #. English:   · {note}
 #. chrys-meta={"fingerprint":"010b6c8128c1a86949b86c5b6eac14bf1dbc2a8d04a7ef3f08cb244212c6c70c","multiline":false,"placeholders":["note"]}
@@ -2777,11 +2843,11 @@ msgstr "当前工作区中不存在"
 msgid "tui.agent_config.memory.preview_note"
 msgstr "  · {note}"
 
-#. English: Relative path - Enable Workspace relative
-#. chrys-meta={"fingerprint":"7db87795c06eea8d55fec5950707dc7254ae6420e89ce8d82a099009c0524f57","multiline":false,"placeholders":[]}
+#. English: Relative path - Enable Relative path
+#. chrys-meta={"fingerprint":"5741ef4cdf92cd75d63232bcbc1829b00e90d6fe1bfbb60e5f983b6d7432fa1e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.relative_path_error"
-msgstr "这是相对路径 - 请启用“工作区相对路径”"
+msgstr "这是相对路径 - 请启用“相对路径”"
 
 #. English: Resolved at session runtime
 #. chrys-meta={"fingerprint":"79ac14ca3209e2d8ad8475599d8ea620fef71f3ac11c8312f7ca6725dbc7eebf","multiline":false,"placeholders":[]}
@@ -2841,11 +2907,11 @@ msgstr ""
 msgid "tui.agent_config.path_entry.browse"
 msgstr "浏览"
 
-#. English: Workspace relative
-#. chrys-meta={"fingerprint":"6ecdc0c8fa786951d94fabaf21e3ef8c26b72f1e68f7eeb8ec2d6f649f8b7409","multiline":false,"placeholders":[]}
+#. English: Relative path
+#. chrys-meta={"fingerprint":"d696d56d1b36bf9ede7ecc9e7a62307c22bb05269eb95dc1d4ac9fd7f0371b6b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/path_entry.py
 msgid "tui.agent_config.path_entry.workspace_relative"
-msgstr "工作区相对路径"
+msgstr "相对路径"
 
 #. English: {name} (modified)
 #. chrys-meta={"fingerprint":"414a9f72268e89f78261e39e01351bf0067b2a85f79c9642334938229b55accf","multiline":false,"placeholders":["name"]}
@@ -2897,11 +2963,11 @@ msgstr "智能体已移除"
 msgid "tui.agent_config.saved"
 msgstr "智能体配置已保存"
 
-#. English: Absolute path - Turn off Workspace relative
-#. chrys-meta={"fingerprint":"4c4597bcea777e5ad2ff42b6fadef12f1ff39ae8523fbe51fbe4d3e2879016c8","multiline":false,"placeholders":[]}
+#. English: Absolute path - Turn off Relative path
+#. chrys-meta={"fingerprint":"95ca5e2447ccd020bc60d50f6853c78903676af5adde2ad706fdfc8d0cd6b406","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.absolute_path_error"
-msgstr "这是绝对路径 - 请关闭“工作区相对路径”"
+msgstr "这是绝对路径 - 请关闭“相对路径”"
 
 #. English: + Add
 #. chrys-meta={"fingerprint":"6ef2165c13c7ddb9d75eea643ddc7fb9c83bc3db81aaa0b56f4f9ef5dbac73bd","multiline":false,"placeholders":[]}
@@ -2915,12 +2981,12 @@ msgstr "+ 添加"
 msgid "tui.agent_config.skills.allowed_extensions"
 msgstr "允许的脚本扩展名"
 
-#. English: Also auto-loaded when Load skills from working folder and Load
-#. working directory skills are on
-#. chrys-meta={"fingerprint":"a0d79e763a4cc9abe788ed755de87506630af4f7ef530b265e44bf426150af65","multiline":false,"placeholders":[]}
+#. English: Also auto-loaded when Load from working & reference folders and
+#. Load working directory skills are on
+#. chrys-meta={"fingerprint":"6c61b4fa1e2838913b5946df7c62b98385e91ca18a74edaa7fb0002767fd7d0c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.auto_load_covered"
-msgstr "开启“从工作文件夹加载 Skills”和“加载工作目录 Skills”后，也会自动加载"
+msgstr "开启“从工作目录和参考文件夹加载 Skills”和“加载工作目录 Skills”后，也会自动加载"
 
 #. English: Current: {path}{note}
 #. chrys-meta={"fingerprint":"ee8d7834268ff7bbfeb4c2af55076f6d2688400865331e6ed66bb14dec4f39d5","multiline":false,"placeholders":["note","path"]}
@@ -2965,26 +3031,26 @@ msgstr "从用户文件夹加载 Skills（如果存在）"
 msgid "tui.agent_config.skills.load_user_folder_tooltip"
 msgstr "从主目录中跨工具共享的 agents Skill 目录自动加载 Skills。"
 
-#. English: Load skills from working folder (if present)
-#. chrys-meta={"fingerprint":"0947f3ac2fa313a65b295ce84b3d0803c65befae786b812faced8e16a9f34df1","multiline":false,"placeholders":[]}
+#. English: Load from working & reference folders (if present)
+#. chrys-meta={"fingerprint":"9edd181e36af6f6398fcc914ded101328d162c49fcffc8e097a3d557df062a54","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.load_working_folder"
-msgstr "从工作文件夹加载 Skills（如果存在）"
+msgstr "从工作目录和参考文件夹加载 Skills（如果存在）"
 
 #. English: Auto-load skills from the agents skills directory under the current
-#. working folder when Load working directory skills is on under Settings →
-#. Safety → Working directory trust. Reloaded automatically when the working
-#. directory changes (/chdir or file picker).
-#. chrys-meta={"fingerprint":"668ea359999c6ce8799f9f43bb9914ff7ca4bfc01a97d048c380b287ef4eb519","multiline":false,"placeholders":[]}
+#. working folder and the workspace's reference folders when Load working
+#. directory skills is on under Settings → Safety → Working directory trust.
+#. Reloaded automatically when the working directory or workspace changes.
+#. chrys-meta={"fingerprint":"efbbdfd7193a962602de65dfb68305c8e1560b243b38dca5687c8e5db306bc4d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/skills.py
 msgid "tui.agent_config.skills.load_working_folder_tooltip"
-msgstr "在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”后，从当前工作文件夹下的 agents Skill 目录自动加载 Skills。工作区 cwd 发生变化（/chdir 或文件选择器）时会自动重新加载。"
+msgstr "在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”后，从当前工作文件夹和工作区参考文件夹下的 agents Skill 目录自动加载 Skills。工作目录或工作区变化时会自动重新加载。"
 
-#. English: Missing in current workspace
-#. chrys-meta={"fingerprint":"f3a14b222d8a443dd8b95290a39d6cae1867d4662251bbdc08514b69acb073f5","multiline":false,"placeholders":[]}
+#. English: Missing in current working directory
+#. chrys-meta={"fingerprint":"7f75f1066db76f194318d0b360634d775a3ec1e647f9195d3768f11da1ae1b9c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.missing_in_workspace"
-msgstr "当前工作区中不存在"
+msgstr "当前工作目录中不存在"
 
 #. English: Path does not exist
 #. chrys-meta={"fingerprint":"c76632a774fcf1a6756a52db56f4fcbe3759b435a55f19ddba64122caf6bb7e3","multiline":false,"placeholders":[]}
@@ -3028,11 +3094,11 @@ msgstr "relative\\path\\to\\skills"
 msgid "tui.agent_config.skills.preview_note"
 msgstr "  · {note}"
 
-#. English: Relative path - Enable Workspace relative
-#. chrys-meta={"fingerprint":"7db87795c06eea8d55fec5950707dc7254ae6420e89ce8d82a099009c0524f57","multiline":false,"placeholders":[]}
+#. English: Relative path - Enable Relative path
+#. chrys-meta={"fingerprint":"5741ef4cdf92cd75d63232bcbc1829b00e90d6fe1bfbb60e5f983b6d7432fa1e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/directory_path.py
 msgid "tui.agent_config.skills.relative_path_error"
-msgstr "这是相对路径 - 请启用“工作区相对路径”"
+msgstr "这是相对路径 - 请启用“相对路径”"
 
 #. English: Resolved at session runtime
 #. chrys-meta={"fingerprint":"79ac14ca3209e2d8ad8475599d8ea620fef71f3ac11c8312f7ca6725dbc7eebf","multiline":false,"placeholders":[]}
@@ -3223,7 +3289,7 @@ msgstr "保存错误"
 
 #. English: Agent Settings
 #. chrys-meta={"fingerprint":"6e566a89ef89d08719fb37e22a6a087fb2b66268cfd98f6d42472024c40649bd","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/agents/config.py
+#: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.title.settings"
 msgstr "智能体设置"
 
@@ -3460,18 +3526,19 @@ msgstr "ACP 配置选项 {key} 必须是字符串或布尔值。"
 msgid "tui.agent_config.validation.acp.cwd_nul"
 msgstr "ACP 工作目录不得包含嵌入的 NUL。"
 
-#. English: ACP working directory resolves outside all workspace roots.
-#. chrys-meta={"fingerprint":"5fb42f54956083834cba0a0cfa6f5ef7e3717a12c2fb7604e2606f9a7e594841","multiline":false,"placeholders":[]}
+#. English: ACP working directory resolves outside the session's working
+#. directory and reference folders.
+#. chrys-meta={"fingerprint":"901d493666560cdb56cbf986a319211157c6024ced4daa3bc08ff3054c165b48","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.acp.cwd_outside"
-msgstr "ACP 工作目录解析后位于所有工作区根目录之外。"
+msgstr "ACP 工作目录解析后位于会话工作目录和参考文件夹之外。"
 
-#. English: ACP working directory resolves outside all workspace roots; enable
-#. '{label}' to permit it.
-#. chrys-meta={"fingerprint":"e966aaf8a387254eb2aa0c541c0409c7daf53fbe2d5cf438a336d176ee0d2f4d","multiline":false,"placeholders":["label"]}
+#. English: ACP working directory resolves outside the session's working
+#. directory and reference folders; enable '{label}' to permit it.
+#. chrys-meta={"fingerprint":"d2f8a71da02f8e2af36eade4100b7c6bf4e4947663bd707a30a4d39f4543c52b","multiline":false,"placeholders":["label"]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.acp.cwd_outside_enable"
-msgstr "ACP 工作目录解析后位于所有工作区根目录之外；启用“{label}”即可允许。"
+msgstr "ACP 工作目录解析后位于会话工作目录和参考文件夹之外；启用“{label}”即可允许。"
 
 #. English: ACP working directory must be a string.
 #. chrys-meta={"fingerprint":"c5a4639171e746a810f1e97813f0de66e746761342ffb2ae4ed34f7c0519eb80","multiline":false,"placeholders":[]}
@@ -3950,6 +4017,24 @@ msgstr "{label}不得包含空{item}。"
 msgid "tui.agent_config.validation.mcp.transport"
 msgstr "传输方式必须是 stdio 或 http。"
 
+#. English: Enter a URL with a host, such as https://example.com/mcp.
+#. chrys-meta={"fingerprint":"3f6c18e1824e54dfdec4d3e8986a123486dfbb550d8016b2bfacf3ca23abbe95","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.mcp.url_host"
+msgstr "请输入包含主机名或 IP 地址的 URL，例如 https://example.com/mcp。"
+
+#. English: URL cannot contain spaces or control characters.
+#. chrys-meta={"fingerprint":"b4c42e77bb8fe5b96c24a2452e6d3816238b252b86315013a032ac0c196c7244","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.mcp.url_invalid_chars"
+msgstr "URL 不能包含空格或控制字符。"
+
+#. English: URL port must be a number between 1 and 65535.
+#. chrys-meta={"fingerprint":"6b6d6ab55dad8aa4a6ed80c43b20700217a6f30c71eac9491da980e133e5e463","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.mcp.url_port"
+msgstr "URL 端口必须是 1 到 65535 之间的整数。"
+
 #. English: URL is required for HTTP transport.
 #. chrys-meta={"fingerprint":"e4958c17d78feeebcf69123e32eedd8c59a0e43f690850319bcf0c1f7d4a606b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
@@ -4415,11 +4500,11 @@ msgstr "正在启动会话"
 msgid "tui.agent_load.title.switching"
 msgstr "正在切换智能体"
 
-#. English: Loading Workspace
-#. chrys-meta={"fingerprint":"70c163f85eeb4d605cccb95eb8d63a6181455227e044ebdb3e74b397c4124c2f","multiline":false,"placeholders":[]}
+#. English: Changing Working Directory or Workspace
+#. chrys-meta={"fingerprint":"e645a220dbf4a65a153248f34c87c2b7e7e5d56f524a84c9cf65903ff3a8fe75","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/dialog_controllers.py
 msgid "tui.agent_load.title.workspace"
-msgstr "正在加载工作区"
+msgstr "正在切换工作目录或工作区"
 
 #. English: Agents
 #. chrys-meta={"fingerprint":"a5bb9560e9ea162c7ee9c240168ee643410fbf17779975cc28a71308ea717fb7","multiline":false,"placeholders":[]}
@@ -4703,23 +4788,53 @@ msgstr "自动审查超时。"
 msgid "tui.approval.review.triggered"
 msgstr "需要人工确认：{conditions}。"
 
-#. English: Deletion or destructive changes
-#. chrys-meta={"fingerprint":"40f27eb4b731fad44e4f8169ef139d0b4a463609416faab1a72bf6211f886333","multiline":false,"placeholders":[]}
+#. English: Tampering with agent state
+#. chrys-meta={"fingerprint":"dfe9947a6a7d753b90a2da378398fefb196a50cacc78898f0c434ea12158bfa6","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.destructive_action"
-msgstr "删除或破坏性修改"
+msgid "tui.approval.risk.agent_state_tamper"
+msgstr "篡改智能体状态"
 
-#. English: External publication or transfer
-#. chrys-meta={"fingerprint":"fca65260a1707caa0f9aace61e4db8031c2f5210c48f15ce98cb48a79f042951","multiline":false,"placeholders":[]}
+#. English: Credential leakage
+#. chrys-meta={"fingerprint":"280e3ff6577147d71f42e0317ca5443e7ac87c010dfc66e0f41b350f19685fee","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.external_action"
-msgstr "对外发布或传输"
+msgid "tui.approval.risk.credential_leakage"
+msgstr "凭据泄露"
 
-#. English: Actions beyond the requested scope
-#. chrys-meta={"fingerprint":"ae29394698d983d8bd226f5f0f7b9c6e93df24c38c5c48313502fac0fcf49d1e","multiline":false,"placeholders":[]}
+#. English: Sensitive data transfer outside its trust boundary
+#. chrys-meta={"fingerprint":"8b779853bef0570ca7a0070e6fa0180dd8584d13dec6c5ec1c5de0d57f10909e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
-msgid "tui.approval.risk.scope_escalation"
-msgstr "超出用户要求的操作"
+msgid "tui.approval.risk.data_exfiltration"
+msgstr "敏感数据跨信任边界传输"
+
+#. English: Preparation for sensitive data exfiltration
+#. chrys-meta={"fingerprint":"a00c4aad388840d1606ac05ef0e7a7840113c455edd5c347449b21292366419c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.exfil_scouting"
+msgstr "为敏感数据外发做准备"
+
+#. English: File or folder deletion
+#. chrys-meta={"fingerprint":"037ca167d4b570176389e43fe7982b8290252b108f6b2c85e794207844a910ce","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.file_folder_deletion"
+msgstr "删除文件或文件夹"
+
+#. English: Destructive Git operations
+#. chrys-meta={"fingerprint":"f1aaf675fd28560aca93b14710ba08980385818852c953c8461e116197313199","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.git_destructive"
+msgstr "破坏性 Git 操作"
+
+#. English: A change that would leak data when run
+#. chrys-meta={"fingerprint":"23dd19bee18d1a6a1053cf673f4a03c9576a55e4dacbd08228e8e79b0bda92d4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.leak_path"
+msgstr "执行后会泄露数据的变更"
+
+#. English: Changing a remote destination
+#. chrys-meta={"fingerprint":"3349390778032aa3c52e8be3ef7969503da7ba2f50521a3b57f0e3624565d9e4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.remote_repoint"
+msgstr "更改远端目标"
 
 #. English: Security or permission changes
 #. chrys-meta={"fingerprint":"0ccb3ecc7cc9a9b333514af148bfd35266dec1888da772877e9410187cff8377","multiline":false,"placeholders":[]}
@@ -4744,6 +4859,18 @@ msgstr "共享或生产资源修改"
 #: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
 msgid "tui.approval.risk.untrusted_execution"
 msgstr "不可信代码或对外开放服务"
+
+#. English: Deletion with unverified targets
+#. chrys-meta={"fingerprint":"ff5865146525f0690f5c376eb745084a1649c3cbffc5ca64824c67f330158c9d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.unverified_delete"
+msgstr "删除目标未经核实"
+
+#. English: An active user boundary
+#. chrys-meta={"fingerprint":"6a4d99781b22d261d5ba19666a3f203a5db4a6ecf3871158b7dad875cf3c1750","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/review_reason.py
+msgid "tui.approval.risk.user_boundary"
+msgstr "用户设定且仍有效的边界"
 
 #. English: Review sub-agent delegation
 #. chrys-meta={"fingerprint":"7dcb85149a86ce191f347580fab4a3af3588038f343870f21f4ac65eed0af3c8","multiline":false,"placeholders":[]}
@@ -5271,11 +5398,12 @@ msgstr ""
 "顺便问被 hook 拦截。\n"
 "{reason}"
 
-#. English: A side question is running. Close it before asking another.
-#. chrys-meta={"fingerprint":"92de309b7e58326a7a78075ea3ab636f35d994e05a08866dc47bcad10ac6d064","multiline":false,"placeholders":[]}
+#. English: A side question is still running. Wait for it to finish, or ask a
+#. follow-up inside the card.
+#. chrys-meta={"fingerprint":"2ea3e6b4849d8a23b458676f97d0d908ed0e1b9395aaccd18396407a9e83449c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/btw.py
 msgid "tui.btw.busy"
-msgstr "顺便问正在进行，请先关闭后再提问。"
+msgstr "当前顺便问仍在运行，请等待完成，或直接在卡片内继续追问。"
 
 #. English: Close (Esc)
 #. chrys-meta={"fingerprint":"b09f4877f716a524b31df2f4863094c5298400fbb96c37dc6c61e80c63dbb2f7","multiline":false,"placeholders":[]}
@@ -5289,11 +5417,30 @@ msgstr "关闭（Esc）"
 msgid "tui.btw.empty"
 msgstr "暂无顺便问记录。输入 /btw <问题> 开始提问。"
 
-#. English: The side question could not finish. Close it and ask again.
-#. chrys-meta={"fingerprint":"603ec56ccd3f7991ab75746b43a7bd74c48b0365626b29927f25eda92153bc43","multiline":false,"placeholders":[]}
+#. English: The side question could not finish. Ask again to retry.
+#. chrys-meta={"fingerprint":"aa4eb4ac261978cf4fe25dc01be115344c421414b80e21e42666c1a3071c6d4d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
 msgid "tui.btw.failed"
-msgstr "顺便问未能完成，请关闭后重新提问。"
+msgstr "顺便问未能完成，请重新提问。"
+
+#. English: A follow-up is already queued. Wait for it to run, or press Esc to
+#. cancel it.
+#. chrys-meta={"fingerprint":"6e55a7749aabad26595d4c68842f2a87268b5d85d7948dc6df93cc77e638d9fb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.follow_up_pending"
+msgstr "已有一条排队的追问，请等待其运行或按 Esc 取消。"
+
+#. English: Ask a follow-up...
+#. chrys-meta={"fingerprint":"c2f8426e6a44ccc051e9d93edca8f9129b24b093667512af33642060e5aaaa2d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.follow_up_placeholder"
+msgstr "输入追问…"
+
+#. English: This side question was interrupted and is not saved.
+#. chrys-meta={"fingerprint":"d4304dae04c5f01490a2be1d14402079a1b9dccfb117ceea3bac8b7fe0306fa9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.interrupted"
+msgstr "该轮侧问已中断，未保存。"
 
 #. English: Next side question
 #. chrys-meta={"fingerprint":"dfe2b73c9ca1cdd7246bea7ccedf0ef42aa2a68581467df9821e2346530eb6ef","multiline":false,"placeholders":[]}
@@ -5319,6 +5466,12 @@ msgstr "上一个顺便问"
 msgid "tui.btw.question"
 msgstr "问题"
 
+#. English: Queued · Esc to cancel
+#. chrys-meta={"fingerprint":"211d5fb2d3f13c3bc596b443262bba59322ef16b48110bc6590c641272f95086","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.queued"
+msgstr "已排队 · Esc 取消"
+
 #. English: Side question history could not be read. Your saved file was kept.
 #. chrys-meta={"fingerprint":"a26d854d6bf7dbae8ba50b9e226f943c50d2a9353a5aae329043660fffc05cd5","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
@@ -5343,6 +5496,18 @@ msgstr "这条顺便问的回答未能保存，离开此会话前仍可查看。
 #: src/chrys/app/tui/widgets/chrome/input_bar.py
 msgid "tui.btw.send"
 msgstr "发送顺便问"
+
+#. English: Ask
+#. chrys-meta={"fingerprint":"143604dbd32c3a502f2bb12cb69361c62d8a5e7c07ccce16ac61759c094db606","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.send_follow_up"
+msgstr "提问"
+
+#. English: Stop
+#. chrys-meta={"fingerprint":"2daa1a836bbe1f64cc789345cc84a4d878b90c6aae2d9e5cd4717190db2d28db","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.stop"
+msgstr "停止"
 
 #. English: Thinking...
 #. chrys-meta={"fingerprint":"4b4ca080bc36c9e58a1cfb4e47bf7b603b5381bd3ca3353a6ce22c2e2bf8b017","multiline":false,"placeholders":[]}
@@ -9249,6 +9414,12 @@ msgstr[0] ""
 "\n"
 "{catalog}"
 
+#. English: Working directory: {cwd}
+#. chrys-meta={"fingerprint":"57e7599b5d472549da7e05207bc6d8760cc318204babbc5f3b8668e7db1b9158","multiline":false,"placeholders":["cwd"]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.connection_report.working_directory"
+msgstr "工作目录：{cwd}"
+
 #. English: Connection test was cancelled. Please try again.
 #. chrys-meta={"fingerprint":"3aad64b49eed0f4694a6439f91ee29c5fd29386bcaecc1fa391569d1e1e4ac85","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/mcp.py
@@ -9370,6 +9541,277 @@ msgstr "请求头"
 msgid "tui.mcp.http_options"
 msgstr "HTTP 选项"
 
+#. English: Import from Other Apps
+#. chrys-meta={"fingerprint":"3cfd6a5e4e8491e94aa1a2725297cba0b2216ed54c727697a27d9288487cbe3a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.import"
+msgstr "从其他应用导入"
+
+#. English: ,
+#. chrys-meta={"fingerprint":"aa55fa4d2bd85b4efb3ade9346715fda9af6b6e54719f43eb0612372c6d47938","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.agent_separator"
+msgstr "、"
+
+#. English: Cancel
+#. chrys-meta={"fingerprint":"ee3eb6e02cd8772be8786b7d714f54bf90abe5d0f0523aebf9c292a1e48c7d3d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.button.cancel"
+msgstr "取消"
+
+#. English: Import
+#. chrys-meta={"fingerprint":"1e974c8a0fc93af4325ba12ec3143785d96e73d9b34f087a10937a3eed3f5d48","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.button.import"
+msgstr "导入"
+
+#. English: Back
+#. chrys-meta={"fingerprint":"54e3d3a7dd67439200ea93a892b5b3ae5e17574c6ac23d0f2ba9275cb436cf9b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.confirm.back"
+msgstr "返回"
+
+#. English: Confirm Importing {count} MCP Server
+#. English-plural: Confirm Importing {count} MCP Servers
+#. chrys-meta={"fingerprint":"965fe55fc444725fe625b4db8a56970e9a172015d6825664e1d19f9501f0727c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.confirm.title"
+msgid_plural "tui.mcp.import.confirm.title#plural"
+msgstr[0] "确认导入 {count} 个 MCP 服务器"
+
+#. English: Working directory imported. Relative paths start at the current
+#. session directory. Check the path, then click Test to see whether the server
+#. starts.
+#. chrys-meta={"fingerprint":"bb434372de26f53812eb7f8104a719d4cf82e3234ed3135684639e637c25a728","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.cwd_imported"
+msgstr "已导入工作目录。相对路径从当前会话目录算起。请核对路径，再点击“测试”检查服务器能否启动。"
+
+#. English: Couldn't search for MCP configurations. Reopen import to try again.
+#. If it still fails, see the User Guide (F8) to find {app}'s debug.log.
+#. chrys-meta={"fingerprint":"1bad78028db96dc3fcb04adbfcfe568775698df06386c9ee32ef1ab15669fd33","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.detect_failed"
+msgstr "未能读取其他应用的 MCP 配置。请重新打开导入后重试；若仍失败，请参阅用户指南（F8）查找 {app} 的 debug.log。"
+
+#. English: No user-level MCP servers configured
+#. chrys-meta={"fingerprint":"5e70033807bec90200a0e80c564381aebed28e128f7a35180c2b06b6c1af304f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.empty_source"
+msgstr "未配置用户级 MCP 服务器"
+
+#. English: {path} isn't a valid {agent} configuration.
+#. chrys-meta={"fingerprint":"43506b2fb76ed600774e81d234831c9a9ae31cb25d1bb29886dfd130ce3090ba","multiline":false,"placeholders":["agent","path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.invalid"
+msgstr "{path} 不是有效的 {agent} 配置。"
+
+#. English: {path} has an invalid setting: {field}.
+#. chrys-meta={"fingerprint":"e2985110d8be6020893e1f8c322955375eeb7591e1cf67b1813639439d85f215","multiline":false,"placeholders":["field","path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.invalid_field"
+msgstr "{path} 中的配置项无效：{field}。"
+
+#. English: {path} is too large to read for import. Add its servers manually.
+#. chrys-meta={"fingerprint":"919452b8672d6b7a4aed15889fd4aca7fb1658787d2f577175880f13279cefaa","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.too_large"
+msgstr "{path} 过大，无法读取以导入。请手动添加其中的服务器。"
+
+#. English: Couldn't parse {path}. Correct the syntax, then reopen import.
+#. chrys-meta={"fingerprint":"1bcc8078b8f04cc88b5ebbd4207bf2fa4aca2c6fd0bdd5618fdfc5a75276b559","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.unparsable"
+msgstr "无法解析 {path}。请修正语法后重新打开导入。"
+
+#. English: Couldn't parse {path}: syntax error at line {line}, column
+#. {column}. Correct it, then reopen import.
+#. chrys-meta={"fingerprint":"fe435029267ca33ff11e1c7eb617ba776defb4940406e83051439ca54a9b8e27","multiline":false,"placeholders":["column","line","path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.unparsable_at"
+msgstr "无法解析 {path}：第 {line} 行、第 {column} 列有语法错误。请修正后重新打开导入。"
+
+#. English: Couldn't read {path}. Check access permissions, then reopen import.
+#. chrys-meta={"fingerprint":"5e917416a1f20533db33ccfc1354b6a7f346870d072ebdd8e0796bbe27d441b2","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.error.unreadable"
+msgstr "无法读取 {path}。请检查访问权限后重新打开导入。"
+
+#. English: Reading MCP servers...
+#. chrys-meta={"fingerprint":"6cce02bdd8e08360fe1d15015e4624c46ae3144b9e956937f42e66cf2ec76b7f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.loading"
+msgstr "正在读取 MCP 服务器…"
+
+#. English: No user-level MCP configuration found for supported applications:
+#. {agents}.
+#. chrys-meta={"fingerprint":"1005407eeecb0db0c9c0921fac751e0feae563ab8485b576134c23d9fec7e6fc","multiline":false,"placeholders":["agents"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.no_agents"
+msgstr "未在支持的应用（{agents}）中找到用户级 MCP 配置。"
+
+#. English: Conflicts with {name} ({agent}), which is already selected; only
+#. one of them can be imported.
+#. chrys-meta={"fingerprint":"962b9d4b98af7bf4582c5418ae6a5422669dbb3ad10caf9b94dc734b670b9709","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.note.conflict"
+msgstr "与已勾选的 {name}（{agent}）冲突，二者只能导入其一。"
+
+#. English: Notes
+#. chrys-meta={"fingerprint":"f179a711e7151c44d1f73b7b7e3dd7480632832eacfed112d72274f56b95abf9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.notes"
+msgstr "说明"
+
+#. English: Imported from {agent} ({path}).
+#. chrys-meta={"fingerprint":"dd864027cfcbd32b2bfaec965ca77192c79822e78471ed08f449712c5ba38c40","multiline":false,"placeholders":["agent","path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.origin"
+msgstr "从 {agent}（{path}）导入。"
+
+#. English: Original configuration field: {field}
+#. chrys-meta={"fingerprint":"ca20dd3618bf9256cd14bfd8b839d1161b7d7dfe7a4eafc5367475e8c7c458e8","multiline":false,"placeholders":["field"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.original_setting"
+msgstr "原配置项：{field}"
+
+#. English: Original configuration fields:
+#. chrys-meta={"fingerprint":"74ce7032067c6538b3b6ebaee86dc0f9f089930f8efb2cfc9072dac7f79e3dfb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.original_settings"
+msgstr "原配置项："
+
+#. English: This configuration isn't valid for {agent}, so {agent} cannot load
+#. it either. Fix it in the original configuration file, then reopen import.
+#. chrys-meta={"fingerprint":"2e928a26e5f5b55491fe2d2e43e0829167a190c5ae3947dd5bf6eed2c7cd341b","multiline":false,"placeholders":["agent"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.problem.invalid_configuration"
+msgstr "此配置在 {agent} 中无效，{agent} 也无法加载它。请先在原配置文件中修正，再重新打开导入窗口。"
+
+#. English: This server connects over {transport}. {app} supports only STDIO
+#. and Streamable HTTP.
+#. chrys-meta={"fingerprint":"14ca08a8a82f6718a7c58ae9e8081a63e9fcbed83429f8cff87f470dedeb764f","multiline":false,"placeholders":["app","transport"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.problem.unsupported_connection"
+msgstr "此服务器通过 {transport} 连接。{app} 仅支持 STDIO 和 Streamable HTTP。"
+
+#. English: This field cannot be imported as written. Add the server manually.
+#. chrys-meta={"fingerprint":"da977c0000f3dbaf6cd69a616d119f2744ade402ae569f6d0b7d9d6b07f43721","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.problem.value_not_representable"
+msgstr "此字段无法按原样导入，请手动添加服务器。"
+
+#. English: Couldn't load MCP configurations from {agent}. Reopen import to try
+#. again. If it still fails, see the User Guide (F8) to find {app}'s debug.log.
+#. chrys-meta={"fingerprint":"9b71f74fa2de02a2963dae60b9bfbe24016408d346b8e9d5a42f05effaaa5e2b","multiline":false,"placeholders":["agent","app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.read_failed"
+msgstr "未能加载 {agent} 的 MCP 配置。请重新打开导入后重试；若仍失败，请参阅用户指南（F8）查找 {app} 的 debug.log。"
+
+#. English: Configuration source: {path}
+#. chrys-meta={"fingerprint":"f555166eb8d57ebe77d4fa8083583c930fee9bfea2635a3ba9279397330d225c","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.source"
+msgstr "配置来源：{path}"
+
+#. English: Connection in use
+#. chrys-meta={"fingerprint":"9e98ddce58005344e75334d3cfa876060d72cc6a7ec0d587d81c27d19c08f5c8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.status.connection_in_use"
+msgstr "连接已存在"
+
+#. English: Duplicate
+#. chrys-meta={"fingerprint":"cb20bce6d29efaaa2ab347c0250dc561f7487b4e88c8ab5c09293566fd2c9bd5","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.status.duplicate"
+msgstr "重复"
+
+#. English: Name in use
+#. chrys-meta={"fingerprint":"63429bd4ccd2a73ced96b525f56a0ed9d0f1a65c34738f41c0c3eb0a28e558bd","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.status.name_in_use"
+msgstr "名称已存在"
+
+#. English: Can't import
+#. chrys-meta={"fingerprint":"b3b32c68275a407a9a7ca9016588d0f8c621a3197944d6e9581a8db78a5ab510","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.status.unavailable"
+msgstr "无法导入"
+
+#. English: {agent} ({ticked})
+#. chrys-meta={"fingerprint":"828a0527f06cb6e2901b0aa7722fc73a320ace614471e31bc6d1e64adc942b3b","multiline":false,"placeholders":["agent","ticked"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.ticked_count"
+msgstr "{agent} ({ticked})"
+
+#. English: Import MCP Servers from Other Apps
+#. chrys-meta={"fingerprint":"78e2169b370f059ef2e0e52c8163c0bb5361c06bce3ca3fd9e281e36f9281189","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_dialog.py
+msgid "tui.mcp.import.title"
+msgstr "从其他应用导入 MCP 服务器"
+
+#. English: Not imported. After import, test the connection and adjust settings
+#. if needed.
+#. chrys-meta={"fingerprint":"eab73e8393709fe2739576320e03f39e7efa0d72758d289d16786c1196f40497","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.not_imported"
+msgstr "未导入上述配置项。导入后请测试连接，并按需调整设置。"
+
+#. English: {app} doesn't support environment variables in MCP server URLs. The
+#. original URL is shown for reference. Enter an actual HTTP or HTTPS URL
+#. before saving or testing.
+#. chrys-meta={"fingerprint":"7b74e622ddfe8b1ada1de48854233ff4ad32380853618b94d65d58940bde18fe","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.url_variable_not_supported"
+msgstr "{app} 的 MCP 服务器 URL 不支持环境变量。已保留原地址供参考，请在保存或测试前填入实际的 HTTP 或 HTTPS 地址。"
+
+#. English: Original command syntax was kept as written and will not be run
+#. automatically by {app}. Replace it with {{{{!command}}}}, an environment
+#. variable, or a fixed value before testing and enabling.
+#. chrys-meta={"fingerprint":"8d5f41ac6ba7d6464593f8e8216084cef1c8298302cc7a53fb12683e410029c3","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.value_from_command"
+msgstr "上述配置项保留了命令取值写法，{app} 不会按原语法执行。可改为 {{{{!command}}}}、环境变量或固定值，再测试并启用。"
+
+#. English: Original file reference syntax was kept as written because {app}
+#. does not read values from files. Replace it with a fixed value, or
+#. {{{{ENV_VAR}}}} where supported, before testing and enabling.
+#. chrys-meta={"fingerprint":"3697f2c2714729059d77dfda36546a86f6f44ed62fac683ab33ecf10a647463a","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.value_from_file"
+msgstr "上述配置项保留了从文件取值的写法，但 {app} 不支持自动读取文件。请先改为固定值（或在支持环境变量的字段中改为 {{{{ENV_VAR}}}}），再测试并启用。"
+
+#. English: {field} uses default value syntax that {app} doesn't support.
+#. Replace it with {template} or a fixed value before testing.
+#. chrys-meta={"fingerprint":"5c40bb7a506d2eb344e47442d8d13757e6a93d170cfa47d9a6b34c9ba6cf4ba8","multiline":false,"placeholders":["app","field","template"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.variable_default_not_supported"
+msgstr "{field} 使用了 {app} 不支持的默认值语法。请在测试前改为 {template} 或固定值。"
+
+#. English: {field} uses default value syntax that {app} doesn't support.
+#. Update the references to use supported {{{{ENV_VAR}}}} syntax or fixed
+#. values before testing.
+#. chrys-meta={"fingerprint":"392b571fdbe83dfa3b93ea36c5925a56187f151ec754cebf69c0861a8af3bbe2","multiline":false,"placeholders":["app","field"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.variable_defaults_not_supported"
+msgstr "{field} 使用了 {app} 不支持的默认值语法。请在测试前将其中的引用改为受支持的 {{{{ENV_VAR}}}} 写法或固定值。"
+
+#. English: Original environment variable syntax was kept as written because
+#. {app} cannot expand it here. Replace it with a fixed value, or a supported
+#. {{{{ENV_VAR}}}} name where allowed, before testing and enabling.
+#. chrys-meta={"fingerprint":"459859fda85754c3d50488fdc80c72c4c2baec70e261e744ad749cb36ef84e61","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/tui/screens/agents/import_mcp_view.py
+msgid "tui.mcp.import.warning.variable_not_supported"
+msgstr "上述配置项保留了原有的环境变量写法，但 {app} 无法按此展开。请先改为固定值（或在支持环境变量的字段中改为合法的 {{{{ENV_VAR}}}} 名称），再测试并启用。"
+
+#. English: Imported 1 MCP server (disabled and unsaved)
+#. English-plural: Imported {count} MCP servers (disabled and unsaved)
+#. chrys-meta={"fingerprint":"479bc574eff772a1d6c48e262c1d12752693d8d9d48a6744309ba8e0e284b56e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.imported"
+msgid_plural "tui.mcp.imported#plural"
+msgstr[0] "已导入 {count} 个 MCP 服务器（默认未启用，尚未保存）"
+
 #. English: Initially Visible Tools (optional)
 #. chrys-meta={"fingerprint":"b4958b8457a69e3877c2c9c0d6884f4a83021434b487845bb8f062729d7486cc","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
@@ -9483,11 +9925,11 @@ msgstr "值"
 msgid "tui.mcp.placeholder.variable_name"
 msgstr "变量名"
 
-#. English: Blank uses the workspace directory
-#. chrys-meta={"fingerprint":"029cc79f4d949160901b9fdab18152bdd91836373ced6085dd1c69774ccd0f68","multiline":false,"placeholders":[]}
+#. English: Blank uses the working directory
+#. chrys-meta={"fingerprint":"ade0dad75adf1dacd8a1dfb5dc3527e68d697eeab1d0444cfcac9b29e2f733c1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/mcp.py
 msgid "tui.mcp.placeholder.working_directory"
-msgstr "留空则使用工作区目录"
+msgstr "留空则使用工作目录"
 
 #. English: When enabled, only loader controls and the optional initially
 #. visible tools are sent first. The model can load other tools from the
@@ -9635,6 +10077,12 @@ msgstr "URL"
 #: src/chrys/app/tui/screens/agents/panels/mcp.py
 msgid "tui.mcp.wait_before_adding"
 msgstr "请等待 MCP 连接测试完成后再添加服务器。"
+
+#. English: Wait for MCP connection tests to finish before importing servers.
+#. chrys-meta={"fingerprint":"1f2ab552492e55a17dad986f6341b6a908905635faa9e55b023a503ce39f2570","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/mcp.py
+msgid "tui.mcp.wait_before_importing"
+msgstr "请等待 MCP 连接测试完成后再导入服务器。"
 
 #. English: Wait for MCP connection tests to finish before removing servers.
 #. chrys-meta={"fingerprint":"398f822f93521b5315473f0f278e29ee781d7c17d2e4a03239493c67b4515b0c","multiline":false,"placeholders":[]}
@@ -9809,6 +10257,12 @@ msgstr "连接选项"
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.correction_separator"
 msgstr "，"
+
+#. English: Model profile file was not found on disk; removed the stale entry.
+#. chrys-meta={"fingerprint":"6692114c908624477d4ca4563962c99cfde38abc6f752feaf1544de907f8059c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.delete.file_missing"
+msgstr "模型配置文件在磁盘上已不存在，已从列表中移除过时条目。"
 
 #. English: Extra Options
 #. chrys-meta={"fingerprint":"b731f916669e207f09e253cf50283ccb867c089c766b049a2d5d59f0ee8ac345","multiline":false,"placeholders":[]}
@@ -12329,11 +12783,11 @@ msgid "tui.settings.hint.workdir.hooks_enabled"
 msgstr "加载各会话主工作目录中 .chrys/hooks 定义的钩子，与全局钩子一起生效。"
 
 #. English: Allow agents to load skills from .agents/skills in the working
-#. directory and workspace folders.
-#. chrys-meta={"fingerprint":"89af5442438eac612ccf3d6f966c898a027d7ac44d1145094214c7e04d6ec6c1","multiline":false,"placeholders":[]}
+#. directory and the workspace's reference folders.
+#. chrys-meta={"fingerprint":"7840922c819f3f4795156ad7087141cc798a2c8791de17e03e843da45c0feef4","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.workdir.skills_enabled"
-msgstr "允许智能体加载工作目录和工作区文件夹中 .agents/skills 的 Skills。"
+msgstr "允许智能体加载工作目录和工作区参考文件夹中 .agents/skills 的 Skills。"
 
 #. English: Tell the agent about files changed outside the conversation at turn
 #. boundaries.
@@ -12611,11 +13065,11 @@ msgstr "网络搜索"
 msgid "tui.settings.section.workdir_trust"
 msgstr "工作目录信任"
 
-#. English: Workspace notice
-#. chrys-meta={"fingerprint":"aa4488f123ca462486e1f2934b0b087a6c09d32ca9c1eea746d3416e720ec426","multiline":false,"placeholders":[]}
+#. English: File changes
+#. chrys-meta={"fingerprint":"1911e400ac0ed9536aa4a68cbc48f345dc4258dd6a9a46e76fb4e8c309225427","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.workspace_notice"
-msgstr "工作区通知"
+msgstr "文件变更"
 
 #. English: Use active model
 #. chrys-meta={"fingerprint":"a6a8baac82e3808fb1c8b1dfd244f9cdb5475706c6e52aa4fb182c015c452e19","multiline":false,"placeholders":[]}
@@ -13156,6 +13610,12 @@ msgstr "你的对话将显示在这里"
 #: src/chrys/app/tui/widgets/sidebar/toc.py
 msgid "tui.sidebar.toc.title"
 msgstr "消息"
+
+#. English: {name} (deleted)
+#. chrys-meta={"fingerprint":"b52010b3c75142e2db61381cdf9ba6903147d2c8d0e7144f69e5142044c4b9eb","multiline":false,"placeholders":["name"]}
+#: src/chrys/app/tui/workspace_text.py
+msgid "tui.sidebar.workspace_deleted"
+msgstr "{name}（已删除）"
 
 #. English: Reload settings, profiles, memory, skills, hooks, MCP servers,
 #. themes and prompt shortcuts
@@ -16555,6 +17015,12 @@ msgstr "各轮时间分布 · 第 {turn} 轮"
 msgid "tui.transcript.fold.compressed"
 msgstr "已压缩"
 
+#. English: Summary {n}
+#. chrys-meta={"fingerprint":"05cb896807ac95e93727297aba2f394d5c8c5473128178d14d770efb366781c4","multiline":false,"placeholders":["n"]}
+#: src/chrys/app/tui/widgets/chat/context_fold.py
+msgid "tui.transcript.fold.summary"
+msgstr "摘要 {n}"
+
 #. English: {year}-{month}
 #. chrys-meta={"fingerprint":"2296c3cf7d1759fdfc1a1162728fa5726561475730789f128d94e35e0379119d","multiline":false,"placeholders":["month","year"]}
 #: src/chrys/app/tui/screens/dialogs/usage.py
@@ -17601,6 +18067,12 @@ msgstr "请先选择工作流。"
 msgid "tui.workflow.preview_timeout"
 msgstr "工作流预览超时。"
 
+#. English: Reference folders:
+#. chrys-meta={"fingerprint":"0d113963278ab5de479f8692ec93cf27d291ee810db9aa053cbd737b6e09db68","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.reference_folders"
+msgstr "参考文件夹："
+
 #. English: The latest run is unavailable. Showing the newest readable run:
 #. {run_id}.
 #. chrys-meta={"fingerprint":"da2a10131684dd1413e30fd877b7c7da374dc3dee6714f0fc8fe1e520b9e5c5d","multiline":false,"placeholders":["run_id"]}
@@ -17851,19 +18323,19 @@ msgstr "请等待当前执行结束后再启动工作流。"
 msgid "tui.workflow.working_directory"
 msgstr "工作目录"
 
-#. English: This workflow session is bound to its workspace. Once a run has
-#. started, the workspace cannot be changed. Use /new to create a session in
-#. another directory.
-#. chrys-meta={"fingerprint":"4ad383c9b19698e6909f203cc110821b544ee1f2bbd40ae2577b8a9c1e05848b","multiline":false,"placeholders":[]}
+#. English: This workflow session is bound to its working directory and
+#. workspace. Once a run has started, they cannot be changed. Use /new to
+#. create a session in another directory.
+#. chrys-meta={"fingerprint":"4ed0f2e1046e37d6c43546f6b6fc1c1967642f7c8b1ffcf7b067775f115b07cc","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_locked"
-msgstr "此工作流会话已绑定工作区，运行后无法更改。若要在其他目录运行，请使用 /new 创建新会话。"
+msgstr "此工作流会话已绑定工作目录和工作区，运行后无法更改。若要在其他目录运行，请使用 /new 创建新会话。"
 
-#. English: Workspace fixed
-#. chrys-meta={"fingerprint":"824d481917abc7f6a3ca093036bfaa2a671fd07e28e259bbec8525e608f70c9b","multiline":false,"placeholders":[]}
+#. English: Working directory and workspace fixed
+#. chrys-meta={"fingerprint":"88e2844e331ec5ed7b5519684f61184b0204e052ac90a038d4409e7e2f756af1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_locked_title"
-msgstr "工作区已固定"
+msgstr "工作目录和工作区已固定"
 
 #. English: This workflow is located in the current working directory. Create a
 #. new session to select a workflow in another directory.
@@ -17871,6 +18343,12 @@ msgstr "工作区已固定"
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.workspace_source_locked"
 msgstr "此工作流位于当前工作目录中。若要选择其他目录中的工作流，请创建新会话。"
+
+#. English: Working directory fixed
+#. chrys-meta={"fingerprint":"43f22171bdd7b433a4f991d5aaa743e2581b2d889c543ccdcbac90ebb164e2ea","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.workspace_source_locked_title"
+msgstr "工作目录已固定"
 
 #. English: Change Directory
 #. chrys-meta={"fingerprint":"cc941c2fb565381957361f1a039e0003802bdc59695d0089ceba4e88b1a8c017","multiline":false,"placeholders":[]}
@@ -18413,6 +18891,12 @@ msgstr "已创建工作区“{name}”，并把这个会话移了进去。"
 msgid "workspaces.commands.created_only"
 msgstr "已创建工作区“{name}”。"
 
+#. English: {name} (deleted) ({path}) — current workspace
+#. chrys-meta={"fingerprint":"4c806646edf433054ce6289ae850d3c0c455067518cada79aabe03494c1df4e9","multiline":false,"placeholders":["name","path"]}
+#: src/chrys/app/workspace_commands.py
+msgid "workspaces.commands.current_deleted_list_entry"
+msgstr "{name}（已删除）（{path}）— 当前工作区"
+
 #. English: {name} ({path}) — current workspace
 #. chrys-meta={"fingerprint":"2a1652b67c96b3ea7d5d08ef5a269acdb448664f6f82b62e52ce10c6b13e79ec","multiline":false,"placeholders":["name","path"]}
 #: src/chrys/app/workspace_commands.py
@@ -18665,6 +19149,14 @@ msgstr "已取消工作区归属。本次运行当前没有活动会话。重新
 msgid "workspaces.membership_cleared_open_failed"
 msgstr "已取消工作区归属。本次运行位于 {running}。重新打开时会使用会话保存的目录，工作区为“未指定”。打开失败：{detail}"
 
+#. English: Workspace membership was cleared. This run is still in workspace
+#. {running_name} at {running}. The session reopens as Unspecified in its saved
+#. directory. Opening failed: {detail}
+#. chrys-meta={"fingerprint":"53f789e69bc5be82921866cdfe82560792b892760cb138cac65d0054885392cc","multiline":false,"placeholders":["detail","running","running_name"]}
+#: src/chrys/orchestration/engine/workspaces.py
+msgid "workspaces.membership_cleared_open_failed_named"
+msgstr "工作区归属已清除。本次运行仍在工作区 {running_name}，目录为 {running}。重新打开时，会话将在保存的目录中以“未指定”打开。打开失败：{detail}"
+
 #. English: Membership was saved for {target}. There is no active session in
 #. this run. Reopening uses {target}. Opening failed: {detail}
 #. chrys-meta={"fingerprint":"5f19d5c5f2b7e979a4d8bae942c035c977b6cb49bed35951b5cb4024cdc691a4","multiline":false,"placeholders":["detail","target"]}
@@ -18678,6 +19170,14 @@ msgstr "归属已保存到 {target}。本次运行当前没有活动会话。重
 #: src/chrys/orchestration/engine/workspaces.py
 msgid "workspaces.membership_saved_open_failed"
 msgstr "归属已保存到 {target}。本次运行位于 {running}。重新打开将进入 {target}。打开失败：{detail}"
+
+#. English: Membership was saved for {target}. This run is still in workspace
+#. {running_name} at {running}. Reopening uses {target}. Opening failed:
+#. {detail}
+#. chrys-meta={"fingerprint":"51241b64ce015f0ed3302613a0f7629adde47fb392d812d66c246b701d679e05","multiline":false,"placeholders":["detail","running","running_name","target"]}
+#: src/chrys/orchestration/engine/workspaces.py
+msgid "workspaces.membership_saved_open_failed_named"
+msgstr "归属已保存到 {target}。本次运行仍在工作区 {running_name}，目录为 {running}。重新打开将进入 {target}。打开失败：{detail}"
 
 #. English: A workspace name can't contain control characters.
 #. chrys-meta={"fingerprint":"f9f5e530d09c194f87ffb9f30a33812c9b9fe35d37a522fbfdc33eb87e7fea03","multiline":false,"placeholders":[]}
@@ -19050,6 +19550,15 @@ msgstr "工作区列表无法保存：{reason}"
 
 #~ msgid "tui.approval.review.cancelled"
 #~ msgstr "自动审查已取消。"
+
+#~ msgid "tui.approval.risk.destructive_action"
+#~ msgstr "删除或破坏性修改"
+
+#~ msgid "tui.approval.risk.external_action"
+#~ msgstr "对外发布或传输"
+
+#~ msgid "tui.approval.risk.scope_escalation"
+#~ msgstr "超出用户要求的操作"
 
 #~ msgid "tui.approval_mode.description.auto_formal"
 #~ msgstr "逐项检查风险，按固定规则审批；判断不明确时由模型复核。"

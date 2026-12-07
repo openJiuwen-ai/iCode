@@ -75,7 +75,6 @@ async def _record_requests(bus: EventBus) -> list[ApprovalRequest]:
         "ls -la",
         "cat README.md",
         "grep TODO src/chrys/service",
-        "git log --oneline",
         "echo hello",
     ],
 )
@@ -240,6 +239,8 @@ async def test_permissive_policy_still_requires_approval_for_normalized_sensitiv
         "pip list --log out.log",
         "uniq -- input.txt output.txt",
         "git status --short",
+        "git log --oneline",
+        "git cat-file -p HEAD",
         "tree -o out .",
         "date -s 2020-01-01",
         "hostname evil",

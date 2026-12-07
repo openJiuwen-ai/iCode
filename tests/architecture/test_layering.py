@@ -1781,6 +1781,10 @@ def test_background_tasks_have_declared_owners() -> None:
             "loader injection notification set",
         ),
         ("engine", "AgentEngine", "_release"): (1, "engine release task"),
+        ("engine", "AgentEngine", "shutdown"): (
+            1,
+            "a shutdown cancelled before the release returns the sandbox claim, drained with finish_close",
+        ),
         ("execution", "ExecutionLease", "_notify_execution"): (
             1,
             "lease snapshot chain; each publication awaits its predecessor, drained at run completion and owner shutdown",
@@ -1842,7 +1846,7 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "the fork and its project mapping, drained with finish_close so a cancelled caller still leaves the fork mapped",
         ),
-        ("side_questions", "SideQuestions", "request"): (
+        ("side_questions", "SideQuestions", "_start"): (
             1,
             "tracked request; user cancellation, rollback or session end cancels it with a bounded cleanup grace period",
         ),

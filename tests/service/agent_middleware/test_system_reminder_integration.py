@@ -598,12 +598,27 @@ async def test_empty_input_resume_delivers_reminders_without_synthetic_user(
 # ===========================================================================
 
 
+@pytest.mark.parametrize(
+    ("skill_name", "prompt", "reserved", "invoked"),
+    [
+        ("review", "/review focus on auth", (), True),
+        ("3d-review", "\uff0f3d-review\u3000focus on geometry", (), True),
+        ("review", "/review\nfocus on auth", ("help",), True),
+        # A frontend's own command shadows the skill, whatever follows the name.
+        ("help", "/help\nfocus on auth", ("help",), False),
+        ("help", "/help focus\non auth", ("help",), False),
+    ],
+)
 async def test_llm_receives_skill_reference_reminder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agent_engine,
+    skill_name: str,
+    prompt: str,
+    reserved: tuple[str, ...],
+    invoked: bool,
 ):
-    """A leading /skill token should queue a skill-reference system reminder."""
+    """A leading /skill token should queue a skill-reference system reminder unless a command takes the name."""
     fake_platform = type("P", (), {"config_dir": tmp_path / "chrys-config"})()
     monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: fake_platform)
     monkeypatch.setattr("chrys.service.skills.adapter.user_agents_dir", lambda: tmp_path / "agents-root")
@@ -618,7 +633,7 @@ async def test_llm_receives_skill_reference_reminder(
         skills=SkillsConfig(
             inline=[
                 SkillConfig(
-                    name="review",
+                    name=skill_name,
                     description="Review code and identify issues",
                     instructions="Review carefully.",
                 )
@@ -635,9 +650,10 @@ async def test_llm_receives_skill_reference_reminder(
     await _subscribe_all(bus, events, SessionReady, InvocationMessage, UsageUpdate)
 
     engine = agent_engine(bus, settings=Settings())
+    engine.reserve_slash_names(reserved)
     await engine.start(profile)
 
-    await bus.publish(UserMessage(text="/review focus on auth"))
+    await bus.publish(UserMessage(text=prompt))
     await wait_for(
         lambda: bool(captured_client) and captured_client[-1].call_count >= 1,
         timeout=ENGINE_TURN_TIMEOUT,
@@ -651,14 +667,15 @@ async def test_llm_receives_skill_reference_reminder(
     reminders = [text for text in user_contents if text.startswith("<system-reminder>")]
 
     assert any("<available_skills>" in text for text in reminders)
-    assert any("<name>review</name>" in text for text in reminders)
-    assert any("[Skill Reference] User explicitly invoked a skill: review" in text for text in reminders)
-    assert any('skill_name="review"' in text for text in reminders)
-    assert user_contents[0] == "/review focus on auth"
+    assert any(f"<name>{skill_name}</name>" in text for text in reminders)
+    invocation = f"[Skill Reference] User explicitly invoked a skill: {skill_name}"
+    assert any(invocation in text for text in reminders) is invoked
+    assert any(f'skill_name="{skill_name}"' in text for text in reminders) is invoked
+    assert user_contents[0] == prompt
 
     user_msgs = _user_messages(engine)
     assert len(user_msgs) == 1
-    assert (user_msgs[0].text or "") == "/review focus on auth"
+    assert (user_msgs[0].text or "") == prompt
     assert "<system-reminder>" not in (user_msgs[0].text or "")
 
 

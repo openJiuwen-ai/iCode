@@ -32,6 +32,7 @@ import sys
 import time
 import tracemalloc
 import weakref
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -286,6 +287,10 @@ class _CalibrationEngine:
 
     def execution_busy(self) -> bool:
         return False
+
+    def reserve_slash_names(self, _names: Iterable[str]) -> None:
+        """The calibration backend has no skill dispatch to reserve commands against."""
+        return
 
     async def shutdown(self) -> None:
         return

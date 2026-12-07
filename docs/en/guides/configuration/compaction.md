@@ -27,7 +27,7 @@ These three steps serve different purposes: trimming older tool calls and result
 In the TUI, you can observe the following changes:
 
 - "Compacting conversation..." appears during compaction.
-- After compaction, compacted turns appear in gray in the sidebar's **Chat** tab. At the corresponding position in the conversation, click the one-line "Compressed" marker or use `/fold` to view the compaction summary. Clicking to open it keeps your reading position when the marker and the start of the summary are already in view; otherwise, the view scrolls to show them.
+- After compaction, compacted turns appear in gray in the sidebar's **Chat** tab. At the corresponding position in the conversation, click the one-line "Compressed" marker or use `/fold` to view the compaction summary. During a live session, consecutive compactions with nothing shown between them share one marker; expanding this combined marker shows each section labeled by turn range, message count, or summary number. When you reopen the session, each compaction appears on its own marker after its original turns. Clicking to open it keeps your reading position when the marker and the start of the summary are already in view; otherwise, the view scrolls to show them.
 - If Last Words were generated, you can expand the completed compaction card to view them.
 
 Compacted historical turns remain in the session, including those the archive index lists. The agent can list them page by page, find them by turn number, and look up specific information from them when needed, without adding the entire conversation back to the current context.
@@ -38,7 +38,7 @@ Compaction reduces context usage, but summaries cannot guarantee that every orig
 
 1. Enter `/agents compaction` in the input field to open the current agent's "Compaction" tab. To edit another agent, select it from the list on the left.
 2. Adjust "Last Words Max Output Tokens" as needed, entering an integer within the range allowed by the interface. The actual generation limit will not exceed the current model profile's maximum output tokens.
-3. To emphasize certain types of information in Last Words, fill in "Last Words Supplement (Optional emphasis)".
+3. To emphasize certain types of information in Last Words, fill in "Last Words Supplement (Optional emphasis)". For the agents included with iCode this field is read-only, because it is part of their built-in compaction prompt: clone the agent and edit the supplement on the copy. The token value above it stays editable for every agent.
 4. Click "Save". The new settings take effect the next time this agent needs compaction.
 
 "Last Words Supplement (Optional emphasis)" specifies the information that Last Words should prioritize. For example, if you often use this agent to troubleshoot issues, you could enter:

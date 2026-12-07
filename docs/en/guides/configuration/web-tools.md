@@ -312,16 +312,16 @@ Set these limits in the user `settings.yaml` (`tools.web_search.timeout_seconds`
 - Responses are limited to 2 MiB, both as sent and after decompression. Web fetch and the Bing and DuckDuckGo adapters accept only gzip or uncompressed responses.
 - A fetched page returns at most 16,000 tokens by default (`tools.web_fetch.max_tokens`, up to 64,000). The agent can ask for less, but not more. Search output is limited to about 8,000 tokens.
 - Fetched pages are reused for 15 minutes (up to 64 pages and 16 MiB), and URLs that differ only in the `#fragment` share one copy.
-- Web search and web fetch share 3 simultaneous connections per agent, and an agent can make at most 20 searches in one turn.
+- Web search and web fetch share 3 simultaneous connections per agent, and an agent can make at most 20 searches in one continuous run (a pass), shared by the model requests and tool calls in it. A new pass, such as one after a steering message, resets the allowance; an ordinary request retry does not.
 - iCode does not run JavaScript, does not read `robots.txt`, and does not summarize pages. Use `denied_origins` to keep `web_fetch` away from specific origins. Each entry matches exactly one origin: it does not cover subdomains or the `www.` variant, so list each one you mean.
 
 Search results and page text come from outside sources. iCode marks them as untrusted data for the agent; check the source links before relying on important claims.
 
-## Provider-run search
+## Provider-run web tools
 
-Some model services can run web search themselves. When a model profile declares such a tool in its `chat_options`, for example `{"tools": [{"type": "web_search"}]}`, the provider's tool takes over that name. If the agent also includes the matching iCode tool, the local tool is turned off for that run and iCode shows a notice once. This works per name: a provider-run `web_search` leaves a local `web_fetch` in place.
+Some model services can run web tools themselves. When a model profile declares such a tool in its `chat_options`, for example `{"tools": [{"type": "web_search"}]}` or `{"tools": [{"type": "web_fetch"}]}`, the provider's tool takes over that name. If the agent also includes the matching iCode tool, the local tool is turned off for that run and iCode shows a notice once. Each name is separate: a provider-run `web_search` leaves a local `web_fetch` in place, and the reverse.
 
-Provider-run search happens on the model provider's side, so iCode's approval rules and network settings do not apply to it. To use iCode's own tools instead, remove the declaration from the model's `chat_options`.
+Provider-run web tools run on the model provider's side, so iCode's approval rules and network settings do not apply to them. To use iCode's own tools instead, remove the declaration from the model's `chat_options`.
 
 ### DeepSeek
 

@@ -192,6 +192,75 @@ def test_scan_stops_when_cancelled(tmp_path: Path) -> None:
         scan_event_types(path, _WANTED, lambda _event: None, cancel_event=cancel)
 
 
+def test_scan_stops_when_cancelled_before_an_empty_log(tmp_path: Path) -> None:
+    """A pre-cancelled scan reports the cancel even when there is no line to reach."""
+
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(b"")
+    cancel = threading.Event()
+    cancel.set()
+
+    with pytest.raises(TrajectoryScanCancelled):
+        scan_event_types(path, _WANTED, lambda _event: None, cancel_event=cancel)
+
+
+def test_scan_stops_when_the_last_consumer_cancels(tmp_path: Path) -> None:
+    """Cancelling from inside the final event still ends the scan as cancelled."""
+
+    log = EventLog()
+    _exchange(log)
+    path = tmp_path / "events.jsonl"
+    log.write(path)
+    cancel = threading.Event()
+
+    def consume(_event: TrajectoryEvent) -> None:
+        cancel.set()
+
+    with pytest.raises(TrajectoryScanCancelled):
+        scan_event_types(path, _WANTED, consume, cancel_event=cancel)
+
+
+def test_scan_stops_inside_an_over_budget_line_when_cancelled(tmp_path: Path) -> None:
+    """Discarding an over-budget line stops reading once the scan is cancelled."""
+
+    cancel = threading.Event()
+    reads: list[bytes] = []
+
+    class _CountingHandle:
+        def __init__(self, handle: Any) -> None:
+            self._handle = handle
+
+        def readline(self, size: int = -1) -> bytes:
+            chunk = self._handle.readline(size)
+            reads.append(chunk)
+            if len(reads) == 2:
+                cancel.set()
+            return chunk
+
+        def __enter__(self) -> _CountingHandle:
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            self._handle.close()
+
+    class _CountingPath(type(tmp_path)):
+        """The real log file, read through a handle that cancels on its second read."""
+
+        def open(self, *args: Any, **kwargs: Any) -> _CountingHandle:
+            return _CountingHandle(super().open(*args, **kwargs))
+
+    file = tmp_path / "events.jsonl"
+    file.write_bytes(b"x" * (LINE_BUDGET_BYTES * 64))
+    path = _CountingPath(file)
+
+    with pytest.raises(TrajectoryScanCancelled):
+        scan_event_types(path, _WANTED, lambda _event: None, cancel_event=cancel)
+
+    # One read for the line, one inside the discard loop: the rest of the
+    # over-budget line is never read.
+    assert len(reads) == 2
+
+
 # ---------------------------------------------------------------------- scan_usage
 
 
@@ -232,6 +301,17 @@ def test_scan_usage_lets_a_cancel_through(tmp_path: Path) -> None:
     log = EventLog()
     _exchange(log)
     _write_session(tmp_path, "one", log)
+    cancel = threading.Event()
+    cancel.set()
+
+    with pytest.raises(TrajectoryScanCancelled):
+        _scan(tmp_path, cancel_event=cancel)
+
+
+def test_scan_usage_lets_a_cancel_through_an_empty_log(tmp_path: Path) -> None:
+    """A cancelled report does not come back as a normal zero-call report."""
+
+    _write_session(tmp_path, "empty", EventLog())
     cancel = threading.Event()
     cancel.set()
 

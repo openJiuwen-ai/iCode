@@ -11,16 +11,18 @@ shape a finished turn has always had.
 from __future__ import annotations
 
 import re
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import create_autospec
+from unittest.mock import Mock, create_autospec
 
 import pytest
 from textual.geometry import Region
 from textual.widgets import Static
 
 from chrys.app.tui.i18n import LocaleController
+from chrys.app.tui.util.shimmer import FRAME_SECONDS
 from chrys.app.tui.widgets.ask_user_controls import AskUserOptions
+from chrys.app.tui.widgets.chat import messages as messages_module
 from chrys.app.tui.widgets.chat import tool_call, tool_renderers
 from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     AgentTranscriptJournal,
@@ -278,6 +280,125 @@ async def test_streaming_thinking_shows_a_growing_token_count_in_the_row() -> No
             pilot=pilot,
             description="the token count follows the thinking as it streams on",
         )
+
+
+async def test_streaming_thinking_uses_same_progress_cadence_folded_and_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with ChatPanelApp(thinking_expanded=_on).run_test() as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        await panel.add_user_message("prompt")
+        await _think(panel, "r1", "word " * 60, finish=False)
+        await _status_shows(pilot, panel, "Thinking")
+        row = _row(panel)
+        thinking = panel.query_one(ThinkingMessage)
+        assert row.auto_refresh == FRAME_SECONDS
+
+        # Incremental deltas (append_text and prefix stream_update) do not trigger LiveProcessRow rebuilds.
+        update_status = Mock(wraps=row.update_status)
+        monkeypatch.setattr(row, "update_status", update_status)
+        for _ in range(20):
+            await panel.add_thinking_delta("r1", "reasoning", "more ")
+        thinking.stream_update(thinking._source_text + "prefix ")
+        await _settled(pilot)
+        assert update_status.call_count == 0
+
+        # Replacing text creates a new progress tracker and notifies the folded row once.
+        thinking.stream_update("fresh thought " * 20)
+        await _settled(pilot)
+        assert update_status.call_count == 1
+
+        # Opening the process row uses the same cadence on both thinking and provisional reply headers.
+        panel._process_controller.set_live_row_collapsed(row, False)
+        await wait_for(lambda: thinking._progress_timer is not None, pilot=pilot, description="thinking progress timer")
+        assert thinking._progress_timer is not None
+        assert thinking._progress_timer._interval == FRAME_SECONDS
+
+        # Finalizing thinking notifies the folded row once so it switches to the finished preview.
+        panel._process_controller.set_live_row_collapsed(row, True)
+        await _settled(pilot)
+        update_status.reset_mock()
+        panel.finish_thinking_segment("r1")
+        await _settled(pilot)
+        assert update_status.call_count == 1
+
+        await panel.add_answer_delta("a1", "Draft reply.")
+        reply = panel.query_one(AgentMessage)
+        await wait_for(lambda: reply._reply_progress_timer is not None, pilot=pilot, description="reply progress timer")
+        assert reply._reply_progress_timer is not None
+        assert reply._reply_progress_timer._interval == FRAME_SECONDS
+
+
+async def test_progress_headers_skip_repaints_when_rounded_text_is_unchanged_and_when_reply_header_scrolls_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(messages_module, "time", SimpleNamespace(monotonic=lambda: now))
+    async with ChatPanelApp(thinking_expanded=_on).run_test(size=(80, 12)) as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        await panel.add_user_message("prompt")
+        await _think(panel, "r1", "User" * 3200, finish=False)
+        row = _row(panel)
+        thinking = panel.query_one(ThinkingMessage)
+        panel._process_controller.set_live_row_collapsed(row, False)
+        await wait_for(lambda: thinking._progress_timer is not None, pilot=pilot, description="thinking shown")
+        thinking_header = thinking.query_one(_FoldRowHeader)
+        assert "3.2k" in thinking_header.render().plain
+
+        thinking_refresh = Mock(wraps=thinking_header.refresh)
+        monkeypatch.setattr(thinking_header, "refresh", thinking_refresh)
+        thinking.append_text("User")
+        thinking._refresh_header()
+        assert thinking_refresh.call_count == 0
+        thinking.append_text("User" * 60)
+        thinking._refresh_header()
+        thinking_refresh.assert_called_once_with(layout=False)
+        assert "3.3k" in thinking_header.render().plain
+
+        panel.finish_thinking_segment("r1")
+        await panel.add_answer_delta("a1", "User" * 3200)
+        reply = panel.query_one(AgentMessage)
+        await wait_for(lambda: reply._reply_progress_timer is not None, pilot=pilot, description="reply shown")
+        reply_header = reply.query_one(_FoldRowHeader)
+        assert "3.2k" in reply_header.render().plain
+
+        reply_refresh = Mock(wraps=reply_header.refresh)
+        monkeypatch.setattr(reply_header, "refresh", reply_refresh)
+        reply.append_text("User")
+        reply._refresh_header()
+        assert reply_refresh.call_count == 0
+        reply.append_text("User" * 60)
+        await wait_for(
+            lambda: "3.3k" in reply_header.render().plain,
+            pilot=pilot,
+            description="visible reply header refreshes on timer ticks",
+        )
+        reply_refresh.assert_called_once_with(layout=False)
+
+        # Expanding a long provisional reply and scrolling past its header skips tick refreshes.
+        reply.append_text("\n\n" + "\n\n".join(f"Paragraph {index}" for index in range(40)))
+        reply.collapsed = False
+        await wait_for(
+            lambda: bool(reply.query(VirtualizedMarkdown)) and reply.query_one(VirtualizedMarkdown).display,
+            pilot=pilot,
+            description="expanded reply body shown",
+        )
+        panel.scroll_end(animate=False)
+        await _settled(pilot)
+        refresh_header = Mock(wraps=reply._refresh_header)
+        monkeypatch.setattr(reply, "_refresh_header", refresh_header)
+        reply._tick_reply_progress()
+        assert refresh_header.call_count == 0
+
+        # Hiding or finalizing the provisional reply stops its 16 Hz progress timer.
+        reply.display = False
+        await wait_for(lambda: reply._reply_progress_timer is None, pilot=pilot, description="hidden reply stops timer")
+        reply.display = True
+        await wait_for(
+            lambda: reply._reply_progress_timer is not None, pilot=pilot, description="shown reply restarts timer"
+        )
+        reply.stream_update(reply.text, is_final=True)
+        assert reply._reply_progress_timer is None
 
 
 async def test_finished_thinking_shows_its_opening_sentence() -> None:

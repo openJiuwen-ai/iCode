@@ -24,7 +24,7 @@ from chrys.app.tui.support import gc_freeze
 from chrys.app.tui.support.gc_freeze import GcFreezeBlockReason
 from tests.support.paths import REPO_ROOT
 from tests.support.tui_helpers import make_suggestion_handler, make_suggestion_screen
-from tests.support.waiting import wait_until
+from tests.support.waiting import MAIN_SCREEN_BUILD_TIMEOUT, wait_for, wait_until
 
 
 def _calibration_module(monkeypatch: pytest.MonkeyPatch):
@@ -71,6 +71,23 @@ def test_the_calibration_file_cache_is_the_resident_at_snapshot(monkeypatch: pyt
 
     assert handler._file_snapshot() is index
     assert index.file_count == 3
+
+
+@pytest.mark.asyncio
+async def test_calibration_app_mounts_with_the_frontend_engine_contract(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catch backend-boundary drift in ordinary PR CI, without the slow GC probes."""
+    calibration = _calibration_module(monkeypatch)
+    app, _updater = calibration._build_app(tmp_path, enabled=False)
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await wait_for(
+            lambda: isinstance(app.screen, calibration._CalibrationMainScreen) and app.screen.is_mounted,
+            timeout=MAIN_SCREEN_BUILD_TIMEOUT,
+            pilot=pilot,
+            description="calibration main screen mounted",
+        )
 
 
 def test_absorb_points_must_not_exceed_soft_reclaim_threshold() -> None:

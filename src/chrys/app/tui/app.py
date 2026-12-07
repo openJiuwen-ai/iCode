@@ -509,7 +509,10 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         # and after-turn hooks even after the UI has rendered its terminal.
         if isinstance(self._engine, AgentEngine) and self._engine.is_turn_lifecycle_active:
             return GcFreezeBlockReason.BACKEND_TURN_LIFECYCLE
-        if self._main_screen is None or self.screen is not self._main_screen:
+        # A watchdog tick can land after Textual removes the last screen,
+        # before on_unmount closes the coordinator. The screen property raises there.
+        screens = self.screen_stack
+        if self._main_screen is None or not screens or screens[-1] is not self._main_screen:
             return GcFreezeBlockReason.TOP_SCREEN
         return self._main_screen.gc_freeze_block_reason()
 
@@ -1392,6 +1395,8 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             return SESSION_NOT_FOUND.bind(session_id=selector)
         if workspace_start:
             # --workspace never falls back to another folder or workspace: it exits.
+            if isinstance(outcome, Error) and outcome.display_message is not None:
+                raise RuntimeError(render_str(self.localizer, outcome.display_message))
             if outcome == "declined":
                 status = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_DECLINED.bind())
                 restart = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_RESTART.bind())

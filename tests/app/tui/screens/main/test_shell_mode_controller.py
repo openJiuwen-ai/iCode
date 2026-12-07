@@ -29,11 +29,16 @@ class _FakeShellModeView:
 
 
 class _FakeFocusView:
-    def __init__(self) -> None:
+    def __init__(self, *, side_composer: bool = True) -> None:
         self.calls: list[object] = []
+        self.side_composer = side_composer
 
     def focus_input(self) -> None:
         self.calls.append("focus_input")
+
+    def focus_side_question_composer(self) -> bool:
+        self.calls.append("focus_side_question_composer")
+        return self.side_composer
 
     def insert_paste_payload(self, text: str) -> bool:
         self.calls.append(("paste", text))
@@ -346,3 +351,49 @@ def test_terminal_exit_events_write_screen_shell_source() -> None:
     state.shell.active = True
     controller.exit_on_shell_closed()
     assert shell_mode_states == [False]
+
+
+def test_focus_guard_returns_btw_page_text_focus_to_the_card_composer() -> None:
+    from chrys.app.tui.widgets.btw import BtwPage
+
+    class _FakeCardText:
+        def __init__(self) -> None:
+            self.ancestors_with_self = [self, BtwPage()]
+
+        def has_class(self, _name: str) -> bool:
+            return False
+
+    controller, _state, _shell_view, focus_view, _shell_mode_states = _make_shell_mode_controller()
+
+    controller.on_descendant_focus(_FakeCardText())
+
+    assert focus_view.calls == ["focus_side_question_composer"]
+
+
+def test_focus_guard_falls_back_to_the_input_when_the_card_cannot_take_the_keyboard() -> None:
+    from chrys.app.tui.widgets.btw import BtwPage
+
+    class _FakeCardText:
+        def __init__(self) -> None:
+            self.ancestors_with_self = [self, BtwPage()]
+
+        def has_class(self, _name: str) -> bool:
+            return False
+
+    controller, _state, _shell_view, focus_view, _shell_mode_states = _make_shell_mode_controller(
+        focus_view=_FakeFocusView(side_composer=False)
+    )
+
+    controller.on_descendant_focus(_FakeCardText())
+
+    assert focus_view.calls == ["focus_side_question_composer", "focus_input"]
+
+
+def test_focus_guard_leaves_a_tab_stopped_btw_page_focused() -> None:
+    from chrys.app.tui.widgets.btw import BtwPage
+
+    controller, _state, _shell_view, focus_view, _shell_mode_states = _make_shell_mode_controller()
+
+    controller.on_descendant_focus(BtwPage())
+
+    assert focus_view.calls == []

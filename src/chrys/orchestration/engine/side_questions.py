@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from chrys.foundation.events.types import (
     InvocationSideQuestionEnded,
     InvocationSideQuestionFailed,
+    InvocationSideQuestionStarted,
     RollbackResult,
     SessionSaved,
     SideQuestionCancelled,
@@ -22,10 +23,12 @@ from chrys.foundation.events.types import (
     SideQuestionsReset,
 )
 from chrys.foundation.models.invocations import InvocationOrigin
-from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.models.side_questions import SideQuestionEntry, SideQuestionPosition
+from chrys.foundation.models.turns import completed_turn_count, has_unclosed_turn
 from chrys.foundation.models.workspace import session_workdirs
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.orchestration.engine.run.turn_hooks import usage_payload
 from chrys.orchestration.invoker.content_projection import ContentProjector
 from chrys.orchestration.invoker.origin import BoundEmitter
@@ -34,16 +37,23 @@ from chrys.service.hooks.manager import check_operation
 from chrys.service.hooks.operation import HookOperation
 from chrys.service.llm.side_question import (
     answer_side_question,
-    conversation_snapshot,
-    side_question_instructions,
+    conversation_snapshot_with_anchor,
+    side_question_call_preview,
 )
-from chrys.service.session.side_questions import SideQuestionSessionSeed, load_side_questions, order_side_questions
+from chrys.service.session.side_questions import (
+    SideQuestionSessionSeed,
+    entry_thread_id,
+    load_side_questions,
+    order_side_questions,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.trajectory.context import TrajectoryContext
+    from chrys.orchestration.engine.build.loaded import LoadedAgent
     from chrys.orchestration.engine.execution import ExecutionLease
     from chrys.orchestration.engine.state.active_session import ActiveSession
     from chrys.orchestration.engine.state.current_agent import CurrentAgent
@@ -57,6 +67,14 @@ logger = logging.getLogger(__name__)
 _CLEANUP_TIMEOUT_SECONDS = 0.25
 
 
+@dataclass(frozen=True, slots=True)
+class SideQuestionCapture:
+    """One immutable snapshot of the conversation reference and its run-start position."""
+
+    context: str
+    position: SideQuestionPosition
+
+
 @dataclass
 class _Question:
     emitter: BoundEmitter
@@ -64,8 +82,22 @@ class _Question:
     seed: SideQuestionSessionSeed
     operation: HookOperation
     writes_cancelled: threading.Event
+    position: SideQuestionPosition | None = None
+    """Captured at run-start time (same instant as the context snapshot) so queued follow-ups stay consistent."""
     task: asyncio.Task[None] | None = None
     cancelled: bool = False
+    question: str = ""
+    """The round's text, kept so a queued round can run unchanged at dequeue time."""
+    thread_id: str = ""
+    """The thread this round belongs to; equals the round's own id for a first question."""
+    follow_up: bool = False
+    """True when the user submitted this round as a follow-up on an existing thread."""
+    started: bool = False
+    """True once ``_run`` has entered its ``try``/``finally`` cleanup boundary."""
+    generation: int = 0
+    """Monotonic run generation assigned when this round starts."""
+    queued_behind_generation: int = 0
+    """Run generation of the active round this pending follow-up was queued behind."""
 
 
 class SideQuestions:
@@ -95,6 +127,10 @@ class SideQuestions:
         self._unsaved_answer_session_id: str | None = None
         self._memory_entries: tuple[SideQuestionEntry, ...] = ()
         self._active: _Question | None = None
+        self._pending: _Question | None = None
+        self._generation = 0
+        self._known_thread_session = ""
+        self._known_thread_roots: set[str] = set()
         self._run_tasks: set[asyncio.Task[None]] = set()
         self._commit_tasks: dict[asyncio.Task[None], threading.Event] = {}
         self._closed = False
@@ -106,6 +142,7 @@ class SideQuestions:
         return (
             bool(self._run_tasks)
             or self._writes_cancelled in self._commit_tasks.values()
+            or self._pending is not None
             or (
                 self._unsaved_answer_session_id is not None
                 and self._unsaved_answer_session_id == self._session.session_id
@@ -117,6 +154,34 @@ class SideQuestions:
         await self._bus.subscribe(SideQuestionCancelled, self.cancel)
         await self._bus.subscribe(SideQuestionHistoryRequested, self.read_history)
         await self._bus.subscribe(RollbackResult, self.reset)
+
+    def _capture_context(self, loaded: LoadedAgent) -> SideQuestionCapture:
+        """Freeze the reference transcript and turn position in one synchronous pass."""
+        messages = list(self._history.messages)
+        has_active_pass = loaded.bindings.backend.active_handle is not None
+        # The history provider commits a run at its end. The recorder already holds the current
+        # input and landed exchanges in chronological order, never the response still on the wire.
+        if has_active_pass:
+            messages.extend(loaded.loop_recorder.live_messages())
+        # ``has_started_wire_call`` stays true once the active pass has entered its first wire
+        # call (covering Responses store=True incremental calls and whole-run retry backoff).
+        is_mid_turn = has_unclosed_turn(messages) or (has_active_pass and loaded.loop_recorder.has_started_wire_call)
+        state = self._history.state
+        compressed_msgs = state.get("compressed_msgs")
+        completed = completed_turn_count(
+            state.get("turn_counter"),
+            (message.additional_properties for message in self._history.messages),
+            (block.turn_range for block in (compressed_msgs if isinstance(compressed_msgs, list) else ())),
+        )
+        context, last_item_id = conversation_snapshot_with_anchor(messages)
+        return SideQuestionCapture(
+            context=context,
+            position=SideQuestionPosition(
+                turn_number=completed + (1 if is_mid_turn else 0),
+                is_mid_turn=is_mid_turn,
+                last_item_id=last_item_id,
+            ),
+        )
 
     async def request(self, event: SideQuestionRequested) -> None:
         session_id = self._session.session_id
@@ -133,12 +198,27 @@ class SideQuestions:
             or not event.question.strip()
             or profile is None
             or self._current.loaded is None
-            or self._active is not None
+            or self._pending is not None
             or (self._store is not None and not self._session.guard.owns(session_id))
         ):
             return
-        origin = InvocationOrigin(
-            kind="side_question", session_id=session_id, invocation_id=event.request_id, parent=None
+        follow_up = bool(event.thread_id.strip())
+        if follow_up and not self._thread_known(event.thread_id.strip()):
+            return
+        thread_id = event.thread_id.strip() or event.request_id
+        origin = (
+            InvocationOrigin(
+                kind="side_question",
+                session_id=session_id,
+                invocation_id=event.request_id,
+                parent=InvocationOrigin(
+                    kind="side_question", session_id=session_id, invocation_id=thread_id, parent=None
+                ),
+            )
+            if follow_up
+            else InvocationOrigin(
+                kind="side_question", session_id=session_id, invocation_id=event.request_id, parent=None
+            )
         )
         agent = self._session.agent_profile
         workspace = self._session.workspace
@@ -160,27 +240,132 @@ class SideQuestions:
             seed,
             HookOperation(subject="input", session_id=session_id, origin=origin, input_text=event.question),
             self._writes_cancelled,
+            question=event.question,
+            thread_id=thread_id,
+            follow_up=follow_up,
         )
-        messages = list(self._history.messages)
-        loaded = self._current.require_loaded()
-        if loaded.bindings.backend.active_handle is not None:
-            # The history provider commits a run at its end. The recorder already holds the current
-            # input and landed exchanges, but never the response still arriving on the wire.
-            recorder = loaded.loop_recorder
-            messages.extend(recorder.snapshot().captured or ())
-            messages.extend(recorder.loop_messages or ())
-            messages.extend(recorder.landed_response or ())
-        context = conversation_snapshot(messages)
-        profile = copy.deepcopy(profile)
-        self._active = active
+        if self._active is not None:
+            if not follow_up:
+                # The main bar never queues: a new thread waits for the user to resubmit.
+                return
+            # A follow-up queues in the single pending slot. Zero snapshot work happens
+            # here (design D2): the dequeue captures context and position at its own run-start moment.
+            active.queued_behind_generation = self._active.generation
+            self._pending = active
+            event.accepted = True
+            event.queued = True
+            return
+        self._start(active, profile)
         event.accepted = True
+
+    def _start(self, active: _Question, profile: ModelProfile) -> None:
+        """Admit a round to run now; the snapshot and position capture share this run-start moment."""
+        capture = self._capture_context(self._current.require_loaded())
+        active.position = capture.position
+        profile = copy.deepcopy(profile)
+        self._remember_thread_roots((active.thread_id,))
+        self._generation += 1
+        active.generation = self._generation
+        self._active = active
         task = asyncio.create_task(
-            self._run(active, profile, event.question, context, self._session.session_dir, self._recorder.context()),
-            name=f"chrys.side-question.{event.request_id}",
+            self._run(
+                active,
+                profile,
+                active.question,
+                capture.context,
+                self._session.session_dir,
+                self._recorder.context(),
+            ),
+            name=f"chrys.side-question.{active.emitter.origin.invocation_id}",
         )
         active.task = task
         self._run_tasks.add(task)
         task.add_done_callback(self._run_tasks.discard)
+
+    def _remember_thread_roots(self, thread_ids: Iterable[str]) -> None:
+        """Record thread roots admitted or shown for this session; a session switch clears them."""
+        session_id = self._session.session_id
+        if not session_id or self._known_thread_session != session_id:
+            self._known_thread_session = session_id
+            self._known_thread_roots = set()
+        self._known_thread_roots.update(thread_ids)
+
+    def _thread_known(self, thread_id: str) -> bool:
+        """A thread is known when this session admitted, showed, or completed one of its rounds."""
+        session_id = self._session.session_id
+        if self._known_thread_session == session_id and thread_id in self._known_thread_roots:
+            return True
+        return self._memory_session == session_id and any(
+            entry_thread_id(entry) == thread_id for entry in self._memory_entries
+        )
+
+    async def _load_thread_history(self, thread_id: str) -> tuple[SideQuestionEntry, ...]:
+        """Assemble a thread's completed turns from disk and memory, newest last.
+
+        Memory leads so the round a dequeue follows sees the turn that just
+        finished even while its best-effort save is still in flight; the disk
+        read covers threads restored from earlier runs.
+        """
+        if not thread_id:
+            return ()
+        session_id = self._session.session_id
+        if not session_id:
+            return ()
+        entries: tuple[SideQuestionEntry, ...] = ()
+        if self._store is not None:
+            try:
+                directory = self._store.session_dir(session_id)
+                entries = await asyncio.to_thread(load_side_questions, directory, session_id)
+            except Exception:
+                logger.warning("Failed to read side question history", exc_info=True)
+        memory = self._memory_entries if self._memory_session == session_id else ()
+        merged = (*entries, *(entry for entry in memory if entry not in entries))
+        return tuple(entry for entry in order_side_questions(merged) if entry_thread_id(entry) == thread_id)
+
+    async def _drop_pending(self, *, notify: bool, owner_generation: int | None = None) -> None:
+        """Clear the pending slot (scoped to *owner_generation* when given); ``notify`` ends it without running."""
+        pending = self._pending
+        if pending is None:
+            return
+        if owner_generation is not None and pending.queued_behind_generation != owner_generation:
+            return
+        self._pending = None
+        if notify:
+            await pending.emitter.publish(InvocationSideQuestionEnded(origin=pending.emitter.origin))
+
+    async def _dequeue_pending(self, *, owner_generation: int) -> None:
+        """Start the queued round once its owning running round completed successfully.
+
+        Called from ``_run``'s finally only after a completed answer: the
+        terminal event has been published and the slot is still held, so a
+        main-bar submission in between saw the pending round as busy (design
+        D4). Scoping by ``owner_generation`` guarantees a finishing earlier
+        round never dequeues or drops a follow-up queued behind a newer round.
+        Any other gate failing here drops the round with an ``Ended`` receipt
+        instead of stranding a queued indicator no later trigger would clear.
+        """
+        pending = self._pending
+        if pending is None or self._active is not None or pending.queued_behind_generation != owner_generation:
+            return
+        session_id = self._session.session_id
+        profile = self._current.manifest.active_profile
+        if (
+            self._closed
+            or self._session.shutting_down
+            or self._permits.agent_loading
+            or self._lease.session_operations
+            or self._lease.workflow is not None
+            or not session_id
+            or pending.emitter.origin.session_id != session_id
+            or profile is None
+            or self._current.loaded is None
+            or (self._store is not None and not self._session.guard.owns(session_id))
+        ):
+            await self._drop_pending(notify=True, owner_generation=owner_generation)
+            return
+        self._pending = None
+        self._start(pending, profile)
+        await pending.emitter.publish(InvocationSideQuestionStarted(origin=pending.emitter.origin))
 
     def _is_current(self, active: _Question) -> bool:
         return (
@@ -200,8 +385,15 @@ class SideQuestions:
         session_dir: Path | None,
         trajectory: TrajectoryContext | None,
     ) -> None:
+        active.started = True
         delivered = False
+        completed = False
         try:
+            if not self._is_current(active):
+                return
+            # A first question opens its own thread: its id is minted for the round, so
+            # nothing can sit under it — the thread read is a follow-up's cost alone.
+            thread_history = await self._load_thread_history(active.thread_id) if active.follow_up else ()
             if not self._is_current(active):
                 return
             decision = await check_operation(
@@ -215,14 +407,20 @@ class SideQuestions:
                     "text": question,
                     "injected": False,
                     "side_question": True,
+                    # A follow-up round says so; a first question omits the field
+                    # (a missing value reads as false, like every kind marker).
+                    **({"side_question_follow_up": True} if active.follow_up else {}),
                     # The fields every ``user_prompt_submit`` payload carries: a hook reads
                     # them without asking which kind of input it was handed.
                     "usage": usage_payload(self._session),
                     # What this call itself puts at the top, not the main agent's instructions:
                     # a side question answers with no tools, from a prompt of its own. Built
                     # without this check's reminders, which do not exist yet and reach the call
-                    # the way a main turn's do, after the decision.
-                    "system_prompt": side_question_instructions(),
+                    # the way a main turn's do, after the decision. With thread history the
+                    # base is the multi-turn variant, including any dropped-turns note.
+                    "system_prompt": side_question_call_preview(
+                        profile, question=question, context=context, thread_history=thread_history
+                    ),
                 },
                 scope="session",
                 trajectory_context=trajectory,
@@ -250,9 +448,12 @@ class SideQuestions:
                     question=question,
                     context=context,
                     reminders=decision.system_reminders,
+                    thread_history=thread_history,
                 )
             if self._is_current(active):
-                entry = SideQuestionEntry(active.created_at, question, answer)
+                entry = SideQuestionEntry(
+                    active.created_at, question, answer, active.thread_id, position=active.position
+                )
                 session_id = active.emitter.origin.session_id
                 if self._memory_session != session_id:
                     self._memory_session, self._memory_entries = session_id, ()
@@ -270,6 +471,7 @@ class SideQuestions:
                     self._active = None
                     await projector.finish("completed")
                     delivered = True
+                    completed = True
         except Exception:
             logger.debug("Side question failed", exc_info=True)
             if self._is_current(active):
@@ -286,6 +488,13 @@ class SideQuestions:
                 self._active = None
             if not delivered:
                 await active.emitter.publish(InvocationSideQuestionEnded(origin=active.emitter.origin))
+            if completed:
+                await self._dequeue_pending(owner_generation=active.generation)
+            else:
+                # A failed or cancelled round never auto-runs its own queued follow-up: return it
+                # to the composer so the user can inspect the failure and edit or resubmit, without
+                # touching any follow-up queued behind a newer round.
+                await self._drop_pending(notify=True, owner_generation=active.generation)
 
     async def _persist(self, active: _Question, entry: SideQuestionEntry) -> None:
         if self._store is None or active.writes_cancelled.is_set():
@@ -308,12 +517,16 @@ class SideQuestions:
         if self._closed or self._session.shutting_down or not session_id or event.session_id != session_id:
             return
         event.accepted = True
+        memory = self._memory_entries if self._memory_session == session_id else ()
+        if event.presence_only and memory:
+            event.entries = memory[:1]
+            return
         generation = self._writes_cancelled
         entries: tuple[SideQuestionEntry, ...] = ()
         try:
             if self._store is not None:
                 directory = self._store.session_dir(session_id)
-                entries = await asyncio.to_thread(load_side_questions, directory, session_id)
+                entries = await run_abandonable("icode-workspace-folders", load_side_questions, directory, session_id)
         except Exception:
             logger.warning("Failed to read side question history", exc_info=True)
             event.failed = True
@@ -321,10 +534,17 @@ class SideQuestions:
             event.accepted = False
             return
         memory = self._memory_entries if self._memory_session == session_id else ()
+        if event.presence_only:
+            event.entries = (entries or memory)[:1]
+            return
         event.entries = order_side_questions((*entries, *(entry for entry in memory if entry not in entries)))
+        # Every thread the frontend just saw is follow-up-able: recording the roots here
+        # keeps admission synchronous (no disk read inside request), matching the single
+        # capture rule for immediately-running rounds.
+        self._remember_thread_roots(entry_thread_id(entry) for entry in event.entries)
 
     async def has_history(self) -> bool:
-        event = SideQuestionHistoryRequested(session_id=self._session.session_id)
+        event = SideQuestionHistoryRequested(session_id=self._session.session_id, presence_only=True)
         await self.read_history(event)
         return bool(event.entries)
 
@@ -345,14 +565,34 @@ class SideQuestions:
             and event.request_id == active.emitter.origin.invocation_id
         ):
             # Keep cleanup owned for session teardown, while immediately admitting a replacement.
-            self._cancel_active()
+            cancelled = self._cancel_active()
+            if cancelled is not None and not cancelled.started:
+                # A task cancelled before its first step never enters _run's finally: emit its
+                # terminal event and drop any queued follow-up back to the composer without running it.
+                await cancelled.emitter.publish(InvocationSideQuestionEnded(origin=cancelled.emitter.origin))
+                await self._drop_pending(notify=True, owner_generation=cancelled.generation)
+            return
+        pending = self._pending
+        if (
+            pending is not None
+            and event.session_id == pending.emitter.origin.session_id
+            and event.request_id == pending.emitter.origin.invocation_id
+        ):
+            # The controller asked for this itself and already returned the text to the
+            # input row; clearing the slot here is the whole effect.
+            self._pending = None
 
     async def reset(self, event: RollbackResult) -> None:
         if event.session_id == self._session.session_id:
             await self.stop_running()
 
     async def stop_running(self) -> None:
-        """Stop running questions and close the card, keeping answers and queued writes."""
+        """Stop running questions and close the card, keeping answers and queued writes.
+
+        A queued round is dropped without running: session switches, restores and
+        rollbacks never resurrect submitted-but-unstarted side work.
+        """
+        await self._drop_pending(notify=False)
         await self._stop(tuple(self._run_tasks))
 
     async def quiesce(self) -> None:
@@ -367,7 +607,11 @@ class SideQuestions:
         self._writes_cancelled.set()
         self._writes_cancelled = threading.Event()
         self._memory_session, self._memory_entries = "", ()
+        self._known_thread_session, self._known_thread_roots = "", set()
         self._unsaved_answer_session_id = None
+        await self._drop_pending(notify=False)
+        # A session change lets in-flight commits finish in the background (they hold the
+        # retired write-cancel event); only closing the engine cancels them with it.
         tasks = self._run_tasks | self._commit_tasks.keys() if self._closed else self._run_tasks
         await self._stop(tuple(tasks))
 

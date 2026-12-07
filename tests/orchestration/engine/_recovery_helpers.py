@@ -127,6 +127,9 @@ class _HistoryStateExecutor:
     def approval(self):
         return self
 
+    def set_approval_mode(self, _mode: object) -> None:
+        pass
+
     @property
     def tool_events(self):
         return self

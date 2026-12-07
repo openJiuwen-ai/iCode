@@ -46,6 +46,8 @@ icode acp
 
 客户端在创建或恢复会话时，可以将会话的工作目录交给 iCode。客户端提供的工作目录必须是已存在的绝对路径。客户端未提供工作目录时，iCode 使用 `--workdir <working-directory>` 指定的目录；两者同时存在时，以客户端提供的工作目录为准。
 
+客户端也可以传入它自己的 MCP 服务器。iCode 只接受 HTTP 服务器：stdio 或 SSE 服务器会被拒绝，会话不会创建。客户端传来的 header 按原样使用，不展开 `{{ENV_VAR}}` 占位符。如需使用 stdio 服务器，请在智能体的 MCP 配置中设置，参阅[连接 MCP 服务器](../extensions/mcp.md)；该配置只支持 stdio 与 Streamable HTTP，因此仅提供旧版 SSE 传输的服务器需要一个 Streamable HTTP 端点，或通过兼容桥接转换后使用。
+
 iCode 会在启动时检查 `--workdir`。即使客户端随后会提供工作目录，该选项指定的目录也必须存在，否则 iCode 无法启动。
 
 会话数据保存在 iCode 的会话存储目录中。有关实际保存位置，参阅[查找会话 ID 和会话保存位置](../daily-use/sessions.md#查找会话-id-和会话保存位置)。

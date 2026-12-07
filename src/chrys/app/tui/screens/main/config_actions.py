@@ -150,7 +150,9 @@ class RuntimeConfigController:
             if result:
                 self.start_agent_profile_switch(result)
 
-        self._view.push_screen(AgentsScreen(self._services.agent_registry, self._state.runtime.profile), _on_result)
+        self._view.push_screen(
+            AgentsScreen(self._services.agent_registry, self._state.runtime.profile_name), _on_result
+        )
 
     def on_selector_busy(self, selector: Literal["profile", "model"]) -> None:
         """Tell the user why a status-bar selector ignored a click during a run."""
@@ -346,7 +348,9 @@ class RuntimeConfigController:
             set_model_pointer(default_id, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
 
     def resolve_profile_name(self) -> str:
-        """Resolve current display name to canonical profile name."""
+        """The current agent's profile name; matched by display name only until the engine reports it."""
+        if self._state.runtime.profile_name:
+            return self._state.runtime.profile_name
         if self._services.agent_registry is not None:
             for profile in self._services.agent_registry.list_profiles(include_sub_agent_only=True):
                 if (profile.display_name or profile.name) == self._state.runtime.profile:
