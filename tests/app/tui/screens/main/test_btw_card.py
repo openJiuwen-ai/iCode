@@ -1231,3 +1231,34 @@ async def test_page_keys_in_a_short_side_card_do_not_scroll_the_main_chat(tmp_pa
         await pilot.press("pageup")
         await pilot.pause()
         assert chat.scroll_y == chat_y
+
+
+async def test_multiline_follow_up_clear_and_queued_dequeue_do_not_cancel_reveal_scroll(tmp_path: Path) -> None:
+    """Viewport growth clamping scroll_y (hiding #btw-queued or shrinking a multi-line composer) must not cancel reveal."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        thinking = panel.query_one(BtwThinking)
+        long_answer = "\n\n".join(f"Line {index}: long first answer body." for index in range(25))
+        first = SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", long_answer, "t-1")
+        await panel.show_thread("r1", (first,), "t-1")
+        await wait_for(lambda: screen_is_settled(app, app.screen) and page.max_scroll_y > 0, pilot=pilot)
+
+        # Simulate a queued note or multi-line composer shrinking the page, then clearing as Q2 starts.
+        panel.show_queued_text("Queued line 1\nQueued line 2\nQueued line 3")
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        # Re-land on A1's bottom while the composer is tall/queued.
+        page.pull_to_bottom(panel.query_one(BtwAnswer))
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+
+        panel.set_composer_queued(False)
+        panel.clear_composer_text()
+        panel.begin("r2", "Follow-up after long answer?", thread_id="t-1", append=True)
+        await wait_for(
+            lambda: (
+                screen_is_settled(app, app.screen) and page.scroll_y == page.max_scroll_y and _in_view(page, thinking)
+            ),
+            pilot=pilot,
+            description="page scrolls to bottom for new follow-up despite composer shrinking",
+        )

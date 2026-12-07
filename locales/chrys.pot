@@ -5472,8 +5472,8 @@ msgstr ""
 msgid "tui.btw.empty"
 msgstr ""
 
-#. English: The side question could not finish. Close it and ask again.
-#. chrys-meta={"fingerprint":"603ec56ccd3f7991ab75746b43a7bd74c48b0365626b29927f25eda92153bc43","multiline":false,"placeholders":[]}
+#. English: The side question could not finish. Ask again to retry.
+#. chrys-meta={"fingerprint":"aa4eb4ac261978cf4fe25dc01be115344c421414b80e21e42666c1a3071c6d4d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
 msgid "tui.btw.failed"
 msgstr ""
