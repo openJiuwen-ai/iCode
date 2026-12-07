@@ -994,3 +994,97 @@ async def test_cancelled_round_slow_cleanup_during_next_round_render_keeps_queue
             r2_release.set()
             r2_parse_release.set()
             await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()), return_exceptions=True)
+
+
+async def test_dequeued_follow_up_scrolls_card_to_bottom_after_long_first_answer(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Q1 completes with a long answer and queued Q2 starts (hiding #btw-queued),
+    the card must automatically scroll to bring Q2 and Thinking... into view at the bottom."""
+    from chrys.app.tui.widgets.btw import BtwPage
+
+    r1_entered = asyncio.Event()
+    r1_release = asyncio.Event()
+    r2_entered = asyncio.Event()
+    r2_release = asyncio.Event()
+    long_answer = "\n\n".join(
+        f"Paragraph {index}: detailed explanation for the first side question." for index in range(25)
+    )
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        if question == "First?":
+            r1_entered.set()
+            await r1_release.wait()
+            return long_answer
+        if question == "Queued second?":
+            r2_entered.set()
+            await r2_release.wait()
+            return "Second answer."
+        return f"Answer to {question}"
+
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(100, 32)) as session:
+        panel = session.main.query_one(BtwPanel)
+        controller = session.main._btw
+        composer = panel.query_one(BtwFollowUpInput)
+        queued = panel.query_one("#btw-queued", Static)
+        page = panel.query_one(BtwPage)
+        thinking = panel.query_one(BtwThinking)
+        owner = session.engine._side_questions
+
+        try:
+            session.chat.load_text("/btw First?")
+            session.bar.submit_input()
+            await wait_for(r1_entered.is_set, pilot=session.pilot, description="Q1 running")
+
+            composer.focus()
+            composer.load_text("Queued second?")
+            await session.pilot.press("enter")
+            await wait_for(
+                lambda: bool(controller._pending_id) and queued.display,
+                pilot=session.pilot,
+                description="Q2 queued behind Q1",
+            )
+
+            # Release Q1: A1 lands (long content) and Q2 immediately dequeues and starts running.
+            r1_release.set()
+            await wait_for(
+                lambda: (
+                    r2_entered.is_set()
+                    and not queued.display
+                    and thinking.display
+                    and [m.text for m in panel.query(BtwQuestion) if not m._pruning] == ["First?", "Queued second?"]
+                ),
+                pilot=session.pilot,
+                description="Q2 dequeued and mounted after Q1 completed",
+            )
+
+            # The card must auto-scroll so both Q2 and Thinking... sit in view at the bottom of the page.
+            await wait_for(
+                lambda: (
+                    page.max_scroll_y > 0
+                    and page.scroll_y == page.max_scroll_y
+                    and page.scroll_y
+                    <= thinking.virtual_region.y
+                    < page.scroll_y + page.scrollable_content_region.height
+                ),
+                pilot=session.pilot,
+                description="card auto-scrolls to bottom to show dequeued Q2 and Thinking...",
+            )
+            q2_widget = [m for m in panel.query(BtwQuestion) if not m._pruning][-1]
+            assert page.scroll_y <= q2_widget.virtual_region.y
+            assert q2_widget.virtual_region.bottom <= page.scroll_y + page.scrollable_content_region.height
+        finally:
+            r1_release.set()
+            r2_release.set()
+            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()), return_exceptions=True)

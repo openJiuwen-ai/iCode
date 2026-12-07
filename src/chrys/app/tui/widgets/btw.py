@@ -132,9 +132,17 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         header. As the chat pulls to an answer or error that lands after its reader scrolled up, it brings this
         one in once; scrolling away afterwards ends the following.
         """
+        # Sync the expected baseline to the current scroll position so a viewport growth clamp
+        # (e.g. hiding #btw-queued or clearing a multi-line composer) does not trip watch_scroll_y
+        # into mistaking the clamp for a user scroll and aborting this reveal.
+        self._reveal_scroll_y = self.scroll_y
         self._reveal_target = target
         self._reveal_row = row or target
         self.call_later(self._reveal_output)
+
+    def clear_pending_pull(self) -> None:
+        """Retire any prior round's unconsumed bottom pull when a new round begins."""
+        self._pull_target = None
 
     def on_resize(self) -> None:
         self.call_later(self._reveal_output)
@@ -151,8 +159,9 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         if not composed_live(self) or target is None or row is None or not composed_live(row) or not target.display:
             return
         top = target.virtual_region
-        if not top.width or not row.region.width:
-            # Just shown, not laid out yet: its place reads as the page's top. Look again once it is.
+        if not top.width or not row.region.width or top.bottom > self.virtual_size.height:
+            # Just shown, or its rows are not yet reflected in the page's own virtual_size:
+            # wait for layout/virtual_size so we do not clamp against a stale max_scroll_y.
             if self.region.width:
                 self.call_after_refresh(self._reveal_output)
             return
@@ -195,6 +204,7 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         # trailing margin leaves below it: a cramped card keeps the newest text in view.
         height = self.scrollable_content_region.height
         bottom = min(max(target.virtual_region.bottom - height, 0), self.max_scroll_y)
+        self._reveal_scroll_y = bottom
         self.scroll_to(y=bottom, animate=False, immediate=True)
 
     def user_scroll_page(self, direction: int) -> None:
@@ -1036,6 +1046,7 @@ class BtwPanel(Vertical):
             self.set_history_position(None, 0)
         else:
             self._sync_pager_buttons()
+        self.query_one(BtwPage).clear_pending_pull()
         self.query_one("#btw-error").display = False
         thinking = self.query_one(BtwThinking)
         thinking.display = True
