@@ -739,6 +739,14 @@ async def test_review_p2_dec07_approval(monkeypatch, caplog, mode, matches, comm
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
+async def test_review_p2_leading_redirection_approval(monkeypatch, caplog, mode, matches):
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, matches, "<fixture.txt time printf café", "time", "unresolved"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True])
 async def test_plain_arithmetic_does_not_require_approval(monkeypatch, caplog, mode, matches):
     await _assert_carrier_sensitivity(

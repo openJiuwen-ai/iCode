@@ -447,6 +447,26 @@ def test_review_p2_dec07_decoded_prefix_is_checked_before_uncertainty():
     assert shell_argv_may_access_sensitive_data(("cat", "fixture.txt"), shell_name="bash", complete=False) is False
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("<fixture.txt time printf café", None),
+        ("2>fixture.txt time printf café", None),
+        ("<time printf café time", False),
+        ("""'>' fixture.txt time printf café""", False),
+        ("2 >fixture.txt time printf café", False),
+    ],
+)
+def test_review_p2_leading_redirection_source(command, expected):
+    from chrys.service.approval.prejudge_v2 import analyze
+
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    analysis = analyze(command)
+    assert not analysis.executable_nodes
+    assert analysis.unsupported == ("unsupported_input",)
+    assert prejudge_source_may_access_sensitive_data(command, shell_name="bash", missing_ast=True) is expected
+
+
 def test_uncertified_child_source_preserves_approval_on_parser_failure(monkeypatch):
     from chrys.service.approval import prejudge_v2
 

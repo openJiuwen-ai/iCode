@@ -154,6 +154,12 @@ _COMPOUND_HEADS = frozenset(
         "function",
     }
 )
+# Account for literal redirection operands only. The fallback uses the resulting
+# command position as evidence of a carrier, never as certified argv.
+_LEADING_REDIRECTIONS_RE = re.compile(
+    r"""(?:[ \t]*(?:&>>?|[0-9]*(?:<>|>>|[<>]&|[<>](?![<>])))[ \t]*"""
+    r"""(?:'[^']*'|"(?:[^"\\$`]|\\[^\n])*"|\\[^\n]|[^\s'"\\$`<>()|;&])++(?=[ \t<>]|$))+"""
+)
 _CARRIER_OPTIONS = {
     "builtin": (set(), set()),
     "command": ({"-p", "-v", "-V"}, set()),
@@ -610,9 +616,9 @@ def _is_potential_carrier(head: str) -> bool:
     )
 
 
-def _carrier_after_compound_prefix(segment: Sequence[str]) -> bool:
+def _carrier_after_compound_prefix(segment: Sequence[str], *, redirected: bool = False) -> bool:
     """Recognize carrier evidence in a possible command position when no AST was available."""
-    compound = False
+    compound = redirected
     for word in segment:
         if word in {"!", "{", "if", "elif", "then", "else", "do", "while", "until"}:
             compound = True
@@ -978,7 +984,9 @@ def _posix_command_indirection_may_access_sensitive_data(
                 # A spaced function declaration also hides its command positions.
                 substitutions.append(None)
                 continue
-            lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>")
+            redirections = _LEADING_REDIRECTIONS_RE.match(segment) if missing_ast else None
+            source = segment[redirections.end() :] if redirections else segment
+            lexer = shlex.shlex(source, posix=True, punctuation_chars="<>")
             lexer.whitespace_split = True
             lexer.commenters = ""
             words: list[str] = []
@@ -990,8 +998,9 @@ def _posix_command_indirection_may_access_sensitive_data(
                 if depth > 0 or _is_potential_carrier(normalize_executable_name(head)):
                     substitutions.append(None)
             else:
-                segments.append(words)
-                if missing_ast and _carrier_after_compound_prefix(words):
+                if redirections is None:
+                    segments.append(words)
+                if missing_ast and _carrier_after_compound_prefix(words, redirected=redirections is not None):
                     substitutions.append(None)
     else:
         segments = _posix_command_segments(command)
