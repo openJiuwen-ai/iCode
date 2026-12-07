@@ -240,6 +240,8 @@ REGULAR_RULES = (
     TestRule("tests/service/approval/test_formal_core.py", ("src/chrys/service/approval/principles.json",)),
     TestRule("tests/app/tui/screens/test_approval_review_reason.py", ("src/chrys/service/approval/principles.json",)),
     TestRule("tests/foundation/test_documentation.py", ("pyproject.toml", "docs/index.yaml")),
+    # Calibration is imported dynamically by its tests.
+    TestRule("tests/app/tui/support/test_gc_freeze_calibration.py", ("scripts/calibrate_gc_freeze.py",)),
     # Builds a wheel in a subprocess: the build hook compiles the PO into it.
     TestRule(
         "tests/integration/test_distribution_artifacts.py",

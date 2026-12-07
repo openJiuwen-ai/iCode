@@ -28,9 +28,21 @@ if TYPE_CHECKING:
 
     from chrys.foundation.models.side_questions import SideQuestionEntry
     from chrys.service.profiles.models.schema import ModelProfile
+    from tests.app.tui.screens.test_prompt_shortcut_send import Session
     from tests.support.engines import AgentEngineFactory
 
 pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
+
+
+async def _submit_follow_up(session: Session, composer: BtwFollowUpInput) -> None:
+    """Programmatic draft changes do not target the keyboard; click the intended input first."""
+    await click_when_settled(session.pilot, composer)
+    await wait_for(
+        lambda: composer.has_focus and not composer.read_only,
+        pilot=session.pilot,
+        description="follow-up composer ready for Enter",
+    )
+    await session.pilot.press("enter")
 
 
 @pytest.mark.parametrize("failure_mode", ["hook_blocked", "model_error"])
@@ -86,7 +98,7 @@ async def test_queued_follow_up_failure_clears_queue_and_allows_subsequent_asks(
         await wait_for(r1_entered.is_set, pilot=session.pilot, description="first round reaches model")
 
         composer.load_text("Second?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(lambda: bool(controller._pending_id) and queued.display, pilot=session.pilot)
 
         r1_release.set()
@@ -108,7 +120,7 @@ async def test_queued_follow_up_failure_clears_queue_and_allows_subsequent_asks(
 
         # Subsequent follow-up and main-bar /btw work again without BTW_BUSY.
         composer.load_text("Third?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(
             lambda: not panel.running and shown_answer(panel) == "Answer to Third?",
             pilot=session.pilot,
@@ -166,7 +178,7 @@ async def test_closing_card_with_queued_follow_up_never_runs_hook_or_saves(
         await wait_for(r1_entered.is_set, pilot=session.pilot)
 
         composer.load_text("Queued?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(lambda: bool(controller._pending_id), pilot=session.pilot)
 
         await click_when_settled(session.pilot, "#btw-close")
@@ -240,7 +252,7 @@ async def test_dequeued_follow_up_cancels_on_close_or_main_bar_escape(
         await wait_for(r1_entered.is_set, pilot=session.pilot)
 
         composer.load_text("Second?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(lambda: bool(controller._pending_id), pilot=session.pilot)
         assert composer.text == "Second?"
         assert composer.read_only is True
@@ -327,7 +339,7 @@ async def test_draft_persists_across_close_reopen_and_clears_after_submit_in_rea
 
         # Submitting clears both composer and cache; navigating away and back does not resurrect it.
         side.answer = "Follow-up B."
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(
             lambda: not panel.running and shown_answer(panel) == "Follow-up B.",
             pilot=session.pilot,
@@ -392,12 +404,12 @@ async def test_queued_follow_up_on_older_thread_keeps_pager_locked_and_on_thread
         thread_a_tooltip = counter.tooltip
 
         composer.load_text("Follow A1?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(r1_entered.is_set, pilot=session.pilot)
         assert prev_btn.disabled and next_btn.disabled
 
         composer.load_text("Follow A2?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(lambda: bool(controller._pending_id), pilot=session.pilot)
 
         r1_release.set()
@@ -475,7 +487,7 @@ async def test_follow_up_submitted_while_prior_answer_renders_keeps_thinking_in_
 
         # Submit R2 in the exact window where engine is idle but R1's answer has not displayed yet.
         composer.load_text("Follow up?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(r2_model_entered.is_set, pilot=session.pilot, description="R2 admitted and running on engine")
 
         # Let R1 finish rendering while R2 is still running on the model.
@@ -566,11 +578,11 @@ async def test_prior_round_finishing_does_not_drop_pending_queued_behind_next_ro
 
         # Start R2 while R1 is still awaiting finish/history work, then queue R3 behind R2.
         composer.load_text("Second?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(r2_model_entered.is_set, pilot=session.pilot, description="R2 active on engine")
 
         composer.load_text("Third?")
-        await session.pilot.press("enter")
+        await _submit_follow_up(session, composer)
         await wait_for(
             lambda: bool(controller._pending_id) and owner._pending is not None and queued.display,
             pilot=session.pilot,
