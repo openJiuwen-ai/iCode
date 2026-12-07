@@ -17,6 +17,7 @@ from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.widgets.chat.context_fold import ContextFoldWidget
 from chrys.app.tui.widgets.chat.messages import (
+    ErrorMessage,
     InterruptedMessage,
     MessageCopyButton,
     MessageRollbackButton,
@@ -29,17 +30,29 @@ from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.welcome import WelcomeWidget
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import RollbackResult, SessionRestored, UserRetry, UserRollback
+from chrys.foundation.events.types import (
+    Error,
+    RollbackResult,
+    SessionReady,
+    SessionRestored,
+    SessionTransitionResult,
+    UserRetry,
+    UserRollback,
+)
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.kernel import Content, Message
 from chrys.service.context.providers.history import CompressedBlock
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
+from chrys.service.mutations.types import RestoreOutcome, RestoreResult
 from chrys.service.state.folds import FoldItem
-from chrys.service.state.store import JsonFileStateStore
+from tests.support.async_tasks import running_task
+from tests.support.event_capture import capture_events, collect_events
+from tests.support.rollback_spec import ask
 from tests.support.tui_app_harness import ShutdownOnlyEngine, make_chrys_app
 from tests.support.tui_helpers import ChatPanelApp, click_when_settled, rich_plain
 from tests.support.waiting import wait_for
+from tests.support.workspace_engine import workspace_case as workspace_case
 
 pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
 
@@ -86,36 +99,50 @@ class _FirstTurnEngine(ShutdownOnlyEngine):
 
 
 @pytest.mark.parametrize("keep_fold", [False, True])
-async def test_rollback_rebuilds_chat_from_restored_folds(tmp_path: Path, keep_fold: bool) -> None:
-    bus = EventBus()
-    app = make_chrys_app(tmp_path / "state", engine=_FirstTurnEngine(tmp_path / "mutations"), event_bus=bus)
-    store = JsonFileStateStore(tmp_path / "state")
-    prompt = Message("user", ["before compression"])
+async def test_rollback_rebuilds_chat_from_restored_folds(tmp_path: Path, workspace_case, keep_fold: bool) -> None:
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "before compression")
+    await ask(engine, "after compression")
+    backend = engine.current.require_loaded().bindings.backend
+    state = backend.history_state
+    messages = state["messages"]
+    split = next(
+        i for i, message in enumerate(messages) if message.role == "user" and message.text == "after compression"
+    )
     summary = Message(
         "assistant",
         ["Summary: folded"],
         additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY, "_block_id": "fold"},
     )
-    after = {
-        "messages": [summary, Message("user", ["after compression"])],
-        "compressed_msgs": [CompressedBlock("fold", [prompt], "folded", "turn_1", (1, 1))],
+    backend.history_state = {
+        **state,
+        "messages": [summary, *messages[split:]],
+        "compressed_msgs": [CompressedBlock("fold", messages[:split], "folded", "turn_1", (1, 1))],
     }
-    await store.save_session("s1", after, primary_cwd=str(tmp_path))
-    restored = SessionRestored(session_id="s1", agent_profile="Code", message_count=2, primary_cwd=str(tmp_path))
-
+    await engine.writer.save_current_session(raise_on_error=True)
+    await ask(engine, "discard this")
+    bus = engine.event_bus
+    app = make_chrys_app(tmp_path / "state", engine=engine, event_bus=bus, state_store=workspace_case.store)
+    restored = SessionRestored(
+        session_id=engine.session_id, agent_profile="Spec", message_count=3, primary_cwd=str(tmp_path)
+    )
     async with app.run_test(size=(80, 32)) as pilot:
-        panel = pilot.app.screen.query_one(ChatPanel)
+        main = pilot.app.screen
+        assert isinstance(main, MainScreen)
+        panel = main.query_one(ChatPanel)
         await bus.publish(restored, raise_handler_errors=True)
         await panel.wait_replay_complete()
-        assert [message.text for message in panel.query(UserMessage)] == ["before compression", "after compression"]
         assert len(panel.query(ContextFoldWidget)) == 1
-
-        # The engine publishes SessionRestored after replacing the current checkpoint.
-        snapshot = after if keep_fold else {"messages": [prompt]}
-        await store.save_session("s1", snapshot, primary_cwd=str(tmp_path))
-        await bus.publish(restored, raise_handler_errors=True)
-        await bus.publish(RollbackResult(session_id="s1", target_turn=2 if keep_fold else 1), raise_handler_errors=True)
+        command = UserRollback(session_id=engine.session_id, target_turn=2 if keep_fold else 1, revert_changes=False)
+        # Use the frontend publisher, real checkpoint replacement and result consumer.
+        await main._rollback_controller._publish(command)
+        assert command.result is not None and command.result.error is None
+        assert command.result.rollback is not None and command.result.rollback.reached_target is True
+        assert command.result.rollback.target_turn == command.target_turn
         await panel.wait_replay_complete()
+        await pilot.pause()
+        headline = "Discarded turn 3." if keep_fold else "Discarded turn 2 and later turns."
+        assert any(notice.message == headline for notice in app._notifications)
         assert len(panel.query(ContextFoldWidget)) == int(keep_fold)
         assert [message.text for message in panel.query(UserMessage)] == [
             "before compression",
@@ -136,8 +163,13 @@ async def test_main_screen_mouse_rollback_needs_no_model_and_restores_first_prom
 
     async def restore(event: UserRollback) -> None:
         requests.append(event)
-        await bus.publish(
-            RollbackResult(session_id="restored", target_turn=0, rolled_back_user_text="Edit this prompt")
+        event.result = SessionTransitionResult(
+            request_id=event.event_id,
+            committed=True,
+            runtime_session_id="restored",
+            rollback=RollbackResult(
+                session_id="restored", target_turn=0, reached_target=True, rolled_back_user_text="Edit this prompt"
+            ),
         )
 
     await bus.subscribe(UserRollback, restore)
@@ -179,6 +211,109 @@ async def test_main_screen_mouse_rollback_needs_no_model_and_restores_first_prom
         text_area = screen.query_one(InputBar).query_one("#chat-input", TextArea)
         assert text_area.has_focus
         assert text_area.cursor_location == (0, len("Edit this prompt"))
+
+
+@pytest.mark.parametrize("target_turn", [0, 1])
+async def test_committed_rollback_reports_files_and_later_failure_in_one_toast(tmp_path, target_turn):
+    bus = EventBus()
+    app = make_chrys_app(tmp_path / "state", engine=_FirstTurnEngine(tmp_path / "mutations"), event_bus=bus)
+    commands = []
+
+    async def reached_target_then_failed(command: UserRollback) -> None:
+        commands.append(command)
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            session_id="restored",
+            committed=True,
+            runtime_session_id="restored",
+            error=Error(code="rollback_failed", message="file batch failed; final session save failed"),
+            rollback=RollbackResult(
+                session_id="restored",
+                target_turn=target_turn,
+                reached_target=True,
+                rolled_back_user_text="restored prompt",
+                restore_results=[RestoreResult(str(tmp_path / "kept.py"), RestoreOutcome.FAILED, "blob missing")],
+            ),
+        )
+
+    await bus.subscribe(UserRollback, reached_target_then_failed)
+    errors = await capture_events(bus, Error)
+    terminals = []
+    await bus.subscribe(SessionTransitionResult, lambda event: collect_events(terminals, event))
+    async with app.run_test(size=(80, 32), notifications=True) as pilot:
+        main = app.screen
+        assert isinstance(main, MainScreen)
+        panel = main.query_one(ChatPanel)
+        await panel.add_user_message("discarded prompt")
+        main._state.run.has_messages = True
+        composer = main.query_one(InputBar)
+        composer.lock_with_text()
+        before = tuple(app._notifications)
+        command = UserRollback(target_turn=target_turn, session_id="restored")
+        await main._rollback_controller._publish(command)
+        await wait_for(lambda: len(app._notifications) > len(before), pilot=pilot)
+        notices = [notice for notice in app._notifications if notice not in before]
+        assert len(notices) == 1
+        assert notices[0].severity == "error"
+        assert "kept.py" in notices[0].message and "blob missing" in notices[0].message
+        assert "file batch failed" in notices[0].message and "final session save failed" in notices[0].message
+        error_cards = list(panel.query(ErrorMessage))
+        assert len(error_cards) == 1
+        assert "kept.py" in error_cards[0]._text and "file batch failed" in error_cards[0]._text
+        assert composer.value == "restored prompt" and composer.locked is False
+        if target_turn == 0:
+            assert panel.query_one(WelcomeWidget).display
+            assert not list(panel.query(UserMessage))
+        else:
+            assert [message.text for message in panel.query(UserMessage)] == ["discarded prompt"]
+        assert (
+            command.result is not None
+            and command.result.error.message == "file batch failed; final session save failed"
+        )
+        assert errors == [] and terminals == []
+
+
+async def test_stale_uncommitted_rollback_result_preserves_new_session_loading(tmp_path):
+    bus = EventBus()
+    app = make_chrys_app(tmp_path / "state", engine=_FirstTurnEngine(tmp_path / "mutations"), event_bus=bus)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def refuse_after_session_change(command: UserRollback) -> None:
+        entered.set()
+        await release.wait()
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            session_id=command.session_id,
+            error=Error(code="rollback_failed", message="The session changed."),
+        )
+
+    await bus.subscribe(UserRollback, refuse_after_session_change)
+    async with app.run_test(size=(80, 32), notifications=True) as pilot:
+        main = app.screen
+        assert isinstance(main, MainScreen)
+        await bus.publish(SessionReady(session_id="original", primary_cwd=str(tmp_path)), raise_handler_errors=True)
+        command = UserRollback(target_turn=0, session_id="original")
+        async with running_task(main._rollback_controller._publish(command)) as rolling_back:
+            await wait_for(lambda: entered.is_set() or rolling_back.done(), pilot=pilot)
+            assert entered.is_set() and not rolling_back.done()
+            await bus.publish(
+                SessionReady(session_id="replacement", primary_cwd=str(tmp_path)), raise_handler_errors=True
+            )
+            main._set_agent_loading(True)
+            composer = main.query_one(InputBar)
+            composer.value = "new session draft"
+            composer.lock_with_text()
+            main._state.session.load_owner = "replacement-load"
+            before = tuple(app._notifications)
+            release.set()
+            await rolling_back
+            assert command.result is not None and command.result.committed is False
+            assert main._state.run.agent_loading is True
+            assert main._state.session.load_owner == "replacement-load"
+            assert composer.locked is True and composer.value == "new session draft"
+            assert tuple(app._notifications) == before
+            main._set_agent_loading(False)
+            composer.unlock_and_keep()
 
 
 @pytest.mark.parametrize("entry", ["interrupted", "message"])
@@ -357,3 +492,34 @@ async def test_long_archived_tool_history_keeps_tail_first_bounded_mounting(
         assert all(group.has_class("--compressed") for group in groups)
         assert all(message.query_one(MessageCopyButton).display for message in panel.query(UserMessage))
         assert panel.pending_transcript_widgets() == []
+
+
+@pytest.mark.parametrize("with_hint", [False, True])
+async def test_lost_runtime_keeps_a_localized_explanation_in_chat(tmp_path, with_hint):
+    from chrys.foundation.config.errors import INVALID_SETTING
+
+    controller = LocaleController(Settings(locale="zh-Hans"))
+    app = make_chrys_app(tmp_path / "state", settings=Settings(locale="zh-Hans"))
+    hint = INVALID_SETTING.bind(key="model.profile.active")
+    async with app.run_test() as pilot:
+        screen = app.screen
+        assert isinstance(screen, MainScreen)
+        screen._events._locale_controller = controller
+        result = SessionTransitionResult(
+            request_id="restore",
+            committed=True,
+            error=Error(code="session_restore_failed", message="raw failure", display_hint=hint) if with_hint else None,
+        )
+        await screen._events.finish_transition(result)
+        await pilot.pause()
+        panel = screen.query_one(ChatPanel)
+        from chrys.app.tui.widgets.chat.messages import ErrorMessage
+
+        text = "\n".join(message._text for message in panel.query(ErrorMessage))
+        expected = "raw failure" if with_hint else "无法打开会话"
+        assert expected in text
+        notices = [str(notice.message) for notice in app._notifications]
+        assert any(expected in message for message in notices)
+        if with_hint:
+            hint_text = controller.localizer.render(hint)
+            assert hint_text in text and any(hint_text in message for message in notices)

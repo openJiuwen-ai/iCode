@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from chrys.foundation.events.types import WorkspaceChange
+from chrys.foundation.events.types import Error, Warning, WorkspaceChange
 from chrys.foundation.i18n import DisplayBlock, DisplayPath, MessageRef, msg
 from chrys.foundation.models.workspace import WorkspaceConfirmation, path_identity, same_directory
 from chrys.foundation.models.workspace_operations import WorkspaceDefinitionEdit, WorkspaceOperation
@@ -152,6 +152,7 @@ class WorkspaceCommandReply:
     created: Workspace | None = None
     list_count: int = 0
     observed_workspace: Workspace | None = None
+    diagnostic: Error | Warning | None = None
 
 
 def parse_workspace_command(text: str) -> WorkspaceCommand | WorkspaceCommandReply | None:

@@ -312,7 +312,8 @@ class MainScreenViewAdapter:
         input_bar.retry_mode = enabled
 
     def set_input_retry_mode(self, value: bool) -> None:
-        self._screen.query_one(InputBar).retry_mode = value
+        with contextlib.suppress(NoMatches):
+            self._screen.query_one(InputBar).retry_mode = value
 
     def set_input_retry(self, label: InputLabel, value: bool = True) -> None:
         self.set_retry_mode(value, label=label)
@@ -357,7 +358,7 @@ class MainScreenViewAdapter:
 
     def set_retry_pending(self, pending: bool) -> None:
         self._screen.query_one(InputBar).retry_pending = pending
-        self._screen.query_one(ChatPanel).set_trailing_status_action_disabled(pending)
+        self._screen.query_one(ChatPanel).set_trailing_status_action_disabled(pending or self._state.transition_busy)
 
     def clear_ask_user_inline_prompts(self) -> None:
         self._screen.query_one(ChatPanel).clear_ask_user_inline_prompts()
@@ -372,10 +373,17 @@ class MainScreenViewAdapter:
         if input_bar.locked and input_bar.injection_phase:
             input_bar.injection_phase = "steering" if steering else "queued"
 
+    @property
+    def is_mounted(self) -> bool:
+        return self._screen.is_mounted
+
     def unlock_input_keep_if_locked(self) -> None:
-        input_bar = self._screen.query_one(InputBar)
-        if input_bar.locked:
-            input_bar.unlock_and_keep()
+        if not self._screen.is_mounted:
+            return
+        with contextlib.suppress(NoMatches):
+            input_bar = self._screen.query_one(InputBar)
+            if input_bar.locked:
+                input_bar.unlock_and_keep()
 
     def flash_interrupted(self) -> None:
         self._screen.query_one(StatusBar).flash(STATUS_INTERRUPTED.bind(), caution=True)
@@ -401,7 +409,8 @@ class MainScreenViewAdapter:
 
     def set_tool_info(self, trail: StatusTrail) -> None:
         self._runtime_trail = trail
-        self._screen.query_one(StatusBar).set_tool_info(with_background_count(trail, self._background_running))
+        with contextlib.suppress(NoMatches):
+            self._screen.query_one(StatusBar).set_tool_info(with_background_count(trail, self._background_running))
 
     def show_status(self, text: StatusMessage) -> None:
         self._screen.query_one(StatusBar).show(text)
@@ -451,7 +460,8 @@ class MainScreenViewAdapter:
         self._screen.query_one(ChatPanel).set_tool_kinds(tool_kinds)
 
     async def clear_chat(self) -> None:
-        await self._screen.query_one(ChatPanel).clear()
+        with contextlib.suppress(NoMatches):
+            await self._screen.query_one(ChatPanel).clear()
 
     def set_chat_workspace_cwd(self, cwd: str) -> None:
         self._screen.chat_workspace_cwd = cwd
@@ -461,11 +471,13 @@ class MainScreenViewAdapter:
         self._screen.query_one(ChatPanel).update_welcome(profile=profile, cwd=cwd)
 
     def set_chat_session_id(self, session_id: str) -> None:
-        dashboard = self._screen.query_one(TrajectoryDashboard)
-        if dashboard.foreground and session_id != self._screen.chat_session_id:
-            self.hide_trajectory_dashboard()
+        with contextlib.suppress(NoMatches):
+            dashboard = self._screen.query_one(TrajectoryDashboard)
+            if dashboard.foreground and session_id != self._screen.chat_session_id:
+                self.hide_trajectory_dashboard()
         self._screen.chat_session_id = session_id
-        self._screen.query_one(ChatPanel).set_session_id(session_id)
+        with contextlib.suppress(NoMatches):
+            self._screen.query_one(ChatPanel).set_session_id(session_id)
 
     def set_session_title_state(
         self,
@@ -496,10 +508,12 @@ class MainScreenViewAdapter:
         self._screen.todo_state = TodoListState()
 
     def set_hook_executions(self, executions: tuple[HookExecutionView, ...]) -> None:
-        self._screen.query_one(HookIndicator).set_executions(executions)
+        with contextlib.suppress(NoMatches):
+            self._screen.query_one(HookIndicator).set_executions(executions)
 
     def hook_runs_changed(self) -> None:
-        self._screen.query_one(SidebarPanel).hooks_panel.runs_changed()
+        with contextlib.suppress(NoMatches):
+            self._screen.query_one(SidebarPanel).hooks_panel.runs_changed()
 
     def set_background_tasks(self, tasks: tuple[BackgroundTaskView, ...]) -> None:
         self._screen.background_tasks_state = tasks
@@ -515,9 +529,10 @@ class MainScreenViewAdapter:
         self._screen.query_one(StatusBar).set_profile(profile, description=description)
 
     def set_input_clipboard_dir(self, session_id: str | None) -> None:
-        self._screen.query_one(InputBar).set_clipboard_image_dir(
-            clipboard_image_dir_for_session(self._state_store, session_id)
-        )
+        with contextlib.suppress(NoMatches):
+            self._screen.query_one(InputBar).set_clipboard_image_dir(
+                clipboard_image_dir_for_session(self._state_store, session_id)
+            )
 
     def set_input_paste_cwd(self, cwd: str) -> None:
         self._screen.query_one(InputBar).set_paste_cwd(cwd)
@@ -903,7 +918,10 @@ class MainScreenViewAdapter:
         await self._screen.query_one(ChatPanel).add_error(message, action_label=action_label)
 
     async def add_error_notice(self, message: str, *, action_label: MessageRef | str | None = None) -> None:
-        await self._screen.query_one(ChatPanel).add_error_notice(message, action_label=action_label)
+        if not self._screen.is_mounted:
+            return
+        with contextlib.suppress(NoMatches):
+            await self._screen.query_one(ChatPanel).add_error_notice(message, action_label=action_label)
 
     async def add_system(self, text: str, *, key: str | None = None) -> None:
         await self._screen.query_one(ChatPanel).add_system(text, key=key)

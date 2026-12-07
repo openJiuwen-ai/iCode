@@ -1854,10 +1854,6 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "separately tracked commit; quiesce invalidates queued writes under the session write lock",
         ),
-        ("state/controls", "RuntimeControls", "on_workspace_change"): (
-            1,
-            "the terminal reply is drained after the workspace permit is released, even on cancellation",
-        ),
         ("workspaces", "_StopGate", "__init__"): (
             1,
             "owned by the workspace request that started it; its first write, its install or its end cancels it",

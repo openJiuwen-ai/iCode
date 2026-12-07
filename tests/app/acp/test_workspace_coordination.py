@@ -134,11 +134,14 @@ async def test_acp_session_catalog_probes_do_not_block_unrelated_sessions(
 async def test_acp_delete_claim_fences_a_concurrent_load(workspace_acp, save_acp_chat, connected_acp, tmp_path):
     await save_acp_chat("saved", tmp_path)
     server, _client = connected_acp
-    canonical = await workspace_acp.begin_delete_session(cwd=str(tmp_path), session_id="saved")
-
-    with pytest.raises(RequestError, match="ACP session is closing"):
-        await server.load_session("saved", cwd=str(tmp_path))
-    await workspace_acp.finish_delete_session(canonical)
+    await server.load_session("saved", cwd=str(tmp_path))
+    session = workspace_acp.get("saved")
+    async with session.mutation_lock:
+        deleting = asyncio.create_task(server.delete_session("saved", cwd=str(tmp_path)))
+        await wait_for(lambda: session.closing, description="delete marks the original host closing")
+        with pytest.raises(RequestError, match="ACP session is closing"):
+            await server.load_session("saved", cwd=str(tmp_path))
+    await deleting
 
     with pytest.raises(RequestError, match="Session not found"):
         await server.load_session("saved", cwd=str(tmp_path))
@@ -216,8 +219,8 @@ async def test_acp_concurrent_delete_does_not_report_success_when_the_claimant_f
         raise OSError("archive write failed")
 
     with monkeypatch.context() as patch:
-        before_await(patch, server, "_interrupt_and_cancel_pending_waits", boundary.wait)
         patch.setattr(store, "delete_session", fail_delete)
+        before_await(patch, store, "delete_session", boundary.wait)
         async with running_task(server.delete_session("saved", cwd=str(tmp_path))) as first:
             try:
                 await wait_for_started(boundary.entered, first, description="first ACP archive deletion claim")
@@ -296,3 +299,200 @@ async def test_acp_restore_records_use_without_probing_the_installed_primary(
     await server.load_session("saved", cwd=str(tmp_path))
     assert installed.is_set()
     assert registry.snapshot().last_used_at[workspace.id]
+
+
+async def test_cancelled_cold_delete_keeps_id_lock_and_claim_until_storage_thread_finishes(
+    workspace_acp, save_acp_chat, connected_acp, tmp_path, monkeypatch
+):
+    await save_acp_chat("saved", tmp_path)
+    store = workspace_acp.state_store
+    server, _client = connected_acp
+    entered, release, finished = Event(), Event(), Event()
+    delete = store._delete_session_sync
+
+    def blocked_delete(session_id, *, allow_active=False):
+        entered.set()
+        try:
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("archive deletion was not released")
+            delete(session_id, allow_active=allow_active)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(store, "_delete_session_sync", blocked_delete)
+    deleting = asyncio.create_task(server.delete_session("saved", cwd=str(tmp_path)))
+    loading = None
+    try:
+        await wait_for(lambda: entered.is_set() or deleting.done(), description="archive storage thread started")
+        if deleting.done():
+            await deleting
+        assert entered.is_set()
+        lock = workspace_acp._saved_session_lock("saved")
+        assert lock.locked() and "saved" in workspace_acp._delete_claims
+        deleting.cancel()
+        loading = asyncio.create_task(server.load_session("saved", cwd=str(tmp_path)))
+        await asyncio.sleep(0)
+        assert not deleting.done() and not loading.done()
+        assert lock.locked() and "saved" in workspace_acp._delete_claims
+        with pytest.raises(RequestError, match="already being deleted"):
+            await server.delete_session("saved", cwd=str(tmp_path))
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+        with pytest.raises(RequestError, match="Session not found"):
+            await loading
+        assert finished.is_set()
+        assert not lock.locked() and workspace_acp._delete_claims == {}
+        assert await store.load_session("saved") is None
+    finally:
+        release.set()
+        await asyncio.gather(*(task for task in (deleting, loading) if task is not None), return_exceptions=True)
+
+
+@pytest.mark.parametrize("operation", ["close", "delete"])
+async def test_set_workspace_stop_releases_close_during_engine_directory_probe(
+    operation, workspace_acp, connected_acp, tmp_path, monkeypatch
+):
+    from chrys.foundation.models.workspace import Workspace
+
+    primary, target = make_workdirs(tmp_path, "primary", "target")
+    server, _client = connected_acp
+    opened = await server.new_session(cwd=str(primary))
+    session = workspace_acp.get(opened.session_id)
+    await server.prompt([text_block("Persist the session")], session.session_id)
+    entered, release, finished = Event(), Event(), Event()
+    probe = Workspace.missing_primary
+
+    def blocked_primary(workspace):
+        if workspace.primary_cwd != str(target):
+            return probe(workspace)
+        entered.set()
+        try:
+            if not release.wait(ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("engine workspace probe was not released")
+            return probe(workspace)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(Workspace, "missing_primary", blocked_primary)
+    changing = asyncio.create_task(
+        server.ext_method("session/set_workspace", {"sessionId": session.session_id, "primaryCwd": str(target)})
+    )
+    try:
+        await wait_for(lambda: entered.is_set() or changing.done(), description="set_workspace engine probe")
+        if changing.done():
+            await changing
+        assert entered.is_set() and session.workspace_stop is not None
+        if operation == "close":
+            await wait_for_completion(server.close_session(session.session_id))
+        else:
+            await wait_for_completion(server.delete_session(session.session_id, cwd=str(primary)))
+        with pytest.raises(RequestError, match="cancelled"):
+            await changing
+        assert not finished.is_set()
+        assert session.cwd == str(primary)
+        assert session.session_id not in workspace_acp._sessions
+    finally:
+        release.set()
+        await asyncio.gather(changing, return_exceptions=True)
+        if entered.is_set():
+            await wait_for(finished.is_set, description="engine directory probe released")
+
+
+async def test_set_workspace_runtime_sync_holds_mutation_lock_against_close_and_next_change(
+    workspace_acp, connected_acp, tmp_path, monkeypatch
+):
+    primary, first, second = make_workdirs(tmp_path, "primary", "first", "second")
+    server, client = connected_acp
+    opened = await server.new_session(cwd=str(primary))
+    session = workspace_acp.get(opened.session_id)
+    client.ext_notifications.clear()
+    entered, release = asyncio.Event(), asyncio.Event()
+    sync = server._send_runtime_update
+
+    async def blocked_sync(captured):
+        assert captured is session and session.mutation_lock.locked()
+        entered.set()
+        await release.wait()
+        await sync(captured)
+
+    monkeypatch.setattr(server, "_send_runtime_update", blocked_sync)
+    changing = asyncio.create_task(
+        server.ext_method("session/set_workspace", {"sessionId": session.session_id, "primaryCwd": str(first)})
+    )
+    closing = following = None
+    try:
+        await wait_for(lambda: entered.is_set() or changing.done(), description="runtime synchronization started")
+        if changing.done():
+            await changing
+        assert entered.is_set()
+        import contextlib
+
+        following_waiting = asyncio.Event()
+        original_mutating = workspace_acp._mutating_session
+
+        @contextlib.asynccontextmanager
+        async def track_mutating(*args, **kwargs):
+            following_waiting.set()
+            async with original_mutating(*args, **kwargs) as mutating_session:
+                yield mutating_session
+
+        monkeypatch.setattr(workspace_acp, "_mutating_session", track_mutating)
+        following = asyncio.create_task(workspace_acp.set_workspace(session.session_id, str(second)))
+        await wait_for(lambda: following_waiting.is_set() or following.done(), description="following queued on lock")
+        assert following_waiting.is_set() and not following.done()
+        closing = asyncio.create_task(server.close_session(session.session_id))
+        await wait_for(lambda: session.closing, description="close fences the next workspace change")
+        assert not changing.done() and not closing.done() and not following.done()
+        assert session.host.engine.workspace.primary_cwd == str(first)
+        release.set()
+        result = await changing
+        assert result["primaryCwd"] == str(first)
+        with pytest.raises(AcpSessionError, match="not active"):
+            await following
+        await closing
+        updates = [data for method, data in client.ext_notifications if method == "chrys/runtime_update"]
+        assert len(updates) == 1
+        assert session.cwd == str(first)
+    finally:
+        release.set()
+        await asyncio.gather(
+            *(task for task in (changing, closing, following) if task is not None), return_exceptions=True
+        )
+
+
+async def test_cold_load_readable_history_without_runtime_fails_without_registering_host(
+    workspace_acp, connected_acp, tmp_path, monkeypatch
+):
+    from chrys.foundation.events.types import Error, SessionRestore
+
+    sid = "readable-without-profile"
+    await workspace_acp.state_store.save_session(sid, {"messages": []}, primary_cwd=str(tmp_path))
+    server, _client = connected_acp
+    start_host = workspace_acp._start_host
+    requests, errors, hosts = [], [], []
+
+    async def receive_request(event):
+        requests.append(event)
+
+    async def receive_error(event):
+        errors.append(event)
+
+    async def capture_start(host, warnings):
+        hosts.append(host)
+        await host.event_bus.subscribe(SessionRestore, receive_request)
+        await host.event_bus.subscribe(Error, receive_error)
+        await start_host(host, warnings)
+
+    monkeypatch.setattr(workspace_acp, "_start_host", capture_start)
+    with pytest.raises(RequestError, match="no live runtime") as failure:
+        await server.load_session(sid, cwd=str(tmp_path))
+    assert failure.value.code == -32602
+    assert len(requests) == 1
+    result = requests[0].result
+    assert result is not None and result.error is None and result.runtime_session_id is None
+    assert errors == []
+    assert sid not in workspace_acp._sessions
+    assert hosts[0].engine.current.loaded is None
+    assert hosts[0].engine.session.shutting_down is True
+    assert await workspace_acp.state_store.load_session(sid) is not None

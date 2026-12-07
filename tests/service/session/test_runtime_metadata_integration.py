@@ -1005,11 +1005,16 @@ async def test_session_clear_failure_keeps_session_and_never_starts_new(
     held = FileLock(store_module.session_write_lock_path(tmp_path, sid), timeout=1.0)
     held.acquire()
     try:
-        await bus.publish(SessionClear(session_id=sid))
+        await bus.publish(transition_command := SessionClear(session_id=sid))
     finally:
         held.release()
 
-    assert [e.code for e in errors] == ["session_clear_failed"]
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        e.code
+        for e in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == ["session_clear_failed"]
     assert deleted == []
     assert engine.session.session_id == sid
     assert engine.session.guard.owns(sid)
@@ -1073,9 +1078,14 @@ async def test_session_clear_refuses_non_active_session(
     await engine.start(_CODE)
     sid = engine.session.session_id
 
-    await bus.publish(SessionClear(session_id="other"))
+    await bus.publish(transition_command := SessionClear(session_id="other"))
 
-    assert [e.code for e in errors] == ["session_clear_failed"]
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        e.code
+        for e in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == ["session_clear_failed"]
     assert deleted == []
     assert engine.session.session_id == sid
     assert await store.load_session("other") is not None

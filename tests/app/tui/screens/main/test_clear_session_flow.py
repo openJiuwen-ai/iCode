@@ -21,7 +21,7 @@ from chrys.app.tui.screens.main.state import (
     SubmitCoordinator,
 )
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import Error, SessionClear, SessionDeleted
+from chrys.foundation.events.types import Error, SessionClear, SessionDeleted, SessionTransitionResult
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.state.store import JsonFileStateStore
@@ -241,12 +241,14 @@ def test_clear_confirmed_after_session_changed_does_not_delete() -> None:
 
 def _make_clear_screen(bus: EventBus, loading: list[bool], creating: list[bool]) -> SimpleNamespace:
     return SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(has_messages=True)),
         _services=MainScreenServices(bus=bus),
         notify=lambda *_args, **_kwargs: None,
         _set_agent_loading=loading.append,
         _set_creating_new_session=creating.append,
         _debug=lambda *_args: None,
+        query_one=lambda cls: SimpleNamespace(locked=True, unlock_and_keep=lambda: None),
     )
 
 
@@ -261,6 +263,9 @@ def test_delete_current_and_new_publishes_session_clear_with_input_blocked() -> 
     async def fake_backend(event: SessionClear) -> None:
         seen.append((event.session_id, screen._state.run.agent_loading, screen._state.session.creating_new_session))
         await bus.publish(SessionDeleted(session_id=event.session_id))
+        event.result = SessionTransitionResult(
+            request_id=event.event_id, session_id=event.session_id, committed=True, runtime_session_id="new-session"
+        )
 
     async def run() -> None:
         await bus.subscribe(SessionClear, fake_backend)
@@ -269,22 +274,26 @@ def test_delete_current_and_new_publishes_session_clear_with_input_blocked() -> 
     asyncio.run(run())
 
     assert seen == [("session-1", True, True)]
-    # Acknowledged delete: the fresh session's own load/ready events own the
-    # flags from here, so nothing is reset optimistically.
-    assert loading == [True]
-    assert creating == [True]
-    assert screen._state.session.creating_new_session is True
+    # Completion comes from the original command, even without load/ready observers.
+    assert loading == [True, False]
+    assert creating == [True, False]
+    assert screen._state.session.creating_new_session is False
 
 
-def test_delete_current_and_new_without_ack_resets_new_session_state() -> None:
-    """No ``SessionDeleted`` acknowledgement means nothing was deleted: undo the optimistic UI state."""
+def test_delete_current_and_new_refusal_resets_new_session_state() -> None:
+    """A refused command retains the runtime and releases the optimistic UI state."""
     bus = EventBus()
     loading: list[bool] = []
     creating: list[bool] = []
     screen = _make_clear_screen(bus, loading, creating)
 
     async def failing_backend(event: SessionClear) -> None:
-        await bus.publish(Error(code="session_clear_failed", message="Failed to delete session: boom"))
+        event.result = SessionTransitionResult(
+            request_id=event.event_id,
+            session_id=event.session_id,
+            runtime_session_id=event.session_id,
+            error=Error(code="session_clear_failed", message="Failed to delete session: boom"),
+        )
 
     async def run() -> None:
         await bus.subscribe(SessionClear, failing_backend)
@@ -314,6 +323,7 @@ def test_delete_current_and_new_is_ignored_while_busy(running: bool, loading: bo
         published.append(event)
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(
             run=RunState(agent_running=running, agent_loading=loading, has_messages=True),
             submit=SubmitCoordinator(active=submitting),
@@ -372,6 +382,7 @@ def test_session_clear_error_toasts_and_keeps_session_without_retry_mode() -> No
 
     state = MainScreenState(run=RunState(agent_loading=True), session=SessionViewState(creating_new_session=True))
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _set_agent_running=running.append,
         _set_agent_loading=loading.append,
@@ -384,9 +395,17 @@ def test_session_clear_error_toasts_and_keeps_session_without_retry_mode() -> No
     handler = make_backend_handler(screen)
     handler._agent_load_dialog = None
 
-    asyncio.run(handler.on_error(Error(code="session_clear_failed", message="Failed to delete session: boom")))
+    asyncio.run(
+        handler.finish_transition(
+            SessionTransitionResult(
+                request_id="clear",
+                runtime_session_id="original",
+                error=Error(code="session_clear_failed", message="Failed to delete session: boom"),
+            )
+        )
+    )
 
-    assert notifications == [("Clear Session", "error", "The current session was kept: Failed to delete session: boom")]
+    assert notifications == [("Warning", "error", "Failed to delete session: boom")]
     assert loading == [False]
     assert creating == [False]
     assert state.session.creating_new_session is False
@@ -395,3 +414,794 @@ def test_session_clear_error_toasts_and_keeps_session_without_retry_mode() -> No
     assert flashes == []
     assert errors_added == []
     assert input_bar.retry_mode is False
+
+
+async def test_successful_noop_releases_the_new_session_ui():
+    state = MainScreenState(session=SessionViewState(creating_new_session=True))
+    screen = SimpleNamespace(
+        is_mounted=True, _state=state, query_one=lambda _cls: SimpleNamespace(locked=False), _debug=lambda *_args: None
+    )
+    handler = make_backend_handler(screen)
+    await handler.finish_transition(SessionTransitionResult(request_id="new", runtime_session_id="original"))
+    assert not state.session.creating_new_session
+    assert not state.session.restoring_session and state.session.load_owner is None
+
+
+async def test_new_session_preflight_blocks_concurrent_resume_and_cleans_up_on_failure(tmp_path):
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import SessionNew
+    from chrys.service.state.store import JsonFileStateStore
+
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path)
+    state = MainScreenState()
+    notifications: list[str] = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_new(command: SessionNew) -> None:
+        entered.set()
+        await release.wait()
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            runtime_session_id="original",
+            error=Error(code="workspace_primary_missing", message="primary missing"),
+        )
+
+    await bus.subscribe(SessionNew, hold_new)
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        _services=MainScreenServices(bus=bus, state_store=store),
+        query_one=lambda _cls: SimpleNamespace(locked=False),
+        notify=lambda message, **_kwargs: notifications.append(str(message)),
+        _debug=lambda *_args: None,
+    )
+    handler = make_backend_handler(screen)
+    screen._events = handler
+    sessions = make_session_handler(screen)
+    task = asyncio.create_task(sessions.create_new_session())
+    try:
+        await entered.wait()
+        assert state.run.agent_loading is True
+        assert state.session.creating_new_session is True
+        # Concurrent /resume must be refused while /new holds agent_loading during preflight.
+        await sessions.resume_session("missing-id")
+        assert state.session.load_owner is None
+        assert state.session.restoring_session is False
+        release.set()
+        await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert state.run.agent_loading is False
+    assert state.session.creating_new_session is False
+    assert notifications == ["primary missing"]
+
+
+async def test_uncommitted_finish_transition_preserves_concurrent_restore_loading():
+    restore_owner = object()
+    state = MainScreenState(
+        run=RunState(agent_loading=True),
+        session=SessionViewState(restoring_session=True, load_owner=restore_owner),
+    )
+    notifications: list[str] = []
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        query_one=lambda _cls: SimpleNamespace(locked=False),
+        notify=lambda message, **_kwargs: notifications.append(str(message)),
+        _debug=lambda *_args: None,
+    )
+    handler = make_backend_handler(screen)
+    await handler.finish_transition(
+        SessionTransitionResult(
+            request_id="chdir",
+            runtime_session_id="original",
+            error=Error(code="workspace_change_failed", message="dir failed"),
+        )
+    )
+    assert state.session.load_owner is restore_owner
+    assert state.session.restoring_session is True
+    assert state.run.agent_loading is True
+    assert notifications == ["dir failed"]
+
+    # A committed /new finishing after SessionReady (e.g. after session_start hook)
+    # must also preserve a newer /resume that started once SessionReady closed loading.
+    await handler.finish_transition(
+        SessionTransitionResult(request_id="old-new", committed=True, runtime_session_id="new-session")
+    )
+    assert state.session.load_owner is restore_owner
+    assert state.session.restoring_session is True
+    assert state.run.agent_loading is True
+
+
+def test_try_claim_transition_refuses_overwrite_and_reentry():
+    state = MainScreenState()
+    changes: list[bool] = []
+    state.session.on_transition_change = lambda: changes.append(state.transition_busy)
+    token = object()
+    claim = state.session.try_claim_transition(token)
+    assert claim is not None
+    with claim:
+        assert state.session.foreground_transition is token
+        assert state.transition_busy is True
+        assert state.session.try_claim_transition() is None
+        assert state.session.try_claim_transition(token) is None
+        assert state.session.foreground_transition is token
+    assert state.session.foreground_transition is None
+    assert state.transition_busy is False
+    assert changes == [True, False]
+
+    # A failing UI callback must not leak the claim or mask exceptions on release.
+    def boom() -> None:
+        raise RuntimeError("ui sync failed")
+
+    state.session.on_transition_change = boom
+    claim2 = state.session.try_claim_transition(token)
+    assert claim2 is not None
+    with claim2:
+        assert state.session.foreground_transition is token
+    assert state.session.foreground_transition is None
+    assert state.transition_busy is False
+
+
+async def test_slow_session_start_hook_serializes_follow_up_new_clear_resume_and_input(tmp_path):
+    """During a slow session_start hook after SessionReady, foreground_transition blocks follow-ups."""
+    from chrys.app.tui.screens.main.input_flow import InputFlowController
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import SessionClear, SessionNew
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.support.waiting import wait_for
+
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path)
+    state = MainScreenState()
+    published_new: list[SessionNew] = []
+    published_clear: list[SessionClear] = []
+    restored_drafts: list[object] = []
+    hook_entered, hook_release = asyncio.Event(), asyncio.Event()
+
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        _services=MainScreenServices(bus=bus, state_store=store),
+        query_one=lambda _cls: SimpleNamespace(locked=False, is_mounted=True),
+        notify=lambda *_a, **_k: None,
+        _debug=lambda *_args: None,
+    )
+    handler = make_backend_handler(screen)
+    screen._events = handler
+    sessions = make_session_handler(screen)
+
+    async def handle_new(command: SessionNew) -> None:
+        published_new.append(command)
+        # Simulate SessionReady finishing the loading modal while session_start hook still runs.
+        handler.set_agent_loading(False)
+        state.session.creating_new_session = False
+        hook_entered.set()
+        await hook_release.wait()
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            committed=True,
+            runtime_session_id="new-session",
+        )
+
+    async def handle_clear(command: SessionClear) -> None:
+        published_clear.append(command)
+
+    await bus.subscribe(SessionNew, handle_new)
+    await bus.subscribe(SessionClear, handle_clear)
+
+    async def _noop(*_a, **_k) -> None:
+        return None
+
+    flow = InputFlowController(
+        state=state,
+        services=screen._services,
+        view=SimpleNamespace(restore_input_draft=restored_drafts.append),  # type: ignore[arg-type]
+        start_worker=lambda fn: fn,
+        handle_agent_message=_noop,
+        handle_agent_content=_noop,
+        handle_error=_noop,
+        handle_turn_event=_noop,
+        handle_answer_withdrawn=_noop,
+        set_agent_running=lambda _v: None,
+        set_has_messages=lambda _v: None,
+        clear_workspace_marker=lambda: None,
+        clear_pending_questions=lambda: None,
+        commit_profile_switch_marker=lambda: None,
+        post_gc_message=lambda _m: None,
+        debug=lambda *_a: None,
+        pending_switch=lambda _d: None,
+        model_left_out=lambda: None,
+        show_error_notice=lambda _e: None,
+    )
+
+    task = asyncio.create_task(sessions.create_new_session())
+    try:
+        await wait_for(lambda: hook_entered.is_set() or task.done())
+        assert hook_entered.is_set() and not task.done()
+        # SessionReady cleared agent_loading, yet foreground_transition keeps the slot claimed.
+        assert state.run.agent_loading is False
+        assert state.session.foreground_transition is not None
+        assert state.transition_busy is True
+
+        # Follow-up /new, /clear, /resume, submit, and retry are all refused cleanly.
+        await sessions.create_new_session()
+        await sessions.delete_current_and_new("new-session")
+        await sessions.resume_session("missing-id")
+        await flow.send_user_message("hello")
+        assert flow._begin_retry("continue") is None
+        assert len(published_new) == 1
+        assert published_clear == []
+        assert state.session.restoring_session is False
+        assert state.submit.active is False
+        assert restored_drafts == ["hello"]
+
+        hook_release.set()
+        await task
+    finally:
+        hook_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert state.session.foreground_transition is None
+    assert state.transition_busy is False
+
+
+async def test_resume_workflow_session_releases_chat_claim_before_mode_switch(tmp_path, monkeypatch):
+    """Resuming a workflow session from chat must release foreground_transition before switching mode."""
+    from chrys.app.tui.screens.main import session_handlers as sh_mod
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.foundation.events.bus import EventBus
+    from chrys.service.state.store import JsonFileStateStore
+
+    state = MainScreenState()
+    observed_claim_on_workflow_open: list[object | None] = []
+    workflow_meta = SimpleNamespace(session_id="wf-1", kind="workflow", primary_cwd=str(tmp_path))
+
+    async def fake_lookup(_store, _selector):
+        return workflow_meta
+
+    monkeypatch.setattr(sh_mod, "lookup_session", fake_lookup)
+
+    async def restore_workflow(session_id: str, *, open_from_chat: bool = False) -> None:
+        assert session_id == "wf-1" and open_from_chat is True
+        observed_claim_on_workflow_open.append(state.session.foreground_transition)
+
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        _services=MainScreenServices(bus=EventBus(), state_store=JsonFileStateStore(tmp_path)),
+        app=SimpleNamespace(is_running=True, push_screen=lambda *_a, **_k: None),
+        query_one=lambda _cls: SimpleNamespace(
+            locked=False,
+            is_mounted=True,
+            snapshot=dict,
+            restore=lambda _s: None,
+            start_run=lambda: None,
+            show=lambda *_a, **_k: None,
+            lock=lambda *_a, **_k: None,
+            unlock_and_keep=lambda: None,
+            set_clipboard_image_dir=lambda *_a, **_k: None,
+            clear_status=lambda: None,
+        ),
+        notify=lambda *_a, **_k: None,
+        _debug=lambda *_a: None,
+    )
+    handler = make_backend_handler(screen)
+    screen._events = handler
+    sessions = make_session_handler(screen)
+    monkeypatch.setattr(sessions._view, "restore_workflow_session", restore_workflow)
+
+    await sessions.resume_session("wf-1")
+    assert observed_claim_on_workflow_open == [None]
+    assert state.session.foreground_transition is None
+
+
+async def test_chdir_cancel_after_agent_load_started_releases_claim_and_loading(tmp_path):
+    """Uncommitted /chdir cancel after AgentLoadStarted must still settle and release claim/loading."""
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.app.tui.screens.main.workspace_actions import WorkspaceCallbacks, WorkspaceController
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import AgentLoadStarted, WorkspaceChange
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.support.waiting import wait_for
+
+    bus = EventBus()
+    state = MainScreenState()
+    entered, release = asyncio.Event(), asyncio.Event()
+    notifications: list[str] = []
+
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        _services=MainScreenServices(bus=bus, state_store=JsonFileStateStore(tmp_path)),
+        app=SimpleNamespace(is_running=True, push_screen=lambda *_a, **_k: None),
+        query_one=lambda _cls: SimpleNamespace(
+            locked=False,
+            is_mounted=True,
+            snapshot=dict,
+            restore=lambda _s: None,
+            start_run=lambda: None,
+            show=lambda *_a, **_k: None,
+            lock=lambda *_a, **_k: None,
+            unlock_and_keep=lambda: None,
+            set_clipboard_image_dir=lambda *_a, **_k: None,
+            clear_status=lambda: None,
+        ),
+        notify=lambda message, **_kwargs: notifications.append(str(message)),
+        _debug=lambda *_args: None,
+    )
+    handler = make_backend_handler(screen)
+    handler._agent_load_dialog = None
+
+    async def start_then_wait(command: WorkspaceChange) -> None:
+        await handler.on_agent_load_started(AgentLoadStarted(operation="workspace_change"))
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            command.result = SessionTransitionResult(
+                request_id=command.event_id,
+                runtime_session_id="original",
+                error=Error(code="workspace_change_cancelled", message="cancelled"),
+            )
+            raise
+
+    await bus.subscribe(WorkspaceChange, start_then_wait)
+    controller = WorkspaceController(
+        state=state,
+        services=screen._services,
+        view=SimpleNamespace(notify=lambda *_a, **_k: None),  # type: ignore[arg-type]
+        callbacks=WorkspaceCallbacks(
+            start_worker=lambda fn: fn,
+            debug=lambda *_a: None,
+            finish_transition=handler.finish_transition,
+        ),
+    )
+    target = tmp_path / "dest"
+    target.mkdir()
+    task = asyncio.create_task(controller.apply_chdir(str(target)))
+    try:
+        await wait_for(lambda: entered.is_set() or task.done())
+        assert entered.is_set() and not task.done()
+        assert state.run.agent_loading is True
+        assert state.session.foreground_transition is not None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert state.session.foreground_transition is None
+    assert state.run.agent_loading is False
+    assert state.transition_busy is False
+    assert notifications == ["cancelled"]
+
+
+async def test_restore_agent_load_started_preserves_attempt_owner_across_precommit_failure_and_cancel(tmp_path):
+    """AgentLoadStarted(restore) must keep the restore attempt as load_owner so failure/cancel cleans up."""
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import AgentLoadStarted, Error, SessionRestore
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.support.waiting import wait_for
+
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path)
+    state = MainScreenState()
+    state.runtime.main_usage_source_id = "original-session"
+    clipboard_dirs: list[object] = []
+    entered, release = asyncio.Event(), asyncio.Event()
+    mode = "fail"
+    published: list[SessionRestore] = []
+
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        _services=MainScreenServices(bus=bus, state_store=store),
+        query_one=lambda _cls: SimpleNamespace(
+            locked=False,
+            is_mounted=True,
+            snapshot=dict,
+            start_run=lambda: None,
+            show=lambda *_a, **_k: None,
+            restore_snapshot=lambda *_a, **_k: None,
+            set_clipboard_image_dir=clipboard_dirs.append,
+            focus_input=lambda: None,
+        ),
+        app=SimpleNamespace(push_screen=lambda *_a, **_k: None),
+        notify=lambda *_a, **_k: None,
+        _debug=lambda *_args: None,
+    )
+    handler = make_backend_handler(screen)
+    screen._events = handler
+    sessions = make_session_handler(screen)
+
+    async def handle_restore(command: SessionRestore) -> None:
+        published.append(command)
+        await handler.on_agent_load_started(AgentLoadStarted(operation="restore", session_id=command.session_id))
+        if mode == "fail":
+            # Pre-commit build failure without AgentLoadFailed: original runtime survives.
+            command.result = SessionTransitionResult(
+                request_id=command.event_id,
+                committed=False,
+                runtime_session_id="original-session",
+                error=Error(code="session_restore_failed", message="build failed"),
+            )
+            return
+        if mode == "cancel":
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                command.result = SessionTransitionResult(
+                    request_id=command.event_id,
+                    committed=False,
+                    runtime_session_id="original-session",
+                    error=Error(code="session_restore_cancelled", message="cancelled"),
+                )
+                raise
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            committed=True,
+            runtime_session_id=command.session_id,
+        )
+
+    await bus.subscribe(SessionRestore, handle_restore)
+
+    # 1. Pre-commit build failure must clear load_owner & restoring_session and restore clipboard dir.
+    await sessions.do_session_restore("target-1", primary_cwd=str(tmp_path))
+    assert state.session.load_owner is None
+    assert state.session.restoring_session is False
+    assert state.session.foreground_transition is None
+    assert state.run.agent_loading is False
+    assert clipboard_dirs[-1] == store.session_dir("original-session") / "attachments" / "clipboard"
+
+    # 2. Cancel after AgentLoadStarted must also clear load_owner & restoring_session.
+    mode = "cancel"
+    task = asyncio.create_task(sessions.do_session_restore("target-2", primary_cwd=str(tmp_path)))
+    try:
+        await wait_for(lambda: entered.is_set() or task.done())
+        assert entered.is_set() and not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert state.session.load_owner is None
+    assert state.session.restoring_session is False
+    assert state.session.foreground_transition is None
+    assert state.run.agent_loading is False
+
+    # 3. Pre-commit build failure with no prior session installed clears clipboard dir to None.
+    state.runtime.main_usage_source_id = ""
+    mode = "fail"
+    await sessions.do_session_restore("target-empty", primary_cwd=str(tmp_path))
+    assert state.session.load_owner is None
+    assert state.session.foreground_transition is None
+    assert clipboard_dirs[-1] is None
+
+    # 4. An immediate follow-up restore must not be blocked by stale load ownership.
+    state.runtime.main_usage_source_id = "original-session"
+    mode = "ok"
+    await sessions.do_session_restore("target-3", primary_cwd=str(tmp_path))
+    assert [cmd.session_id for cmd in published] == ["target-1", "target-2", "target-empty", "target-3"]
+    assert state.session.load_owner is None
+    assert state.session.foreground_transition is None
+
+
+async def test_startup_restore_holds_foreground_transition_until_settled(tmp_path):
+    """Startup --session restore also holds foreground_transition until its command settles."""
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import SessionRestore
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.support.waiting import wait_for
+
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path)
+    state = MainScreenState(run=RunState(agent_loading=True))
+    hook_entered, hook_release = asyncio.Event(), asyncio.Event()
+
+    async def begin_session_restore_load(_session_id: str) -> None:
+        return None
+
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        _services=MainScreenServices(bus=bus, state_store=store),
+        _events=SimpleNamespace(begin_session_restore_load=begin_session_restore_load),
+    )
+    sessions = make_session_handler(screen)
+
+    async def handle_restore(command: SessionRestore) -> None:
+        # Simulate history replay ending agent_loading while session_restored hook still runs.
+        state.run.agent_loading = False
+        hook_entered.set()
+        await hook_release.wait()
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            committed=True,
+            runtime_session_id="startup-session",
+        )
+
+    await bus.subscribe(SessionRestore, handle_restore)
+    task = asyncio.create_task(
+        sessions.do_session_restore("startup-session", allow_while_loading=True, primary_cwd=str(tmp_path))
+    )
+    try:
+        await wait_for(lambda: hook_entered.is_set() or task.done())
+        assert hook_entered.is_set() and not task.done()
+        assert state.run.agent_loading is False
+        assert state.session.foreground_transition is not None
+        assert state.transition_busy is True
+        hook_release.set()
+        result = await task
+    finally:
+        hook_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert isinstance(result, SessionTransitionResult) and result.committed
+    assert state.session.foreground_transition is None
+    assert state.transition_busy is False
+
+
+def test_navigation_and_suggestions_respect_transition_busy_vs_agent_loading(tmp_path):
+    """During a post-modal slow hook, read-only navigation works while mutating actions and suggestions wait."""
+    from chrys.app.tui.screens.main.navigation import CLEAR_SESSION_TITLE, MainNavigationController
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.app.tui.screens.main.suggestions import SuggestionCallbacks, SuggestionHandler
+    from chrys.app.tui.widgets.chrome.commands import SlashCommandDef
+    from chrys.foundation.events.bus import EventBus
+    from chrys.service.state.store import JsonFileStateStore
+
+    state = MainScreenState()
+    services = MainScreenServices(bus=EventBus(), state_store=JsonFileStateStore(tmp_path))
+    nav_calls: list[str] = []
+
+    async def _noop(*_a, **_k) -> None:
+        return None
+
+    nav = MainNavigationController(
+        services=services,
+        view=SimpleNamespace(  # type: ignore[arg-type]
+            open_log_viewer=lambda: nav_calls.append("logs"),
+            toggle_sidebar=lambda: nav_calls.append("sidebar"),
+            open_sessions_screen=lambda *_a, **_k: nav_calls.append("sessions"),
+            current_session_id=lambda: "sid-1",
+            open_confirm_dialog=lambda *_a, **_k: nav_calls.append("confirm"),
+            notify=lambda *_a, **_k: nav_calls.append("notify"),
+        ),
+        is_agent_loading=lambda: state.run.agent_loading,
+        is_transition_busy=lambda: state.transition_busy,
+        is_agent_running=lambda: False,
+        is_submit_pending=lambda: False,
+        is_workflow_mode=lambda: False,
+        has_messages=lambda: True,
+        is_dashboard_visible=lambda: False,
+        set_interrupt_confirm_active=lambda _v: None,
+        publish_interrupt=lambda: None,
+        dismiss_suggestions=lambda: False,
+        cancel_pending_injection=lambda: False,
+        delete_current_and_new=_noop,
+        restore_session=_noop,
+        flush_notifications=_noop,
+        start_worker=lambda fn: fn,
+        debug=lambda *_a: None,
+    )
+
+    input_values: list[str] = ["/"]
+    executed: list[str] = []
+    updated_disabled: list[set[str] | None] = []
+    suggestions = SuggestionHandler(
+        state=state,
+        services=services,
+        view=SimpleNamespace(  # type: ignore[arg-type]
+            is_attached=False,
+            input_value=lambda: input_values[-1],
+            set_input_value=input_values.append,
+            hide_suggestions=lambda: None,
+            show_suggestions=lambda *_a, **_k: executed.append("show"),
+            update_suggestions=lambda _items, *, disabled=None, **_k: updated_disabled.append(disabled),
+        ),
+        command_actions=SimpleNamespace(),  # type: ignore[arg-type]
+        callbacks=SuggestionCallbacks(
+            notify_warning=lambda *_a: None,
+            start_worker=lambda fn: fn,
+            submit_user_text=lambda t: executed.append(f"submit:{t}"),
+            start_agent_profile_switch=lambda a: executed.append(f"agent:{a}"),
+            start_model_profile_switch=lambda m: executed.append(f"model:{m}"),
+        ),
+        buddy_view=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    suggestions._slash_commands = [
+        SlashCommandDef(
+            name="clear", description=CLEAR_SESSION_TITLE.bind(), action=lambda _a: executed.append("clear")
+        )
+    ]
+
+    claim = state.session.try_claim_transition(object())
+    assert claim is not None
+    with claim:
+        # Read-only navigation remains usable once the loading modal closed.
+        nav.show_log_viewer()
+        nav.toggle_sidebar()
+        assert nav_calls == ["logs", "sidebar"]
+        # Mutating/trajectory navigation stays gated while the foreground transition settles.
+        nav.sessions()
+        nav.clear_session()
+        assert nav.can_toggle_trajectory_dashboard() is False
+        assert nav_calls == ["logs", "sidebar"]
+        # Suggestions do not open #/$ pickers or clear/execute commands while transition_busy.
+        assert suggestions._disabled_commands() == {"clear"}
+        suggestions.on_agent_triggered()
+        suggestions.on_model_triggered()
+        suggestions.on_suggestion_selected("commands", "clear", execute=True)
+        suggestions.on_suggestion_selected("agents", "Code", execute=True)
+        suggestions.on_suggestion_selected("models", "fast", execute=True)
+        assert executed == []
+        assert input_values == ["/"]
+        # An open "/" command list stays disabled during the hook and re-enables on release.
+        suggestions._suggestion_mode = "commands"
+        suggestions.refresh_command_availability()
+        assert updated_disabled[-1] == {"clear"}
+
+    assert nav.can_toggle_trajectory_dashboard() is True
+    assert suggestions._disabled_commands() == set()
+    suggestions.refresh_command_availability()
+    assert updated_disabled[-1] == set()
+
+    # InputBar does not swallow "!" into a dropped ShellModeRequested while agent_loading/transition_busy is True.
+    from chrys.app.tui.widgets.chrome.input_bar import InputBar
+
+    bar = InputBar()
+    bar.set_reactive(InputBar.agent_running, False)
+    bar.set_reactive(InputBar.agent_loading, True)
+    assert bar._request_shell_mode() is False
+
+
+async def test_chdir_failure_preserves_same_session_settings_reload_load_dialog(tmp_path):
+    """A failing /chdir must not close a loading dialog owned by a same-session SettingsReload."""
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.app.tui.screens.main.workspace_actions import WorkspaceCallbacks, WorkspaceController
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import AgentLoadStarted, Error, WorkspaceChange
+    from chrys.service.state.store import JsonFileStateStore
+
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path)
+    state = MainScreenState()
+    state.runtime.main_usage_source_id = "same-session"
+    notifications: list[str] = []
+    settings_reload_owner: list[object | None] = []
+
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        _services=MainScreenServices(bus=bus, state_store=store),
+        query_one=lambda _cls: SimpleNamespace(
+            locked=False,
+            is_mounted=True,
+            snapshot=dict,
+            start_run=lambda: None,
+            show=lambda *_a, **_k: None,
+            restore_snapshot=lambda *_a, **_k: None,
+            set_clipboard_image_dir=lambda *_a, **_k: None,
+            focus_input=lambda: None,
+        ),
+        app=SimpleNamespace(push_screen=lambda *_a, **_k: None),
+        notify=lambda message, **_k: notifications.append(str(message)),
+        _debug=lambda *_args: None,
+    )
+    handler = make_backend_handler(screen)
+    handler._agent_load_dialog = None
+
+    async def fail_after_settings_reload(command: WorkspaceChange) -> None:
+        # While /chdir is checking the destination asynchronously, a same-session SettingsReload opens a load dialog.
+        await handler.on_agent_load_started(AgentLoadStarted(operation="settings_reload"))
+        settings_reload_owner.append(state.session.load_owner)
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            committed=False,
+            runtime_session_id="same-session",
+            error=Error(code="workspace_change_failed", message="dir unavailable"),
+        )
+
+    await bus.subscribe(WorkspaceChange, fail_after_settings_reload)
+    controller = WorkspaceController(
+        state=state,
+        services=screen._services,
+        view=SimpleNamespace(notify=lambda *_a, **_k: None),  # type: ignore[arg-type]
+        callbacks=WorkspaceCallbacks(
+            start_worker=lambda fn: fn,
+            debug=lambda *_a: None,
+            finish_transition=handler.finish_transition,
+        ),
+    )
+    target = tmp_path / "dest"
+    target.mkdir()
+    await controller.apply_chdir(str(target))
+
+    assert settings_reload_owner and settings_reload_owner[0] is not None
+    assert state.session.load_owner is settings_reload_owner[0]
+    assert state.run.agent_loading is True
+    assert state.session.foreground_transition is None
+    assert notifications == ["dir unavailable"]
+
+
+async def test_settings_reload_superseding_resume_lookup_does_not_leave_ui_blocked(tmp_path, monkeypatch):
+    """If SettingsReload overtakes /resume during slow disk lookup, UI unblocks as soon as reload finishes."""
+    from chrys.app.tui.screens.main import session_handlers as sh_mod
+    from chrys.app.tui.screens.main.state import MainScreenServices
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import AgentLoadStarted, SessionRestore
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.support.waiting import wait_for
+
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path)
+    state = MainScreenState()
+    lookup_entered, lookup_release = asyncio.Event(), asyncio.Event()
+    published: list[SessionRestore] = []
+
+    async def handle_restore(command: SessionRestore) -> None:
+        published.append(command)
+
+    await bus.subscribe(SessionRestore, handle_restore)
+
+    async def slow_lookup(_store, _selector):
+        lookup_entered.set()
+        await lookup_release.wait()
+        return SimpleNamespace(session_id="stale-session", kind="chat", primary_cwd=str(tmp_path))
+
+    monkeypatch.setattr(sh_mod, "lookup_session", slow_lookup)
+
+    screen = SimpleNamespace(
+        is_mounted=True,
+        _state=state,
+        _services=MainScreenServices(bus=bus, state_store=store),
+        query_one=lambda _cls: SimpleNamespace(
+            locked=False,
+            is_mounted=True,
+            snapshot=dict,
+            start_run=lambda: None,
+            show=lambda *_a, **_k: None,
+            restore_snapshot=lambda *_a, **_k: None,
+            set_clipboard_image_dir=lambda *_a, **_k: None,
+            focus_input=lambda: None,
+        ),
+        app=SimpleNamespace(push_screen=lambda *_a, **_k: None),
+        notify=lambda *_a, **_k: None,
+        _debug=lambda *_args: None,
+    )
+    handler = make_backend_handler(screen)
+    screen._events = handler
+    sessions = make_session_handler(screen)
+
+    task = asyncio.create_task(sessions.resume_session("stale-session"))
+    try:
+        await wait_for(lambda: lookup_entered.is_set() or task.done())
+        assert lookup_entered.is_set() and not task.done()
+        assert state.session.foreground_transition is None
+
+        # A settings reload overtakes the lookup modal and finishes before disk lookup returns.
+        await handler.on_agent_load_started(AgentLoadStarted(operation="settings_reload"))
+        handler.finish_agent_load()
+        assert state.run.agent_loading is False
+        assert state.session.foreground_transition is None
+        assert state.transition_busy is False
+
+        lookup_release.set()
+        await task
+    finally:
+        lookup_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert published == []
+    assert state.session.foreground_transition is None
+    assert state.transition_busy is False

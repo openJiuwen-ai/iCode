@@ -603,13 +603,14 @@ async def test_rollback_projects_the_restored_snapshot(tmp_path, target_turn: in
     await store.save_session("s1", after)
 
     class SnapshotManager(_FakeManager):
-        async def rollback(self, session_id, *, target_turn, revert_changes, selected_paths):
+        async def rollback(self, session_id, *, target_turn, revert_changes, selected_paths, synchronize=None):
             await store.save_session(session_id, {0: {}, 1: before, 2: after}[target_turn])
             return await super().rollback(
                 session_id,
                 target_turn=target_turn,
                 revert_changes=revert_changes,
                 selected_paths=selected_paths,
+                synchronize=synchronize,
             )
 
     manager = SnapshotManager(_FakeHost(event_bus=EventBus()))

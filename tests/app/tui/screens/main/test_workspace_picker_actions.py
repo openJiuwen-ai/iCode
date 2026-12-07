@@ -40,10 +40,11 @@ from chrys.foundation.events.types import (
     Error,
     SessionNew,
     SessionReady,
+    SessionRestore,
+    SessionTransitionResult,
     UserMessage,
     Warning,
     WorkspaceChange,
-    WorkspaceChangeFinished,
     WorkspaceOperation,
     WorkspaceUpdated,
 )
@@ -51,7 +52,7 @@ from chrys.foundation.models.background_tasks import BackgroundTaskView
 from chrys.foundation.models.workspace import WorkingDir
 from chrys.service.workspaces import registry as workspace_registry
 from tests.support.async_tasks import running_task
-from tests.support.event_capture import capture_events
+from tests.support.event_capture import capture_events, collect_events
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.rollback_spec import drain
 from tests.support.symlinks import symlink_or_skip
@@ -161,6 +162,7 @@ async def test_restore_refuses_workspace_change_after_user_confirmed_directory(l
     registry.set_session_workspace(sid, target.id)
     original_id = engine.session_id
     runtime = engine.current.require_loaded()
+    requests = await capture_events(engine.event_bus, SessionRestore)
     errors = await capture_events(engine.event_bus, Error)
     acquire = engine.session.guard.acquire_for_restore
 
@@ -177,7 +179,12 @@ async def test_restore_refuses_workspace_change_after_user_confirmed_directory(l
             await click_when_settled(pilot, "#confirm-yes")
             await restoring
 
-    (error,) = errors
+    (request,) = requests
+    result = request.result
+    assert result is not None
+    assert errors == []
+    error = result.error
+    assert error is not None
     assert (error.session_id, error.code) == (sid, "session_workspace_changed")
     await wait_for(
         lambda: (
@@ -895,12 +902,12 @@ async def test_entering_workspace_toasts_once_about_missing_references(live_work
     )
     if missing:
         await asyncio.to_thread(path.rmdir)
-    finished = await capture_events(main._services.bus, WorkspaceChangeFinished)
+    changes = await capture_events(main._services.bus, WorkspaceChange)
     composer = main.query_one(InputBar)
     composer.value = "/workspace switch Target"
     await composer.action_submit()
     await wait_for(
-        lambda: main._state.workspace.workspace_id == target.id and bool(finished),
+        lambda: main._state.workspace.workspace_id == target.id and bool(changes) and changes[-1].result is not None,
         pilot=pilot,
         timeout=ENGINE_TURN_TIMEOUT,
     )
@@ -909,6 +916,8 @@ async def test_entering_workspace_toasts_once_about_missing_references(live_work
     if locale == "zh-Hans":
         warning_prefix = "工作区“Target”有 1 个参考文件夹不存在"
         expected = f"{warning_prefix}：{path}"  # noqa: RUF001 - exact localized prose
+    if missing:
+        await wait_for(lambda: any(n.message.startswith(warning_prefix) for n in pilot.app._notifications), pilot=pilot)
     warnings = [notice for notice in pilot.app._notifications if notice.message.startswith(warning_prefix)]
     assert [(notice.message, notice.severity) for notice in warnings] == ([(expected, "warning")] if missing else [])
 
@@ -992,24 +1001,18 @@ async def test_reselecting_current_workspace_repairs_saved_membership_without_co
         await wait_for(lambda: pilot.app.screen is main, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT)
     from chrys.orchestration.engine.loader import AgentLoader
 
-    failed = await capture_events(engine.event_bus, WorkspaceChangeFinished)
+    changes = await capture_events(engine.event_bus, WorkspaceChange)
+    errors = await capture_events(engine.event_bus, Error)
     with monkeypatch.context() as patch:
         patch.setattr(AgentLoader, "build", create_autospec(AgentLoader.build, side_effect=RuntimeError("load failed")))
         composer = main.query_one(InputBar)
         composer.value = "/workspace switch Target"
         await composer.action_submit()
-        await wait_for(lambda: bool(failed), pilot=pilot)
-    await wait_for(
-        lambda: (
-            isinstance(pilot.app.screen, AgentLoadDialog)
-            and pilot.app.screen.is_mounted
-            and pilot.app.screen.query_one("#agent-load-ok", Button).display
-        ),
-        pilot=pilot,
-    )
-    await click_when_settled(pilot, "#agent-load-ok")
+        await wait_for(lambda: bool(changes) and changes[-1].result is not None, pilot=pilot)
     await wait_for(lambda: pilot.app.screen is main and not main._state.run.agent_loading, pilot=pilot)
-    assert failed[-1].error is not None
+    await wait_for(lambda: any("load failed" in n.message for n in pilot.app._notifications), pilot=pilot)
+    assert changes[-1].result.error is not None
+    assert errors == []
     assert registry.snapshot().workspace_id_for_session(engine.session_id) == target.id
     if assigned:
         added = tmp_path / "added-reference"
@@ -1622,12 +1625,14 @@ async def test_workspace_definition_survives_a_failed_runtime_preparation(live_w
         "build",
         create_autospec(AgentLoader.build, side_effect=RuntimeError("workspace preparation failed")),
     )
-    finished = await capture_events(engine.event_bus, WorkspaceChangeFinished)
+    changes = await capture_events(engine.event_bus, WorkspaceChange)
+    errors = await capture_events(engine.event_bus, Error)
     composer = main.query_one(InputBar)
     composer.value = f"/workspace {command}"
     await composer.action_submit()
-    await wait_for(lambda: bool(finished), pilot=pilot)
-    assert finished[-1].error is not None and "workspace preparation failed" in finished[-1].error.message
+    await wait_for(lambda: bool(changes) and changes[-1].result is not None, pilot=pilot)
+    assert changes[-1].result.error is not None and "workspace preparation failed" in changes[-1].result.error.message
+    assert errors == []
     assert registry.path.read_bytes() == original
     assert registry.snapshot().session_workspace(engine.session_id) == current
     assert engine.workspace == current
@@ -1662,6 +1667,98 @@ async def test_workspace_edit_commit_failure_returns_to_form(live_workspace_chat
     assert name.value == "Draft name"
     assert engine.current.require_loaded() is original
     assert registry.snapshot().workspace(current.id) == current
+
+
+async def test_workspace_editor_keeps_configuration_hint_in_the_form(live_workspace_chat, monkeypatch, tmp_path):
+    from chrys.foundation.config.errors import INVALID_SETTING, ConfigError
+    from chrys.foundation.events.types import Error
+    from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
+
+    pilot, main, engine, registry, current, _ = live_workspace_chat
+    await _open_workspace_editor(pilot, main, current)
+    dialog = pilot.app.screen
+    assert isinstance(dialog, WorkspaceEditDialog)
+    dialog.query_one(EnhancedInput).value = "Draft name"
+    reference = tmp_path / "new-reference"
+    reference.mkdir()
+    dialog._folders.append(str(reference))
+    save = dialog.query_one("#workspace-save", Button)
+    hint = SESSION_RESTART_FAILED.bind(detail="repair the model profile")
+    failure = ConfigError(INVALID_SETTING.bind(key="model.profile.active"), hint=hint)
+    stage = create_autospec(engine.lifecycle.stage_workspace_settings, side_effect=failure)
+    monkeypatch.setattr(engine.lifecycle, "stage_workspace_settings", stage)
+    commands = await capture_events(engine.event_bus, WorkspaceChange)
+    errors = await capture_events(engine.event_bus, Error)
+    terminals = []
+    await engine.event_bus.subscribe(SessionTransitionResult, lambda event: collect_events(terminals, event))
+    await click_when_settled(pilot, save)
+    error_label = dialog.query_one("#workspace-error", Static)
+    await wait_for(lambda: bool(commands) and commands[0].result is not None and not save.disabled, pilot=pilot)
+    assert stage.call_count == 1
+    assert commands[0].result.error is not None
+    assert commands[0].result.error.display_hint is hint
+    await wait_for(lambda: bool(error_label.render().plain) or pilot.app.screen is not dialog, pilot=pilot)
+    assert "repair the model profile" in error_label.render().plain
+
+    assert "Invalid value for model.profile.active." in error_label.render().plain
+    assert pilot.app.screen is dialog
+    assert registry.snapshot().workspace(current.id) == current
+    assert errors == [] and terminals == []
+    assert len(commands) == 1
+    assert commands[0].result is not None and commands[0].result.error.display_hint is hint
+
+
+@pytest.mark.parametrize("entry", ["cd", "picker"])
+async def test_stale_uncommitted_workspace_result_preserves_new_session_loading(workspace_main, tmp_path, entry):
+    from chrys.foundation.events.types import Error
+
+    app, pilot, main = workspace_main
+    bus = main._services.bus
+    await bus.publish(SessionReady(session_id="original", primary_cwd=str(tmp_path)), raise_handler_errors=True)
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    entered, release = asyncio.Event(), asyncio.Event()
+    commands = []
+
+    async def refuse_after_session_change(command: WorkspaceChange) -> None:
+        commands.append(command)
+        entered.set()
+        await release.wait()
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            session_id=command.session_id,
+            error=Error(code="workspace_change_cancelled", message="The session changed."),
+        )
+
+    await bus.subscribe(WorkspaceChange, refuse_after_session_change)
+    owner = main._workspace_picker._owner()
+    operation = (
+        main._workspace_actions.apply_chdir(str(destination))
+        if entry == "cd"
+        else main._workspace_picker._request_change(
+            WorkspaceChange(primary_cwd=str(destination), session_id="original"), owner
+        )
+    )
+    async with running_task(operation) as changing:
+        await wait_for(lambda: entered.is_set() or changing.done(), pilot=pilot)
+        assert entered.is_set() and not changing.done()
+        await bus.publish(SessionReady(session_id="replacement", primary_cwd=str(tmp_path)), raise_handler_errors=True)
+        main._set_agent_loading(True)
+        composer = main.query_one(InputBar)
+        composer.value = "new session draft"
+        composer.lock_with_text()
+        main._state.session.load_owner = "replacement-load"
+        before = tuple(app._notifications)
+        release.set()
+        await changing
+        assert commands[0].session_id == "original"
+        assert commands[0].result is not None and commands[0].result.committed is False
+        assert main._state.run.agent_loading is True
+        assert main._state.session.load_owner == "replacement-load"
+        assert composer.locked is True and composer.value == "new session draft"
+        assert tuple(app._notifications) == before
+        main._set_agent_loading(False)
+        composer.unlock_and_keep()
 
 
 @pytest.mark.parametrize("action", ["switch", "cd"])
@@ -1795,3 +1892,27 @@ async def test_picker_reopens_on_operated_row_or_current_workspace(live_workspac
             lambda: any("Another renamed" in reopened.render_line(y).text for y in range(reopened.size.height)),
             pilot=pilot,
         )
+
+
+async def test_workspace_definition_error_keeps_raw_reason_and_hint(workspace_main):
+    from chrys.foundation.config.errors import INVALID_SETTING
+    from chrys.foundation.i18n.formatting import format_message
+    from chrys.service.workspaces.registry import WorkspaceRegistryError
+
+    _app, _pilot, main = workspace_main
+    hint = INVALID_SETTING.bind(key="model.profile.active")
+
+    async def refuse(command):
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            runtime_session_id="current",
+            error=Error(code="workspace_change_failed", message="raw [workspace] failure", display_hint=hint),
+        )
+
+    await main._services.bus.subscribe(WorkspaceChange, refuse)
+    controller = main._workspace_picker
+    with pytest.raises(WorkspaceRegistryError) as raised:
+        await controller._apply_definition_change(WorkspaceChange(), controller._owner())
+    assert raised.value.display_message is not None
+    rendered = format_message(raised.value.display_message)
+    assert "raw [workspace] failure" in rendered and format_message(hint) in rendered

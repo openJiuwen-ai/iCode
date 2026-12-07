@@ -59,8 +59,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ROLLBACK_TITLE = msg("tui.rollback.title", fallback="Discard")
+_ROLLBACK_FAILED = msg("tui.rollback.failed", fallback="Discard failed: {error}", multiline=True)
 _CHECK_BINDING = msg("tui.binding.toggle_check", fallback="Check")
-_ROLLBACK_FAILED = msg("tui.rollback.failed", fallback="Discard failed: {error}")
 _NO_ROLLBACK_SNAPSHOTS = msg(
     "tui.rollback.no_snapshots",
     fallback="No saved turns are available to discard yet.",
@@ -173,10 +173,8 @@ class RollbackProgressModal(BaseDialog[None]):
         except Exception as exc:
             logger.exception("Rollback operation failed")
             self.notify(
-                self._render_message(_ROLLBACK_FAILED.bind(error=str(exc))),
-                title=self._render_message(ROLLBACK_TITLE.bind()),
+                self._render_message(_ROLLBACK_FAILED.bind(error=DisplayBlock(str(exc)))),
                 severity="error",
-                timeout=4,
                 markup=False,
             )
         finally:

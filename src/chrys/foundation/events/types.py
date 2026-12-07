@@ -340,15 +340,12 @@ class UserRollback(Event):
     selected_paths: list[str] | None = None
     """Paths to include when ``revert_changes`` is True.
 
-    Either ``None`` ("revert every path in the plan") or a non-empty
-    list restricting the revert to those paths.  The rollback modal
-    sends a concrete list when the user leaves files checked, and
-    ``None`` when ``revert_changes`` is False.  ``[]`` is not a supported
-    input — the modal collapses the "no files checked" case into
-    ``revert_changes=False, selected_paths=None``; any empty list arriving
-    from a server-side caller is treated as ``None`` by the engine.
-    Ignored when ``revert_changes`` is False.
+    ``None`` reverts every eligible path in the plan; an explicit list
+    restricts the revert to those paths (``[]`` reverts no files while still
+    discarding the turns).  Ignored when ``revert_changes`` is False.
     """
+
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
 @dataclass
@@ -464,9 +461,14 @@ class WorkspaceChange(Event):
     edit_workspace: WorkspaceDefinitionEdit | None = None
     """Save this edit when the runtime can adopt it."""
     report_error: bool = True
-    """Also publish the failure separately if the requester does not present its own reply."""
+    """Let the TUI requester present the result; False leaves presentation to its calling dialog.
+
+    Terminal failures are returned only in result, never broadcast separately.
+    """
     stop: asyncio.Event | None = None
     """Set by the requester to abandon the change. It acts only until the change first writes the registry or installs."""
+
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
 @dataclass
@@ -1590,6 +1592,8 @@ class SessionNew(Event):
     primary_cwd: str = ""
     confirmation: WorkspaceConfirmation | None = None
 
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
+
 
 @dataclass
 class SessionRestore(Event):
@@ -1617,6 +1621,8 @@ class SessionRestore(Event):
     require_leave_confirmation: bool = True
     confirmation: WorkspaceConfirmation | None = None
 
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
+
 
 @dataclass
 class SessionDelete(Event):
@@ -1631,13 +1637,15 @@ class SessionClear(Event):
 
     One fenced backend transition: prompt admission is closed for the whole
     operation, the deletion is acknowledged by ``SessionDeleted`` before the
-    fresh session starts, and a failed deletion keeps the current session
-    intact and reports ``Error(code="session_clear_failed")`` — the fresh
-    session is never started in that case.  ``session_id`` must be the
-    engine's active session.
+    fresh session starts. A failed deletion never starts a fresh session;
+    ``result.error`` reports the failure without a terminal broadcast. Before
+    deletion starts the archive is intact; after it starts, files may already
+    have been partially deleted. ``session_id`` must be the engine's active session.
     """
 
     session_id: str | None = ""
+
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
 @dataclass
@@ -1721,6 +1729,7 @@ class RollbackResult(Event):
     """
 
     session_id: str | None = ""
+    reached_target: bool = False
     target_turn: int = 0
     """Number of turns kept after the rollback (0 = session start)."""
 
@@ -1818,19 +1827,27 @@ class WorkspaceUpdated(Event):
     workspace: Workspace | None = None  # Set only when the session belongs to a workspace.
 
 
-@dataclass(kw_only=True)
-class WorkspaceChangeFinished(Event):
-    """Terminal reply to an in-place change with workspace intent, including no-ops.
+@dataclass(frozen=True)
+class SessionTransitionResult:
+    """Immutable terminal outcome written once to the original transition command.
 
-    A current membership, explicit workspace operation or confirmation gives
-    the request workspace intent. Ordinary directory changes in Unspecified
-    use WorkspaceUpdated on success. This reply's error is for the requester
-    waiting on request_id. A standalone Error is for user-facing presentation.
+    ``committed`` records irreversible writes, deletions or runtime handoffs
+    that occurred or may have partially occurred; it does not imply success.
+    ``runtime_session_id`` is ``None`` when no live runtime remains afterwards.
+    Callers read ``error`` (and any payload) from the original command instance
+    instead of matching broadcast events. ``request_id`` associates logs and
+    tests with that request. Payloads carry the same event data as the observer
+    events (and share instances when published together).
     """
 
     request_id: str
+    session_id: str | None = None
+    committed: bool = False
+    runtime_session_id: str | None = None
+    error: Error | Warning | None = None
+    rollback: RollbackResult | None = None
     workspace_update: WorkspaceUpdated | None = None
-    error: Error | None = None
+    missing_cwd: str | None = None
 
 
 @dataclass

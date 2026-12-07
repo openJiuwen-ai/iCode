@@ -13,6 +13,7 @@ from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
 from chrys.orchestration.engine.state.active_session import ActiveSession
+from chrys.orchestration.engine.transitions import transition_committed
 
 _RELOAD_DRAIN_FAILED = msg(
     "controls.reload_drain_failed", fallback="Could not finish the previous turn before reloading: {detail}"
@@ -134,6 +135,7 @@ class LifecyclePermits:
     def advance_build_generation(self) -> None:
         """Record one successful replacement of build-scoped collaborators; inputs being checked are stale."""
         self._build_generation += 1
+        transition_committed()
         self._turn_state.input_operations.invalidate_all("rebuilt")
 
     def invalidate_for_session_transition_pre_shutdown(self) -> None:
@@ -215,6 +217,7 @@ class LifecyclePermits:
             or self._active_session_transition_committed
         ):
             raise RuntimeError("Invalid session transition permit")
+        transition_committed()
         self._active_session_transition_committed = True
         old_generation = self._session_generation
         self.advance_session_generation()

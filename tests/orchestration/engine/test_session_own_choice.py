@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -413,7 +414,7 @@ async def test_rebuilds_keep_the_session_s_own_model(
     elif rebuild == "workspace_change":
         elsewhere = tmp_path / "elsewhere"
         elsewhere.mkdir()
-        await _publish(engine, WorkspaceChange(primary_cwd=str(elsewhere)))
+        await _publish(engine, (WorkspaceChange(primary_cwd=str(elsewhere))))
         assert engine.workspace_primary_cwd == str(elsewhere)
     else:
         await _complete_turn(engine, "one")
@@ -422,7 +423,7 @@ async def test_rebuilds_keep_the_session_s_own_model(
         await engine.event_bus.subscribe(RollbackResult, lambda e: collect_events(results, e))
         # §3.4 says a rollback stages "no session model (unchanged)": read as the session's own layer staying
         # as it is (a rollback restores the current session in place, R10a), not as dropping it.
-        await _publish(engine, UserRollback(target_turn=1, revert_changes=False))
+        await _publish(engine, (UserRollback(target_turn=1, revert_changes=False)))
         assert [result.target_turn for result in results] == [1]
 
     assert started.clients.created > builds, "the step under test was expected to rebuild the agent"
@@ -467,7 +468,7 @@ async def test_a_session_model_then_a_hash_pick_then_a_new_session_runs_the_pick
     assert _agent(engine) == "Docs"
     assert _model(engine) == OTHER_MODEL
     assert engine.session.new_session_agent == "Docs"
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
     # The default model never absorbed the session's: the next session has the default model and ``#``'s agent.
     _assert_defaults(engine, agent="Docs")
 
@@ -489,7 +490,7 @@ async def test_closing_the_session_in_place_keeps_its_own_agent_and_model(
     else:
         results: list[RollbackResult] = []
         await engine.event_bus.subscribe(RollbackResult, lambda e: collect_events(results, e))
-        await _publish(engine, UserRollback(target_turn=0, revert_changes=False))
+        await _publish(engine, (UserRollback(target_turn=0, revert_changes=False)))
         assert [result.target_turn for result in results] == [0]
 
     assert engine.session_id == current
@@ -497,7 +498,7 @@ async def test_closing_the_session_in_place_keeps_its_own_agent_and_model(
     assert _model(engine) == OTHER_MODEL
     assert _session_model(engine) == OTHER_MODEL
     # Still the session's own: a new session leaves both behind.
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
     _assert_defaults(engine)
 
 
@@ -529,7 +530,7 @@ async def test_a_restore_that_fails_after_the_close_leaves_the_defaults_for_the_
     # ``session.agent_profile`` is not asserted here: the restore names its agent before its start fails, and
     # §3.1 promises the defaults to the next start, which is what the rest checks.
     assert _session_model(engine) == ""
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
     _assert_defaults(engine)
 
 
@@ -550,7 +551,7 @@ async def test_a_hash_pick_makes_the_agent_the_session_s_and_the_default(
 
     assert _agent(engine) == "QA"
     assert engine.session.new_session_agent == "QA"
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
     _assert_defaults(engine, agent="QA")
 
 
@@ -569,7 +570,7 @@ async def test_a_fallback_switch_keeps_the_default_agent_unless_the_default_was_
         await _publish(engine, AgentProfileSwitch(profile_name="Docs", source="fallback"))
         assert _agent(engine) == "Docs"
         assert engine.session.new_session_agent == "Code"
-        await _publish(engine, SessionNew())
+        await _publish(engine, (SessionNew()))
         _assert_defaults(engine)
     else:
         # The session runs on the default, Code, which the dialog deletes, falling back on QA. Without Code the
@@ -578,7 +579,7 @@ async def test_a_fallback_switch_keeps_the_default_agent_unless_the_default_was_
         await _publish(engine, AgentProfileSwitch(profile_name="QA", source="fallback"))
         assert _agent(engine) == "QA"
         assert engine.session.new_session_agent == "QA"
-        await _publish(engine, SessionNew())
+        await _publish(engine, (SessionNew()))
         _assert_defaults(engine, agent="QA")
 
 
@@ -596,7 +597,7 @@ async def test_a_dollar_pick_drops_the_session_model_and_becomes_the_default(
     assert _model(engine) == SAVED_MODEL
     assert _session_model(engine) == ""
     assert _default_model(engine) == SAVED_MODEL
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
     _assert_defaults(engine, model=SAVED_MODEL)
 
 
@@ -630,7 +631,7 @@ async def test_a_command_line_model_keeps_its_attribution_across_a_reload_with_a
     base = engine.settings_handle.base
     assert base.settings.model_profile == SAVED_MODEL
     assert base.source_for(MODEL_POINTER_KEY).layer is Source.CLI
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
     _assert_defaults(engine, model=SAVED_MODEL)
     assert engine.loaded_settings.source_for(MODEL_POINTER_KEY).layer is Source.CLI
 
@@ -656,7 +657,7 @@ async def test_restoring_another_session_runs_it_on_its_own_agent_and_model_and_
     assert engine.session.new_session_agent == "Code"
     # The process pointer is the default model: a restore no longer writes it.
     assert get_model_pointer()[0] == DEFAULT_MODEL
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
     _assert_defaults(engine)
 
 
@@ -824,15 +825,26 @@ async def test_rebuild_after_failed_restore_starts_a_new_session(agent_engine, m
     started.clients.fail_builds = 1
 
     async with capture_event_sequence(engine.event_bus, Error) as errors:
-        await engine.event_bus.publish(SessionRestore(session_id="restore_me"))
-    assert [(error.code, error.session_id) for error in errors] == [("session_restore_failed", "restore_me")]
+        await engine.event_bus.publish(transition_command := SessionRestore(session_id="restore_me"))
+    assert errors == []
+    assert transition_command.result is not None
+    assert [(error.code, error.session_id) for error in [transition_command.result.error]] == [
+        ("session_restore_failed", "restore_me")
+    ]
     assert engine.session_id is None
     assert engine.current.loaded is None
     assert engine.history_messages == []
     assert not engine.session.guard.owns("restore_me")
 
     if rebuild == "workspace":
-        await _publish(engine, WorkspaceChange(workspace_operation=WorkspaceOperation.SELECT, workspace_id=target.id))
+        await _publish(
+            engine,
+            (
+                transition_command := WorkspaceChange(
+                    workspace_operation=WorkspaceOperation.SELECT, workspace_id=target.id
+                )
+            ),
+        )
         assert engine.session.workspace_id == target.id
     elif rebuild == "model":
         await _publish(engine, SetModelProfile(profile_id=OTHER_MODEL))
@@ -840,7 +852,7 @@ async def test_rebuild_after_failed_restore_starts_a_new_session(agent_engine, m
     else:
         destination = tmp_path / "new-directory"
         destination.mkdir()
-        await _publish(engine, WorkspaceChange(primary_cwd=str(destination)))
+        await _publish(engine, (transition_command := WorkspaceChange(primary_cwd=str(destination))))
         assert engine.workspace.primary_cwd == str(destination)
     await _complete_turn(engine, "turn after failed restore")
     assert engine.session_id is not None and engine.session_id != "restore_me"
@@ -880,12 +892,17 @@ async def test_failed_restore_restarts_with_settings_for_the_recovery_directory(
     if directory == "registered":
         workspace = store.workspace_registry.create("Previous", str(previous))
         await _publish(
-            engine, WorkspaceChange(workspace_operation=WorkspaceOperation.SELECT, workspace_id=workspace.id)
+            engine,
+            (
+                transition_command := WorkspaceChange(
+                    workspace_operation=WorkspaceOperation.SELECT, workspace_id=workspace.id
+                )
+            ),
         )
         assert engine.session.workspace_id == workspace.id
         await _complete_turn(engine, "old conversation")
     else:
-        await _publish(engine, WorkspaceChange(primary_cwd=str(previous_cwd)))
+        await _publish(engine, (transition_command := WorkspaceChange(primary_cwd=str(previous_cwd))))
     old_id = engine.session_id
     assert engine.settings.max_transient_retries == 3
     await _seed_restorable_session(store, agent_profile=_CODE.name, primary_cwd=str(target))
@@ -913,15 +930,19 @@ async def test_failed_restore_restarts_with_settings_for_the_recovery_directory(
     async with capture_event_sequence(engine.event_bus, Error) as errors:
         with monkeypatch.context() as patch:
             patch.setattr(engine.loader, "build", fail_target_build)
-            with pytest.raises(RuntimeError, match="target build failed"):
-                await _publish(engine, SessionRestore(session_id="restore_me"))
+            await _publish(engine, (transition_command := SessionRestore(session_id="restore_me")))
+            assert transition_command.result is not None
+            assert transition_command.result.error is not None
+            assert re.search("target build failed", transition_command.result.error.message)
     await engine.event_bus.unsubscribe(WorkspaceUpdated, record_update)
 
     assert engine.session_id is None
     assert engine.session.workspace_id is None
     assert engine.current.loaded is None
     assert not engine.session.guard.owns("restore_me")
-    assert [(error.code, error.message, error.display_message) for error in errors] == [
+    assert errors == []
+    assert transition_command.result is not None
+    assert [(error.code, error.message, error.display_message) for error in [transition_command.result.error]] == [
         (
             "session_restore_failed",
             "target build failed",
@@ -974,7 +995,7 @@ async def test_failed_restore_returns_to_the_link_it_began_in_with_that_director
     monkeypatch.chdir(startup)
     started = await _start(agent_engine, monkeypatch, tmp_path, loaded=load_settings(workdir=startup))
     engine, store = started.engine, started.store
-    await _publish(engine, WorkspaceChange(primary_cwd=str(link)))
+    await _publish(engine, (transition_command := WorkspaceChange(primary_cwd=str(link))))
     assert engine.settings.max_transient_retries == 3
     await _seed_restorable_session(store, agent_profile=_CODE.name, primary_cwd=str(target))
     saved = store.session_dir("restore_me") / "session.json"
@@ -990,8 +1011,10 @@ async def test_failed_restore_returns_to_the_link_it_began_in_with_that_director
 
     with monkeypatch.context() as patch:
         patch.setattr(engine.loader, "build", fail_target_build)
-        with pytest.raises(RuntimeError, match="target build failed"):
-            await _publish(engine, SessionRestore(session_id="restore_me"))
+        await _publish(engine, (transition_command := SessionRestore(session_id="restore_me")))
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("target build failed", transition_command.result.error.message)
 
     assert engine.settings.max_transient_retries == 5
     assert Path(engine.workspace.primary_cwd).resolve() == replacement.resolve()
@@ -1016,7 +1039,7 @@ async def test_failed_restore_warns_and_keeps_current_settings_when_the_fallback
     monkeypatch.chdir(startup)
     started = await _start(agent_engine, monkeypatch, tmp_path, loaded=load_settings(workdir=startup))
     engine, store = started.engine, started.store
-    await _publish(engine, WorkspaceChange(primary_cwd=str(previous)))
+    await _publish(engine, (transition_command := WorkspaceChange(primary_cwd=str(previous))))
     assert engine.settings.max_transient_retries == 3
     await _seed_restorable_session(store, agent_profile=_CODE.name, primary_cwd=str(target))
     saved = store.session_dir("restore_me") / "session.json"
@@ -1040,9 +1063,13 @@ async def test_failed_restore_warns_and_keeps_current_settings_when_the_fallback
         with monkeypatch.context() as patch:
             patch.setattr(engine.loader, "build", fail_target_build)
             patch.setattr("chrys.orchestration.engine.session_lifecycle.load_settings", load_with_fault)
-            with pytest.raises(RuntimeError, match="target build failed"):
-                await _publish(engine, SessionRestore(session_id="restore_me"))
+            await _publish(engine, (transition_command := SessionRestore(session_id="restore_me")))
+            assert transition_command.result is not None
+            assert transition_command.result.error is not None
+            assert re.search("target build failed", transition_command.result.error.message)
 
+    assert not any(isinstance(event, Error) for event in events)
+    assert transition_command.result is not None and isinstance(transition_command.result.error, Error)
     warnings = [event for event in events if isinstance(event, Warning)]
     assert [warning.code for warning in warnings] == ["settings_workdir_config_read_failed"]
     assert str(startup.resolve()) in warnings[0].message
@@ -1068,7 +1095,7 @@ async def test_a_second_failed_restore_still_returns_to_the_first_resume_directo
     monkeypatch.chdir(startup)
     started = await _start(agent_engine, monkeypatch, tmp_path, loaded=load_settings(workdir=startup))
     engine, store = started.engine, started.store
-    await _publish(engine, WorkspaceChange(primary_cwd=str(previous)))
+    await _publish(engine, (transition_command := WorkspaceChange(primary_cwd=str(previous))))
     assert engine.settings.max_transient_retries == 3
     await _seed_restorable_session(store, agent_profile=_CODE.name, primary_cwd=str(first_target))
 
@@ -1079,8 +1106,10 @@ async def test_a_second_failed_restore_still_returns_to_the_first_resume_directo
 
     with monkeypatch.context() as patch:
         patch.setattr(engine.loader, "build", fail_after_settings_install)
-        with pytest.raises(RuntimeError, match="first target build failed"):
-            await _publish(engine, SessionRestore(session_id="restore_me"))
+        await _publish(engine, (transition_command := SessionRestore(session_id="restore_me")))
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("first target build failed", transition_command.result.error.message)
     assert engine.settings.max_transient_retries == 3
 
     await _seed_restorable_session(
@@ -1093,8 +1122,10 @@ async def test_a_second_failed_restore_still_returns_to_the_first_resume_directo
 
     with monkeypatch.context() as patch:
         patch.setattr(engine.loader, "build", fail_before_settings_install)
-        with pytest.raises(RuntimeError, match="second target build failed"):
-            await _publish(engine, SessionRestore(session_id="restore_me"))
+        await _publish(engine, (transition_command := SessionRestore(session_id="restore_me")))
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("second target build failed", transition_command.result.error.message)
 
     assert engine.settings.max_transient_retries == 3
     assert engine.workspace.primary_cwd == str(previous.resolve())
@@ -1117,7 +1148,7 @@ async def test_rebuild_in_a_moved_link_uses_the_settings_of_the_directory_it_lan
     monkeypatch.chdir(startup)
     started = await _start(agent_engine, monkeypatch, tmp_path, loaded=load_settings(workdir=startup))
     engine = started.engine
-    await _publish(engine, WorkspaceChange(primary_cwd=str(link)))
+    await _publish(engine, (WorkspaceChange(primary_cwd=str(link))))
     assert engine.settings.max_transient_retries == 3
     old_id = engine.session_id
 
@@ -1127,7 +1158,7 @@ async def test_rebuild_in_a_moved_link_uses_the_settings_of_the_directory_it_lan
         await _publish(engine, SetModelProfile(profile_id=OTHER_MODEL))
         assert _model(engine) == OTHER_MODEL
     else:
-        await _publish(engine, SessionNew())
+        await _publish(engine, (SessionNew()))
         assert engine.session_id not in {None, old_id}
     assert engine.current.require_loaded().runtime.cwd == str(link)
     assert engine.settings.max_transient_retries == 5
@@ -1149,7 +1180,7 @@ async def test_rebuild_in_a_moved_link_loads_that_directory_hooks_and_reports_it
     monkeypatch.chdir(startup)
     started = await _start(agent_engine, monkeypatch, tmp_path, loaded=load_settings(workdir=startup))
     engine = started.engine
-    await _publish(engine, WorkspaceChange(primary_cwd=str(link)))
+    await _publish(engine, (transition_command := WorkspaceChange(primary_cwd=str(link))))
     assert engine.session.hook_manager is None
 
     retarget_workdir_alias(link, replacement)
@@ -1157,9 +1188,10 @@ async def test_rebuild_in_a_moved_link_loads_that_directory_hooks_and_reports_it
         if rebuild == "model":
             await _publish(engine, SetModelProfile(profile_id=OTHER_MODEL))
         else:
-            await _publish(engine, SessionNew())
+            await _publish(engine, (transition_command := SessionNew()))
 
     assert engine.session.hook_manager is not None
+    assert transition_command.result is not None and transition_command.result.error is None
     assert [event.code for event in events if isinstance(event, Warning)] == ["setting_rejected"]
 
 
@@ -1230,8 +1262,10 @@ async def test_restore_close_error_after_runtime_and_lock_release_clears_the_pre
 
     with monkeypatch.context() as patch:
         patch.setattr(engine.lifecycle, "close_session", close_then_fail)
-        with pytest.raises(RuntimeError, match="close failed after release"):
-            await _publish(engine, SessionRestore(session_id="restore_me"))
+        await _publish(engine, (transition_command := SessionRestore(session_id="restore_me")))
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("close failed after release", transition_command.result.error.message)
 
     assert engine.session_id is None
     await _publish(engine, SetModelProfile(profile_id=OTHER_MODEL))
@@ -1247,7 +1281,7 @@ async def test_a_default_agent_made_sub_agent_only_is_skipped_at_a_new_session(
     assert engine.session.new_session_agent == "Docs"
 
     started.agents.register(replace(_DOCS, sub_agent_only=True))
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
 
     # Docs is no longer main-eligible: the launch chain's next step, ``Settings.default_agent`` (Code), starts it.
     _assert_defaults(engine, agent="Code")
@@ -1270,7 +1304,7 @@ async def test_a_hash_pick_of_the_agent_already_in_force_makes_it_the_default(
 
     assert _agent(engine) == "QA"
     assert engine.session.new_session_agent == "QA"
-    await _publish(engine, SessionNew())
+    await _publish(engine, (SessionNew()))
     _assert_defaults(engine, agent="QA")
 
 
