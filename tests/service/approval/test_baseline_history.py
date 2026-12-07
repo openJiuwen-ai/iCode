@@ -318,6 +318,47 @@ async def test_rejection_after_a_session_pause_stays_local(session, tmp_path):
     assert store.matching(rule.root, rule.workspace, rule.operation, rule.selector, "000000000001") == (rule.id,)
 
 
+async def test_shared_withdrawal_replay_preserves_later_manual_activation(session, tmp_path):
+    config, folder, history, _ = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "*.md", path_pattern("*.md"), "active", ("old",))
+    store.update([rule])
+    for operation in ("first", "second"):
+        history.messages.extend(
+            [Message("user", ["update the guide"]), _call(tmp_path, "doc.md", operation, "user_rejected")]
+        )
+        await _replay(config, folder, history)
+        assert store.load()[0].state == "revoked"
+        store.update([], activate=rule.id)
+        await _replay(config, folder, history)
+        assert store.load()[0].state == "active"
+
+
+async def test_legacy_fork_baseline_calls_need_local_provenance(session, tmp_path):
+    from chrys.service.state.store import JsonFileStateStore
+
+    _, _, history, _ = session
+    sessions = JsonFileStateStore(tmp_path / "histories")
+    history.messages.extend([Message("user", ["update"]), _call(tmp_path, "parent.md", "parent", "baseline_approved")])
+    stamp_history_item_ids(history.state)
+    await sessions.save_session(_SESSION, history.state)
+    child = sessions.fork_session(_SESSION)
+    state = await sessions.load_session(child)
+    assert state is not None
+    state["messages"].extend(
+        [
+            Message("user", ["update the guide"]),
+            _call(tmp_path, "child.md", "child", "baseline_approved"),
+            Message("user", ["For this session, ask me before editing child.md."]),
+        ]
+    )
+    stamp_history_item_ids(state)
+    await sessions.save_session(child, state)
+    call, correction = read_examples(sessions.session_dir(child))
+    assert (call.source, call.path) == ("baseline", "child.md")
+    assert correction.session_withdrawal().session_id == call.session_id
+
+
 async def test_legacy_injected_continuation_preserves_once(session, tmp_path):
     _, folder, history, model = session
     history.messages.extend(
@@ -397,11 +438,11 @@ async def test_automatic_learning_snapshots_each_trigger_and_keeps_candidates_in
     await asyncio.wait_for(started.wait(), timeout=5)
     history.messages.append(_call(tmp_path, "b.md", "op2", "user_approved"))
     _save(folder, history)
-    second = asyncio.create_task(learner.submit(config, folder, _SESSION, profile))
-    await asyncio.sleep(0)
-    assert not second.done()
-    release.set()
-    await second
+    try:
+        await asyncio.wait_for(learner.submit(config, folder, _SESSION, profile), timeout=5)
+        assert inputs == [["a.md"]]
+    finally:
+        release.set()
     await learner.drain()
     assert inputs[0] == ["a.md"]
     assert "b.md" in [path for batch in inputs[1:] for path in batch]
@@ -483,7 +524,8 @@ def test_whole_paths_disambiguate_withdrawals(session, tmp_path, quoted, targets
 
 
 @pytest.mark.parametrize("inherited_correction", [True, False])
-async def test_fork_keeps_withdrawal_with_the_message_author(session, tmp_path, inherited_correction):
+@pytest.mark.parametrize("source", ["user", "baseline"])
+async def test_fork_keeps_withdrawal_with_the_message_author(session, tmp_path, inherited_correction, source):
     from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
     from chrys.foundation.util.session_ids import session_id_key
     from chrys.service.state.store import JsonFileStateStore
@@ -492,7 +534,7 @@ async def test_fork_keeps_withdrawal_with_the_message_author(session, tmp_path, 
     sessions = JsonFileStateStore(tmp_path / "histories")
     opener = Message("user", ["Update the guide"])
     operation = new_analytics_id()
-    call = _call(tmp_path, "doc.md", operation, "user_approved")
+    call = _call(tmp_path, "doc.md", operation, f"{source}_approved")
     approval = call.contents[0].additional_properties["_approval"]
     approval["authorization"] = json.dumps(
         {
@@ -501,7 +543,7 @@ async def test_fork_keeps_withdrawal_with_the_message_author(session, tmp_path, 
             "origin_session_id": _SESSION,
             "turn_id": new_analytics_id(),
             "call_id": operation,
-            "decision_source": "user",
+            "decision_source": source,
             "decision": "approved",
             "arguments_modified": False,
             "user_message_refs": [ensure_analytics_item_id(opener.additional_properties)],
@@ -532,7 +574,7 @@ async def test_fork_keeps_withdrawal_with_the_message_author(session, tmp_path, 
     for sid in (child, grandchild, child):
         rows = read_examples(sessions.session_dir(sid))
         positive, negative = rows
-        assert positive.session_id == _SESSION
+        assert positive.session_id == _SESSION and positive.source == source
         assert negative.source == "negative" and negative.session_id == owner
         evidence.append((negative.id, negative.user_message_refs))
         store.update([], session_withdrawals=(negative.session_withdrawal(),))

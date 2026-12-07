@@ -128,18 +128,23 @@ class Example:
         )
 
 
-def _resolutions(folder: Path, session: str) -> dict[str, dict]:
-    result = {}
+def _local_events(folder: Path, session: str) -> tuple[dict[str, dict], set[str]]:
+    resolutions = {}
+    operations = set()
     path = folder / "trajectory" / "events.jsonl"
     if path.is_file():
         with secure_open_owner_verified_binary(path) as handle:
             for line in handle:
                 event = json.loads(line)
-                if event.get("session_id") == session and event.get("event_type") == "approval.resolved":
+                if event.get("session_id") != session:
+                    continue
+                if event.get("event_type") == "approval.resolved":
                     data = event["payload"]
                     if target := data.get("target_tool_operation_id"):
-                        result[target] = data
-    return result
+                        resolutions[target] = data
+                elif event.get("event_type") == "tool.operation.started" and (operation := event.get("operation_id")):
+                    operations.add(operation)
+    return resolutions, operations
 
 
 def _source(approval: dict, resolved: dict) -> str:
@@ -248,6 +253,7 @@ def _withdrawn_calls(
                 query=query,
                 source="negative",
                 decision_source="user",
+                context="recorded" if call.source == "baseline" and message_id and session else call.context,
                 session_only=local or (call.session_only and not shared),
             )
             for call in targets
@@ -340,7 +346,7 @@ def read_examples(
     session = meta["session_id"]
     if selected is not None and selected not in {session_id_key(session), session_short_id(session)}:
         raise ValueError("Session ID differs from saved history")
-    resolutions = _resolutions(folder, session)
+    resolutions, local_operations = _local_events(folder, session)
     query = ""
     turn = -1
     refs: tuple[str, ...] = ()
@@ -403,17 +409,22 @@ def read_examples(
             opid = props.get(OPERATION_ID_KEY, "")
             if approval.get("status") in {"reuse_approved", "bypass_approved"}:
                 continue
-            if "authorization" in approval and approval.get("status") != "baseline_approved":
+            baseline = approval.get("status") == "baseline_approved"
+            if "authorization" in approval:
                 example = _recorded_example(approval["authorization"], texts, opid, content.get("call_id"))
                 if example is None or example.id in seen_operations:
                     continue
+                if baseline:
+                    # A baseline hit can anchor a later correction, never an approval suggestion.
+                    example = replace(example, source="baseline")
                 seen_operations.add(example.id)
                 result.append(example)
                 turn_calls.append(example)
                 continue
-            # A fork's old calls lack a portable origin. Only a locally resolved request
-            # proves that an approval was made here. The parent's evidence is available there.
-            if meta.get("parent_session_id") and opid not in resolutions:
+            # Old baseline hits had no approval.resolved event. A local tool event
+            # or a preceding locally authored user message establishes their origin.
+            local_baseline = baseline and (opid in local_operations or (refs and origins.get(refs[-1]) == session))
+            if meta.get("parent_session_id") and opid not in resolutions and not local_baseline:
                 continue
             source = _source(approval, resolutions.get(opid, {}))
             if source == "ignore":

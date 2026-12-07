@@ -4371,6 +4371,9 @@
       ]
     },
     "chrys.service.approval.auto_learning": {
+      "AutoBaselineLearner._extract_pending": [
+        ["wrapper", "await learn_examples(examples, BaselineStore(config_dir), profile, 'both')", "unresolved", "chrys.service.approval.session_learning.learn_examples"]
+      ],
       "AutoBaselineLearner.close": [
         ["multi_wait", "await asyncio.wait({task}, timeout=_CLOSE_TIMEOUT_SECONDS)", "unresolved"]
       ],
@@ -4378,11 +4381,7 @@
         ["multi_wait", "await asyncio.wait({task})", "unresolved"]
       ],
       "AutoBaselineLearner.submit": [
-        ["wrapper", "await self.drain()", "unresolved", "chrys.service.approval.auto_learning.AutoBaselineLearner.drain"],
         ["thread_pool", "await asyncio.to_thread(saved_examples, config_dir, folder, session_id_key(session_id))", "unresolved"]
-      ],
-      "AutoBaselineLearner.submit.extract": [
-        ["wrapper", "await learn_examples(examples, BaselineStore(config_dir), profile, 'both')", "unresolved", "chrys.service.approval.session_learning.learn_examples"]
       ],
       "save_counted_reply": [
         ["awaitable", "await save()", "unresolved"]

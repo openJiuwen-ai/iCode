@@ -9,9 +9,10 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from chrys.foundation.models.workspace import same_directory
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes, secure_open_owner_only_binary
@@ -152,6 +153,25 @@ class Rule:
     def matches(self, operation: str, path: str) -> bool:
         return self.operation == operation and re.fullmatch(self.pattern, path) is not None
 
+    def vetoes(self, operation: str, path: str) -> bool:
+        if self.operation != operation:
+            return False
+        if re.fullmatch(self.pattern, path):
+            return True
+        # Compare the directory entries using the volume's own case semantics.
+        # A suffix selector leaves the requested stem unconstrained.
+        alternate = self.selector.replace("*", Path(path).stem)
+        alternate_key = unicodedata.normalize("NFD", alternate).casefold()
+        requested_key = unicodedata.normalize("NFD", path).casefold()
+        if alternate_key != requested_key and not re.fullmatch(self.pattern, path, re.IGNORECASE):
+            return False
+        try:
+            return os.path.samefile(Path(self.root, alternate), Path(self.root, path))
+        except FileNotFoundError:
+            # There is no file identity yet. Require ordinary approval for a
+            # case-only variant of a withdrawn create, even on a sensitive volume.
+            return operation == "file.create"
+
     def __post_init__(self) -> None:
         if (
             not isinstance(self.root, str)
@@ -173,11 +193,22 @@ class Rule:
             raise ValueError("Invalid baseline rule")
 
 
+class Counterexample(NamedTuple):
+    root: str
+    workspace: str
+    operation: str
+    path: str
+    evidence_id: str = ""
+
+    def matches(self, rule: Rule) -> bool:
+        return self.root == rule.root and self.workspace == rule.workspace and rule.matches(self.operation, self.path)
+
+
 class BaselineStore:
     def __init__(self, config_dir: Path) -> None:
         self.path = config_dir / BASELINES_FILE
 
-    def _read(self) -> tuple[list[Rule], set[tuple[str, str, str, str]]]:
+    def _read(self) -> tuple[list[Rule], set[Counterexample]]:
         try:
             with secure_open_owner_only_binary(self.path) as handle:
                 blob = handle.read(_MAX_BYTES + 1)
@@ -188,7 +219,7 @@ class BaselineStore:
         if len(blob) > _MAX_BYTES:
             raise ValueError("Baseline file too large")
         doc = json.loads(blob)
-        if not isinstance(doc, dict) or doc.get("version") not in (1, 2, 3):
+        if not isinstance(doc, dict) or doc.get("version") not in (1, 2, 3, 4):
             raise ValueError("Unknown baseline format")
         rows = doc.get("rules")
         if not isinstance(rows, list) or len(rows) > MAX_RULES:
@@ -196,14 +227,20 @@ class BaselineStore:
         if not all(isinstance(row, dict) and ("session_id" in row) == (doc["version"] >= 2) for row in rows):
             raise ValueError("Invalid baseline scope fields")
         samples = doc.get("counterexamples", [])
-        if not isinstance(samples, list) or len(samples) > MAX_RULES:
+        if not isinstance(samples, list) or (doc["version"] < 4 and len(samples) > MAX_RULES):
             raise ValueError("Invalid baseline counterexample list")
         conflicts = set()
+        lengths = (4, 5) if doc["version"] == 4 else (4,)
         for sample in samples:
-            if not isinstance(sample, list) or len(sample) != 4 or not all(isinstance(x, str) for x in sample):
+            if (
+                not isinstance(sample, list)
+                or len(sample) not in lengths
+                or not all(isinstance(x, str) for x in sample)
+            ):
                 raise ValueError("Malformed baseline counterexample")
-            root, workspace, operation, path = sample
-            conflicts.add((root, workspace, operation, path))
+            conflicts.add(Counterexample(*sample))
+        if len({sample[:4] for sample in conflicts}) > MAX_RULES:
+            raise ValueError("Too many baseline counterexample paths")
         rules = []
         for row in rows:
             details = tuple(Evidence(**entry) for entry in row.pop("details", ()))
@@ -223,16 +260,18 @@ class BaselineStore:
         local = []
         try:
             for rule in self.load():
-                if rule.root != root or rule.workspace != workspace or not rule.matches(operation, path):
+                if rule.workspace != workspace:
+                    continue
+                if current is not None and rule.session_id == current and rule.state == "revoked":
+                    if (rule.root == root or same_directory(rule.root, root)) and rule.vetoes(operation, path):
+                        return (rule,)
+                    continue
+                if rule.state != "active" or rule.root != root or not rule.matches(operation, path):
                     continue
                 if rule.session_id is None:
-                    if rule.state == "active":
-                        shared.append(rule)
+                    shared.append(rule)
                 elif rule.session_id == current:
-                    if rule.state == "revoked":
-                        return (rule,)
-                    if rule.state == "active":
-                        local.append(rule)
+                    local.append(rule)
         except OSError, ValueError, TypeError, RecursionError:
             return ()
         return tuple(local or shared)
@@ -254,12 +293,16 @@ class BaselineStore:
         bind_workspace: Workspace | None = None,
         session_id: str | None = None,
         session_withdrawals: tuple[Rule, ...] = (),
-        conflicts: tuple[tuple[str, str, str, str], ...] = (),
+        conflicts: tuple[Counterexample | tuple[str, str, str, str], ...] = (),
     ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(self.path.with_suffix(".lock"), timeout=2):
             existing, history = self._read()
-            history.update(conflicts)
+            new_conflicts = {Counterexample(*sample) for sample in conflicts} - history
+            history.update(new_conflicts)
+            # Bound distinct targets as in v1-v3. Repeated decisions on a single
+            # target share one selector check; the byte limit bounds the event log.
+            blocked_targets = {sample._replace(evidence_id="") for sample in history}
             rules = {rule.id: rule for rule in existing}
             selected = revoke or activate
             if selected is not None:
@@ -303,10 +346,7 @@ class BaselineStore:
                     if rule.state == "revoked" and rule.session_id is not None and rule.id in rules:
                         raise ValueError(f"Activate the exact session rule {rule.id} before widening its selector")
                     wider = replace(rule, selector=selector, pattern=pattern, user_selected_scope=True)
-                    if any(
-                        root == wider.root and ws == wider.workspace and wider.matches(op, path)
-                        for root, ws, op, path in history
-                    ):
+                    if any(sample.matches(wider) for sample in blocked_targets):
                         raise ValueError("Selected scope includes a recorded counterexample")
                     previous = rules.get(wider.id)
                     if previous is not None and previous.state == "revoked":
@@ -314,10 +354,7 @@ class BaselineStore:
                     rule = wider.merge(previous) if previous else wider
                 rules[rule.id] = replace(rule, state="active" if activate else "revoked")
             for rule in additions:
-                if any(
-                    root == rule.root and workspace == rule.workspace and rule.matches(operation, path)
-                    for root, workspace, operation, path in history
-                ):
+                if any(sample.matches(rule) for sample in blocked_targets):
                     continue
                 previous = rules.get(rule.id)
                 if previous:
@@ -325,10 +362,7 @@ class BaselineStore:
                     rule = replace(rule.merge(previous), state=state)
                 rules[rule.id] = rule
             for key, rule in rules.items():
-                if rule.state == "active" and any(
-                    root == rule.root and workspace == rule.workspace and rule.matches(operation, path)
-                    for root, workspace, operation, path in conflicts
-                ):
+                if rule.state == "active" and any(sample.matches(rule) for sample in new_conflicts):
                     rules[key] = replace(rule, state="revoked")
             for withdrawal in session_withdrawals:
                 if withdrawal.session_id is None or withdrawal.state != "revoked":
@@ -341,7 +375,10 @@ class BaselineStore:
                 rules[withdrawal.id] = withdrawal
             # Older readers must fail closed when a session exception exists.
             with_details = any(rule.details or rule.user_selected_scope for rule in rules.values())
-            scoped_format = with_details or any(rule.session_id is not None for rule in rules.values())
+            identified_conflicts = any(sample.evidence_id for sample in history)
+            scoped_format = (
+                identified_conflicts or with_details or any(rule.session_id is not None for rule in rules.values())
+            )
             rows = [asdict(rule) for rule in rules.values()]
             for row in rows:
                 if not row["details"]:
@@ -353,12 +390,12 @@ class BaselineStore:
                     del row["session_id"]
             data = json.dumps(
                 {
-                    "version": 3 if with_details else 2 if scoped_format else 1,
+                    "version": 4 if identified_conflicts else 3 if with_details else 2 if scoped_format else 1,
                     "rules": rows,
-                    "counterexamples": sorted(history),
+                    "counterexamples": [sample if sample.evidence_id else sample[:4] for sample in sorted(history)],
                 },
                 indent=2,
             ).encode()
-            if len(data) > _MAX_BYTES or max(len(rules), len(history)) > MAX_RULES:
+            if len(data) > _MAX_BYTES or max(len(rules), len(blocked_targets)) > MAX_RULES:
                 raise ValueError("Too many approval baselines")
             atomic_write_owner_only_bytes(self.path, data)

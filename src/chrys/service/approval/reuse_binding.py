@@ -114,7 +114,7 @@ class ApprovalReuseBinding:
         if action is None:
             return PreparedReuse(targets, candidate)
         observation = self.observation(action)
-        if not reusable:
+        if not reusable or target_may_access_sensitive_data(action.target.path):
             return PreparedReuse(targets, candidate, observation=observation)
         matches = self.baselines.applicable_rules(
             action.root, self.workspace_id or "", action.operation, action.path, self.session_id

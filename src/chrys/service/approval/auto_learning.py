@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from contextvars import Context
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from chrys.service.approval.baseline_learning import Example
     from chrys.service.profiles.models.schema import ModelProfile
 
 
@@ -51,29 +53,31 @@ class AutoBaselineLearner:
     def __init__(self) -> None:
         self._closed = False
         self._task: asyncio.Task[None] | None = None
+        self._pending: deque[tuple[Path, str, ModelProfile, list[Example]]] = deque()
 
     async def submit(self, config_dir: Path, folder: Path, session_id: str, profile: ModelProfile) -> None:
-        from chrys.service.approval.baselines import BaselineStore
-        from chrys.service.approval.session_learning import learn_examples, saved_examples
+        from chrys.service.approval.session_learning import saved_examples
 
-        # Bound model concurrency and memory without dropping an experiment's learning intervals.
-        if self._closed:
-            return
-        await self.drain()
         if self._closed:
             return
         examples = await asyncio.to_thread(saved_examples, config_dir, folder, session_id_key(session_id))
         if self._closed or not examples:
             return
+        self._pending.append((config_dir, session_id, profile, examples))
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._extract_pending(), name="chrys.approval.learn", context=Context())
 
-        async def extract() -> None:
+    async def _extract_pending(self) -> None:
+        from chrys.service.approval.baselines import BaselineStore
+        from chrys.service.approval.session_learning import learn_examples
+
+        while self._pending:
+            config_dir, session_id, profile, examples = self._pending.popleft()
             try:
                 result = await learn_examples(examples, BaselineStore(config_dir), profile, "both")
                 logger.info("Baseline learning for %s validated %d suggestion(s)", session_id, result.suggestions)
             except Exception:
                 logger.exception("Automatic baseline learning failed for session %s", session_id)
-
-        self._task = asyncio.create_task(extract(), name="chrys.approval.learn", context=Context())
 
     async def drain(self) -> None:
         task = self._task
@@ -87,6 +91,7 @@ class AutoBaselineLearner:
         task = self._task
         if not self._closed:
             self._closed = True
+            self._pending.clear()
             if task is not None:
                 task.cancel()
         if task is not None and not task.done():

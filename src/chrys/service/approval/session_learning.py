@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from chrys.service.approval.baseline_learning import PROMPT, Example, learn, read_examples
+from chrys.service.approval.baselines import Counterexample
 from chrys.service.workspaces.registry import WorkspaceRegistry
 
 if TYPE_CHECKING:
@@ -47,7 +48,9 @@ async def learn_examples(
         return LearningResult(0, 0, 0)
     negatives = [x for x in examples if x.source == "negative" and x.context != "missing"]
     if negatives:
-        conflicts = tuple((x.root, x.workspace, x.operation, x.path) for x in negatives if not x.session_only)
+        conflicts = tuple(
+            Counterexample(x.root, x.workspace, x.operation, x.path, x.id) for x in negatives if not x.session_only
+        )
         withdrawals = tuple(x.session_withdrawal() for x in negatives if x.session_only)
         await asyncio.to_thread(store.update, [], conflicts=conflicts, session_withdrawals=withdrawals)
         if len(negatives) == len(examples):

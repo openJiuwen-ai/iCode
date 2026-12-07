@@ -37,7 +37,7 @@ from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.context.providers.history import CompressibleHistoryProvider
 from chrys.service.profiles.agents.schema import ApprovalConfig
-from chrys.service.session.history import SessionHistoryManager
+from chrys.service.session.history import SessionHistoryManager, stamp_history_item_ids
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
@@ -153,6 +153,33 @@ def test_parse_scope_and_operation(tmp_path):
     (tmp_path / "docs" / "a.md").touch()
     assert parse_action("write_file", args, str(tmp_path)).operation == "file.overwrite"
     assert parse_action("write_file", {"path": "missing/a.md"}, str(tmp_path)) is None
+
+
+def test_baseline_checks_classified_physical_target(tmp_path, monkeypatch):
+    runtime = SessionEnvironment.capture("001122334455", Workspace.from_cwd(str(tmp_path)))
+    tools = FilesystemTools(runtime).tools()
+    binding = ApprovalReuseBinding(runtime, tools)
+    tool = next(t for t in tools if t.name == "write_file")
+    context = FunctionInvocationContext(tool, {"path": "report.md", "content": ""})
+    physical = str(tmp_path / "report.md")
+    monkeypatch.setattr("chrys.service.approval.reuse_binding.target_may_access_sensitive_data", physical.__eq__)
+    rule = Rule(str(tmp_path), "", "file.create", "*.md", path_pattern("*.md"), "active", ("user",))
+    binding.baselines.update([rule])
+    prepared = binding.prepare(context, reusable=True)
+    assert not prepared.baseline_ids
+    assert not prepared.grant_ids
+
+
+@pytest.mark.parametrize("same_entry", [True, False])
+def test_session_veto_uses_volume_identity_for_case_variants(tmp_path, monkeypatch, same_entry):
+    session = "001122334455"
+    shared = Rule(str(tmp_path), "", "file.edit", "*.md", path_pattern("*.md"), "active", ("user",))
+    local = replace(shared, selector="guide.md", pattern=path_pattern("guide.md"), state="revoked", session_id=session)
+    store = BaselineStore(tmp_path)
+    store.update([shared, local])
+    monkeypatch.setattr(os.path, "samefile", lambda a, b: same_entry)
+    assert store.matching(shared.root, "", "file.edit", "Guide.md", session) == (() if same_entry else (shared.id,))
+    assert store.matching(shared.root, "", "file.edit", "Guide.md", "223344556677") == (shared.id,)
 
 
 @pytest.mark.parametrize("anchors", ["both", "query", "call"])
@@ -463,7 +490,7 @@ async def test_wildcard_needs_a_grant_for_this_action_and_selector(tmp_path):
         assert rule.inference_types == (["ongoing"] if selector != base.path else ["inferred"])
 
 
-@pytest.mark.parametrize("decider", ["auto", "judge", "user", "edited"])
+@pytest.mark.parametrize("decider", ["auto", "judge", "user", "edited", "baseline"])
 async def test_record_original_decision_and_replay_after_fork_and_compression(tmp_path, decider):
     parent = "010203040506"
     turn = new_analytics_id()
@@ -473,6 +500,10 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
     tools = FilesystemTools(runtime).tools()
     tool = next(t for t in tools if t.name == "write_file")
     binding = ApprovalReuseBinding(runtime, tools, workspace_id="docs")
+    if decider == "baseline":
+        binding.baselines.update(
+            [Rule(str(tmp_path), "docs", "file.create", "*.md", path_pattern("*.md"), "active", ("old",))]
+        )
     bus = EventBus()
     judge = create_autospec(ApprovalJudge, instance=True)
     judge.evaluate.return_value = JudgeVerdict(approved=True, reason="fits task")
@@ -568,7 +599,7 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
     child = sessions.fork_session(parent)
     assert read_examples(sessions.session_dir(child)) == rows
 
-    if decider == "user":
+    if decider in {"user", "baseline"}:
         child_state = await sessions.load_session(child)
         child_history = SessionHistoryManager()
         child_history.bind(child_state)
@@ -597,10 +628,19 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
             child_history.persist_approval_decisions(child_mw.drain_decisions())
         finally:
             await child_mw.close()
+        if decider == "baseline":
+            child_history.messages.append(Message("user", ["For this session, ask me before writing next.md."]))
+            stamp_history_item_ids(child_history.state)
         await sessions.save_session(child, child_history.state)
-        inherited, independent = read_examples(sessions.session_dir(child))
+        inherited, independent, *corrections = read_examples(sessions.session_dir(child))
         assert inherited == example
         assert (independent.id, independent.turn, independent.path) == (child_op, child_turn, "next.md")
+        assert independent.source == decider
+        if decider == "baseline":
+            (correction,) = corrections
+            withdrawal = correction.session_withdrawal()
+            assert withdrawal.session_id == independent.session_id
+            assert withdrawal.selector == "next.md"
 
 
 async def test_distinct_human_approvals_across_learns_and_mixed_sources(tmp_path):

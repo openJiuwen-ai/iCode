@@ -809,6 +809,9 @@ class ApprovalMiddleware(FunctionMiddleware):
                 if reuse.baseline_ids:
                     decision["baseline_ids"] = json.dumps(reuse.baseline_ids)
                     decision["baseline_action"] = json.dumps(reuse.observation)
+                    decision["authorization"] = json.dumps(
+                        self._authorization(context, reuse.observation, "baseline", "approved")
+                    )
                 else:
                     decision["grant_ids"] = json.dumps(reuse.grant_ids)
                 self._decisions.append(decision)
