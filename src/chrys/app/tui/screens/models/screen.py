@@ -2072,7 +2072,8 @@ class ModelConfigScreen(BaseDialog[str]):
         active_profile = resolve_profile_selector(self._registry, get_active_profile_id())
         was_runtime_effective = active_profile is not None and active_profile.id == profile_id
 
-        await asyncio.to_thread(delete_profile, profile_id)
+        source_path = self._registry.source_path(profile_id)
+        await asyncio.to_thread(delete_profile, profile_id, path=source_path)
         self._registry.remove(profile_id)
 
         profiles = self._listed_profiles()

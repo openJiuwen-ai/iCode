@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from chrys.app.acp import session_manager as session_manager_module
@@ -13,6 +15,7 @@ from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from tests.app.acp._session_manager_fakes import _profile_manager
+from tests.support.platform_fakes import platform_with_config_dir
 
 
 def _manager_with_model() -> tuple[AcpSessionManager, ModelProfileRegistry]:
@@ -30,7 +33,7 @@ def test_delete_model_profile_drops_entry_even_when_file_already_gone(
     """A missing file must still drop the stale in-memory entry."""
     manager, model_registry = _manager_with_model()
     assert model_registry.get("model") is not None
-    monkeypatch.setattr(session_manager_module, "delete_model_profile", lambda _profile_id: False)
+    monkeypatch.setattr(session_manager_module, "delete_model_profile", lambda _profile_id, **_kwargs: False)
 
     result = manager.delete_model_profile("model")
 
@@ -41,9 +44,44 @@ def test_delete_model_profile_drops_entry_even_when_file_already_gone(
 def test_delete_model_profile_drops_entry_and_reports_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """A successful delete removes both the file (stubbed) and the in-memory entry."""
     manager, model_registry = _manager_with_model()
-    monkeypatch.setattr(session_manager_module, "delete_model_profile", lambda _profile_id: True)
+    monkeypatch.setattr(session_manager_module, "delete_model_profile", lambda _profile_id, **_kwargs: True)
 
     result = manager.delete_model_profile("model")
 
     assert result == {"id": "model", "deleted": True}
     assert model_registry.get("model") is None
+
+
+def test_delete_model_profile_removes_real_yml_file_with_mismatched_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile loaded from a ``.yml`` file whose name differs from its id is
+    deleted by its real source path, not a reconstructed ``<id>.yaml``."""
+    monkeypatch.setattr(
+        "chrys.foundation.platform.get_platform",
+        lambda: platform_with_config_dir(tmp_path),
+    )
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True)
+    yml_path = models_dir / "custom-name.yml"
+    yml_path.write_text("id: model\nname: Mock\n", encoding="utf-8")
+
+    model_registry = ModelProfileRegistry()
+    model_registry.load_all()
+    assert model_registry.get("model") is not None
+    assert model_registry.source_path("model") == yml_path
+
+    agent_registry = AgentProfileRegistry()
+    agent_registry.register(AgentProfile(name="Code"))
+    manager = _profile_manager("Code", agent_registry, model_registry)
+
+    result = manager.delete_model_profile("model")
+
+    assert result == {"id": "model", "deleted": True}
+    assert not yml_path.exists()
+    assert model_registry.get("model") is None
+
+    # A fresh reload must not resurrect the deleted profile.
+    reloaded = ModelProfileRegistry()
+    reloaded.load_all()
+    assert reloaded.get("model") is None

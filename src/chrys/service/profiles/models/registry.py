@@ -127,6 +127,18 @@ class ModelProfileRegistry:
         self.revision += 1
         return True
 
+    def source_path(self, profile_id: str) -> Path | None:
+        """Return the on-disk source file recorded for *profile_id*, if any.
+
+        The recorded path is the real file the profile was loaded from (which
+        may be a ``.yml`` file or a filename that does not match the id).  A
+        profile registered without a disk source has no path here.
+        """
+        for path, profile in self.sources.items():
+            if profile.id == profile_id:
+                return path
+        return None
+
     def load_all(self, user_dir: Path | None = None) -> int:
         """Load all user profiles. Returns total loaded."""
         return self.load_profiles(user_dir)

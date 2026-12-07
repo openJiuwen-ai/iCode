@@ -552,10 +552,10 @@ class AcpSessionManager:
         """Delete a model profile from disk and registry."""
         self.load_registries()
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
-        deleted = delete_model_profile(profile_id)
+        source_path = self._model_registry.source_path(profile_id)
+        deleted = delete_model_profile(profile_id, path=source_path)
         # Always drop the in-memory entry.  The file may already be gone (deleted
-        # externally, or stored under a non-canonical name the delete helper does
-        # not address), and leaving a stale entry keeps the profile selectable
+        # externally), and leaving a stale entry keeps the profile selectable
         # until the next process restart.
         self._model_registry.remove(profile_id)
         return {"id": profile_id, "deleted": deleted}

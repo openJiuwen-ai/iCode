@@ -185,6 +185,26 @@ def test_delete_profile_false_when_dir_missing(fake_config_dir: Path) -> None:
     assert delete_profile("anything") is False
 
 
+def test_delete_profile_removes_explicit_yml_path(fake_config_dir: Path) -> None:
+    """``delete_profile`` removes the real file when an explicit path is given."""
+    models_dir = fake_config_dir / "models"
+    models_dir.mkdir(parents=True)
+    path = models_dir / "renamed.yml"
+    path.write_text("id: renamed-id\nname: Renamed\n", encoding="utf-8")
+
+    assert delete_profile("renamed-id", path=path) is True
+    assert not path.exists()
+
+
+def test_delete_profile_refuses_path_outside_user_dir(fake_config_dir: Path) -> None:
+    """A target outside the user profiles directory is never deleted."""
+    outside = fake_config_dir / "outside.yml"
+    outside.write_text("id: x\nname: X\n", encoding="utf-8")
+
+    assert delete_profile("x", path=outside) is False
+    assert outside.exists()
+
+
 def test_stream_requires_finish_reason_round_trips(tmp_path: Path) -> None:
     data = profile_to_dict(ModelProfile(id="glm", name="GLM", stream_requires_finish_reason=True))
     path = tmp_path / "glm.yaml"
