@@ -47,6 +47,8 @@ The sandbox also limits what commands and file tools can change, so that nothing
 | Other locations | Can't change, unless you grant it |
 | Shell startup files (`~/.zshrc`, `~/.bashrc` and similar), autostart (`~/Library/LaunchAgents`, `~/.config/systemd`), `~/.gitconfig`, `~/.config/git`, program folders (`~/.local/bin`, `~/.cargo/bin`, `~/bin`), other agents' settings, and iCode's own settings and install | Never; can't be granted |
 
+If an automatic scratch or cache directory contains the running iCode installation or its interpreter, that whole directory is omitted from the automatic write permissions. Other scratch directories remain available. This does not change an explicitly opened working directory, such as an iCode development checkout.
+
 So some commands stop working under the sandbox, and tell you so with "Operation not permitted": `git config --global` and `cargo install`, for example. Run those yourself, outside iCode. If a build tool needs another folder, add it under **`sandbox.files.commands.write_paths`** in `~/.chrys/settings.yaml`; what's listed above as never changeable stays that way. An MCP server you configured can be given its own folders with `write_paths`, as with `read_paths` below.
 
 Rolling back a turn follows the same rules: a file is put back only where the agent may change files now. If a folder on its path has since been turned into a link to somewhere outside, that file isn't restored, and the rollback says why.

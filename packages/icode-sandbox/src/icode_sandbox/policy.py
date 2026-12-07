@@ -545,7 +545,10 @@ def child_write(
     # ``TMPDIR`` may name anything; a home or a whole private root is never scratch space.
     broad = {*private_roots(), "/"}
     fixed = {*temp_write_paths(), *(confine.real(os.path.join(base, p)) for p in WRITABLE_CACHES)}
-    kept = {p for p in {*fixed, *(confine.real(p) for p in roots)} if not is_write_protected(p, config, floor_extra)}
+    # Scratch and caches are automatic grants, not an explicit request to edit
+    # an iCode checkout. Never let one expose an installation nested below it.
+    kept = {p for p in fixed if not is_write_protected(p, config, floor_extra, holding_install=True)}
+    kept |= {confine.real(p) for p in roots if not is_write_protected(confine.real(p), config, floor_extra)}
     added = {confine.real(p) for p in extra}
     kept |= {
         p for p in added if p == worker_cache or not is_write_protected(p, config, floor_extra, holding_install=True)

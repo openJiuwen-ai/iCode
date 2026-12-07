@@ -47,6 +47,8 @@
 | 其他位置 | 不可改，除非你授权 |
 | shell 启动文件（`~/.zshrc`、`~/.bashrc` 等）、自启动（`~/Library/LaunchAgents`、`~/.config/systemd`）、`~/.gitconfig`、`~/.config/git`、程序文件夹（`~/.local/bin`、`~/.cargo/bin`、`~/bin`）、其他智能体的设置，以及 iCode 自身的设置和安装目录 | 永远不可改，也无法授权 |
 
+如果自动允许写入的临时目录或缓存目录中包含正在运行的 iCode 安装或解释器，该目录整体不会获得自动写权限；其他临时目录仍可使用。这不会改变显式打开的工作目录（例如 iCode 开发仓库）的行为。
+
 所以有些命令在沙箱里会报 Operation not permitted，比如 `git config --global`、`cargo install`，请你在 iCode 之外自己运行。如果构建工具需要别的文件夹，在 `~/.chrys/settings.yaml` 的 **`sandbox.files.commands.write_paths`** 里添加；上面"永远不可改"的位置加了也不生效。你配置的 MCP 服务可以用 `write_paths` 单独放行自己的文件夹，写法和下面的 `read_paths` 相同。
 
 回滚一个回合也遵守同样的规则：文件只会恢复到智能体现在能改动的位置。如果它路径上的某个文件夹后来被换成了指向外面的链接，这个文件不会被恢复，回滚结果会写明原因。

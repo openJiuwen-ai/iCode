@@ -21,6 +21,7 @@ from icode_sandbox import policy
 from icode_sandbox.client import _running_binary
 from icode_sandbox.runtime import confine
 
+from . import conftest as sandbox_fixtures
 from .conftest import Sandbox, needs_kernel
 from .test_tools_and_attacks import TOOLS
 
@@ -1256,3 +1257,50 @@ def test_a_tool_call_cannot_start_a_program_with_posix_spawn(sandbox: Sandbox) -
     assert r["subprocess inside"]["value"] == 0 and (sandbox.ws / "made").exists(), r
     assert r["spawned"]["value"] is False, r
     assert r["own"]["value"] == 0, r
+
+
+@pytest.mark.parametrize("location", ["scratch", "cache"])
+def test_automatic_write_root_cannot_expose_an_install(
+    sandbox: Sandbox, home: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    broad = sandbox.root / "scratch" if location == "scratch" else home / ".cache"
+    install = broad / "icode-install"
+    install.mkdir(parents=True)
+    protected = install / "marker"
+    protected.write_text("INSTALL", encoding="utf-8")
+    safe = sandbox.root / "safe-temp"
+    safe.mkdir()
+    # Model an installation inside an automatically writable root. The real
+    # broker and kernel still enforce every command; only the discovered paths
+    # vary, as they do for a venv in /tmp or an install inside a cache.
+    discovery = f"""
+original_install_paths = policy.install_paths
+policy.install_paths = lambda: [*original_install_paths(), {str(install)!r}]
+original_temp_paths = policy.temp_write_paths
+policy.temp_write_paths = lambda: [*original_temp_paths(), {str(broad)!r}, {str(safe)!r}]
+"""
+    monkeypatch.setattr(
+        sandbox_fixtures,
+        "PRELUDE",
+        sandbox_fixtures.PRELUDE.replace("_argv, STATUS =", discovery + "\n_argv, STATUS ="),
+    )
+    r = _run(
+        sandbox,
+        home,
+        f"""
+scope = policy.Scope(key="s", roots=(WS,), workdir_root=WS)
+with client.scoped(scope):
+    results["install"] = {{"ok": True, "value": sh("echo CHANGED > {protected}")}}
+    results["broad"] = {{"ok": True, "value": sh("echo x > {broad}/sibling")}}
+    results["scratch"] = {{"ok": True, "value": sh("echo SAFE > {safe}/marker")}}
+    results["workspace"] = {{"ok": True, "value": sh(f"echo WS > {{WS}}/marker")}}
+""",
+    )
+    for name in ("install", "broad"):
+        assert r[name]["value"][0] != 0, (name, r[name])
+    for name in ("scratch", "workspace"):
+        assert r[name]["value"][0] == 0, (name, r[name])
+    assert protected.read_text(encoding="utf-8") == "INSTALL"
+    assert not (broad / "sibling").exists()
+    assert (safe / "marker").read_text(encoding="utf-8") == "SAFE\n"
+    assert (sandbox.ws / "marker").read_text(encoding="utf-8") == "WS\n"

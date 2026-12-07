@@ -620,13 +620,19 @@ async def test_sandbox_long_output_is_truncated_without_host(
     _assert_host_idle(counts)
 
 
-@pytest.mark.parametrize("shell_info", _CHOSEN_SHELLS, ids=[item.name for item in _CHOSEN_SHELLS])
+@pytest.mark.parametrize("confined", [False, True], ids=["host", "process-confined"])
+@pytest.mark.parametrize(
+    "shell_info",
+    [*_CHOSEN_SHELLS, ShellInfo(name="fish", path="/bin/fish", args=["-c"])],
+    ids=[*[item.name for item in _CHOSEN_SHELLS], "fish"],
+)
 async def test_sandbox_argv_follows_selected_shell(
-    runtime: SessionEnvironment, shell_info: ShellInfo, monkeypatch: pytest.MonkeyPatch
+    runtime: SessionEnvironment, shell_info: ShellInfo, monkeypatch: pytest.MonkeyPatch, confined: bool
 ) -> None:
     """The sandbox argv stays the bare shell launch when an fsatrace prefix is armed."""
     from chrys.service.mutations.trace import shell_trace_argv
 
+    monkeypatch.setattr(shell_mod.guard, "confined", lambda: confined)
     counts = _spy_host(monkeypatch)
     calls: list[_ShellCall] = []
     _patch_run_shell(monkeypatch, calls, SandboxExec(0, "ok", ""))
@@ -643,6 +649,17 @@ async def test_sandbox_argv_follows_selected_shell(
     assert len(calls) == 1
     assert variants[0][: len(prefix)] == prefix
     assert calls[0].argv == variants[-1]
+    startup = ("--norc",) if confined and shell_info.name == "bash" else ()
+    if confined and shell_info.name == "fish":
+        startup = ("--no-config", "--private")
+    pipefail = ("-o", "pipefail") if shell_info.name == "bash" else ()
+    assert calls[0].argv == (
+        shell_info.path,
+        *startup,
+        *pipefail,
+        *shell_info.args,
+        _prepare_pipe_command("echo hello", shell_info),
+    )
     assert calls[0].argv[: len(prefix)] != prefix
     assert prefix[0] not in calls[0].argv
     assert result.endswith("[exit_code: 0]")
