@@ -4008,6 +4008,10 @@
       ]
     },
     "chrys.service.agent_middleware.control.approval": {
+      "ApprovalMiddleware._close_owned": [
+        ["awaitable", "await group.drain()", "unresolved"],
+        ["awaitable", "await self._approval_arbiter.close()", "unresolved"]
+      ],
       "ApprovalMiddleware._ensure_auto_fulfill_block_subscription": [
         ["awaitable", "await self._approval_arbiter.ensure_subscription()", "unresolved"]
       ],
@@ -4047,9 +4051,7 @@
         ["wrapper", "await self._publish_abandoned(request_id, ended_by=ended_by if ended_by is not None else asyncio.CancelledError())", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._publish_abandoned"]
       ],
       "ApprovalMiddleware.close": [
-        ["awaitable", "await self._pass_binding.commit_tasks.drain()", "unresolved"],
-        ["awaitable", "await self._fallback_commit_tasks.drain()", "unresolved"],
-        ["awaitable", "await self._approval_arbiter.close()", "unresolved"]
+        ["awaitable", "await self._close_once()", "unresolved"]
       ],
       "ApprovalMiddleware.process": [
         ["awaitable", "await self._guard_calls.run(context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding))", "unresolved"]

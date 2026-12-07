@@ -25,10 +25,10 @@ from chrys.foundation.events.types import (
 from chrys.foundation.i18n import DisplayPath
 from chrys.foundation.models.workspace import WorkspaceConfirmation
 from chrys.orchestration.engine import session_lifecycle
-from chrys.orchestration.engine import workspaces as engine_workspaces
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.profiles.agents.schema import MCPServerConfig
 from chrys.service.state.store import JsonFileStateStore
+from chrys.service.workspaces import paths as workspace_paths
 from chrys.service.workspaces.paths import MissingWorkspacePrimary
 from chrys.service.workspaces.registry import WorkspaceRegistryError
 from tests.support.async_tasks import running_task, wait_for_completion, wait_for_started
@@ -121,14 +121,14 @@ async def test_new_session_resolves_reference_folders_off_the_loop(workspace_cas
     sid = engine.session_id
     loop_thread = threading.get_ident()
     reads = []
-    resolve = engine_workspaces.resolve_workspace_directory
+    resolve = workspace_paths.resolve_workspace_directory
 
     def observe(path):
         if path == str(reference):
             reads.append(threading.get_ident())
         return resolve(path)
 
-    monkeypatch.setattr(engine_workspaces, "resolve_workspace_directory", create_autospec(resolve, side_effect=observe))
+    monkeypatch.setattr(workspace_paths, "resolve_workspace_directory", create_autospec(resolve, side_effect=observe))
     await engine.event_bus.publish(SessionNew(workspace_id=scope.id if explicit else None), raise_handler_errors=True)
     assert engine.session_id != sid
     assert engine.session.workspace_id == scope.id

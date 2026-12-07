@@ -165,6 +165,9 @@ class _Executor:
         if self.on_resume is not None:
             self.on_resume()
 
+    def end_turn(self) -> None:
+        pass
+
     def drain_decisions(self) -> list[object]:
         return []
 
