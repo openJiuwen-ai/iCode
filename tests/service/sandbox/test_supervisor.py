@@ -1743,6 +1743,9 @@ import chrys.service.sandbox.types
 import chrys.service.sandbox.client
 import chrys.service.sandbox.backend
 import chrys.service.sandbox.supervisor
+from chrys.foundation.sandbox.options import parse_options
+parse_options("process", {})
+parse_options("jiuwenbox", {})
 banned = [
     name
     for name in sys.modules
@@ -1763,20 +1766,15 @@ def _engine_mentions() -> dict[str, object]:
     imports: list[tuple[int, int, str]] = []
     module_strings: list[int] = []
     _walk(tree, 0, imports, module_strings)
-    other: list[tuple[str, list[str]]] = []
-    for path in _SRC.rglob("*.py"):
-        if path.resolve() == supervisor_path.resolve():
-            continue
-        text = path.read_text(encoding="utf-8").lower()
-        problems: list[str] = []
-        if "jiuwenbox" in text:
-            problems.append(path.relative_to(_SRC).as_posix())
-        other.append((path.as_posix(), problems))
+    # The policy vocabulary may name a backend without importing its engine.
+    # Use the same AST boundary as the whole-tree guard, not a substring scan
+    # that also rejects the contract's JiuwenboxOptions type name.
+    other = _boundary_violations(_SRC, allowed_file=supervisor_path)
     return {
         "top_level_imports": [item for item in imports if item[0] == 0],
         "nested_imports": [item for item in imports if item[0] > 0],
         "module_strings": module_strings,
-        "other_files": [(path, problems) for path, problems in other if problems],
+        "other_files": other,
     }
 
 
@@ -1815,6 +1813,9 @@ import chrys.service.sandbox.types
 import chrys.service.sandbox.client
 import chrys.service.sandbox.backend
 import chrys.service.sandbox.supervisor
+from chrys.foundation.sandbox.options import parse_options
+parse_options("process", {})
+parse_options("jiuwenbox", {})
 added = set(sys.modules) - before
 banned = [
     name
@@ -1840,7 +1841,10 @@ class _BoundaryHit:
 
 
 def _boundary_violations(root: Path, *, allowed_file: Path) -> list[str]:
-    """jiuwenbox strings and imports may live only inside functions of ``allowed_file``.
+    """Engine references live only inside functions of ``allowed_file``.
+
+    The pure option schema may compare its backend name and diagnose an
+    unknown option. This permits no engine imports or dynamic import calls.
 
     Nothing may depend on jiuwenswarm, the product the engine was taken from:
     no import, no string value (a path, env name or module name) and no data
@@ -1868,7 +1872,8 @@ def _scan_boundary(root: Path) -> list[_BoundaryHit]:
         data = path.read_bytes()
         if path.suffix == ".py":
             tree = ast.parse(data.decode("utf-8"))
-            _walk_boundary(tree, path, False, _docstring_ids(tree), hits)
+            schema_literals = _schema_literal_ids(tree, path.relative_to(root).as_posix())
+            _walk_boundary(tree, path, False, _docstring_ids(tree), hits, schema_literals)
             continue
         if path.suffix in _PROSE_SUFFIXES or b"jiuwenswarm" not in data.lower():
             continue
@@ -1877,6 +1882,36 @@ def _scan_boundary(root: Path) -> list[_BoundaryHit]:
             if "jiuwenswarm" in line.lower():
                 hits.append(_BoundaryHit(path, lineno, "jiuwenswarm-data", False))
     return hits
+
+
+def _schema_literal_ids(tree: ast.Module, relative: str) -> frozenset[int]:
+    """Only the backend discriminator and its safe diagnostic, never import arguments."""
+    if relative != "foundation/sandbox/options.py":
+        return frozenset()
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == "backend"
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.Eq, ast.NotEq))
+            and len(node.comparators) == 1
+            and isinstance(value := node.comparators[0], ast.Constant)
+            and value.value == "jiuwenbox"
+        ):
+            found.add(id(value))
+        if (
+            isinstance(node, ast.Raise)
+            and isinstance(node.exc, ast.Call)
+            and isinstance(node.exc.func, ast.Name)
+            and node.exc.func.id == "SandboxError"
+            and len(node.exc.args) == 1
+            and isinstance(value := node.exc.args[0], ast.Constant)
+            and value.value == "invalid_options: unknown jiuwenbox option"
+        ):
+            found.add(id(value))
+    return frozenset(found)
 
 
 def _docstring_ids(tree: ast.Module) -> frozenset[int]:
@@ -1901,6 +1936,7 @@ def _walk_boundary(
     in_function: bool,
     docstrings: frozenset[int],
     hits: list[_BoundaryHit],
+    schema_literals: frozenset[int],
 ) -> None:
     modules: list[str] = []
     if isinstance(node, ast.Import):
@@ -1913,13 +1949,13 @@ def _walk_boundary(
                 hits.append(_BoundaryHit(path, node.lineno, f"{package}-import", in_function))
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         lowered = node.value.lower()
-        if "jiuwenbox" in lowered:
+        if "jiuwenbox" in lowered and id(node) not in schema_literals:
             hits.append(_BoundaryHit(path, node.lineno, "jiuwenbox-string", in_function))
         if "jiuwenswarm" in lowered and id(node) not in docstrings:
             hits.append(_BoundaryHit(path, node.lineno, "jiuwenswarm-string", in_function))
     child_in_function = in_function or isinstance(node, _FUNCTION_NODES)
     for child in ast.iter_child_nodes(node):
-        _walk_boundary(child, path, child_in_function, docstrings, hits)
+        _walk_boundary(child, path, child_in_function, docstrings, hits, schema_literals)
 
 
 def _dependency_name_and_specifier(requirement: str) -> tuple[str, str]:
