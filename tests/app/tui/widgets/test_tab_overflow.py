@@ -27,7 +27,7 @@ from textual.widgets._tabs import Underline
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.i18n import LocaleController, LocaleSwitchStatus
 from chrys.app.tui.theme import CHRYS_ANSI_THEME, CHRYS_THEME
-from chrys.app.tui.util.formatting import iter_cell_graphemes
+from chrys.app.tui.util.formatting import _cell_width, iter_layout_graphemes
 from chrys.app.tui.util.visibility import is_widget_shown
 from chrys.app.tui.widgets.chat.messages import UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
@@ -626,7 +626,7 @@ def _grapheme_starts(tab: Tab) -> list[int]:
     """Where each grapheme of *tab*'s label starts, in the tab strip's content cells."""
     x = tab.styles.padding.left
     starts: list[int] = []
-    for _, cells in iter_cell_graphemes(tab.label.plain):
+    for _, cells in iter_layout_graphemes(tab.label.plain):
         starts.append(x)
         x += cells
     starts.append(x)
@@ -728,7 +728,7 @@ def _shown_graphemes(tabs: Tabs, strip: Widget) -> set[tuple[int, int]]:
         if not tab.display:
             continue
         x = tab.content_region.x
-        for grapheme_index, (_text, cells) in enumerate(iter_cell_graphemes(tab.label.plain)):
+        for grapheme_index, (_text, cells) in enumerate(iter_layout_graphemes(tab.label.plain)):
             if view.x <= x and x + cells <= view.right:
                 shown.add((tab_index, grapheme_index))
             x += cells
@@ -740,7 +740,7 @@ def _every_grapheme(tabs: Tabs) -> set[tuple[int, int]]:
         (tab_index, grapheme_index)
         for tab_index, tab in enumerate(tabs.query(Tab).results(Tab))
         if tab.display
-        for grapheme_index in range(len(list(iter_cell_graphemes(tab.label.plain))))
+        for grapheme_index in range(len(list(iter_layout_graphemes(tab.label.plain))))
     }
 
 
@@ -754,7 +754,7 @@ def _left_edge_cuts_a_grapheme(tabs: Tabs, strip: Widget, page: int) -> bool:
         offset = view_x - region.x
         edges: list[int] = []
         x = 0
-        for _, cells in iter_cell_graphemes(tab.label.plain):
+        for _, cells in iter_layout_graphemes(tab.label.plain):
             edges.append(x)
             x += cells
         return offset not in edges
@@ -1805,3 +1805,32 @@ async def test_the_first_painted_arrow_does_not_point_to_the_opposite_side(monke
         assert _selection_is_visible(pilot.app.query_one("#row", OverflowTabs))
         assert any(left for left, _ in frames)
         assert not any(right for _, right in frames), frames
+
+
+async def test_a_label_ends_where_the_layout_ends_it() -> None:
+    """The last grapheme edge stops on the label's last cell, not one past it.
+
+    ``\u0d28\u0d4d\u200d x`` is three cells by the budget's measure and two as laid
+    out: ``rich`` skips the space the joiner precedes.  Charging the wider measure
+    put the last edge one cell past ``label_end``, so a page could land outside the
+    label.  The edges have to be the layout's, while the strip still keeps its
+    conservative width for deciding how wide a whole grapheme is.
+    """
+    async with _MixedStripApp(("\u0d28\u0d4d\u200d x", "y" * 40)).run_test(size=(13, 8)) as pilot:
+        app = pilot.app
+        row = app.query_one("#row", OverflowTabs)
+        strip = row.query_one("#tabs-scroll")
+        await wait_for(
+            lambda: strip.max_scroll_x > 0 and screen_is_settled(app, app.screen),
+            pilot=pilot,
+            description="the row overflows",
+        )
+        overflow = row._overflow
+        assert overflow is not None
+        span = overflow._edges[0]
+        edges = span.graphemes()
+
+        assert edges, "the label laid out with no grapheme edge"
+        assert span.label_end - span.label_start == 2, "the layout no longer places the label two cells wide"
+        assert _cell_width(span.tab.label.plain) == 3, "the budget measure stopped being the wider one"
+        assert edges[-1][1] == span.label_end, f"the last edge ends at {edges[-1][1]}, label_end is {span.label_end}"

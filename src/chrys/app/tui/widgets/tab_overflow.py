@@ -51,7 +51,7 @@ from textual.widget import Widget
 from textual.widgets import Tab, TabbedContent, Tabs
 from textual.widgets._tabbed_content import ContentTab, ContentTabs
 
-from chrys.app.tui.util.formatting import iter_cell_graphemes
+from chrys.app.tui.util.formatting import iter_cell_graphemes, iter_layout_graphemes
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.visibility import set_widgets_visibility_without_layout
 from chrys.app.tui.widgets.click_affordance import ClickAffordance
@@ -101,7 +101,9 @@ class _TabSpan(NamedTuple):
         """Where each grapheme of the label starts and ends, read now (a page is a click, not a frame)."""
         edges: list[tuple[int, int]] = []
         x = self.label_start
-        for _, cells in iter_cell_graphemes(self.tab.label.plain):
+        # The layout's own widths: an edge past ``label_end`` would page into cells
+        # the label does not own.
+        for _, cells in iter_layout_graphemes(self.tab.label.plain):
             edges.append((x, x + cells))
             x += cells
         return edges

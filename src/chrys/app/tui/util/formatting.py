@@ -286,25 +286,47 @@ def _starts_with_letter(text: str, start: int, end: int) -> bool:
 _NARROW_TO_WIDE = load_cell_table().narrow_to_wide
 """Characters ``rich`` renders one cell wider once a VS16 gives them emoji presentation."""
 
+_SKIN_TONE_MODIFIERS = frozenset(chr(code_point) for code_point in range(0x1F3FB, 0x1F400))
+"""Skin tone modifiers: a narrow emoji base carrying one renders two cells, as with VS16."""
+
 
 def _is_emoji_part(character: str) -> bool:
     """Whether *character* is a wide emoji glyph a ZWJ can join to the previous one."""
     return get_character_cell_size(character) == 2 and unicodedata.category(character) == "So"
 
 
+def _is_emoji_base(character: str) -> bool:
+    """Whether a joiner after *character* joins the next glyph to it.
+
+    A wide emoji is such a base.  So is a narrow one: ``🏌`` is one cell to
+    ``rich`` yet carries an emoji presentation, and ``🏌‍♀️`` is one glyph a
+    terminal spends two cells on.  A joiner after it therefore joins the next
+    glyph just as it would after ``👩``, and :func:`_cell_width` charges the
+    pair the two cells the sequence renders.
+    """
+    return _is_emoji_part(character) or (character in _NARROW_TO_WIDE and unicodedata.category(character) == "So")
+
+
 def _joined_glyph_length(text: str, index: int) -> int:
     """Code points of the emoji glyph at *index* a ZWJ can join, or zero if it is none.
 
-    A joined glyph is either a wide emoji already, or a narrow character its own
-    VS16 turns into one: ``🏴‍☠️`` and ``👩‍❤️‍💋‍👨`` put such a character after a
-    joiner, and the whole sequence still spends two cells.
+    A joined glyph is a wide emoji, or a narrow character carrying the VS16 or
+    the skin tone that gives it an emoji presentation: ``🏴‍☠️``,
+    ``👩‍❤️‍💋‍👨`` and ``👩‍🏌🏽`` put such a character after a joiner, and the
+    whole sequence still spends two cells.  Joined to an emoji, a narrow
+    character spends nothing of its own either -- ``🏌‍♀`` is one glyph, not a
+    golfer and a female sign -- so it counts as a joined glyph by itself.
     """
     if index >= len(text):
         return 0
     if _is_emoji_part(text[index]):
         return 1
-    if text[index] in _NARROW_TO_WIDE and index + 1 < len(text) and text[index + 1] == "\ufe0f":
-        return 2
+    if text[index] in _NARROW_TO_WIDE:
+        if index + 1 < len(text) and text[index + 1] == "\ufe0f":
+            return 2
+        if index + 1 < len(text) and text[index + 1] in _SKIN_TONE_MODIFIERS:
+            return 2
+        return 1
     return 0
 
 
@@ -315,10 +337,16 @@ def _cell_width(text: str) -> int:
     which is right for an emoji ZWJ sequence but under-counts a ZWJ glued to a
     non-emoji: it measures ``\\u200d中`` as zero cells though ``中`` really takes
     two.  Here a ZWJ only swallows the following glyph when the glyph before it is
-    an emoji part and the one after joins it, so a width budget spends the cells a
+    an emoji base and the one after joins it, so a width budget spends the cells a
     terminal really uses.  VS16 keeps ``rich``'s narrow-to-wide rule, so an emoji
     presentational sequence stays two cells, and a selector only ever widens the
     character it directly follows.
+
+    A skin tone modifier does what VS16 does: carried by a narrow emoji base it
+    spends the second cell, so ``🏌🏽`` is two cells where ``rich`` says one.  The
+    same base joined to a glyph by a ZWJ spends two as well -- the sequence is one
+    emoji glyph -- so ``🏌‍♀️`` is two cells, not a golfer plus a female sign plus
+    a selector.
     """
     total = 0
     last_measured_character: str | None = None
@@ -329,10 +357,14 @@ def _cell_width(text: str) -> int:
         character = text[index]
         if character == "\u200d":
             # A joiner swallows the glyph after it only when the glyph before is
-            # an emoji part *and* the one after joins it; otherwise it joins
+            # an emoji base *and* the one after joins it; otherwise it joins
             # nothing and the following glyph spends its own cells.
             joined = _joined_glyph_length(text, index + 1) if prev_is_emoji else 0
             if joined:
+                # A narrow base spends the second cell once a glyph joins it: the
+                # sequence renders as one emoji glyph, so it is two cells wide.
+                if last_measured_character is not None and last_measured_character in _NARROW_TO_WIDE:
+                    total += 1
                 index += joined
             else:
                 prev_is_emoji = False
@@ -348,17 +380,27 @@ def _cell_width(text: str) -> int:
                 total += 1
                 prev_is_emoji = True
             last_measured_character = None
+        elif character in _SKIN_TONE_MODIFIERS:
+            # A skin tone modifier gives a narrow emoji base its emoji
+            # presentation, the way VS16 does: 🏌🏽 spends two cells though
+            # ``rich`` calls 🏌 one, and a joiner after it only joins the next
+            # glyph once the base counts as emoji.  A wide base already spent
+            # its two cells, so it is not charged again.
+            if last_measured_character is not None and last_measured_character in _NARROW_TO_WIDE:
+                total += 1
+                prev_is_emoji = True
+            last_measured_character = None
         else:
             character_width = get_character_cell_size(character)
             if character_width:
                 total += character_width
                 last_measured_character = character
-                prev_is_emoji = _is_emoji_part(character)
+                prev_is_emoji = _is_emoji_base(character)
             else:
                 # Every other zero-width character -- ZWNJ, ZWSP, the BOM, the
-                # word joiner, a combining mark, a skin tone -- ends the base a
-                # selector could widen; only ZWNJ and ZWSP additionally break a
-                # joining sequence.
+                # word joiner, a combining mark -- ends the base a selector could
+                # widen; only ZWNJ and ZWSP additionally break a joining
+                # sequence.
                 last_measured_character = None
                 if character in "\u200c\u200b":
                     prev_is_emoji = False
@@ -461,6 +503,21 @@ def _display_clusters(text: str) -> list[tuple[int, int, int]]:
     if cursor < len(text):
         clusters.extend(_cluster_gap(text[cursor:], cursor))
     return clusters
+
+
+def iter_layout_graphemes(value: str) -> Iterator[tuple[str, int]]:
+    """Split *value* at the boundaries the cuts use, charging each cluster Rich's width.
+
+    Scroll coordinates have to land on the cells the layout actually assigned, so
+    the width here is the one ``rich`` used to place the widget, not the wider of
+    the two measures :func:`iter_cell_graphemes` charges: a conservative charge
+    would push a page edge past the end of the label.  Boundaries still come from
+    :func:`_display_clusters`, so a page edge cannot land inside a flag or an
+    emoji sequence.
+    """
+    for start, end, _width in _display_clusters(value):
+        cluster = value[start:end]
+        yield cluster, cell_len(cluster)
 
 
 def _side_text(text: str, clusters: list[tuple[int, int, int]], indices: list[int], *, keep_left: bool) -> str:

@@ -17,6 +17,7 @@ from chrys.app.tui.util.formatting import (
     format_elapsed,
     format_token_count,
     format_typed_count,
+    iter_layout_graphemes,
     take_cells,
     with_count_hint,
 )
@@ -208,6 +209,12 @@ CELL_BUDGET_CORPUS = [
     "a\u200d中" * 10,
     # The same shape between two flags: 18 cells by ``cell_len``, 24 by the terminal.
     "\U0001f1e8\U0001f1f3\u200d\U0001f1e8\U0001f1f3" * 6,
+    # A narrow emoji base carrying a skin tone: ``cell_len`` charges the base one cell
+    # though the presentation the modifier gives it spends two.
+    "\U0001f3cc\U0001f3fd\u200d\u2640\ufe0f" * 4,
+    "\u26f9\U0001f3fd\u200d\u2640\ufe0f" * 4,
+    # Its wide-base counterpart, where a third cell would be the error.
+    "\U0001f469\U0001f3fd\u200d\U0001f4bb" * 4,
 ]
 """Text where Rich's own cluster width is smaller than what the terminal spends."""
 
@@ -263,3 +270,26 @@ def test_a_leading_zwj_run_is_charged_the_cells_it_renders() -> None:
     elided = elide_end(text, 24)
     assert _cell_width(elided) == 24, f"{elided!r} spends {_cell_width(elided)} of its 24 cells"
     assert cell_len(elided) <= 24, f"{elided!r} renders at {cell_len(elided)} cells"
+
+
+LAYOUT_MEASURE_TEXT = "\u0d28\u0d4d\u200d x"
+"""A Chillu N, then a space and a letter: one cell wider by the budget's measure than by the layout's."""
+
+
+def test_layout_graphemes_charge_what_the_layout_charged() -> None:
+    """Scroll coordinates use the width the label was placed with, not the conservative one.
+
+    ``_cell_width`` spends the space after the Chillu N's joiner, because a
+    terminal does; ``rich`` skips it, so the label is laid out two cells wide.
+    Charging three would put a page edge past the end of the label.
+    """
+    assert sum(cells for _, cells in iter_layout_graphemes(LAYOUT_MEASURE_TEXT)) == 2
+    assert _cell_width(LAYOUT_MEASURE_TEXT) == 3, "the budget measure stopped being the wider one"
+
+
+def test_layout_graphemes_keep_a_flag_whole() -> None:
+    """Boundaries come from the same split the cuts use, so a page edge cannot split a flag."""
+    clusters = [cluster for cluster, _ in iter_layout_graphemes("\U0001f1e8\U0001f1f3" * 3)]
+
+    assert clusters == ["\U0001f1e8\U0001f1f3"] * 3, f"the flags came out as {clusters!r}"
+    assert sum(cells for _, cells in iter_layout_graphemes("\U0001f1e8\U0001f1f3" * 3)) == 6

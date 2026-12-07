@@ -18,7 +18,7 @@ import pytest
 from rich.cells import cell_len, split_graphemes
 from rich.text import Text
 
-from chrys.app.tui.util.formatting import _cell_width, elide_middle
+from chrys.app.tui.util.formatting import _cell_width, elide_end, elide_middle
 
 ZWJ = "\u200d"
 ELLIPSIS = "…"
@@ -255,9 +255,64 @@ def test_a_sequence_joined_through_a_narrow_emoji_stays_two_cells(name: str) -> 
     assert result == sequence * 6, f"{name}: {result!r} does not keep six whole sequences in twelve cells"
 
 
-def test_a_narrow_emoji_without_its_selector_does_not_join() -> None:
-    """``👩\\u200d❤`` is no sequence at all: the terminal draws a woman and a heart, three cells."""
-    assert _cell_width("\U0001f469\u200d\u2764") == 3
+SKIN_TONE = "\U0001f3fd"
+"""The medium skin tone modifier, U+1F3FD: carried by a narrow emoji base, one more cell."""
+
+SKIN_TONE_CASES = {
+    # A narrow base carrying a skin tone: rich calls the base one cell, a terminal two.
+    "golfer-with-tone": "\U0001f3cc" + SKIN_TONE + ZWJ + "\u2640\ufe0f",
+    "golfer-without-tone": "\U0001f3cc" + ZWJ + "\u2640\ufe0f",
+    "basketballer-with-tone": "\u26f9" + SKIN_TONE + ZWJ + "\u2640\ufe0f",
+    # A wide base already spends two cells: the skin tone must not charge a third.
+    "woman-technologist-with-tone": "\U0001f469" + SKIN_TONE + ZWJ + "\U0001f4bb",
+    "woman-technologist": "\U0001f469" + ZWJ + "\U0001f4bb",
+}
+
+
+@pytest.mark.parametrize("name", list(SKIN_TONE_CASES))
+def test_a_skin_tone_gives_a_narrow_emoji_base_its_second_cell(name: str) -> None:
+    """``🏌🏽‍♀️`` is one two-cell glyph; rich charges the golfer one cell and the rest again.
+
+    The skin tone modifier plays VS16's part: it is what turns a narrow emoji base
+    into an emoji presentation, so the base spends two cells and a joiner after it
+    joins the next glyph instead of letting it spend cells of its own.  A wide base
+    is not charged again.
+    """
+    sequence = SKIN_TONE_CASES[name]
+
+    assert _cell_width(sequence) == 2, f"{name} measures {_cell_width(sequence)} cells, not two"
+
+
+def test_a_skin_tone_without_a_joiner_still_spends_the_second_cell() -> None:
+    """``🏌🏽`` alone is two cells: the modifier is presentation, not decoration."""
+    assert _cell_width("\U0001f3cc" + SKIN_TONE) == 2, "the narrow base kept rich's one cell"
+
+
+def test_a_joined_narrow_glyph_after_a_toned_base_spends_nothing_itself() -> None:
+    """``🏌🏽‍♀`` is still one glyph: the toned base pays, the joined ``♀`` adds nothing.
+
+    One charge for the base, one for its presentation, and nothing for the glyph a
+    joiner swallowed: three would be a cell over what the sequence renders.
+    """
+    assert _cell_width("\U0001f3cc" + SKIN_TONE + ZWJ + "\u2640") == 2
+
+
+def test_a_toned_emoji_survives_an_end_elision_at_its_own_width() -> None:
+    """A budget that exactly holds ``14 + 2`` cells keeps the emoji, not just the letters."""
+    result = elide_end("x" * 14 + "\U0001f3cc" + SKIN_TONE + ZWJ + "\u2640\ufe0f", 16)
+
+    assert "\U0001f3cc" in result, f"{result!r} dropped the emoji the budget had room for"
+    assert _cell_width(result) <= 16, f"{result!r} is {_cell_width(result)} cells against a cap of 16"
+
+
+def test_a_narrow_emoji_joins_the_sequence_even_without_its_selector() -> None:
+    """``👩\\u200d❤`` is one grapheme, and rich paints it in two cells.
+
+    The selector decides the presentation of a glyph already joined; it does not
+    decide whether the joiner joins.  Charging the woman and the heart separately
+    measured a one-glyph sequence as three cells and made an elision drop it whole.
+    """
+    assert _cell_width("\U0001f469\u200d\u2764") == 2
 
 
 @pytest.mark.parametrize(
@@ -537,6 +592,12 @@ WIDTH_CONSISTENCY_CORPUS = [
     # 13 flags (26 cells): the pair straddling the head/tail cut must be kept or
     # dropped together, never left as a lone indicator opening the tail.
     "\U0001f1e8\U0001f1f3\ufe0f" * 13,
+    # A narrow emoji base carrying a skin tone: rich charges the base one cell, the
+    # terminal two, so a budget spent on rich's measure overruns by one per glyph.
+    "\U0001f3cc\U0001f3fd\u200d\u2640\ufe0f" * 4,
+    "\u26f9\U0001f3fd\u200d\u2640\ufe0f" * 4,
+    # Its wide-base counterpart, where the modifier must not charge a third cell.
+    "\U0001f469\U0001f3fd\u200d\U0001f4bb" * 4,
 ]
 
 
