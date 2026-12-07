@@ -122,3 +122,5 @@ When a turn is stopped, steered or replaced, pending sandbox access requests bel
 When opening a named workspace with `--workspace`, the sandbox uses its primary folder and additional working folders. The “This working directory” read grant remains tied to the primary folder, including in named workspaces; it is not a grant to every folder that may later join the workspace. Write grants last at most for the session.
 
 Temporary access follows the logical operation: a chat answer releases its turn grants when it completes or stops; steering and a resumed attempt within the same workflow invocation retain them until that operation ends. Closing one shared adapter does not revoke a live sibling’s grants. Releasing the final owner discards temporary call/turn grants, while session and workdir grants keep their existing lifetime.
+
+Commands retain their pipe semantics under the sandbox: closing stdout, stderr or an explicitly passed descriptor delivers EOF even while the command remains running. The sandbox wait process does not keep those descriptors open.

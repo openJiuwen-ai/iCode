@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -25,6 +26,7 @@ import pytest
 
 from icode_sandbox.client import _running_binary
 from icode_sandbox.runtime import confine
+from tests.support.waiting import DEFAULT_WAIT_TIMEOUT
 
 from .conftest import Sandbox, needs_kernel
 
@@ -606,3 +608,40 @@ def test_a_helper_starts_when_the_interpreter_is_a_launcher(sandbox: Sandbox) ->
             assert ok, "the helper did not start with its interpreter's binary allowed"
         else:
             assert not ok  # control: without the binary allowed, the launcher's exec is refused
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr", "passed", "stdout-passed"])
+def test_stub_releases_command_pipes_before_command_exit(stream: str) -> None:
+    """Closing a command's pipe must deliver EOF while its wait handle stays alive."""
+    mine, theirs = socket.socketpair()
+    reader, writer = os.pipe()
+    passed = [writer] if stream == "passed" else [1] if stream == "stdout-passed" else []
+    spec = {"argv": ["x"], "pass_fds": passed}
+    stub = subprocess.Popen(
+        [sys.executable, "-I", "-S", str(RUNTIME / "stub.py"), str(theirs.fileno()), json.dumps(spec)],
+        pass_fds=[theirs.fileno(), *passed],
+        stdin=subprocess.DEVNULL,
+        stdout=writer if stream in {"stdout", "stdout-passed"} else subprocess.DEVNULL,
+        stderr=writer if stream == "stderr" else subprocess.DEVNULL,
+    )
+    theirs.close()
+    os.close(writer)
+    try:
+        request, fds = confine.recv(mine)
+        assert request is not None and request["op"] == "run"
+        # Stand in for the command closing all its descriptors before exiting.
+        for fd in fds:
+            os.close(fd)
+        confine.send(mine, {"pid": stub.pid})
+        ready, _, _ = select.select([reader], [], [], DEFAULT_WAIT_TIMEOUT)
+        assert ready, "the wait stub kept the command's pipe open"
+        assert os.read(reader, 1) == b""
+        assert stub.poll() is None, "EOF must not depend on the command exiting"
+        confine.send(mine, {"exit": 0})
+        assert stub.wait(DEFAULT_WAIT_TIMEOUT) == 0
+    finally:
+        mine.close()
+        os.close(reader)
+        if stub.poll() is None:
+            stub.kill()
+        stub.wait(DEFAULT_WAIT_TIMEOUT)

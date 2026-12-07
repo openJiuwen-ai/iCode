@@ -123,7 +123,7 @@ def _open_fds(candidates: list[int]) -> list[int]:
     import fcntl
 
     alive = []
-    for fd in candidates:
+    for fd in dict.fromkeys(candidates):
         try:
             getattr(fcntl, "fcntl")(fd, getattr(fcntl, "F_GETFD"))  # noqa: B009 — POSIX-only
         except OSError:
@@ -163,11 +163,17 @@ def main() -> int:
             break
         if "pid" in message:
             _target["pgid"] = int(message["pid"])
+            # The broker has launched the command with its own copies. The
+            # wait handle must not hold its pipes open until process exit:
+            # callers may need EOF before they let that command finish.
+            for fd in targets:
+                os.close(fd)
+            targets = []
             while _early:
                 _forward(_early.pop(0), None)
         if "exit" in message:
             code = int(message["exit"])
-            if message.get("error"):
+            if message.get("error") and 2 in targets:
                 os.write(2, f"sandbox: {message['error']}\n".encode(errors="replace"))
             break
     if code < 0:
