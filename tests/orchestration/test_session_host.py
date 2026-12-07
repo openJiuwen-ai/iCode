@@ -635,7 +635,9 @@ async def test_session_host_reports_missing_profile_without_available_profiles(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
-    monkeypatch.setattr(AgentProfileRegistry, "load_all", lambda _self: 0)
+    # The host hands ``load_all`` the directory the registry owns; the stub only
+    # has to stay empty so the message carries no available list.
+    monkeypatch.setattr(AgentProfileRegistry, "load_all", lambda _self, _user_dir=None: 0)
     settings, model_registry = _make_settings_and_models()
     host = ChrysSessionHost(
         profile_name="Missing",

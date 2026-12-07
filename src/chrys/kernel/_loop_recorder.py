@@ -202,6 +202,7 @@ class LoopRecorder:
         self._on_pre_wire_barrier = on_pre_wire_barrier
         self._message_hasher: Callable[[Message], str] = message_hasher if message_hasher is not None else repr
         self._initial_count: int | None = None
+        self._wire_call_started: bool = False
         self._captured: list[Message] | None = None
         self._service_loop_messages: list[Message] = []
         self._last_checkpoint_key: tuple[int, str] | None = None
@@ -216,6 +217,7 @@ class LoopRecorder:
     def reset(self) -> None:
         """Clear captured state for a new run."""
         self._initial_count = None
+        self._wire_call_started = False
         self._captured = None
         self._service_loop_messages = []
         self._last_checkpoint_key = None
@@ -296,6 +298,11 @@ class LoopRecorder:
         return None if self._captured is None else len(self._captured)
 
     @property
+    def has_started_wire_call(self) -> bool:
+        """Whether this pass has sent at least one wire call (survives retry-backoff restore)."""
+        return self._wire_call_started or self._captured is not None
+
+    @property
     def landed_response(self) -> tuple[Message, ...] | None:
         """The newest request's response messages as the loop landed them; ``None`` while it is in flight.
 
@@ -352,8 +359,34 @@ class LoopRecorder:
         deduped = self._dedupe_projected_messages(candidates)
         return deduped or None
 
+    def live_messages(self) -> list[Message]:
+        """Chronological in-flight messages for read-only observers such as side questions.
+
+        Places full landed assistant responses before their pending tool-result carrier and
+        keeps service-side incremental ``captured`` deltas after the exchanges that produced them.
+        """
+        captured = list(self._captured or ())
+        loop = list(self.loop_messages or ())
+        landed = list(self._landed_response or ())
+        pending = self._pending_exchange
+        if pending is not None and pending.answered_count and landed:
+            pending_owned = {id(content) for msg in pending.response_messages for content in msg.contents}
+            if loop and loop[-1].role == "tool":
+                prefix = [msg for msg in loop[:-1] if not any(id(c) in pending_owned for c in msg.contents)]
+                loop = [*prefix, *landed, loop[-1]]
+            else:
+                prefix = [msg for msg in loop if not any(id(c) in pending_owned for c in msg.contents)]
+                loop = [*prefix, *landed]
+            landed = []
+        if self._capture_service_loop_messages and loop and captured:
+            loop_content_ids = {id(content) for msg in loop for content in msg.contents}
+            if any(id(content) in loop_content_ids for msg in captured for content in msg.contents):
+                return [*loop, *captured, *landed]
+        return [*captured, *loop, *landed]
+
     async def record_pre_call(self, messages: list[Message]) -> None:
         """Snapshot the prepped message list before a wire call."""
+        self._wire_call_started = True
         self._landed_response = None
         if self._initial_count is None:
             self._initial_count = len(messages)

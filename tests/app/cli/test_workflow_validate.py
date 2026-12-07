@@ -331,6 +331,11 @@ def test_an_agent_node_without_a_profile_here_points_at_its_declaration(project:
 
 
 def test_a_mistyped_model_lists_the_model_profiles_here(project: Path, validate: Validate) -> None:
+    """The list belongs to the help line, so the error line must not repeat it.
+
+    ``workflow validate`` prints ``_model_hint`` under every model failure; when
+    the message carried the same list the reader saw it twice on one report.
+    """
     models = get_platform().config_dir / "models"
     _plant(models / "main.yaml", "id: main\nname: Main\nprovider: mock\nmodel_id: m\n")
     _plant(models / "hollow.yaml", "id: hollow\nname: Hollow\nprovider: openai\nmodel_id: ''\n")  # not selectable
@@ -338,10 +343,13 @@ def test_a_mistyped_model_lists_the_model_profiles_here(project: Path, validate:
     _plant(project / "wf.py", source + "wf.start(a)\nwf.output(a)\nworkflow = wf.build()\n")
     code, out = validate("wf.py")
     assert code == 1
-    assert out.splitlines()[-2:] == [
-        "  help: model= takes one of the model profiles here: Main (main)",
-        "FAIL wf (file): 1 error",
-    ]
+    lines = out.splitlines()
+    error_line = next(line for line in lines if ": error: " in line)
+    help_line = next(line for line in lines if line.startswith("  help: "))
+    assert "Node 'a' names model profile 'mian', which is not available" in error_line
+    assert "Available model profiles" not in error_line
+    assert help_line == "  help: model= takes one of the model profiles here: Main (main)"
+    assert lines[-1] == "FAIL wf (file): 1 error"
 
 
 def test_warnings_leave_the_workflow_passing(project: Path, validate: Validate) -> None:

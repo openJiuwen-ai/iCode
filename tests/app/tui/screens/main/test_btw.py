@@ -14,13 +14,22 @@ from typing import TYPE_CHECKING
 import pytest
 from textual.widgets import Button, Static
 
-from chrys.app.tui.widgets.btw import BtwAnswer, BtwPage, BtwPanel, BtwQuestion, BtwThinking, ChatColumn
+from chrys.app.tui.widgets.btw import (
+    BtwAnswer,
+    BtwFollowUpInput,
+    BtwPage,
+    BtwPanel,
+    BtwQuestion,
+    BtwThinking,
+    ChatColumn,
+)
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
 from chrys.foundation.events import types as ev
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.orchestration.engine import side_questions
 from chrys.service.session.side_questions import BTW_FILE_NAME, load_side_questions
 from chrys.service.state.store import JsonFileStateStore
@@ -89,6 +98,7 @@ class SideAnswer:
         question: str,
         context: str,
         reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
     ) -> str:
         self.calls.append((question, context))
         self.reminders.append(tuple(reminders))
@@ -157,6 +167,8 @@ async def test_close_cancels_only_side_question_and_ignores_late_answer(
             await await_run_task_chain(session.engine, turn_state=session.engine.turns.turn_state)
             assert panel.running and panel.display
 
+        # Back on the main bar for the second /btw: the card has held the keyboard since its question.
+        session.bar.focus_input()
         session.chat.load_text("/btw another question")
         await session.pilot.press("enter")
         assert session.chat.text == "/btw another question"
@@ -165,6 +177,15 @@ async def test_close_cancels_only_side_question_and_ignores_late_answer(
         session.main._suggestions.dismiss_suggestions()
         await session.pilot.press("escape")
         await wait_for(side.cancelled.is_set, pilot=session.pilot, description="side request cancelled")
+        # One Esc interrupts the round: the card stays open on its question with a notice.
+        await wait_for(
+            lambda: not panel.running and panel.display and panel.query_one("#btw-error", Static).display,
+            pilot=session.pilot,
+            description="interrupted round keeps the card open",
+        )
+        assert session.chat.text == "/btw another question"
+        # The next Esc closes the card and restores the chat's height.
+        await session.pilot.press("escape")
         await wait_for(
             lambda: chat.region.height == chat_height, pilot=session.pilot, description="chat height restored"
         )
@@ -259,15 +280,46 @@ async def test_closing_a_question_allows_another_while_cancelled_request_is_clea
             )
 
 
+async def test_asking_a_side_question_hands_the_keyboard_to_the_card(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The card opens on its own composer; closing it returns the keyboard to the main bar."""
+    side = SideAnswer()
+    side.release.set()
+    monkeypatch.setattr(side_questions, "answer_side_question", side)
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 36)) as session:
+        panel = session.main.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
+
+        session.chat.load_text("/btw Why?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: session.app.focused is composer and panel.display,
+            pilot=session.pilot,
+            description="the card takes the keyboard when it opens",
+        )
+        assert not session.chat.has_focus
+
+        await click_when_settled(session.pilot, "#btw-close")
+        await wait_for(lambda: session.chat.has_focus, pilot=session.pilot, description="the main input returns")
+        assert not panel.display
+
+
 @pytest.mark.parametrize("target", ["answer", "question", "page", "previous"])
-async def test_card_click_keeps_composer_typing_and_sending(
+async def test_clicking_the_card_hands_typing_to_its_composer(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
+    """A click on the card's text or controls brings the keyboard back to its composer.
+
+    Clicking the card where no text sits moves no focus at all: the main bar keeps the
+    keyboard it has, as clicking the main bar is how the user reaches it.
+    """
     side = SideAnswer()
     side.release.set()
     monkeypatch.setattr(side_questions, "answer_side_question", side)
     async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
         panel = session.main.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
         for index, (question, answer) in enumerate((("One?", "Answer one"), ("Two?", "Answer two")), 1):
             side.answer = answer
             session.bar.focus_input()
@@ -281,12 +333,18 @@ async def test_card_click_keeps_composer_typing_and_sending(
             owner = session.engine._side_questions
             await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
 
+        # The user moved back to the main bar; the card's own surfaces bring its composer back.
+        session.bar.focus_input()
         if target in ("answer", "question"):
             message = panel.query_one(BtwAnswer if target == "answer" else BtwQuestion)
             await click_when_settled(session.pilot, message.query_one(VirtualizedMarkdown), offset=(3, 0))
         elif target == "page":
+            # The row below the answer, where no text sits: no focus moves at all.
             page = panel.query_one(BtwPage)
-            await click_when_settled(session.pilot, page, offset=(3, page.content_size.height - 1))
+            answer = panel.query_one(BtwAnswer)
+            await wait_for(lambda: screen_is_settled(session.app, session.main), pilot=session.pilot)
+            blank = answer.region.bottom - page.region.y
+            await click_when_settled(session.pilot, page, offset=(3, blank))
         else:
             await click_when_settled(session.pilot, "#btw-previous")
             await wait_for(
@@ -296,18 +354,160 @@ async def test_card_click_keeps_composer_typing_and_sending(
             )
             assert shown_answer(panel) == "Answer one"
 
-        await session.pilot.press(*"fix it")
-        assert session.chat.text == "fix it"
-        await session.pilot.press("enter")
+        if target == "page":
+            await wait_for(lambda: screen_is_settled(session.app, session.main), pilot=session.pilot)
+            assert session.chat.has_focus
+        else:
+            await wait_for(
+                lambda: session.app.focused is composer,
+                pilot=session.pilot,
+                description="the card's composer holds the keyboard after the click",
+            )
+            await session.pilot.press(*"fix it")
+            assert composer.text == "fix it"
+            assert session.chat.text == ""
+
+
+async def test_clicking_chat_text_still_returns_the_keyboard_to_the_main_input(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The chat's own clicks stay with the main input: the card's composer never reaches for them."""
+    side = SideAnswer()
+    side.release.set()
+    monkeypatch.setattr(side_questions, "answer_side_question", side)
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        session.chat.load_text("Main question.")
+        session.bar.submit_input()
         await wait_for(
-            lambda: session.model.call_count == 1,
+            lambda: bool(session.seen.of(ev.UserMessage)),
             pilot=session.pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="typed message reaches the main model",
+            description="main turn submitted",
         )
         await turn_finished(session)
-        assert [event.text for event in session.seen.of(ev.UserMessage)] == ["fix it"]
-        assert "fix it" in session.model.last_user_text()
+        session.chat.load_text("/btw Side?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: panel.display and not panel.running and shown_answer(panel) == side.answer,
+            pilot=session.pilot,
+            description="side answer shown",
+        )
+
+        await wait_for(
+            lambda: bool(session.main.query_one(ChatPanel).query("UserMessage VirtualizedMarkdown")),
+            pilot=session.pilot,
+            description="main chat user message rendered",
+        )
+        body = session.main.query_one(ChatPanel).query("UserMessage VirtualizedMarkdown")[-1]
+        await click_when_settled(session.pilot, body, offset=(2, 0))
+        await wait_for(
+            lambda: session.chat.has_focus,
+            pilot=session.pilot,
+            description="the main input keeps the chat's clicks",
+        )
+
+
+async def test_a_finished_main_turn_keeps_focus_in_the_card_composer(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finishing a main turn does not yank keyboard focus away from the side card's composer."""
+    side = SideAnswer()
+    monkeypatch.setattr(side_questions, "answer_side_question", side)
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 36)) as session:
+        panel = session.main.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
+        hold = session.hold()
+        session.model.hold = hold
+        session.chat.load_text("Fix retries.")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: bool(session.seen.of(ev.UserMessage)),
+            pilot=session.pilot,
+            description="main turn submitted",
+        )
+        session.chat.load_text("/btw Why bounded?")
+        await wait_for(
+            lambda: session.bar.query_one("#running-send-btn", Button).display,
+            pilot=session.pilot,
+            description="send button targets the side question",
+        )
+        await click_when_settled(session.pilot, "#running-send-btn")
+        await wait_for(side.entered.is_set, pilot=session.pilot, description="side request started")
+        await wait_for(
+            lambda: session.app.focused is composer,
+            pilot=session.pilot,
+            description="the card took the keyboard while the main turn ran",
+        )
+
+        composer.load_text("and what about backoff")
+        hold.release()
+        await turn_finished(session)
+        await wait_for(
+            lambda: not session.main._state.run.agent_running,
+            pilot=session.pilot,
+            description="main turn stopped",
+        )
+        assert session.app.focused is composer
+        assert composer.text == "and what about backoff"
+        assert panel.running
+
+        await wait_for(
+            lambda: bool(session.main.query_one(ChatPanel).query("UserMessage VirtualizedMarkdown")),
+            pilot=session.pilot,
+            description="main chat user message rendered",
+        )
+        await click_when_settled(
+            session.pilot,
+            session.main.query_one(ChatPanel).query("UserMessage VirtualizedMarkdown")[-1],
+            offset=(2, 0),
+        )
+        await wait_for(
+            lambda: session.chat.has_focus,
+            pilot=session.pilot,
+            description="clicking the main chat still returns focus to the main input",
+        )
+
+
+async def test_a_completed_follow_up_keeps_the_pager_on_its_thread(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A follow-up adds a round to its thread: the pager stays on the page it shows."""
+    side = SideAnswer()
+    side.release.set()
+    monkeypatch.setattr(side_questions, "answer_side_question", side)
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(120, 40)) as session:
+        panel = session.main.query_one(BtwPanel)
+        counter = panel.query_one("#btw-position", Static)
+        for index, question in enumerate(("One?", "Two?", "Three?"), 1):
+            side.answer = f"Answer {index}."
+            session.chat.load_text(f"/btw {question}")
+            session.bar.submit_input()
+            await wait_for(
+                lambda index=index: str(counter.content) == f"{index}/{index}",
+                pilot=session.pilot,
+                description="thread saved",
+            )
+            owner = session.engine._side_questions
+            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+
+        session.bar.focus_input()
+        await click_when_settled(session.pilot, "#btw-previous")
+        await wait_for(
+            lambda: str(counter.content) == "2/3", pilot=session.pilot, description="the middle thread shows"
+        )
+        assert shown_question(panel) == "Two?"
+
+        # A follow-up on this thread completes: the pager stays on the thread the card shows.
+        side.answer = "The second answer."
+        composer = panel.query_one(BtwFollowUpInput)
+        composer.load_text("More on two?")
+        await session.pilot.press("enter")
+        await wait_for(
+            lambda: not panel.running and shown_answer(panel) == "The second answer." and str(counter.content) == "2/3",
+            pilot=session.pilot,
+            description="the follow-up lands with the pager on its thread",
+        )
+        assert [message.text for message in panel.query(BtwQuestion)] == ["Two?", "More on two?"]
 
 
 @pytest.mark.parametrize("long_answer", [False, True])
@@ -346,7 +546,9 @@ async def test_final_answer_stays_in_card_and_scrolls_without_shortening_sidebar
         assert panel.region.height == 17
         assert session.main.query_one(ChatPanel).region.height == 17
         page = panel.query_one(BtwPage)
-        assert page.region.bottom == panel.content_region.bottom
+        # The composer owns the row(s) under the thread's page, inside the same card.
+        assert page.region.bottom < panel.content_region.bottom
+        assert page.region.bottom == panel.query_one("#btw-input-row").region.y - 1
         assert session.seen.of(ev.UserMessage) == []
         if long_answer:
             # The question and its answer scroll together, inside the card.
@@ -507,6 +709,7 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
         await wait_for(lambda: original in workspace_session_titles(workspace), pilot=session.pilot)
         await settle_workspace_page_reads(workspace)
         counter = panel.query_one("#btw-position", Static)
+        composer = panel.query_one(BtwFollowUpInput)
         for question, answer, position in (("First?", "First answer", "1/1"), ("Second?", "Second answer", "2/2")):
             side.answer = answer
             session.chat.load_text(f"/btw {question}")
@@ -526,7 +729,11 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
         assert list(data) == ["session_id", "items"]
         assert data["session_id"] == original
         assert [entry["question"] for entry in data["items"]] == ["First?", "Second?"]
-        assert all(set(entry) == {"created_at", "question", "answer"} for entry in data["items"])
+        assert all(
+            set(entry) == {"created_at", "question", "answer", "thread_id", "turn_number", "is_mid_turn"}
+            for entry in data["items"]
+        )
+        assert [(entry["turn_number"], entry["is_mid_turn"]) for entry in data["items"]] == [(0, False), (0, False)]
         assert len(await store.list_sessions()) == 1
         assert await store.load_session(original) == {"messages": [], "compressed_msgs": [], "turn_counter": 0}
 
@@ -540,13 +747,18 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
             )
             session.bar.submit_input()
             await wait_for(lambda: panel.display and str(counter.content) == "2/2", pilot=session.pilot)
+        # Opening the saved threads hands the keyboard to the card's composer.
+        assert session.app.focused is composer
         assert shown_answer(panel) == "Second answer"
         assert str(panel.query_one(BtwAnswer).query_one(".agent-header").render()).startswith("Answer")
         assert panel.query_one("#btw-next", Button).disabled
         assert counter.tooltip
+        # The user is on the main bar; paging brings the keyboard back to the card.
+        session.bar.focus_input()
         await click_when_settled(session.pilot, "#btw-previous")
         await wait_for(lambda: str(counter.content) == "1/2", pilot=session.pilot)
         assert shown_answer(panel) == "First answer"
+        assert session.app.focused is composer
         assert shown_question(panel) == "First?"
         assert panel.query_one("#btw-previous", Button).disabled
         await click_when_settled(session.pilot, "#btw-next")
@@ -1369,14 +1581,15 @@ async def test_side_prompt_hooks_block_provider_and_keep_reminders_local(
             error = panel.query_one("#btw-error")
             await wait_for(lambda: screen_is_settled(session.app, session.main), pilot=session.pilot)
             assert output.max_scroll_y > 0
-            assert "side rejected line 30" not in "\n".join(
+            # The notice lands on its own end: its last line is what the reader sees first.
+            assert "side rejected line 30" in "\n".join(
                 strip.text for strip in session.main._compositor.render_strips()
             )
-            # Wheel events on the text bubble to the output scroll container.
+            # Wheel events on the text bubble to the output scroll container, back to its start.
             for _ in range(20):
-                error.post_message(make_wheel(error, up=False))
-            await wait_for(lambda: output.scroll_y == output.max_scroll_y, pilot=session.pilot)
-            assert "side rejected line 30" in "\n".join(
+                error.post_message(make_wheel(error, up=True))
+            await wait_for(lambda: output.scroll_y == 0, pilot=session.pilot)
+            assert "side rejected line 30" not in "\n".join(
                 strip.text for strip in session.main._compositor.render_strips()
             )
             # The keys reach the output's scroll actions; Textual's scroll animation (50 rows a

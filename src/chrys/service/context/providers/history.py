@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.models.approval_evidence import SUMMARY_COVERS_MESSAGE_COUNT_KEY
-from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.history_markers import TURN_INDEX_KEY, HistoryMarkerKind
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.foundation.util.time import utc_iso
@@ -68,7 +68,6 @@ class CompressedBlock:
 # Sentinel keys for identifying special messages in history
 # ---------------------------------------------------------------------------
 _TURN_ID_KEY = "_turn_id"
-TURN_INDEX_KEY = "_turn"
 _TURN_KEY = TURN_INDEX_KEY
 TURN_STARTED_AT_KEY = "_turn_started_at"
 """On a turn marker: when the pass it closes began, as the user sent its message or pressed Continue or Retry."""

@@ -127,6 +127,10 @@ class HistoryMarkerKind:
     LAST_WORDS_EXCLUDED: Final[frozenset[str]] = frozenset({TURN, SUMMARY, INTERRUPTED})
 
 
+TURN_INDEX_KEY: Final[str] = "_turn"
+"""Sequential 1-based turn ordinal stamped on ``HistoryMarkerKind.TURN`` markers."""
+
+
 @dataclass(frozen=True, slots=True)
 class LastWordsRecord:
     """The progress note recorded on a user message (``LAST_WORDS_RECORD_KEY``)."""
