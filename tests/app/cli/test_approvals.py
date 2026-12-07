@@ -7,7 +7,9 @@ from __future__ import annotations
 import errno
 import json
 import os
+import subprocess
 import sys
+import textwrap
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +33,7 @@ from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.workspaces.registry import WorkspaceRegistry
+from tests.support.paths import SRC_ROOT
 from tests.support.symlinks import symlink_or_skip
 
 
@@ -534,8 +537,11 @@ def test_cli_does_not_suggest_a_clear_that_cannot_be_written(grants, capsys):
         assert "not writable" in streams.err or "cannot be opened" in streams.err
         assert "clear --all" not in streams.err
         # The obstacle is the parent, so the repair line must send the user there.
-        # Deleting the store would change nothing: the parent is what refuses the entry.
-        [fix] = [line for line in streams.err.splitlines() if "Fix or remove" in line]
+        # Deleting the store would change nothing: the parent is what refuses the entry,
+        # and its other contents are not ours to suggest removing.
+        [fix] = [line for line in streams.err.splitlines() if line.startswith(("Fix or remove", "Restore access"))]
+        assert fix.startswith("Restore access")
+        assert "remove" not in fix
         assert fix.endswith(escaped(str(directory)))
         assert escaped(str(shared)) not in fix
 
@@ -554,6 +560,90 @@ def test_escaped_spells_a_backslash_so_a_spelled_escape_cannot_pass_for_it():
     assert escaped(damaged) == "evil\\x0asession"
     assert escaped(healthy) == "evil\\\\x0asession"
     assert escaped(damaged) != escaped(healthy)
+
+
+def test_escaped_uses_eight_digits_above_the_bmp():
+    """Four digits only span the BMP: a supplementary character needs its own width."""
+    astral, bmp_then_digit = "\U000e0001", "\ue000" + "1"
+
+    assert escaped(astral) == "\\U000e0001"
+    assert escaped(bmp_then_digit) == "\\ue0001"
+    assert escaped(astral) != escaped(bmp_then_digit)
+
+
+def test_cli_reports_an_unsearchable_parent_instead_of_a_traceback(grants, capsys, monkeypatch):
+    """An ancestor the walk cannot inspect must become a diagnostic, not a stack trace."""
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    config_dir = shared.parent
+    real_lstat = Path.lstat
+
+    def unsearchable(self: Path):
+        if self == config_dir:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", unsearchable)
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot be inspected" in err
+    # The unreachable component is a container, so the advice is not to remove it.
+    [fix] = [line for line in err.splitlines() if line.startswith(("Fix or remove", "Restore access"))]
+    assert fix.startswith("Restore access")
+    assert fix.endswith(escaped(str(config_dir)))
+
+
+def test_repair_hint_never_advises_removing_a_directory(tmp_path):
+    """A parent may be a shared container, so only entries are safe to remove."""
+    directory = tmp_path / "config"
+    directory.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = tmp_path / "link"
+    symlink_or_skip(link, outside, target_is_directory=True)
+    store = ApprovalGrantStore(directory / GRANTS_FILE)
+    # A leftover directory where the lock belongs is a stray entry, not a container.
+    store.lock_path.mkdir()
+
+    hint = approvals._repair_hint(store, directory)
+    assert "remove" not in hint
+    assert hint.endswith(str(directory))
+    # A link resolves to a directory but is itself the entry to remove, so it must
+    # not be classified by what it points at.
+    assert "Fix or remove" in approvals._repair_hint(store, link)
+    assert "Fix or remove" in approvals._repair_hint(store, store.path)
+    assert "Fix or remove" in approvals._repair_hint(store, store.lock_path)
+
+
+def test_json_diagnostics_survive_a_path_utf8_cannot_encode():
+    """stderr is reconfigured with ``errors="replace"``, which would eat a surrogate.
+
+    ``ensure_ascii=False`` hands the raw surrogate to that stream and each one becomes
+    ``?``: the record still parses but no longer names the file. The fallback keeps the
+    bytes ASCII so the original string comes back through ``json.loads``.
+    """
+    script = textwrap.dedent(
+        """
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        from chrys.app.cli.headless import write_error
+        path = "/tmp/sessions/evil\\udcff/approval-grants.json"
+        write_error(f"Approval store could not be read: {path}", as_json=True, code="approval_store_unreadable")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(SRC_ROOT)],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+
+    assert result.stderr.isascii(), result.stderr
+    [record] = [json.loads(line) for line in result.stderr.splitlines() if line.strip()]
+    assert record["error"].endswith("/tmp/sessions/evil\udcff/approval-grants.json")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
@@ -582,7 +672,7 @@ def test_cli_keeps_a_real_newline_distinct_from_its_literal_spelling(grants, cap
     assert (literal_named / GRANTS_FILE).read_bytes() == literal_before
 
 
-def test_target_blocker_names_the_linked_directory_not_the_store(grants):
+def test_target_blocker_names_the_linked_directory_not_the_store(grants, capsys):
     """A link in the parent chain is repaired at the link, not at the file below it."""
     binding, _ = grants
     outside = Path(binding.runtime.platform.config_dir).parent / "linked-outside"
@@ -599,6 +689,13 @@ def test_target_blocker_names_the_linked_directory_not_the_store(grants):
     assert "symbolic link" in problem
     assert blocked.samefile(link)
     assert store.path != blocked
+
+    assert approvals.main(["list"]) == 1
+    # The link is the entry to remove even though it resolves to a directory: a hint
+    # that refused to name it would leave the store unreachable for every future list.
+    [fix] = [line for line in capsys.readouterr().err.splitlines() if "by hand" in line]
+    assert fix.startswith("Fix or remove")
+    assert fix.endswith(escaped(str(link)))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")

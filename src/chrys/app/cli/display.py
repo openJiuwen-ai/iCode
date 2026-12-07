@@ -54,6 +54,11 @@ def escaped(text: str) -> str:
     characters ``\\x0a`` would both print as ``\\x0a``. The result is a display
     form, not the file name: callers must say so, and must never hand it back to
     the filesystem or a shell.
+
+    A four-digit ``\\uNNNN`` only spans the BMP, so a character above it is
+    spelled with the fixed eight-digit ``\\UXXXXXXXX``: otherwise a private-use
+    character followed by a digit would print exactly like the single character
+    whose code point continues it.
     """
     if text.isprintable() and "\\" not in text:
         return text
@@ -65,8 +70,10 @@ def escaped(text: str) -> str:
             spelled.append(character)
         elif ord(character) <= 0xFF:
             spelled.append(f"\\x{ord(character):02x}")
-        else:
+        elif ord(character) <= 0xFFFF:
             spelled.append(f"\\u{ord(character):04x}")
+        else:
+            spelled.append(f"\\U{ord(character):08x}")
     return "".join(spelled)
 
 

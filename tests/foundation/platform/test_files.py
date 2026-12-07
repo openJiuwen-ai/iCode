@@ -1271,6 +1271,33 @@ def test_replace_blocker_names_the_link_above_the_store(tmp_path) -> None:
     assert blocked != (link / "deep" / "store.json").parent
 
 
+def test_replace_blocker_reports_an_unsearchable_parent_instead_of_raising(tmp_path, monkeypatch) -> None:
+    """A parent the walk cannot inspect must become a reason, not a traceback.
+
+    POSIX raises ``PermissionError`` from ``lstat`` there, which no caller on the way
+    out of ``replace_blocker`` catches; the answer has to name the component instead.
+    """
+    config = tmp_path / "config"
+    config.mkdir()
+    target = config / "approval-grants.json"
+    real_lstat = Path.lstat
+
+    def unsearchable(self: Path):
+        if self == config:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", unsearchable)
+
+    blocker = files.replace_blocker_target(target)
+
+    assert blocker is not None
+    problem, blocked = blocker
+    assert "cannot be inspected" in problem
+    assert blocked == config
+    assert files.replace_blocker(target) == problem
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
 def test_replace_blocker_accepts_a_read_only_file_on_posix(tmp_path) -> None:
     """``rename(2)`` needs a writable parent only, so the leaf mode cannot block it."""
@@ -1329,12 +1356,15 @@ def test_replace_blocker_names_the_parent_when_windows_refuses_a_new_entry(tmp_p
     """The Windows parent branch must hand back the parent, not the leaf below it.
 
     Runs on any host: the branch is chosen by patching the platform probe, and the
-    refusal by patching the handle-based check it consults. Without this the branch
-    has no test at all -- the POSIX cases reach the other half of the function.
+    refusal by patching the handle-based check it consults.  Without this the branch
+    has no test at all -- the POSIX cases reach the other half of the function.  The
+    link check is patched out as well: with the platform probe forced to Windows it
+    would read ``st_file_attributes``, which only a Windows ``stat_result`` has.
     """
     target = tmp_path / "store.json"
     target.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
     monkeypatch.setattr(files, "_windows_parent_accepts_new_entry", lambda _path: False)
 
     blocker = files.replace_blocker_target(target)
@@ -1351,6 +1381,7 @@ def test_replace_blocker_names_the_leaf_when_windows_calls_it_read_only(tmp_path
     target = tmp_path / "store.json"
     target.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
     monkeypatch.setattr(files, "_windows_parent_accepts_new_entry", lambda _path: True)
     monkeypatch.setattr(os, "access", lambda *_args, **_kwargs: False)
 

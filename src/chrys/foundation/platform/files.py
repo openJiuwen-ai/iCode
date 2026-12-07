@@ -360,7 +360,12 @@ def digest_bytes(raw: bytes | None) -> str | None:
 
 
 def _linked_parent(path: Path) -> tuple[Path, str] | None:
-    """The first ancestor of *path* that is a link, and which kind it is."""
+    """The first ancestor of *path* that is a link, and which kind it is.
+
+    Raises :class:`_LinkedParentError` when an existing ancestor cannot be inspected
+    at all, naming that ancestor: a caller that only learned "something failed" could
+    not tell the user which component to look at.
+    """
     resolved = path.absolute()
     current = Path(resolved.anchor)
     for part in resolved.parts[1:-1]:
@@ -369,6 +374,12 @@ def _linked_parent(path: Path) -> tuple[Path, str] | None:
             info = current.lstat()
         except FileNotFoundError:
             continue
+        except OSError as error:
+            # A directory above the store that cannot be searched raises a plain
+            # PermissionError here. Letting it out would replace the diagnostic with a
+            # traceback from a function that promises a reason string, and the user
+            # would never learn which component was unreachable.
+            raise _LinkedParentError(f"Secure file parent cannot be inspected: {current} ({error})", current) from error
         if stat.S_ISLNK(info.st_mode):
             return current, "symbolic link"
         if _is_windows() and _windows_stat_file_attributes(info) & stat.FILE_ATTRIBUTE_REPARSE_POINT:

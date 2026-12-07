@@ -50,6 +50,28 @@ def _diagnostic(message: str, *, as_json: bool) -> str:
     return message if as_json else escaped(message)
 
 
+def _repair_hint(store: ApprovalGrantStore, blocked: Path) -> str:
+    """The repair advice for *blocked*, never suggesting a directory be removed.
+
+    A blocker in a shared parent is a container the user may not own: telling them to
+    remove it would take everything else in that directory with it.  So only an entry
+    that is not a directory gets "remove": the store, its lock (even when a leftover
+    directory sits where the lock belongs), and a link -- which ``is_dir`` would
+    otherwise follow into the directory that must not be removed.
+    """
+    is_container = not blocked.is_symlink() and blocked.is_dir() and blocked not in (store.path, store.lock_path)
+    if is_container:
+        # The path stays last so the end of the line delimits it: a directory whose own
+        # name reads like prose would otherwise hide where the name starts and ends.
+        return (
+            "Restore access to this directory by hand (the path is escaped for display; "
+            f"it cannot be replaced automatically): {blocked}"
+        )
+    return (
+        f"Fix or remove this by hand (the path is escaped for display; it cannot be replaced automatically): {blocked}"
+    )
+
+
 def _stores(config_dir: Path, session: str | None, *, shared_only: bool) -> list[ApprovalGrantStore]:
     if session is not None:
         path = session_grants_path(config_dir, session)
@@ -224,20 +246,13 @@ def main(argv: list[str] | None = None) -> int:
             name = store.path.parent.name
             blocker = store.target_blocker()
             if blocker is not None:
-                # Naming the command here would suggest a repair that cannot work.
-                # This line is prose, not a command: quoting the path would promise a
-                # pasteability its escaped form cannot deliver. The path goes last so
-                # the end of the line delimits it -- a name that itself reads "x by
-                # hand y" would otherwise hide where the name starts and ends.
+                # Naming the command here would suggest a repair that cannot work, and
+                # this line is prose rather than a command, so the path is neither
+                # shell-quoted nor left free to look pastable. `_repair_hint` keeps the
+                # path last and refuses to advise removing a directory.
                 problem, blocked = blocker
                 sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
-                sys.stderr.write(
-                    escaped(
-                        "Fix or remove this by hand (the path is escaped for display; "
-                        f"it cannot be replaced automatically): {blocked}"
-                    )
-                    + "\n"
-                )
+                sys.stderr.write(escaped(_repair_hint(store, blocked)) + "\n")
             else:
                 refusal = _session_hint_refusal(config_dir, name, store.path)
                 if refusal is None:
@@ -271,16 +286,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 # Naming `clear --all` here would suggest a repair that cannot work.
-                # Prose again, so the path is spelled, never shell-quoted, and last.
+                # The shared store's parent is often a directory the user does not own,
+                # so `_repair_hint` decides whether removing the entry is even advice.
                 problem, blocked = blocker
                 sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
-                sys.stderr.write(
-                    escaped(
-                        "Fix or remove this by hand (the path is escaped for display; "
-                        f"it cannot be replaced automatically): {blocked}"
-                    )
-                    + "\n"
-                )
+                sys.stderr.write(escaped(_repair_hint(shared_store, blocked)) + "\n")
     if args.action == "revoke":
         for store, grant in rows:
             if grant.id == args.id:
