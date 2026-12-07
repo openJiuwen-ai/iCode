@@ -40,6 +40,7 @@ from chrys.app.tui.support.gc_freeze import (
 )
 from chrys.app.tui.util.formatting import format_token_count
 from chrys.app.tui.util.removal import remove_all_shielded, remove_shielded
+from chrys.app.tui.util.shimmer import FRAME_SECONDS
 from chrys.app.tui.util.source_text import sanitize_source_text
 from chrys.app.tui.util.static_update import update_static_in_place
 from chrys.app.tui.util.stream_tokens import StreamTokens
@@ -631,9 +632,9 @@ class _FoldRowHeader(_AgentHeader):
     own words; it is cut to the row's width. The label takes the ``fold-row-header--label`` component's colour and
     the text the ``--preview`` component's, which each kind of message sets, so its rows stand apart from others.
 
-    The row is worked out when it first paints after a fold, unfold or new label and kept until the next one: a
-    resize only cuts it again, and a language switch reaches it at its next fold, as it reaches other transcript
-    text, so what a selection's offsets index is always the row on screen. A thinking block folded inside a
+    The row is worked out when it first paints after a fold, unfold, new label or changed detail and kept until the
+    next one: a resize only cuts it again, and a language switch reaches it at its next fold, as it reaches other
+    transcript text, so what a selection's offsets index is always the row on screen. A thinking block folded inside a
     hidden activity section never reads its preview.
     """
 
@@ -650,6 +651,7 @@ class _FoldRowHeader(_AgentHeader):
     ) -> None:
         self._label = label
         self._detail = detail
+        self._detail_text: str | None = None
         self._folded_label = folded_label
         """Whether the folded row names its label before the text."""
         self._collapsed = collapsed
@@ -682,13 +684,19 @@ class _FoldRowHeader(_AgentHeader):
     ) -> None:
         """Show the folded row for *text* or the open header. Both are one row high."""
         relabelled = label is not None and label != self._label
-        if not (
-            relabelled or collapsed != self._collapsed or detail != self._detail or (collapsed and text != self._text)
-        ):
-            return
+        detail_text: str | None = None
+        if not (relabelled or collapsed != self._collapsed or (collapsed and text != self._text)):
+            if detail == self._detail:
+                return
+            if detail is not None and self._detail_text is not None:
+                detail_text = render_str(widget_localizer(self), detail)
+                if detail_text == self._detail_text:
+                    self._detail = detail
+                    return
         if label is not None:
             self._label = label
         self._detail = detail
+        self._detail_text = detail_text
         self._collapsed, self._text = collapsed, text
         self._row = None
         self.refresh(layout=False)
@@ -700,7 +708,9 @@ class _FoldRowHeader(_AgentHeader):
         label = render_str(localizer, self._label)
         arrow = FOLDED_ARROW if self._collapsed else OPEN_ARROW
         if self._detail is not None:
-            shown = label + render_str(localizer, self._detail)
+            detail_text = render_str(localizer, self._detail)
+            self._detail_text = detail_text
+            shown = label + detail_text
             self._row = _ShownRow(shown, f"{arrow} {shown}", _ROW_LABEL_START + len(label), "")
             return self._row
         if self._collapsed and self._preview_source is not self._text:
@@ -758,6 +768,8 @@ class _AgentReplyHeader(_FoldRowHeader):
         resized = self._reply is None or reply.cell_len != self._reply.cell_len
         self._copy_label = label
         self._reply = reply
+        self._detail = None
+        self._detail_text = None
         self.remove_class("fold-row-header")
         self.refresh(layout=resized)
 
@@ -1274,6 +1286,7 @@ class AgentMessage(StreamedMarkdownMessage):
         if self._reply_progress is not None:
             self._reply_progress.note(text, time.monotonic())
         self._reply_progress_timer: Timer | None = None
+        self._header: _AgentReplyHeader | None = None
         self._defer_body = provisional
         cls = ""
         if is_intermediate:
@@ -1336,7 +1349,7 @@ class AgentMessage(StreamedMarkdownMessage):
 
     def compose(self) -> ComposeResult:
         with MessageHeaderRow():
-            yield _AgentReplyHeader(
+            self._header = _AgentReplyHeader(
                 self._copy_label(),
                 None if self.takes_fold_gap() else self._header_text(),
                 collapsed=self.collapsed,
@@ -1344,6 +1357,7 @@ class AgentMessage(StreamedMarkdownMessage):
                 label=(_REPLYING_LABEL if self._provisional else AGENT_LABEL).bind(),
                 detail=_stream_progress_detail(self._reply_progress),
             )
+            yield self._header
             copy_button = MessageCopyButton(
                 tooltip=self._render_message(_AGENT_RESPONSE_COPY_TOOLTIP.bind()),
                 text=self._render_message(COPY_MESSAGE_BUTTON.bind()),
@@ -1356,21 +1370,22 @@ class AgentMessage(StreamedMarkdownMessage):
             yield body
 
     def _refresh_header(self) -> None:
-        with contextlib.suppress(NoMatches):
-            header = self.query_one(_AgentReplyHeader)
-            if self._provisional:
-                header.show(
-                    collapsed=self.collapsed,
-                    text="",
-                    label=_REPLYING_LABEL.bind(),
-                    detail=_stream_progress_detail(self._reply_progress),
-                )
-            elif self._is_intermediate:
-                header.show(
-                    collapsed=self.collapsed, text=self._source_text[:PREVIEW_SOURCE_CHARS], label=AGENT_LABEL.bind()
-                )
-            else:
-                header.show_reply(self._header_text(), self._copy_label())
+        header = self._header
+        if header is None:
+            return
+        if self._provisional:
+            header.show(
+                collapsed=self.collapsed,
+                text="",
+                label=_REPLYING_LABEL.bind(),
+                detail=_stream_progress_detail(self._reply_progress),
+            )
+        elif self._is_intermediate:
+            header.show(
+                collapsed=self.collapsed, text=self._source_text[:PREVIEW_SOURCE_CHARS], label=AGENT_LABEL.bind()
+            )
+        else:
+            header.show_reply(self._header_text(), self._copy_label())
 
     def refresh_labels(self) -> None:
         """Show its header and copy action in the current language, in place."""
@@ -1385,7 +1400,7 @@ class AgentMessage(StreamedMarkdownMessage):
     def on_show(self) -> None:
         if self._provisional and self._reply_progress_timer is None:
             self._refresh_header()
-            self._reply_progress_timer = self.set_interval(1.0, self._tick_reply_progress)
+            self._reply_progress_timer = self.set_interval(FRAME_SECONDS, self._tick_reply_progress)
 
     def on_hide(self) -> None:
         self._stop_reply_progress_timer()
@@ -1399,7 +1414,7 @@ class AgentMessage(StreamedMarkdownMessage):
             self._reply_progress_timer = None
 
     def _tick_reply_progress(self) -> None:
-        if self._provisional and is_widget_shown_on_active_screen(self):
+        if self._provisional and self._header is not None and is_widget_shown_on_active_screen(self._header):
             self._refresh_header()
 
     def set_timestamp(self, timestamp: str, *, duration_ms: int | None = None) -> None:
@@ -1609,11 +1624,11 @@ class ThinkingMessage(StreamedMarkdownMessage):
         else:
             self._progress.note(text, time.monotonic())
             super().stream_update(updated)
-            self._notify_live_status()
 
     def stream_update(self, text: str, is_final: bool = False) -> None:
         if is_final:
             super().stream_update(text, is_final=True)
+            self._notify_live_status()
         elif self._progress is not None and text.startswith(self._source_text):
             self._progress.note(text[len(self._source_text) :], time.monotonic())
             super().stream_update(text)
@@ -1623,7 +1638,7 @@ class ThinkingMessage(StreamedMarkdownMessage):
             self._progress.note(text, time.monotonic())
             super().stream_update(text)
             self._refresh_header()
-        self._notify_live_status()
+            self._notify_live_status()
 
     def on_show(self) -> None:
         self._composited = True
@@ -1641,7 +1656,7 @@ class ThinkingMessage(StreamedMarkdownMessage):
     def _sync_progress_timer(self) -> None:
         if self._composited and self.collapsed and self._progress is not None:
             if self._progress_timer is None:
-                self._progress_timer = self.set_interval(1.0, self._tick_progress)
+                self._progress_timer = self.set_interval(FRAME_SECONDS, self._tick_progress)
         elif self._progress_timer is not None:
             self._progress_timer.stop()
             self._progress_timer = None
