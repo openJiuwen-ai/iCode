@@ -9,6 +9,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.util.session_ids import same_session_id
@@ -86,6 +87,9 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         # sub-agent's Retry/Abort. An ACP client says so in its handshake; a
         # frontend that can't would leave the paused child waiting forever.
         self.pause_failed_sub_agents = pause_failed_sub_agents
+        # Launch policy: names the frontend's own slash commands take, so a
+        # message starting with one never invokes a same-named skill.
+        self.reserved_slash_names: frozenset[str] = frozenset()
         self.workspace_plan: WorkspacePlan | None = None
         if workspace_plan is not None:
             self.install_workspace(workspace_plan)
@@ -129,6 +133,18 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         # Held here so it isn't garbage-collected mid-run (asyncio only
         # weak-refs tasks created via ``create_task``).
         self.outbox_recovery_task: asyncio.Task[int] | None = None
+        # Monotonic session-level execution validity; invalidated synchronously on
+        # shutdown, teardown, reset, or session restore.
+        self._execution_validity_latch = ExecutionValidityLatch()
+
+    @property
+    def execution_validity(self) -> ExecutionValidity:
+        """Read-only validity scoped to this active session incarnation."""
+        return self._execution_validity_latch.validity
+
+    def invalidate_execution(self, reason: str = "session_closing") -> bool:
+        """Synchronously invalidate every live pass and descendant of this session."""
+        return self._execution_validity_latch.invalidate(reason)
 
     @property
     def workspace(self) -> Workspace | None:
@@ -180,6 +196,8 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
 
     def reset(self, *, session_id: str | None) -> None:
         """Reset session identity and bookkeeping before a fresh start."""
+        self._execution_validity_latch.invalidate("session_reset")
+        self._execution_validity_latch = ExecutionValidityLatch()
         self.shutting_down = False
         self.pending_conversation_save = None
         self.session_id = session_id
@@ -197,6 +215,8 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         self, *, session_id: str, recovered_from_sidecar: bool, membership_session_id: str | None = None
     ) -> None:
         """Adopt the restore identity before hydrating its state."""
+        self._execution_validity_latch.invalidate("session_restored")
+        self._execution_validity_latch = ExecutionValidityLatch()
         self.shutting_down = False
         self.pending_conversation_save = None
         self.session_id = session_id
@@ -229,8 +249,9 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         return mark[1]
 
     def mark_closing(self) -> None:
-        """Mark entry into session teardown."""
+        """Mark entry into session teardown and synchronously invalidate live execution."""
         self.shutting_down = True
+        self._execution_validity_latch.invalidate("session_closing")
 
     def mark_session_end_fired(self) -> None:
         """Record that the session end hooks have fired."""

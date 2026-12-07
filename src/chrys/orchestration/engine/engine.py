@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -60,6 +60,7 @@ from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.tool_kinds import KIND_SUB_AGENT
 from chrys.foundation.trajectory.context import TrajectoryContext
+from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine import trajectory as trajectory_recorder
 from chrys.orchestration.engine.loader import AgentLoader
 from chrys.orchestration.engine.rollback import RollbackController
@@ -90,6 +91,7 @@ if TYPE_CHECKING:
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.sandbox.runtime_hold import RuntimeHold
     from chrys.service.workspaces.registry import RegistrySnapshot
 
 
@@ -173,6 +175,7 @@ class AgentEngine:
         trajectory_recorder: trajectory_recorder.TrajectoryRecorder,
         workflows: WorkflowCoordinator,
         side_questions: SideQuestions,
+        sandbox_hold: RuntimeHold,
         hook_runs: HookRunLog | None = None,
         hook_confirmations: HookConfirmationService | None = None,
     ) -> None:
@@ -196,6 +199,7 @@ class AgentEngine:
         self._side_questions = side_questions
         self._hook_runs = hook_runs
         self._hook_confirmations = hook_confirmations
+        self._sandbox_hold = sandbox_hold
         self._subscribed = False
         self._release_task: asyncio.Task[None] | None = None
 
@@ -539,6 +543,8 @@ class AgentEngine:
         if self._subscribed:
             return
         self._subscribed = True
+        # Paired with the release at shutdown; an engine that never takes events holds nothing.
+        self._sandbox_hold.acquire()
         await self._bus.subscribe(UserMessage, self._on_user_message)
         await self._bus.subscribe(UserInterrupt, self._on_user_interrupt)
         await self._bus.subscribe(UserRetry, self._on_user_retry)
@@ -573,16 +579,22 @@ class AgentEngine:
     async def shutdown(self) -> None:
         # Closing is declared before the active workflow run is drained: a requester queued behind that
         # run is refused as shutting down instead of being admitted into a session that is going away.
-        self._session.mark_closing()
+        self._lifecycle.begin_shutdown()
         # An input still being admitted ends now, and whatever it waits on with it (a hook's
         # confirmation, a prompt shortcut's commands), whoever is driving the admission.
         self._turns.turn_state.input_operations.invalidate_all("shutdown")
         try:
             await self._workflows.shutdown()
         except BaseException:
-            # The release, which closes the hook confirmations, never started: they close all the same.
-            if self._release_task is None and self._hook_confirmations is not None:
-                await self._hook_confirmations.close()
+            # The release never started. What it would close closes all the same: the hook
+            # confirmations, and this runtime's claim on the bundled sandbox server, which a caller
+            # that drops this engine (ACP removes the session first) would otherwise never return.
+            if self._release_task is None:
+                try:
+                    if self._hook_confirmations is not None:
+                        await self._hook_confirmations.close()
+                finally:
+                    await finish_close(asyncio.create_task(self._sandbox_hold.release()))
             raise
         await self._release()
 
@@ -611,9 +623,13 @@ class AgentEngine:
             finally:
                 await self._lifecycle.shutdown()
         finally:
-            if self._hook_confirmations is not None:
-                # After the release: what still waits on a question ends unavailable, and no answer is taken after.
-                await self._hook_confirmations.close()
+            try:
+                if self._hook_confirmations is not None:
+                    # After the release: what still waits on a question ends unavailable, and no answer is taken after.
+                    await self._hook_confirmations.close()
+            finally:
+                # The last runtime to release stops the bundled sandbox server.
+                await self._sandbox_hold.release()
 
     async def _session_operation(
         self,
@@ -852,6 +868,16 @@ class AgentEngine:
         keeps the live value instead of reverting to the env default.
         """
         self._session.ask_user_timeout_pinned = True
+
+    def reserve_slash_names(self, names: Iterable[str]) -> None:
+        """Keep *names*, the frontend's own slash commands, from naming a same-named skill.
+
+        The TUI runs its commands itself; a message it sends with one of these
+        names in front (a multi-line draft is never a command) stays a message.
+        The names live on this engine's session for its lifetime: a frontend sets
+        them once when it mounts, and again for any engine it builds later.
+        """
+        self._session.reserved_slash_names = frozenset(names)
 
     def pin_model_profile(self) -> None:
         """Mark the model selection as caller-owned across reloads.

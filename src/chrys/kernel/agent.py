@@ -268,13 +268,28 @@ class _AgentCore:
         """Close client resources registered on the exit stack."""
         await self._async_exit_stack.aclose()
 
-    def create_session(self, *, session_id: str | None = None) -> AgentSession:
+    def create_session(
+        self,
+        *,
+        session_id: str | None = None,
+        scope_fingerprint: str | None = None,
+    ) -> AgentSession:
         """Create a session with a supplied or generated identifier."""
-        return AgentSession(session_id=session_id)
+        return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
-    def get_session(self, service_session_id: str, *, session_id: str | None = None) -> AgentSession:
+    def get_session(
+        self,
+        service_session_id: str,
+        *,
+        session_id: str | None = None,
+        scope_fingerprint: str | None = None,
+    ) -> AgentSession:
         """Create a local session referring to an existing service conversation."""
-        return AgentSession(session_id=session_id, service_session_id=service_session_id)
+        return AgentSession(
+            session_id=session_id,
+            service_session_id=service_session_id,
+            scope_fingerprint=scope_fingerprint,
+        )
 
     def _get_agent_name(self) -> str:
         """Use UnnamedAgent when no display name is configured."""
@@ -743,12 +758,9 @@ class _AgentCore:
                 self._install_local_history_fallback(session)
                 if session is not None:
                     # The raw-scan id recovered above is the withheld handle;
-                    # record it so a caller-supplied conversation_id repeating
-                    # it gets suppressed instead of re-sent with the replay.
-                    for handle in (conversation_id, session.service_session_id):
-                        if isinstance(handle, str) and handle and not is_local_history_conversation_id(handle):
-                            session.invalidated_service_session_ids.add(handle)
-                    session.service_session_id = None
+                    # record it and clear live service prefix/continuation state
+                    # so a caller repeating it gets suppressed instead of re-sent.
+                    session.invalidate_service_state((conversation_id,))
             elif (
                 session
                 and conversation_id

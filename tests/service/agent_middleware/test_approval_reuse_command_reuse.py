@@ -137,7 +137,7 @@ async def test_judge_review_preserves_explicit_human_remember_choice(runtime, mo
     tool, binding = shell_binding(runtime)
     bus = EventBus()
     judge = create_autospec(ApprovalJudge, instance=True)
-    judge.evaluate.return_value = JudgeVerdict(approved=True, reason="reviewed")
+    judge.evaluate_request.return_value = JudgeVerdict(approved=True, reason="reviewed")
     trace = create_autospec(ApprovalTrace, instance=True)
     monkeypatch.setattr(ApprovalTrace, "open", create_autospec(ApprovalTrace.open, return_value=trace))
 
@@ -161,8 +161,8 @@ async def test_judge_review_preserves_explicit_human_remember_choice(runtime, mo
     try:
         await middleware.process(context, called)
         called.assert_awaited_once()
-        judge.evaluate.assert_awaited_once()
-        trace.resolved.assert_awaited_once_with(
+        judge.evaluate_request.assert_awaited_once()
+        trace.resolved_soon.assert_called_once_with(
             approved=True,
             decider=ApprovalDecider.USER if human_remembers else ApprovalDecider.JUDGE,
             reason_code="",

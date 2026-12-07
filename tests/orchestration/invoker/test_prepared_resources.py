@@ -237,7 +237,10 @@ async def test_create_approval_on_closing_owner_closes_constructed_middleware(mo
     monkeypatch.setattr(ApprovalMiddleware, "close", create_autospec(original_close, side_effect=close))
     with pytest.raises(PreparedClosed):
         await create_approval(
-            owner, ApprovalInputs(approval_policy=ApprovalPolicy(ApprovalConfig()), event_bus=EventBus())
+            owner,
+            ApprovalInputs(
+                approval_policy=ApprovalPolicy(ApprovalConfig()), event_bus=EventBus(), allow_git_writes=lambda: True
+            ),
         )
     assert len(closed) == 1
     assert owner._releases == []

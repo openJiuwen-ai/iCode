@@ -341,6 +341,16 @@ def test_auto_review_option_writes_user_setting(monkeypatch, tmp_path, key):
     assert result["envKey"] == "CHRYS_APPROVAL_AUTO_REVIEW"
 
 
+@pytest.mark.parametrize("key", ["approval_allow_git_writes", "CHRYS_APPROVAL_ALLOW_GIT_WRITES"])
+def test_allow_git_writes_option_writes_user_setting(monkeypatch, tmp_path, key):
+    manager = _manager(None, _StaticListStore([]))
+    _redirect_config_dir(monkeypatch, tmp_path)
+    result = manager.set_config_option(key, False)
+    assert _stored_setting(tmp_path, "approval.allow_git_writes") is False
+    assert result["settingKey"] == "approval.allow_git_writes"
+    assert result["envKey"] == "CHRYS_APPROVAL_ALLOW_GIT_WRITES"
+
+
 def test_set_config_option_rejects_non_int_rollback_snapshots(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     manager = _manager(None, _StaticListStore([]))
     _redirect_config_dir(monkeypatch, tmp_path)

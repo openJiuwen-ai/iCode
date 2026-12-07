@@ -49,6 +49,8 @@ def test_unmount_shuts_down_buddy_before_flushing_notifications() -> None:
         calls.append("workspace_branch_close")
 
     screen = SimpleNamespace(
+        _release_history_selection=lambda: calls.append("history_selection_release"),
+        app=SimpleNamespace(screen_change_signal=SimpleNamespace(unsubscribe=lambda _owner: None)),
         _events=SimpleNamespace(close_approval_waits=lambda: calls.append("approval_waits_close")),
         _workflow_timer=None,
         _workflow=SimpleNamespace(close=close_workflow),
@@ -64,6 +66,7 @@ def test_unmount_shuts_down_buddy_before_flushing_notifications() -> None:
     asyncio.run(MainScreen.on_unmount(screen))
 
     assert calls == [
+        "history_selection_release",
         "approval_waits_close",
         "workflow_close",
         "btw_close",
@@ -83,10 +86,12 @@ def _make_screen_for_running_toggle() -> SimpleNamespace:
     from chrys.app.tui.widgets.chat.panel import ChatPanel
     from chrys.app.tui.widgets.chrome.input_bar import InputBar
 
+    focus_calls: list[str] = []
     input_bar = SimpleNamespace(
         agent_running=False,
         locked=False,
         unlock_and_keep=lambda: None,
+        focus_input=lambda: focus_calls.append("focus"),
     )
     chat_panel = SimpleNamespace(agent_running=False)
     engine = SimpleNamespace(session_generation=1)
@@ -128,6 +133,8 @@ def _make_screen_for_running_toggle() -> SimpleNamespace:
         _view_adapter=SimpleNamespace(current_chat_session_id=lambda: "session-1"),
         query_one=query_one,
         refresh_bindings=lambda: None,
+        focused=None,
+        _focus_calls=focus_calls,
     )
 
 
@@ -204,6 +211,20 @@ def test_running_generation_changes_only_when_a_new_turn_starts() -> None:
     assert screen._state.run.generation == 2
     assert screen._live_diff.file_mutations == {}
     assert screen._events.attention_resets == 2
+
+
+def test_stopping_a_main_turn_leaves_focus_in_the_card_composer() -> None:
+    """Finishing a main turn does not yank keyboard focus from the side question composer."""
+    from chrys.app.tui.screens.main.screen import MainScreen
+    from chrys.app.tui.widgets.btw import BtwFollowUpInput
+
+    screen = _make_screen_for_running_toggle()
+    screen.focused = BtwFollowUpInput()
+
+    MainScreen._set_agent_running(screen, False)
+    MainScreen._set_agent_running(screen, True)
+    MainScreen._set_agent_running(screen, False)
+    assert screen._focus_calls == []
 
 
 def test_inline_ask_user_submit_publishes_response() -> None:

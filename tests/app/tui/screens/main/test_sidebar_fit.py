@@ -26,7 +26,8 @@ from chrys.app.tui.widgets.btw import ChatColumn
 from chrys.app.tui.widgets.chat.messages import AgentMessage, MessageHeaderRow, UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
-from chrys.app.tui.widgets.sidebar.panel import SidebarPanel, TabOverflowMark
+from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
+from chrys.app.tui.widgets.tab_overflow import TabOverflowMark
 from chrys.foundation.config.settings import Settings
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import make_chrys_app
@@ -35,8 +36,8 @@ from tests.support.waiting import wait_for
 
 
 def _right_mark_shown(sidebar: SidebarPanel, screen_width: int) -> bool:
-    mark = sidebar.query_one("#sidebar-tabs-overflow-right", TabOverflowMark)
-    return mark.active and mark.region.width == 1 and mark.region.right <= screen_width - 1
+    mark = sidebar.query_one(".-right", TabOverflowMark)
+    return mark.shown and mark.region.width == 1 and mark.region.right <= screen_width - 1
 
 
 def _active_tab_is_underlined(tabs: Tabs) -> bool:
@@ -229,23 +230,24 @@ async def test_restoring_the_sidebar_during_startup_keeps_the_active_tab_underli
 @pytest.mark.asyncio
 async def test_restoring_the_sidebar_refits_the_tab_strip_after_a_hidden_resize(tmp_path: Path) -> None:
     app = make_chrys_app(tmp_path / "sessions")
-    async with app.run_test(size=(148, 24)) as pilot:
+    async with app.run_test(size=(190, 24)) as pilot:
         sidebar = app.screen.query_one(SidebarPanel)
         tabs = sidebar.query_one(Tabs)
         strip = tabs.query_one("#tabs-scroll")
-        right = sidebar.query_one("#sidebar-tabs-overflow-right", TabOverflowMark)
+        right = sidebar.query_one(".-right", TabOverflowMark)
 
         def strip_fits(overflow: bool, tight: bool) -> bool:
             return (
                 sidebar.display
                 and tabs.has_class("-tight") == tight
-                and right.visible == right.active == overflow
+                and right.visible == right.shown == overflow
                 and strip.region.x == sidebar.content_region.x
                 and strip.region.right == sidebar.content_region.right - int(overflow)
             )
 
-        await wait_for(lambda: sidebar.region.width == 44 and not right.visible, pilot=pilot)
-        for width, overflow, tight in ((120, True, False), (40, True, True), (55, True, False), (148, False, False)):
+        # With the Workspace tab every tab fits from a 57-cell sidebar (30% of 190 columns).
+        await wait_for(lambda: sidebar.region.width == 57 and not right.visible, pilot=pilot)
+        for width, overflow, tight in ((120, True, False), (40, True, True), (55, True, False), (190, False, False)):
             await pilot.press("ctrl+g")
             await wait_for(lambda: not sidebar.display, pilot=pilot)
             await resize_when_settled(pilot, width, 24)

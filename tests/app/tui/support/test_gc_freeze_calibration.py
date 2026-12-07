@@ -24,7 +24,7 @@ from chrys.app.tui.support import gc_freeze
 from chrys.app.tui.support.gc_freeze import GcFreezeBlockReason
 from tests.support.paths import REPO_ROOT
 from tests.support.tui_helpers import make_suggestion_handler, make_suggestion_screen
-from tests.support.waiting import wait_until
+from tests.support.waiting import MAIN_SCREEN_BUILD_TIMEOUT, wait_for, wait_until
 
 
 def _calibration_module(monkeypatch: pytest.MonkeyPatch):
@@ -71,6 +71,23 @@ def test_the_calibration_file_cache_is_the_resident_at_snapshot(monkeypatch: pyt
 
     assert handler._file_snapshot() is index
     assert index.file_count == 3
+
+
+@pytest.mark.asyncio
+async def test_calibration_app_mounts_with_the_frontend_engine_contract(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catch backend-boundary drift in ordinary PR CI, without the slow GC probes."""
+    calibration = _calibration_module(monkeypatch)
+    app, _updater = calibration._build_app(tmp_path, enabled=False)
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await wait_for(
+            lambda: isinstance(app.screen, calibration._CalibrationMainScreen) and app.screen.is_mounted,
+            timeout=MAIN_SCREEN_BUILD_TIMEOUT,
+            pilot=pilot,
+            description="calibration main screen mounted",
+        )
 
 
 def test_absorb_points_must_not_exceed_soft_reclaim_threshold() -> None:
@@ -277,6 +294,32 @@ async def test_repeated_collapse_gate_fails_only_when_each_collapse_keeps_memory
         )
         await calibration._request_full_reclaim(coordinator=app._gc_freeze, pilot=pilot)
 
+        wait_for_action = calibration._wait_for_action
+        resident_cache: bytearray | None = None
+
+        async def wait_with_cache_growth(
+            *,
+            coordinator,
+            pilot,
+            previous_metrics,
+            expected_action,
+            timeout_seconds=calibration._ACTION_WAIT_TIMEOUT_SECONDS,
+        ):
+            nonlocal resident_cache
+            action = await wait_for_action(
+                coordinator=coordinator,
+                pilot=pilot,
+                previous_metrics=previous_metrics,
+                expected_action=expected_action,
+                timeout_seconds=timeout_seconds,
+            )
+            if resident_cache is None:
+                # A cache filled after the frozen peak can outweigh the removed subtree.
+                # It stays resident across later cycles, so it is not per-collapse growth.
+                resident_cache = bytearray(8 * 1024 * 1024)
+            return action
+
+        monkeypatch.setattr(calibration, "_wait_for_action", wait_with_cache_growth)
         # One transcript turn warms up over two cycles, as the default --turns 12 does.
         result = await calibration._measure_repeated_tool_group_collapse(
             app=app,
@@ -289,7 +332,13 @@ async def test_repeated_collapse_gate_fails_only_when_each_collapse_keeps_memory
 
         assert app._calibration_action_blocked is True
     assert len(kept) == 4
+    assert resident_cache is not None
+    assert result.cycles[0].retained_peak_bytes == 0, result
     # Every cycle still sees the removed subtree alive while frozen and gone after the reclaim.
-    assert [cycle.passed for cycle in result.cycles] == [True] * 4
+    assert [
+        (cycle.descendant_alive_while_frozen, cycle.descendant_reclaimed, cycle.removal_reason_recorded)
+        for cycle in result.cycles
+    ] == [(True, True, True)] * 4
+    assert [cycle.passed for cycle in result.cycles] == [True] * 4, result
     assert (result.steady_growth_bytes_per_cycle > result.growth_limit_bytes_per_cycle) is not gate_passed
     assert result.gate_passed is gate_passed

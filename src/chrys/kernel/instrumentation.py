@@ -51,7 +51,7 @@ from chrys.foundation.observability.gate import TELEMETRY_GATE
 
 from ._content import add_usage_details
 from ._types import AgentResponse, ChatResponse, ResponseStream, merge_chat_options, normalize_messages
-from .client import _PreparedRequestObserverClient
+from .client import PreparedRequestObserver, _PreparedRequestObserverClient
 from .tools import FunctionTool, normalize_tools
 
 if TYPE_CHECKING:
@@ -80,6 +80,7 @@ if TYPE_CHECKING:
             function_invocation_kwargs: Mapping[str, Any] | None = None,
             client_kwargs: Mapping[str, Any] | None = None,
             request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+            prepared_request_observer: PreparedRequestObserver | None = None,
         ) -> Awaitable[ChatResponse[Any]] | ResponseStream[ChatResponseUpdate, ChatResponse[Any]]: ...
 
     class _AgentTelemetryBase(Protocol):
@@ -1122,6 +1123,7 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> Awaitable[ChatResponse[Any]]: ...
 
     @overload
@@ -1136,6 +1138,7 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]: ...
 
     @overload
@@ -1150,6 +1153,7 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> Awaitable[ChatResponse[Any]] | ResponseStream[ChatResponseUpdate, ChatResponse[Any]]: ...
 
     def get_response(  # ty: ignore[invalid-method-override]  # Overloads refine the cooperative mixin protocol.
@@ -1163,15 +1167,17 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> Awaitable[ChatResponse[Any]] | ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
         """Trace chat responses with OpenTelemetry spans and metrics."""
         super_get_response = super().get_response  # type: ignore[misc]
         merged_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
-        prepared_observer_kwargs = (
-            {"request_message_observer": request_message_observer}
-            if request_message_observer is not None and isinstance(self, _PreparedRequestObserverClient)
-            else {}
-        )
+        prepared_observer_kwargs: dict[str, Any] = {}
+        if isinstance(self, _PreparedRequestObserverClient):
+            if request_message_observer is not None:
+                prepared_observer_kwargs["request_message_observer"] = request_message_observer
+            if prepared_request_observer is not None:
+                prepared_observer_kwargs["prepared_request_observer"] = prepared_request_observer
 
         if not TELEMETRY_GATE.enabled:
             return super_get_response(  # type: ignore[no-any-return]

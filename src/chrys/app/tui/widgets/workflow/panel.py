@@ -32,6 +32,7 @@ from chrys.app.tui.widgets.dialog_buttons import DialogButtonRow, DialogButtonSp
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.app.tui.widgets.markdown.diagram.model import Direction
 from chrys.app.tui.widgets.markdown.parser import create_user_text_markdown_parser
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent, OverflowTabs
 from chrys.app.tui.widgets.welcome import WelcomeWidget
 from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.widgets.workflow.graph import WorkflowGraph
@@ -183,8 +184,8 @@ class WorkflowPanel(Vertical):
         return not self.definition.workflow_id
 
     def compose(self) -> ComposeResult:
-        yield Tabs(id="workflow-run-tabs")
-        with TabbedContent(initial="workflow-graph-tab", id="workflow-run"):
+        yield OverflowTabs(id="workflow-run-tabs")
+        with OverflowTabbedContent(initial="workflow-graph-tab", id="workflow-run"):
             with TabPane(
                 Content.from_text(text.render(text.GRAPH_VIEW.bind(), self.locale_controller), markup=False),
                 id="workflow-graph-tab",

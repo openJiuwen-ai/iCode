@@ -2,7 +2,7 @@
 
 """InputBar widget — multi-line input with send, interrupt and queued-message actions.
 
-Enter submits. Ctrl+J, Shift+Enter and Ctrl+Enter insert a newline.
+Enter submits, or sends a queued draft now. Ctrl+J, Shift+Enter and Ctrl+Enter insert a newline.
 Cross-platform system clipboard support (macOS pbcopy/pbpaste,
 Win32 ``SetClipboardData``/``GetClipboardData`` on Windows,
 xclip/xsel on Linux).
@@ -12,7 +12,6 @@ When the agent is running, nonempty input offers Send beside Interrupt; a queued
 from __future__ import annotations
 
 import asyncio
-import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -48,11 +47,7 @@ from chrys.app.tui.util.diff_comments import CommentProbe, CommentReplacement
 from chrys.app.tui.util.spinner import SPINNER_FRAMES
 from chrys.app.tui.util.visibility import resync_compositor_regions
 from chrys.app.tui.widgets import EnhancedTextArea
-from chrys.app.tui.widgets.chrome.commands import (
-    completion_token_start,
-    is_slash_command_candidate,
-    parse_slash_draft,
-)
+from chrys.app.tui.widgets.chrome.commands import completion_token_start, is_slash_command_candidate
 from chrys.app.tui.widgets.chrome.draft_text_area import DRAFT_COMPONENT_CLASSES, DraftTextArea, draft_text_area_css
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft, ShortcutIntent
 from chrys.app.tui.widgets.selection import NonSelectableTextMixin
@@ -65,10 +60,10 @@ from chrys.foundation.text.draft_references import (
     ReferenceKind,
     expand_with_quote_spans,
 )
+from chrys.foundation.text.mentions import is_mention_boundary
+from chrys.foundation.text.slash import parse_slash_draft
 from chrys.service.prompt_shortcuts.shell import shell_command_spans
 
-# Unicode-name markers for CJK-family scripts where a preceding character cannot be an email local part.
-_CJK_NAME_TOKENS = ("CJK", "HIRAGANA", "KATAKANA", "HANGUL", "BOPOMOFO", "IDEOGRAPH")
 INPUT_SEND = msg("tui.input.send", fallback="Send")
 INPUT_BTW_SEND = msg("tui.btw.send", fallback="Send side question")
 INPUT_BTW_OPEN = msg("tui.btw.open", fallback="Open side questions")
@@ -77,7 +72,10 @@ INPUT_NEW_DESCRIPTION = msg("tui.input.new_description", fallback="Create a new 
 INPUT_QUEUED = msg("tui.input.queued", fallback="Queued")
 INPUT_STEER = msg("tui.input.steer", fallback="Send Now")
 INPUT_CANCEL_QUEUE = msg("tui.input.cancel_queue", fallback="Cancel")
-_INPUT_QUEUED_HINT = msg("tui.input.queued_hint", fallback="Queued · Esc to cancel · Ctrl+B to interrupt")
+_INPUT_QUEUED_HINT = msg(
+    "tui.input.queued_hint",
+    fallback="Queued · Esc to cancel · Ctrl+B to interrupt · Enter to send now",
+)
 _INPUT_STEERING = msg("tui.input.steering", fallback="Steering…")
 _INPUT_STEER_DESCRIPTION = msg(
     "tui.input.steer_description", fallback="Try to stop the current work and continue with this message"
@@ -115,19 +113,6 @@ _PROMPT_FIELDS_CONFIRM_SECONDS = 2.0
 """A second Enter within this window sends a draft whose prompt fields are still unfilled."""
 
 type InputLabel = MessageRef | str
-
-
-def _is_cjk_character(char: str) -> bool:
-    name = unicodedata.name(char, "")
-    return any(token in name for token in _CJK_NAME_TOKENS)
-
-
-def _is_file_trigger_boundary(text: str, at_pos: int) -> bool:
-    """Return whether an ``@`` at *at_pos* should open file suggestions."""
-    if at_pos == 0:
-        return True
-    previous = text[at_pos - 1]
-    return previous.isspace() or _is_cjk_character(previous)
 
 
 def _placeholder_fragment(localizer: Localizer | None, reference: MessageRef) -> Content:
@@ -288,13 +273,9 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
     class Submitted(Message):
         """Posted when the user presses Enter."""
 
-        def __init__(self, text: str, action: _InputButtonAction) -> None:
-            self.text = text
+        def __init__(self, action: _InputButtonAction) -> None:
             self.action = action
             super().__init__()
-
-    class ShellModeRequested(Message):
-        """Posted when user types ``!`` at position (0, 0) with empty text."""
 
     class EditorRequested(Message):
         """Posted when the user requests the full-screen message editor."""
@@ -315,10 +296,12 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
         self,
         *args,
         capture_submit: Callable[[], _InputButtonAction],
+        request_shell_mode: Callable[[], bool],
         draft_changed: Callable[[], None] | None = None,
         **kwargs,
     ) -> None:
         self._capture_submit = capture_submit
+        self._request_shell_mode = request_shell_mode
         self._enter_actions: WeakKeyDictionary[events.Key, _InputButtonAction] = WeakKeyDictionary()
         self._readonly_keys: WeakSet[events.Key] = WeakSet()
         self._draft_changed = draft_changed
@@ -512,10 +495,10 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
             and not self.text
             and self.cursor_location == (0, 0)
             and not self._history_search_active
+            and self._request_shell_mode()
         ):
             event.stop()
             event.prevent_default()
-            self.post_message(self.ShellModeRequested())
             return
         if event.key == "escape":
             self.post_message(self.ShellModeCancelled())
@@ -528,16 +511,19 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
                 self.scroll_cursor_visible()
             return
         if event.key == "enter":
-            # Submit (suppressed when read_only / locked)
+            # Submit; while a queued draft holds the composer, Enter is the Send Now button's
+            # second trigger. Any other read-only key is swallowed.
             event.stop()
             event.prevent_default()
             action = self._capture_submit()
-            if self.read_only or self._enter_actions.pop(event, None) != replace(action, draft_revision=None):
+            frozen = self._enter_actions.pop(event, None)
+            if frozen != replace(action, draft_revision=None):
                 return
-            text = self.text.strip()
-            if text or self._suggestions_active:
+            if self.read_only and action.kind != "steer":
+                return
+            if self.read_only or self.text.strip() or self._suggestions_active:
                 self._reset_history_browsing()
-                self.post_message(self.Submitted(text, action))
+                self.post_message(self.Submitted(action))
             return
         await super()._on_key(event)
         if self._history_search_active:
@@ -545,12 +531,14 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
         # After character insertion, check for @, #, $ triggers; ``/`` needs none, since the
         # draft becoming a bare slash token opens its list (``SlashQueryChanged``).
         # Accept fullwidth variants (U+FF20, U+FF03, U+FF04) for CJK keyboards.
-        if event.character in ("@", "\uff20") and (self.text.endswith("@") or self.text.endswith("\uff20")):
-            # Trigger after whitespace/start/CJK: "@", "some text @", or "你好@".
-            txt = self.text
-            at_pos = len(txt) - 1
-            if _is_file_trigger_boundary(txt, at_pos):
-                self.post_message(self.FileTrigger())
+        if (
+            event.character in ("@", "\uff20")
+            and self.cursor_location == self.document.end
+            and self.text.endswith(event.character)
+            and is_mention_boundary(self.text, len(self.text) - 1)
+        ):
+            # A mark at the end opens the list after whitespace, a CJK character or punctuation: "@", "你好@".
+            self.post_message(self.FileTrigger())
         elif event.character in ("#", "\uff03") and self.text in ("#", "\uff03") and self.cursor_location == (0, 1):
             self.post_message(self.AgentTrigger())
         elif event.character in ("$", "\uff04") and self.text in ("$", "\uff04") and self.cursor_location == (0, 1):
@@ -638,7 +626,8 @@ class InputBar(Widget):
 
     - Enter or clicking Send submits the message.
     - Ctrl+J, Shift+Enter and Ctrl+Enter insert a newline for multi-line input.
-    - While running, nonempty input offers Send beside Interrupt; a queued draft offers Send Now and Cancel.
+    - While running, nonempty input offers Send beside Interrupt; a queued draft offers Send Now and Cancel,
+      and Enter acts as Send Now.
     """
 
     DEFAULT_CSS = """
@@ -955,6 +944,7 @@ class InputBar(Widget):
             yield _ChatTextArea(
                 id="chat-input",
                 capture_submit=lambda: self._button_action("chat-input"),
+                request_shell_mode=self._request_shell_mode,
                 draft_changed=self._advance_draft_revision,
                 compact=True,
                 soft_wrap=True,
@@ -1283,11 +1273,12 @@ class InputBar(Widget):
             ta.clear()
         self._refresh_interaction_state()
 
-    def on__chat_text_area_shell_mode_requested(self, event: _ChatTextArea.ShellModeRequested) -> None:
-        event.stop()
+    def _request_shell_mode(self) -> bool:
+        """Consume the opening exclamation mark only when the composer can open the shell."""
         if self.agent_running or self.locked:
-            return
+            return False
         self.post_message(self.ShellModeRequested())
+        return True
 
     def on__chat_text_area_editor_requested(self, event: _ChatTextArea.EditorRequested) -> None:
         """Forward editor requests when the chat draft remains writable."""
@@ -1322,11 +1313,15 @@ class InputBar(Widget):
     def on__chat_text_area_submitted(self, event: _ChatTextArea.Submitted) -> None:
         """Forward Enter-submit, selecting the active suggestion when applicable."""
         event.stop()
-        if event.action != self._button_action("chat-input"):
+        if not self.display or event.action != self._button_action("chat-input"):
             return
-        self._submit_from_input()
+        if event.action.kind == "steer":
+            # Enter over a queued draft does what Send Now does: steer with the queued message.
+            self.post_message(self.SteerRequested(event.action.queue_generation))
+            return
+        self.submit_from_input()
 
-    def _submit_from_input(self) -> None:
+    def submit_from_input(self) -> None:
         """Use the same suggestion, validation and routing rules for Enter and running Send."""
         if not self.display:
             return
@@ -1390,7 +1385,7 @@ class InputBar(Widget):
         self._refresh_interaction_state()
 
     def submit_input(self) -> None:
-        """Send the draft as the Send button does (the ``/`` list's Enter fallback)."""
+        """Send the draft as the Send button does."""
         if not self.display or self.agent_loading or self.retry_pending or self.locked:
             self._refresh_interaction_state()
             return
@@ -1453,10 +1448,12 @@ class InputBar(Widget):
         )
 
     def _button_action(self, button_id: str | None) -> _InputButtonAction:
-        """Resolve a button's current meaning independently of its displayed label."""
+        """Resolve what a button, or Enter in ``chat-input``, means now, independently of any label."""
         kind: _InputActionKind = "unavailable"
         if button_id == "chat-input":
-            if not (self.locked or self.retry_pending or self.agent_loading):
+            if self.locked and self.injection_phase == "queued":
+                kind = "steer"
+            elif not (self.locked or self.retry_pending or self.agent_loading):
                 kind = "send"
         elif button_id == "running-send-btn":
             if self._can_send_while_running():
@@ -1508,7 +1505,7 @@ class InputBar(Widget):
             self._request_editor()
         elif action.kind == "submit_running":
             self.focus_input()
-            self._submit_from_input()
+            self.submit_from_input()
         elif action.kind in ("steer", "cancel"):
             self.focus_input()
             self.post_message(
@@ -1529,16 +1526,7 @@ class InputBar(Widget):
             # of the default ``"continue"`` placeholder.
             self._submit(continue_turn=True, runs_commands=False)
         elif action.kind in ("send", "side_question"):
-            self._do_submit()
-
-    def _do_submit(self) -> None:
-        """Submit text from the text area."""
-        if not self.display:
-            return
-        if self.agent_loading or self.retry_pending:
-            self._refresh_interaction_state()
-            return
-        self._submit(continue_turn=False, runs_commands=True)
+            self.submit_input()
 
     def _is_side_question(self) -> bool:
         draft = parse_slash_draft(self.query_one("#chat-input", _ChatTextArea).chat_draft().command_text())
@@ -1914,4 +1902,4 @@ class InputBar(Widget):
 
     async def action_submit(self) -> None:
         """Programmatic submit (for testing)."""
-        self._do_submit()
+        self.submit_input()

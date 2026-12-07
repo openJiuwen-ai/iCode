@@ -40,7 +40,7 @@ _SECTION_TELEMETRY = msg("tui.settings.section.telemetry", fallback="Telemetry")
 _SECTION_LOCATION = msg("tui.settings.section.location", fallback="Location")
 _SECTION_ROLLBACK = msg("tui.settings.section.rollback", fallback="Rollback")
 _SECTION_DISPLAY = msg("tui.settings.section.display", fallback="Display preferences")
-_SECTION_WORKSPACE_NOTICE = msg("tui.settings.section.workspace_notice", fallback="Workspace notice")
+_SECTION_WORKSPACE_NOTICE = msg("tui.settings.section.workspace_notice", fallback="File changes")
 _SECTION_NOTIFICATIONS = msg("tui.settings.section.notifications", fallback="Notifications")
 _SECTION_FILE_SEARCH = msg("tui.settings.section.file_search", fallback="File search")
 _SECTION_IMAGES = msg("tui.settings.section.images", fallback="Images")
@@ -116,6 +116,14 @@ _HINT_APPROVAL_TIMEOUT_SECONDS = msg(
         "Default 0 means no timeout. Restart to apply."
     ),
 )
+_HINT_APPROVAL_ALLOW_GIT_WRITES = msg(
+    "tui.settings.hint.approval.allow_git_writes",
+    fallback=(
+        "Non-sensitive files inside a Git repository in the session's folders are written and edited "
+        "without approval. "
+        "When off, the current approval mode applies."
+    ),
+)
 _HINT_APPROVAL_DEFER_WHILE_JUDGING = msg(
     "tui.settings.hint.approval.defer_while_judging",
     fallback=(
@@ -133,7 +141,7 @@ _HINT_WORKDIR_HOOKS_ENABLED = msg(
 )
 _HINT_WORKDIR_SKILLS_ENABLED = msg(
     "tui.settings.hint.workdir.skills_enabled",
-    fallback="Allow agents to load skills from .agents/skills in each session's primary working directory.",
+    fallback="Allow agents to load skills from .agents/skills in the working directory and the workspace's reference folders.",
 )
 HINT_WORKDIR_CONFIG_DORMANT = msg(
     "tui.settings.hint.workdir.config_dormant",
@@ -383,6 +391,7 @@ TABS: tuple[SettingsTab, ...] = (
                 _SECTION_APPROVAL,
                 (
                     SettingRowSpec("approval.default_mode", hint=_HINT_APPROVAL_DEFAULT_MODE),
+                    SettingRowSpec("approval.allow_git_writes", hint=_HINT_APPROVAL_ALLOW_GIT_WRITES),
                     SettingRowSpec("approval.auto_review", hint=_HINT_APPROVAL_AUTO_REVIEW),
                     SettingRowSpec("approval.timeout_seconds", hint=_HINT_APPROVAL_TIMEOUT_SECONDS),
                     SettingRowSpec("ui.approval.defer_while_judging", hint=_HINT_APPROVAL_DEFER_WHILE_JUDGING),
@@ -552,6 +561,11 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "mutations.coordination.enabled",
         "mutations.parallel_implicit_tools",
         "workspace.change_notice.max_entries",
+        # Sandbox controls are not in the panel yet.
+        "sandbox.enabled",
+        "sandbox.url",
+        "sandbox.token",
+        "sandbox.network",
     }
 )
 

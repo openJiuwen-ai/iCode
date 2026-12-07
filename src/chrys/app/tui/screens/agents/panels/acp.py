@@ -129,11 +129,11 @@ _VARIABLE = msg("tui.acp.variable", fallback="Variable")
 _WORKING_DIRECTORY = msg("tui.acp.working_directory", fallback="Working Directory")
 _WORKING_DIRECTORY_PLACEHOLDER = msg(
     "tui.acp.placeholder.working_directory",
-    fallback="Blank uses workspace primary directory",
+    fallback="Blank uses the working directory",
 )
 _ALLOW_EXTERNAL_CWD_DESCRIPTION = msg(
     "tui.acp.allow_external_cwd_description",
-    fallback="Permit a working directory that resolves outside the workspace roots",
+    fallback="Permit a working directory that resolves outside the session's working directory and reference folders",
 )
 _SESSION_MODE = msg("tui.acp.session_mode", fallback="Session Mode")
 _SESSION_MODE_PLACEHOLDER = msg("tui.acp.placeholder.session_mode", fallback="Optional mode id")

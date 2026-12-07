@@ -300,9 +300,11 @@ Regular iCode agent nodes support profile settings as follows (✓ supported, �
 | --- | :---: | --- |
 | `instructions` | ✓ | Uses the profile's instructions, with the `instructions_suffix` argument to `agent()` appended |
 | `model` | ✓ | Participates in model selection |
-| `tools.builtins` | ✓ | Loads built-in tools; CLI runs do not provide the user-question tool |
+| `tools.builtins` | ✓ | Loads built-in tools; CLI runs do not provide the user-question tool, and `todo_write` reports that todo tracking is unavailable because only the main Chat agent keeps a todo list |
 | `tools.shell_filter` | ✓ | Applies Shell command filtering configuration |
 | `tools.mcp` | ✓ | Loads MCP tools and applies allowed-tool scope, progressive disclosure, and result limits |
+| `extensions` | ✓ | Loads the profile's extensions, so their tools, context and tool hooks apply to the node as in Chat mode |
+| `tools.web_search`, `tools.web_fetch` | ✓ | Applies the profile's web search and fetch settings, as Chat mode does |
 | `approval` | ✓ | Uses the same [tool approval rules](../guides/configuration/approval.md) as Chat mode |
 | `compaction` | ✓ | Applies context compaction configuration |
 | `sub_agents` | ✓ | Registers sub-agent tools. A failed sub-agent ends at once and returns its error to the node's model, without offering “Retry” or “Abort” |
@@ -810,7 +812,7 @@ The checks run in this order and stop at the first one that fails:
 
 #### Text report
 
-Each problem is shown as `file:line:column: error: message [code]`, followed by the source line with the place marked. `note:` lines show how the code was reached, and a `help:` line suggests a fix. Text the workflow printed while loading follows under `captured output (load):`. The last line is the result:
+Each problem is shown as `file:line:column: error: message [code]`, followed by the source line with the place marked. `note:` lines show how the code was reached, and a `help:` line suggests a fix. When validation fails, text the workflow printed while loading follows under `captured output (load):`; with `--json`, `output` always holds it. The last line is the result:
 
 ```text
 ./.chrys/workflows/code-review/steps.py:2:10: error: NameError: name 'summarise' is not defined [load_error]
@@ -822,7 +824,7 @@ captured output (load):
 FAIL code-review (package): 1 error
 ```
 
-A workflow that passes prints one line, such as `PASS code-review (package) · 1 node · 0 edges`. Warnings are listed above it and do not fail validation. Columns appear only when the workflow's Python is 3.11 or later.
+A workflow that passes prints one line, such as `PASS code-review (package) · 1 node · 0 edges`. Warnings are listed above it and do not fail validation. For a few `read` and `metadata` problems, iCode computes the column itself, on any Python version; a column the workflow's Python supplies — for a syntax error, or for the frame a load failure stopped in — appears only when that Python is 3.11 or later.
 
 #### JSON report
 
@@ -935,7 +937,7 @@ Without `--json`, text mode writes final outputs to stdout in declaration order,
 
 #### JSON output
 
-JSON mode suppresses node states, `ctx.emit()` progress, and loop iteration messages on stderr. Warnings and errors still go to stderr. Once a run result is available, it is written to stdout as a single-line JSON object. The table lists all top-level fields; the structures of `diagnostics` and `outputs` follow below.
+JSON mode suppresses node states, `ctx.emit()` progress, and loop iteration messages on stderr. Warnings iCode already has when the command starts, and errors, are written there as JSON objects; a warning raised while the run executes, such as an MCP server that could not connect or a failed compaction, is not written in JSON mode. Once a run result is available, it is written to stdout as a single-line JSON object. The table lists all top-level fields; the structures of `diagnostics` and `outputs` follow below.
 
 | Field | Type and meaning |
 | --- | --- |

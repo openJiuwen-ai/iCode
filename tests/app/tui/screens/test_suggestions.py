@@ -995,6 +995,22 @@ def _register_agent_profiles(screen: SuggestionScreen) -> None:
     )
 
 
+@pytest.mark.parametrize("shared_label", [False, True])
+def test_agent_search_limits_profiles_after_ranking_both_names(shared_label: bool) -> None:
+    screen = make_suggestion_screen()
+    profiles = [
+        AgentProfileStub(name=f"qa{i:02}b", display_name="qa" if shared_label else f"qa{i:02}a") for i in range(31)
+    ]
+    # The last profile's display name is a better match than either name of the others.
+    profiles.append(AgentProfileStub(name="last", display_name="Q"))
+    screen.services.agent_registry = AgentRegistryStub(profiles)
+    handler = make_suggestion_handler(screen)
+    screen.input_bar.value = "#q"
+    handler.on_agent_triggered()
+
+    assert suggestion_values(screen.suggestion_list.last_items) == ["last", *(p.name for p in profiles[:29])]
+
+
 def _register_model_profiles(screen: SuggestionScreen) -> None:
     registry = ModelProfileRegistry()
     registry.register(ModelProfile(id="current-id", name="Current", model_id="vendor/current"))

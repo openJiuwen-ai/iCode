@@ -17,7 +17,7 @@ iCode loads only non-hidden files with the `.yaml` or `.yml` extension in this d
 
 UTF-8 is recommended. iCode also detects common legacy encodings such as GBK/GB18030 and BOM-marked UTF-16/UTF-32. Files that cannot be decoded using the detected encoding are treated as invalid, without replacing bytes with `�`. Profiles saved or rewritten by iCode use UTF-8.
 
-iCode loads these files at startup. After manually adding, editing, or deleting a profile, restart iCode for the change to take effect.
+iCode loads these files at startup and again on `/reload`. After manually adding, editing, or deleting a profile, run `/reload` while iCode is idle, or restart iCode, for the change to take effect.
 
 ## Profile naming and normalization
 
@@ -331,6 +331,7 @@ Ids of the [Python extensions](../guides/extensions/python-extensions.md) the ag
 | --- | --- | --- |
 | `default` | `auto`, `require`, or `skip` | Approval level used when no override rule matches. |
 | `overrides` | Object | Approval levels set by tool kind or tool name. |
+| `user_can_override` | Boolean | Whether a session-level approval override may replace these `default` and `overrides` rules. Defaults to `false`; keep the default. A saved profile may leave the key out, and it then means the same thing. |
 
 If `approval` is not configured, iCode uses these defaults:
 
@@ -358,7 +359,7 @@ A tool call is processed as follows:
 2. iCode adjusts the result using safety rules:
 
    * Shell commands and file reads or writes that access sensitive targets are changed to require approval.
-   * Operations such as known-safe read-only shell commands and writes to non-sensitive files in the working directory's Git repository can run directly.
+   * Operations such as known-safe read-only shell commands and writes to non-sensitive files inside a Git repository in the session's folders can run directly; disable **Allow file edits in Git repositories** in Settings to apply the current approval mode to those writes.
 3. If the call still requires approval, the current session's approval mode determines how to handle it: user confirmation, a decision by the approval judge model, or bypass approval. For details, see [Configure approval modes](../guides/configuration/approval.md).
 
 ### Override rules
@@ -435,11 +436,11 @@ skills:
 | `script_timeout` | Positive integer | `300` | Maximum runtime for a skill script, in seconds. Leaving it out, or writing it with no value, keeps the default; a value that is not a positive integer causes the entire agent profile to be skipped. |
 | `script_extensions` | List of strings | `[.py, .sh, .ps1]` | Extensions allowed for skill scripts. The required interpreters must already be installed. |
 | `auto_load_user_agents_skills` | Boolean | `true` | Whether to load the user-level shared Agent Skills directory. |
-| `auto_load_cwd_agents_skills` | Boolean | `true` | Whether to load `.agents/skills` in the current working directory; “Load working directory skills” (`workdir.skills_enabled`) must also be on in settings. Reloaded when switching working directories. |
+| `auto_load_cwd_agents_skills` | Boolean | `true` | Whether to load `.agents/skills` in the current working directory and in each registered reference folder of the session's workspace, in workspace folder order; “Load working directory skills” (`workdir.skills_enabled`) must also be on in settings. Workflow nodes skip the reference-folder skills. Reloaded when the working directory or workspace changes. |
 
-The iCode user skills directory is always loaded. The user-level shared Agent Skills directory is loaded by default; the current working directory's skills directory loads once “Load working directory skills” is on in settings. Each can be disabled with its corresponding `auto_load_*` field. For user-level directory paths, see [Skill installation locations](../guides/extensions/skills.md#skill-installation-locations).
+The iCode user skills directory is always loaded. The user-level shared Agent Skills directory is loaded by default; the current working directory's skills directory, and each reference folder's skills directory, load once “Load working directory skills” is on in settings. Each can be disabled with its corresponding `auto_load_*` field. For user-level directory paths, see [Skill installation locations](../guides/extensions/skills.md#skill-installation-locations).
 
-When multiple sources contain skills with the same name, precedence from highest to lowest is: earlier directories in `paths`, the iCode user skills directory, the user-level shared Agent Skills directory, the current working directory's skills directory, and earlier definitions in `inline`. If one search root contains multiple skills with the same name, discovery order is unspecified. Keep only one to ensure that the intended version loads.
+When multiple sources contain skills with the same name, precedence from highest to lowest is: earlier directories in `paths`, the iCode user skills directory, the user-level shared Agent Skills directory, the current working directory's skills directory, each reference folder's skills directory in workspace folder order, and earlier definitions in `inline`. If one search root contains multiple skills with the same name, discovery order is unspecified. Keep only one to ensure that the intended version loads.
 
 > **Note**: Skill scripts run as local processes without security sandbox isolation. Before adding a directory to `paths` or enabling an automatically loaded source, inspect its `SKILL.md`, scripts, and other relevant files. Load only trusted skills. Allowing a script extension does not install its interpreter.
 
@@ -557,7 +558,7 @@ acp:
 | `args` | List of strings | `[]` | Arguments passed individually to the process. Cannot contain NUL. |
 | `env` | String-valued object | `{}` | Environment variables passed to the process. Names must follow environment variable naming rules and be unique ignoring case. `CHRYS_ACP_SUBAGENT_DEPTH` is reserved for iCode. |
 | `cwd` | String | Empty | The external agent's working directory. Leading and trailing whitespace in the configured text is ignored. If empty, uses the current iCode session's working directory. Relative paths start from that directory. Supports `{{ENV_VAR}}` references. |
-| `allow_external_cwd` | Boolean | `false` | Whether to allow the external agent to run outside the current session's working directory and its subdirectories. Defaults to `false`: a `cwd` outside the allowed directory scope causes an error and prevents startup; iCode does not fall back to the default directory. This option only controls startup directory validation, not the external agent's file access permissions. |
+| `allow_external_cwd` | Boolean | `false` | Whether to allow the external agent to run outside the current session's working directory, its other folders, and their subdirectories. Defaults to `false`: a `cwd` outside the allowed directory scope causes an error and prevents startup; iCode does not fall back to the default directory. This option only controls startup directory validation, not the external agent's file access permissions. |
 | `session_mode` | String | Empty | Session mode ID to request from the external agent. |
 | `model_id` | String | Empty | Model ID to request from the external agent on a best-effort basis. |
 | `config_options` | Object | `{}` | External agent configuration options. Keys must be non-empty strings; values can only be strings or booleans. |
@@ -566,6 +567,6 @@ acp:
 | `handshake_timeout_seconds` | Number | `30.0` | Timeout in seconds for starting, initializing, and opening a session. Must be greater than `0`. Invalid YAML values fall back to the default with a warning. |
 | `idle_timeout_seconds` | Number | `600.0` | Timeout in seconds for inactivity during a call. `0` means no timeout; cannot be negative. Invalid YAML values fall back to the default with a warning. |
 
-**Directory scope for `allow_external_cwd`**: If an ACP client creates the iCode session and supplies additional working directories, the external agent can run in those directories and their subdirectories even when `allow_external_cwd` is `false`.
+**Directory scope for `allow_external_cwd`**: Even when `allow_external_cwd` is `false`, the external agent can run in the session's working directory and its other folders, including their subdirectories. The other folders are the workspace's reference folders or, when an ACP editor supplied its own folder list for the session, the folders in that list.
 
 `command`, `args`, values in `env`, and `cwd` can use `{{ENV_VAR}}` to reference environment variables from the iCode process. Missing or empty variables cause startup to fail. `args` and values in `env` can also use `{{!command}}`, which runs each time the external agent starts; `command` and `cwd` cannot. For connection tests, working directory security boundaries, and how configuration options are applied, see [Configure external ACP agents](../guides/extensions/external-acp-agents.md).

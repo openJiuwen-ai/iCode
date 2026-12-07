@@ -105,6 +105,10 @@ _MODEL_SETTINGS_TITLE = msg("tui.model_config.title.settings", fallback="Model S
 _VALIDATION_ERROR_TITLE = msg("tui.model_config.title.validation_error", fallback="Validation Error")
 _SAVE_ERROR_TITLE = msg("tui.model_config.title.save_error", fallback="Save Error")
 _MODEL_PROFILE_SAVED = msg("tui.model_config.saved", fallback="Model profile saved")
+_MODEL_PROFILE_FILE_MISSING = msg(
+    "tui.model_config.delete.file_missing",
+    fallback="Model profile file was not found on disk; removed the stale entry.",
+)
 _CONFIGURATION_TITLE = msg("tui.model_config.title.configuration", fallback="Model Configuration")
 _PROFILE_NAME = msg("tui.model_config.profile_name", fallback="Profile Name")
 _PROFILE_NAME_PLACEHOLDER = msg(
@@ -2072,9 +2076,24 @@ class ModelConfigScreen(BaseDialog[str]):
         active_profile = resolve_profile_selector(self._registry, get_active_profile_id())
         was_runtime_effective = active_profile is not None and active_profile.id == profile_id
 
+        # Resolve ALL source paths for this profile id before calling
+        # delete_profile. The same id may be registered from multiple files
+        # (e.g. work.yaml and work.yml, or different spellings). Only warn
+        # when NONE of the registered paths actually exist on disk.
+        matched_paths = [path for path, p in self._registry.sources.items() if p.id == profile_id]
+        disk_present = any(path.is_file() for path in matched_paths)
         source_path = self._registry.source_path(profile_id)
-        await asyncio.to_thread(delete_profile, profile_id, path=source_path)
+        deleted = await asyncio.to_thread(delete_profile, profile_id, path=source_path)
         self._registry.remove(profile_id)
+        if not deleted and not disk_present:
+            # The file was truly absent on disk — the registry row was stale.
+            self.notify(
+                self._render_toast(_MODEL_PROFILE_FILE_MISSING.bind()),
+                title=self._render_toast(_MODEL_SETTINGS_TITLE.bind()),
+                severity="warning",
+                timeout=5,
+                markup=False,
+            )
 
         profiles = self._listed_profiles()
         seeded_default = not profiles

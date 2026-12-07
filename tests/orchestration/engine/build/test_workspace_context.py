@@ -46,6 +46,7 @@ async def _build(probe, workspace):
         settings=Settings(model_profile="mock-model", workspace_change_notice=False),
         workspace=plan.workspace,
         missing_working_dirs=plan.missing_working_dirs,
+        workspace_folders=plan.workspace_folders,
         session_id="project-scope",
         bus=probe.bus,
         agent_registry=probe.registry,
@@ -56,6 +57,57 @@ async def _build(probe, workspace):
         on_usage=MagicMock(),
         session_dir=probe.root / "session",
     )
+
+
+async def test_build_can_close_while_approval_roots_are_blocked(tmp_path, monkeypatch):
+    import asyncio
+
+    from chrys.service.agent_middleware.control.approval import ApprovalRoots
+    from tests.support.threads import HeldWorkspaceRead
+
+    held = HeldWorkspaceRead()
+    probe = InitializationBuild(tmp_path, 0, [])
+    probe.install(monkeypatch)
+    monkeypatch.setattr(ApprovalRoots, "resolve", staticmethod(held))
+    build = asyncio.create_task(_build(probe, Workspace.from_cwd(str(tmp_path))))
+    try:
+        await held.wait_for_heartbeat()
+        build.cancel()
+        async with asyncio.timeout(3):
+            with pytest.raises(asyncio.CancelledError):
+                await build
+    finally:
+        held.release.set()
+        await asyncio.gather(build, return_exceptions=True)
+
+
+async def test_build_probes_reference_while_loop_can_respond(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    primary, reference = make_workdirs(tmp_path, "project", "reference")
+    registry = WorkspaceRegistry(tmp_path / "workspaces.json")
+    workspace = registry.create("Team", str(primary), [str(reference)])
+    probe = InitializationBuild(tmp_path, 0, [])
+    probe.install(monkeypatch)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    heartbeat = threading.Event()
+    sampled = []
+    exists = WorkingDir.exists.fget
+
+    def slow_exists(directory):
+        if directory.path == str(reference.resolve()):
+            loop.call_soon_threadsafe(heartbeat.set)
+            sampled.append((threading.get_ident(), heartbeat.wait(timeout=0.1)))
+        return exists(directory)
+
+    monkeypatch.setattr(WorkingDir, "exists", property(slow_exists))
+    result = await _build(probe, workspace)
+    try:
+        assert sampled and all(thread != loop_thread and responded for thread, responded in sampled)
+    finally:
+        await result.prepared.aclose()
 
 
 async def test_real_main_and_child_share_access_roots_but_only_main_gets_workspace_index(tmp_path, monkeypatch):
@@ -190,7 +242,9 @@ async def test_registered_reference_paths_reach_model_and_file_tools(tmp_path, m
         assert not _is_workspace_git_path(str(sibling / "AGENTS.md"), result.bindings.approval._workspace_roots)
         if entry in {"missing_link", "regular_file"} or (entry == "parent_link" and sys.platform == "win32"):
             registered_path = json.dumps(str(registered), ensure_ascii=False)
-            assert listed.splitlines()[1:] == [f"  {registered_path} MISSING"]
+            assert listed.splitlines()[1:] == [
+                f"  {registered_path} UNAVAILABLE (skipped when this session opened; reopen the session to use it)"
+            ]
             assert registered_path not in reminder
             assert result.bindings.approval._workspace_roots == [str(primary.resolve())]
             assert not result.runtime.working_dirs
@@ -353,6 +407,8 @@ async def test_service_session_continuation_follows_the_effective_scope(
         if scenario.endswith("reference"):
             target = registry.update(workspace.id, name="Renamed", primary=str(primary), folders=[str(second)])
         elif scenario.endswith("identity"):
+            # Replace the registration while preserving the exact set of folder roots.
+            registry.delete(workspace.id, expected=workspace)
             target = registry.create("Replacement", str(primary), [str(first)])
             if not hot:
                 registry.set_session_workspace(sid, target.id)

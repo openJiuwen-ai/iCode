@@ -11,9 +11,10 @@ Choose an installation location based on where the skill should be available and
 | iCode user skills directory | Make skills available to all agents of the "Built-in" type in iCode | Always loaded automatically |
 | Agent Skills shared directory | Share skills between iCode and other tools that support Agent Skills | Loaded automatically by default; can be disabled per agent |
 | `<working-directory>/.agents/skills` | Make skills available only in the current working directory | Loaded only after you turn on “Load working directory skills”; can also be disabled per agent |
+| `.agents/skills` in a workspace folder | Available to conversations in the workspace | Requires “Load working directory skills” and the agent’s working-folder skills option |
 | Custom directory | Load skills from a specific location | Must be added manually to the corresponding agent's configuration |
 
-Here, `<working-directory>` is the current working directory. Skills in a working directory come with the repository, so iCode does not load them until you turn on “Load working directory skills” under “Settings → Safety → Working directory trust” (`workdir.skills_enabled`). When the working directory has skills that are not loaded, iCode shows a notice. When you switch working directories, iCode reloads the skills from the new working directory.
+Here, `<working-directory>` is the current working directory. Skills in a working directory come with the repository, so iCode does not load them until you turn on “Load working directory skills” under “Settings → Safety → Working directory trust” (`workdir.skills_enabled`). When the working directory has skills that are not loaded, iCode shows a notice. When the working directory or workspace changes, iCode reloads these skills.
 
 The two user-level skills directories have the following paths on each platform:
 
@@ -22,7 +23,7 @@ The two user-level skills directories have the following paths on each platform:
 | iCode user skills directory | `~/.chrys/skills` | `%APPDATA%\chrys\skills` |
 | Agent Skills shared directory | `~/.agents/skills` | `%USERPROFILE%\.agents\skills` |
 
-For the first three installation locations, copy or move the skill directory to the corresponding location. For a custom directory, there is no need to move the skill; add its directory to the corresponding agent's configuration.
+For the default installation locations, copy or move the skill directory to the corresponding location. For a custom directory, there is no need to move the skill; add its directory to the corresponding agent's configuration.
 
 iCode searches for `SKILL.md` files in configured skills directories and up to two levels of subdirectories. Once it finds a `SKILL.md`, it recognizes the containing directory as a skill directory and stops searching for nested skills within it.
 
@@ -38,12 +39,12 @@ To check or adjust an agent's skill configuration:
 2. Confirm that the source corresponding to the skill's location is enabled:
 
    * "Load skills from user folder (if present)" corresponds to the Agent Skills shared directory.
-   * "Load skills from working folder (if present)" corresponds to `<working-directory>/.agents/skills`. It takes effect only while “Load working directory skills” is on in “Settings → Safety → Working directory trust”.
+   * "Load from working & reference folders (if present)" corresponds to `<working-directory>/.agents/skills` and `.agents/skills` in the workspace's reference folders. It takes effect only while “Load working directory skills” is on in “Settings → Safety → Working directory trust”.
 
 3. If the skill is in another directory, click "+ Add" and enter the directory containing the skill:
 
-   * For a path relative to the working directory, select "Workspace relative".
-   * For an absolute path, clear "Workspace relative".
+   * For a path relative to the working directory, select "Relative path".
+   * For an absolute path, clear "Relative path".
 
 4. If the skill includes scripts, confirm that their extensions are listed in "Allowed Script Extensions". The defaults are `.py`, `.sh`, and `.ps1`; other available extensions include `.ts`, `.js`, and `.rb`. The interpreters required to run the scripts must already be installed. On Windows, `.sh` scripts need a Windows `bash`, such as the one Git for Windows installs; WSL's `bash` is not used.
 5. To adjust the maximum runtime for skill scripts, enter a positive integer in "Script Execution Timeout (seconds)".
@@ -78,7 +79,7 @@ Skills usually do not need to be invoked manually. When a task matches a skill's
 Draft release notes based on the changes in the current repository since the previous release.
 ```
 
-You can also explicitly invoke a loaded skill by starting a message with `/skill-name`. For example:
+To invoke a loaded skill, start the message with `/skill-name` and separate the name from your instructions with whitespace. Fullwidth `／` and fullwidth spaces work too. For example:
 
 ```text
 /release-notes Draft release notes based on the changes in the current repository since the previous release.
@@ -102,7 +103,8 @@ If multiple skills have the same name, iCode loads only the one with the highest
 2. The iCode user skills directory.
 3. The Agent Skills shared directory.
 4. Skills in the current working directory.
-5. Inline skills in the agent profile, in their definition order.
+5. Skills in the [workspace’s registered reference folders](../daily-use/workspaces.md#workspaces), in workspace folder order. If an ACP editor supplies its own directory list when reopening a session, only registered reference folders from that list supply skills. Workflow nodes skip skills from workspace reference folders.
+6. Inline skills in the agent profile, in their definition order.
 
 If multiple skills with the same name exist within one installation location or custom directory, their discovery order is unspecified. To ensure that a particular version loads, keep only that version.
 

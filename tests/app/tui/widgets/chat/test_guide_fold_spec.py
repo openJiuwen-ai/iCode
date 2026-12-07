@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import create_autospec
 
 import pytest
-from textual.events import Click, MouseDown, MouseUp
+from textual.events import Click, MouseDown, MouseMove, MouseUp
 from textual.geometry import Offset
 from textual.widgets import Static
 
@@ -26,12 +26,16 @@ from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.process_block import ProcessBlock
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup, ToolGroupTitle
 from chrys.app.tui.widgets.markdown.widget import VirtualizedMarkdown
-from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ
+from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, TOOL_CALL_KIND_METADATA_KEY
+from chrys.kernel import Content, Message
 from tests.support.pilot_barrier import screen_is_settled
+from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import ChatPanelApp, click_when_settled
 from tests.support.waiting import wait_for
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from textual.pilot import Pilot
     from textual.widget import Widget
 
@@ -304,6 +308,32 @@ async def test_dragging_across_a_header_or_along_a_guide_folds_nothing(
         assert not process.collapsed
 
 
+@pytest.mark.parametrize("process_type", [LiveProcessRow, ProcessBlock], ids=["live", "finished"])
+@pytest.mark.parametrize("hovered", [False, True], ids=["untracked-pointer", "hovered-pointer"])
+async def test_dragging_out_and_back_to_a_process_title_does_not_toggle_it(
+    tmp_path: Path,
+    process_type: type[LiveProcessRow | ProcessBlock],
+    hovered: bool,
+) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 50)) as pilot:
+        panel = app.screen.query_one(ChatPanel)
+        await _turn(panel, finish=process_type is ProcessBlock)
+        await _settled(pilot)
+        process = panel.query_one(process_type)
+        x, y = process.region.x + 4, process.region.y
+        outside = (x, y - 2)
+        if hovered:
+            await pilot.hover(offset=(x, y))
+        for event, cell in ((MouseDown, (x, y)), (MouseMove, outside), (MouseMove, (x, y)), (MouseUp, (x, y))):
+            pilot.app.post_message(_mouse(event, pilot.app.screen, *cell))
+            await pilot.pause()
+        await _settled(pilot)
+        assert process.collapsed
+        await click_when_settled(pilot, process, offset=(4, 0))
+        await wait_for(lambda: not process.collapsed, pilot=pilot, description="a fresh click still opens the process")
+
+
 async def test_double_clicking_a_guide_selects_nothing() -> None:
     async with ChatPanelApp(
         thinking_expanded=_on,
@@ -328,8 +358,6 @@ def _member_title(member: Widget) -> Widget:
 
 
 def _short_line(panel: ChatPanel, member: FoldGap) -> FoldGap:
-    if member.gap_below:
-        return member
     shown = panel.displayed_children
     following = shown[shown.index(member) + 1]
     assert isinstance(following, FoldGap) and following.gap_above
@@ -337,7 +365,24 @@ def _short_line(panel: ChatPanel, member: FoldGap) -> FoldGap:
 
 
 def _short_cell(gap: FoldGap) -> tuple[int, int]:
-    return gap.content_region.x, gap.content_region.y if gap.gap_above else gap.content_region.bottom - 1
+    return gap.content_region.x, gap.content_region.y
+
+
+async def test_a_visible_preview_shares_the_open_process_guide() -> None:
+    async with ChatPanelApp(thinking_expanded=_on).run_test(size=(100, 50)) as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        process = await _open_process(pilot, panel, "live")
+        await panel.add_answer_delta("preview", "While I am working.")
+        preview = panel.query(AgentMessage).last()
+        await _settled(pilot)
+        base = preview.styles.border_left
+        cell = (preview.region.x, preview.query_one(".fold-row-header").region.y)
+        await pilot.hover(offset=cell)
+        await _settled(pilot)
+        assert preview.styles.border_left != base
+        await _click_cell(pilot, *cell)
+        await wait_for(lambda: process.collapsed, pilot=pilot, description="the preview's outer rail folds the process")
+        assert preview.display and preview.is_provisional
 
 
 @pytest.mark.parametrize("container", ["live", "block"])
@@ -385,50 +430,46 @@ async def test_member_title_lights_only_its_own_short_or_inner_guide(
         if not collapsed:
             await wait_for(lambda: member.guide_surface() is not None, pilot=pilot, description="member body is shown")
         outer = [entry.styles.border_left for entry in process.members]
-        if collapsed and member_type is ToolGroup and container == "block":
-            # The final answer follows this row without a fold gap.
+        if collapsed and member_type is ToolGroup:
+            # The final tool group has no short guide below it.
             title = _member_title(member)
             await pilot.hover(offset=(title.region.x + 1, title.region.y))
             await _settled(pilot)
             assert [entry.styles.border_left for entry in process.members] == outer
-            assert member._gap_below_hover_color is None
+            assert member._guide_hover is None
             return
         painter = _short_line(panel, member) if collapsed else _inner_guide(member)
-        below = painter is member and collapsed
-        before = painter.gap_text(below=below).style if collapsed else painter.styles.border_left
+        before = painter.gap_text().style if collapsed else painter.styles.border_left
         title = _member_title(member)
         await pilot.hover(offset=(title.region.x + 1, title.region.y))
         await _settled(pilot)
-        after = painter.gap_text(below=below).style if collapsed else painter.styles.border_left
+        after = painter.gap_text().style if collapsed else painter.styles.border_left
         assert after != before
         assert [entry.styles.border_left for entry in process.members] == outer
         await pilot.hover(offset=(panel.region.right - 3, panel.region.bottom - 2))
         await _settled(pilot)
-        assert (painter.gap_text(below=below).style if collapsed else painter.styles.border_left) == before
+        assert (painter.gap_text().style if collapsed else painter.styles.border_left) == before
 
 
 @pytest.mark.parametrize("container", ["live", "block"])
-@pytest.mark.parametrize("trailing", [False, True], ids=["next-entry-gap", "trailing-gap"])
-async def test_short_guide_lights_and_opens_the_member_above_it(container: str, trailing: bool) -> None:
+async def test_short_guide_lights_and_opens_the_member_above_it(container: str) -> None:
     async with ChatPanelApp(thinking_expanded=_on).run_test(size=(100, 50)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
         process = await _open_process(pilot, panel, container)
-        member = panel.query_one(ToolGroup) if trailing else panel.query_one(ThinkingMessage)
-        if trailing and container == "block":
-            await panel.query(AgentMessage).last().remove()
+        member = panel.query_one(ThinkingMessage)
         member.collapsed = True
         await _settled(pilot)
         gap = _short_line(panel, member)
-        base = gap.gap_text(below=trailing).style
-        cell = (gap.content_region.x, gap.content_region.bottom - 1) if trailing else _short_cell(gap)
+        base = gap.gap_text().style
+        cell = _short_cell(gap)
         await pilot.hover(offset=cell)
         await _settled(pilot)
-        assert gap.gap_text(below=trailing).style != base
+        assert gap.gap_text().style != base
         assert gap.styles.pointer == "pointer"
         await _click_cell(pilot, *cell)
         await wait_for(lambda: not member.collapsed, pilot=pilot, description="short guide opens its member")
         assert not process.collapsed
-        assert gap.gap_text(below=trailing).style == base
+        assert gap.gap_text().style == base
 
 
 @pytest.mark.parametrize("container", ["live", "block"])
@@ -454,11 +495,26 @@ async def test_locked_member_and_process_titles_do_not_light_any_guides(containe
 async def test_a_short_guide_above_a_live_title_opens_the_preceding_member() -> None:
     async with ChatPanelApp(thinking_expanded=_on).run_test(size=(100, 50)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
-        await panel.add_user_message("prompt")
-        await panel.add_tool_start("old", "read_file", KIND_FILESYSTEM_READ, args={"path": "old.py"})
-        await panel.add_tool_result("old", "read_file", "ok")
-        await panel.add_interrupted()
+        # A turn recovered after a crash keeps its steps open; continuing it puts a live title right below them.
+        history = [
+            Message("user", [Content.from_text("prompt")]).to_dict(),
+            Message(
+                "assistant",
+                [
+                    Content.from_function_call(
+                        call_id="old",
+                        name="read_file",
+                        arguments='{"path": "old.py"}',
+                        additional_properties={TOOL_CALL_KIND_METADATA_KEY: KIND_FILESYSTEM_READ},
+                    )
+                ],
+            ).to_dict(),
+            Message("tool", [Content.from_function_result(call_id="old", result="ok")]).to_dict(),
+        ]
+        await panel.replay_history(history, recovered_from_sidecar=True)
+        await panel.wait_replay_complete()
         previous = panel.query_one(ToolGroup)
+        panel.agent_running = True
         await panel.add_thinking_delta("next", "reasoning", "Continue.")
         row = panel.query_one(LiveProcessRow)
         panel._toggle_live_process_row(row)
@@ -499,25 +555,31 @@ async def test_hover_stays_on_the_members_own_guide_as_its_title_toggles(member_
         member = panel.query_one(member_type)
         member.collapsed = True
         await _settled(pilot)
-        gap = _short_line(panel, member)
-        below = gap is member
-        base = gap.gap_text(below=below).style
+        gap = _short_line(panel, member) if isinstance(member, ThinkingMessage) else None
+        base = gap.gap_text().style if gap is not None else None
         title = _member_title(member)
         await pilot.hover(offset=(title.region.x + 1, title.region.y))
         await _settled(pilot)
-        assert gap.gap_text(below=below).style != base
+        if gap is not None:
+            assert gap.gap_text().style != base
+        else:
+            assert member._guide_hover is None
 
         await click_when_settled(pilot, title, offset=(1, 0))
         await _settled(pilot)
         assert not member.collapsed
-        assert gap.gap_text(below=below).style == base
+        if gap is not None:
+            assert gap.gap_text().style == base
         body = _inner_guide(member)
         assert body in member._guide_hover.painters
 
         await click_when_settled(pilot, title, offset=(1, 0))
         await _settled(pilot)
         assert member.collapsed
-        assert gap.gap_text(below=below).style != base
+        if gap is not None:
+            assert gap.gap_text().style != base
+        else:
+            assert member._guide_hover is None
 
 
 @pytest.mark.parametrize("container", ["live", "block"])
@@ -782,3 +844,43 @@ async def test_hovered_live_title_lights_a_new_member_without_mouse_movement() -
         await panel.add_thinking_delta("r3", "reasoning", "New thought.")
         await _settled(pilot)
         assert panel.query(ThinkingMessage).last().styles.border_left == first.styles.border_left
+
+
+async def test_moving_hover_between_short_guides_marks_and_repaints_the_left_guide_column() -> None:
+    async with ChatPanelApp(thinking_expanded=_on).run_test(size=(100, 30)) as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        await panel.add_user_message("prompt")
+        await panel.add_thinking_delta("r1", "reasoning", "First thought.")
+        panel.finish_thinking_segment("r1")
+        await panel.add_tool_start("c1", "read_file", KIND_FILESYSTEM_READ)
+        await panel.add_tool_result("c1", "read_file", "ok")
+        await panel.add_thinking_delta("r2", "reasoning", "Second thought.")
+        panel.finish_thinking_segment("r2")
+        row = panel.query_one(LiveProcessRow)
+        await click_when_settled(pilot, row)
+        await _settled(pilot)
+
+        first, second = list(panel.query(ThinkingMessage))
+        group = panel.query_one(ToolGroup)
+        first_gap = _short_line(panel, first)
+        second_gap = _short_line(panel, group)
+        assert first_gap is group and second_gap is second
+
+        first_cell = _short_cell(first_gap)
+        second_cell = _short_cell(second_gap)
+
+        # Marking the short guide dirty must include the guide's own column in widget coordinates.
+        first_gap._dirty_regions.clear()
+        first_gap.set_gap_hover(None)
+        guide_x = first_gap.content_offset.x + first_gap.gap_guide_offset()
+        assert any(region.contains(guide_x, first_gap.content_offset.y) for region in first_gap._dirty_regions)
+
+        await pilot.hover(offset=first_cell)
+        await _settled(pilot)
+        assert first_gap._gap_above_hover_color is not None
+        assert second_gap._gap_above_hover_color is None
+
+        await pilot.hover(offset=second_cell)
+        await _settled(pilot)
+        assert first_gap._gap_above_hover_color is None
+        assert second_gap._gap_above_hover_color is not None

@@ -332,7 +332,8 @@ async def test_real_stdio_parent_and_sub_agent_share_connection_but_not_wrappers
         async def __aexit__(self, *_args: object) -> None:
             self.exited = True
 
-        def create_session(self) -> MagicMock:
+        def create_session(self, *, session_id: str | None = None, scope_fingerprint: str | None = None) -> MagicMock:
+            del session_id, scope_fingerprint
             return MagicMock()
 
     fake_executor = MagicMock()
@@ -483,7 +484,8 @@ async def test_real_build_wires_mcp_instructions_provider(tmp_path: Path) -> Non
         async def __aexit__(self, *_args: object) -> None:
             return None
 
-        def create_session(self) -> MagicMock:
+        def create_session(self, *, session_id: str | None = None, scope_fingerprint: str | None = None) -> MagicMock:
+            del session_id, scope_fingerprint
             return MagicMock()
 
     fake_executor = MagicMock()

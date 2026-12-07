@@ -79,7 +79,7 @@ async def test_approval_hooks_follow_human_wait_before_tool_execution(
     judge = None
     if judge_approved is not None:
         judge = create_autospec(ApprovalJudge, instance=True)
-        judge.evaluate.return_value = JudgeVerdict(approved=judge_approved, reason="test verdict")
+        judge.evaluate_request.return_value = JudgeVerdict(approved=judge_approved, reason="test verdict")
     function = FunctionTool(name="change_test_value")
     set_tool_kind(function, KIND_MCP)
     context = FunctionInvocationContext(function, {"value": "original"})

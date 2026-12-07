@@ -724,6 +724,9 @@ class TurnCoordinator:
             # Latched for the run task before any wait: a pass not yet running never starts, and
             # one a steer gives up meanwhile (its cause stays STEER) ends the turn instead of going on.
             self._turn_state.lease.request_pre_executor_interrupt(interrupt_task)
+            # Invalidate the active parent pass synchronously BEFORE awaiting sub-agent cascade,
+            # preserving any already-latched STEER cause while blocking all descendant commits.
+            executor.backend.invalidate_active(AbortCause.USER_CANCEL.value)
         if self._current.loaded is not None and self._current.loaded.sub_agent_tools is not None:
             await self._current.loaded.sub_agent_tools.cascade_abort_all()
         if (

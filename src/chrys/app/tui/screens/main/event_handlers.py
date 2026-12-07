@@ -50,6 +50,7 @@ from chrys.app.tui.util.context_pressure import context_pressure_message
 from chrys.app.tui.widgets import PromptDraft
 from chrys.app.tui.widgets.chat.agent_transcript_surface import AnswerSegments
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotPayload, FileSnapshotRef, should_externalize_snapshot
+from chrys.app.tui.widgets.chat.messages import ERROR_RETRY_ACTION
 from chrys.app.tui.widgets.chrome.app_header import APPROVAL_MODE_MESSAGES
 from chrys.app.tui.widgets.chrome.input_bar import INPUT_RETRY
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
@@ -73,6 +74,7 @@ from chrys.foundation.events.types import (
     ApprovalCancelled,
     ApprovalModeUpdated,
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     AskUserTimedOut,
     BackgroundTasksChanged,
@@ -255,6 +257,7 @@ class BackendEventCallbacks:
     follow_manual_reload: Callable[[], None] = lambda: None
     accept_approval_update: Callable[[ApprovalModeUpdated], bool] = lambda _event: True
     route_session_error: Callable[[Error], bool] = lambda _event: False
+    refresh_workspace: Callable[[], None] = lambda: None
     prompt_missing_working_dir: Callable[[MissingDirReason], None] = lambda _reason: None
 
     refresh_diff_preview: Callable[[bool], None] = lambda _reread: None
@@ -334,6 +337,7 @@ class BackendEventHandler:
                 debug=callbacks.debug,
                 handle_approval_response=callbacks.handle_approval_response,
                 publish_auto_fulfill_blocked=self._publish_auto_fulfill_blocked,
+                publish_no_preview=self._publish_no_preview,
                 handle_ask_user_response=callbacks.handle_ask_user_response,
                 publish_hook_confirmation_answer=callbacks.publish_hook_confirmation_answer,
                 question_inline_preferred=callbacks.question_inline_preferred,
@@ -793,6 +797,11 @@ class BackendEventHandler:
             ApprovalAutoFulfillBlocked(request_id=event.request_id, session_id=event.session_id)
         )
 
+    async def _publish_no_preview(self, event: ApprovalRequest) -> None:
+        await self._services.bus.publish(
+            ApprovalResponse(request_id=event.request_id, session_id=event.session_id, approved=False, no_preview=True)
+        )
+
     def format_tool_info(
         self,
         tool_names: list[str],
@@ -904,7 +913,9 @@ class BackendEventHandler:
             with contextlib.suppress(Exception):
                 s.update_subtitle()
 
-        if event.display_message is None:
+        if not event.report_error:
+            self.cancel_agent_load()
+        elif event.display_message is None:
             self._agent_load().on_failed(event)
         else:
             self._agent_load().on_failed(
@@ -1061,6 +1072,7 @@ class BackendEventHandler:
                 session_id=event.session_id or "",
                 used_at=event.timestamp,
             )
+        self._callbacks.refresh_workspace()
         self._callbacks.refresh_diff_preview(True)
         s.debug("SessionReady", f"{event.agent_profile} [{session_short_id(event.session_id or '')}]")
         if not s.restoring_session:
@@ -1156,6 +1168,10 @@ class BackendEventHandler:
         if self._predates_active_run(event):
             self.debug(name, "ignored stale prior-run event")
             return False
+        if isinstance(event, InvocationMessage) and self.agent_running:
+            # A final reply ends the interrupt window even while its rendering is deferred.
+            run = self._state.run
+            run.final_reply_generation = run.generation
         if self.defers_turn_event(event):
             self.defer_agent_message(event)
             return False
@@ -1207,6 +1223,7 @@ class BackendEventHandler:
             await ui.add_agent_message(
                 event.text,
                 structured_output_completed=event.structured_output_completed,
+                answer_segment_id=event.segment_id,
                 created_at=event.timestamp,
                 # Sent, Continue or Retry: the backend keeps this instant on the turn, for replay to time it alike.
                 turn_started_at=self._state.run.started_at,
@@ -2157,6 +2174,8 @@ class BackendEventHandler:
         if not s.in_pending_submit_publish and (
             event.code
             in {
+                "session_workspace_changed",
+                "workspace_registry_unreadable",
                 "workspace_leave_confirmation_required",
                 "workspace_selection_failed",
                 "workspace_primary_missing",
@@ -2165,6 +2184,9 @@ class BackendEventHandler:
         ):
             if s.agent_loading:
                 self.cancel_agent_load()
+            if event.code in {"session_workspace_changed", "workspace_registry_unreadable"}:
+                # A resident sidebar must replace the rejected snapshot before the next selection.
+                self._callbacks.refresh_workspace()
             s.notify(display_full, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
             s.debug("Error", f"[{event.code}] {full_msg[:60]}")
             return
@@ -2244,13 +2266,16 @@ class BackendEventHandler:
                 self.refresh_hook_indicator()
                 ui.set_input_clipboard_dir(None)
                 await self._reset_chat_for_session_change("")
+                self._callbacks.refresh_workspace()
             if s.agent_loading:
                 self._agent_load().fail(f"{display_full}\n{raw_msg}" if with_raw else display_full)
             ui.flash_status(STATUS_ERROR.bind(message=short_msg), error=True)
             if restore_closed_session:
-                await ui.add_error(chat_msg, action_label=None)
-            else:
+                await ui.add_error_notice(chat_msg)
+            elif was_live:
                 await ui.add_error(chat_msg)
+            else:
+                await ui.add_error_notice(chat_msg, action_label=ERROR_RETRY_ACTION)
         finally:
             if not was_live or (self._state.run.generation == terminal_generation and s.agent_running):
                 if was_live:
@@ -2351,7 +2376,7 @@ class BackendEventHandler:
             # card and its action so the user can retry after resolving this.
             s.notify(chat_msg, title=_RETRY_NOT_STARTED.bind(), severity="error", timeout=8)
         else:
-            await ui.add_error(chat_msg, action_label=None)
+            await ui.add_error_notice(chat_msg)
         s.debug("Error", f"[{code}] {(message if raw_message is None else raw_message)[:60]}")
 
     async def on_retry_attempt(self, event: InvocationRetryAttempt) -> None:

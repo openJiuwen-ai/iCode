@@ -2,6 +2,8 @@
 
 This tutorial shows how to install iCode, configure a model, and use agents to complete a development task in a project.
 
+Enter `/workspace new <name>` to create a workspace for related folders and conversations. The bottom status bar shows the current workspace, and the sidebar **Workspace** page groups conversations by workspace. Its conversation list refreshes when you reopen the sidebar or return from a workflow.
+
 ## 1. Install iCode
 
 Install iCode with [uv](https://docs.astral.sh/uv/getting-started/installation/). If Python 3.14 is not on your system, uv downloads it for you:
@@ -104,7 +106,7 @@ If you installed an offline package, the command lists what it will remove: the 
 
 If you installed with uv, the command only shows what to run: `uv tool uninstall iCode-TUI`.
 
-iCode keeps its data in `~/.chrys` (`%APPDATA%\chrys` on Windows): your settings, API keys, model profiles, agents, skills, sessions and more. Uninstalling keeps this folder. To delete it and everything in it as well, run `icode uninstall --purge`; if you save sessions in another folder, the `sessions` folder there is deleted too. If you installed with uv, do this before `uv tool uninstall`, while the `icode` command still exists. Add `--yes` to skip the confirmation.
+iCode keeps its data in `~/.chrys` (`%APPDATA%\chrys` on Windows): your settings, API keys, model profiles, agents, skills, sessions and more. Uninstalling keeps this folder. To delete it and everything in it as well, run `icode uninstall --purge`; if you save sessions in another folder, the `sessions` folder there is deleted too, unless that folder is set as a relative path: a relative sessions folder is left in place and the command tells you where it is. If you installed with uv, do this before `uv tool uninstall`, while the `icode` command still exists. Add `--yes` to skip the confirmation.
 
 ## 2. Start iCode in a working directory
 
@@ -155,7 +157,7 @@ Once the agent answers, the answer's header shows how long the whole turn took, 
 
 iCode provides two main agents by default: Q&A Agent and Code Agent. Both can read the project, analyze code, and discuss approaches, but they have different roles and tools. Q&A Agent primarily provides read-only capabilities for understanding projects, explaining code, and analyzing problems. Code Agent can modify files and run commands, making it suitable for writing, reviewing, refactoring, debugging, and validating code.
 
-You can switch agents when no agent task is running. Type `#` in the input field to display the agent list above it. Select an agent by clicking it, or use the up and down arrow keys and press Enter. You can also click the agent name in the status bar above the input field to switch agents in the agent selection dialog.
+You can switch agents when no agent task is running. Type `#` in the empty input field to open the agent list. Filter it by display name or profile name. Select an agent by clicking it, or use the up and down arrow keys and press Enter. You can also click the agent name in the status bar above the input field to switch agents in the agent selection dialog.
 
 ### Use Q&A Agent
 
@@ -197,6 +199,10 @@ The agent looks up the answer in the user guide that comes with your installed v
 
 To read the guide yourself, type `/help` or press **F8**.
 
+### Run commands in the built-in terminal
+
+When the agent is idle, type `!` in an empty message box to open the terminal in the current working directory. Commands you type there run directly in your shell. Outside full-screen programs such as vim, press **Escape** twice to return to chat while the shell keeps running. Exit a full-screen program first to use this shortcut, or run `exit` at the shell prompt to end the shell. During a turn, a leading `!` stays in your message.
+
 ### Write multi-line messages
 
 Press **Enter** to send a message, and **Shift+Enter**, **Ctrl+Enter** or **Ctrl+J** to start a new line. Press **Ctrl+O** to write in a larger editor.
@@ -206,6 +212,8 @@ Some terminals, including macOS's built-in Terminal and some tmux setups, can't 
 In other multi-line fields, **Enter** and **Shift+Enter** start a new line. In the Ctrl+O editor, press **Ctrl+O** or **Ctrl+Enter** to commit.
 
 ### Attach images, quote the conversation and paste long text
+
+Type `@` to open the file list, then press Enter to insert the highlighted file if there is a match or send as usual if there is no selectable file (continuing the turn when **Continue** shows). If a file name contains spaces or fullwidth punctuation (such as `report（1）.png`), pick it from the list or write it quoted as `@"report（1）.png"`.
 
 Paste a screenshot or an image, or drop an image file into the message box, and it shows as **[Image #1]**. Select part of the conversation with the mouse to show **Quote │ Copy**. Click **Quote** to insert **[Quote #1]** at the cursor, or click **Copy** to put the selected text on the clipboard. Opening prompt history with **Ctrl+R** hides the buttons and keeps the selection. Long pasted text, more than 800 characters or six lines or more (fewer in a very short terminal), shows as **[Pasted text #1 +5 lines]**. Keep typing around them as usual; each message numbers each kind from 1. In `/diff`, point at a line to reveal 💬, click its number to write a comment (Shift+Enter for a new line), then press Enter to add it to the message box; click 💬 to edit, and return to chat to send. The quote also carries the line before and after it; click the label to preview it, with 💬 on the quoted line.
 
@@ -225,9 +233,11 @@ For example, `$x^{n+1}$` displays as xⁿ⁺¹ and `$90^\circ$` as 90°.
 
 Mermaid code blocks appear as diagrams; choose **Open full diagram** to view and scroll the full result. Some diagrams are simplified with a notice; unsupported diagrams stay as source.
 
-iCode folds thinking, text between tool calls and tool groups into one line while the agent works. The line shows the latest activity, then summarizes the process when the agent starts its reply after the steps finish. Click it to see each step, then click the heading or the vertical line along the left to fold the process again. If a tool asks a question or a sub-agent pauses for your input, its tool group appears below the folded line. After a successful reply, the process folds again and the heading summarizes any tool calls.
+iCode folds thinking, text between tool calls and tool groups into one line while the agent works. The line shows the latest activity, then summarizes the process when the agent starts its reply after the steps finish. Click it to see each step, then click the heading or the vertical line along the left to fold the process again. If a tool asks a question or a sub-agent pauses for your input, its tool group appears below the folded line. When the turn ends with a reply, an interruption or an error, the process folds again and the heading summarizes any tool calls.
 
-When the model service returns readable thinking, a folded row above the reply shows **Thinking**. As text arrives, the row adds an estimated token count and then the recent speed, for example `Thinking (3.2k tokens · 70 tok/s)`. The figures appear in muted text and update once a second. When thinking ends, the row shows **Thought:** followed by the opening words. After opening the process, click it at any time, even while the model is still writing, to unfold it and read it in full, or to fold it again (`/fold` folds or unfolds all complete thinking, tool groups and text between tool calls at once). Once the model moves on to a tool call or its reply, the thinking folds, as tool groups do; so does text the model writes before a tool call, to one line showing how it begins. Thinking has no **Copy** button, and copying replies leaves it out.
+When the model service returns readable thinking, a folded row above the reply shows **Thinking**. As text arrives, the row adds an estimated token count and then the recent speed, for example `Thinking (3.2k tokens · 70 tok/s)`. The figures appear in muted text and update at the same cadence whether the process is folded or open. When thinking ends, the row shows **Thought:** followed by the opening words. After opening the process, click it at any time, even while the model is still writing, to unfold it and read it in full, or to fold it again (`/fold` folds or unfolds all complete thinking, tool groups, text between tool calls and compaction summaries at once). Once the model moves on to a tool call or its reply, the thinking folds, as tool groups do; so does text the model writes before a tool call, to one line showing how it begins. Thinking has no **Copy** button, and copying replies leaves it out.
+
+While the agent writes, a muted **Replying…** row in the transcript shows the current segment’s estimated token count and recent speed. Click it to read the reply as it streams, and click the header again to collapse it. Text between tool calls keeps its place and becomes an expandable row showing its opening words. When the turn finishes, the full reply replaces the progress row and appears at the end of the turn with a thick green bar. It stays below any messages you sent during the turn when you reopen the session. Once the final reply arrives, clicking **Interrupt** leaves the completed turn intact. When you open the process, a short guide marks the start of its first step. A blank row below the last folded step carries the outer guide to the bottom.
 
 Mouse selection copies what is displayed, without adding newlines for screen wrapping. Use **Copy** beside the message header to copy the original Markdown and LaTeX. Reopening an older conversation uses the current rendering.
 

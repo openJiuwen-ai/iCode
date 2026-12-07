@@ -272,7 +272,7 @@ App:ansi TabOverflowMark {
     color: $foreground 60%;
     text-style: none;
 }
-App TabOverflowMark.-active:hover {
+App TabOverflowMark.-shown:hover {
     color: $foreground;
 }
 App Tab.-active {

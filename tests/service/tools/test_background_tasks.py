@@ -13,9 +13,12 @@ from types import SimpleNamespace
 import pytest
 
 from chrys.foundation.models.background_tasks import BackgroundTaskView
+from chrys.foundation.platform import process as process_mod
 from chrys.foundation.platform.output_capture import CapturedOutput
+from chrys.foundation.platform.process import decode_subprocess_output
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.service.tools.background import MAIN_SCOPE, BackgroundTask, BackgroundTasks, TaskScope, stop_command
+from chrys.service.tools.background import crash as crash_mod
 from chrys.service.tools.background import log as log_mod
 from chrys.service.tools.background import registry as registry_mod
 from chrys.service.tools.background.log import TaskLog
@@ -128,6 +131,8 @@ async def test_task_ids_never_repeat_a_used_id_or_an_existing_file(
 
 async def test_only_the_newest_finished_logs_are_kept(tasks: BackgroundTasks, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry_mod, "_KEPT_FINISHED_LOGS", 2)
+    # Exercise a live recovery record on POSIX without consulting the process table.
+    monkeypatch.setattr(crash_mod, "_members", lambda session: ((session, 1.0),))
     tasks.directory.mkdir(parents=True)
     old = time.time() - 100
     for index, name in enumerate(("bg-old001", "bg-old002", "bg-old003")):
@@ -144,7 +149,9 @@ async def test_only_the_newest_finished_logs_are_kept(tasks: BackgroundTasks, mo
     process.exit(0)
 
     kept = {f"{finished.id}.log", f"{running.id}.log", "bg-old003.log", "bg-old003.log.1"}
-    await wait_for(lambda: {path.name for path in tasks.directory.iterdir()} == kept, description="old logs pruned")
+    await wait_for(
+        lambda: {path.name for path in tasks.directory.glob("*.log*")} == kept, description="old logs pruned"
+    )
 
 
 @pytest.mark.parametrize(
@@ -491,6 +498,74 @@ async def test_log_keeps_a_character_split_between_writes(tmp_path: Path, monkey
     await log.close("[icode] process exited with code 0")
 
     assert _log(log.path) == "a\n你\n[icode] process exited with code 0\n"
+
+
+@pytest.mark.parametrize("character", ["é", "中", "😀"])
+async def test_log_splits_a_long_line_without_cutting_a_character(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, character: str
+) -> None:
+    monkeypatch.setattr(log_mod, "_FLUSH_DELAY", 0)
+    raw = character.encode()
+    log = TaskLog(tmp_path / "bg-1.log")
+    log.start(())
+    # The line crosses its limit exactly where the character is cut short.
+    log.feed(0, b"a" * (65_538 - len(raw)) + raw[:-1])
+    log.feed(0, raw[-1:] + b"\n")
+    await log.close("[icode] process exited with code 0")
+
+    assert _log(log.path) == f"{'a' * (65_538 - len(raw))}\n{character}\n[icode] process exited with code 0\n"
+
+
+async def test_log_splits_a_long_line_with_invalid_bytes_still_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(log_mod, "_FLUSH_DELAY", 0)
+    log = TaskLog(tmp_path / "bg-1.log")
+    log.start(())
+    log.feed(0, b"a" * 65_536 + b"\xff")
+    log.feed(0, b"done\n")
+    await log.close("[icode] process exited with code 0")
+
+    head = decode_subprocess_output(b"a" * 65_536 + b"\xff")
+    assert _log(log.path) == f"{head}\ndone\n[icode] process exited with code 0\n"
+
+
+async def test_log_splits_a_long_line_on_a_windows_code_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(log_mod, "_FLUSH_DELAY", 0)
+    # A GBK console reads the output as GBK, so the forced split must cut on GBK
+    # character boundaries instead of the last byte of a UTF-8 lead sequence.
+    monkeypatch.setattr(process_mod, "_subprocess_output_tail_encodings", lambda: ("utf-8", "gbk"))
+    monkeypatch.setattr(log_mod, "decode_subprocess_output", lambda raw: raw.decode("gbk", errors="replace"))
+    character = "中".encode("gbk")
+    log = TaskLog(tmp_path / "bg-1.log")
+    log.start(())
+    # The cut lands right after a complete character: it stays whole.
+    log.feed(0, character * 32_769)
+    await log.close("[icode] process exited with code 0")
+
+    assert _log(log.path) == f"{'中' * 32_769}\n[icode] process exited with code 0\n"
+
+    log = TaskLog(tmp_path / "bg-2.log")
+    log.start(())
+    # A character cut in half is carried over and completed by the next chunk.
+    log.feed(0, character * 32_768 + character[:1])
+    log.feed(0, character[1:] + b"\n")
+    await log.close("[icode] process exited with code 0")
+
+    assert _log(log.path) == f"{'中' * 32_768}\n中\n[icode] process exited with code 0\n"
+
+
+async def test_log_replaces_a_character_the_stream_ends_inside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(log_mod, "_FLUSH_DELAY", 0)
+    # Pin UTF-8: a legacy Windows code page reads the same bytes as a complete
+    # character, and the replacement asserted here is UTF-8's.
+    monkeypatch.setattr(log_mod, "decode_subprocess_output", lambda raw: raw.decode("utf-8", errors="replace"))
+    log = TaskLog(tmp_path / "bg-1.log")
+    log.start(())
+    log.feed(0, b"tail " + "中".encode()[:2])
+    await log.close("[icode] process exited with code 0")
+
+    assert _log(log.path) == "tail \ufffd\n[icode] process exited with code 0\n"
 
 
 async def test_log_counts_output_it_could_not_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

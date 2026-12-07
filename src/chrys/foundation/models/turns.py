@@ -28,10 +28,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.history_markers import TURN_INDEX_KEY, HistoryMarkerKind
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
 UserMessageKind = Literal["opener", "injected", "continuation"]
 
@@ -127,3 +127,33 @@ def current_turn_start(messages: Sequence[SupportsTurnMessage]) -> int:
         ):
             return i + 1
     return 0
+
+
+def has_unclosed_turn(messages: Sequence[SupportsTurnMessage]) -> bool:
+    """Whether the region after the latest completed boundary contains a turn opener."""
+    return bool(messages) and any(opens_turn(message) for message in messages[current_turn_start(messages) :])
+
+
+def completed_turn_count(
+    turn_counter: object, message_props: Iterable[Mapping[str, Any]], turn_ranges: Iterable[object]
+) -> int:
+    """Count completed turns from the counter and surviving live or compressed evidence."""
+    best = turn_counter if type(turn_counter) is int and turn_counter > 0 else 0
+    marker_count = 0
+    for props in message_props:
+        if props.get(HistoryMarkerKind.KEY) != HistoryMarkerKind.TURN:
+            continue
+        marker_count += 1
+        turn_index = props.get(TURN_INDEX_KEY)
+        if type(turn_index) is int:
+            best = max(best, turn_index)
+    best = max(best, marker_count)
+    for turn_range in turn_ranges:
+        if (
+            isinstance(turn_range, list | tuple)
+            and len(turn_range) == 2
+            and type(turn_range[0]) is int
+            and type(turn_range[1]) is int
+        ):
+            best = max(best, turn_range[1])
+    return best

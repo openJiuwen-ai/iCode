@@ -46,6 +46,7 @@ from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.retry import RetryAttemptInfo
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_SHELL, get_tool_kind
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.chrys_headers import RequestRole
 from chrys.foundation.util.imports import import_off_loop
 from chrys.kernel import Agent, LoopRecorder
@@ -77,11 +78,12 @@ from chrys.service.agent_middleware import ResponseBatchCounter
 from chrys.service.agent_middleware.injection import InjectionMiddleware
 from chrys.service.agent_middleware.reminders.workspace import workspace_index_lines
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
+from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.context.compaction.last_words_state import DropRoundBreakerState, LastWordsState
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME
-from chrys.service.context.memory_loader import load_memory_content, memory_truncated_warning
+from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
 from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
 from chrys.service.profiles.models.options import (
@@ -286,6 +288,7 @@ async def build_agent(
     *,
     # -- optional -----------------------------------------------------
     missing_working_dirs: tuple[str, ...] = (),
+    workspace_folders: tuple[str, ...] = (),
     model_registry: ModelProfileRegistry | None = None,
     on_sub_agent_usage: Callable[..., None] | None = None,
     on_side_call_usage: Callable[[Mapping[str, Any]], None] | None = None,
@@ -299,6 +302,7 @@ async def build_agent(
     todo_tracker: TodoTracker | None = None,
     file_change_provider: Callable[[], str | None] | None = None,
     approval_mode: ApprovalMode = ApprovalMode.MANUAL,
+    allow_git_writes: Callable[[], bool] = lambda: True,
     approval_judge: ApprovalJudge | None = None,
     session_dir: Path | None = None,
     mcp_cache: MCPConnectionCache | None = None,
@@ -414,24 +418,25 @@ async def build_agent(
         await _progress(AGENT_LOAD_PHASE_RUNTIME, "Capturing workspace context", status=AGENT_LOAD_STATUS_RUNNING)
         serialize_implicit_windows = not settings.parallel_implicit_tools
 
-        # Auto-loaded memory (files + folders configured on the profile).  Read
-        # once per build; subsequent edits to source files are picked up by the
-        # next build (e.g. profile-save soft-restart).  Sub-agents skip this by
-        # not passing ``memory_text`` on their own ContextManager.
-        memory_content = load_memory_content(
-            profile.memory,
-            workspace_cwd=workspace.primary_cwd if workspace else None,
-        )
-        # The workspace's folders are runtime state: index them for the runtime
-        # reminder, never for the system prompt. Shell tool registration separately
-        # checks for working directories outside the workspace folder set.
-        workspace_index = (
-            workspace_index_lines(workspace, profile.memory, memory_content)
-            if workspace is not None and workspace.id
-            else ()
-        )
+        def read_workspace_context() -> tuple[MemoryContent, tuple[str, ...]]:
+            """Read memory once per build and index named workspace folders for the runtime reminder.
+
+            Memory is read once per build; edits made while it runs are picked up
+            by the next build. The folder index feeds the runtime reminder and
+            never the system prompt.
+            """
+            content = load_memory_content(profile.memory, workspace_cwd=workspace.primary_cwd if workspace else None)
+            index = (
+                workspace_index_lines(workspace, profile.memory, content)
+                if workspace is not None and workspace.id
+                else ()
+            )
+            return content, index
+
+        memory_content, workspace_index = await run_abandonable("icode-workspace-folders", read_workspace_context)
         runtime = SessionEnvironment.capture(
             workspace=workspace,
+            workspace_folders=workspace_folders,
             workspace_index=workspace_index,
             missing_working_dirs=missing_working_dirs,
         )
@@ -630,6 +635,7 @@ async def build_agent(
                 mutation_tracker=mutation_tracker,
                 mutation_coordinator=mutation_coordinator,
                 approval_mode=approval_mode,
+                allow_git_writes=allow_git_writes,
                 approval_judge=approval_judge,
                 workspace_roots=workspace_roots,
                 approval_log_dir=approval_log_dir,
@@ -1019,7 +1025,16 @@ async def build_agent(
         await prepared.own_or_release(partial(agent.__aexit__, None, None, None))
 
         # Create executor
-        session = agent.create_session()
+        session = agent.create_session(
+            scope_fingerprint=compute_scope_fingerprint(
+                provider=active_profile.provider,
+                model=active_profile.model_id,
+                base_url=runtime_details.model.base_url,
+                agent_profile_fingerprint=agent_profile_fingerprint,
+                model_profile_fingerprint=model_profile_fingerprint,
+                workspace_roots=workspace_roots,
+            )
+        )
         approval_policy = ApprovalPolicy(profile.approval, tools=tools)
 
         approval_middleware = await create_approval(
@@ -1037,6 +1052,7 @@ async def build_agent(
                 caller_name=profile.display_name or profile.name,
                 workspace_roots=workspace_roots,
                 approval_mode=approval_mode,
+                allow_git_writes=allow_git_writes,
                 approval_judge=approval_judge,
                 approval_log_dir=approval_log_dir,
                 workspace_cwd=runtime.cwd,
@@ -1048,6 +1064,7 @@ async def build_agent(
                 ),
                 turn_context=turn_context,
                 extension_hooks=extensions.tool_hooks,
+                ask_user_registry=session.ask_user_evidence,
             ),
         )
         ask_user_middleware = create_ask_user(
@@ -1057,6 +1074,7 @@ async def build_agent(
                 session_id=session_id,
                 caller_name=profile.display_name or profile.name,
                 timeout_seconds=settings.ask_user_timeout_seconds,
+                evidence_registry=session.ask_user_evidence,
             ),
         )
         executor = TurnBindings(

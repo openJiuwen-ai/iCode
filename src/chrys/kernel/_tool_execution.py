@@ -42,6 +42,11 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
+from chrys.foundation.models.approval_evidence import (
+    TOOL_HOOK_EVIDENCE_KEY,
+    PendingResponsePrefix,
+    RequestEvidenceSnapshot,
+)
 from chrys.foundation.observability.gate import TELEMETRY_GATE
 from chrys.foundation.tool_call_context import (
     TOOL_CALL_CONTEXT_METADATA_KEY,
@@ -95,6 +100,7 @@ from ._tool_arg_errors import (
     _rejects_unexpected_arguments,
     _unexpected_argument_names,
 )
+from .evidence import KERNEL_APPROVAL_EVIDENCE_KEY
 from .exceptions import ChrysException, tool_error_result_text
 from .instrumentation import (
     FUNCTION_SPAN_EXCLUDED_KWARGS,
@@ -565,6 +571,7 @@ def _result_additional_properties(
             TOOL_INVOCATION_ORDER_KEY,
             EXECUTION_STAMP_KEY,
             TOOL_RESULT_METADATA_KEY,
+            TOOL_HOOK_EVIDENCE_KEY,
             TRAJECTORY_TIMING_KEY,
             ANALYTICS_ITEM_ID_KEY,
         )
@@ -583,6 +590,9 @@ def _result_additional_properties(
         carried = invocation_context.metadata.get(TOOL_RESULT_METADATA_KEY)
         if isinstance(carried, Mapping) and carried:
             result[TOOL_RESULT_METADATA_KEY] = dict(carried)
+        hook_evidence = invocation_context.metadata.get(TOOL_HOOK_EVIDENCE_KEY)
+        if isinstance(hook_evidence, Mapping) and hook_evidence:
+            result[TOOL_HOOK_EVIDENCE_KEY] = dict(hook_evidence)
     return result
 
 
@@ -718,6 +728,7 @@ async def _invoke_function_call(
     same_tool_calls_in_batch: int = 1,
     tool_result_ceiling_tokens: int | None = None,
     result_carrier_item_id: str,
+    approval_evidence: tuple[RequestEvidenceSnapshot | None, PendingResponsePrefix] | None = None,
 ) -> Content:
     """Invoke one model-requested function call through the middleware pipeline.
 
@@ -918,6 +929,8 @@ async def _invoke_function_call(
         context.metadata[ANALYTICS_ITEM_ID_KEY] = call_item_id
     context.metadata[TOOL_RESULT_ITEM_ID_METADATA_KEY] = new_analytics_id()
     context.metadata[TOOL_RESULT_CARRIER_ITEM_ID_METADATA_KEY] = result_carrier_item_id
+    if approval_evidence is not None:
+        context.metadata[KERNEL_APPROVAL_EVIDENCE_KEY] = approval_evidence
     if result_commit is not None:
 
         def _commit_sub_agent_interruption(metadata: Mapping[str, Any]) -> None:
@@ -1148,6 +1161,7 @@ async def _execute_function_calls(
     truncated_final_function_call_ids: set[int] | None = None,
     tool_result_ceiling_tokens: int | None = None,
     dispatch_observer: Callable[[Sequence[Content]], None] | None = None,
+    approval_evidence_by_call: Mapping[int, tuple[RequestEvidenceSnapshot | None, PendingResponsePrefix]] | None = None,
 ) -> tuple[list[Content], bool, bool]:
     """Execute a batch concurrently and collect results, termination and error flags."""
     raw_tools = tool_options.get("tools")
@@ -1207,6 +1221,9 @@ async def _execute_function_calls(
                 same_tool_calls_in_batch=same_name_counts[function_call.name],
                 tool_result_ceiling_tokens=tool_result_ceiling_tokens,
                 result_carrier_item_id=result_carrier_item_id,
+                approval_evidence=(
+                    approval_evidence_by_call.get(id(function_call)) if approval_evidence_by_call is not None else None
+                ),
             )
             result = apply_result_ceiling(result, tool_result_ceiling_tokens)
             if result_commit is not None:

@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from chrys.foundation.events.types import (
     InvocationRetryAttempt,
 )
+from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.models.invocations import InvocationOrigin, PassHandle
 from chrys.foundation.retry import TRANSIENT_RETRY_BACKOFF_SECONDS
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.event_types import RetryMode, RetryReason
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.kernel import Content
 from chrys.orchestration.invoker.contracts import (
     AbortCause,
@@ -64,7 +66,13 @@ if TYPE_CHECKING:
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.util.once_close import finish_close
 
-from .acp_protocol import AcpPermissionBroker, AcpUpdateTranslator, drain_acp_task, preview_text
+from .acp_protocol import (
+    AcpPermissionBroker,
+    AcpTransportBinding,
+    AcpUpdateTranslator,
+    drain_acp_task,
+    preview_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +134,11 @@ class AcpConversation:
         backoff_schedule: tuple[int, ...] = TRANSIENT_RETRY_BACKOFF_SECONDS,
         trajectory_context: TrajectoryContext | None = None,
         trajectory_boundary_operation_id: str | None = None,
+        parent_validity: ExecutionValidity | None = None,
     ) -> None:
         self._counters = counters if counters is not None else AcpInvocationCounters()
+        self._owner_validity_latch = ExecutionValidityLatch(parent_validity)
+        self._active_pass_latch: ExecutionValidityLatch | None = None
         self._invocation_id = origin.invocation_id
         self.origin = origin
         # The admitted request's origin: a later workflow attempt of this invocation publishes as itself.
@@ -174,7 +185,12 @@ class AcpConversation:
         self._pass_done: asyncio.Event | None = None
         self._close_task: asyncio.Task[None] | None = None
 
-    def _terminal(self, result: AcpExecutionResult) -> AcpExecutionResult:
+    def _pass_invalid(self, pass_validity: ExecutionValidity) -> bool:
+        return self._cascade_requested or not pass_validity.is_valid
+
+    def _terminal(self, result: AcpExecutionResult, *, pass_validity: ExecutionValidity) -> AcpExecutionResult:
+        if self._pass_invalid(pass_validity):
+            raise asyncio.CancelledError
         self._terminal_projection(result)
         return result
 
@@ -198,7 +214,15 @@ class AcpConversation:
     def diagnostic_path(self) -> str | None:
         return self._diagnostic_path
 
+    def invalidate_active(self, reason: str) -> None:
+        """Synchronously invalidate the active ACP pass latch without changing abort cause."""
+        if self._active_pass_latch is not None:
+            self._active_pass_latch.invalidate(reason)
+
     def latch_abort(self, cause: AbortCause) -> None:
+        if self._active_pass_latch is not None:
+            self._active_pass_latch.invalidate(cause.value)
+        self._owner_validity_latch.invalidate(cause.value)
         if cause is AbortCause.OWNER_CLOSE:
             self._owner_close_cause = cause
         self._pass_cause = cause
@@ -327,7 +351,15 @@ class AcpConversation:
         """
         await drain_acp_task(asyncio.create_task(translator.flush_interrupted()))
 
-    async def _wait_backoff(self, delay: int, trace: RetryBackoffTrace | None = None) -> None:
+    async def _wait_backoff(
+        self,
+        delay: int,
+        trace: RetryBackoffTrace | None = None,
+        *,
+        pass_validity: ExecutionValidity | None = None,
+    ) -> None:
+        if self._cascade_requested or (pass_validity is not None and not pass_validity.is_valid):
+            raise asyncio.CancelledError
         sleep_task = asyncio.create_task(asyncio.sleep(delay))
         cascade_task = asyncio.create_task(self._cascade_event.wait())
         tasks = {sleep_task, cascade_task}
@@ -344,7 +376,9 @@ class AcpConversation:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-        if cascade_task in done and self._cascade_requested:
+        if (cascade_task in done and self._cascade_requested) or (
+            pass_validity is not None and not pass_validity.is_valid
+        ):
             raise asyncio.CancelledError
         sleep_task.result()
         if trace is not None:
@@ -364,15 +398,21 @@ class AcpConversation:
             "usage_unreported_attempts": self._counters.usage_unreported,
         }
 
-    async def _run_fresh_execution(self) -> AcpExecutionResult | None:
+    async def _run_fresh_execution(
+        self,
+        *,
+        pass_validity: ExecutionValidity,
+        handle: PassHandle,
+    ) -> AcpExecutionResult | None:
         self._pass_started()
         self._transcript_final_text = None
         self._translator = None
         connect_failure = ""
         for connect_index in range(self._max_connect_retries + 1):
-            if self._cascade_requested:
+            if self._cascade_requested or not pass_validity.is_valid:
                 raise asyncio.CancelledError
             self._counters.transport_ordinal += 1
+            attempt_latch = ExecutionValidityLatch(pass_validity, pass_handle=handle)
             translator = AcpUpdateTranslator(
                 origin=self._pass_origin,
                 event_bus=self._bus,
@@ -393,22 +433,38 @@ class AcpConversation:
                 # session/new is announced (inside open_session), and a failure
                 # in that window must not lose the recorded decision.
                 await self._translator_callback(translator)
-            if self._cascade_requested:
+            if self._cascade_requested or not pass_validity.is_valid:
+                attempt_latch.invalidate("cancelled")
                 raise asyncio.CancelledError
             try:
-                spec = self._spec_factory(self._counters.transport_ordinal)
+                spec = await run_abandonable(
+                    "icode-workspace-folders", self._spec_factory, self._counters.transport_ordinal
+                )
             except (AcpConfigError, ValueError, TypeError) as exc:
+                attempt_latch.invalidate("config_error")
                 detail = exc.detail if isinstance(exc, AcpConfigError) else preview_text(exc, limit=500)
-                return self._terminal(AcpExecutionResult.failure("sub_agent_acp_config", detail, exc))
+                return self._terminal(
+                    AcpExecutionResult.failure("sub_agent_acp_config", detail, exc), pass_validity=pass_validity
+                )
             self._last_spec = spec
             self._diagnostic_path = str(spec.stderr_log_path)
-            client = AcpAgentClient(spec, self._broker, update_sink=translator, wait_controller=self._broker)
+            bound_broker = self._broker.bind_transport(
+                AcpTransportBinding(
+                    validity=attempt_latch.validity,
+                    translator=translator,
+                    origin=self._pass_origin,
+                    pass_handle=handle,
+                    trajectory_context=self._trajectory_context,
+                    trajectory_boundary_operation_id=self._trajectory_boundary_operation_id,
+                )
+            )
+            client = AcpAgentClient(spec, bound_broker, update_sink=translator, wait_controller=bound_broker)
             self._active_client = client
             prompt_started = False
             usage: AcpPromptUsage | None = None
             retry_delay: int | None = None
             try:
-                if self._cascade_requested:
+                if self._cascade_requested or not pass_validity.is_valid:
                     raise asyncio.CancelledError
                 await client.connect()
                 handshake = await client.open_session()
@@ -422,7 +478,7 @@ class AcpConversation:
                 await translator.finish_content("completed" if outcome.stop_reason == "end_turn" else "failed")
                 await translator.flush_interrupted()
                 self._counters.completed_calls = translator.completed_count
-                if self._cascade_requested:
+                if self._cascade_requested or not pass_validity.is_valid:
                     # A cascade abort must win even when the remote finishes
                     # the prompt (end_turn/refusal/truncation) before our
                     # cancel reaches it: the parent interrupt is already
@@ -437,12 +493,13 @@ class AcpConversation:
                             AcpExecutionResult.failure(
                                 "sub_agent_empty_output",
                                 f"sub-agent '{self._tool_name}' returned no output",
-                            )
+                            ),
+                            pass_validity=pass_validity,
                         )
                     # The final segment, whatever the parent-result shape:
                     # a replayed transcript shows it after the sealed ones.
                     self._transcript_final_text = translator.unpublished_final_text()
-                    return self._terminal(AcpExecutionResult(text, succeeded=True))
+                    return self._terminal(AcpExecutionResult(text, succeeded=True), pass_validity=pass_validity)
                 if outcome.stop_reason == "cancelled":
                     self._last_error = "The ACP agent cancelled the prompt unexpectedly."
                     self._last_exception = AcpTransportError(self._last_error)
@@ -450,13 +507,16 @@ class AcpConversation:
                     return None
                 if outcome.stop_reason == "refusal":
                     return self._terminal(
-                        AcpExecutionResult.failure("sub_agent_refusal", "The ACP agent refused the request.")
+                        AcpExecutionResult.failure("sub_agent_refusal", "The ACP agent refused the request."),
+                        pass_validity=pass_validity,
                     )
                 partial = translator.partial_text()
                 message = f"The ACP agent stopped with {outcome.stop_reason}."
                 if partial:
                     message = f"{message} Partial output: {partial}"
-                return self._terminal(AcpExecutionResult.failure("sub_agent_truncated", message))
+                return self._terminal(
+                    AcpExecutionResult.failure("sub_agent_truncated", message), pass_validity=pass_validity
+                )
             except AcpConnectError as exc:
                 connect_failure = exc.detail
                 # The client, not a local flag, is the authority on retryability:
@@ -471,9 +531,16 @@ class AcpConversation:
                     self._last_category = FailureCategory.TRANSPORT
                     await translator.flush_interrupted()
                     self._counters.completed_calls = translator.completed_count
+                    if self._pass_invalid(pass_validity):
+                        raise asyncio.CancelledError from exc
                     return None
+                if self._pass_invalid(pass_validity):
+                    raise asyncio.CancelledError from exc
                 if connect_index >= self._max_connect_retries:
-                    return self._terminal(AcpExecutionResult.failure("sub_agent_acp_setup", connect_failure, exc))
+                    return self._terminal(
+                        AcpExecutionResult.failure("sub_agent_acp_setup", connect_failure, exc),
+                        pass_validity=pass_validity,
+                    )
                 retry_delay = self._backoff[min(connect_index, len(self._backoff) - 1)]
                 self._counters.retry_attempts_total += 1
                 if self._bus is not None:
@@ -490,7 +557,9 @@ class AcpConversation:
                         )
                     )
             except AcpSpawnError as exc:
-                return self._terminal(AcpExecutionResult.failure("sub_agent_acp_spawn", exc.detail, exc))
+                return self._terminal(
+                    AcpExecutionResult.failure("sub_agent_acp_spawn", exc.detail, exc), pass_validity=pass_validity
+                )
             except AcpConfigError as exc:
                 # Terminal-flush invariant: any exit that had a translator must
                 # finalize started-but-unresolved tool calls, or a tool update
@@ -499,7 +568,9 @@ class AcpConversation:
                 # a no-op when nothing started (the pre-prompt config/auth cases).
                 await translator.flush_interrupted()
                 self._counters.completed_calls = translator.completed_count
-                return self._terminal(AcpExecutionResult.failure("sub_agent_acp_config", exc.detail, exc))
+                return self._terminal(
+                    AcpExecutionResult.failure("sub_agent_acp_config", exc.detail, exc), pass_validity=pass_validity
+                )
             except AcpAuthRequiredError as exc:
                 await translator.flush_interrupted()
                 self._counters.completed_calls = translator.completed_count
@@ -510,12 +581,15 @@ class AcpConversation:
                         "sub_agent_acp_auth",
                         f"{exc.detail}{suffix} Authenticate via the agent's own CLI.",
                         exc,
-                    )
+                    ),
+                    pass_validity=pass_validity,
                 )
             except AcpRefusalError as exc:
                 await translator.flush_interrupted()
                 self._counters.completed_calls = translator.completed_count
-                return self._terminal(AcpExecutionResult.failure("sub_agent_refusal", exc.detail, exc))
+                return self._terminal(
+                    AcpExecutionResult.failure("sub_agent_refusal", exc.detail, exc), pass_validity=pass_validity
+                )
             except AcpIdleTimeoutError as exc:
                 usage = exc.usage
                 self._last_error = exc.detail
@@ -525,7 +599,7 @@ class AcpConversation:
                     await self._account_usage(self._counters.transport_ordinal, usage, translator)
                 await translator.flush_interrupted()
                 self._counters.completed_calls = translator.completed_count
-                if self._cascade_requested:
+                if self._pass_invalid(pass_validity):
                     raise asyncio.CancelledError from exc
                 return None
             except AcpTransportError as exc:
@@ -539,7 +613,7 @@ class AcpConversation:
                     await self._account_usage(self._counters.transport_ordinal, usage, translator)
                 await translator.flush_interrupted()
                 self._counters.completed_calls = translator.completed_count
-                if self._cascade_requested:
+                if self._pass_invalid(pass_validity):
                     raise asyncio.CancelledError from exc
                 return None
             except asyncio.CancelledError:
@@ -551,6 +625,9 @@ class AcpConversation:
                 await translator.flush_interrupted()
                 raise
             finally:
+                # Invalidate this transport's binding synchronously before force-close
+                # so late reader callbacks cannot approve or read answers during teardown.
+                attempt_latch.invalidate("transport_closed")
                 try:
                     stateful = client.stateful_phase_started
                 except AttributeError:
@@ -582,6 +659,8 @@ class AcpConversation:
                     finally:
                         self._counters.completed_calls = translator.completed_count
             if retry_delay is not None:
+                if self._pass_invalid(pass_validity):
+                    raise asyncio.CancelledError
                 retry_trace = RetryBackoffTrace.open(
                     context=self._trajectory_context,
                     parent_operation_id=self._trajectory_boundary_operation_id,
@@ -589,9 +668,11 @@ class AcpConversation:
                 )
                 if retry_trace is not None:
                     await retry_trace.scheduled(reason_code=RetryReason.CONNECTION, delay_seconds=retry_delay)
-                await self._wait_backoff(retry_delay, retry_trace)
+                await self._wait_backoff(retry_delay, retry_trace, pass_validity=pass_validity)
                 continue
-        return self._terminal(AcpExecutionResult.failure("sub_agent_acp_setup", connect_failure))
+        return self._terminal(
+            AcpExecutionResult.failure("sub_agent_acp_setup", connect_failure), pass_validity=pass_validity
+        )
 
     async def _account_usage(
         self,
@@ -651,7 +732,10 @@ class AcpConversation:
         self._ticket = None
         self._counters.pass_ordinal += 1
         handle = PassHandle(self._invocation_id, f"{self._invocation_id}:{self._counters.pass_ordinal}")
+        pass_latch = ExecutionValidityLatch(self._owner_validity_latch.validity, pass_handle=handle)
         self._active_handle = handle
+        self._active_pass_latch = pass_latch
+        self._broker.bind_validity(pass_latch.validity)
         done = asyncio.Event()
         self._pass_done = done
         self._pass_stateful = False
@@ -671,11 +755,13 @@ class AcpConversation:
         cancellation: asyncio.CancelledError | None = None
         try:
             try:
-                result = await self._run_fresh_execution()
+                result = await self._run_fresh_execution(pass_validity=pass_latch.validity, handle=handle)
             except asyncio.CancelledError as exc:
                 cancellation = exc
             cause = (
-                self._owner_close_cause or self._pass_cause or (AbortCause.CASCADE if self._cascade_requested else None)
+                self._owner_close_cause
+                or self._pass_cause
+                or (AbortCause.CASCADE if self._cascade_requested or not pass_latch.is_valid else None)
             )
             missing = self._counters.usage_unreported - before[3]
             usage = UsageDelta(
@@ -731,6 +817,8 @@ class AcpConversation:
                 segments=(Content.from_text(result.text),),
             )
         finally:
+            pass_latch.invalidate("pass_ended")
+            self._active_pass_latch = None
             self._active_handle = None
             self._pass_done = None
             done.set()

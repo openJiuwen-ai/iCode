@@ -24,14 +24,14 @@ You can also open a tab directly with `/settings <tab>`:
 | Models & Agents | `models` | Default agent, model roles, and request retries |
 | Safety | `safety` | Approval, working directory trust, credentials, diagnostics, and telemetry |
 | Sessions | `sessions` | Session titles, storage, and rollback snapshots |
-| Tools | `tools` | File search, images, web tools, agent questions, tool detail display, and workspace notices |
+| Tools | `tools` | File search, images, web tools, agent questions, and file change notices |
 | Notifications | `notifications` | Notification toggles, delivery methods, and events |
 
 For example, enter `/settings safety` to open the **Safety** tab directly.
 
 ### Save changes and check when they take effect
 
-Changes are saved automatically as you make them. Press **Enter** to submit a change in a text field; it is also submitted when you move to another setting or close the dialog. Closing the dialog with **Esc** does not undo changes already submitted.
+Changes are saved automatically as you make them. Press **Enter** to submit a change in a text field; it is also submitted when you move to another setting or close the dialog. Closing the dialog with **Esc** does not undo changes already submitted. If a change cannot be saved, iCode shows the reason; if that happens as you quit, the reason is printed in the terminal. The theme, the display language and the default model are saved the moment you pick them and show their errors only there.
 
 The status message at the bottom right of the Settings dialog explains when changes take effect. If changes have different pending application times, the corresponding messages appear together.
 
@@ -106,6 +106,7 @@ This tab selects existing agent or model profiles; it does not edit them. For th
 | Setting | Effect and notes | Takes effect |
 | --- | --- | --- |
 | Default approval mode | Sets the default approval mode for the next iCode launch; it does not affect the current session. Only `manual` and `auto` are offered; `/approval bypass` switches the current session to bypass and saves it as the default for the next launch. For switching the current session's mode and the differences between modes, see [Configure approval modes](./approval.md). | Saved immediately; applies at the next launch |
+| Allow file edits in Git repositories | On by default. Turn off to apply the current approval mode to file writes and edits inside Git repositories in the session's folders. | Immediately |
 | Automatic review strategy | **Direct review** (default) lets the model judge the action as a whole. **Individual risk checks** ask you to confirm detected risks such as file deletion or code publication. Used only in automatic mode. See [Choose how automatic review works](./approval.md#choose-how-automatic-review-works). | After closing Settings |
 | Human approval timeout (seconds) | Defaults to `0` (no timeout); positive values set a deadline in seconds. Negative values are adjusted to `0`. Applies to TUI and ACP human approvals. Timeout rejects the call. | After restarting iCode |
 | Show the approval dialog only when Auto-Review flags a call | On by default. In automatic mode, no dialog opens while the approval judge model evaluates a call, and calls it judges safe run without one; the dialog opens only for flagged calls or when evaluation fails. When disabled, the dialog opens at once and shows **Evaluating**, so you can decide before evaluation finishes. Requests already waiting keep the behavior they started with. See [Handle approval requests in the TUI](./approval.md#handle-approval-requests-in-the-tui). | Immediately |
@@ -118,9 +119,9 @@ If iCode cannot save a backup during upgrade, it leaves the older trust keys in 
 
 | Setting | Effect and notes | Takes effect |
 | --- | --- | --- |
-| Load working directory settings | Reads `.chrys/settings.yaml` in the current working directory and applies supported settings such as request retries, automatic session titles, and working directory notices. See [Working-directory settings](../../reference/settings.md#working-directory-settings) for allowed keys and override restrictions. | On close |
+| Load working directory settings | Reads `.chrys/settings.yaml` in the current working directory and applies supported settings such as request retries, automatic session titles, and file change notices. See [Working-directory settings](../../reference/settings.md#working-directory-settings) for allowed keys and override restrictions. | On close |
 | Load working directory hooks | Controls whether iCode loads hooks from `.chrys/hooks` in the current working directory; it does not affect user-level hooks. To create and validate hooks, see [Configure and write hooks](../extensions/hooks.md). For the complete configuration fields, see the [Hooks configuration reference](../../reference/hooks.md). | On close |
-| Load working directory skills | Controls whether iCode loads skills from `.agents/skills` in the current working directory; it does not affect your own skills directories. See [Install and use skills](../extensions/skills.md). | On close |
+| Load working directory skills | Controls whether iCode loads skills from `.agents/skills` in the session's working directory and in each reference folder of its workspace; it does not affect your own skills directories. The agent's own “Load from working & reference folders” option must also be on. See [Install and use skills](../extensions/skills.md). | On close |
 
 #### Credentials
 
@@ -219,11 +220,11 @@ Values are checked with the same rules the web tools use before they are saved, 
 | Show questions in the chat | When enabled, the agent's questions appear directly in the conversation. When disabled, they appear in a popup. | On close |
 | Ask-user timeout (seconds) | Sets how long iCode waits for an answer. When left blank, it uses the default value shown in the TUI. If no answer arrives before the timeout, iCode returns a timeout result to the agent. Set to `0` to wait until an answer arrives or the task is interrupted. When using an ACP client such as an IDE plugin, `ask_user` has no server-side time limit by default; to set one, use `--ask-user-timeout` when starting the ACP server. | On close |
 
-#### Workspace notice
+#### File changes
 
 | Setting | Effect and notes | Takes effect |
 | --- | --- | --- |
-| Workspace change notices | When processing a newly submitted prompt, iCode gives the agent a summary of working directory file changes since the previous prompt was submitted. This includes changes made by the current session's agent and its sub-agents, as well as changes made manually, by other programs, or by other iCode sessions. | On close |
+| File change notices | When processing a newly submitted prompt, iCode gives the agent a summary of working directory file changes since the previous prompt was submitted. This includes changes made by the current session's agent and its sub-agents, as well as changes made manually, by other programs, or by other iCode sessions. | On close |
 
 ### Notifications
 

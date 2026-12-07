@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import re
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -35,6 +36,16 @@ from chrys.app.acp.history import compressed_context_payload, replay_session_his
 from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
 from chrys.app.acp.json_values import JsonValue, to_json_object
 from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager, ManagedSession, jsonable_dataclass
+from chrys.app.workspace_commands import (
+    COMMAND_UNAVAILABLE_RUNNING,
+    WORKSPACE,
+    WORKSPACE_ACTIONS,
+    WORKSPACE_DESCRIPTION,
+    WORKSPACE_HINT,
+    WorkspaceCommand,
+    WorkspaceCommandReply,
+    parse_workspace_command,
+)
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.settings import DEFAULT_APPROVAL_TIMEOUT_SECONDS
 from chrys.foundation.events.types import (
@@ -85,8 +96,12 @@ from chrys.foundation.events.types import (
     Warning,
     WorkspaceUpdated,
 )
+from chrys.foundation.i18n import DisplayPath, MessageRef
+from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
+from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
+from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
 from chrys.service.mutations.types import FileMutationTextSnapshot
 
@@ -339,6 +354,7 @@ class ChrysAcpServer:
         self._pending_input_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
+        self._session_pending_approvals: dict[str, dict[str, ApprovalRequest]] = {}
         self._input_cancel_tombstones: set[tuple[str, str]] = set()
         self._permission_cancel_tombstones: set[tuple[str, str]] = set()
         # One ``Warning`` object can reach the client from two senders at once:
@@ -427,6 +443,8 @@ class ChrysAcpServer:
         async def _on_approval_cancelled(event: ApprovalCancelled) -> None:
             if event.session_id != session_id:
                 return
+            if (active_pending := self._session_pending_approvals.get(session_id)) is not None:
+                active_pending.pop(event.request_id, None)
             self._deliver_or_record_cancellation(
                 self._pending_permission_cancels,
                 self._permission_cancel_tombstones,
@@ -484,6 +502,7 @@ class ChrysAcpServer:
                 await self._send_warning(session.session_id, warning)
             await self._send_runtime_update(session.session_id)
             await self._send_plan_update(session.session_id)
+            await self._send_workspace_commands(session.session_id)
         except BaseException:
             with contextlib.suppress(Exception):
                 await self._manager.close(session.session_id)
@@ -553,6 +572,8 @@ class ChrysAcpServer:
                 await self._send_runtime_update(session.session_id)
                 check_active()
                 await self._send_plan_update(session.session_id)
+                check_active()
+                await self._send_workspace_commands(session.session_id)
             check_active()
             return acp_schema.LoadSessionResponse(
                 modes=self._session_mode_state(session.session_id),
@@ -595,6 +616,10 @@ class ChrysAcpServer:
         if self._client is None:
             raise internal_error({"details": "ACP client connection is not ready."})
         user_message_id = _validated_message_id(message_id)
+        if len(prompt) == 1 and isinstance(prompt[0], acp_schema.TextContentBlock):
+            command = parse_workspace_command(prompt[0].text)
+            if command is not None:
+                return await self._run_workspace_command(session_id, command)
 
         async def start(session: ManagedSession) -> AsyncIterator[Event]:
             cancels = session.cancels_requested
@@ -653,6 +678,60 @@ class ChrysAcpServer:
                 **turn.response_meta(),
             }
         )
+
+    async def _run_workspace_command(
+        self, session_id: str, command: WorkspaceCommand | WorkspaceCommandReply
+    ) -> acp_schema.PromptResponse:
+        try:
+            session = self._manager.get(session_id)
+            if session.host.engine.execution_busy() or not session.reserve_turn():
+                reply = WorkspaceCommandReply((COMMAND_UNAVAILABLE_RUNNING.bind(name=WORKSPACE),), error=True)
+                return await self._send_workspace_reply(session_id, reply)
+            # A Stop sent while the command waits for the session's locks drops it, as for a prompt.
+            cancels = session.cancels_requested
+            try:
+                async with self._manager.workspace_command_session(session):
+                    if session.cancels_requested != cancels:
+                        return acp_schema.PromptResponse(stopReason="cancelled")
+                    if isinstance(command, WorkspaceCommandReply):
+                        return await self._send_workspace_reply(session_id, command)
+                    warnings: list[Warning] = []
+                    try:
+                        result = await self._manager.run_workspace_command_locked(
+                            session, command, warnings=warnings, cancels=cancels
+                        )
+                    finally:
+                        for warning in warnings:
+                            with contextlib.suppress(Exception):
+                                await self._send_warning(session_id, warning)
+                    if result is None:
+                        return acp_schema.PromptResponse(stopReason="cancelled")
+                    reply, updated = result
+                    if updated is not None and not session.closing:
+                        await self._handle_chrys_extension_event(session_id, updated)
+                        if not session.closing:
+                            await self._send_runtime_update(session_id)
+                    return await self._send_workspace_reply(session_id, reply)
+            finally:
+                session.release_turn()
+        except Exception as exc:
+            raise _request_error(exc) from exc
+
+    async def _send_workspace_reply(self, session_id: str, reply: WorkspaceCommandReply) -> acp_schema.PromptResponse:
+        rendered = [_workspace_markdown(message) for message in reply.messages]
+        paragraphs = rendered[reply.list_count :]
+        if reply.list_count:
+            paragraphs.insert(0, "\n".join(f"- {row}" for row in rendered[: reply.list_count]))
+        text = "\n\n".join(paragraphs)
+        await self._client_or_error().session_update(
+            session_id=session_id,
+            update=acp_schema.AgentMessageChunk(
+                sessionUpdate="agent_message_chunk",
+                content=acp_schema.TextContentBlock(type="text", text=text),
+                messageId=str(uuid.uuid4()),
+            ),
+        )
+        return acp_schema.PromptResponse(stopReason="end_turn")
 
     async def retry(
         self,
@@ -762,6 +841,7 @@ class ChrysAcpServer:
                         # content and session once its stream is iterated, so an error
                         # from those checks comes later, with nothing spent.
                         execution_started = True
+                        self._session_pending_approvals[session_id] = pending_approvals
                         try:
                             async for event in events:
                                 if isinstance(event, TurnStarted) and turn_id is None:
@@ -778,6 +858,9 @@ class ChrysAcpServer:
                             outcome = session.host.last_turn_outcome
                             if isinstance(outcome, Refused):
                                 await self._show_refusal(session_id, outcome.error)
+                        finally:
+                            if self._session_pending_approvals.get(session_id) is pending_approvals:
+                                self._session_pending_approvals.pop(session_id, None)
                     finally:
                         if turn_id is not None:
                             # What a later bare retry may withdraw: the answer segments this turn sent.
@@ -922,6 +1005,7 @@ class ChrysAcpServer:
             canonical_id = await self._manager.begin_delete_session(cwd=cwd, session_id=session_id)
         except Exception as exc:
             raise _request_error(exc) from exc
+
         # Deleting an active session tears it down like close: once the
         # request validates, release pending client waits under the canonical
         # id so the manager's prompt-lock-protected teardown cannot wedge
@@ -931,9 +1015,12 @@ class ChrysAcpServer:
         # begin_delete_session also marks the session closing, so a prompt
         # queued behind the released waits is rejected instead of being
         # admitted into a fresh turn the teardown would wedge behind.
-        try:
+        async def finish_deletion() -> None:
             await self._interrupt_and_cancel_pending_waits(canonical_id)
             await self._manager.finish_delete_session(canonical_id)
+
+        try:
+            await finish_close(asyncio.create_task(finish_deletion()))
         except Exception as exc:
             raise _request_error(exc) from exc
         finally:
@@ -1230,11 +1317,16 @@ class ChrysAcpServer:
     ) -> None:
         if isinstance(event, ApprovalRequest):
             if event.judging:
-                pending_approvals[event.request_id] = event
+                if (session_id, event.request_id) not in self._permission_cancel_tombstones:
+                    pending_approvals[event.request_id] = event
             else:
                 await self._request_permission(session_id, event)
             return
         if isinstance(event, ApprovalReviewed):
+            cancel_key = (session_id, event.request_id)
+            if cancel_key in self._permission_cancel_tombstones:
+                pending_approvals.pop(event.request_id, None)
+                return
             await self._client_or_error().ext_notification(
                 "chrys/approval_reviewed",
                 {
@@ -1245,7 +1337,7 @@ class ChrysAcpServer:
                 },
             )
             request = pending_approvals.pop(event.request_id, None)
-            if request is not None and not event.approved:
+            if request is not None and not event.approved and cancel_key not in self._permission_cancel_tombstones:
                 await self._request_permission(session_id, request, reason=event.reason)
             return
         if isinstance(event, QuestionToUser):
@@ -1793,6 +1885,25 @@ class ChrysAcpServer:
             update=plan_update_for_todos(items),
         )
 
+    async def _send_workspace_commands(self, session_id: str) -> None:
+        await self._client_or_error().session_update(
+            session_id=session_id,
+            update=acp_schema.AvailableCommandsUpdate(
+                sessionUpdate="available_commands_update",
+                availableCommands=[
+                    acp_schema.AvailableCommand(
+                        name=WORKSPACE,
+                        description=format_message(WORKSPACE_DESCRIPTION.bind()),
+                        input=acp_schema.AvailableCommandInput(
+                            acp_schema.UnstructuredCommandInput(
+                                hint=format_message(WORKSPACE_HINT.bind(actions=" | ".join(WORKSPACE_ACTIONS)))
+                            )
+                        ),
+                    ),
+                ],
+            ),
+        )
+
     async def _send_warning(self, session_id: str | None, warning: Warning) -> None:
         """Send one ``chrys/warning``, whether it came from a turn or an RPC.
 
@@ -2218,6 +2329,7 @@ class ChrysAcpServer:
         return False
 
     def _clear_cancellation_state(self, session_id: str) -> None:
+        self._session_pending_approvals.pop(session_id, None)
         self._cancel_pending_waits(session_id)
         self._drop_session_tombstones(session_id)
 
@@ -2240,6 +2352,27 @@ class ChrysAcpServer:
             raise invalid_params(
                 {"details": f"additionalDirectories are not supported by {APP_DISPLAY_NAME} ACP phase 1."}
             )
+
+
+def _workspace_markdown(message: MessageRef) -> str:
+    if message.definition.multiline:
+        heading, _, commands = format_message(message).partition("\n")
+        return f"{heading}\n\n```text\n{commands}\n```"
+    args: dict[str, Any] = {}
+    for key, value in message.args:
+        if isinstance(value, DisplayPath):
+            text = sanitize_legacy_scalar(surrogate_safe_text(value.value))
+            ticks = "`" * (1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+            args[key] = (
+                f"{ticks} {text} {ticks}" if text.startswith("`") or text.endswith("`") else f"{ticks}{text}{ticks}"
+            )
+        elif isinstance(value, str):
+            escaped = re.sub(r"[\\`*_<>\[\]#&!~|]", r"\\\g<0>", value)
+            args[key] = re.sub(r"^(\d*)([.+)-])(?=\s)", r"\1\\\2", escaped)
+        else:
+            args[key] = value
+    template = re.sub(r"[<>]", r"\\\g<0>", message.definition.fallback)
+    return format_message(message.definition.bind(**args), template)
 
 
 def _request_error(
@@ -2273,7 +2406,12 @@ def _request_error(
         data.update(extra)
         return RequestError(exc.code, str(exc), data)
     if isinstance(exc, AcpSessionError):
-        return invalid_params({"details": str(exc), **extra})
+        payload: dict[str, object] = {"details": str(exc), **extra}
+        # A long diagnostic keeps its whole text in ``details``; the shorter
+        # wording is what survives the one-line message unchanged.
+        if exc.short_message:
+            payload["message"] = exc.short_message
+        return invalid_params(payload)
     details = str(exc)
     details = f"{type(exc).__name__}: {details}" if details else type(exc).__name__
     return internal_error({"details": details, **extra})

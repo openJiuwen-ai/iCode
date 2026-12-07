@@ -60,6 +60,32 @@ def test_mcp_draft_reports_invalid_timeout_without_crashing(timeout: object) -> 
     assert validate_mcp_draft("Code", profile) == ["Code: Server 'server': timeout must be a positive integer."]
 
 
+@pytest.mark.parametrize(
+    ("server", "expected"),
+    [
+        pytest.param(
+            MCPServerConfig(name="server", transport="stdio", command=" "),
+            "Code: Server 'server': command is required for stdio transport.",
+            id="blank-stdio-command",
+        ),
+        pytest.param(
+            MCPServerConfig(name="server", transport="http", url="https://"),
+            "Code: Server 'server': Enter a URL with a host, such as https://example.com/mcp.",
+            id="http-url-missing-host",
+        ),
+        pytest.param(
+            MCPServerConfig(name="server", transport="http", url="https://example.com:65536/mcp"),
+            "Code: Server 'server': URL port must be a number between 1 and 65535.",
+            id="http-url-invalid-port",
+        ),
+    ],
+)
+def test_mcp_draft_reports_invalid_transport_target(server: MCPServerConfig, expected: str) -> None:
+    profile = AgentProfile(name="Code", tools=ToolsConfig(mcp=[server]))
+
+    assert validate_mcp_draft("Code", profile) == [expected]
+
+
 def test_agent_draft_store_rejects_dirty_duplicate_name_against_registry() -> None:
     draft = _Draft(
         key="draft:1",
@@ -267,7 +293,7 @@ def test_validate_acp_draft_enforces_launch_types_bounds_and_workspace_containme
     assert any("case-insensitive duplicate" in error for error in errors)
     assert any("CHRYS_ACP_SUBAGENT_DEPTH" in error and "reserved" in error for error in errors)
     assert any("environment value for 'NUL'" in error for error in errors)
-    assert any("outside all workspace roots" in error for error in errors)
+    assert any("outside the session's working directory and reference folders" in error for error in errors)
     assert any("config option 'bad'" in error for error in errors)
     assert any("result mode" in error for error in errors)
     assert any("handshake timeout must be a finite number" in error for error in errors)
@@ -302,7 +328,7 @@ def test_validate_acp_draft_expands_cwd_templates_before_containment(tmp_path, m
 
     monkeypatch.setenv("CHRYS_ACP_TEST_CWD", str(outside))
     errors = validate_acp_draft("External", profile, workspace_cwd=str(root), workspace_roots=[str(root)])
-    assert any("outside all workspace roots" in error for error in errors)
+    assert any("outside the session's working directory and reference folders" in error for error in errors)
 
     monkeypatch.delenv("CHRYS_ACP_TEST_CWD")
     errors = validate_acp_draft("External", profile, workspace_cwd=str(root), workspace_roots=[str(root)])

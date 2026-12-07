@@ -1781,6 +1781,10 @@ def test_background_tasks_have_declared_owners() -> None:
             "loader injection notification set",
         ),
         ("engine", "AgentEngine", "_release"): (1, "engine release task"),
+        ("engine", "AgentEngine", "shutdown"): (
+            1,
+            "a shutdown cancelled before the release returns the sandbox claim, drained with finish_close",
+        ),
         ("execution", "ExecutionLease", "_notify_execution"): (
             1,
             "lease snapshot chain; each publication awaits its predecessor, drained at run completion and owner shutdown",
@@ -1800,6 +1804,10 @@ def test_background_tasks_have_declared_owners() -> None:
         ("loader", "AgentLoader", "_finish_workspace_install"): (
             1,
             "the committed workspace event is drained with finish_close before releasing the rebuild permit",
+        ),
+        ("state/controls", "RuntimeControls", "_rebuild_workspace"): (
+            1,
+            "a saved workspace choice warning is drained with finish_close before releasing the rebuild permit",
         ),
         ("loader", "AgentLoader", "start_outbox_recovery"): (1, "session outbox recovery task"),
         ("workspaces", "SessionWorkspaces", "warn_membership_write"): (
@@ -1838,7 +1846,7 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "the fork and its project mapping, drained with finish_close so a cancelled caller still leaves the fork mapped",
         ),
-        ("side_questions", "SideQuestions", "request"): (
+        ("side_questions", "SideQuestions", "_start"): (
             1,
             "tracked request; user cancellation, rollback or session end cancels it with a bounded cleanup grace period",
         ),
@@ -1849,6 +1857,10 @@ def test_background_tasks_have_declared_owners() -> None:
         ("state/controls", "RuntimeControls", "on_workspace_change"): (
             1,
             "the terminal reply is drained after the workspace permit is released, even on cancellation",
+        ),
+        ("workspaces", "_StopGate", "__init__"): (
+            1,
+            "owned by the workspace request that started it; its first write, its install or its end cancels it",
         ),
         ("state/controls", "RuntimeControls", "on_settings_reload"): (
             1,

@@ -12,9 +12,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import Warning
+from chrys.foundation.models.approval_evidence import InheritedApprovalContext
+from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.retry import TRANSIENT_RETRY_BACKOFF_SECONDS, StreamStall
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_SHELL, get_tool_kind
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
 from chrys.kernel import RESPONSE_READY_KWARG, LoopRecorder, ResponseReadyObserver, StallExhaustedAction
 from chrys.orchestration.initialization import AgentInitialization, initialize_dependencies
@@ -65,6 +68,7 @@ from chrys.orchestration.sub_agents.tools import SubAgentTools
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.agent_middleware.control.sleep import SleepMiddleware
 from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
+from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalPolicy
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME, sub_agent_dropped_turn_relative_path
@@ -94,6 +98,7 @@ if TYPE_CHECKING:
     from chrys.orchestration.session_usage import SessionUsagePublisher
     from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
     from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
+    from chrys.service.agent_middleware.control.ask_user import AskUserMiddleware
     from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
     from chrys.service.approval.judge import ApprovalJudge
     from chrys.service.approval.policy import ApprovalMode
@@ -127,6 +132,7 @@ class AgentNodeResources:
     workspace: Workspace
     settings: Settings
     approval_mode: Callable[[], ApprovalMode]
+    allow_git_writes: Callable[[], bool]
     approval_judge_for: Callable[[ModelProfile | None], ApprovalJudge | None]
     hook_manager: HookManager | None
     mutation_tracker: MutationTracker | None
@@ -139,6 +145,10 @@ class AgentNodeResources:
     """Resolves the sub-agent profiles a node's agent references; none registers no sub-agent tools."""
     model_registry: ModelProfileRegistry | None
     """Resolves a sub-agent's own model binding; the node's model is the fallback."""
+    parent_validity: ExecutionValidity | None = None
+    """Optional session-level validity inherited by the workflow run."""
+    approval_anchor_item_id: str = ""
+    """Stable identity of the verified workflow run request anchor."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +188,9 @@ class KernelNodeParts:
     keep with that request's landed response: a resumed pass would send that request again."""
     reminder: SystemReminderMiddleware
     """The node's reminders; each attempt asks its extension contexts through it before its pass starts."""
+    ask_user: AskUserMiddleware | None = None
+    sleep: SleepMiddleware | None = None
+    hook_commit: HookCommitMiddleware | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +266,7 @@ async def _build_kernel_node(
         tool_result_ceiling_tokens=res.settings.tool_result_ceiling_tokens,
     )
     await conversation.own_or_release(client.aclose)
+    # Workflow nodes load no skills from workspace reference folders.
     environment = SessionEnvironment.capture(session_id=res.session_id, workspace=res.workspace)
     tool_build = tool_packs.ToolBuild(
         tools=profile.tools,
@@ -330,7 +344,9 @@ async def _build_kernel_node(
     for warn in skill_warnings:
         await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
     # Read once per activation, like the chat agent reads once per build.
-    memory_content = load_memory_content(profile.memory, workspace_cwd=res.workspace.primary_cwd)
+    memory_content = await run_abandonable(
+        "icode-workspace-folders", load_memory_content, profile.memory, workspace_cwd=res.workspace.primary_cwd
+    )
     if memory_content.truncated:
         await res.bus.publish(memory_truncated_warning(memory_content, session_id=session_id))
     instructions = profile.instructions
@@ -440,19 +456,35 @@ async def _build_kernel_node(
         origin=callbacks.emitter().origin,
         extension_hooks=extensions.tool_hooks,
     )
-    middleware: list[Any] = [sub_event_mw]
-    if res.allow_user_interaction:
-        middleware.append(
-            create_ask_user(
-                conversation,
-                AskUserInputs(
-                    event_bus=res.bus,
-                    session_id=session_id,
-                    caller_name=display_name,
-                    timeout_seconds=res.settings.ask_user_timeout_seconds,
-                ),
-            )
+    session = runtime.create_session(
+        scope_fingerprint=compute_scope_fingerprint(
+            provider=model.provider,
+            model=model.model_id,
+            agent_profile_fingerprint=profile.name,
+            model_profile_fingerprint=model.name,
+            workspace_roots=workspace_roots,
         )
+    )
+    workflow_inherited = InheritedApprovalContext(
+        kind="workflow_anchor",
+        origin_invocation_id=callbacks.emitter().origin.invocation_id,
+        workflow_anchor_text=res.approval_anchor,
+        workflow_anchor_item_id=res.approval_anchor_item_id,
+    )
+    middleware: list[Any] = [sub_event_mw]
+    ask_user: AskUserMiddleware | None = None
+    if res.allow_user_interaction:
+        ask_user = create_ask_user(
+            conversation,
+            AskUserInputs(
+                event_bus=res.bus,
+                session_id=session_id,
+                caller_name=display_name,
+                timeout_seconds=res.settings.ask_user_timeout_seconds,
+                evidence_registry=session.ask_user_evidence,
+            ),
+        )
+        middleware.append(ask_user)
     approval = await create_approval(
         conversation,
         ApprovalInputs(
@@ -463,6 +495,7 @@ async def _build_kernel_node(
             caller_name=display_name,
             workspace_roots=workspace_roots,
             approval_mode=res.approval_mode(),
+            allow_git_writes=res.allow_git_writes,
             approval_judge=res.approval_judge_for(model),
             approval_log_dir=res.session_dir / "approvals",
             workspace_cwd=res.workspace.primary_cwd,
@@ -472,13 +505,17 @@ async def _build_kernel_node(
             session_archive_read_roots=[res.session_dir / COMPACTIONS_DIR_NAME],
             turn_context=turn_context,
             extension_hooks=extensions.tool_hooks,
+            inherited_context=workflow_inherited,
+            ask_user_registry=session.ask_user_evidence,
         ),
     )
     approval.bind_publisher(callbacks.emitter())
     middleware.append(approval)
-    middleware.append(SleepMiddleware(res.bus, session_id=session_id, background_tasks=res.background_tasks))
+    sleep = SleepMiddleware(res.bus, session_id=session_id, background_tasks=res.background_tasks)
+    middleware.append(sleep)
     # Innermost function middleware: runs the version the event middleware's hooks checked, or nothing.
-    middleware.append(HookCommitMiddleware())
+    hook_commit = HookCommitMiddleware()
+    middleware.append(hook_commit)
     # Innermost last: validation judges each landed response; usage, under it, counts every one first.
     validation = create_validation(conversation)
     middleware.append(validation)
@@ -497,7 +534,6 @@ async def _build_kernel_node(
         on_result_checkpoint=callbacks.checkpoint,
         message_hasher=serialized_message_payload,
     )
-    session = runtime.create_session()
     client_kwargs: dict[str, Any] = {"loop_recorder": loop_recorder}
     run_kwargs: AgentRunKwargs = {
         "session": session,
@@ -609,6 +645,9 @@ async def _build_kernel_node(
         sub_agent_tools,
         lambda kept: validation.hosted_commits_in_flight_unkept(kept, loop_recorder.landed_response),
         runtime.reminder,
+        ask_user=ask_user,
+        sleep=sleep,
+        hook_commit=hook_commit,
     )
 
 
@@ -643,6 +682,7 @@ async def _register_sub_agents(
         mutation_tracker=res.mutation_tracker,
         mutation_coordinator=res.mutation_coordinator,
         approval_mode=res.approval_mode(),
+        allow_git_writes=res.allow_git_writes,
         approval_judge=res.approval_judge_for(model),
         workspace_roots=workspace_roots,
         approval_log_dir=res.session_dir / "approvals",
@@ -696,6 +736,7 @@ def build_acp_node(
     res: AgentNodeResources,
     archive: AgentNodeArchive,
     callbacks: AgentNodeCallbacks,
+    parent_validity: ExecutionValidity | None = None,
 ) -> AcpNodeParts:
     session_id = res.session_id
     display_name = binding.agent.display_name or binding.agent.name
@@ -704,10 +745,18 @@ def build_acp_node(
         raise RuntimeError("An ACP workflow node requires ACP configuration.")
     if binding.model is not None:
         config = replace(config, model_id=binding.model.model_id)
+    # Workflow nodes load no skills from workspace reference folders.
     environment = SessionEnvironment.capture(session_id=res.session_id, workspace=res.workspace)
     roots = [environment.cwd, *(directory.path for directory in environment.working_dirs)]
     turn_context = TurnContextHolder()
     turn_context.replace([res.approval_anchor])
+    effective_validity = parent_validity if parent_validity is not None else conversation.validity
+    workflow_inherited = InheritedApprovalContext(
+        kind="workflow_anchor",
+        origin_invocation_id=callbacks.emitter().origin.invocation_id,
+        workflow_anchor_text=res.approval_anchor,
+        workflow_anchor_item_id=res.approval_anchor_item_id,
+    )
     broker = AcpPermissionBroker(
         event_bus=res.bus,
         session_id=session_id,
@@ -719,6 +768,8 @@ def build_acp_node(
         approval_judge=res.approval_judge_for(binding.model),
         ask_user_timeout_seconds=res.settings.ask_user_timeout_seconds,
         allow_user_interaction=res.allow_user_interaction,
+        validity=effective_validity or ALWAYS_VALID,
+        inherited_context=workflow_inherited,
     )
     stderr_path = archive.stderr_path
     backend = AcpConversation(
@@ -737,6 +788,7 @@ def build_acp_node(
         translator_callback=callbacks.adopt_translator,
         counters=callbacks.acp_counters,
         backoff_schedule=RETRY_BACKOFF_SCHEDULE,
+        parent_validity=effective_validity,
     )
     conversation.own(backend.aclose)
     return AcpNodeParts(backend)

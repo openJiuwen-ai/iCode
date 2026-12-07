@@ -166,6 +166,7 @@ class WorkflowCoordinator:
         self._build_hooks = build_hooks
         self._turn_state = turn_state
         self._settings_handle = settings_handle
+        self._allow_git_writes = lambda: settings_handle.settings.approval_allow_git_writes
         self._startup_settings = settings_handle.loaded
         self._agent_registry = agent_registry
         self._model_registry = model_registry
@@ -566,7 +567,7 @@ class WorkflowCoordinator:
             bus=self._bus,
             persistence=self._persistence,
             session_id=event.session_id or "",
-            workspace=event.target.workspace.materialize(),
+            workspace=event.target.workspace,
         )
         active.owner = owner
         active.session_id = owner.session.session_id or ""
@@ -733,10 +734,12 @@ class WorkflowCoordinator:
             session_id=session_id,
             session_dir=session_dir,
             approval_anchor=event.input_text,
+            approval_anchor_item_id=event.request_id or new_analytics_id(),
             usage_publisher=owner.usage,
             workspace=workspace,
             settings=settings,
             approval_mode=lambda: self._session.approval_mode,
+            allow_git_writes=self._allow_git_writes,
             approval_judge_for=owner.judge_for,
             hook_manager=session.hook_manager,
             mutation_tracker=session.mutation_tracker,
@@ -747,6 +750,7 @@ class WorkflowCoordinator:
             mcp_cache=self._mcp_cache,
             agent_registry=self._agent_registry,
             model_registry=self._model_registry,
+            parent_validity=self._session.execution_validity,
         )
         if owner.trajectory is None:
             raise RuntimeError("Preparing a workflow runner requires a session trajectory.")

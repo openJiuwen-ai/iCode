@@ -195,6 +195,33 @@ class ApprovalTrace:
         except Exception:
             logger.debug("Trajectory approval.resolved emit failed", exc_info=True)
 
+    def resolved_soon(
+        self,
+        *,
+        approved: bool,
+        decider: str,
+        reason_code: str,
+        arguments_modified: bool,
+        judge_audit: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Close a decided approval synchronously at its commit boundary (queued in order, ack not awaited)."""
+        if self._resolved:
+            return
+        self._resolved = True
+        if not self._requested_committed:
+            return
+        draft = self._resolved_draft(
+            decision=ApprovalDecision.APPROVED if approved else ApprovalDecision.REJECTED,
+            decider=decider,
+            reason_code=reason_code,
+            arguments_modified=arguments_modified,
+            judge_audit=judge_audit,
+        )
+        try:
+            self._context.sink.emit_soon(draft)
+        except Exception:
+            logger.debug("Trajectory approval.resolved emit failed", exc_info=True)
+
     def interrupted_soon(
         self, *, reason_code: str = "interrupted", judge_audit: Mapping[str, Any] | None = None
     ) -> None:
@@ -241,6 +268,7 @@ def _bounded_formal_audit(audit: Mapping[str, Any]) -> dict[str, Any]:
     result["stages"] = list(audit.get("stages", []))[:4]
     result["predicate_results"] = [
         {key: item[key][:128] if isinstance(item[key], str) else item[key] for key in ("id", "value") if key in item}
+        | ({"consent_bar_met": item["consent_bar_met"]} if type(item.get("consent_bar_met")) is bool else {})
         for item in (audit.get("predicate_results") or [])[:32]
     ]
     result["usage"] = {key: value for key, value in audit.get("usage", {}).items() if type(value) is int}

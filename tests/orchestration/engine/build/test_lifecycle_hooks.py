@@ -16,6 +16,7 @@ from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandl
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import AGENT_LOAD_STATUS_DONE, AgentLoadProgress, Warning
 from chrys.foundation.i18n import DisplayBlock, DisplayPath, Localizer
+from chrys.foundation.models.approval_evidence import AskUserEvidenceRegistry
 from chrys.foundation.models.workspace import Workspace
 from chrys.orchestration import session_hooks
 from chrys.orchestration.engine.assembly import assemble_agent_engine
@@ -59,6 +60,18 @@ class _FakeExecutor:
         self.history_state: dict = {}
         self.service_session_id = ""
         self.service_session_storage_enabled = False
+        self.service_prefix = None
+        self.scope_fingerprint: str | None = None
+        self.ask_user_evidence = AskUserEvidenceRegistry()
+
+    def set_approval_mode(self, mode) -> None:
+        self.approval_mode = mode
+
+    def set_service_prefix(self, state: object) -> None:
+        self.service_prefix = state
+
+    def clear_response_continuation(self) -> None:
+        pass
 
     @property
     def backend(self):

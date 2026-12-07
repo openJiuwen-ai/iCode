@@ -33,6 +33,7 @@ from chrys.foundation.events.types import (
     WorkflowOutputSummary,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion, validate_ask_user_answers
+from chrys.foundation.models.execution_validity import ExecutionValidityLatch
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.invoker.contracts import AbortCause
@@ -214,6 +215,7 @@ class WorkflowRunner:
         self._result: WorkflowRunResult | None = None
         self._deadline_task: asyncio.Task[None] | None = None
         self._worker_watch: asyncio.Task[None] | None = None
+        self._run_validity_latch = ExecutionValidityLatch(resources.parent_validity)
 
     @property
     def run_id(self) -> str:
@@ -331,6 +333,10 @@ class WorkflowRunner:
         if self._cause is None:
             self._reason = reason
             self._cause = _CANCEL_CAUSES.get(reason, AbortCause.USER_CANCEL)
+            # Invalidate the run latch synchronously before queueing the scheduler
+            # input so live nodes and their sub-agents cannot commit while waiting
+            # for the scheduler lock.
+            self._run_validity_latch.invalidate(self._cause.value)
             self._cancel_task = self._spawn(self._feed(self._scheduler.cancel))
         return self._cancel_task
 
@@ -486,6 +492,7 @@ class WorkflowRunner:
         self._terminal = decision
         if self._cause is None:
             self._cause = AbortCause.RUN_TERMINAL
+        self._run_validity_latch.invalidate(self._cause.value)
         current = asyncio.current_task()
         for task in self._tasks:
             if task is not current:
@@ -812,6 +819,7 @@ class WorkflowRunner:
                     invocation_id=invocation_id,
                     profile_name=binding.agent.display_name or binding.agent.name,
                 ),
+                run_validity=self._run_validity_latch.validity,
             )
             self._shells[ref.activation_id] = shell
         return shell
@@ -904,6 +912,7 @@ class WorkflowRunner:
 
     async def _abandon(self, reason: str) -> WorkflowRunResult | None:
         """The run cannot continue on its own terms: converge as a cancel for *reason* and still tear down."""
+        self._run_validity_latch.invalidate(_CANCEL_CAUSES.get(reason, AbortCause.OWNER_CLOSE).value)
         if self._terminal is None:
             if self._cause is None:
                 self._reason = reason

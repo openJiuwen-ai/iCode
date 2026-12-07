@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,7 +17,6 @@ from chrys.app.tui.screens.main.dialog_controllers import (
     _APPROVAL_FLAGGED,
     AgentLoadDialogController,
     AnswerQuestionDialogResult,
-    ApprovalBypassDecision,
     ApprovalQueueController,
     ImageCompressionDialogController,
     InlineQuestionDialogResult,
@@ -110,16 +110,17 @@ class _ApprovalPort:
         self.updated_args: list[tuple[str, dict[str, Any]]] = []
         self.auto_fulfill_blocked: list[str] = []
         self.cancelled_dialogs: list[str] = []
-        self.bypass: ApprovalBypassDecision | None = None
+        self.no_preview = ""
+        self.unpreviewed: list[str] = []
         self.defer_while_judging = False
         self.review_counts: list[int] = []
         self.body: object | None = None
 
     async def build_approval_body(self, _event: ApprovalRequest) -> object | None:
-        return object() if self.bypass is not None else self.body
+        return object() if self.no_preview else self.body
 
-    def approval_body_bypass(self, _body: object | None) -> ApprovalBypassDecision | None:
-        return self.bypass
+    def approval_body_no_preview(self, _body: object | None) -> str:
+        return self.no_preview
 
     def show_approval_dialog(
         self,
@@ -186,6 +187,9 @@ class _ApprovalPort:
     async def publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None:
         self.auto_fulfill_blocked.append(event.request_id)
 
+    async def publish_no_preview(self, event: ApprovalRequest) -> None:
+        self.unpreviewed.append(event.request_id)
+
     def approval_defer_while_judging(self) -> bool:
         return self.defer_while_judging
 
@@ -226,16 +230,25 @@ def test_approval_controller_forwards_the_dialog_remember_choice_only_with_appro
     assert port.remember_choices == ["EXACT_SESSION" if approved else ""]
 
 
-def test_approval_controller_bypass_does_not_open_dialog() -> None:
+def test_approval_controller_answers_no_preview_only_where_the_request_allows_it() -> None:
     port = _ApprovalPort()
-    port.bypass = ApprovalBypassDecision(approved=True, reason="identical", debug_reason="no change")
+    port.no_preview = "no_change"
     controller = ApprovalQueueController(port)
+    request = replace(_approval_request("req-1", judging=False), may_fail_unasked=True)
 
-    asyncio.run(controller.on_request(_approval_request("req-1", judging=False)))
+    asyncio.run(controller.on_request(request))
 
     assert port.dialogs == []
-    assert port.responses == [("req-1", True, "identical", None)]
-    assert port.debug_calls == [("ApprovalRequest", "zsh (skipped dialog: no change)")]
+    assert port.unpreviewed == ["req-1"]
+    assert port.debug_calls == [("ApprovalRequest", "zsh (skipped dialog: no_change)")]
+
+    asyncio.run(controller.on_request(_approval_request("req-2", judging=False)))
+
+    (dialog,) = port.dialogs
+    assert dialog.request_id == "req-2"
+    assert dialog.body is None
+    assert port.unpreviewed == ["req-1"]
+    assert port.responses == []
 
 
 def test_approval_controller_cancellation_dequeues_waiting_request_without_response() -> None:

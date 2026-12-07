@@ -26,6 +26,7 @@ from chrys.app.tui.widgets.dialog_buttons import DialogButtonRow, DialogButtonSp
 from chrys.app.tui.widgets.editor import EditorIntent, MessageEditor
 from chrys.app.tui.widgets.select import Select
 from chrys.app.tui.widgets.workflow import text
+from chrys.app.tui.workspace_text import MORE_REFERENCE_FOLDERS, display_folder, tooltip_folders
 from chrys.foundation.models.workflow_session import WorkflowModelSelection
 from chrys.service.profiles.models.schema import is_model_profile_selectable
 
@@ -47,6 +48,7 @@ class WorkflowInputContext:
     has_kernel_agents: bool
     can_change_directory: bool
     directory_notice: MessageRef | None = None
+    reference_directories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -172,8 +174,16 @@ class WorkflowInputDialog(BaseDialog[WorkflowInputResult]):
         description.display = bool(self._input_context.description)
         self.query_one("#workflow-input-model-row").display = self._input_context.has_kernel_agents
         directory = self.query_one("#workflow-input-directory", Static)
-        directory.update(Text(self._input_context.working_directory))
-        directory.tooltip = Text(self._input_context.working_directory)
+        directory.update(Text(display_folder(self._input_context.working_directory)))
+        folders = (self._input_context.working_directory, *self._input_context.reference_directories)
+        primary, *references = tooltip_folders(folders)
+        tooltip = Text(display_folder(primary))
+        if references:
+            tooltip.append("\n" + text.render(text.REFERENCE_FOLDERS.bind(), self._locale))
+            tooltip.append("\n" + "\n".join(map(display_folder, references)))
+        if hidden := len(folders) - 1 - len(references):
+            tooltip.append("\n" + text.render(MORE_REFERENCE_FOLDERS.bind(count=hidden), self._locale))
+        directory.tooltip = tooltip
         self.query_one("#workflow-input-change-directory").display = self._input_context.can_change_directory
         notice = self.query_one("#workflow-input-directory-notice", Static)
         notice.display = self._input_context.directory_notice is not None

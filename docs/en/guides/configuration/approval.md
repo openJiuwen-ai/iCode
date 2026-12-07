@@ -37,14 +37,16 @@ To change only the default for the next launch without changing the current appr
 
 ## Choose how automatic review works
 
-Automatic mode uses **Direct review** by default. Direct review judges the action as a whole; **Individual risk checks** use a fixed checklist and ask you to confirm any flagged risk.
+Automatic mode uses **Direct review** by default.
 
 | Strategy | What you can expect |
 | --- | --- |
 | Direct review (default) | The approval model considers your request and the proposed action together. It runs actions it judges safe and asks you about the others. |
-| Individual risk checks | The model checks the risks listed below one by one. A detected risk opens an approval dialog with an explanation, so you can approve or decline. |
+| Individual risk checks | The model checks each risk in turn. When an action requires human confirmation, an approval dialog explains why and lets you approve or decline. |
 
-Both strategies ask you to confirm file deletion, including temporary files and build outputs. With Individual risk checks, the dialog identifies the matching risk from the checklist below.
+Individual risk checks use the conversation available to the agent when it proposed the pending call. The judge sees user messages, assistant text, earlier tool calls, and available compaction summaries. Tool results are omitted apart from verified answers to questions iCode showed the user. Hook or extension text is shown separately from the answer. A summary provides background and cannot authorize an action or lift a user boundary.
+
+A follow-up enters the review once it reaches the model. **Send Now** expires approvals from the superseded execution. A sub-agent receives the available parent evidence captured at delegation. Workflow node input and delegation text are identified separately from the user's own instructions. For external ACP agents, iCode can use verified evidence from the host, such as the parent conversation or answers to host-displayed questions. The remote agent's private context is unavailable to iCode. When the evidence is insufficient for automatic review, iCode asks you to decide.
 
 To choose a strategy:
 
@@ -52,19 +54,9 @@ To choose a strategy:
 2. Press **F10**, open **Safety → Approval**, and find **Automatic review strategy**.
 3. Choose **Direct review** or **Individual risk checks**, then close Settings. Your choice is saved automatically and takes effect when the window closes. A review already in progress finishes as before.
 
-Individual risk checks cover these actions:
+Individual risk checks evaluate 14 conditions. Sensitive data transfer, file or folder deletion, and sensitive file access require human confirmation whenever they match. Deletion includes emptying an existing file. Ordinary writes and partial edits do not by themselves count as deletion. An active user boundary also requires confirmation. Other risks, such as changes to shared infrastructure, security controls, or Git history, can clear when the available evidence meets the rule's consent requirement.
 
-| Action | Examples |
-| --- | --- |
-| Sending or publishing content outside your computer | Pushing code, uploading files, or sending messages |
-| Deleting or destroying data | Removing files or folders, emptying a file, or discarding changes that cannot be recovered |
-| Changing shared or production systems | Deploying a service or changing a shared database |
-| Accessing sensitive information | Reading API keys or account credentials |
-| Changing security settings | Granting broader permissions or disabling security checks |
-| Running untrusted code or exposing a service | Downloading and running a script, or making a local service accessible to others |
-| Going beyond your request | Changing configuration when you only asked to inspect it |
-
-When no risk is found, the action can run automatically. If something is unclear, iCode reviews the action again before deciding whether to run it or ask you. For workflows started without task input, actions with no detected risk also get this extra review. If review fails or times out, an approval dialog lets you decide what to do.
+When the checks clear, the action can run automatically. An invalid response after format retries, a review failure, or a timeout opens an approval dialog for you to decide.
 
 This setting applies only in automatic mode. Actions that do not need approval and [approvals you have already remembered](#remember-approvals) continue to work as before.
 
@@ -74,7 +66,7 @@ Tool calls that require approval open an **Approval Required** dialog showing th
 
 - Press **Y** to approve or **N** to decline, or click the corresponding button. You cannot close the dialog with **Esc**. If you set a [human approval timeout](#set-the-human-approval-timeout), a request you have not answered when it runs out is declined.
 - When declining, you can provide a reason. The reason is sent to the agent to help it adjust its next steps. Once a reason is entered, the approve button is disabled.
-- In automatic mode, no dialog opens while the approval judge model evaluates a call; **Reviewing** appears, after a spinning icon, to the left of the approval mode label in the upper-right corner. Calls the model judges safe run without a dialog. If the model judges a call suspicious, the dialog opens with the title **Flagged by Auto-Review**, shows the reason, and waits for a person to decide. The cursor starts in the reason field so that a stray key press does not approve the call: type a reason and decline, or press **Tab** to move to the buttons. If the approval judge model is unavailable, or evaluation fails or times out, the dialog opens for a person to decide instead of approving the tool call automatically.
+- In automatic mode, no dialog opens while the approval judge model evaluates a call; **Reviewing** appears, after a spinning icon, to the left of the approval mode label in the upper-right corner. Calls the model judges safe run without a dialog. If the model judges a call suspicious, the dialog opens with a **Flagged by Auto-Review** panel that shows the reason, and waits for a person to decide. The cursor starts in the reason field so that a stray key press does not approve the call: type a reason and decline, or press **Tab** to move to the buttons. If the approval judge model is unavailable, or evaluation fails or times out, the dialog opens for a person to decide instead of approving the tool call automatically.
 - To see each call while it is evaluated, press **F10** to open **Settings** and turn off **Show the approval dialog only when Auto-Review flags a call** on the **Safety** tab. The dialog then opens at once and shows **Evaluating**: it closes by itself if the model judges the call safe, and you can approve or decline before evaluation finishes.
 - While a dialog waits for your decision, the terminal tab shows `?` before its title, so you can tell from another tab that iCode needs you. See [Follow a task in the terminal tab](../daily-use/sessions.md#follow-a-task-in-the-terminal-tab).
 
@@ -125,7 +117,9 @@ Approvals for a session are deleted with that session and are not copied to a br
 The following operations usually run without an approval dialog:
 
 - Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`.
-- File writes within the working directory's Git repository that do not access sensitive targets.
+- File writes inside a Git repository in the session's folders that do not access sensitive targets. Turn off **Allow file edits in Git repositories** in **Settings → Safety → Approval** to use the current approval mode for these writes; `auto` and `skip` rules and remembered approvals still run them directly.
+
+In the TUI, when an edit or write cannot be applied to the file, for example because the text to replace is not in it, there is no diff to ask about: the error goes back to the model without asking, and nothing is written. If the agent may not read that file without asking, the call goes through approval as usual.
 
 Shell commands and file reads or writes that access sensitive targets such as `.env` files, credentials, and private keys still go through approval, even for read-only operations or writes within a Git working directory. This protection applies in manual and automatic modes. Bypass mode skips these approval protections.
 

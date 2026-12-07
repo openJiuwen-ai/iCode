@@ -2,7 +2,7 @@
 
 """SessionsScreen — modal for browsing and restoring persisted sessions.
 
-Opens as a centered modal overlay (Ctrl+S).  Sessions list newest first, in
+Opens as a centered modal overlay (F1).  Sessions list newest first, in
 pages of at most 100, filtered by where each was last used (TUI, CLI, ACP;
 TUI only by default).  The store snapshots the listing once, so paging never
 reshuffles, and each page loads fresh.  The bottom search box searches every
@@ -20,14 +20,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+import re
+from functools import partial
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
-from textual import on, work
+from textual import events, on, work
+from textual.binding import Binding
 from textual.containers import HorizontalGroup, VerticalGroup
-from textual.message import Message
 from textual.widgets import Button, DataTable, Input
 
 from chrys.app.tui.binding_display import CLOSE_BINDING, DELETE_BINDING, localized_binding
@@ -35,22 +37,29 @@ from chrys.app.tui.i18n import LocaleController, render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.screens.sessions.presenter import (
     COLUMNS,
+    DEFAULT_SORT_COLUMN,
+    DEFAULT_SORT_REVERSE,
     SURFACE_LABELS,
     WORKFLOW_COLUMNS,
+    ChatSessionPick,
+    SessionColumn,
+    SessionPick,
     SessionRow,
     WorkflowSessionPick,
+    WorkspaceNames,
     build_session_rows,
     build_workflow_rows,
     column_by_key,
+    directory_display,
     fork_anchors,
     format_tokens,
     last_interaction_display,
     profile_display,
     rank_search_matches,
     surface_label,
-    title_display,
     workflow_status_labels,
 )
+from chrys.app.tui.util.formatting import elide_end, take_cells, title_display
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
 from chrys.app.tui.widgets import (
     Checkbox,
@@ -66,18 +75,21 @@ from chrys.foundation.i18n import DisplayPath, MessageRef, msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.platform.files import surrogate_safe_text
-from chrys.foundation.util.session_ids import session_short_id
-from chrys.service.state.session_listing import SESSION_PAGE_SIZE, SessionListing, page_slice
+from chrys.foundation.util.abandonable import run_abandonable
+from chrys.foundation.util.session_ids import session_id_key, session_short_id
+from chrys.service.state.session_listing import DEFAULT_SURFACES, SESSION_PAGE_SIZE, SessionListing, page_slice
+from chrys.service.workspaces.registry import UNSPECIFIED
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Awaitable, Callable, Collection
 
-    from textual import events
     from textual.app import ComposeResult
+    from textual.message import Message
     from textual.timer import Timer
 
     from chrys.service.state.session_listing import SessionPage
     from chrys.service.state.store import SessionMeta, StateStore
+    from chrys.service.workspaces.registry import WorkspaceRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -87,11 +99,16 @@ _SEARCH_DEBOUNCE_SECONDS = 0.15
 _TREE_LEVEL_WIDTH = 2
 """Cells one fork level adds to the Session ID column ('└ ' / '│ ')."""
 
+_WORKSPACE_MAX_WIDTH = 16
+"""Cell-width cap for the Workspace column; longer names elide at the end."""
+_DIRECTORY_MIN_WIDTH = 14
+"""The narrowest Directory gets when it lends cells to Workspace."""
+_TITLE_MIN_WIDTH = 20
+"""The narrowest Title gets when it lends cells to Workspace."""
+
 _EVERY_SURFACE = frozenset(SessionSurface)
 """A search result listing is filtered already: page it whatever surfaces its sessions have."""
 
-DEFAULT_SURFACES = frozenset({SessionSurface.TUI})
-"""Surfaces listed until the user picks others; sessions from before surfaces were recorded count as TUI."""
 WORKFLOW_SURFACES = frozenset({SessionSurface.TUI, SessionSurface.CLI})
 """Where workflow runs start: the TUI and ``icode workflow run``; ACP clients start none."""
 
@@ -116,6 +133,10 @@ _SEARCH_PLACEHOLDER = msg(
     "tui.sessions.search_placeholder",
     fallback="Search all sessions… (IDs, titles, directories & your prompts)",
 )
+_WORKSPACE_SEARCH_PLACEHOLDER = msg(
+    "tui.sessions.search_placeholder.workspace",
+    fallback="Search all sessions… (workspaces, IDs, titles, directories & your prompts)",
+)
 _RESUME = msg("tui.sessions.button.resume", fallback="Resume")
 _DELETE = msg("tui.sessions.button.delete", fallback="Delete")
 _CLOSE = msg("tui.sessions.button.close", fallback="Close")
@@ -123,6 +144,7 @@ _LOADING_SESSIONS = msg("tui.sessions.loading", fallback="Loading sessions")
 _SESSION_COUNT = msg("tui.sessions.count", fallback="{count_text} sessions")
 _WORKFLOW_SESSION_COUNT = msg("tui.sessions.workflow_count", fallback="{count_text} workflow sessions")
 _TOOLTIP_TITLE = msg("tui.sessions.tooltip.title", fallback="Title: {title}")
+_TOOLTIP_WORKSPACE = msg("tui.sessions.tooltip.workspace", fallback="Workspace: {workspace}")
 _TOOLTIP_AGENT = msg("tui.sessions.tooltip.agent", fallback="Agent: {agent}")
 _TOOLTIP_PROMPT_MATCH = msg("tui.sessions.tooltip.prompt_match", fallback="Prompt match: {prompt}")
 _TOOLTIP_DIRECTORY = msg("tui.sessions.tooltip.directory", fallback="Directory: {path}")
@@ -141,6 +163,26 @@ _DELETE_SESSION_MESSAGE = msg(
 )
 
 
+def _elide_middle_whole(text: str, max_width: int) -> str:
+    """Narrow a Directory cell to *max_width* cells, eliding the middle at whole graphemes.
+
+    Not ``elide_middle``: the search reads that function's 24-cell directory text, and
+    cutting it at graphemes would change which sessions a query finds.
+    """
+    if cell_len(text) <= max_width:
+        return text
+    if max_width <= 0:
+        return ""
+    budget = max_width - 1  # the ellipsis cell
+    tail = budget // 2
+    return f"{take_cells(text, budget - tail)}…{take_cells(text, tail, tail=True)}"
+
+
+def _shown_cell(value: str) -> str:
+    """A cell's text as the table shows it."""
+    return sanitize_legacy_scalar(surrogate_safe_text(value))
+
+
 class _SessionTable(DataTable):
     """DataTable subclass that shows per-row tooltips on hover.
 
@@ -156,10 +198,44 @@ class _SessionTable(DataTable):
         super().__init__(**kwargs)
         self._row_tooltips: dict[int, Text] = {}
         self._last_hover_row: int = -1
+        self._rebuilds = 0
+        self._press: tuple[int, str | None] = (0, None)
+        """The last press: how often the rows had been rebuilt by then, and the session it was on."""
+
+    def clear(self, columns: bool = False) -> Self:
+        self._rebuilds += 1
+        return super().clear(columns)
+
+    def _session_at(self, row: int) -> str | None:
+        return self.ordered_rows[row].key.value if 0 <= row < self.row_count else None
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        self._press = (self._rebuilds, self._session_at(event.style.meta.get("row", -1)))
+
+    async def _on_click(self, event: events.Click) -> None:
+        """Ignore a click on a row rebuilt since the press, unless the press was on the same session."""
+        # No super() call: Textual dispatches DataTable._on_click after this, unless prevented.
+        rebuilds, pressed = self._press
+        row = event.style.meta.get("row", -1)  # -1 is the header.
+        if row >= 0 and rebuilds != self._rebuilds and self._session_at(row) != pressed:
+            event.prevent_default()
+            event.stop()
 
     def set_row_tooltips(self, tooltips: dict[int, Text]) -> None:
-        """Set tooltip text for each row index."""
+        """Set tooltip text for each row index.
+
+        Rows may now hold other sessions, so drop the hovered row and its shown
+        tooltip; the next mouse move shows the new row's.
+        """
         self._row_tooltips = tooltips
+        self._last_hover_row = -1
+        self.tooltip = None
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        # Another row is now under a still mouse; the next move shows its tooltip.
+        self._last_hover_row = -1
+        self.tooltip = None
 
     def _on_mouse_move(self, event: events.MouseMove) -> None:
         # Textual dispatches DataTable._on_mouse_move after this method; do
@@ -169,15 +245,17 @@ class _SessionTable(DataTable):
             row_idx = meta["row"]
             if row_idx != self._last_hover_row:
                 self._last_hover_row = row_idx
-                tip = self._row_tooltips.get(row_idx)
                 # Defer so it runs after screen._handle_mouse_move hides tooltip
-                self.call_later(self._apply_row_tooltip, tip)
+                self.call_later(self._apply_row_tooltip, row_idx)
         else:
             self._last_hover_row = -1
             self.tooltip = None
 
-    def _apply_row_tooltip(self, tip: Text | None) -> None:
-        """Apply the tooltip and force immediate display."""
+    def _apply_row_tooltip(self, row_idx: int) -> None:
+        """Apply the row's current tooltip and force immediate display."""
+        if row_idx != self._last_hover_row:
+            return  # a refresh or scroll since the move dropped this row
+        tip = self._row_tooltips.get(row_idx)
         self.tooltip = tip
         if tip is not None:
             import contextlib
@@ -186,23 +264,49 @@ class _SessionTable(DataTable):
                 self.screen._handle_tooltip_timer(self)
 
 
-class _SearchInput(EnhancedInput):
-    """Filter box: Escape clears the query, then hands focus back."""
+class _SessionButton(Button):
+    """A button for the selected session: does nothing once another one is selected than when it was pressed."""
 
-    class Escaped(Message):
-        """Posted when Escape is pressed on an already-empty search box."""
+    session: str | None = None
+    """The session the last press the button took was for."""
+    _down_on: str | None = None
+
+    def _selected(self) -> str | None:
+        screen = self.screen
+        return screen._get_selected_session_id() if isinstance(screen, SessionsScreen) else None
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        self._down_on = self._selected()
+
+    async def _on_click(self, event: events.Click) -> None:
+        # No super() call: Textual dispatches Button._on_click after this, unless prevented.
+        if self._selected() != self._down_on:
+            event.prevent_default()
+            event.stop()
+
+    def press(self) -> Self:
+        self.session = self._selected()
+        return super().press()
+
+
+class _SearchInput(EnhancedInput):
+    """Search box: Escape clears the query before it closes the browser; the arrows and paging go to the rows, as Enter."""
+
+    BINDINGS: ClassVar[list] = [Binding("up,down,pageup,pagedown", "submit", show=False)]
 
     async def _on_key(self, event: events.Key) -> None:
         # No super() call: Textual dispatches the EnhancedInput/Input base
         # handlers through the MRO on its own.
-        if event.key != "escape":
-            return
-        event.stop()
-        event.prevent_default()
-        if self.value:
+        if event.key == "escape" and self.value:
+            event.stop()
+            event.prevent_default()
             self.value = ""
-        else:
-            self.post_message(self.Escaped())
+
+
+def _notify_deleted(notify: Callable[[], None], deletion: asyncio.Future[None]) -> None:
+    """Report a deletion that reached the store, whether or not F1 is still open."""
+    if not deletion.cancelled() and deletion.exception() is None:
+        notify()
 
 
 def _next_cursor_row_after_delete(deleted_row: int, remaining_count: int) -> int | None:
@@ -225,16 +329,23 @@ def _next_session_id_after_delete(session_ids: list[str], deleted_row: int) -> s
     return None
 
 
-class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
+class SessionsScreen(BaseDialog[SessionPick | None]):
     """Modal for browsing persisted sessions.
 
-    Returns a chat session id or a specific workflow run to open; None closes the modal.
+    Chat selections carry the registry snapshot behind their row when available. Workflow selections identify the run.
     """
 
     BINDINGS: ClassVar[list] = [
         localized_binding("escape", "dismiss", CLOSE_BINDING),
         localized_binding("delete", "delete_session", DELETE_BINDING),
     ]
+
+    AUTO_FOCUS = "#search"
+
+    # Below this width, full-size buttons leave the search box almost no room.
+    HORIZONTAL_BREAKPOINTS: list[tuple[int, str]] | None = [(0, "-narrow"), (80, "-regular")]  # noqa: RUF012 - Textual declares the base as an instance attribute.
+    # Below this height, a row of the table and all the controls only fit with the controls a row each.
+    VERTICAL_BREAKPOINTS: list[tuple[int, str]] | None = [(0, "-short"), (10, "-tall")]  # noqa: RUF012 - Textual declares the base as an instance attribute.
 
     CSS_PATH = "screen.tcss"
 
@@ -250,11 +361,20 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         workflow_mode: bool = False,
         surfaces: Collection[SessionSurface] | None = None,
         on_surfaces_changed: Callable[[frozenset[SessionSurface]], None] | None = None,
+        workspaces: WorkspaceRegistry | None = None,
+        current_workspace_name: str | None = None,
+        on_session_deleted: Callable[[], None] | None = None,
     ) -> None:
         self._state_store = state_store
         self._current_session_id = current_session_id
         self._locale_controller = locale_controller
         self._workflow_mode = workflow_mode
+        self._workspaces = workspaces
+        self._current_workspace_name = current_workspace_name
+        """The running session's effective workspace; ``None`` is Unspecified."""
+        self._workspace_names = WorkspaceNames()
+        """What the Workspace column shows, from the one registry read this browser makes."""
+        self._on_session_deleted = on_session_deleted
         self._kind: Literal["chat", "workflow"] = "workflow" if workflow_mode else "chat"
         self._columns = WORKFLOW_COLUMNS if workflow_mode else COLUMNS
         self._offered_surfaces = tuple(
@@ -287,8 +407,10 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         self._rendered_sessions: list[SessionMeta] = []
         self._session_ids: list[str] = []
         self._rows: list[SessionRow] = []
-        self._sort_column: str = column_by_key("").key
-        self._sort_reverse: bool = column_by_key("").default_reverse
+        self._column_widths: dict[str, int | None] = {}
+        """Every column's width as last laid out, so a resize updates only changed columns."""
+        self._sort_column = DEFAULT_SORT_COLUMN
+        self._sort_reverse = DEFAULT_SORT_REVERSE
         self._loading = True
         self._loading_request: tuple[int, str] | None = None
         """The page and search the load in flight asked for (the page may be clamped); None once a load finishes."""
@@ -298,7 +420,8 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         # session (or the initial scan finished without finding it).
         self._cursor_initialized = False
         self._search_timer: Timer | None = None
-        super().__init__()
+        # The breakpoints' classes for an ordinary size: adding them once shown would restyle the screen for nothing.
+        super().__init__(classes="-regular -tall")
 
     def compose(self) -> ComposeResult:
         localizer = widget_localizer(self)
@@ -321,8 +444,7 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
                             id=f"surface-{surface.value}",
                         )
                 yield PageNavigator(self._locale_controller, id="session-pages")
-            with HorizontalGroup(id="footer") as footer:
-                footer.display = False
+            with HorizontalGroup(id="footer"):
                 # The themed border lives on the wrapper so the input's
                 # background stays inside it (a border directly on the Input
                 # would share its background; compact=True would strip the
@@ -335,10 +457,18 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
                     )
                 yield DialogButtonRow(
                     DialogButtonSpec(
-                        Text(render_str(localizer, _RESUME.bind())), id="resume", variant="primary", disabled=True
+                        Text(render_str(localizer, _RESUME.bind())),
+                        id="resume",
+                        variant="primary",
+                        disabled=True,
+                        button_type=_SessionButton,
                     ),
                     DialogButtonSpec(
-                        Text(render_str(localizer, _DELETE.bind())), id="delete", variant="error", disabled=True
+                        Text(render_str(localizer, _DELETE.bind())),
+                        id="delete",
+                        variant="error",
+                        disabled=True,
+                        button_type=_SessionButton,
                     ),
                     DialogButtonSpec(Text(render_str(localizer, _CLOSE.bind())), id="cancel", variant="warning"),
                     id="buttons",
@@ -347,11 +477,51 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
     def on_mount(self) -> None:
         if not self._composed_live:
             return
+        # Not watch(): the app would keep this screen, and its listing, until its focus next changes.
+        self.app.message_signal.subscribe(self, self._on_app_message, immediate=True)
+        # As the text changes, not once Input.Changed gets here: results showing in between must find it changed.
+        self.watch(self.query_one("#search", _SearchInput), "value", self._on_search_changed, init=False)
         self._request_page(1)
 
     def on_unmount(self) -> None:
+        self.app.message_signal.unsubscribe(self)
         if self._hydration is not None:
             self._hydration.cancel()
+
+    async def _read_workspace_names(self) -> WorkspaceNames:
+        """Resolve every session's workspace once; the running session uses the one it is in now."""
+        if self._workflow_mode:
+            return WorkspaceNames()
+        unspecified = self._render_message(UNSPECIFIED.bind())
+        registry = self._workspaces
+        current_id = self._current_session_id
+        current_name = self._current_workspace_name if self._current_workspace_name is not None else unspecified
+
+        def read_names() -> tuple[WorkspaceNames, MessageRef | None]:
+            if registry is None:
+                return WorkspaceNames(), None
+            snapshot = registry.snapshot()
+            if snapshot.error is not None:
+                return WorkspaceNames(), snapshot.error.display_message
+            if not snapshot.workspaces:
+                return WorkspaceNames(snapshot=snapshot), None
+            names: dict[str, str] = {}
+            folders: dict[str, str] = {}
+            for session_id in snapshot.sessions:
+                if (workspace := snapshot.session_workspace(session_id)) is not None:
+                    names[session_id_key(session_id)] = workspace.name
+                    # Restore opens a workspace session in the registered primary folder, the running one too.
+                    folders[session_id_key(session_id)] = workspace.primary_cwd
+            if current_id:
+                names[session_id_key(current_id)] = current_name
+            return WorkspaceNames(
+                names, unspecified, has_workspaces=True, primary_dirs=folders, snapshot=snapshot
+            ), None
+
+        names, error = await run_abandonable("icode-sessions-workspaces", read_names)
+        if error is not None and self._composed_live:
+            self.notify(self._render_message(error), severity="warning", markup=False)
+        return names
 
     # ------------------------------------------------------------------
     # Loading & rendering
@@ -397,13 +567,26 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         self._loading = True
         self._update_chrome()
         if self._listing is None:
-            self._listing = await self._state_store.open_session_listing(kind=self._kind)
+            # The first load reads both; later loads reuse them until the browser is opened again.
+            self._workspace_names, self._listing = await asyncio.gather(
+                self._read_workspace_names(), self._state_store.open_session_listing(kind=self._kind)
+            )
+            if not self._composed_live:
+                return
+            if self._workspace_names.has_workspaces:
+                self.query_one("#search", _SearchInput).placeholder = self._render_message(
+                    _WORKSPACE_SEARCH_PLACEHOLDER.bind()
+                )
         listing = self._listing
         surfaces = self._surfaces
         candidates = listing.filtered(surfaces)
         if query:
             ranked = await asyncio.to_thread(
-                rank_search_matches, candidates, query, status_labels=workflow_status_labels(self._render_message)
+                rank_search_matches,
+                candidates,
+                query,
+                status_labels=workflow_status_labels(self._render_message),
+                workspace_names=self._workspace_names,
             )
             selected, page, page_count, match_count = page_slice(
                 SessionListing(listing.kind, ranked), _EVERY_SURFACE, page
@@ -426,7 +609,7 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         self._loading_request = None
         self._page, self._page_count, self._filtered_total = page, page_count, filtered_total
         self._shown_query, self._shown_surfaces, self._match_count = query, surfaces, match_count
-        self._page_loaded = True
+        opening, self._page_loaded = not self._page_loaded, True
         self._render_table(
             preferred_cursor_row=preferred_cursor_row,
             preferred_session_id=preferred_session_id,
@@ -435,10 +618,12 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         self._cursor_initialized = True
         if self._focus_results_of is not None:
             focus_results, self._focus_results_of = self._focus_results_of == query, None
-            search = self.query_one("#search", _SearchInput)
-            # Not once the user went on typing, or moved focus elsewhere.
-            if focus_results and self.focused is search and search.value.strip() == query:
+            # Typing drops the claim; this is for where focus is now.
+            if focus_results and self._search_has_keys():
                 self._focus_table()
+        if opening:
+            # What was typed while the sessions and the page were read.
+            self._apply_search()
 
     async def _load_page(
         self,
@@ -484,29 +669,17 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         if render_source is None:
             render_source = self._rendered_sessions
 
-        build_rows = build_workflow_rows if self._workflow_mode else build_session_rows
-        rows = build_rows(
-            render_source,
-            sort_column=self._sort_column,
-            sort_reverse=self._sort_reverse,
-            query=query,
-            render_message=self._render_message,
-        )
+        rows = self._build_rows(render_source)
+        labels, widths = self._column_layout(rows)
         self._rows = rows
         self._session_ids = [row.key for row in rows]
 
         table.clear(columns=True)
-        max_depth = max((row.depth for row in rows), default=0)
+        self._column_widths = widths
         for column in self._columns:
-            label = self._render_message(column.label.bind())
-            if column.key == self._sort_column:
-                label += " ↓" if self._sort_reverse else " ↑"
-            width = column.width
-            if width is not None:
-                if column.key == "id":
-                    width += _TREE_LEVEL_WIDTH * max_depth
-                width = max(width, cell_len(label))
-            table.add_column(Text(label), width=width, key=column.key)
+            if column.key not in widths:
+                continue
+            table.add_column(Text(labels[column.key]), width=widths[column.key], key=column.key)
 
         highlight = query.strip()
         match_style = self._match_style()
@@ -528,6 +701,128 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         self.query_one("#delete", Button).disabled = not has_rows
         self._update_chrome()
 
+    def _build_rows(self, sessions: list[SessionMeta]) -> list[SessionRow]:
+        if self._workflow_mode:
+            return build_workflow_rows(
+                sessions,
+                sort_column=self._sort_column,
+                sort_reverse=self._sort_reverse,
+                query=self._shown_query,
+                render_message=self._render_message,
+            )
+        return build_session_rows(
+            sessions,
+            sort_column=self._sort_column,
+            sort_reverse=self._sort_reverse,
+            query=self._shown_query,
+            render_message=self._render_message,
+            workspace_names=self._workspace_names,
+        )
+
+    def _column_layout(self, rows: list[SessionRow]) -> tuple[dict[str, str], dict[str, int | None]]:
+        """Header labels and cell widths; ``None`` sizes a column to its content.
+
+        Always show Workspace when the registry has entries. Borrow only the needed
+        cells from Directory, then Title, if that fits every column. Otherwise keep
+        the original widths and let the table scroll horizontally.
+        The room is the box's: the table fills it, and the box is laid out even
+        while the table hides behind the loading indicator. A cell stays free for
+        the vertical scrollbar, so its appearing or disappearing does not change
+        the widths.
+        """
+        table = self.query_one("#sessions", _SessionTable)
+        max_depth = max((row.depth for row in rows), default=0)
+        labels: dict[str, str] = {}
+        widths: dict[str, int | None] = {}
+        for column in self._columns:
+            if column.key == "workspace" and not self._workspace_names.has_workspaces:
+                continue
+            label = self._render_message(column.label.bind())
+            if column.key == self._sort_column:
+                label += " ↓" if self._sort_reverse else " ↑"
+            labels[column.key] = label
+            width = column.width
+            if width is not None:
+                if column.key == "id":
+                    width += _TREE_LEVEL_WIDTH * max_depth
+                width = max(width, cell_len(label))
+            widths[column.key] = width
+        if "workspace" not in widths:
+            return labels, widths
+
+        def content_width(key: str) -> int:
+            # Measure the text the cells show (control characters replaced).
+            return max([cell_len(labels[key]), *(cell_len(_shown_cell(row.cells[key])) for row in rows)])
+
+        header_width = cell_len(labels["workspace"])
+        workspace = max(header_width, min(content_width("workspace"), _WORKSPACE_MAX_WIDTH))
+        box = self.query_one("#container").content_region.width
+        if box:
+            others = sum(
+                (content_width(key) if width is None else width) + 2 * table.cell_padding
+                for key, width in widths.items()
+                if key != "workspace"
+            )
+            room = box - table.styles.scrollbar_size_vertical - others - 2 * table.cell_padding
+            donors = {
+                key: (content_width(key) if (width := widths[key]) is None else width, minimum)
+                for key, minimum in (("directory", _DIRECTORY_MIN_WIDTH), ("title", _TITLE_MIN_WIDTH))
+            }
+            shortage = max(0, workspace - room)
+            if shortage <= sum(max(0, width - minimum) for width, minimum in donors.values()):
+                for key, (width, minimum) in donors.items():
+                    borrowed = min(max(0, width - minimum), shortage)
+                    if borrowed:
+                        widths[key] = width - borrowed
+                        shortage -= borrowed
+        widths["workspace"] = workspace
+        return labels, widths
+
+    def on_resize(self) -> None:
+        # Measured once the box has its new size, like ConfirmDialog's resize.
+        self.call_after_refresh(self._fit_workspace_column)
+
+    def on_screen_resume(self) -> None:
+        # A resize while another screen was on top skipped the refit.
+        self.call_after_refresh(self._fit_workspace_column)
+
+    def _fit_workspace_column(self) -> None:
+        """Refit the donor columns; Workspace's desired width does not depend on the window."""
+        if not self._composed_live or self.app.screen is not self or "workspace" not in self._column_widths:
+            return
+        widths = self._column_layout(self._rows)[1]
+        if widths == self._column_widths:
+            return
+        changed = {key for key, width in widths.items() if width != self._column_widths[key]}
+        self._column_widths = widths
+        table = self.query_one("#sessions", _SessionTable)
+        highlight = self._shown_query.strip()
+        match_style = self._match_style()
+        for column in self._columns:
+            key = column.key
+            if key not in changed:
+                continue
+            width = widths[key]
+            table_column = table.ordered_columns[table.get_column_index(key)]
+            table_column.auto_width = width is None
+            table_column.width = width or 0
+            if key == "directory":
+                widest: tuple[str, Text] | None = None
+                for row in self._rows:
+                    value = self._cell_text(row, column, highlight, match_style)
+                    table.update_cell(row.key, key, value)
+                    if widest is None or cell_len(value.plain) > cell_len(widest[1].plain):
+                        widest = row.key, value
+                if widest is not None:
+                    # Measure once, after every cell has landed. The widest cell also
+                    # restores an auto-width column when its first row is shorter.
+                    table.update_cell(widest[0], key, widest[1], update_width=True)
+            elif self._rows:
+                # Re-submit one unchanged cell to invalidate render caches and dimensions
+                # through DataTable's public API; width-only columns keep their Text objects.
+                row_key = self._rows[0].key
+                table.update_cell(row_key, key, table.get_cell(row_key, key), update_width=True)
+
     def _match_style(self) -> Style:
         """Search-match highlight style, themed to the warning color."""
         warning = self.app.theme_variables.get("warning", "yellow")
@@ -535,36 +830,53 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
 
     def _row_texts(self, row: SessionRow, highlight: str, match_style: Style) -> list[Text]:
         """Cell renderables for one row, with tree guides and match marks."""
-        texts: list[Text] = []
-        for column in self._columns:
-            cell = sanitize_legacy_scalar(surrogate_safe_text(row.cells[column.key]))
-            value = Text(cell, justify="right" if column.numeric else "left")
-            if highlight:
-                if column.searched:
-                    value.highlight_words([highlight], match_style, case_sensitive=False)
-                if not row.matched:
-                    # Ancestor kept only to anchor a matching fork subtree.
-                    value.stylize("dim")
-                elif row.prompt_only:
-                    # Match lives in prompt text — nothing in the row
-                    # highlights, so italics flag it (tooltip has the
-                    # matched context).
-                    value.stylize("italic")
-            if column.key == "id" and row.tree_prefix:
-                value = Text(row.tree_prefix, style="dim").append_text(value)
-            texts.append(value)
-        return texts
+        return [
+            self._cell_text(row, column, highlight, match_style)
+            for column in self._columns
+            if column.key in self._column_widths
+        ]
+
+    def _cell_text(self, row: SessionRow, column: SessionColumn, highlight: str, match_style: Style) -> Text:
+        """Render one cell, including width-dependent clipping and search styling."""
+        cell = _shown_cell(row.cells[column.key])
+        if column.key == "workspace" and (width := self._column_widths.get("workspace")) is not None:
+            cell = elide_end(cell, width)
+        if column.key == "directory" and (width := self._column_widths.get("directory")) is not None:
+            # From the whole folder name: the 24-cell search text may already hold half a flag.
+            cell = _elide_middle_whole(_shown_cell(directory_display(row.cwd)), width)
+        value = Text(cell, justify="right" if column.numeric else "left")
+        if highlight:
+            if column.searched:
+                value.highlight_words([highlight], match_style, case_sensitive=False)
+            if not row.matched:
+                # Ancestor kept only to anchor a matching fork subtree.
+                value.stylize("dim")
+            elif row.prompt_only:
+                # Match lives in prompt text; the tooltip holds its context.
+                value.stylize("italic")
+        if column.key == "id" and row.tree_prefix:
+            value = Text(row.tree_prefix, style="dim").append_text(value)
+        return value
 
     def _row_tooltip(self, row: SessionRow) -> Text:
         """Hover tooltip, one labelled line per fact.
 
         The agent profile lives only here since its column was dropped
-        (rarely distinguishing between rows).
+        (rarely distinguishing between rows).  Search matches are marked in
+        the searchable values, not in the labels.
         """
         meta = row.meta
+        value_starts: dict[str, int] = {}
+
+        def value_line(filled: MessageRef, empty: MessageRef) -> str:
+            """The line with its value, noting where the value starts past the label."""
+            line, label = self._render_message(filled), self._render_message(empty)
+            value_starts[line] = len(label) if line.startswith(label) else 0
+            return line
+
         if row.workflow is not None:
             parts = [
-                self._render_message(_TOOLTIP_WORKFLOW.bind(workflow=row.workflow.title)),
+                value_line(_TOOLTIP_WORKFLOW.bind(workflow=row.workflow.title), _TOOLTIP_WORKFLOW.bind(workflow="")),
                 self._render_message(_TOOLTIP_STATUS.bind(status=row.cells["status"])),
                 self._render_message(_TOOLTIP_RUN.bind(run_id=row.workflow.run_id)),
             ]
@@ -572,13 +884,25 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
             if meta.kind != "chat":
                 raise ValueError("Unsupported session kind for chat tooltip.")
             parts = [
-                self._render_message(_TOOLTIP_TITLE.bind(title=title_display(meta))),
+                value_line(_TOOLTIP_TITLE.bind(title=title_display(meta)), _TOOLTIP_TITLE.bind(title="")),
                 self._render_message(_TOOLTIP_AGENT.bind(agent=profile_display(meta))),
             ]
+            workspace = row.cells.get("workspace", "")
+            if (width := self._column_widths.get("workspace")) is not None and cell_len(workspace) > width:
+                parts.append(
+                    value_line(_TOOLTIP_WORKSPACE.bind(workspace=workspace), _TOOLTIP_WORKSPACE.bind(workspace=""))
+                )
         if row.prompt_snippet:
-            parts.insert(1, self._render_message(_TOOLTIP_PROMPT_MATCH.bind(prompt=row.prompt_snippet)))
-        if meta.primary_cwd:
-            parts.append(self._render_message(_TOOLTIP_DIRECTORY.bind(path=DisplayPath(meta.primary_cwd))))
+            parts.insert(
+                1,
+                value_line(
+                    _TOOLTIP_PROMPT_MATCH.bind(prompt=row.prompt_snippet), _TOOLTIP_PROMPT_MATCH.bind(prompt="")
+                ),
+            )
+        if row.cwd:
+            parts.append(
+                value_line(_TOOLTIP_DIRECTORY.bind(path=DisplayPath(row.cwd)), _TOOLTIP_DIRECTORY.bind(path=""))
+            )
         if meta.kind == "chat":
             parts.append(self._render_message(_TOOLTIP_TURNS.bind(turns=meta.turn_count)))
             parts.append(self._render_message(_TOOLTIP_TOTAL_TOKENS.bind(tokens=format_tokens(meta.total_tokens))))
@@ -592,7 +916,14 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
             parts.append(
                 self._render_message(_TOOLTIP_FORKED_FROM.bind(session_id=session_short_id(meta.parent_session_id)))
             )
-        return Text("\n".join(parts))
+        lines = [Text(line) for line in parts]
+        if row.matched and (query := self._shown_query.strip()):
+            pattern, style = re.compile(re.escape(query), re.IGNORECASE), self._match_style()
+            for line in lines:
+                if (start := value_starts.get(line.plain)) is not None:
+                    for match in pattern.finditer(line.plain, start):
+                        line.stylize(style, match.start(), match.end())
+        return Text("\n").join(lines)
 
     def _restore_cursor(
         self,
@@ -672,14 +1003,19 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         if (label := self._render_message(reason.bind())) != note.label:
             note.update_label(label)
         show_controls = not show_loading and has_sessions
-        self.query_one("#filters").display = show_controls
-        self.query_one("#footer").display = show_controls
+        filters, footer = self.query_one("#filters"), self.query_one("#footer")
+        filters.display = show_controls
+        footer.display = show_loading or has_sessions
         navigator = self.query_one(PageNavigator)
         # Focus must not stay on a pager button this disables (a page turned while the search hid
         # the table) or on the table once it hides (a page where the search matches nothing).
-        if (show_table or show_controls) and (
-            navigator.disables_focused(self._page, self._page_count) or (self.focused is table and not show_table)
-        ):
+        move_focus = navigator.disables_focused(self._page, self._page_count) or (
+            self.focused is table and not show_table
+        )
+        # What is hidden must not take focus back when the web host restores it.
+        for part in (table, filters, footer):
+            part.disabled = not part.display
+        if move_focus and (show_table or show_controls):
             self.set_focus(table if show_table else search, scroll_visible=False)
         navigator.show(self._page, self._page_count, view=(self._shown_query, self._shown_surfaces))
 
@@ -718,9 +1054,7 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         # say) must not undo what they did since: where they put focus, or an Enter's claim on its results.
         if event.navigator.has_focus_within:
             self._focus_results_of = None
-            table = self.query_one("#sessions", _SessionTable)
-            if table.display:
-                self.set_focus(table, scroll_visible=False)
+            self._focus_table()
         if event.view != (self._search_query, self._surfaces):
             # Pressed on the pages of a search or selection since replaced, shown or on its way: none is the new one's.
             return
@@ -746,18 +1080,32 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
             self._sort_reverse = column.default_reverse
         self._render_table()
 
-    @on(Input.Changed, "#search")
-    def _on_search_changed(self, event: Input.Changed) -> None:
+    def _on_search_changed(self) -> None:
         """Debounce searches while the user is still typing."""
+        self._focus_results_of = None
         if self._search_timer is not None:
             self._search_timer.stop()
         self._search_timer = self.set_timer(_SEARCH_DEBOUNCE_SECONDS, self._apply_search)
+
+    def _on_app_message(self, message: Message) -> None:
+        # In a terminal, the box keeps focus while the user is in another window.
+        if isinstance(message, events.AppBlur):
+            self._on_search_left()
+
+    @on(Input.Blurred, "#search")
+    @on(events.ScreenSuspend)
+    def _on_search_left(self) -> None:
+        """The user went on elsewhere: the results show without taking focus, also if they come back first."""
+        self._focus_results_of = None
 
     def _apply_search(self) -> None:
         """Search for what the box holds now: the first result page, or back to the page browsed before."""
         if self._search_timer is not None:
             self._search_timer.stop()
             self._search_timer = None
+        if not self._page_loaded:
+            # The first load searches for it. Replacing that load would put off its rows, again with every key typed.
+            return
         query = self.query_one("#search", _SearchInput).value.strip()
         if query == self._search_query:
             return
@@ -771,25 +1119,26 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
         return self._page if self._loading_request is None else self._loading_request[0]
 
     @on(Input.Submitted, "#search")
-    def _on_search_submitted(self, event: Input.Submitted) -> None:
+    def _on_search_submitted(self) -> None:
         """Enter in the search box — search now, and jump to the results."""
         self._apply_search()
+        if not self._search_has_keys():
+            return  # The user went on elsewhere before the key got here.
         if self._loading_request is None:
             self._focus_table()
-        else:
-            # The results, not the rows they replace: those may give way to an empty note.
+        elif self._page_loaded:
+            # The results, not the rows they replace: those may give way to an empty note. Nothing waits
+            # for the first page: until it shows, the user is only typing.
             self._focus_results_of = self._search_query
 
-    @on(_SearchInput.Escaped)
-    def _on_search_escaped(self, event: _SearchInput.Escaped) -> None:
-        """Escape on an empty search box — return focus to the table."""
-        self._focus_table()
+    def _search_has_keys(self) -> bool:
+        """Whether a key pressed now goes to the search box: focus stays in it behind a dialog or another window."""
+        focused = self.focused is self.query_one("#search", _SearchInput)
+        return focused and self.app.screen is self and self.app.app_focus
 
     def _focus_table(self) -> None:
-        # A hidden table can still take focus, which would leave the keyboard nowhere visible.
-        table = self.query_one("#sessions", _SessionTable)
-        if table.display:
-            table.focus()
+        # Nothing happens while the table is hidden: it is disabled then.
+        self.set_focus(self.query_one("#sessions", _SessionTable), scroll_visible=False)
 
     # ------------------------------------------------------------------
     # Selection & dismissal
@@ -805,11 +1154,19 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
             return str(row_key.value)
         return None
 
-    def _resume_selected(self) -> None:
-        key = self._get_selected_session_id()
+    def _resume(self, key: str | None) -> None:
         row = next((row for row in self._rows if row.key == key), None)
-        if row is not None:
-            self.dismiss(WorkflowSessionPick(row.meta.session_id) if row.workflow is not None else row.meta.session_id)
+        if row is None:
+            return
+        session_id = row.meta.session_id
+        snapshot = self._workspace_names.snapshot
+        if row.workflow is not None:
+            self.dismiss(WorkflowSessionPick(session_id))
+        elif snapshot is None:
+            self.dismiss(session_id)
+        else:
+            # Also for the running row: it shows the installed workspace, but the check compares registry reads.
+            self.dismiss(ChatSessionPick(session_id, snapshot))
 
     @on(DataTable.RowHighlighted)
     def _on_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -820,11 +1177,12 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
     @on(DataTable.RowSelected)
     def _on_row_selected(self, event: DataTable.RowSelected) -> None:
         """Double-click or Enter on a row — resume that session."""
-        self._resume_selected()
+        self._resume(event.row_key.value)
 
     @on(Button.Pressed, "#resume")
     def _on_resume(self, event: Button.Pressed) -> None:
-        self._resume_selected()
+        if self._selected_when_pressed(event.button):
+            self._resume(self._get_selected_session_id())
 
     @on(Button.Pressed, "#cancel")
     def _on_cancel(self, event: Button.Pressed) -> None:
@@ -832,7 +1190,12 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
 
     @on(Button.Pressed, "#delete")
     def _on_delete_button(self, event: Button.Pressed) -> None:
-        self.action_delete_session()
+        if self._selected_when_pressed(event.button):
+            self.action_delete_session()
+
+    def _selected_when_pressed(self, button: Button) -> bool:
+        """Whether the session now selected is still the one *button* was pressed for."""
+        return isinstance(button, _SessionButton) and button.session == self._get_selected_session_id()
 
     def action_delete_session(self) -> None:
         """Delete key or Delete button — confirm removing the highlighted session."""
@@ -883,8 +1246,14 @@ class SessionsScreen(BaseDialog[str | WorkflowSessionPick | None]):
             # so shutdown() won't re-save the file.
             self.dismiss(f"{self.DELETE_AND_NEW_PREFIX}{session_id}")
         else:
+            deletion: Awaitable[None] = self._state_store.delete_session(session_id)
+            if self._on_session_deleted is not None:
+                # Closing F1 cancels this worker, not a deletion the sidebar still has to hear about.
+                task = asyncio.ensure_future(deletion)
+                task.add_done_callback(partial(_notify_deleted, self._on_session_deleted))
+                deletion = asyncio.shield(task)
             try:
-                await self._state_store.delete_session(session_id)
+                await deletion
             except TimeoutError:
                 self.notify(
                     render_str(

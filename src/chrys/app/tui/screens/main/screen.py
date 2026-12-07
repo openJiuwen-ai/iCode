@@ -8,7 +8,8 @@ import asyncio
 import contextlib
 import logging
 import reprlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Hashable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import FunctionType, MethodType
@@ -31,6 +32,7 @@ from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets.text_area import Document
 
+from chrys.app.tui import workspace_text
 from chrys.app.tui.behaviors.right_click_copy import RightClickScreenCopyMixin, cancel_textual_mouse_chain
 from chrys.app.tui.binding_display import BACK_BINDING, QUIT_BINDING, localized_binding
 from chrys.app.tui.copy_messages import COPIED_TITLE
@@ -86,6 +88,7 @@ from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.screens.main.workflow_controller import WorkflowController
 from chrys.app.tui.screens.main.workspace_actions import WorkspaceCallbacks, WorkspaceController
 from chrys.app.tui.screens.main.workspace_branch import WorkspaceBranchController
+from chrys.app.tui.screens.main.workspace_picker_actions import WorkspacePickerController
 from chrys.app.tui.screens.settings import GENERAL_TAB_ID
 from chrys.app.tui.support.gc_freeze import (
     GcFreezeBlockReason,
@@ -101,7 +104,9 @@ from chrys.app.tui.util.diff_entries import DiffFocus
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.placement import pin_fixed_placement
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
-from chrys.app.tui.widgets.btw import BtwPage, BtwPanel, ChatColumn
+from chrys.app.tui.util.workspace_order import WorkspaceOrder, read_workspace_order, refine_workspace_order
+from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPage, BtwPanel, ChatColumn
+from chrys.app.tui.widgets.chat.history_viewport import HistorySelectionRange
 from chrys.app.tui.widgets.chat.messages import (
     ConversationStatusAction,
     InterruptedMessage,
@@ -115,11 +120,11 @@ from chrys.app.tui.widgets.chat.renderers.ask_user import AskUserInlineSubmitted
 from chrys.app.tui.widgets.chat.renderers.sleep import SleepSkipClicked
 from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentAbortClicked, SubAgentRetryClicked
 from chrys.app.tui.widgets.chat.scroll_controller import scroll_gc_paused
-from chrys.app.tui.widgets.chat.selection_controller import ChatSelectionController
+from chrys.app.tui.widgets.chat.selection_controller import ChatSelectionController, FallbackHistorySelection
 from chrys.app.tui.widgets.chat.session_json import SessionJsonPanel
 from chrys.app.tui.widgets.chat.tool_call import ToolViewRequested, is_tool_copy_excluded
 from chrys.app.tui.widgets.chrome.app_header import AppHeader
-from chrys.app.tui.widgets.chrome.commands import is_slash_command_candidate, parse_slash_draft
+from chrys.app.tui.widgets.chrome.commands import is_slash_command_candidate
 from chrys.app.tui.widgets.chrome.footer import ChrysFooter
 from chrys.app.tui.widgets.chrome.hook_indicator import HookIndicator
 from chrys.app.tui.widgets.chrome.input_bar import (
@@ -143,6 +148,7 @@ from chrys.app.tui.widgets.sidebar.hooks import HookRunList
 from chrys.app.tui.widgets.sidebar.panel import SIDEBAR_HOOKS_TAB, SidebarPanel
 from chrys.app.tui.widgets.sidebar.tasks import TodoListState
 from chrys.app.tui.widgets.sidebar.toc import ConversationToc
+from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
 from chrys.app.tui.widgets.trajectory import TrajectoryDashboard
 from chrys.app.tui.widgets.workflow import text as workflow_text
 from chrys.app.tui.widgets.workflow.graph import WorkflowGraph
@@ -166,10 +172,13 @@ from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.platform import get_platform, safe_getcwd
 from chrys.foundation.text.draft_references import iter_reference_labels
+from chrys.foundation.text.slash import parse_slash_draft
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.models.resolver import model_for_agent
 from chrys.service.profiles.models.schema import UNCONFIGURED_MODEL_ID, is_model_profile_selectable
 from chrys.service.session.sub_agent_transcript import load_persisted_sub_agent_transcript
+from chrys.service.state.store import ChatSessionMeta, SessionMeta
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -181,7 +190,8 @@ if TYPE_CHECKING:
     from chrys.app.tui.notifications import NotificationService
     from chrys.app.tui.notifications.settings import NotificationSettings
     from chrys.app.tui.screens.dialogs.editor import EditorDialogResult
-    from chrys.app.tui.screens.sessions import WorkflowSessionPick
+    from chrys.app.tui.screens.main.workspace_actions import WorkspaceSwitchChoice
+    from chrys.app.tui.screens.sessions import SessionPick
     from chrys.app.tui.screens.themes import ThemeEditorPanel
     from chrys.app.tui.screens.themes.picker import ThemesScreen
     from chrys.app.tui.theme_loader import UserThemeScan
@@ -189,8 +199,10 @@ if TYPE_CHECKING:
     from chrys.app.update_check import UpdateNotice
     from chrys.foundation.config.settings_store import PersistResult, SettingsHandle
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import SessionNew, SessionSaved
     from chrys.foundation.models.background_tasks import BackgroundTaskView
     from chrys.foundation.models.hook_runs import HookRunDetail, HookRunRecord
+    from chrys.foundation.models.workspace import Workspace
     from chrys.foundation.text.draft_references import DraftReference
     from chrys.orchestration.engine.engine import AgentEngine
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
@@ -236,6 +248,7 @@ _THEME_EDITOR_RELOAD_BUSY = msg(
     "tui.settings.reload_theme_editor_busy", fallback="Close the theme editor before reloading settings."
 )
 
+_SETTINGS_FAILURE_SECONDS = 5
 _SETTINGS_REJECTED = msg(
     "tui.settings.save_rejected",
     fallback="Could not save settings; the store rejected: {keys}.",
@@ -296,6 +309,15 @@ def _quote_transcript(widget: Widget) -> ChatPanel | BtwPage | None:
 
 def _folded() -> bool:
     return False
+
+
+@dataclass(slots=True)
+class _HistorySelectionPreparation:
+    panel: ChatPanel
+    selection: object
+    selection_range: HistorySelectionRange
+    actions: dict[Hashable, Callable[[], object]]
+    cancel: Callable[[], None] | None = None
 
 
 class MainScreen(RightClickScreenCopyMixin, Screen):
@@ -391,6 +413,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.theme_editor: ThemeEditorPanel | None = None
         self._theme_editor_opening = False
         self._manual_reload_themes: UserThemeScan | None = None
+        self._quitting = False
+        self._settings_failures_reported = 0
         self._manual_reloads_running = 0
         self._shell_requested_after_editor = False
         # Seeded with the engine's launch mode: the startup ApprovalModeUpdated
@@ -437,6 +461,14 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             set_interval=self.set_interval,
             call_from_thread=lambda callback: self.app.call_from_thread(callback),  # noqa: PLW0108 — app bound later
         )
+        self._workspace_order: WorkspaceOrder | None = None
+        self._workspace_refining: WorkspaceOrder | None = None
+        self._workspace_panel: WorkspacePanel | None = None
+        self._workspace_refresh_pending = False
+        self._workspace_refresh_requested = False
+        self._workspace_probes: set[tuple[str, tuple[str, ...]]] = set()
+        self._workspace_indicator_folder_key: tuple[str, tuple[str, ...]] | None = None
+        self._missing_workspace_folders: frozenset[str] = frozenset()
         self._runtime_info = RegistryRuntimeInfoProvider(self._services)
         self._config_actions = RuntimeConfigController(
             state=self._state,
@@ -463,6 +495,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 debug=self._debug,
                 allow_change=lambda: self._workflow.browser.request_workspace_change(),  # noqa: PLW0108 — constructed later
                 selected_cwd=lambda: self._workflow.workdir if self._workflow.workflow_mode else "",
+                is_topmost=lambda: self.app.screen is self,
                 apply_workflow_cwd=self._apply_workflow_cwd,
                 workflow_mode=lambda: self._workflow.workflow_mode,
                 start_new_session=lambda event, check: self._sessions.create_new_session(
@@ -471,8 +504,30 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             ),
             locale_controller=self._locale_controller,
         )
+        self._workspace_picker = WorkspacePickerController(
+            state=self._state,
+            services=self._services,
+            view=self._view_adapter,
+            start_worker=self._start_worker,
+            cwd=self._workspace_cwd,
+            refresh=self._refresh_workspace,
+            snapshot=lambda: self._workspace_snapshot,
+            order=lambda: self._workspace_order,
+            apply_order=self._workspace_picker_read,
+            allow_change=lambda: self._workflow.browser.request_workspace_change(),  # noqa: PLW0108 — constructed later
+            start_session=self._start_workspace_session,
+            confirm_switch=self._confirm_workspace_switch,
+            workflow_mode=lambda: self._workflow.workflow_mode,
+            is_topmost=lambda: self.app.screen is self,
+            wait_after_edit=self._wait_after_workspace_edit,
+            locale_controller=self._locale_controller,
+        )
         self._copy_actions = CopyActionController(view=self._view_adapter, debug=self._debug)
         self._chat_selection = ChatSelectionController(self)
+        self._fallback_select_state: SelectState | None = None
+        self._fallback_select_snapshot: FallbackHistorySelection | None = None
+        self._history_selection_panel: ChatPanel | None = None
+        self._history_selection_preparation: _HistorySelectionPreparation | None = None
         # The text the pill offers to quote, snapshotted when its drag ended.
         self._pending_quote_pick: tuple[str, ChatPanel | BtwPage, int | None, tuple[Widget, ...]] | None = None
         # Where the drag is and the transcript it quotes, recorded on every selection update.
@@ -533,6 +588,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 refresh_rollback_targets=lambda: self._start_worker(self._rollback_controller.refresh_rollback_targets),
                 refresh_notification_settings=self._refresh_notification_settings,
                 refresh_trajectory_verify_commands=self._refresh_trajectory_verify_commands,
+                refresh_workspace=self._refresh_session_workspace,
                 settings_reloaded=self._on_settings_reloaded_for_panel,
                 approval_default_saved=self._on_approval_default_saved,
                 save_approval_default=self._save_approval_default,
@@ -563,6 +619,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 refresh_model_indicator=self._refresh_model_indicator,
                 refresh_diff_preview=self._refresh_diff_preview,
                 reset_rollback_request=self._rollback_controller.reset_pending,
+                refresh_workspace=self._refresh_session_workspace,
+                session_saved=self._workspace_session_saved,
+                session_loaded=self._workspace_session_loaded,
+                session_list_changed=self._workspace_sessions_changed,
                 choose_missing_working_dir=partial(self._workspace_actions.choose_replacement_dir, reason="restore"),
                 confirm_workspace_leave=self._workspace_actions.confirm_workspace_leave,
                 confirm_stopping_background_tasks=self._confirm_stopping_background_tasks,
@@ -695,6 +755,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._trajectory_verify_commands = value
         self.query_one(TrajectoryDashboard).set_verify_commands(value)
 
+    def _apply_approval_allow_git_writes(self, value: bool) -> None:
+        cast("ChrysApp", self.app).settings_handle.override(approval_allow_git_writes=value)
+
     def _apply_approval_defer_while_judging(self, value: bool) -> None:
         """Put the choice in force; requests already waiting keep the choice they arrived under."""
         cast("ChrysApp", self.app).settings_handle.override(approval_defer_while_judging=value)
@@ -731,6 +794,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 apply_theme=app.apply_theme_setting,
                 switch_locale=self._switch_locale_for_panel,
                 apply_trajectory_verify_commands=self._apply_trajectory_verify_commands,
+                apply_approval_allow_git_writes=self._apply_approval_allow_git_writes,
                 apply_approval_defer_while_judging=self._apply_approval_defer_while_judging,
                 list_themes=lambda: sorted(app.available_themes),
                 save_notifications=self._schedule_notification_settings_save,
@@ -781,17 +845,29 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             coordinator.on_reloaded()
 
     def _notify_settings_failure(self, exc: Exception) -> None:
-        self._view_adapter.notify(config_error_display(exc), title=SETTINGS_TITLE.bind(), severity="error", timeout=5)
+        self._report_settings_save_failure(config_error_display(exc))
+
+    def _notify_settings_rejected(self, result: PersistResult) -> None:
+        self._report_settings_save_failure(_SETTINGS_REJECTED.bind(keys=DisplaySequence(tuple(result.rejected))))
+
+    def _report_settings_save_failure(self, reason: str | MessageRef) -> None:
+        seconds = _SETTINGS_FAILURE_SECONDS
+        self._view_adapter.notify(reason, title=SETTINGS_TITLE.bind(), severity="error", timeout=seconds)
+        # The app may end before the toast was up long enough to read, or before it was painted at all.
+        cast("ChrysApp", self.app).settings_save_failure = reason
+        self._settings_failures_reported += 1
+        if not self._app_is_ending():
+            self.set_timer(seconds, partial(self._settings_failure_was_shown, self._settings_failures_reported))
         coordinator = self._existing_settings_coordinator()
         if coordinator is not None:
             coordinator.on_write_failed()
 
-    def _notify_settings_rejected(self, result: PersistResult) -> None:
-        message = _SETTINGS_REJECTED.bind(keys=DisplaySequence(tuple(result.rejected)))
-        self._view_adapter.notify(message, title=SETTINGS_TITLE.bind(), severity="error", timeout=5)
-        coordinator = self._existing_settings_coordinator()
-        if coordinator is not None:
-            coordinator.on_write_failed()
+    def _settings_failure_was_shown(self, number: int) -> None:
+        if number == self._settings_failures_reported and not self._app_is_ending():
+            cast("ChrysApp", self.app).settings_save_failure = None
+
+    def _app_is_ending(self) -> bool:
+        return self._quitting or cast("ChrysApp", self.app).exiting
 
     def _workspace_cwd(self) -> str:
         """Return the TUI-tracked workspace cwd."""
@@ -818,6 +894,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _show_session_title(self, title: str) -> None:
         # ``chat_session_title`` is data-bound to the ChatPanel border.
         self.chat_session_title = title
+        if composed_live(self):
+            self._workspace_page().update_current_title(self.chat_session_id, title)
 
     def _set_workspace_cwd(self, cwd: str) -> None:
         self._state.workspace.current_cwd = cwd
@@ -881,6 +959,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def refresh_localization(self) -> None:
         """Recompute screen-owned localized chrome text in place."""
         self._refresh_model_indicator()
+        self._refresh_workspace_indicator()
         self.query_one(PromptCard).refresh_localization()
         if self._workflow.workflow_mode:
             self._workflow.request_refresh()
@@ -926,6 +1005,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             edit_session_title=self._session_title.open_editor,
             apply_session_title=self._session_title.apply_custom_title,
             change_directory=self._workspace_actions.start_chdir,
+            run_workspace_command=self._workspace_picker.run_command,
+            is_workspace_assigned=lambda: self._state.workspace.membership is not None,
+            list_workspace_choices=self._workspace_picker.argument_choices,
+            refresh_workspace_choices=self._workspace_picker.open_argument_choices,
             copy_conversation=self._copy_agent_responses,
             fold_tools=self._toggle_fold,
             open_diff=self.action_show_diff,
@@ -953,7 +1036,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if not question.strip():
             self._btw.open_history(self.query_one(ChatPanel).session_id)
             return
-        if self._btw.panel.running:
+        if self._btw.busy:
             self._warn_slash_command(BTW_BUSY.bind())
             self.query_one(InputBar).restore_draft(f"/btw {question}")
             return
@@ -961,6 +1044,25 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._show_model_unconfigured_dialog()
             return
         self._btw.ask(self.query_one(ChatPanel).session_id, question)
+
+    @on(BtwPanel.FollowUpSubmitted)
+    def _on_btw_follow_up_submitted(self, event: BtwPanel.FollowUpSubmitted) -> None:
+        """The card's composer submitted a follow-up on the thread it shows."""
+        event.stop()
+        if self._workflow.workflow_mode or self._state.run.agent_loading:
+            self._btw.panel.finish_follow_up_submit()
+            return
+        if self._model_unconfigured():
+            self._btw.panel.finish_follow_up_submit()
+            self._show_model_unconfigured_dialog()
+            return
+        self._btw.submit_follow_up(event.thread_id, event.text, draft=event.draft)
+
+    @on(BtwPanel.InterruptRequested)
+    def _on_btw_interrupt_requested(self, event: BtwPanel.InterruptRequested) -> None:
+        """The composer's button turned to Stop: interrupt the round the card shows."""
+        event.stop()
+        self._btw.interrupt_running()
 
     @on(BtwPanel.Closed)
     def _on_btw_closed(self, event: BtwPanel.Closed) -> None:
@@ -1052,8 +1154,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         async def _delete_current_and_new(session_id: str) -> None:
             await self._delete_session_and_new(session_id)
 
-        async def _restore_session(session_id: str | WorkflowSessionPick) -> None:
-            await self._sessions.do_session_restore(session_id)
+        async def _restore_session(selection: SessionPick) -> None:
+            await self._restore_session_or_flash(selection)
 
         def _cancel_pending_injection() -> bool:
             # Deferred attribute lookup: the navigation controller is built
@@ -1117,6 +1219,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def set_startup_agent_loading(self, active: bool) -> None:
         """Startup-facing facade for setting agent loading state."""
         self._set_agent_loading(active)
+
+    def set_startup_workspace_pending(self, pending: bool) -> None:
+        """Show whether startup is waiting to open a session."""
+        self._workspace_page().set_startup_pending(pending)
 
     def is_startup_agent_loading(self) -> bool:
         """Return whether startup still considers the agent loading."""
@@ -1233,7 +1339,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if action == "go_back":
             return self._dashboard_visible()
         suggestions_active = (
-            self._suggestions_active_for_bindings()
+            self._active_btw_page() is None and self._suggestions_active_for_bindings()
             if action in {"chat_page_up", "chat_page_down", "chat_scroll_bottom"}
             else False
         )
@@ -1339,7 +1445,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.query_one(ChrysFooter).sync_bindings()
 
     def on_screen_resume(self, _event: ScreenResume) -> None:
-        """Recover deferred workflow, Footer and hook indicator updates after an overlay closes."""
+        """Recover deferred workflow, Footer, hook and workspace page updates after an overlay closes."""
         if self._workflow.workflow_mode:
             self._workflow.shown()
         self._sync_workflow_timer()
@@ -1347,6 +1453,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.sync_footer_bindings()
         self.query_one(HookIndicator).screen_resumed()
         self.query_one(HookRunList).screen_resumed()
+        self._workspace_page().screen_resumed()
         self._diff_preview.screen_resumed()
         self.query_one(SuggestionList).resume_marquee()
         if self.theme_editor is not None:
@@ -1358,6 +1465,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._fit_sidebar()
         # The quote pill sits where its drag ended; a new layout moves the text away from it. The selection stays.
         self._hide_quote_popup()
+        # A wider terminal moves the sidebar under the mouse, also where its page keeps its size.
+        self._workspace_page().unhover()
 
     def _set_theme_editor_compact(self, compact: bool) -> None:
         if self.has_class("--theme-editor-compact") == compact:
@@ -1407,7 +1516,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def watch_chat_workspace_cwd(self, old_cwd: str, cwd: str) -> None:
         self._workspace_branch.displayed_cwd_changed(old_cwd, cwd)
         if old_cwd != cwd and self.is_mounted:
-            # Project shortcuts come from the new workspace.
+            # The working-directory chain may have changed.
             self._suggestions.refresh_prompt_shortcuts()
 
     def watch_shell_mode_state(self, active: bool) -> None:
@@ -1457,9 +1566,16 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         The quote offer at the drag's end needs its pointer and the transcript
         it quotes on both paths, so they are recorded before the routing decision.
         """
+        self._chat_selection.remember_fallback_gap_start(select_state)
+        # A scrollbar press can end Textual's pointer state while keeping
+        # the completed selection, including its captured history boundary.
+        if select_state is not None or not self.selections:
+            self._fallback_select_state = None
+            self._fallback_select_snapshot = None
         if select_state is None or select_state.end is None:
+            if select_state is not None or (not self.selections and not self._chat_selection.active):
+                self._release_history_selection()
             if select_state is None:
-                self._chat_selection.clear()
                 self._quote_pointer = None
                 self._quote_area = None
             super()._watch__select_state(select_state)
@@ -1477,7 +1593,22 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._chat_selection.handle_select_state(select_state):
             return
         self._chat_selection.clear()
-        super()._watch__select_state(select_state)
+        self._fallback_select_state = select_state
+        normalized = self._chat_selection.normalize_fallback_start(select_state)
+        state = normalized.state
+        chat = start_area if isinstance(start_area, ChatPanel) else end_area
+        if not isinstance(chat, ChatPanel):
+            # A drag between siblings can still cover part of the transcript.
+            chat = self.query_one_optional(ChatPanel)
+        if chat is not None and chat.history_layout_is_windowed():
+            selection = self._chat_selection.fallback_history_range(chat, state, anchors=normalized.anchors)
+            if selection is not None:
+                self._selecting = True
+                self.selections = self._chat_selection.fallback_selections(
+                    chat, state, selection, excluded_leaf=normalized.excluded_leaf, anchors=normalized.anchors
+                )
+                return
+        super()._watch__select_state(state)
 
     async def _watch_selections(
         self,
@@ -1491,6 +1622,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         copy-text caches, so blanket notification re-renders every selected
         transcript widget on every mouse move of a drag.
         """
+        if (
+            (panel := self._history_selection_panel) is not None
+            and self._history_selection_preparation is None
+            and not any(panel in widget.ancestors_with_self for widget in self.selections)
+        ):
+            self._release_history_selection()
         for widget in old_selections.keys() | selections.keys():
             new_selection = selections.get(widget)
             if old_selections.get(widget) != new_selection:
@@ -1499,22 +1636,54 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def clear_selection(self) -> None:
         """Clear the chat logical selection along with screen selection state."""
         self._chat_selection.clear()
+        self._fallback_select_state = None
+        self._fallback_select_snapshot = None
+        self._release_history_selection()
         self._hide_quote_popup()
         super().clear_selection()
 
-    def schedule_chat_selection_reprojection(self, panel: ChatPanel) -> None:
+    def _release_history_selection(self) -> None:
+        panel, self._history_selection_panel = self._history_selection_panel, None
+        preparation, self._history_selection_preparation = self._history_selection_preparation, None
+        if preparation is not None and preparation.cancel is not None:
+            cancel, preparation.cancel = preparation.cancel, None
+            cancel()
+        if panel is not None:
+            panel.history_selection_changed(False)
+
+    def _cancel_preparing_quote(self) -> None:
+        preparation = self._history_selection_preparation
+        if preparation is None:
+            return
+        preparation.actions.pop(self._offer_quote_for_finished_selection, None)
+        if not preparation.actions:
+            self._release_history_selection()
+
+    def schedule_chat_selection_reprojection(self, panel: ChatPanel, *, preserve_pending_quote: bool = False) -> None:
         """Keep chat selection highlights aligned after the transcript scrolls."""
         # The quote pill sits at the drag's end; a scroll moves that away, unless it quotes the side question.
-        self._withdraw_quote_offer_from(panel)
+        if not (preserve_pending_quote and self._history_selection_panel is panel):
+            self._withdraw_quote_offer_from(panel)
         self._chat_selection.schedule_reproject(panel)
 
     def _watch__selecting(self, selecting: bool) -> None:
         """Offer to quote a transcript selection the moment its drag ends."""
         super()._watch__selecting(selecting)
         if selecting:
+            self._cancel_preparing_quote()
             self._hide_quote_popup()
             return
         self._chat_selection.finish_drag()
+        if self._fallback_select_state is not None:
+            pending = self._pending_selection_history()
+            if pending is None:
+                self._chat_selection.finish_ready_lateral_selection(self._fallback_select_state)
+                self._fallback_select_state = None
+                self._fallback_select_snapshot = None
+            elif self._fallback_select_snapshot is None:
+                self._fallback_select_snapshot = self._chat_selection.capture_fallback_selection(
+                    pending[0], self._fallback_select_state, pending[2]
+                )
         self._offer_quote_for_finished_selection()
 
     # -- quoting the conversation ---------------------------------------------
@@ -1537,6 +1706,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         Judged by the offer itself, not the current drag: a scrollbar press ends that without clearing the offer.
         """
         pick = self._pending_quote_pick
+        if self._quote_area is area:
+            self._cancel_preparing_quote()
         if pick is not None and pick[1] is area:
             self._hide_quote_popup()
 
@@ -1548,6 +1719,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         suggestions = self.query_one_optional(SuggestionList)
         if suggestions is not None and suggestions.is_visible:
+            return
+        if self.defer_selected_text(self._offer_quote_for_finished_selection):
             return
         # Never text of both transcripts: a drag from the card onto its counter or into the chat mixes theirs in.
         # Text the sidebar adds is let through, as before the card could be quoted.
@@ -1591,6 +1764,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         if event.action == "copy":
             self._view_adapter.copy_text(text, message=COPIED_TITLE.bind(), title="")
+        elif isinstance(area, BtwPage):
+            if not self.query_one(BtwPanel).insert_quote(text.strip()):
+                self.notify(
+                    render_str(self._language_localizer(), QUOTE_INPUT_UNAVAILABLE.bind()),
+                    severity="warning",
+                    markup=False,
+                )
         elif not self.query_one(InputBar).insert_reference("quote", text.strip()):
             self.notify(
                 render_str(self._language_localizer(), QUOTE_INPUT_UNAVAILABLE.bind()),
@@ -1601,6 +1781,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     @on(InputBar.ReferenceOpened)
     def _on_reference_opened(self, event: InputBar.ReferenceOpened) -> None:
         """Show what a clicked draft label stands for."""
+        event.stop()
+        self._open_reference_preview(event.reference)
+
+    @on(BtwPanel.ReferenceOpened)
+    def _on_btw_reference_opened(self, event: BtwPanel.ReferenceOpened) -> None:
+        """Show what a clicked quote label in the side-question card stands for."""
         event.stop()
         self._open_reference_preview(event.reference)
 
@@ -1698,11 +1884,15 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # Now — and only now — the compositor's visible map matches the new
         # scroll offset, so a pending chat-highlight re-projection is safe.
         self._chat_selection.on_screen_layout_refreshed()
+        self._finish_history_selection()
+        if (panel := self._history_selection_panel) is not None:
+            self._release_invisible_history_selection(panel)
         # Likewise a workflow panel shown before this layout placed it.
         self._workflow.screen_layout_refreshed()
 
     async def on_mount(self) -> None:
         """Subscribe to backend events when the screen mounts."""
+        self.app.screen_change_signal.subscribe(self, self._on_picker_screen_change, immediate=True)
         chat_panel = self.query_one(ChatPanel)
         chat_panel.set_replay_progress_callback(self._events.update_session_history_progress)
         self._gc_freeze_participants = (
@@ -1713,7 +1903,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self.query_one(ShellPanel),
             self._suggestions,
         )
-        self._suggestions.build_slash_commands()
+        commands = self._suggestions.build_slash_commands()
+        if self._services.engine_provider is not None:
+            # A built-in command shadows a same-named skill in every form, a multi-line message too.
+            self._services.engine_provider().reserve_slash_names(
+                name for command in commands for name in (command.name, *command.aliases)
+            )
 
         self.query_one(SidebarPanel).hooks_panel.bind_source(
             self._hook_runs, self._configured_hook_count, self._hook_runs_dropped
@@ -1735,11 +1930,14 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._refresh_model_indicator()
         self._update_subtitle()
         self._workspace_branch.start(self._workspace_cwd())
+        self._refresh_workspace()
         # Read prompt shortcuts now so a pasted ``/name arguments`` can expand before ``/`` was ever typed.
         self._suggestions.refresh_prompt_shortcuts()
 
     async def on_unmount(self) -> None:
         """Flush pending UI-owned settings before the screen is torn down."""
+        self._release_history_selection()
+        self.app.screen_change_signal.unsubscribe(self)
         self._events.close_approval_waits()
         if self._locale_controller is not None:
             self._locale_controller.unregister_surface(self)
@@ -1798,7 +1996,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             if self._state.run.agent_loading:
                 self.query_one(InputBar).restore_draft(draft)
                 return
-            if self._suggestions.dispatch_slash_command(text):
+            if self._suggestions.dispatch_slash_command(text, draft=draft):
                 return
         if draft.owner is not None and self._prompt_card.route(draft, continue_button=False) == "keep":
             # The router sent this shortcut's prompt as a new message at the keypress, and a turn
@@ -1893,6 +2091,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_chat_draft_changed(self, _event: InputBar.DraftChanged) -> None:
         # Its owner or text changed: the card follows (another owner, a new command count).
         self._prompt_card.on_draft_changed()
+        self._workspace_picker.draft_changed(str(self.query_one(InputBar).value))
 
     def on_key(self, event: Key) -> None:
         """Tab in the chat input on a ``/name …`` draft acts on what *name* is, as Enter does.
@@ -1986,20 +2185,37 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return
         self._input_flow.submit_user_text(text, draft)
 
+    def _active_btw_page(self) -> BtwPage | None:
+        """Return the open side-question page when keyboard focus sits inside its card."""
+        focused = self.focused
+        if focused is None:
+            return None
+        # Walk the focused widget's ancestor chain (O(depth)) instead of querying the
+        # screen DOM, so refresh_bindings()/check_action never scan ChatPanel's messages.
+        panel = next((node for node in focused.ancestors_with_self if isinstance(node, BtwPanel)), None)
+        if panel is None or not panel.display:
+            return None
+        return panel.query_one_optional(BtwPage)
+
     def action_chat_page_up(self) -> None:
-        """Scroll the transcript up one page, even while the input is focused."""
-        panel = self.query_one(ChatPanel)
-        panel.note_user_scroll()
-        panel.scroll_page_up(animate=False)
+        """Scroll the active transcript (side card when focused, else main chat) up one page."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.user_scroll_page(-1)
+            return
+        self.query_one(ChatPanel).user_scroll_page(-1)
 
     def action_chat_page_down(self) -> None:
-        """Scroll the transcript down one page, even while the input is focused."""
-        panel = self.query_one(ChatPanel)
-        panel.note_user_scroll()
-        panel.scroll_page_down(animate=False)
+        """Scroll the active transcript (side card when focused, else main chat) down one page."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.user_scroll_page(1)
+            return
+        self.query_one(ChatPanel).user_scroll_page(1)
 
     def action_chat_scroll_bottom(self) -> None:
-        """Scroll the transcript to the bottom, even while the input is focused."""
+        """Scroll the active transcript (side card when focused, else main chat) to the bottom."""
+        if (btw_page := self._active_btw_page()) is not None:
+            btw_page.jump_to_bottom()
+            return
         self.query_one(ChatPanel).jump_to_bottom()
 
     # ------------------------------------------------------------------ #
@@ -2234,6 +2450,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     @on(InputBar.TextChanged)
     def _on_text_changed_for_suggestions(self, event: InputBar.TextChanged) -> None:
+        self._workspace_picker.draft_changed(event.text)
         self._suggestions.on_text_changed(event.text)
 
     @on(InputBar.SuggestionNavigate)
@@ -2328,7 +2545,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if request.runs_commands and slash is not None and slash.name == "btw":
             if not slash.arguments.strip():
                 return "command"
-            if self._btw.panel.running:
+            if self._btw.busy:
                 self._warn_slash_command(BTW_BUSY.bind())
                 return "taken"
             if self._model_unconfigured():
@@ -2448,6 +2665,285 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """Open the approval mode picker modal."""
         self._config_actions.on_approval_badge_clicked()
 
+    def _refresh_session_workspace(self) -> None:
+        self._workspace_indicator_folder_key = None
+        self._refresh_workspace()
+
+    def _refresh_workspace(self) -> None:
+        if not composed_live(self) or self._services.state_store is None:
+            return
+        if self._state.workspace.workspace_known:
+            self._sync_workspace_indicator()
+            # Reference folders hold shortcuts too: a workspace change that keeps the primary folder must read them now.
+            self._suggestions.follow_prompt_shortcut_folders()
+        # A restore's SessionReady comes before the restore is committed; SessionRestored binds the page.
+        if self._state.workspace.workspace_known and not self._state.session.restoring_session:
+            panel = self._workspace_page()
+            panel.set_session(
+                self._state.workspace.membership,
+                self._services.state_store,
+                self.chat_session_id,
+                self.chat_session_title,
+                registry=self._services.workspaces,
+            )
+        self._request_workspace_order()
+
+    @on(WorkspacePanel.OrderWanted)
+    def _workspace_order_wanted(self, event: WorkspacePanel.OrderWanted) -> None:
+        event.stop()
+        self._request_workspace_order()
+
+    def _request_workspace_order(self) -> None:
+        self._workspace_refresh_requested = True
+        if not self._workspace_refresh_pending:
+            self._workspace_refresh_pending = True
+            self._start_worker(self._read_workspace_snapshot)
+
+    async def _read_workspace_snapshot(self) -> None:
+        try:
+            # A refresh requested during a read may follow a registry write, so read again before publishing.
+            while self._workspace_refresh_requested and composed_live(self):
+                self._workspace_refresh_requested = False
+                cwd, current_id = self._workspace_cwd(), self._state.workspace.workspace_id
+                order = await run_abandonable(
+                    "icode-workspace-order",
+                    read_workspace_order,
+                    self._services.workspaces,
+                    cwd,
+                    current_id,
+                    self._workspace_order,
+                )
+                if composed_live(self) and not self._workspace_refresh_requested:
+                    if (cwd, current_id) != (self._workspace_cwd(), self._state.workspace.workspace_id):
+                        self._workspace_refresh_requested = True
+                        continue
+                    self._apply_workspace_order(order)
+                    if order.workspaces and not order.physical and order is not self._workspace_refining:
+                        self._workspace_refining = order
+                        self._refine_workspaces(order)
+        except Exception:
+            logger.warning("Could not read workspace order", exc_info=True)
+        finally:
+            self._workspace_refresh_pending = False
+
+    @work(group="workspace-order", exclusive=True, exit_on_error=False)
+    async def _refine_workspaces(self, order: WorkspaceOrder) -> None:
+        try:
+            refined = await run_abandonable("icode-workspace-order", refine_workspace_order, order)
+            if self._workspace_order is order:
+                self._apply_workspace_order(refined)
+        finally:
+            if self._workspace_refining is order:
+                self._workspace_refining = None
+
+    def _workspace_picker_read(self, order: WorkspaceOrder) -> None:
+        current = self._workspace_order
+        if order is current or (order.physical and current is not None and order.snapshot is not current.snapshot):
+            return
+        self._apply_workspace_order(order)
+        # An older in-flight read must reread before publishing over this picker snapshot.
+        if self._workspace_refresh_pending:
+            self._workspace_refresh_requested = True
+
+    @property
+    def _workspace_snapshot(self) -> RegistrySnapshot | None:
+        """The registry read the current workspace order was built from."""
+        return self._workspace_order.snapshot if self._workspace_order is not None else None
+
+    def _apply_workspace_order(self, order: WorkspaceOrder) -> None:
+        if not composed_live(self) or (order.cwd, order.current_id) != (
+            self._workspace_cwd(),
+            self._state.workspace.workspace_id,
+        ):
+            return
+        previous, listed = self._workspace_snapshot, self._workspace_order
+        self._workspace_order = order
+        self._apply_workspace_snapshot(order.snapshot, previous)
+        if listed is None or (listed.workspaces, listed.current_id) != (order.workspaces, order.current_id):
+            self._suggestions.refresh_open_choices()
+        if order is not listed:
+            self._workspace_page().workspace_order_changed(order)
+
+    def _apply_workspace_snapshot(self, snapshot: RegistrySnapshot, previous: RegistrySnapshot | None) -> None:
+        if not self._state.workspace.workspace_known:
+            return
+        if (
+            (previous.error if previous is not None else None) != snapshot.error
+            or previous is None
+            or previous.workspaces != snapshot.workspaces
+        ):
+            self._sync_workspace_indicator()
+
+    def _sync_workspace_indicator(self) -> None:
+        """Probe the indicator's folders again when they changed, then repaint it."""
+        folder_key = self._workspace_folder_key()
+        if folder_key != self._workspace_indicator_folder_key:
+            self._workspace_indicator_folder_key = folder_key
+            self._missing_workspace_folders = frozenset()
+            if folder_key[1]:
+                self._check_workspace_indicator_folders(folder_key)
+        self._refresh_workspace_indicator()
+
+    def _workspace_folder_key(self) -> tuple[str, tuple[str, ...]]:
+        workspace = self._state.workspace.membership
+        if workspace is None:
+            return "", ()
+        snapshot = self._workspace_snapshot
+        saved = snapshot.workspace(workspace.id) if snapshot is not None else None
+        folders = dict.fromkeys(
+            (
+                workspace.primary_cwd,
+                *(directory.path for directory in workspace.working_dirs),
+                *((directory.path for directory in saved.working_dirs) if saved is not None else ()),
+            )
+        )
+        return workspace.id, tuple(folders)
+
+    def _refresh_workspace_indicator(self) -> None:
+        if not self._state.workspace.workspace_known:
+            return
+        workspace = self._state.workspace.membership
+        snapshot = self._workspace_snapshot
+        key = self._workspace_folder_key()
+        missing = self._missing_workspace_folders if key == self._workspace_indicator_folder_key else frozenset()
+        installed = (
+            {workspace.primary_cwd, *(directory.path for directory in workspace.working_dirs)}
+            if workspace is not None
+            else set()
+        )
+        state = workspace_text.compute_workspace_indicator_state(
+            self._language_localizer(),
+            workspace.name if workspace is not None else None,
+            tuple(folder for folder in key[1] if folder in installed or folder in missing),
+            missing,
+            snapshot.error.display_message if snapshot is not None and snapshot.error is not None else None,
+        )
+        self.query_one(StatusBar).set_workspace(state)
+
+    def _check_workspace_indicator_folders(self, key: tuple[str, tuple[str, ...]]) -> None:
+        if key not in self._workspace_probes:
+            self._workspace_probes.add(key)
+            self._probe_workspace_folders(key)
+
+    @work(group="workspace-tooltip", exit_on_error=False)
+    async def _probe_workspace_folders(self, key: tuple[str, tuple[str, ...]]) -> None:
+        try:
+            missing = await run_abandonable(
+                "icode-workspace-folders", workspace_text.find_missing_tooltip_folders, key[1]
+            )
+        finally:
+            self._workspace_probes.discard(key)
+        if (
+            key == self._workspace_indicator_folder_key
+            and missing != self._missing_workspace_folders
+            and composed_live(self)
+        ):
+            self._missing_workspace_folders = missing
+            self._refresh_workspace_indicator()
+
+    def _workspace_page(self) -> WorkspacePanel:
+        """The sidebar's Workspace page, looked up once: the first query after the chat changes walks every widget."""
+        if self._workspace_panel is None:
+            self._workspace_panel = self.query_one(WorkspacePanel)
+        return self._workspace_panel
+
+    def _workspace_session_loaded(self, session_id: str, meta: SessionMeta) -> None:
+        """A restored chat's saved time and surface, as its row in the session list has them."""
+        if composed_live(self) and isinstance(meta, ChatSessionMeta):
+            self._workspace_page().current_session_saved(session_id, meta.updated_at, meta.last_surface)
+
+    def _workspace_session_saved(self, event: SessionSaved) -> None:
+        if composed_live(self) and event.session_id:
+            panel = self._workspace_page()
+            if event.updated_at is None:
+                # The first /btw archive has its own persisted title and ordering time.
+                panel.refresh_sessions()
+            else:
+                panel.current_session_saved(event.session_id, event.updated_at, event.last_surface)
+
+    def _workspace_sessions_changed(self) -> None:
+        if composed_live(self):
+            self._workspace_page().refresh_sessions()
+
+    async def _start_workspace_session(self, event: SessionNew, is_current: Callable[[], bool]) -> bool:
+        previous = self.chat_session_id
+        await self._sessions.create_new_session(event, confirmation_is_current=is_current)
+        return bool(self.chat_session_id and self.chat_session_id != previous)
+
+    def _on_picker_screen_change(self, _screen: Screen) -> None:
+        self._workspace_picker.screen_changed()
+
+    async def _wait_after_workspace_edit(self) -> bool:
+        """Let a successful rebuild's final frame clear before preparing the picker again."""
+        from chrys.app.tui.screens.dialogs.agent_load import AgentLoadDialog
+
+        if not self._view_adapter.is_attached:
+            return False
+        top = self.app.screen
+        if top is self:
+            return True
+        if not isinstance(top, AgentLoadDialog) or not top.has_class("-success"):
+            return False
+
+        changed: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        signal = self.app.screen_change_signal
+
+        def settle(screen: Screen) -> None:
+            if not changed.done():
+                changed.set_result(screen is self)
+
+        signal.subscribe(top, settle, immediate=True)
+        try:
+            return await changed
+        finally:
+            signal.unsubscribe(top)
+
+    async def _confirm_workspace_switch(self, target: Workspace | None, created: bool) -> WorkspaceSwitchChoice:
+        if created:
+            # The definition is already saved while the user decides whether to enter it.
+            self._refresh_workspace()
+        return await self._workspace_actions.confirm_workspace_switch(target, created)
+
+    @on(WorkspacePanel.SessionSelected)
+    def _workspace_session_selected(self, event: WorkspacePanel.SessionSelected) -> None:
+        event.stop()
+        if not composed_live(self) or not self._workspace_page().can_restore_session(event.session_id):
+            return
+        if self._state.submit.active:
+            # The same notice typing gets while a message is still being sent.
+            self._view_adapter.flash_submit_still_sending()
+            return
+        if not self._workspace_picker.busy(workspace_text.SESSION_BUSY):
+            from chrys.app.tui.screens.sessions import ChatSessionPick
+
+            selection = (
+                event.session_id if event.snapshot is None else ChatSessionPick(event.session_id, event.snapshot)
+            )
+            self._start_worker(partial(self._restore_session_or_flash, selection))
+
+    @on(WorkspacePanel.EditRequested)
+    def _workspace_edit_requested(self, event: WorkspacePanel.EditRequested) -> None:
+        event.stop()
+        if composed_live(self) and not self._workflow.workflow_mode:
+            self._workspace_picker.edit(event.workspace)
+
+    @on(WorkspacePanel.NewSessionRequested)
+    def _workspace_new_session_requested(self, event: WorkspacePanel.NewSessionRequested) -> None:
+        event.stop()
+        if composed_live(self) and not self._workflow.workflow_mode:
+            self._workspace_picker.new_session(event.workspace_id)
+
+    @on(StatusBar.WorkspaceHovered)
+    def _on_workspace_hovered(self) -> None:
+        key = self._workspace_indicator_folder_key
+        if key is not None and key[1]:
+            self._check_workspace_indicator_folders(key)
+
+    @on(StatusBar.WorkspaceTagClicked)
+    def _on_workspace_tag_clicked(self, _event: StatusBar.WorkspaceTagClicked) -> None:
+        if not self._workflow.workflow_mode:
+            self._workspace_picker.open()
+
     @on(StatusBar.ProfileTagClicked)
     def _on_profile_tag_clicked(self, _event: StatusBar.ProfileTagClicked) -> None:
         """Open the agent picker modal."""
@@ -2463,7 +2959,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_selector_busy(self, event: StatusBar.SelectorBusy) -> None:
         """Explain why a selector ignored a click during a run."""
         if not self._workflow.workflow_mode:
-            self._config_actions.on_selector_busy(event.selector)
+            if event.selector == "workspace":
+                self._workspace_picker.busy()
+            else:
+                self._config_actions.on_selector_busy(event.selector)
 
     @work(thread=False)
     async def _switch_model_profile(self, profile_id: str) -> None:
@@ -2546,7 +3045,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         finalize_failures = coordinator.finalize_failures if coordinator is not None else 0
         while True:
             writes = queue.save_generation
-            if not await queue.flush(notify_on_failure=True):
+            if not await queue.flush():
                 return
             coordinator = self._existing_settings_coordinator()
             if coordinator is not None:
@@ -2661,7 +3160,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._settings_persistence().schedule(settings.to_settings_patch())
 
     async def _flush_settings_save(self) -> None:
-        """Force any debounced settings write to complete now."""
+        """Force any debounced settings write to complete before the app ends."""
+        self._quitting = True
         await self._settings_persistence().flush()
 
     def _open_agent_config(self) -> None:
@@ -2790,6 +3290,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             input_bar.unlock_and_keep()
         # Loading hides the trajectory key; nothing else refreshes the footer when it ends.
         self._sync_main_bindings()
+        self._sync_btw_composer()
 
     def _set_has_messages(self, has: bool) -> None:
         if MainScreen._reactive_state_ready(self):
@@ -2812,6 +3313,157 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             # key to the next namespace (the app-level ctrl+c quit hint).
             raise SkipAction
 
+    def _pending_selection_history(self) -> tuple[ChatPanel, object, HistorySelectionRange] | None:
+        state = self._fallback_select_state
+        if state is None:
+            return self._chat_selection.pending_history()
+        panel = self.query_one_optional(ChatPanel)
+        if panel is not None:
+            snapshot = self._fallback_select_snapshot
+            if snapshot is not None and (selection := snapshot.selection_range) is not None:
+                if not self._matches_history_selection(state):
+                    self.clear_selection()
+                    return None
+                return panel, state, selection
+            if (selection := self._chat_selection.pending_fallback_history(panel, state)) is not None:
+                return panel, state, selection
+        return None
+
+    def _matches_history_selection(self, selection: object) -> bool:
+        if isinstance(selection, SelectState):
+            captured = self._fallback_select_snapshot
+            snapshot = selection if captured is None else captured.state
+            anchors = captured.anchors if captured is not None else None
+            return (
+                selection is self._fallback_select_state
+                and snapshot.is_attached_to_dom()
+                and snapshot.end is not None
+                and (anchors is None or anchors.is_attached)
+                and all(
+                    leaf is None or leaf.is_attached
+                    for leaf in (snapshot.start.content_widget, snapshot.end.content_widget)
+                )
+            )
+        return self._chat_selection.matches_history_selection(selection)
+
+    def _matching_history_preparation(self) -> _HistorySelectionPreparation | None:
+        preparation = self._history_selection_preparation
+        if preparation is not None and self._matches_history_selection(preparation.selection):
+            return preparation
+        return None
+
+    def defer_selected_text(self, action: Callable[[], object], *, key: Hashable | None = None) -> bool:
+        """Run a selection action after cold history has been laid out."""
+        action_key = action if key is None else key
+        if (preparation := self._matching_history_preparation()) is not None:
+            preparation.actions.setdefault(action_key, action)
+            return True
+        pending = self._pending_selection_history()
+        if pending is None:
+            return False
+        panel, selection, selection_range = pending
+        if isinstance(selection, SelectState) and self._fallback_select_snapshot is None:
+            snapshot = self._chat_selection.capture_fallback_selection(panel, selection, selection_range)
+            self._fallback_select_snapshot = snapshot
+            selection_range = snapshot.selection_range or selection_range
+        self._release_history_selection()
+        self._history_selection_panel = panel
+        panel.history_selection_changed(True, selection=selection_range)
+        preparation = _HistorySelectionPreparation(panel, selection, selection_range, {action_key: action})
+        self._history_selection_preparation = preparation
+
+        preparation.cancel = self.run_worker(
+            partial(self._prepare_history_selection, preparation),
+            name="prepare chat selection",
+            exit_on_error=False,
+        ).cancel
+        return True
+
+    async def _prepare_history_selection(self, preparation: _HistorySelectionPreparation) -> None:
+        try:
+            await preparation.panel.prepare_history_selection()
+        except Exception, asyncio.CancelledError:
+            if self._history_selection_preparation is preparation:
+                preparation.cancel = None
+                self._release_history_selection()
+            raise
+        if self._history_selection_preparation is preparation:
+            preparation.cancel = None
+            preparation.panel.refresh(layout=True)
+
+    def _finish_history_selection(self) -> None:
+        preparation = self._history_selection_preparation
+        if preparation is None:
+            return
+        selection = preparation.selection
+        if not self._matches_history_selection(selection):
+            self._release_history_selection()
+            return
+        if preparation.cancel is not None:
+            return
+        committed: dict[Widget, Selection] | None = None
+        if isinstance(selection, SelectState):
+            if not preparation.panel.region:
+                return
+            snapshot = self._fallback_select_snapshot
+            state = self._chat_selection.restore_fallback_selection(
+                preparation.panel, selection if snapshot is None else snapshot.state
+            )
+            anchors = snapshot.anchors if snapshot is not None else None
+            if preparation.panel.selection_needs_history_layout(*preparation.selection_range):
+                return
+            selections = self._chat_selection.fallback_selections(
+                preparation.panel,
+                state,
+                preparation.selection_range,
+                excluded_leaf=snapshot.excluded_leaf if snapshot is not None else None,
+                anchors=anchors,
+                complete=True,
+            )
+            if selections == self.selections:
+                # Dict equality ignores order, so Textual's reactive setter
+                # would retain the old visual ordering. Copy needs document order.
+                self.set_reactive(Screen.selections, selections)
+            else:
+                self.selections = selections
+            # The widget range now owns the selection. These pointer
+            # coordinates describe only the viewport where the drag ended.
+            committed = self.selections
+            self._fallback_select_state = None
+            self._fallback_select_snapshot = None
+        elif self._pending_selection_history() is not None:
+            return
+        self._history_selection_preparation = None
+        try:
+            for action in preparation.actions.values():
+                matches = (
+                    self.selections is committed
+                    if committed is not None
+                    else self._matches_history_selection(selection)
+                )
+                if not matches:
+                    break
+                action()
+        finally:
+            # Showing the quote popup can reflow synchronously. Keep the
+            # prepared range available until copy and quote have both run.
+            if self._history_selection_preparation is None and self._history_selection_panel is preparation.panel:
+                preparation.panel.history_selection_applied()
+
+    def _release_invisible_history_selection(self, panel: ChatPanel) -> None:
+        if self._history_selection_preparation is not None:
+            return
+        pick = self._pending_quote_pick
+        popup = self._quote_popup()
+        if pick is not None and pick[1] is panel and popup is not None and popup.is_shown:
+            # The pill may have appeared while an anchored shrink is still settling.
+            return
+        selections = self.selections
+        if not any(
+            widget in selections and panel in widget.ancestors_with_self for widget in self._compositor.visible_widgets
+        ):
+            self._release_history_selection()
+
     def get_selected_text(self) -> str | None:
         """Get selected text, excluding tool-renderer UI chrome and results.
 
@@ -2819,6 +3471,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         the transcript; the full anchored range is extracted here, once, from
         the logical selection model.
         """
+        if self._matching_history_preparation() is not None or self._pending_selection_history() is not None:
+            return None
         chat_text = self._chat_selection.extract_text()
         if chat_text is not None:
             return chat_text
@@ -2942,6 +3596,18 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def action_sessions(self) -> None:
         """Open the sessions modal (F1)."""
         self._navigation.sessions()
+
+    async def _restore_session_or_flash(self, selection: SessionPick) -> None:
+        from chrys.app.tui.screens.sessions import ChatSessionPick
+
+        if isinstance(selection, ChatSessionPick):
+            request = await self._sessions.do_session_restore(
+                selection.session_id, workspace_snapshot=selection.workspace_snapshot
+            )
+        else:
+            request = await self._sessions.do_session_restore(selection)
+        if request is RestoreRequest.SKIPPED and self._state.submit.active and composed_live(self):
+            self._view_adapter.flash_submit_still_sending()
 
     def _clear_current_session(self) -> None:
         """/clear — confirm, then delete the current session and start fresh."""
@@ -3071,7 +3737,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._suggestions_active_for_bindings():
             self._suggestions.dismiss_suggestions()
             return
-        if self._chat_foreground() and self._btw.close_question():
+        if self._chat_foreground() and self._btw.handle_escape(
+            composer_focused=isinstance(self.focused, BtwFollowUpInput)
+        ):
             return
         # A prompt shortcut's message on its way (its commands running), once the overlays above are closed.
         if self._input_flow.withdraw_submit():
@@ -3170,7 +3838,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             and not shell.has_live_shell
             and self._can_switch_app_mode()
             and not self._workflow.workflow_mode
-            and not self._btw.panel.running
+            and not self._btw.busy
             and not self._suggestions.buddy_command.busy
             and not any(
                 not worker.is_finished and (worker.node is self or isinstance(worker.node, BuddyPanel))
@@ -3251,6 +3919,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # The approval badge is the same in both app modes: one mode is chosen per launch.
         self.query_one(AppHeader).set_workflow_mode(self._workflow.workflow_mode)
         self._sync_main_bindings()
+        self._sync_btw_composer()
+
+    def _sync_btw_composer(self) -> None:
+        """The card's composer follows the chat's usability: no follow-ups in workflow mode
+        or while the agent is rebuilding (their submits are refused; this says so visually)."""
+        self._btw.panel.set_composer_enabled(not self._workflow.workflow_mode and not self._state.run.agent_loading)
 
     async def _on_execution_changed(self, _event: ExecutionChanged) -> None:
         if not composed_live(self):

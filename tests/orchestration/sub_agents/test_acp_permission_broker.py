@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 from acp.exceptions import RequestError
@@ -31,10 +32,12 @@ from chrys.foundation.models.ask_user import AskUserAnswer, AskUserOption, AskUs
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.trajectory.event_types import EventType, WaitCategory
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.orchestration.invoker import acp_protocol
 from chrys.orchestration.invoker.acp_protocol import AcpPermissionBroker, AcpUpdateTranslator
 from chrys.orchestration.invoker.contracts import AbortCause
 from chrys.orchestration.invoker.resources import OperationLifetime
-from chrys.service.approval.judge import JudgeVerdict
+from chrys.service.approval.arbitration import ApprovalJudgeInput
+from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.trajectory.approvals import ApprovalDecider
@@ -781,3 +784,137 @@ async def test_request_after_abort_latched_is_refused_without_publishing(channel
 
     assert channel.is_cancelled(await channel.request(broker))
     assert opened == []
+
+
+@_channels
+async def test_abort_and_cancel_during_opening_publish_emits_single_cancellation(channel: _WaitChannel) -> None:
+    """Aborting and cancelling waits while the opening publish runs emits exactly one cancellation."""
+    bus = EventBus()
+    sink = FakeSink()
+    broker = make_broker(
+        bus,
+        [ApprovalMode.MANUAL],
+        timeout=None,
+        trajectory_context=make_context(sink),
+        trajectory_boundary_operation_id=new_analytics_id(),
+    )
+    opened = await capture_events(bus, channel.opened)
+    closed = await capture_events(bus, channel.closed)
+
+    async def abort_during_open(_event: Any) -> None:
+        broker.mark_aborted()
+        await broker.cancel_pending_waits()
+
+    await bus.subscribe(channel.opened, abort_during_open)
+    try:
+        outcome = await channel.request(broker)
+    finally:
+        await bus.unsubscribe(channel.opened, abort_during_open)
+        await broker.close()
+
+    assert channel.is_cancelled(outcome)
+    assert len(opened) == 1
+    assert [event.request_id for event in closed] == [opened[0].request_id]
+    assert channel.pending(broker) == {}
+    key, value = channel.cancelled_payload
+    assert sink.only(channel.finished_event).payload[key] == value
+    sink.assert_operations_settled()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "abort_without_cancel",
+        "cancel_then_cancelled_error",
+        "cancel_then_base_error",
+        "live_base_error",
+        "cancel_then_judge_setup_error",
+        "live_judge_setup_error",
+    ],
+)
+async def test_permission_opening_exits_preserve_single_cancellation_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Opening/post-opening exits publish ApprovalCancelled once if live and never duplicate cancel_pending_waits."""
+
+    class _OpeningFailure(BaseException):
+        pass
+
+    bus = EventBus()
+    sink = FakeSink()
+    is_judge_mode = mode in ("cancel_then_judge_setup_error", "live_judge_setup_error")
+    boundary_id = new_analytics_id()
+    if is_judge_mode:
+        turn_context = TurnContextHolder()
+        turn_context.replace(["original prompt"])
+        broker = AcpPermissionBroker(
+            event_bus=bus,
+            session_id="parent",
+            caller_name="External",
+            mode_getter=lambda: ApprovalMode.AUTO,
+            turn_context=turn_context,
+            workspace_roots=["/workspace"],
+            workspace_cwd="/workspace",
+            approval_judge=create_autospec(ApprovalJudge, instance=True),
+            ask_user_timeout_seconds=None,
+            trajectory_context=make_context(sink),
+            trajectory_boundary_operation_id=boundary_id,
+        )
+    else:
+        broker = make_broker(
+            bus,
+            [ApprovalMode.MANUAL],
+            timeout=None,
+            trajectory_context=make_context(sink),
+            trajectory_boundary_operation_id=boundary_id,
+        )
+    opened = await capture_events(bus, ApprovalRequest)
+    closed = await capture_events(bus, ApprovalCancelled)
+
+    if is_judge_mode:
+        monkeypatch.setattr(
+            acp_protocol,
+            "ApprovalJudgeInput",
+            create_autospec(ApprovalJudgeInput, side_effect=RuntimeError("judge setup boom")),
+        )
+
+    async def on_open(_event: ApprovalRequest) -> None:
+        if mode == "abort_without_cancel":
+            broker.mark_aborted()
+        elif mode == "cancel_then_cancelled_error":
+            await broker.cancel_pending_waits()
+            raise asyncio.CancelledError
+        elif mode == "cancel_then_base_error":
+            await broker.cancel_pending_waits()
+            raise _OpeningFailure("opening boom")
+        elif mode == "live_base_error":
+            raise _OpeningFailure("opening boom")
+        elif mode == "cancel_then_judge_setup_error":
+            await broker.cancel_pending_waits()
+
+    await bus.subscribe(ApprovalRequest, on_open)
+    try:
+        if mode in ("cancel_then_base_error", "live_base_error"):
+            with pytest.raises(_OpeningFailure, match="opening boom"):
+                await _request_permission(broker)
+            expected_reason = "failed"
+        elif is_judge_mode:
+            with pytest.raises(RuntimeError, match="judge setup boom"):
+                await _request_permission(broker)
+            expected_reason = "failed"
+        else:
+            outcome = await _request_permission(broker)
+            assert outcome.action == "cancelled"
+            expected_reason = "cascade_abort" if mode == "abort_without_cancel" else "cancelled"
+    finally:
+        await bus.unsubscribe(ApprovalRequest, on_open)
+        await broker.close()
+
+    assert len(opened) == 1
+    assert [event.request_id for event in closed] == [opened[0].request_id]
+    assert broker._permission_waits == {}
+    resolved = sink.only(EventType.APPROVAL_RESOLVED).payload
+    assert resolved["decider"] == ApprovalDecider.NONE
+    assert resolved["reason_code"] == expected_reason
+    sink.assert_operations_settled()

@@ -15,7 +15,15 @@ from textual.widget import Widget
 from textual.widgets import Button, Static, TextArea
 
 from chrys.app.tui import i18n as tui_i18n
-from chrys.app.tui.widgets.btw import BtwAnswer, BtwPage, BtwPanel, BtwQuestion, BtwThinking, ChatColumn
+from chrys.app.tui.widgets.btw import (
+    BtwAnswer,
+    BtwFollowUpInput,
+    BtwPage,
+    BtwPanel,
+    BtwQuestion,
+    BtwThinking,
+    ChatColumn,
+)
 from chrys.app.tui.widgets.chat.messages import AgentMessage, MessageCopyButton, UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
@@ -86,7 +94,13 @@ def _in_view(page: BtwPage, widget: Widget) -> bool:
     return page.scroll_y <= widget.virtual_region.y < page.scroll_y + page.scrollable_content_region.height
 
 
-@pytest.mark.parametrize("size", [(60, 24), (120, 36)])
+def _lands_on_its_bottom(page: BtwPage, target: Widget) -> bool:
+    """Whether the terminal landing shows *target*'s last row as the window's last visible row."""
+    height = page.scrollable_content_region.height
+    return page.scroll_y == min(max(target.virtual_region.bottom - height, 0), page.max_scroll_y)
+
+
+@pytest.mark.parametrize("size", [(60, 30), (120, 42)])
 async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_close_visible(
     tmp_path: Path, size: tuple[int, int]
 ) -> None:
@@ -124,7 +138,9 @@ async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_cl
         # The controls sit on the row under the card's title, above the page: the question's header keeps its row.
         assert close.region.y == panel.content_region.y == panel.region.y + 1
         assert page.region.y == close.region.y + 1
-        assert page.region.bottom == panel.content_region.bottom
+        # The composer owns the rows under the thread's page, inside the same card.
+        assert page.region.bottom == panel.query_one("#btw-input-row").region.y - 1
+        assert page.region.bottom < panel.content_region.bottom
         controls = panel.query_one("#btw-history-controls")
         row = app.screen._compositor.render_strips()[close.region.y].text
         # Nothing else on that row: it is the blank between the title and the question.
@@ -184,9 +200,7 @@ async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_cl
 
 
 @pytest.mark.parametrize("long_question", [False, True])
-async def test_reopened_side_question_starts_at_its_top_unless_the_question_hides_its_answer(
-    tmp_path: Path, long_question: bool
-) -> None:
+async def test_reopened_side_question_lands_on_its_latest_round(tmp_path: Path, long_question: bool) -> None:
     app = make_chrys_app(tmp_path)
     async with app.run_test(size=(120, 36)) as pilot:
         panel = app.screen.query_one(BtwPanel)
@@ -682,7 +696,7 @@ async def test_closing_while_a_failed_answer_is_taken_away_lets_its_finish_retur
         )
 
 
-@pytest.mark.parametrize("size", [(60, 24), (80, 24)])
+@pytest.mark.parametrize("size", [(60, 32), (80, 32)])
 @pytest.mark.parametrize("outcome", ["waiting", "failed", "answer", "record"])
 @pytest.mark.parametrize("long_question", [False, True])
 async def test_wrapped_chinese_question_reveals_output_after_layout_settles(
@@ -702,16 +716,23 @@ async def test_wrapped_chinese_question_reveals_output_after_layout_settles(
                 lambda: shown_question(panel) == question and screen_is_settled(app, app.screen), pilot=pilot
             )
             if outcome == "failed":
-                panel.fail("shown")
+                # The notice lands on the geometry a resize leaves, as it would after one.
                 await resize_when_settled(pilot, *size)
+                panel.fail("shown")
             elif outcome == "answer":
                 await panel.finish("shown", "完整回答。")
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         target = panel.query_one(
             BtwThinking if outcome == "waiting" else "#btw-error" if outcome == "failed" else BtwAnswer
         )
-        assert _in_view(page, target), (page.scroll_y, target.virtual_region, page.scrollable_content_region)
-        assert (page.scroll_y > 0) == long_question
+        if outcome == "waiting":
+            # The interim row keeps reveal's anchoring: its first row stays in view.
+            assert _in_view(page, target), (page.scroll_y, target.virtual_region, page.scrollable_content_region)
+            assert (page.scroll_y > 0) == long_question
+        else:
+            # Terminal content lands on its own end, wherever its reader was.
+            assert target.display
+            assert _lands_on_its_bottom(page, target)
 
 
 async def test_a_repeated_completion_shows_one_answer(tmp_path: Path) -> None:
@@ -763,7 +784,7 @@ async def test_copying_the_answer_gives_it_as_written(tmp_path: Path, monkeypatc
         "chrys.app.tui.widgets.chat.messages.copy_text_to_clipboards", lambda _app, text: copied.append(text)
     )
     app = make_chrys_app(tmp_path)
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with app.run_test(size=(120, 44)) as pilot:
         panel = app.screen.query_one(BtwPanel)
         written = "```make\nall:\n\t@echo ok\n```\n"
         await panel.show_record("tabs", SideQuestionEntry("2026-11-10T10:00:00+00:00", "How?", written))
@@ -777,8 +798,10 @@ async def test_copying_the_answer_gives_it_as_written(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.parametrize("outcome", ["answer", "failed"])
-async def test_what_lands_after_the_reader_scrolled_up_is_brought_into_view(tmp_path: Path, outcome: str) -> None:
-    """Scrolled back up to the question while it waited, the reader still sees the answer or the failure land."""
+async def test_what_lands_after_the_reader_scrolled_up_pulls_the_page_to_its_bottom(
+    tmp_path: Path, outcome: str
+) -> None:
+    """Scrolled back up to the question while it waited, the landing still reaches the page's bottom once."""
     app = make_chrys_app(tmp_path, settings=Settings(locale="zh-Hans"))
     async with app.run_test(size=(80, 24)) as pilot:
         panel = app.screen.query_one(BtwPanel)
@@ -795,20 +818,76 @@ async def test_what_lands_after_the_reader_scrolled_up_is_brought_into_view(tmp_
             panel.fail("waiting")
 
         target = panel.query_one(BtwAnswer if outcome == "answer" else "#btw-error")
-        await wait_for(lambda: _in_view(page, target) and screen_is_settled(app, app.screen), pilot=pilot)
-        # Brought in once: scrolling away afterwards is left alone.
+        # The landing shows the target's end, even after the reader scrolled up.
+        await wait_for(
+            lambda: target.display and _lands_on_its_bottom(page, target) and page.scroll_y > 0,
+            pilot=pilot,
+            description="the landing shows the target's end at the page's bottom",
+        )
+        # One-shot: scrolling away afterwards is the reader's own.
         page.scroll_to(y=0, animate=False)
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         assert page.scroll_y == 0
+
+
+async def test_terminal_content_lands_on_the_newest_rounds_end(tmp_path: Path) -> None:
+    """Answers, notices and reopened threads land on their own end, once, wherever the reader was."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(80, 24)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        tall = "\n\n".join(f"Paragraph {index} of a tall turn." for index in range(30))
+        entries = (
+            SideQuestionEntry("2026-11-10T10:00:00+00:00", "First?", tall, "t-1"),
+            SideQuestionEntry("2026-11-11T10:00:00+00:00", "Second?", "A short second answer.", "t-1"),
+        )
+        await panel.show_thread("shown", entries, "t-1")
+        await wait_for(
+            lambda: (
+                screen_is_settled(app, app.screen)
+                and page.max_scroll_y > 0
+                and _lands_on_its_bottom(page, panel.query(BtwAnswer)[-1])
+            ),
+            pilot=pilot,
+            description="the reopened thread lands on its newest round's end",
+        )
+
+        # The reader scrolled back up; a follow-up round's answer still lands on its end.
+        page.scroll_to(y=0, animate=False)
+        await wait_for(lambda: page.scroll_y == 0 and screen_is_settled(app, app.screen), pilot=pilot)
+        panel.begin("round", "Third?", thread_id="t-1", append=True)
+        await panel.finish("round", f"A third answer.\n\n{tall}")
+        await wait_for(
+            lambda: _lands_on_its_bottom(page, panel.query(BtwAnswer)[-1]) and page.scroll_y > 0,
+            pilot=pilot,
+            description="the landed answer fills the page's bottom",
+        )
+        # One-shot: the reader who scrolls away afterwards keeps their place.
+        page.scroll_to(y=0, animate=False)
+        await wait_for(lambda: page.scroll_y == 0 and screen_is_settled(app, app.screen), pilot=pilot)
+
+        # A landing notice is terminal content too: it lands on its own end.
+        panel.begin("again", "Fourth?", thread_id="t-1", append=True)
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        panel.fail("again")
+        notice = panel.query_one("#btw-error", Static)
+        await wait_for(
+            lambda: _lands_on_its_bottom(page, notice) and page.scroll_y > 0,
+            pilot=pilot,
+            description="the landing notice fills the page's bottom",
+        )
 
 
 async def test_labels_switched_to_a_wider_language_paint_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Opened in Chinese, the labels are two cells wide; in English each takes its own width, painted whole."""
     monkeypatch.setattr(tui_i18n, "persist_locale", lambda _locale: None)
     app = make_chrys_app(tmp_path, settings=Settings(locale="zh-Hans"))
-    async with app.run_test(size=(80, 24)) as pilot:
+    async with app.run_test(size=(80, 30)) as pilot:
         panel = app.screen.query_one(BtwPanel)
         await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "为什么?", "因为。"))
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        # The record lands on its answer's end; this test paints both headers, so read from the top.
+        panel.query_one(BtwPage).scroll_home(animate=False)
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         # Chinese first, so the switch below is a real one.
         assert rich_plain(panel.query_one(BtwQuestion).query_one(".message-header", Static).render()) == "问题"
@@ -824,10 +903,10 @@ async def test_labels_switched_to_a_wider_language_paint_whole(tmp_path: Path, m
 @pytest.mark.parametrize(
     ("size", "locale", "position", "labels"),
     [
-        ((76, 26), "en", (0, 1), ["Question", "Copy"]),
-        ((80, 24), "en", (122, 456), ["Question", "Copy"]),
-        ((80, 24), "zh-Hans", (122, 456), ["问题", "复制"]),
-        ((60, 24), "zh-Hans", (0, 1), ["问题", "复制"]),
+        ((76, 30), "en", (0, 1), ["Question", "Copy"]),
+        ((80, 30), "en", (122, 456), ["Question", "Copy"]),
+        ((80, 30), "zh-Hans", (122, 456), ["问题", "复制"]),
+        ((60, 30), "zh-Hans", (0, 1), ["问题", "复制"]),
     ],
 )
 async def test_the_question_header_paints_whole_under_the_controls(
@@ -839,6 +918,9 @@ async def test_the_question_header_paints_whole_under_the_controls(
         panel = app.screen.query_one(BtwPanel)
         await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "Why?", "Because."))
         panel.set_history_position(*position, "2026-11-10T10:00:00+00:00")
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        # The record lands on its answer's end; this test paints the question's header, so read from the top.
+        panel.query_one(BtwPage).scroll_home(animate=False)
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         strips = app.screen._compositor.render_strips()
         y = panel.query_one(BtwQuestion).region.y
@@ -946,7 +1028,9 @@ async def test_what_lands_under_a_long_question_shows_its_text_without_a_jump(
         assert landed in _shown_rows(app, page)
 
 
-async def test_tab_reaches_the_card_controls_and_clicking_its_text_keeps_typing_in_the_input(tmp_path: Path) -> None:
+async def test_tab_reaches_the_card_controls_and_clicking_its_text_hands_typing_to_the_composer(
+    tmp_path: Path,
+) -> None:
     app = make_chrys_app(tmp_path)
     async with app.run_test(size=(100, 24)) as pilot:
         panel = app.screen.query_one(BtwPanel)
@@ -955,7 +1039,7 @@ async def test_tab_reaches_the_card_controls_and_clicking_its_text_keeps_typing_
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         page = panel.query_one(BtwPage)
         close = panel.query_one("#btw-close", Button)
-        chat_input = app.screen.query_one("#chat-input", TextArea)
+        composer = panel.query_one(BtwFollowUpInput)
 
         visited: list[Widget | None] = []
         for _ in range(len(app.screen.focus_chain) + 1):
@@ -969,7 +1053,58 @@ async def test_tab_reaches_the_card_controls_and_clicking_its_text_keeps_typing_
         assert not [widget for widget in visited if widget is not None and page in widget.ancestors]
 
         await click_when_settled(pilot, panel.query_one(BtwAnswer).query_one(VirtualizedMarkdown), offset=(1, 0))
-        await wait_for(lambda: app.focused is chat_input, pilot=pilot, description="typing stays in the input")
+        await wait_for(
+            lambda: app.focused is composer,
+            pilot=pilot,
+            description="clicking the card's text hands typing to its composer",
+        )
+
+
+async def test_focus_composer_hands_the_keyboard_to_the_cards_input(tmp_path: Path) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 24)) as pilot:
+        panel = app.screen.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
+
+        panel.begin("focus", "Why?")
+
+        # Widget.focus() lands on the next pump: the hand-off is awaited, not assumed.
+        assert panel.focus_composer() is True
+        await wait_for(lambda: app.focused is composer, pilot=pilot, description="the composer takes the keyboard")
+
+
+async def test_focus_composer_leaves_a_hidden_card_alone(tmp_path: Path) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 24)):
+        panel = app.screen.query_one(BtwPanel)
+
+        assert panel.focus_composer() is False
+
+
+async def test_focus_composer_leaves_a_disabled_composer_alone(tmp_path: Path) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 24)) as _pilot:
+        panel = app.screen.query_one(BtwPanel)
+        composer = panel.query_one(BtwFollowUpInput)
+        panel.begin("focus", "Why?")
+        panel.set_composer_enabled(False)
+
+        assert panel.focus_composer() is False
+        assert app.focused is not composer
+
+
+async def test_the_card_and_chat_subtrees_stay_disjoint(tmp_path: Path) -> None:
+    """The focus guard routes by these subtrees: a layout that nests one in the other breaks it."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 24)):
+        chat = app.screen.query_one(ChatPanel)
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+
+        assert panel not in chat.walk_children(with_self=True)
+        assert chat not in panel.walk_children(with_self=True)
+        assert any(node is panel for node in page.ancestors_with_self)
+        assert not any(isinstance(node, ChatPanel) for node in page.ancestors_with_self)
 
 
 @pytest.mark.parametrize("position", [(None, 0), (0, 1), (122, 456)])
@@ -1010,3 +1145,89 @@ async def test_a_card_of_one_row_keeps_its_text_clear_of_the_controls(
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
         assert panel.has_class("-cramped")
         assert page.content_region.right <= controls.region.x
+
+
+@pytest.mark.parametrize("focus_target", ["composer", "page"])
+async def test_page_keys_scroll_the_side_card_while_it_has_focus(tmp_path: Path, focus_target: str) -> None:
+    """PageUp, PageDown and Ctrl+End scroll the card — not the main chat — while focus is inside the card."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        chat = app.screen.query_one(ChatPanel)
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        composer = panel.query_one(BtwFollowUpInput)
+
+        for index in range(25):
+            await chat.add_user_message(f"chat line {index}\n" * 3)
+        await wait_for(lambda: chat.max_scroll_y > 0 and screen_is_settled(app, app.screen), pilot=pilot)
+        chat.scroll_end(animate=False)
+
+        answer = "\n\n".join(f"side line {index}" for index in range(40))
+        await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "Why?", answer))
+        await wait_for(
+            lambda: page.max_scroll_y > 0 and page.scroll_y > 0 and screen_is_settled(app, app.screen),
+            pilot=pilot,
+            description="side card overflows and lands near bottom",
+        )
+
+        if focus_target == "composer":
+            assert panel.focus_composer() is True
+            await wait_for(lambda: app.focused is composer, pilot=pilot)
+        else:
+            page.focus()
+            await wait_for(lambda: app.focused is page, pilot=pilot)
+
+        chat_y = chat.scroll_y
+        card_y = page.scroll_y
+        await pilot.press("pageup")
+        await wait_for(lambda: page.scroll_y < card_y, pilot=pilot, description="PageUp scrolled the side card")
+        assert chat.scroll_y == chat_y
+
+        after_up = page.scroll_y
+        await pilot.press("pagedown")
+        await wait_for(lambda: page.scroll_y > after_up, pilot=pilot, description="PageDown scrolled the side card")
+        assert chat.scroll_y == chat_y
+
+        page.scroll_home(animate=False)
+        await wait_for(lambda: page.scroll_y == 0, pilot=pilot)
+        await pilot.press("ctrl+end")
+        await wait_for(
+            lambda: page.scroll_y == page.max_scroll_y,
+            pilot=pilot,
+            description="Ctrl+End jumped the side card to the bottom",
+        )
+        assert chat.scroll_y == chat_y
+
+        # Returning focus to the main input restores PageUp to the main chat.
+        app.screen.query_one("#chat-input", TextArea).focus()
+        await wait_for(lambda: app.focused is app.screen.query_one("#chat-input", TextArea), pilot=pilot)
+        card_bottom = page.scroll_y
+        await pilot.press("pageup")
+        await wait_for(lambda: chat.scroll_y < chat_y, pilot=pilot, description="PageUp scrolled the main chat")
+        assert page.scroll_y == card_bottom
+
+
+async def test_page_keys_in_a_short_side_card_do_not_scroll_the_main_chat(tmp_path: Path) -> None:
+    """When the focused card fits without scrolling, PageUp stays a no-op instead of scrolling the chat behind it."""
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(100, 44)) as pilot:
+        chat = app.screen.query_one(ChatPanel)
+        panel = app.screen.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        composer = panel.query_one(BtwFollowUpInput)
+
+        for index in range(25):
+            await chat.add_user_message(f"chat line {index}\n" * 3)
+        await wait_for(lambda: chat.max_scroll_y > 0 and screen_is_settled(app, app.screen), pilot=pilot)
+        chat.scroll_end(animate=False)
+
+        await panel.show_record("shown", SideQuestionEntry("2026-11-10T10:00:00+00:00", "Short?", "Yes."))
+        await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
+        assert page.max_scroll_y == 0
+        assert panel.focus_composer() is True
+        await wait_for(lambda: app.focused is composer, pilot=pilot)
+
+        chat_y = chat.scroll_y
+        await pilot.press("pageup")
+        await pilot.pause()
+        assert chat.scroll_y == chat_y

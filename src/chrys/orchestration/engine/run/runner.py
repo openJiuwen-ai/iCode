@@ -20,7 +20,6 @@ from chrys.orchestration.engine import trajectory as trajectory_recorder
 from chrys.orchestration.engine.execution import BARE_RETRY, RetryInput
 from chrys.orchestration.engine.rollback import capture_snapshot_writer
 from chrys.orchestration.engine.run.finalizer import PostRunOutcome, TurnFinalizer, _expire_current_run_scope
-from chrys.orchestration.engine.run.input_refs import format_skill_reference_reminder, parse_skill_reference
 from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
 from chrys.orchestration.engine.run.retry import RetryCoordinator
 from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
@@ -47,7 +46,6 @@ from chrys.service.trajectory.state import (
 if TYPE_CHECKING:
     from chrys.foundation.config.settings_store import SettingsHandle
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.events.types import RuntimeSkillDetails
     from chrys.kernel import Message
     from chrys.orchestration.engine.execution import CurrentRunInjectionWindow, CurrentRunScope
     from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
@@ -771,25 +769,13 @@ class TurnRunner:
         """Queue a system reminder when *text* starts with a loaded skill reference."""
         if self._current.loaded is None:
             return
-        reminder = self._skill_reference_reminder(text)
+        reminder = self._skills.reference_reminder(text)
         if reminder is None:
             return
         self._current.require_loaded().reminder_middleware.queue_hook_reminders(
             [reminder],
             for_next_turn=for_next_turn,
         )
-
-    def _skill_reference_reminder(
-        self,
-        text: str,
-        *,
-        skill_details: list[RuntimeSkillDetails] | None = None,
-    ) -> str | None:
-        """Return the skill-reference reminder for *text*, if it names a loaded skill."""
-        reference = parse_skill_reference(text, skill_details or self._current.manifest.runtime_details.skill_details)
-        if reference is None:
-            return None
-        return format_skill_reference_reminder(reference)
 
     def _complete_finalized_run(self, outcome: PostRunOutcome) -> str | None:
         """Synchronously finish retry dispatch, scope expiry, and recovery cleanup.

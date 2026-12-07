@@ -14,8 +14,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, get_tool_kind
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.kernel import Agent, AgentSession
 from chrys.service.agent_middleware import ApprovalMiddleware, AskUserMiddleware
+from chrys.service.agent_middleware.control.approval import ApprovalRoots
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
 from chrys.service.agent_middleware.response_validation import ResponseValidationMiddleware
 from chrys.service.agent_middleware.system_reminder import ReminderTurns, SystemReminderMiddleware
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.models.approval_evidence import AskUserEvidenceRegistry, InheritedApprovalContext
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.retry import RetryAttemptInfo
     from chrys.foundation.util.chrys_headers import RequestScope
@@ -122,11 +125,11 @@ class ApprovalInputs(TypedDict):
 
     reuse: NotRequired[ApprovalReuseBinding | None]
     approval_policy: ApprovalPolicy
+    allow_git_writes: Callable[[], bool]
     event_bus: EventBus
     session_id: NotRequired[str | None]
     tool_kinds: NotRequired[dict[str, str] | None]
     caller_name: NotRequired[str]
-    workspace_roots: NotRequired[list[str] | None]
     approval_mode: NotRequired[ApprovalMode]
     approval_judge: NotRequired[ApprovalJudge | None]
     approval_log_dir: NotRequired[Path | None]
@@ -134,9 +137,12 @@ class ApprovalInputs(TypedDict):
     dev_mode: NotRequired[bool]
     hook_manager: NotRequired[HookManager | None]
     profile_name: NotRequired[str]
-    session_archive_read_roots: NotRequired[list[Path] | None]
     turn_context: NotRequired[TurnContextHolder | None]
     extension_hooks: NotRequired[ExtensionToolHooks | None]
+    inherited_context: NotRequired[InheritedApprovalContext | None]
+    ask_user_registry: NotRequired[AskUserEvidenceRegistry | None]
+    workspace_roots: NotRequired[list[str] | None]
+    session_archive_read_roots: NotRequired[list[Path] | None]
 
 
 class AskUserInputs(TypedDict):
@@ -146,6 +152,7 @@ class AskUserInputs(TypedDict):
     session_id: NotRequired[str | None]
     caller_name: NotRequired[str]
     timeout_seconds: NotRequired[int | None]
+    evidence_registry: NotRequired[AskUserEvidenceRegistry | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,8 +205,8 @@ class KernelRuntime:
     injection: InjectionMiddleware | None = None
     validation: ResponseValidationMiddleware | None = None
 
-    def create_session(self) -> AgentSession:
-        return self.agent.create_session()
+    def create_session(self, *, scope_fingerprint: str | None = None) -> AgentSession:
+        return self.agent.create_session(scope_fingerprint=scope_fingerprint)
 
 
 def create_context(inputs: ContextInputs) -> ContextManager:
@@ -307,7 +314,14 @@ def create_runtime(
 
 
 async def create_approval(owner: Conversation, inputs: ApprovalInputs) -> ApprovalMiddleware:
-    approval = ApprovalMiddleware(**inputs)
+    options = inputs.copy()
+    roots = await run_abandonable(
+        "icode-workspace-folders",
+        ApprovalRoots.resolve,
+        options.pop("workspace_roots", None),
+        options.pop("session_archive_read_roots", None),
+    )
+    approval = ApprovalMiddleware(roots=roots, **options)
     await owner.own_or_release(approval.close)
     return approval
 

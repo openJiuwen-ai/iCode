@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind, copy_reminder_record
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
@@ -475,6 +476,7 @@ class InjectionMiddleware(ChatMiddleware):
                     msg = Message("user", [injection.text])
                     msg.additional_properties[HistoryMarkerKind.INJECTED_KEY] = True
                     msg.additional_properties[HistoryMarkerKind.INJECTION_ID_KEY] = consumption_id
+                    stamp_message_source(msg.additional_properties, "human_user")
                     ensure_analytics_item_id(
                         msg.additional_properties,
                         item_id=injection.analytics_item_id,

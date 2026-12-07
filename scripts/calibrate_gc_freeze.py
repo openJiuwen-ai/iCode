@@ -32,6 +32,7 @@ import sys
 import time
 import tracemalloc
 import weakref
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -135,7 +136,7 @@ class IntervalResult:
 
 @dataclass(frozen=True, slots=True)
 class CollapseCycle:
-    """One frozen completed-tool removal: its retained peak and the full reclaim after it."""
+    """One frozen completed-tool removal: lifecycle proof and diagnostic heap measurements."""
 
     retained_peak_bytes: int
     bytes_before_collapse: int
@@ -286,6 +287,10 @@ class _CalibrationEngine:
 
     def execution_busy(self) -> bool:
         return False
+
+    def reserve_slash_names(self, _names: Iterable[str]) -> None:
+        """The calibration backend has no skill dispatch to reserve commands against."""
+        return
 
     async def shutdown(self) -> None:
         return
@@ -969,6 +974,8 @@ async def _measure_tool_group_collapse(
         await pilot.pause()
     bytes_after_reclaim = tracemalloc.get_traced_memory()[0]
     descendant_reclaimed = not _weakref_alive(descendant_ref)
+    # Settling can allocate unrelated caches and hide the subtree's release in this net delta.
+    # Weak references prove reclamation; repeated settled heaps below bound retained growth.
     retained_peak_bytes = max(0, peak_bytes - bytes_after_reclaim)
     removal_reason_recorded = GcReclaimReason.STABLE_CONTENT_REMOVED.value in action_metrics.idle_reclaim_reasons
     result = CollapseCycle(
@@ -981,12 +988,7 @@ async def _measure_tool_group_collapse(
         reclaim_ms=action.duration_ms,
         reclaim_layout_ms=action.layout_ms,
         reclaim_layout_passes=action.layout_passes,
-        passed=(
-            descendant_alive_while_frozen
-            and descendant_reclaimed
-            and retained_peak_bytes > 0
-            and removal_reason_recorded
-        ),
+        passed=(descendant_alive_while_frozen and descendant_reclaimed and removal_reason_recorded),
     )
     group.collapsed = False
     for _ in range(100):

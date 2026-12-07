@@ -83,7 +83,7 @@ class AgentsScreen(BaseDialog[str | None]):
             if i > 0:
                 ol.add_option(None)
             label = p.display_name or p.name
-            is_current = label == self._current_profile
+            is_current = p.name == self._current_profile
             desc = wrap_description(p.description, content_width) if p.description else ""
             prefix = "◦ " if is_current else ""
             if is_current:

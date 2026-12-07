@@ -21,6 +21,7 @@ from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.util.bottom_follow import BottomFollow
 from chrys.app.tui.widgets import HatchedEmptyState
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.i18n import msg
 
 if TYPE_CHECKING:
@@ -284,6 +285,8 @@ class LogViewerScreen(BaseDialog[None]):
     """
 
     CSS_PATH = "screen.tcss"
+    # Below its minimum width the dialog takes the whole screen.
+    HORIZONTAL_BREAKPOINTS: list[tuple[int, str]] | None = [(0, "-narrow"), (60, "-regular")]  # noqa: RUF012 - Textual declares the base as an instance attribute.
 
     BINDINGS: ClassVar[list] = [
         localized_binding("escape", "dismiss", CLOSE_BINDING, show=True, priority=True),
@@ -319,7 +322,7 @@ class LogViewerScreen(BaseDialog[None]):
         with VerticalGroup(id="lv-container") as container:
             container.border_title = Text(render_str(widget_localizer(self), _LOG_VIEWER_TITLE.bind()))
             container.border_subtitle = Text(self._level_hint())
-            with TabbedContent(id="lv-tabs"):
+            with OverflowTabbedContent(id="lv-tabs"):
                 for module in MODULE_ORDER:
                     with TabPane(module, id=f"lv-tab-{module}"), VerticalGroup(classes="lv-log-stack"):
                         yield _make_log_widget(module)

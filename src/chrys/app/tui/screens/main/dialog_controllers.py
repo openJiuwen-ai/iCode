@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 _LOAD_TITLE_INITIALIZING = msg("tui.agent_load.title.initializing", fallback="Initializing Agent")
 _LOAD_TITLE_SWITCHING = msg("tui.agent_load.title.switching", fallback="Switching Agent")
 _LOAD_TITLE_RELOADING = msg("tui.agent_load.title.reloading", fallback="Reloading Agent")
-_LOAD_TITLE_WORKSPACE = msg("tui.agent_load.title.workspace", fallback="Loading Workspace")
+_LOAD_TITLE_WORKSPACE = msg("tui.agent_load.title.workspace", fallback="Changing Working Directory or Workspace")
 _LOAD_TITLE_STARTING_SESSION = msg("tui.agent_load.title.starting_session", fallback="Starting Session")
 _LOAD_TITLE_RESTORING_SESSION = msg("tui.agent_load.title.restoring_session", fallback="Restoring Session")
 _LOAD_TITLE_RESETTING_SESSION = msg("tui.agent_load.title.resetting_session", fallback="Resetting Session")
@@ -99,15 +99,6 @@ _LOAD_TITLES = {
 }
 
 
-@dataclass(frozen=True)
-class ApprovalBypassDecision:
-    """Immediate approval response produced by a dialog body builder."""
-
-    approved: bool
-    reason: str = ""
-    debug_reason: str = ""
-
-
 class ApprovalResponseWorker(Protocol):
     """Worker handle returned by the approval response publisher."""
 
@@ -139,7 +130,7 @@ class ApprovalDialogPort(Protocol):
 
     async def build_approval_body(self, event: ApprovalRequest) -> object | None: ...
 
-    def approval_body_bypass(self, body: object | None) -> ApprovalBypassDecision | None: ...
+    def approval_body_no_preview(self, body: object | None) -> str: ...
 
     def show_approval_dialog(
         self,
@@ -181,6 +172,8 @@ class ApprovalDialogPort(Protocol):
 
     async def publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None: ...
 
+    async def publish_no_preview(self, event: ApprovalRequest) -> None: ...
+
 
 class ApprovalQueueController:
     """Own the approval dialog queue and AUTO judge race state.
@@ -190,6 +183,8 @@ class ApprovalQueueController:
     approval drops it unseen, a flag queues it with its verdict, a cancel
     drops it. The header counts what waits there.
     """
+
+    _MAX_TERMINAL_REQUESTS = 512
 
     def __init__(
         self,
@@ -212,11 +207,18 @@ class ApprovalQueueController:
         self.dismissed_requests: set[str] = set()
         self.reviewed_dismissed_requests: set[str] = set()
         self.cancelled_requests: set[str] = set()
+        self._terminal_requests: dict[str, None] = {}
         self.deferred: dict[str, ApprovalRequest] = {}
         # Requests that need a person: manual, or flagged by the judge. Covers
         # queued requests too — the queue shows them one at a time, and a wait
         # the user cannot see yet is still a wait.
         self._awaiting_user: set[str] = set()
+
+    def _mark_terminal(self, request_id: str) -> None:
+        """Record a bounded cancellation tombstone so late verdicts/callbacks cannot revive *request_id*."""
+        self._terminal_requests[request_id] = None
+        while len(self._terminal_requests) > self._MAX_TERMINAL_REQUESTS:
+            self._terminal_requests.pop(next(iter(self._terminal_requests)))
 
     @property
     def awaiting_user(self) -> bool:
@@ -293,6 +295,7 @@ class ApprovalQueueController:
         # Publish the rejection even if another modal covers this one. Its
         # eventual dismissal callback must not publish a second response.
         self.cancelled_requests.add(request_id)
+        self._mark_terminal(request_id)
         self._port.dismiss_approval_dialog(dialog)
         self._port.handle_approval_response(request_id, False, "Human approval request timed out.")
         self.dialog_open = False
@@ -301,13 +304,19 @@ class ApprovalQueueController:
     async def on_request(self, event: ApprovalRequest) -> None:
         """Queue an approval request and show it when the queue is idle."""
         async with self.request_lock:
-            approval_body = await self._port.build_approval_body(event)
-            bypass = self._port.approval_body_bypass(approval_body)
-            if bypass is not None:
-                self._port.handle_approval_response(event.request_id, bypass.approved, bypass.reason)
-                suffix = f": {bypass.debug_reason}" if bypass.debug_reason else ""
-                self._port.debug("ApprovalRequest", f"{event.tool_name} (skipped dialog{suffix})")
+            if event.request_id in self._terminal_requests:
                 return
+            approval_body = await self._port.build_approval_body(event)
+            if event.request_id in self._terminal_requests:
+                return
+            no_preview = self._port.approval_body_no_preview(approval_body)
+            if no_preview:
+                if event.may_fail_unasked:
+                    # The producer starts its judge only after this returns, so the judge finds it answered.
+                    await self._port.publish_no_preview(event)
+                    self._port.debug("ApprovalRequest", f"{event.tool_name} (skipped dialog: {no_preview})")
+                    return
+                approval_body = None
 
             if approval_body is not None:
                 self.bodies[event.request_id] = approval_body
@@ -354,7 +363,7 @@ class ApprovalQueueController:
                 self._cancel_timeout(_req)
                 dialog = self.open_dialogs.pop(_req, None)
                 self._awaiting_user.discard(_req)
-                if _req in self.cancelled_requests:
+                if _req in self.cancelled_requests or _req in self._terminal_requests:
                     self.cancelled_requests.discard(_req)
                     return
                 if result is None:
@@ -413,6 +422,11 @@ class ApprovalQueueController:
     async def on_cancelled(self, event: ApprovalCancelled) -> None:
         """Dismiss or dequeue an abandoned request without publishing a response."""
         self._cancel_timeout(event.request_id)
+        # Record a bounded terminal marker synchronously before awaiting
+        # request_lock so an in-flight on_request awaiting build_approval_body
+        # observes cancellation on resume and never opens a dialog or publishes
+        # a stale no_preview callback.
+        self._mark_terminal(event.request_id)
         async with self.request_lock:
             # Every path below abandons the request, including the early
             # returns; the wait must not outlive them or the tab keeps its
@@ -448,7 +462,7 @@ class ApprovalQueueController:
 
     async def on_reviewed(self, event: ApprovalReviewed) -> None:
         """Deliver or cache an AUTO judge verdict."""
-        if event.request_id in self.cancelled_requests:
+        if event.request_id in self.cancelled_requests or event.request_id in self._terminal_requests:
             return
         label = self._render_message(
             _APPROVAL_AUTO_APPROVED_JUDGE.bind() if event.approved else _APPROVAL_FLAGGED.bind(reason=event.reason[:60])

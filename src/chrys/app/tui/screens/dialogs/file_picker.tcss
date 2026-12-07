@@ -4,6 +4,7 @@ FilePicker {
 
 FilePicker > #fsd-container {
     width: 80%;
+    min-width: 55;
     max-width: 110;
     height: 75%;
     background: $surface;
@@ -73,6 +74,16 @@ FilePicker #fsd-buttons > #fsd-cancel {
     margin-right: 0;
 }
 
-FilePicker.-narrow #fsd-buttons > Button {
+FilePicker.-tiny > #fsd-container {
+    width: 100%;
+    min-width: 0;
+}
+
+FilePicker.-tiny #fsd-sidebar {
+    max-width: 72%;
+}
+
+FilePicker.-narrow #fsd-buttons > Button,
+FilePicker.-tiny #fsd-buttons > Button {
     min-width: 10;
 }

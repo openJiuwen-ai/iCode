@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,6 +41,27 @@ from tests.support.workspace_registry import workspace_store as workspace_store
 
 TARGET = "0f1e2d3c-4b5a-4968-8776-655443322110"
 MISSING = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_run_warns_on_stderr_when_workspace_opens_without_a_reference(
+    registry, store, monkeypatch, tmp_path, capsys, as_json
+) -> None:
+    primary, reference = make_workdirs(tmp_path, "primary", "reference")
+    registry.create("Team", str(primary), [str(reference)])
+    reference.rmdir()
+    mock_headless_workspace_restore(monkeypatch, store)
+    args = ["hello", "-a", "Headless", "--workspace", "Team"]
+    args.append("--json" if as_json else "--quiet")
+    assert run_cli.main(args) == 0
+    out = capsys.readouterr()
+    message = f"Workspace “Team” has a missing reference folder: {reference}"
+    if as_json:
+        assert json.loads(out.err) == {"warning": message, "code": "workspace_reference_missing"}
+        assert json.loads(out.out)["result"] == "done"
+    else:
+        assert out.err.splitlines() == [f"Warning: {message}"]
+        assert out.out.strip() == "done"
 
 
 @pytest.mark.parametrize("where", ["start", "turn"])
@@ -243,6 +266,8 @@ def test_run_reports_workspace_launch_error_code(registry, monkeypatch, tmp_path
     monkeypatch.chdir(tmp_path)
     primary = tmp_path / "primary"
     primary.mkdir()
+    ids = iter(["a" * 31 + "1", "a" * 31 + "2"])
+    monkeypatch.setattr(registry_module, "uuid4", lambda: SimpleNamespace(hex=next(ids)))
     if failure != "workspace_not_found":
         registry.create("Team", str(primary))
     if failure == "workspace_registry_unreadable":
@@ -255,7 +280,7 @@ def test_run_reports_workspace_launch_error_code(registry, monkeypatch, tmp_path
         other = tmp_path / "other"
         other.mkdir()
         registry.create("Other", str(other))
-        selector = "ws_"
+        selector = "ws_" + "a" * 31
     assert run_cli.main(["hello", "-a", "Headless", "--workspace", selector, "-s", MISSING, "--json"]) == 1
 
     out = capsys.readouterr()
@@ -264,6 +289,8 @@ def test_run_reports_workspace_launch_error_code(registry, monkeypatch, tmp_path
     if failure == "workspace_not_found":
         # A mistyped selector is the user's own input, so the message names it.
         assert json.loads(out.err)["error"] == f"No workspace matches {selector}."
+    elif failure == "workspace_primary_missing":
+        assert json.loads(out.err)["error"] == f"The primary folder of workspace “Team”, {primary}, does not exist."
     assert not FakeHost.instances
     assert Path.cwd() == tmp_path
 
@@ -313,7 +340,8 @@ def test_run_workspace_moves_saved_session_and_reports_selection(registry, store
     assert registry.snapshot().workspace_id_for_session(sid) == second.id
 
 
-def test_run_keeps_a_newer_selection_during_implicit_leave(registry, store, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("explicit_workspace", [False, True], ids=["cwd", "workspace"])
+def test_run_rechecks_membership_before_restoring(registry, store, monkeypatch, tmp_path, capsys, explicit_workspace):
     from chrys.service.state.locks import ActiveSessionGuard
 
     b, c, reference = make_workdirs(tmp_path, "b", "c", "reference")
@@ -332,12 +360,46 @@ def test_run_keeps_a_newer_selection_during_implicit_leave(registry, store, monk
         return acquire(guard, session_id, **kwargs)
 
     monkeypatch.setattr(ActiveSessionGuard, "acquire_for_restore", acquire_after_move)
-    assert run_cli.main(["hello", "-a", "Headless", "-s", sid, "-C", str(c), "--json"]) == 0
+    selection = ["--workspace", latest.id] if explicit_workspace else ["-C", str(c)]
+    result = run_cli.main(["hello", "-a", "Headless", "-s", sid, *selection, "--json"])
     assert registry.snapshot().workspace_id_for_session(sid) == latest.id
     output = capsys.readouterr()
-    assert "workspace_left" in output.err
+    if explicit_workspace:
+        assert result == 1
+        assert json.loads(output.err)["code"] == "session_workspace_changed"
+        assert not client.call_history
+        return
+    assert result == 0
+    assert "workspace_left" not in output.err
     messages, _ = client.call_history[0]
-    assert not any(str(reference) in message.text for message in messages)
+    encoded_reference = json.dumps(str(reference), ensure_ascii=False)
+    assert any(encoded_reference in message.text for message in messages)
+
+
+def test_explicit_workspace_restore_reports_selected_folder_removed_before_lock(
+    registry, store, monkeypatch, tmp_path, capsys
+):
+    from chrys.service.state.locks import ActiveSessionGuard
+
+    primary, saved = make_workdirs(tmp_path, "primary", "saved")
+    workspace = registry.create("Team", str(primary))
+    asyncio.run(store.save_session(TARGET, {"messages": []}, agent_profile="Headless", primary_cwd=str(saved)))
+    client = mock_headless_workspace_restore(monkeypatch, store)
+    monkeypatch.chdir(tmp_path)
+    acquire = ActiveSessionGuard.acquire_for_restore
+
+    def move_then_lock(guard, session_id, *, timeout):
+        # Windows cannot rename the process working directory.
+        os.chdir(tmp_path)
+        primary.rename(tmp_path / "moved")
+        return acquire(guard, session_id, timeout=timeout)
+
+    monkeypatch.setattr(ActiveSessionGuard, "acquire_for_restore", move_then_lock)
+    assert run_cli.main(["hello", "-a", "Headless", "-s", TARGET, "--workspace", workspace.id, "--json"]) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert error["code"] == "session_cwd_missing"
+    assert str(primary) in error["error"]
+    assert not client.call_history and registry.snapshot().workspace_id_for_session(TARGET) is None
 
 
 def test_run_with_workspace_uses_selected_settings_hooks_and_relative_task(registry, monkeypatch, tmp_path, capsys):

@@ -46,6 +46,8 @@ You can find and open a workspace’s sessions through any path that points to i
 
 When creating or restoring a session, the client can pass the session’s working directory to iCode. The directory supplied by the client must be an existing absolute path. If the client does not provide a working directory, iCode uses the directory specified by `--workdir <working-directory>`. If both are provided, the client's working directory takes precedence.
 
+The client can also pass its own MCP servers. Only HTTP servers are accepted: a stdio or SSE server is refused and the session is not created. Client headers are used exactly as sent, without expanding `{{ENV_VAR}}` placeholders. To use a stdio server, configure it in the agent's MCP settings instead; see [Connect MCP servers](../extensions/mcp.md). Those settings accept stdio and Streamable HTTP only, so a server that offers just the legacy SSE transport needs a Streamable HTTP endpoint, or a bridge that converts it.
+
 iCode checks `--workdir` at startup. The specified directory must exist even if the client will later provide a working directory; otherwise, iCode cannot start.
 
 Session data is saved in iCode's session storage directory. To find the actual location, see [Find the session ID and storage location](../daily-use/sessions.md#find-the-session-id-and-storage-location).

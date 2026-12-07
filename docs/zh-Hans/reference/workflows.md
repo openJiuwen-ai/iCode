@@ -300,9 +300,11 @@ agent(
 | --- | :---: | --- |
 | `instructions` | ✓ | 使用配置中的指令，并在末尾追加传给 `agent()` 的 `instructions_suffix` 参数内容 |
 | `model` | ✓ | 参与模型选择 |
-| `tools.builtins` | ✓ | 加载内置工具；CLI 运行不提供“询问用户”工具 |
+| `tools.builtins` | ✓ | 加载内置工具；CLI 运行不提供“询问用户”工具，且 `todo_write` 会报告不支持待办跟踪，因为只有主聊天智能体维护待办列表 |
 | `tools.shell_filter` | ✓ | 应用 Shell 命令过滤配置 |
 | `tools.mcp` | ✓ | 加载 MCP 工具，应用允许工具范围、渐进披露和结果限制 |
+| `extensions` | ✓ | 加载配置中的扩展，其工具、上下文与工具钩子与聊天模式一样作用于该节点 |
+| `tools.web_search`、`tools.web_fetch` | ✓ | 与聊天模式一样应用配置中的网络搜索与网页读取设置 |
 | `approval` | ✓ | 与聊天模式使用相同的[工具审批规则](../guides/configuration/approval.md) |
 | `compaction` | ✓ | 应用上下文压缩配置 |
 | `sub_agents` | ✓ | 注册子智能体工具。子智能体失败时立即结束，并将错误返回给节点的模型，不提供“重试”或“中止”选项 |
@@ -810,7 +812,7 @@ icode workflow validate <path> [--json]
 
 #### 文本报告
 
-每个问题显示为 `文件:行:列: error: 消息 [代码]`，下方是该行源码并标出位置。`note:` 行说明代码是如何执行到此处的，`help:` 行给出修改建议。加载期间工作流打印的内容显示在 `captured output (load):` 之下。最后一行是结果：
+每个问题显示为 `文件:行:列: error: 消息 [代码]`，下方是该行源码并标出位置。`note:` 行说明代码是如何执行到此处的，`help:` 行给出修改建议。校验失败时，加载期间工作流打印的内容显示在 `captured output (load):` 之下；使用 `--json` 时，该内容始终位于 `output`。最后一行是结果：
 
 ```text
 ./.chrys/workflows/code-review/steps.py:2:10: error: NameError: name 'summarise' is not defined [load_error]
@@ -822,7 +824,7 @@ captured output (load):
 FAIL code-review (package): 1 error
 ```
 
-通过校验时只输出一行，例如 `PASS code-review (package) · 1 node · 0 edges`。警告列在其上方，不会导致校验失败。只有工作流使用 Python 3.11 及以上版本时才显示列号。
+通过校验时只输出一行，例如 `PASS code-review (package) · 1 node · 0 edges`。警告列在其上方，不会导致校验失败。`read` 和 `metadata` 阶段有个别问题的列号由 iCode 自行计算，在任何 Python 版本下都会显示；由工作流所用 Python 给出的列号（语法错误的列号，或加载失败时停在的那一帧的列号）只在 Python 3.11 及以上版本时显示。
 
 #### JSON 报告
 
@@ -935,7 +937,7 @@ PowerShell 不认识 `$'...'`，会把文本原样作为一行传入，其中的
 
 #### JSON 输出
 
-JSON 模式不向 stderr 输出节点状态、`ctx.emit()` 进度或循环迭代消息；警告和错误仍写入 stderr。生成运行结果后，向 stdout 输出一个单行 JSON 对象。下表列出该对象的全部顶层字段；`diagnostics` 和 `outputs` 的内部结构分别在后文说明。
+JSON 模式不向 stderr 输出节点状态、`ctx.emit()` 进度或循环迭代消息；命令启动前 iCode 已有的警告和错误仍以 JSON 对象写入 stderr，运行期间产生的警告（例如 MCP 连接失败、压缩失败）在 JSON 模式下不会写出。生成运行结果后，向 stdout 输出一个单行 JSON 对象。生成运行结果后，向 stdout 输出一个单行 JSON 对象。下表列出该对象的全部顶层字段；`diagnostics` 和 `outputs` 的内部结构分别在后文说明。
 
 | 字段 | 类型与含义 |
 | --- | --- |

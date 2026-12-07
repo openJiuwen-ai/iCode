@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from textual.containers import VerticalGroup, VerticalScroll
 from textual.pilot import Pilot
-from textual.widgets import Button, Checkbox, Input, Select, Static, TabbedContent
+from textual.widgets import Button, Checkbox, ContentSwitcher, Input, Select, Static, TabbedContent, Tabs
 from textual.widgets._select import SelectOverlay
 
 import chrys.app.tui.screens.settings.dialog as dialog_module
@@ -20,6 +20,7 @@ from chrys.app.tui.screens.settings.dialog import pane_id
 from chrys.app.tui.screens.settings.layout import tab_by_id
 from chrys.app.tui.screens.settings.panes.notifications import NotificationsPane
 from chrys.app.tui.screens.settings.rows import SettingRow
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent, TabOverflowMark
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.i18n.formatting import format_message
@@ -83,7 +84,7 @@ async def test_mounting_the_dialog_writes_nothing_and_focuses_a_control() -> Non
         assert ports.notification_ports.saved == []
         assert isinstance(dialog.focused, Select)
         rows = dialog.rows()
-        assert len(rows) == ROW_COUNT == 38
+        assert len(rows) == ROW_COUNT == 39
         assert all(row.spec.key != "trajectory.verify_commands" for row in rows)
         assert dialog.query_one(TabbedContent).active == pane_id(GENERAL_TAB_ID)
 
@@ -564,6 +565,77 @@ async def test_locale_refresh_repaints_tabs_sections_rows_and_status_in_place() 
         )
         assert notifications_enabled.label.plain == "启用通知"
         assert ports.live == [] and ports.persisted == []
+
+
+@pytest.mark.asyncio
+async def test_a_wide_dialog_keeps_every_tab_without_marks_or_margins() -> None:
+    ports = StubPorts()
+    app = Host()
+    async with app.run_test(size=(100, 40)) as pilot:
+        dialog = await _open(pilot, ports)
+        tabbed = dialog.query_one(OverflowTabbedContent)
+        tabs = tabbed.query_one(Tabs)
+        strip = tabs.query_one("#tabs-scroll")
+        marks = list(tabbed.query(TabOverflowMark))
+        await pilot.pause()
+
+        assert len(marks) == 2 and not any(mark.shown for mark in marks)
+        assert strip.styles.margin == (0, 0, 0, 0)
+        assert strip.virtual_size.width <= strip.container_size.width
+        pane = tabbed.query_one(ContentSwitcher)
+        assert pane.region.width == tabbed.content_region.width
+        assert pane.region.x == tabbed.content_region.x
+
+
+@pytest.mark.asyncio
+async def test_switching_the_locale_remeasures_the_tab_strip() -> None:
+    controller = LocaleController(Settings())
+    ports = StubPorts()
+    app = Host(controller)
+    async with app.run_test(size=(56, 40)) as pilot:
+        dialog = SettingsDialog(ports, locale_controller=controller)
+        await app.push_screen(dialog)
+        await wait_for_every_tab(dialog, pilot)
+        tabbed = dialog.query_one(OverflowTabbedContent)
+        tabs = tabbed.query_one(Tabs)
+        strip = tabs.query_one("#tabs-scroll")
+        marks = {mark.direction: mark for mark in tabbed.query(TabOverflowMark)}
+
+        # English labels do not fit the narrow dialog; the strip reports the hidden right-hand tabs.
+        await wait_for(
+            lambda: marks["right"].shown and strip.max_scroll_x > 0,
+            pilot=pilot,
+            description="the English tab strip overflows",
+        )
+        assert not marks["left"].shown
+
+        # Chinese labels are shorter and fit: nothing hides, and the margin the mark reserved goes away.
+        controller.switch_locale("zh-Hans")
+        await wait_for(
+            lambda: str(tabs.query("Tab").first().label) == "通用" and not marks["right"].shown,
+            pilot=pilot,
+            description="the shorter Chinese labels fit",
+        )
+        assert not marks["left"].shown
+        assert strip.styles.margin == (0, 0, 0, 0)
+        assert strip.virtual_size.width <= strip.container_size.width
+        assert [tab.label_text for tab in tabs.query("Tab")] == [
+            "通用",
+            "模型与智能体",
+            "安全管控",
+            "会话",
+            "工具",
+            "通知",
+        ]
+
+        # Switching back overflows again, again without any manual synchronisation.
+        controller.switch_locale("en")
+        await wait_for(
+            lambda: str(tabs.query("Tab").first().label) == "General" and marks["right"].shown,
+            pilot=pilot,
+            description="the English labels overflow again",
+        )
+        assert strip.max_scroll_x > 0
 
 
 @pytest.mark.asyncio

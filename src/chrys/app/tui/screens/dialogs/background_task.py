@@ -46,6 +46,7 @@ from chrys.app.tui.widgets.sidebar.background_tasks import (
     task_icon,
     task_outcome,
 )
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.app.tui.widgets.task_summary import TaskSummaryData
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.i18n import MessageRef, msg
@@ -240,7 +241,7 @@ class BackgroundTaskModal(BaseDialog[None]):
         task = self._shown
         with VerticalGroup(id="background-task-container") as container:
             container.border_title = Text(render_str(localizer, _TITLE.bind(command=one_line(task.command))))
-            with TabbedContent(id="background-task-tabs"):
+            with OverflowTabbedContent(id="background-task-tabs"):
                 with (
                     TabPane(render_str(localizer, _INPUT.bind()), id="background-task-input"),
                     ScrollableContainer(classes="background-task-scroll"),

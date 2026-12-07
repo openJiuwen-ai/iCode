@@ -89,6 +89,7 @@ from chrys.service.agent_middleware.events.hosted_tools import (
     HostedToolStartOp,
     HostedToolStatusOp,
     PresentationSinkOperation,
+    last_answer_segment_id,
     next_hosted_run_generation,
 )
 from chrys.service.agent_middleware.events.tool_events import ToolEventRetrySnapshot
@@ -369,6 +370,7 @@ class TurnBindings:
         # response even when Stop prevents ``run()``/``resume()`` from
         # reaching their normal reset paths.
         self.inputs.pending_continuation_token = None
+        self._session.clear_response_continuation()
         self._interrupt.reset()
 
     def _begin_hosted_baseline(self) -> None:
@@ -426,6 +428,7 @@ class TurnBindings:
                     text=operation.text,
                     is_final=True,
                     structured_output_completed=operation.structured_output_completed,
+                    segment_id=operation.answer_segment_id,
                     **self._assistant_message_event_kwargs(),
                     session_id=self._session_id,
                 )
@@ -629,9 +632,15 @@ class TurnBindings:
         """Start presentation and validation inside the backend pass try."""
         self._bound_emitter = self._invocation_publishers.bind(request.origin)
         self.approval.bind_publisher(self._emitter)
+        self.approval.bind_pass(resources.execution_binding)
+        self._ask_user.bind_validity(resources.execution_binding.validity)
+        self._sleep.bind_validity(resources.execution_binding.validity)
+        self._interrupt.bind_validity(resources.execution_binding.validity)
+        self._hook_commit.bind_validity(resources.execution_binding.validity)
         self.tool_events.bind_origin(request.origin)
         if request.intent is RunIntent.FRESH:
             self.inputs.pending_continuation_token = None
+            self._session.clear_response_continuation()
         self.state.running = True
         self.state.was_interrupted = False
         self.state.run_failed = False
@@ -743,6 +752,11 @@ class TurnBindings:
                 self._invocation_publishers.unbind(self._bound_emitter.origin)
             self._bound_emitter = None
             self.approval.bind_publisher(None)
+            self.approval.bind_pass(None)
+            self._ask_user.bind_validity(None)
+            self._sleep.bind_validity(None)
+            self._interrupt.bind_validity(None)
+            self._hook_commit.bind_validity(None)
 
     async def _reject_hosted_cards(self) -> None:
         """End the hosted cards of a pass stopped before they finished."""
@@ -866,6 +880,7 @@ class TurnBindings:
                 origin=self._emitter.origin,
                 text=final_text,
                 is_final=True,
+                segment_id=last_answer_segment_id(result.messages[-1].contents) if result.messages else None,
                 **event_kwargs,
                 session_id=self._session_id,
             )
