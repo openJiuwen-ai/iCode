@@ -121,3 +121,5 @@ iCode 退出时，也会删除它在用过的每个 `sandbox.url` 上创建的�
 在 Windows 和 macOS 上，打开沙箱会使 Shell 命令失败。工具返回的错误会说明沙箱只支持 Linux，iCode 不会运行这条命令。
 
 保持关闭则没有任何变化，Shell 命令的行为与现在相同。
+
+当前版本将两种实现作为可选方案，不支持叠加。文件访问沙箱生效时（包括继承了沙箱限制的子进程），请求 jiuwenbox Shell 执行会在启动内置服务或连接已配置服务之前明确失败，不会回退到宿主机 Shell。使用 jiuwenbox 时，请以 `--no-sandbox` 重新启动 iCode；使用文件访问沙箱时，保持 `sandbox.enabled: false`，并启用 `sandbox.files.enabled` 或 `--sandbox`。修改配置不能解除运行中进程已有的限制。远程服务也不受文件访问沙箱的本地文件策略约束，因此不能将其视为两层保护已经叠加。
