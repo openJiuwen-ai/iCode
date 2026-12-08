@@ -416,11 +416,18 @@ class _SocketGuard:
 
     view: MountView
     covered: dict[str, tuple[int, int, int] | None]
+    covered_inodes: dict[str, frozenset[str]]
     unreachable: set[tuple[str, str]] = field(default_factory=set)
 
     @classmethod
     def covering(cls, view: MountView) -> _SocketGuard:
-        return cls(view, {path: _socket_identity(path) for path in view.covered_sockets})
+        covered = {path: _socket_identity(path) for path in view.covered_sockets}
+        inodes: dict[str, set[str]] = {path: set() for path in covered}
+        for inode, path in _host_unix_sockets():
+            real = os.path.realpath(path)
+            if real in inodes:
+                inodes[real].add(inode)
+        return cls(view, covered, {path: frozenset(values) for path, values in inodes.items()})
 
     def exposed(self, sockets: list[tuple[str, str]]) -> str | None:
         for entry in sockets:
@@ -429,7 +436,12 @@ class _SocketGuard:
             path = os.path.realpath(entry[1])
             if path in self.covered:
                 identity = _socket_identity(path)
-                if identity is None or identity == self.covered[path]:
+                if identity is None:
+                    continue
+                # A file inode and its coarse-grained change time may both
+                # be reused. The listening socket must still be one whose
+                # identity was captured when this cover was prepared.
+                if identity == self.covered[path] and entry[0] in self.covered_inodes[path]:
                     continue
                 return path
             if not self.view.exposed_at(path):
