@@ -292,29 +292,47 @@ async def test_unchanged_final_symlink_can_still_be_replaced_once(setup, tmp_pat
         await bus.unsubscribe(ApprovalRequest, respond)
 
 
-async def test_unresolved_one_time_target_does_not_disable_worker_guard(setup, destinations, monkeypatch):
-    tools, binding, bus, policy = setup
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        ("", "file path must be a non-empty string"),
+        ("invalid\0name.txt", "file path contains a NUL character"),
+        ("output/result.txt", "Cannot resolve the target during approval"),
+    ],
+)
+async def test_unresolved_write_target_reports_the_error_without_a_request(
+    setup, destinations, monkeypatch, path, reason
+):
+    tools, binding, bus, _ = setup
     first, _, _ = destinations
     context = file_context(tools, "write_file")
+    context.arguments["path"] = path
 
-    def unavailable(path, *, base_cwd=None):
-        raise OSError("Cannot resolve the target during approval")
+    if path == "output/result.txt":
 
-    # Only the approval adapter fails; the real worker can resolve the path.
-    monkeypatch.setattr(filesystem, "file_write_target", unavailable)
+        def unavailable(path, *, base_cwd=None):
+            raise OSError("Cannot resolve the target during approval")
+
+        # Only the approval adapter fails; do not let execution rediscover the file.
+        monkeypatch.setattr(filesystem, "file_write_target", unavailable)
+
+    requests = []
 
     async def respond(event):
+        requests.append(event)
         await bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
 
-    async def execute():
-        context.result = await context.function.invoke(context=context, skip_parsing=True)
-
+    called = AsyncMock(spec=lambda: None)
+    policy = ApprovalPolicy(ApprovalConfig(default="auto"))
     middleware = ApprovalMiddleware(policy, bus, reuse=binding)
     await bus.subscribe(ApprovalRequest, respond)
     try:
-        await middleware.process(context, execute)
+        await middleware.process(context, called)
+        assert not requests
+        called.assert_not_awaited()
         assert (first / "result.txt").read_text(encoding="utf-8") == "original"
         assert str(context.result).startswith("Error:")
+        assert reason in str(context.result)
     finally:
         await middleware.close()
         await bus.unsubscribe(ApprovalRequest, respond)

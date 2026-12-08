@@ -74,8 +74,9 @@ from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding, PreparedReuse
 from chrys.service.approval.safety_classifier import (
+    ShellReviewReason,
     path_arg_may_access_sensitive_data,
-    shell_arg_may_access_sensitive_data,
+    shell_arg_review_reason,
     target_may_access_sensitive_data,
 )
 from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets
@@ -215,10 +216,19 @@ def _decision(
     return decision
 
 
-def _approval_level(*, policy: bool, dev_sub_agent_review: bool, sensitive: bool, external_write: bool) -> str:
+def _approval_level(
+    *,
+    policy: bool,
+    dev_sub_agent_review: bool,
+    sensitive: bool,
+    external_write: bool,
+    shell_review: ShellReviewReason | None,
+) -> str:
     """Why the dialog was shown, for ``approval.requested.approval_level``."""
     if external_write:
         return "outside_workspace"
+    if shell_review is ShellReviewReason.UNRESOLVED_SYNTAX:
+        return shell_review.value
     if policy:
         return "policy"
     if dev_sub_agent_review:
@@ -391,12 +401,12 @@ class ApprovalMiddleware(FunctionMiddleware):
         return self._approval_mode
 
     def _prepare_file_write(self, writer: FilesystemTools, args: dict[str, Any]) -> tuple[ApprovedTargets, bool]:
-        targets = writer.approval_targets(args)
+        targets = writer.approval_targets(args, require_resolved=True)
         # A read-only artifact handle is rejected by the write tool itself.
         if targets.files is None:
             return targets, False
         roots = self._write_roots or list(ApprovalRoots.resolve([writer.working_directory], None).workspace)
-        return targets, not targets.files or any(not target.is_within(roots) for target in targets.files)
+        return targets, any(not target.is_within(roots) for target in targets.files)
 
     async def process(
         self,
@@ -432,9 +442,8 @@ class ApprovalMiddleware(FunctionMiddleware):
 
         tool_kind = get_tool_kind(context.function) or self._tool_kinds.get(tool_name, "")
         dev_sub_agent_review = self._dev_mode and tool_kind == KIND_SUB_AGENT and mode != ApprovalMode.BYPASS
-        sensitive_shell = tool_kind == KIND_SHELL and shell_arg_may_access_sensitive_data(
-            context.arguments,
-            shell_name=tool_name,
+        shell_review = (
+            shell_arg_review_reason(context.arguments, shell_name=tool_name) if tool_kind == KIND_SHELL else None
         )
         sensitive_filesystem_read = tool_kind == KIND_FILESYSTEM_READ and path_arg_may_access_sensitive_data(
             context.arguments
@@ -456,9 +465,16 @@ class ApprovalMiddleware(FunctionMiddleware):
         file_targets: ApprovedTargets | None = None
         external_write = False
         if fs_writer is not None and mode is not ApprovalMode.BYPASS:
-            file_targets, external_write = await run_abandonable(
-                "icode-write-target", self._prepare_file_write, fs_writer, parsed_args
-            )
+            try:
+                file_targets, external_write = await run_abandonable(
+                    "icode-write-target", self._prepare_file_write, fs_writer, parsed_args
+                )
+            except (OSError, ValueError) as exc:
+                validity.require_valid()
+                context.result = tool_error(
+                    "write_target_unresolved", f"could not resolve the file write target — {exc}"
+                )
+                return
             validity.require_valid()
             sensitive_filesystem_write |= any(
                 target_may_access_sensitive_data(target.path)
@@ -472,7 +488,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         if (
             not policy_requires_approval
             and not dev_sub_agent_review
-            and not sensitive_shell
+            and shell_review is None
             and not sensitive_filesystem_read
             and not sensitive_filesystem_write
             and not external_write
@@ -484,7 +500,7 @@ class ApprovalMiddleware(FunctionMiddleware):
 
         # Auto-approve safe read-only shell commands (e.g. ls, cat, grep)
         # without showing the approval dialog.
-        if tool_kind == KIND_SHELL and not sensitive_shell:
+        if tool_kind == KIND_SHELL and shell_review is None:
             cmd = parsed_args.get("command")
             if isinstance(cmd, str) and cmd:
                 from chrys.service.tools.builtins.shell_filter import is_safe_readonly_command
@@ -589,8 +605,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         reuse: PreparedReuse | None = None
         if binding is not None:
             validity.require_valid()
-            sensitive = sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write
-            reuse = await asyncio.to_thread(binding.prepare, context, reusable=not sensitive, targets=file_targets)
+            reusable = shell_review is None and not (sensitive_filesystem_read or sensitive_filesystem_write)
+            reuse = await asyncio.to_thread(binding.prepare, context, reusable=reusable, targets=file_targets)
             validity.require_valid()
             if reuse.grant_ids:
                 decision = _decision(
@@ -723,7 +739,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                                 policy=policy_requires_approval,
                                 external_write=external_write,
                                 dev_sub_agent_review=dev_sub_agent_review,
-                                sensitive=sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write,
+                                sensitive=(
+                                    shell_review is ShellReviewReason.SENSITIVE_TARGET
+                                    or sensitive_filesystem_read
+                                    or sensitive_filesystem_write
+                                ),
+                                shell_review=shell_review,
                             ),
                         )
                         validity.require_valid()

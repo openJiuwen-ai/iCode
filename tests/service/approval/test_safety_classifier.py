@@ -7,9 +7,11 @@ from __future__ import annotations
 import pytest
 
 from chrys.service.approval.safety_classifier import (
+    ShellReviewReason,
     path_arg_may_access_sensitive_data,
     shell_arg_may_access_sensitive_data,
     shell_command_may_access_sensitive_data,
+    shell_command_review_reason,
     target_may_access_sensitive_data,
 )
 from chrys.service.tools.builtins.shell_filter import approval_shell_words
@@ -18,7 +20,7 @@ from chrys.service.tools.builtins.shell_filter import approval_shell_words
 def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> None:
     """Large malformed substitution input is conservatively judged instead of rescanned quadratically."""
     command = "$(" * 5000
-    assert shell_command_may_access_sensitive_data(command, shell_name="zsh") is True
+    assert shell_command_review_reason(command, shell_name="zsh") is ShellReviewReason.UNRESOLVED_SYNTAX
 
 
 @pytest.mark.parametrize(
@@ -81,7 +83,8 @@ def test_shell_args_json_payload_classifies_and_malformed_json_fails_open() -> N
 def test_shell_classification_uses_decoded_words_and_preserves_templates() -> None:
     assert shell_command_may_access_sensitive_data('cat ".env"', shell_name="bash")
     assert not shell_command_may_access_sensitive_data('cat "$HOME/.env.example"', shell_name="bash")
-    assert shell_command_may_access_sensitive_data('cat "$path"', shell_name="bash")
+    assert shell_command_review_reason('cat "$path"', shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
+    assert shell_command_review_reason('cat ".env" "$path"', shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
 
 
 def test_approval_shell_words_join_literal_fragments() -> None:

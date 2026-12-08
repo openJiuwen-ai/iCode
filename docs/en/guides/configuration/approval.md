@@ -43,7 +43,7 @@ Automatic mode uses **Direct review** by default.
 
 | Strategy | What you can expect |
 | --- | --- |
-| Direct review (default) | The approval model considers your request and the proposed action together. It runs actions it judges safe and asks you about the others. Direct review sends tool arguments as JSON data and accepts only a complete, standalone JSON verdict. |
+| Direct review (default) | The approval model considers your request and the proposed action together. It runs actions it judges safe and asks you about the others. Direct review sends tool arguments as JSON data and accepts only a complete, standalone JSON verdict with the two fields it requests. If format retries fail, iCode asks you to decide. |
 | Individual risk checks | The model checks each risk in turn. When an action requires human confirmation, an approval dialog explains why and lets you approve or decline. |
 
 Individual risk checks use the conversation available to the agent when it proposed the pending call. The judge sees user messages, assistant text, earlier tool calls, and available compaction summaries. Tool results are omitted apart from verified answers to questions iCode showed the user. Hook or extension text is shown separately from the answer. A summary provides background and cannot authorize an action or lift a user boundary.
@@ -83,7 +83,7 @@ You can let iCode remember a Shell command or a file change you approve, so the 
 The next time the agent makes the same request, it runs without a dialog. Only that command, or those files, are remembered; other operations still ask. Approving without checking the box approves this one call only. A few cases are never remembered:
 
 - A call that the approval judge model approves in automatic mode. A call that Auto-Review flags still offers the box, and you can remember it when you approve it.
-- A request you edit in the dialog: the edited call runs once.
+- A request you edit in the dialog. If a file destination changes, the agent needs a fresh approval.
 - A command for which the agent names the folder to run in, and requests that touch sensitive files such as credentials or SSH keys.
 - Writes or edits outside the session's working directories.
 - Sub-agents, workflows, MCP tools and other tools.
@@ -119,7 +119,7 @@ Approvals for a session are deleted with that session and are not copied to a br
 
 The following operations usually run without an approval dialog:
 
-- Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`. Shell syntax whose read targets or actions cannot be checked statically may require approval.
+- Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`. If iCode cannot determine a command's targets or actions before the shell expands globs or variables, it sends the call through approval and does not reuse a remembered approval for it.
 - File writes inside a Git repository in the session's folders that do not access sensitive targets. Turn off **Allow file edits in Git repositories** in **Settings → Safety → Approval** to use the current approval mode for these writes; `auto` and `skip` rules and remembered approvals still run them directly.
 
 In the TUI, when an edit or write cannot be applied to the file, for example because the text to replace is not in it, there is no diff to ask about: the error goes back to the model without asking, and nothing is written. If the agent may not read that file without asking, the call goes through approval as usual.

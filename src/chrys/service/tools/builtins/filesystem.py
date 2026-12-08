@@ -1014,17 +1014,23 @@ class FilesystemTools:
     def working_directory(self) -> str:
         return self._runtime.cwd
 
-    def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
-        """The entries a write/edit replaces; an unresolved path authorizes no write."""
+    def approval_targets(self, arguments: dict[str, object], *, require_resolved: bool = False) -> ApprovedTargets:
+        """Resolve what a write replaces. An unresolved path covers no files."""
         path = arguments.get("path")
         if isinstance(path, str) and is_document_artifact_handle(path):
             # The tool refuses to write a session document; nothing to pin.
             return ApprovedTargets()
-        if not isinstance(path, str) or not path or "\0" in path:
-            return ApprovedTargets(files=())
         try:
+            if not isinstance(path, str) or not path:
+                msg = "file path must be a non-empty string"
+                raise ValueError(msg)
+            if "\0" in path:
+                msg = "file path contains a NUL character"
+                raise ValueError(msg)
             return ApprovedTargets(files=(file_write_target(path, base_cwd=self._runtime.cwd),))
         except OSError, ValueError:
+            if require_resolved:
+                raise
             return ApprovedTargets(files=())
 
     @tool(kind=KIND_FILESYSTEM_READ)

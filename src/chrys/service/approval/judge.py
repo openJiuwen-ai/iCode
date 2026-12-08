@@ -121,7 +121,7 @@ exceptions — always flag.
 Workspace directories are provided for context — actions in /tmp or other \
 standard temporary directories are always acceptable.
 
-You MUST respond with a JSON object and nothing else. Always include both \
+You MUST respond with a JSON object and nothing else. Include only the \
 "approved" (boolean) and "reason" (string) fields.
 
 The `reason` is shown to the user and recorded in audit logs. Write the \
@@ -322,8 +322,8 @@ class ApprovalJudge:
             user=build_user_prompt(request),
             parse=parse,
             correction=(
-                "Invalid response. You must respond with ONLY a JSON object: "
-                '{"approved": true, "reason": "..."}. Write reason in the same language '
+                'Invalid response. Return one JSON object with only "approved" (boolean) and "reason" (string). '
+                "Write reason in the same language "
                 "as the latest user prompt whenever possible."
             ),
             exhausted_reason="Judge returned invalid response",

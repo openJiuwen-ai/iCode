@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+from enum import StrEnum
 from typing import Any
 
 from chrys.service.tools.builtins.shell_filter import approval_shell_words
@@ -470,19 +471,26 @@ def _posix_shell_c_payloads(command: str) -> list[tuple[str, str]]:
     return payloads
 
 
-def _posix_command_indirection_may_access_sensitive_data(command: str, *, shell_name: str, depth: int) -> bool:
-    """Return True if shell indirection executes sensitive env access."""
+class ShellReviewReason(StrEnum):
+    """Why a command cannot use an automatic approval shortcut."""
+
+    SENSITIVE_TARGET = "sensitive_target"
+    UNRESOLVED_SYNTAX = "unresolved_shell_syntax"
+
+
+def _posix_indirection_review_reason(command: str, *, shell_name: str, depth: int) -> ShellReviewReason | None:
     if depth >= _MAX_SHELL_SENSITIVE_RECURSION:
-        return False
-    if len(command) > _MAX_SHELL_INDIRECTION_ANALYSIS_CHARS:
-        return True
-    for payload in _posix_substitution_payloads(command):
-        if _shell_command_may_access_sensitive_data(payload, shell_name=shell_name, depth=depth + 1):
-            return True
-    for nested_shell_name, payload in _posix_shell_c_payloads(command):
-        if _shell_command_may_access_sensitive_data(payload, shell_name=nested_shell_name, depth=depth + 1):
-            return True
-    return False
+        return None
+    payloads = [(shell_name, payload) for payload in _posix_substitution_payloads(command)]
+    payloads.extend(_posix_shell_c_payloads(command))
+    reason = None
+    for nested_shell, payload in payloads:
+        nested_reason = _shell_review_reason(payload, shell_name=nested_shell, depth=depth + 1)
+        if nested_reason is ShellReviewReason.SENSITIVE_TARGET:
+            return nested_reason
+        if nested_reason is not None:
+            reason = nested_reason
+    return reason
 
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
@@ -492,14 +500,7 @@ _SIMPLE_CMD_ECHO = re.compile(r"echo[ \t]+[A-Za-z0-9 \t.,:_+!?%\-]+", re.IGNOREC
 _SIMPLE_POWERSHELL_COMPARISON = re.compile(rf"Compare-Object(?:[ \t]+\${_NAME})+", re.IGNORECASE)
 
 
-def _shell_words_need_review(command: str, shell_name: str) -> bool:
-    words = approval_shell_words(command, shell_name=shell_name)
-    if words is None:
-        return True
-    if any(target_may_access_sensitive_data(word) for word, _ in words):
-        return True
-    if not any(dynamic for _, dynamic in words):
-        return False
+def _dynamic_words_need_review(command: str, shell_name: str) -> bool:
     command = command.strip(" \t\r\n")
     # These exact commands use simple variables as data, without using their
     # values as paths, actions, or shell syntax.
@@ -512,28 +513,45 @@ def _shell_words_need_review(command: str, shell_name: str) -> bool:
     return _SIMPLE_POSIX_ECHO.fullmatch(command) is None
 
 
-def _shell_command_may_access_sensitive_data(command: str, *, shell_name: str, depth: int) -> bool:
-    """Recursive implementation for shell sensitive-data classification."""
+def _shell_review_reason(command: str, *, shell_name: str, depth: int) -> ShellReviewReason | None:
     powershell_env_access = shell_name in ("pwsh", "powershell") and _POWERSHELL_ENV_ACCESS_RE.search(command)
     posix_env_access = shell_name in ("", "bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "git_bash")
     windows_env_access = shell_name in ("", "cmd")
-    return bool(
+    if (
         _ENV_DUMP_RE.search(command)
         or powershell_env_access
         or (posix_env_access and _posix_command_references_sensitive_env(command))
-        or (
-            posix_env_access
-            and _posix_command_indirection_may_access_sensitive_data(command, shell_name=shell_name, depth=depth)
-        )
         or (windows_env_access and _windows_command_references_sensitive_env(command))
         or target_may_access_sensitive_data(command)
-        or _shell_words_need_review(command, shell_name)
+    ):
+        return ShellReviewReason.SENSITIVE_TARGET
+
+    if posix_env_access and len(command) > _MAX_SHELL_INDIRECTION_ANALYSIS_CHARS:
+        return ShellReviewReason.UNRESOLVED_SYNTAX
+
+    words = approval_shell_words(command, shell_name=shell_name)
+    if words is not None and any(target_may_access_sensitive_data(word) for word, _ in words):
+        return ShellReviewReason.SENSITIVE_TARGET
+
+    nested_reason = (
+        _posix_indirection_review_reason(command, shell_name=shell_name, depth=depth) if posix_env_access else None
     )
+    if nested_reason is not None:
+        return nested_reason
+
+    if words is None or (any(dynamic for _, dynamic in words) and _dynamic_words_need_review(command, shell_name)):
+        return ShellReviewReason.UNRESOLVED_SYNTAX
+    return None
+
+
+def shell_command_review_reason(command: str, *, shell_name: str = "") -> ShellReviewReason | None:
+    """Classify known sensitive access separately from syntax we cannot resolve."""
+    return _shell_review_reason(command, shell_name=shell_name, depth=0)
 
 
 def shell_command_may_access_sensitive_data(command: str, *, shell_name: str = "") -> bool:
-    """Return True when a read-only-looking shell command should still be judged."""
-    return _shell_command_may_access_sensitive_data(command, shell_name=shell_name, depth=0)
+    """Return True when sensitivity cannot be ruled out."""
+    return shell_command_review_reason(command, shell_name=shell_name) is not None
 
 
 def _parsed_args(raw_args: Any) -> dict[str, Any]:
@@ -559,8 +577,12 @@ def path_arg_may_access_sensitive_data(raw_args: Any) -> bool:
     return isinstance(path, str) and target_may_access_sensitive_data(path)
 
 
+def shell_arg_review_reason(raw_args: Any, *, shell_name: str = "") -> ShellReviewReason | None:
+    """Classify approval requirements for a shell tool's command argument."""
+    command = _parsed_args(raw_args).get("command")
+    return shell_command_review_reason(command, shell_name=shell_name) if isinstance(command, str) else None
+
+
 def shell_arg_may_access_sensitive_data(raw_args: Any, *, shell_name: str = "") -> bool:
-    """Return True when shell tool arguments access sensitive data."""
-    parsed_args = _parsed_args(raw_args)
-    command = parsed_args.get("command", "") if isinstance(parsed_args, dict) else ""
-    return isinstance(command, str) and shell_command_may_access_sensitive_data(command, shell_name=shell_name)
+    """Return True when sensitivity cannot be ruled out for the command argument."""
+    return shell_arg_review_reason(raw_args, shell_name=shell_name) is not None
