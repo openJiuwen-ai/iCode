@@ -1783,7 +1783,7 @@ class MainScreenViewAdapter:
             if self._state.shell.active or self._state.shell.fullscreen_terminal:
                 return
             with contextlib.suppress(Exception):
-                self._screen.query_one(InputBar).focus_input()
+                self._screen.query_one(InputBar).focus_input_if_unfocused()
 
         pushed = _push_screen_untyped(self._screen.app, dialog, _restore_input_focus)
         if inspect.isawaitable(pushed):
