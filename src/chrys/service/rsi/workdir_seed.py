@@ -447,10 +447,9 @@ def _run_git(
             **windows_hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
-        # TimeoutExpired 继承 SubprocessError -> Exception，不是 OSError 子类，
-        # 下面两个 except 都接不住。不转换的话异常会穿过 _run_git 的
-        # "git 失败一律 RsiBadRequest" 契约，调用方（evaluator._run_case 等只捕
-        # RsiBadRequest）无力处理，超时会中断整套评估并跳过 scorecard 生成。
+        # TimeoutExpired is a SubprocessError, not an OSError, so the handlers
+        # below would miss it. Surface the timeout as RsiBadRequest to keep the
+        # caller's error handling uniform and avoid aborting the whole case.
         raise RsiBadRequest(
             f"git {' '.join(args)} timed out after {timeout:g}s"
         ) from exc
