@@ -23,7 +23,7 @@ from chrys.app.tui.screens.dialogs.file_picker import FilePicker, FilePickerMode
 from chrys.app.tui.screens.main.session_handlers import RestoreRequest, SessionHandler
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.screens.main.workspace_actions import MissingDirReason, WorkspaceCallbacks, WorkspaceController
-from chrys.app.tui.widgets.chrome.input_bar import ChatDraft
+from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, InputBar
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import Error, SessionRestore, SessionRestored, WorkspaceChange
@@ -695,6 +695,7 @@ async def test_refused_submit_restores_the_draft_then_asks_for_a_folder(
     # The backend refuses the submit inside its publish, on this task.
     state.submit.publish_from_current_task()
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _set_agent_running=running.append,
         query_one=query_one,
@@ -740,7 +741,7 @@ async def test_working_dir_error_outside_a_submit_leaves_the_prompt_to_the_turn_
             chat_errors.append(message)
 
     widgets = {"InputBar": _InputBar(), "StatusBar": _StatusBar(), "ChatPanel": _ChatPanel()}
-    screen = SimpleNamespace(query_one=lambda cls: widgets[cls.__name__], _debug=lambda *_args: None)
+    screen = SimpleNamespace(is_mounted=True, query_one=lambda cls: widgets[cls.__name__], _debug=lambda *_args: None)
     handler = make_backend_handler(screen)
     handler._agent_load_dialog = None
     prompts: list[str] = []
@@ -780,13 +781,23 @@ async def _restore_probe(store: JsonFileStateStore, choice: str | None) -> _Rest
 
     async def publish(event: object) -> None:
         published.append(event)
+        from chrys.foundation.events.types import SessionTransitionResult
+
+        event.result = SessionTransitionResult(
+            request_id=event.event_id, session_id=event.session_id, committed=True, runtime_session_id=event.session_id
+        )
 
     async def choose(missing: str, _workspace_name: str | None) -> str | None:
         # What the screen looks like while the user is asked.
         calls.append(("choose", (missing, state.run.agent_loading, state.session.restoring_session)))
         return choice
 
+    def query_one(widget):
+        assert widget is InputBar
+        return SimpleNamespace(locked=False)
+
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _services=MainScreenServices(bus=SimpleNamespace(publish=publish), state_store=store),
         _events=SimpleNamespace(
@@ -794,6 +805,7 @@ async def _restore_probe(store: JsonFileStateStore, choice: str | None) -> _Rest
             cancel_agent_load=cancel_agent_load,
         ),
         _debug=lambda *_args: None,
+        query_one=query_one,
     )
     handler = make_session_handler(screen)
     handler._callbacks = dataclasses.replace(handler._callbacks, choose_missing_working_dir=choose)
@@ -858,7 +870,8 @@ async def test_restore_with_a_missing_saved_folder_restores_in_the_chosen_one(tm
     assert restore.primary_cwd == str(chosen)
     if change == "alias":
         assert restore.confirmation.resolved_cwd == str(replacement.resolve())
-    assert probe.state.session.restoring_session is True
+    assert not probe.state.session.restoring_session
+    assert not probe.state.run.agent_loading
 
 
 @pytest.mark.parametrize("has_workspace", [False, True], ids=["unspecified", "workspace"])
@@ -923,7 +936,11 @@ async def test_restore_missing_folder_error_asks_only_if_the_session_is_current(
             session_id="saved",
             display_message=_RESTORE_SESSION_CWD_MISSING.bind(path=DisplayPath(missing)),
         )
-        assert probe.handler.capture_restore_missing_cwd(error)
+        from chrys.foundation.events.types import SessionTransitionResult
+
+        event.result = SessionTransitionResult(
+            request_id=event.event_id, session_id="saved", error=error, missing_cwd=str(missing)
+        )
         if owner_changes:
             probe.state.runtime.main_usage_source_id = "other-session"
 
@@ -1070,3 +1087,53 @@ async def test_restore_leaves_unknown_or_unreadable_sessions_to_the_restore_itse
     (restore,) = probe.published
     assert isinstance(restore, SessionRestore)
     assert restore.session_id == session_id
+
+
+async def test_takeover_confirmation_retries_with_a_fresh_command(tmp_path, monkeypatch):
+    from chrys.app.tui.screens.main.session_handlers import _RestoreAttempt
+    from chrys.foundation.events.types import SessionTransitionResult
+
+    store = await _saved_store(tmp_path, "saved", tmp_path)
+    probe = await _restore_probe(store, None)
+    handler = probe.handler
+    commands, dialogs, workers = [], [], []
+
+    class Dialog:
+        owner_changed = False
+
+        def __init__(self, message, root, sid, generation, *, is_current, locale_controller):
+            assert sid == "saved" and generation == "original-owner"
+            self.is_current = is_current
+
+    monkeypatch.setattr("chrys.app.tui.screens.dialogs.SessionInUseDialog", Dialog)
+    monkeypatch.setattr(handler._view, "push_screen", lambda dialog, callback=None: dialogs.append((dialog, callback)))
+    handler._callbacks = dataclasses.replace(handler._callbacks, start_worker=workers.append)
+
+    async def publish(command):
+        assert command.result is None
+        commands.append(command)
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            session_id=command.session_id,
+            error=Error(code="session_in_use", session_id="saved", session_owner_generation="original-owner")
+            if len(commands) == 1
+            else None,
+            committed=len(commands) == 2,
+            runtime_session_id="saved" if len(commands) == 2 else None,
+        )
+
+    handler._services = dataclasses.replace(handler._services, bus=SimpleNamespace(publish=publish))
+    attempt = _RestoreAttempt(handler._session_action_owner())
+    assert await handler._begin_chat_restore_load("saved", attempt)
+    request = SessionRestore(session_id="saved", apply_saved_model=True)
+    await handler._publish_chat_restore(request, attempt)
+    first_result = request.result
+    dialog, confirmed = dialogs[0]
+    assert dialog.is_current()
+    confirmed(True)
+    await workers[0]()
+    assert len(commands) == 2 and commands[0] is request and commands[1] is not request
+    assert commands[1].event_id != request.event_id
+    assert commands[1].session_id == request.session_id and commands[1].apply_saved_model
+    assert request.result is first_result and request.result.error.code == "session_in_use"
+    assert commands[1].result.error is None

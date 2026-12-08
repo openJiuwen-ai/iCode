@@ -465,8 +465,9 @@ msgstr ""
 msgid "coordinator.prompt_shortcut_unavailable"
 msgstr ""
 
-#. English: Could not clear the session: {detail}
-#. chrys-meta={"fingerprint":"453bf6e94aafd423f7e06f2f241972db9c8f1847bf23d2b13cba4eea3666e096","multiline":false,"placeholders":["detail"]}
+#. English: Could not clear the session. The original session has been kept:
+#. {detail}
+#. chrys-meta={"fingerprint":"7d0e84462ef81d560adbf48290058538378e2ed2157a4aa5d226a8e220cdef3c","multiline":false,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
 msgid "engine.clear_session_failed"
 msgstr ""
@@ -574,6 +575,18 @@ msgstr ""
 #. chrys-meta={"fingerprint":"676c9f48c57e0cb82ec9e71323e4c6f7440295aea4ee65021b71790904e053cf","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/engine.py
 msgid "engine.rollback.workflow_active"
+msgstr ""
+
+#. English: Session transition was cancelled.
+#. chrys-meta={"fingerprint":"405193d99b2e7ad59ed74f5a2ae0e1c091e3b250808be5343806fad4d3cd425d","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/engine.py
+msgid "engine.transition.cancelled"
+msgstr ""
+
+#. English: Session transition did not return an outcome.
+#. chrys-meta={"fingerprint":"496db780084a5c6964c69dbd73ece6a228abd6f5b04a83e441cc896787709f58","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/engine.py
+msgid "engine.transition.no_outcome"
 msgstr ""
 
 #. English: The working directory no longer exists: {path}
@@ -1091,6 +1104,12 @@ msgstr ""
 msgid "rollback.file_results"
 msgstr ""
 
+#. English: Rollback reached the target, but finishing it failed: {detail}
+#. chrys-meta={"fingerprint":"08c2d72e5301041db7d7d3a85398d009166bc67e61776452044f079ba1110eb4","multiline":true,"placeholders":["detail"]}
+#: src/chrys/orchestration/engine/rollback.py
+msgid "rollback.finish_failed"
+msgstr ""
+
 #. English: No active session to discard turns from.
 #. chrys-meta={"fingerprint":"090b9592d82c0a0e393f5ed7a70d49de4fbe4daa2afc4b8a27263ccba6af0d7f","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/rollback.py
@@ -1301,6 +1320,20 @@ msgstr ""
 msgid "run.session_cwd_missing_hint"
 msgstr ""
 
+#. English: The old chat was deleted, but starting a new session failed:
+#. {detail}
+#. chrys-meta={"fingerprint":"d90eeacc5144fb7ca133e269784de72891bdf2583d7737e6a670a394d667409d","multiline":false,"placeholders":["detail"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.clear_deleted_open_failed"
+msgstr ""
+
+#. English: Deletion did not finish and some session files may have been
+#. deleted: {detail}
+#. chrys-meta={"fingerprint":"81d17931926ac8f74fe56e2e8bd2d8ed0a53517aca0ccbe9e245235cc25a56f2","multiline":false,"placeholders":["detail"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.clear_partial_failed"
+msgstr ""
+
 #. English: Failed to reopen the session: {detail}
 #. chrys-meta={"fingerprint":"528b63792fbb184810c4b0ad40ea4acebae447b40edbe6755dd2b1c61f59bdf6","multiline":true,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
@@ -1325,6 +1358,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"e1dea48599b7281bd711e74d62e578fc7b2993902b4f941697a53e5cc8f7d9a2","multiline":true,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
 msgid "session.restored_hook_failed"
+msgstr ""
+
+#. English: Session transition stopped because the session is closing.
+#. chrys-meta={"fingerprint":"d9fded5b29b19153c33847513ed5a5f33e3e8c8db37c25db0f3770107092f5a4","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.transition_closing"
 msgstr ""
 
 #. English: Agent profile not found: {name}
@@ -11180,7 +11219,7 @@ msgid "tui.rollback.exclusions.more"
 msgstr ""
 
 #. English: Discard failed: {error}
-#. chrys-meta={"fingerprint":"52f385759dfd0769908165d49abca408e682b9d92da6d8b11edaf4ec33d7c425","multiline":false,"placeholders":["error"]}
+#. chrys-meta={"fingerprint":"52f385759dfd0769908165d49abca408e682b9d92da6d8b11edaf4ec33d7c425","multiline":true,"placeholders":["error"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.failed"
 msgstr ""
@@ -11647,12 +11686,6 @@ msgstr ""
 msgid "tui.runtime_details.tools"
 msgstr ""
 
-#. English: The current session was kept: {message}
-#. chrys-meta={"fingerprint":"3d0817d72d88d949a1b2c3814885f49c9ab1cc85312820aaccabb52266ad70c8","multiline":false,"placeholders":["message"]}
-#: src/chrys/app/tui/screens/main/session_handlers.py
-msgid "tui.session.clear.failed"
-msgstr ""
-
 #. English: Created fork {fork_id}
 #. chrys-meta={"fingerprint":"d8f9a61a3ba03c96e42495b958673a985513d72ee1829bf00f08ddc3d60bc9a8","multiline":false,"placeholders":["fork_id"]}
 #: src/chrys/app/tui/screens/main/session_handlers.py
@@ -11687,6 +11720,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"3547418f0d2938c9976ebb5c05a2acd648c08168aea313c7e13f53e6fa814368","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/session_handlers.py
 msgid "tui.session.resume.none"
+msgstr ""
+
+#. English: The session could not be opened because no agent runtime is
+#. available. Choose an agent and try again.
+#. chrys-meta={"fingerprint":"b977131a305d2fbcd68df2e45241d0d8538718f324b147dbf84f8475607bfd10","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/event_handlers.py
+msgid "tui.session.runtime_unavailable"
 msgstr ""
 
 #. English: Fork
@@ -18405,6 +18445,12 @@ msgstr ""
 msgid "tui.workspace.title.invalid_path"
 msgstr ""
 
+#. English: {detail}
+#. chrys-meta={"fingerprint":"0eac8d4c1e7c229ecc247981a0fdb45d5ad5bfdfa778f7d35be3251e4e9cd1f6","multiline":true,"placeholders":["detail"]}
+#: src/chrys/app/tui/screens/main/workspace_picker_actions.py
+msgid "tui.workspace.update_diagnostic"
+msgstr ""
+
 #. English: + Add folder…
 #. chrys-meta={"fingerprint":"d9534017903b586aa19f0947bd19d43fc4ef32fba171c72a56194de4970c192f","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/workspace_text.py
@@ -19244,4 +19290,3 @@ msgstr ""
 #: src/chrys/service/workspaces/registry.py
 msgid "workspaces.write_failed"
 msgstr ""
-

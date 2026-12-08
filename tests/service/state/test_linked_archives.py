@@ -61,8 +61,10 @@ async def test_linked_session_shares_ownership_and_excludes_restore(
             pass
         with pytest.raises(StartupSessionInUseError):
             await other.resolve_startup_session(IDENTITY.upper(), require_inactive=True)
-        await engine.on_session_restore(SessionRestore(session_id=IDENTITY))
-        assert [(error.code, str(os.getpid()) in error.message) for error in errors] == [("session_in_use", True)]
+        await engine.on_session_restore(transition_command := SessionRestore(session_id=IDENTITY))
+        assert errors == []
+        error = transition_command.result.error
+        assert (error.code, str(os.getpid()) in error.message) == ("session_in_use", True)
         assert engine.session.session_id is None
     finally:
         guard.release()

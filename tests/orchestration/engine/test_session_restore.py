@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -66,9 +67,11 @@ async def test_restore_clears_the_session_after_in_place_teardown_fails(workspac
 
     monkeypatch.setattr(engine.lifecycle, "close_session_in_place", close_then_fail)
     async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as events:
-        await engine.event_bus.publish(SessionRestore(session_id=sid))
+        await engine.event_bus.publish(transition_command := SessionRestore(session_id=sid))
 
-    (error,) = events
+    assert events == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error)
     assert (error.code, error.session_id) == ("session_restore_failed", sid)
     assert engine.current.loaded is None
@@ -95,8 +98,15 @@ async def test_restore_reports_busy_when_linked_recovery_is_claimed_after_lookup
     engine = assemble_agent_engine(bus, settings=Settings(), state_store=store)
     try:
         with FileLock(source.active_lock_path(session_id), timeout=0):
-            await engine.on_session_restore(SessionRestore(session_id=session_id))
-            assert [(e.code, e.session_id) for e in errors] == [("session_in_use", session_id)]
+            await engine.on_session_restore(transition_command := SessionRestore(session_id=session_id))
+            assert transition_command.result is not None
+            assert errors == []
+            assert [
+                (e.code, e.session_id)
+                for e in (
+                    [transition_command.result.error] if isinstance(transition_command.result.error, Error) else []
+                )
+            ] == [("session_in_use", session_id)]
             assert engine.session.session_id is None
             with FileLock(store.active_lock_path(session_id), timeout=0):
                 assert path.is_symlink()
@@ -387,7 +397,9 @@ async def test_restore_snapshots_settings_inside_the_transition_fence(
     stub_workspace_start(monkeypatch, engine, fake_start, close=fake_shutdown)
 
     try:
-        restore = asyncio.create_task(engine.on_session_restore(SessionRestore(session_id="restore_me")))
+        restore = asyncio.create_task(
+            engine.on_session_restore(transition_command := SessionRestore(session_id="restore_me"))
+        )
         await restore_load_entered.wait()
         reload = asyncio.create_task(engine._on_settings_reload(SettingsReload()))
         for _ in range(5):
@@ -405,7 +417,9 @@ async def test_restore_snapshots_settings_inside_the_transition_fence(
     # its token predates the transition, so it was denied out loud instead of
     # committing first and being silently overwritten.
     assert engine.settings is restore_settings
-    assert errors != []
+    assert transition_command.result is not None
+    assert transition_command.result.error is None
+    assert [(error.code, error.session_id) for error in errors] == [("runtime_mutation_session_changed", None)]
 
 
 async def test_failed_restore_load_leaves_the_old_session_generation_intact(
@@ -446,7 +460,9 @@ async def test_failed_restore_load_leaves_the_old_session_generation_intact(
     )
 
     try:
-        restore = asyncio.create_task(engine.on_session_restore(SessionRestore(session_id="restore_me")))
+        restore = asyncio.create_task(
+            engine.on_session_restore(transition_command := SessionRestore(session_id="restore_me"))
+        )
         await restore_load_entered.wait()
         reload = asyncio.create_task(engine._on_settings_reload(SettingsReload()))
         for _ in range(5):
@@ -459,7 +475,8 @@ async def test_failed_restore_load_leaves_the_old_session_generation_intact(
         engine.session.guard.release()
 
     # The load failure aborted the restore out loud with the old session intact.
-    assert isinstance(results[0], RuntimeError)
+    assert results[0] is None
+    assert transition_command.result.error.message == "unreadable config"
     assert results[1] is None
     assert engine.permits.session_generation == generation_before
     # The parked reload went through: an uncommitted fence leaves its token
@@ -468,8 +485,17 @@ async def test_failed_restore_load_leaves_the_old_session_generation_intact(
     # The failure is a bus event, not just a raised exception: interactive
     # callers publish with swallow-and-log delivery, and the Error is what
     # clears their restore loading state.
-    assert [error.code for error in errors] == ["session_restore_failed"]
-    assert errors[0].session_id == "restore_me"
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        error.code
+        for error in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == ["session_restore_failed"]
+    assert transition_command.result is not None
+    assert errors == []
+    assert ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[
+        0
+    ].session_id == "restore_me"
 
 
 @pytest.mark.parametrize("raise_handler_errors", [False, True])
@@ -502,15 +528,21 @@ async def test_restore_hydration_failure_publishes_error_after_releasing_transit
     )
     try:
         if raise_handler_errors:
-            with pytest.raises(ValueError, match="different mount"):
-                await bus.publish(SessionRestore(session_id="restore_me"), raise_handler_errors=True)
+            await bus.publish(
+                (transition_command := SessionRestore(session_id="restore_me")), raise_handler_errors=True
+            )
+            assert transition_command.result is not None
+            assert transition_command.result.error is not None
+            assert re.search("different mount", transition_command.result.error.message)
         else:
-            await bus.publish(SessionRestore(session_id="restore_me"))
+            await bus.publish(transition_command := SessionRestore(session_id="restore_me"))
     finally:
         engine.session.guard.release()
 
     assert restored == []
-    assert [(error.code, error.session_id, error.message) for error in errors] == [
+    assert errors == []
+    assert not engine.permits.current_task_owns_session_transition_permit()
+    assert [(error.code, error.session_id, error.message) for error in [transition_command.result.error]] == [
         ("session_restore_failed", "restore_me", str(failure))
     ]
 
@@ -638,9 +670,14 @@ async def test_ignore_recovery_restore_removes_recovery_only_session_dir(tmp_pat
     assert session_dir.is_dir()
 
     engine = assemble_agent_engine(bus, settings=Settings(), state_store=store)
-    await engine.on_session_restore(SessionRestore(session_id="restore_me", ignore_recovery=True))
+    await engine.on_session_restore(transition_command := SessionRestore(session_id="restore_me", ignore_recovery=True))
 
-    assert [event.code for event in errors] == ["session_not_found"]
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        event.code
+        for event in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == ["session_not_found"]
     assert not session_dir.exists()
 
 
@@ -656,11 +693,18 @@ async def test_ignore_recovery_restore_keeps_current_recovery_only_session_dir(t
     active_lock = engine.session.guard.acquire_for_restore("restore_me")
     engine.session.guard.install("restore_me", active_lock)
     try:
-        await engine.on_session_restore(SessionRestore(session_id="restore_me", ignore_recovery=True))
+        await engine.on_session_restore(
+            transition_command := SessionRestore(session_id="restore_me", ignore_recovery=True)
+        )
     finally:
         engine.session.guard.release()
 
-    assert [event.code for event in errors] == ["session_not_found"]
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        event.code
+        for event in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == ["session_not_found"]
     assert not (session_dir / SESSION_RECOVERY_FILE_NAME).exists()
     assert session_dir.exists()
 
@@ -824,16 +868,17 @@ async def test_session_restore_live_profile_fallback_is_sampled_after_transition
     engine = assemble_agent_engine(EventBus(), settings=Settings(), state_store=store, agent_registry=_registry())
     engine.session.agent_profile = old_profile
 
+    prepare_transition = engine.permits.prepare_session_transition
+
     async def fake_prepare_session_transition(operation: str) -> str:
         # The boundary acquisition is the exclusion point: a profile switch
         # landing just before it must be what the fallback then samples.
         assert operation == "restore"
+        owner = await prepare_transition(operation)
         engine.session.agent_profile = new_profile
-        return "session:restore:test"
+        return owner
 
     monkeypatch.setattr(engine.permits, "prepare_session_transition", fake_prepare_session_transition)
-    monkeypatch.setattr(engine.permits, "commit_session_transition", lambda _owner: None)
-    monkeypatch.setattr(engine.permits, "finish_session_transition", lambda _owner: None)
     stubbed = stub_engine_lifecycle(monkeypatch, engine)
 
     try:
@@ -891,10 +936,18 @@ async def test_session_restore_unresolved_explicit_agent_stops_instead_of_fallin
     start = AsyncMock()
     monkeypatch.setattr(engine.lifecycle, "start", start)
 
-    await engine.on_session_restore(SessionRestore(session_id="restore_me", profile_name="Missing"))
+    await engine.on_session_restore(
+        transition_command := SessionRestore(session_id="restore_me", profile_name="Missing")
+    )
 
     start.assert_not_awaited()
-    resolution_errors = [event for event in errors if event.code == "requested_agent_profile_unresolved"]
+    assert transition_command.result is not None
+    assert errors == []
+    resolution_errors = [
+        event
+        for event in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+        if event.code == "requested_agent_profile_unresolved"
+    ]
     assert len(resolution_errors) == 1
     assert_display_message(
         resolution_errors[0],
@@ -932,12 +985,15 @@ async def test_session_restore_stale_agent_id_does_not_match_reused_name(
     stubbed = stub_engine_lifecycle(monkeypatch, engine)
 
     try:
-        await engine.on_session_restore(SessionRestore(session_id="restore_me"))
+        await engine.on_session_restore(transition_command := SessionRestore(session_id="restore_me"))
     finally:
         engine.session.guard.release()
 
     assert stubbed.start_calls == [(current_profile, "restore")]
-    resolution_warnings = [event for event in warnings if event.code == "saved_agent_profile_unresolved"]
+    assert transition_command.result is not None
+    assert transition_command.result.error is None
+    assert [event.code for event in warnings] == ["saved_agent_profile_unresolved"]
+    resolution_warnings = warnings
     assert len(resolution_warnings) == 1
     assert_display_message(
         resolution_warnings[0],
@@ -992,10 +1048,16 @@ async def test_session_restore_unresolved_agent_id_without_current_agent_stops(
     start = AsyncMock()
     monkeypatch.setattr(engine.lifecycle, "start", start)
 
-    await engine.on_session_restore(SessionRestore(session_id="restore_me"))
+    await engine.on_session_restore(transition_command := SessionRestore(session_id="restore_me"))
 
     start.assert_not_awaited()
-    resolution_errors = [event for event in errors if event.code == "saved_agent_profile_unresolved"]
+    assert transition_command.result is not None
+    assert errors == []
+    resolution_errors = [
+        event
+        for event in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+        if event.code == "saved_agent_profile_unresolved"
+    ]
     assert len(resolution_errors) == 1
     assert_display_message(
         resolution_errors[0],
@@ -1151,8 +1213,10 @@ async def test_session_restore_aborts_before_teardown_when_the_settings_load_fai
     monkeypatch.setattr("chrys.orchestration.engine.session_lifecycle.load_settings", fail_load)
     shutdown_calls = stub_engine_shutdown(monkeypatch, engine)
 
-    with pytest.raises(OSError, match="config unreadable"):
-        await engine.on_session_restore(SessionRestore(session_id="restore_me"))
+    await engine.on_session_restore(transition_command := SessionRestore(session_id="restore_me"))
+    assert transition_command.result is not None
+    assert transition_command.result.error is not None
+    assert re.search("config unreadable", transition_command.result.error.message)
 
     assert shutdown_calls == []
     assert engine.session.session_id == "current-session"
@@ -1179,13 +1243,26 @@ async def test_session_restore_refuses_a_session_whose_working_dir_is_gone(
     monkeypatch.setattr(engine.lifecycle, "start", start)
     shutdown_calls = stub_engine_shutdown(monkeypatch, engine)
 
-    await engine.on_session_restore(SessionRestore(session_id="restore_me"))
+    await engine.on_session_restore(transition_command := SessionRestore(session_id="restore_me"))
 
-    assert [(event.code, event.session_id) for event in errors] == [("session_cwd_missing", "restore_me")]
-    assert (
-        errors[0].message == f"Working directory of session {session_short_id('restore_me')} no longer exists: {gone}"
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        (event.code, event.session_id)
+        for event in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == [("session_cwd_missing", "restore_me")]
+    assert transition_command.result is not None
+    assert errors == []
+    assert ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[
+        0
+    ].message == f"Working directory of session {session_short_id('restore_me')} no longer exists: {gone}"
+    assert transition_command.result is not None
+    assert errors == []
+    assert_display_message(
+        ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[0],
+        "restore.session_cwd_missing",
+        {"path": DisplayPath(str(gone))},
     )
-    assert_display_message(errors[0], "restore.session_cwd_missing", {"path": DisplayPath(str(gone))})
     assert restored == []
     start.assert_not_awaited()
     assert shutdown_calls == []
@@ -1218,11 +1295,13 @@ async def test_current_session_restore_keeps_a_missing_working_dir_as_a_warning(
     stubbed = stub_engine_lifecycle(monkeypatch, engine)
 
     try:
-        await engine.on_session_restore(SessionRestore(session_id="restore_me"))
+        await engine.on_session_restore(transition_command := SessionRestore(session_id="restore_me"))
     finally:
         engine.session.guard.release()
 
+    assert transition_command.result is not None
     assert errors == []
+    assert ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else []) == []
     assert [(event.session_id, event.cwd_warning) for event in restored] == [
         ("restore_me", f"Working directory no longer exists: {gone}")
     ]
@@ -1248,11 +1327,15 @@ async def test_session_restore_into_a_chosen_directory_passes_the_gate(
     stubbed = stub_engine_lifecycle(monkeypatch, engine)
 
     try:
-        await engine.on_session_restore(SessionRestore(session_id="restore_me", primary_cwd=str(chosen)))
+        await engine.on_session_restore(
+            transition_command := SessionRestore(session_id="restore_me", primary_cwd=str(chosen))
+        )
     finally:
         engine.session.guard.release()
 
+    assert transition_command.result is not None
     assert errors == []
+    assert ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else []) == []
     assert [(event.session_id, event.primary_cwd, event.cwd_warning) for event in restored] == [
         ("restore_me", str(chosen), "")
     ]

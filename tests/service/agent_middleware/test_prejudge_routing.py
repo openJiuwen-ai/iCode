@@ -748,6 +748,7 @@ async def test_review_p2_dec07_approval(monkeypatch, caplog, mode, matches, comm
         pytest.param("<fixture.txt time printf café", None, id="literal"),
         pytest.param('<"$FIXTURE_PATH" time printf café', ShellReviewReason.UNRESOLVED_SYNTAX, id="variable"),
         pytest.param("FIXTURE_MODE=1 <fixture.txt time printf café", None, id="assignment"),
+        pytest.param("<fixture.txt FIXTURE_MODE=1 >fixture-output.txt time printf café", None, id="interleaved"),
     ],
 )
 async def test_review_p2_leading_redirection_approval(monkeypatch, caplog, mode, matches, command, ordinary_review):
@@ -1074,6 +1075,7 @@ async def _assert_carrier_sensitivity(
         "busybox printenv PR_DEC03_FIXTURE",
         '<"$FIXTURE_PATH" time printf café',
         "FIXTURE_MODE=1 <fixture.txt time printf café",
+        "<fixture.txt FIXTURE_MODE=1 >fixture-output.txt time printf café",
     ],
     ids=[
         "existing",
@@ -1083,6 +1085,7 @@ async def _assert_carrier_sensitivity(
         "review_p2_busybox",
         "leading_redirection_variable",
         "leading_redirection_assignment",
+        "leading_redirection_interleaved",
     ],
 )
 async def test_bypass_skips_invalid_policy_loading_and_shadow(monkeypatch, caplog, command):

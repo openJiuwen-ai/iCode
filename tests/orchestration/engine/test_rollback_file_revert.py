@@ -340,17 +340,33 @@ class TestRollbackFileRevert:
         engine.lifecycle.reset_session_to_welcome = _fake_reset  # type: ignore[assignment]
         monkeypatch.setattr(engine_services(engine).trajectory_recorder, "rollback", _fake_trajectory_rollback)
 
-        await engine._on_user_rollback(UserRollback(target_turn=0, revert_changes=True, selected_paths=["src/a.py"]))
+        await engine._on_user_rollback(
+            transition_command := UserRollback(target_turn=0, revert_changes=True, selected_paths=["src/a.py"])
+        )
 
         assert results == []
         assert tracker.rollback_calls == []
-        assert [error.code for error in errors] == ["rollback_reset_failed"]
-        assert errors[0].message == (
-            "Rollback to welcome could not reset the session because the session state is busy."
-        )
+        assert transition_command.result is not None
+        assert errors == []
+        assert [
+            error.code
+            for error in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Error) else []
+            )
+        ] == ["rollback_reset_failed"]
+        assert transition_command.result is not None
+        assert errors == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[
+            0
+        ].message == ("Rollback to welcome could not reset the session because the session state is busy.")
         # The failed reset never commits, so the branch was never superseded.
         assert trajectory_rollback_calls == []
-        assert_display_message(errors[0], "rollback.reset_failed")
+        assert transition_command.result is not None
+        assert errors == []
+        assert_display_message(
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[0],
+            "rollback.reset_failed",
+        )
 
 
 # ===========================================================================
@@ -416,13 +432,18 @@ async def test_rollback_welcome_lock_failure_does_not_revert_files(
     monkeypatch.setattr(engine_module, "SESSION_WRITE_LOCK_TIMEOUT_SECONDS", 0.0)
 
     with FileLock(lock_path):
-        await engine._on_user_rollback(UserRollback(target_turn=0, revert_changes=True, selected_paths=["src/a.py"]))
+        await engine._on_user_rollback(
+            transition_command := UserRollback(target_turn=0, revert_changes=True, selected_paths=["src/a.py"])
+        )
 
     assert tracker.rollback_calls == []
     assert events == []
-    assert [event.code for event in errors] == ["rollback_reset_failed"]
-    assert errors[0].message == ("Rollback to welcome could not reset the session because the session state is busy.")
-    assert_display_message(errors[0], "rollback.reset_failed")
+    assert errors == []
+    assert transition_command.result.error.code == "rollback_reset_failed"
+    assert transition_command.result.error.message == (
+        "Rollback to welcome could not reset the session because the session state is busy."
+    )
+    assert_display_message(transition_command.result.error, "rollback.reset_failed")
     assert engine.session_generation == 0
     assert engine.turns.turn_state.lease.prompt_admission_closed is False
 

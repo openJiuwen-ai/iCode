@@ -27,7 +27,6 @@ from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.engine import workspaces as engine_workspaces
 from chrys.orchestration.engine.build import builder
 from chrys.orchestration.engine.loader import AgentLoader
-from chrys.orchestration.session_host import HeadlessRunError
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.mock import MockResponse
@@ -460,9 +459,8 @@ async def test_cold_load_validates_the_workspace_primary(
 
     with monkeypatch.context() as patch:
         patch.setattr(workspace_acp, "_session_loaded_settings", delete_after_cwd_validation)
-        with pytest.raises(HeadlessRunError) as changed:
+        with pytest.raises(AcpSessionError, match="workspace of this session changed"):
             await workspace_acp.load_session(cwd=str(primary), session_id="target", mcp_servers=None)
-    assert changed.value.event.code == "session_workspace_changed"
     assert registry.snapshot().workspace_id_for_session("target") is None
     with pytest.raises(AcpSessionError, match="belongs to a different workspace"):
         await workspace_acp.load_session(cwd=str(primary), session_id="target", mcp_servers=None)
@@ -1072,7 +1070,7 @@ async def test_delete_uses_active_primary_after_workspace_alias_retargets(
     retarget_workdir_alias(alias, second)
 
     with pytest.raises(AcpSessionError, match="belongs to cwd"):
-        await workspace_acp.begin_delete_session(cwd=str(second), session_id="target")
+        await workspace_acp.delete_session(cwd=str(second), session_id="target")
     assert not workspace_acp.get("target").closing
     await workspace_acp.delete_session(cwd=str(first), session_id="target")
     assert await store.load_session("target") is None
@@ -1094,10 +1092,6 @@ async def test_acp_same_directory_keeps_definition_until_explicit_reselect(
     assert "result" in reply
     host = workspace_acp.get("target").host
 
-    async def send_workspace(event):
-        await server._handle_chrys_extension_event("target", event)
-
-    await host.event_bus.subscribe(WorkspaceUpdated, send_workspace)
     registry.update(workspace.id, name="Renamed", primary=str(primary), folders=[str(second)])
     same, notices = await request("_session/set_workspace", sessionId="target", primaryCwd=str(primary))
     expected = {"sessionId": "target", "primaryCwd": str(primary), "workingDirs": [str(first)], "referenceFiles": []}
@@ -1108,6 +1102,10 @@ async def test_acp_same_directory_keeps_definition_until_explicit_reselect(
 
     # The ACP protocol exposes set_workspace by directory. An explicit workspace
     # selection arrives through the shared engine command.
+    async def send_workspace(event):
+        await server._handle_chrys_extension_event("target", event)
+
+    await host.event_bus.subscribe(WorkspaceUpdated, send_workspace)
     await select_workspace(host.event_bus, workspace.id)
     assert host.engine.workspace.name == "Renamed"
     assert [directory.path for directory in host.engine.workspace.working_dirs] == [str(second)]
@@ -1841,6 +1839,48 @@ async def test_a_created_workspace_that_cannot_be_entered_says_it_was_saved(
 
     monkeypatch.setattr(workspace_acp, "_set_workspace_locked", fail_to_enter)
     message, _ = await _workspace_slash_reply(request, sid, "/workspace new Team")
-    assert message == "Created workspace “Team”.\n\nWorkspace update failed."
+    assert message == "Created workspace “Team”.\n\nRebuild failed."
     assert [workspace.name for workspace in registry.snapshot().workspaces] == ["Team"]
+    await request("session/close", sessionId=sid)
+
+
+@pytest.mark.parametrize("display", [False, True])
+async def test_workspace_slash_preserves_config_hint_and_original_diagnostic(
+    display, acp_wire, workspace_acp, registry, tmp_path, monkeypatch
+):
+    from chrys.foundation.config.errors import INVALID_SETTING, ConfigError
+    from chrys.foundation.events.types import Error, WorkspaceChange
+    from chrys.foundation.i18n.formatting import format_message
+
+    _, request = acp_wire
+    (primary,) = make_workdirs(tmp_path, "primary")
+    registry.create("Target", str(primary))
+    opened, _ = await request("session/new", cwd=str(primary), mcpServers=[])
+    sid = opened["result"]["sessionId"]
+    engine = workspace_acp.get(sid).host.engine
+    hint = INVALID_SETTING.bind(key="model.profile.active")
+    failure = ConfigError(INVALID_SETTING.bind(key="test"), hint=hint)
+    monkeypatch.setattr(engine.loader, "stage", create_autospec(engine.loader.stage, side_effect=failure))
+    commands, errors = [], []
+
+    async def capture_command(event):
+        commands.append(event)
+        if not display and event.result is not None and event.result.error is not None:
+            event.result.error.display_message = None
+
+    async def capture_error(event):
+        errors.append(event)
+
+    await engine.event_bus.subscribe(WorkspaceChange, capture_command)
+    await engine.event_bus.subscribe(Error, capture_error)
+    text, _ = await _workspace_slash_reply(request, sid, "/workspace switch Target")
+    assert len(commands) == 1
+    result = commands[0].result
+    assert result is not None and result.error is not None
+    assert result.error.display_hint is hint
+    diagnostic = format_message(result.error.display_message) if display else result.error.message
+    assert text == f"{diagnostic} {format_message(hint)}"
+    assert str(failure) in text and text.count(format_message(hint)) == 1
+    assert errors == []
+    assert engine.workspace.primary_cwd == str(primary)
     await request("session/close", sessionId=sid)

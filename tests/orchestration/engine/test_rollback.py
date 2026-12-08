@@ -441,10 +441,15 @@ class TestSnapshotGapTolerance:
         await _collect_events(engine.event_bus, Warning, warnings)
 
         # target_turn=1 would need turn_2.json which is missing.
-        await engine._on_user_rollback(UserRollback(target_turn=1, revert_changes=False))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=1, revert_changes=False))
         await asyncio.sleep(0)
 
-        assert any(w.code == "rollback_unavailable" for w in warnings)
+        assert transition_command.result is not None
+        assert warnings == []
+        assert any(
+            w.code == "rollback_unavailable"
+            for w in ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])
+        )
 
 
 class TestRollbackSessionOverlayPreservation:
@@ -675,9 +680,14 @@ async def test_retention_window_keeps_session_start_reachable(tmp_path: Path, *,
     warnings: list[Warning] = []
     await _collect_events(engine.event_bus, Warning, warnings)
 
-    await engine._on_user_rollback(UserRollback(target_turn=0, revert_changes=False))
+    await engine._on_user_rollback(transition_command := UserRollback(target_turn=0, revert_changes=False))
 
-    assert "rollback_unavailable" not in [event.code for event in warnings]
+    assert transition_command.result is not None
+    assert warnings == []
+    assert "rollback_unavailable" not in [
+        event.code
+        for event in ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])
+    ]
     assert not (store.session_dir("rb_test") / "session.json").exists()
 
 

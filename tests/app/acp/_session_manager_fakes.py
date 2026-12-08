@@ -37,6 +37,7 @@ class _PinnableEngine:
 
     def __init__(self) -> None:
         self.workspace = None
+        self.build_generation = 0
         self.session = SimpleNamespace(workspace_plan=None, shutting_down=False)
         self.current = SimpleNamespace(loaded=object())
         self.permits = SimpleNamespace(gate_lock=asyncio.Lock())
@@ -58,6 +59,9 @@ class _CloseHost:
         self.shutdown_called = False
         self.engine = _PinnableEngine()
 
+    async def cancel_current_turn(self) -> None:
+        return
+
     async def shutdown(self) -> None:
         self.shutdown_called = True
 
@@ -75,6 +79,9 @@ class _FailingStartHost:
 
     async def start(self) -> None:
         raise RuntimeError("boom")
+
+    async def cancel_current_turn(self) -> None:
+        return
 
     async def shutdown(self) -> None:
         self.shutdown_called = True
@@ -95,6 +102,9 @@ class _StartedHost:
 
     async def start(self) -> None:
         return None
+
+    async def cancel_current_turn(self) -> None:
+        return
 
     async def shutdown(self) -> None:
         self.shutdown_called = True
@@ -258,9 +268,15 @@ class _EngineStub:
     def __init__(self, *, is_turn_active: bool) -> None:
         self.workspace = None
         self.is_turn_active = is_turn_active
-        self.session = SimpleNamespace(shutting_down=False)
+        self.current_turn_number = 3
+        self.conversation_revision = 0
+        self.build_generation = 0
+        self.session = SimpleNamespace(shutting_down=False, workspace_cwd=lambda: "")
         self.current = SimpleNamespace(loaded=object())
         self.permits = SimpleNamespace(gate_lock=asyncio.Lock())
+
+    def execution_busy(self) -> bool:
+        return self.is_turn_active
 
 
 class _InjectHost:

@@ -112,7 +112,7 @@ async def test_fresh_turn_and_rollback_follow_one_numbering(
         await engine.shutdown()
         engine = await start_engine(agent_engine, monkeypatch, tmp_path, store, client)
         holder["engine"] = engine
-        await engine.event_bus.publish(SessionRestore(session_id=session_id), raise_handler_errors=True)
+        await engine.event_bus.publish((SessionRestore(session_id=session_id)), raise_handler_errors=True)
     await ask(engine, "prompt B")
     # A note drops the answer A showed before its call goes out, as a Continue does: when that call
     # fails, A holds no work, like a turn that showed nothing.
@@ -154,7 +154,7 @@ async def test_fresh_turn_and_rollback_follow_one_numbering(
     assert ("prompt A" in texts(engine, "user")) is kept_a
     assert target.read_text(encoding="utf-8") == ("A" if mode == "file" else "original")
     if kept_a:
-        await engine.event_bus.publish(UserRollback(target_turn=1, revert_changes=True), raise_handler_errors=True)
+        await engine.event_bus.publish((UserRollback(target_turn=1, revert_changes=True)), raise_handler_errors=True)
         assert results[-1].rolled_back_user_text == "prompt A"
         assert_aligned(engine, 1)
         assert target.read_text(encoding="utf-8") == "original"
@@ -180,7 +180,7 @@ async def test_restore_unclosed_tail_seals_before_setting_number(tmp_path, monke
     state["turn_counter"] = 1
     await store.save_session(sid, state, agent_profile="Spec", primary_cwd=str(tmp_path))
     restored = await start_engine(agent_engine, monkeypatch, tmp_path, store, SpecClient([answer("three")]))
-    await restored.event_bus.publish(SessionRestore(session_id=sid), raise_handler_errors=True)
+    await restored.event_bus.publish((SessionRestore(session_id=sid)), raise_handler_errors=True)
     assert_aligned(restored, 2)
     kinds = [m.additional_properties.get(HistoryMarkerKind.KEY) for m in restored.history_messages]
     assert HistoryMarkerKind.INTERRUPTED in kinds
@@ -199,10 +199,13 @@ async def test_stale_revision_cannot_retract_a_new_turn(tmp_path, monkeypatch, a
     results = await capture_events(engine.event_bus, RollbackResult)
     warnings = await capture_events(engine.event_bus, Warning)
     await engine.event_bus.publish(
-        UserRollback(target_turn=0, expected_conversation_revision=revision), raise_handler_errors=True
+        (transition_command := UserRollback(target_turn=0, expected_conversation_revision=revision)),
+        raise_handler_errors=True,
     )
     assert not results
-    assert warnings
+    assert transition_command.result is not None
+    assert warnings == []
+    assert [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
     assert_aligned(engine, 2)
     assert "second" in texts(engine, "user")
 
@@ -217,9 +220,9 @@ async def test_session_cleanup_removes_snapshots(tmp_path, monkeypatch, agent_en
     sid, directory = engine.session_id, engine.session_dir
     assert list((directory / "snapshots").rglob("*"))
     if operation == "welcome":
-        await engine.event_bus.publish(UserRollback(target_turn=0), raise_handler_errors=True)
+        await engine.event_bus.publish((UserRollback(target_turn=0)), raise_handler_errors=True)
     elif operation == "clear":
-        await engine.event_bus.publish(SessionClear(session_id=sid), raise_handler_errors=True)
+        await engine.event_bus.publish((SessionClear(session_id=sid)), raise_handler_errors=True)
     else:
         await engine.shutdown()
         await store.delete_session(sid)
@@ -239,7 +242,7 @@ async def test_rollback_to_early_turn_restores_history(tmp_path, monkeypatch, ag
         await ask(engine, f"question {n}")
     assert 1 in engine.available_rollback_turns()
     results = await capture_events(engine.event_bus, RollbackResult)
-    await engine.event_bus.publish(UserRollback(target_turn=1), raise_handler_errors=True)
+    await engine.event_bus.publish((UserRollback(target_turn=1)), raise_handler_errors=True)
     assert len(results) == 1
     assert results[0].rolled_back_user_text == "question 2"
     assert_aligned(engine, 1)
@@ -261,7 +264,7 @@ async def test_empty_turn_missing_original_snapshot_is_recreated(tmp_path, monke
     assert_aligned(engine, 2)
     assert 1 in engine.available_rollback_turns()
     results = await capture_events(engine.event_bus, RollbackResult)
-    await engine.event_bus.publish(UserRollback(target_turn=1), raise_handler_errors=True)
+    await engine.event_bus.publish((UserRollback(target_turn=1)), raise_handler_errors=True)
     assert len(results) == 1
     assert results[0].rolled_back_user_text == "replacement"
     assert "replacement" not in texts(engine, "user")

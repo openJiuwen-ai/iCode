@@ -29,13 +29,13 @@ from chrys.foundation.events.types import (
     ModelProfileSwitched,
     ProfileSwitched,
     SessionOnlySwitch,
+    SessionRestore,
     SetApprovalMode,
     SetModelProfile,
     SettingsReload,
     SettingsReloaded,
     Warning,
     WorkspaceChange,
-    WorkspaceChangeFinished,
     WorkspaceOperation,
     WorkspaceUpdated,
 )
@@ -55,6 +55,12 @@ from chrys.orchestration.engine.reload_resources import (
 )
 from chrys.orchestration.engine.state.active_session import session_pin_overrides
 from chrys.orchestration.engine.state.lifecycle_permits import RebuildControlToken, RebuildPermit, RebuildPermitDenied
+from chrys.orchestration.engine.transitions import (
+    transition_committed,
+    transition_complete,
+    transition_exception,
+    transition_workspace_update,
+)
 from chrys.orchestration.engine.workspaces import (
     LEAVE_MEMBERSHIP_WRITE_FAILED,
     LeaveConfirmationRequired,
@@ -545,12 +551,8 @@ class RuntimeControls:
         )
         self._session.model_profile_pinned = True
 
-    async def _publish_workspace_updated_snapshot(
-        self, session_id: str | None, *, primary_cwd: str | None = None
-    ) -> WorkspaceUpdated:
+    async def _publish_workspace_updated_snapshot(self, session_id: str | None) -> WorkspaceUpdated:
         update = workspace_updated_event(self._session, session_id=session_id)
-        if primary_cwd is not None:
-            update.primary_cwd = primary_cwd
         await self._bus.publish(update)
         return update
 
@@ -565,19 +567,6 @@ class RuntimeControls:
         ):
             self._pin_session_model_profile(profile_id)
             await self._publish_model_switched_snapshot(profile_id, session_id)
-            return
-        await self._publish_rebuild_denied(denied, session_id)
-
-    async def _publish_workspace_satisfied_or_denied(
-        self,
-        primary_cwd: str,
-        denied: RebuildPermitDenied,
-        session_id: str | None,
-    ) -> None:
-        if _denial_allows_already_satisfied_success(denied) and _workspace_primary_matches(
-            self._session.workspace, primary_cwd
-        ):
-            await self._publish_workspace_updated_snapshot(session_id, primary_cwd=primary_cwd)
             return
         await self._publish_rebuild_denied(denied, session_id)
 
@@ -1128,93 +1117,92 @@ class RuntimeControls:
 
     def _workspace_change_failure(self, exc: Exception, *, session_id: str | None = None) -> Error:
         detail = clean_error_message(exc)
+        error = transition_exception(
+            exc, code="workspace_change_failed", session_id=session_id or self._session.session_id
+        )
         return Error(
             code="workspace_change_failed",
             message=detail,
             display_message=workspace_error_display(exc) or _WORKSPACE_CHANGE_FAILED.bind(detail=detail),
+            display_hint=error.display_hint,
             session_id=session_id or self._session.session_id,
         )
 
-    async def on_workspace_change(self, event: WorkspaceChange) -> None:
-        """Use the ordinary cwd rebuild unless this request carries workspace intent."""
-        if (
-            self._session.workspace_id is None
-            and event.workspace_operation is WorkspaceOperation.NONE
-            and event.confirmation is None
-        ):
-            await self._change_unspecified_workspace(event)
-            return
-
-        error = None
-        update = None
-        try:
-            with stoppable_workspace_change(event.stop):
-                result = await self._change_workspace(event)
-            if isinstance(result, Error):
-                error = result
-                if event.report_error:
-                    await self._bus.publish(error)
+    async def on_workspace_change(self, event: WorkspaceChange | SessionRestore) -> None:
+        """Run either workspace core and record its facts on the active transition."""
+        with stoppable_workspace_change(event.stop if isinstance(event, WorkspaceChange) else None):
+            if (
+                isinstance(event, WorkspaceChange)
+                and self._session.workspace_id is None
+                and event.workspace_operation is WorkspaceOperation.NONE
+                and event.confirmation is None
+            ):
+                outcome = await self._change_unspecified_workspace(event)
             else:
-                update = result
-        except asyncio.CancelledError:
-            display = _WORKSPACE_CHANGE_CANCELLED.bind()
-            error = Error(code="workspace_change_cancelled", message=format_message(display), display_message=display)
-            raise
-        except Exception as exc:
-            error = self._workspace_change_failure(exc, session_id=event.session_id)
-            raise
-        finally:
-            finished = WorkspaceChangeFinished(
-                request_id=event.event_id,
-                session_id=event.session_id or self._session.session_id,
-                workspace_update=update,
-                error=error,
-            )
-            await finish_close(asyncio.create_task(self._bus.publish(finished)))
+                outcome = await self._change_workspace(event)
+        if isinstance(outcome, Error):
+            transition_complete(outcome)
+        else:
+            transition_workspace_update(outcome)
+            transition_complete()
 
-    async def _change_unspecified_workspace(self, event: WorkspaceChange) -> None:
-        """Handle workspace/cwd change — rebuild agent with new workspace."""
+    async def _change_unspecified_workspace(self, event: WorkspaceChange) -> WorkspaceUpdated | Error:
+        """Rebuild Unspecified even when the requested directory is unchanged."""
         if self._session.agent_profile is None:
-            await self._bus.publish(self._workspace_refusal())
-            return
-        if event.primary_cwd and (missing := Workspace.from_cwd(event.primary_cwd).missing_primary()) is not None:
-            await self._bus.publish(self._workspace_refusal(missing=missing))
-            return
+            return self._workspace_refusal()
         token = self._permits.capture_control_token()
+        if event.session_id is not None and not self._session.owns_runtime_id(event.session_id):
+            return Error(
+                code="workspace_change_failed",
+                message=format_message(_WORKSPACE_SESSION_CHANGED.bind()),
+                display_message=_WORKSPACE_SESSION_CHANGED.bind(),
+                session_id=event.session_id,
+            )
+        if event.primary_cwd:
+            missing = await run_abandonable(
+                "icode-workspace-folders", Workspace.from_cwd(event.primary_cwd).missing_primary
+            )
+            if missing is not None:
+                return self._workspace_refusal(missing=missing)
         permit = await self._permits.acquire_rebuild_permit(token)
         if isinstance(permit, RebuildPermitDenied):
-            await self._publish_workspace_satisfied_or_denied(event.primary_cwd, permit, token.session_id)
-            return
-
-        new_workspace = Workspace.from_cwd(event.primary_cwd)
+            if _denial_allows_already_satisfied_success(permit) and _workspace_primary_matches(
+                self._session.workspace, event.primary_cwd
+            ):
+                return await self._publish_workspace_updated_snapshot(token.session_id)
+            return Error(
+                code=permit.code,
+                message=permit.message,
+                display_message=permit.display_message,
+                session_id=token.session_id,
+            )
         starting_without_executor = self._current.loaded is None
         try:
-            try:
-                staged_loaded = await self._lifecycle.stage_workspace_settings(
-                    new_workspace.primary_cwd, settings_loader=load_settings
+            if event.session_id is not None and not self._session.owns_runtime_id(event.session_id):
+                return Error(
+                    code="workspace_change_failed",
+                    message=format_message(_WORKSPACE_SESSION_CHANGED.bind()),
+                    display_message=_WORKSPACE_SESSION_CHANGED.bind(),
+                    session_id=event.session_id,
                 )
-            except Exception as exc:
-                # Same shape as a reload's load failure: it aborts before the
-                # rebuild publishes any completion event, and the bus swallows
-                # handler exceptions — without an explicit terminal event here a
-                # caller awaiting the change would hang until its timeout.
-                await self._bus.publish(
-                    Error(code="workspace_change_failed", message=str(exc), session_id=self._session.session_id)
-                )
-                raise
+            workspace = Workspace.from_cwd(event.primary_cwd)
+            staged = await self._lifecycle.stage_workspace_settings(
+                workspace.primary_cwd, settings_loader=load_settings
+            )
             await self._start_or_restart_with_permit(
                 permit,
                 self._session.agent_profile,
                 operation="workspace_change",
-                workspace_plan=self._lifecycle.workspaces.plan(workspace=new_workspace, snapshot=RegistrySnapshot()),
-                staged_loaded=staged_loaded,
+                workspace_plan=self._lifecycle.workspaces.plan(workspace=workspace, snapshot=RegistrySnapshot()),
+                staged_loaded=staged,
             )
             if starting_without_executor:
-                await self._publish_workspace_updated_snapshot(token.session_id)
+                return await self._publish_workspace_updated_snapshot(token.session_id)
+            return workspace_updated_event(self._session, session_id=token.session_id)
         finally:
             self._permits.release_rebuild_permit(permit)
 
-    async def _change_workspace(self, event: WorkspaceChange) -> WorkspaceUpdated | Error:
+    async def _change_workspace(self, event: WorkspaceChange | SessionRestore) -> WorkspaceUpdated | Error:
         if self._session.agent_profile is None:
             return self._workspace_refusal()
         token = self._permits.capture_control_token()
@@ -1226,8 +1214,8 @@ class RuntimeControls:
                 isinstance(permit, RebuildPermitDenied)
                 and _denial_allows_already_satisfied_success(permit)
                 and token.session_id == self._session.session_id
-                and event.delete_workspace is None
-                and event.edit_workspace is None
+                and (not isinstance(event, WorkspaceChange) or event.delete_workspace is None)
+                and (not isinstance(event, WorkspaceChange) or event.edit_workspace is None)
                 and (operation is WorkspaceOperation.NONE or event.workspace_id == self._session.workspace_id)
             ):
                 superseded = permit
@@ -1250,7 +1238,8 @@ class RuntimeControls:
                         session_id=event.session_id,
                     )
                 workspaces = self._lifecycle.workspaces
-                deleting, editing = event.delete_workspace, event.edit_workspace
+                deleting = event.delete_workspace if isinstance(event, WorkspaceChange) else None
+                editing = event.edit_workspace if isinstance(event, WorkspaceChange) else None
                 registry = workspaces.registry
                 if operation is WorkspaceOperation.ALIGN_MEMBERSHIP:
                     installed = self._current.loaded
@@ -1370,7 +1359,7 @@ class RuntimeControls:
                         plan.workspace,
                         delete=deleting,
                         edit=editing,
-                        report_error=event.report_error,
+                        report_error=False,
                         folders_checked=editing is not None,  # The preview above probed them on a thread.
                     )
                     if (deleting is not None or editing is not None) and registry is not None
@@ -1447,13 +1436,7 @@ class RuntimeControls:
                     workspace.primary_cwd, settings_loader=load_settings
                 )
             except Exception as exc:
-                detail = str(exc)
-                return Error(
-                    code="workspace_change_failed",
-                    message=detail,
-                    display_message=workspace_error_display(exc) or _WORKSPACE_CHANGE_FAILED.bind(detail=detail),
-                    session_id=self._session.session_id,
-                )
+                return self._workspace_change_failure(exc)
 
             if commit is not None and not commit.best_effort and not commit.edits_definition:
                 try:
@@ -1503,6 +1486,8 @@ class RuntimeControls:
                 failure = commit.open_failure(
                     self._session.workspace, RuntimeError(format_message(_WORKSPACE_CHANGE_CANCELLED.bind()))
                 )
+                transition_committed()
+                transition_complete()
                 await finish_close(
                     asyncio.create_task(
                         self._bus.publish(
@@ -1517,13 +1502,15 @@ class RuntimeControls:
                 )
             raise
         except Exception as exc:
-            if commit is not None and commit.saved:
+            if commit is not None and commit.saved and self._current.loaded is before:
                 current = self._session.workspace if self._current.loaded is not None else None
+                original_hint = transition_exception(exc, code="workspace_change_failed").display_hint
                 error = commit.open_failure(current, exc)
                 return Error(
                     code=error.code,
                     message=str(error),
                     display_message=error.display_message,
+                    display_hint=original_hint,
                     session_id=self._session.session_id,
                 )
             raise
