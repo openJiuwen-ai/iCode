@@ -4,6 +4,8 @@ A session contains conversation history and related data, such as snapshots for 
 
 User and agent message headers always show `HH:mm` (24-hour time) in your local time zone. Other days this year also show the date as `M/D HH:mm`; other years show `M/D/YYYY HH:mm`. Dates follow the interface language: for example, `8/18 23:59` in English and `8月18日 23:59` in Chinese.
 
+Failed session operations report the outcome once and keep the current chat whenever it remains usable. A discard that reached the target turn updates the conversation even if file restoration or saving fails afterwards (reporting both errors and known file results); `/clear` keeps the original session if it cannot acquire the write lock, or states when the old chat was deleted before starting its replacement failed (including any repair hint). If restoring a session leaves no usable runtime, the error stays visible in the chat as well as the notification; while a switch or startup hook is finishing, wait briefly before sending messages or switching again.
+
 ## Switch to a new session
 
 When the agent is idle, enter the appropriate command in the input field, depending on whether you want to keep the current session:

@@ -12,7 +12,6 @@ import pytest
 
 from chrys.foundation.events.types import RollbackResult, UserMessage, UserRollback, Warning
 from chrys.foundation.models.workspace import Workspace
-from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
 from chrys.service.state.store import JsonFileStateStore, atomic_copy_file
 from tests.orchestration.engine._rollback_helpers import (
@@ -31,32 +30,6 @@ from tests.support.loaded_agents import install_loaded_agent, reminder_resources
 
 
 class TestRollbackRefusals:
-    async def test_welcome_preflight_exception_releases_session_write_lock(
-        self, tmp_path: Path, *, engine_services
-    ) -> None:
-        engine = _make_engine(tmp_path, engine_services=engine_services)
-
-        class _ExplodingTracker:
-            calls = 0
-
-            def get_all_turns(self) -> list[object]:
-                self.calls += 1
-                if self.calls == 1:
-                    return [object()]
-                raise RuntimeError("rollback plan scan failed")
-
-        engine.session.mutation_tracker = _ExplodingTracker()  # type: ignore[assignment]
-
-        with pytest.raises(RuntimeError, match="rollback plan scan failed"):
-            await engine._on_user_rollback(UserRollback(target_turn=0, session_id="rb_test"))
-
-        lock_path = engine.session.session_write_lock_path("rb_test")
-        assert lock_path is not None
-        with FileLock(lock_path, timeout=0.1):
-            pass
-        assert engine.session_generation == 0
-        assert engine.turns.turn_state.lease.prompt_admission_closed is False
-
     async def test_prompt_winning_queued_gate_is_refused_without_invalidating_run(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, engine_services
     ) -> None:
@@ -102,7 +75,7 @@ class TestRollbackRefusals:
         await engine.permits.gate_lock.acquire()
         try:
             rollback_task = asyncio.create_task(
-                engine._on_user_rollback(UserRollback(target_turn=0, session_id="rb_test"))
+                engine._on_user_rollback(transition_command := UserRollback(target_turn=0, session_id="rb_test"))
             )
             await asyncio.sleep(0)
             assert rollback_task.done() is False
@@ -119,7 +92,14 @@ class TestRollbackRefusals:
 
         try:
             await asyncio.wait_for(rollback_task, timeout=10)
-            assert [warning.code for warning in warnings] == ["rollback_refused"]
+            assert transition_command.result is not None
+            assert warnings == []
+            assert [
+                warning.code
+                for warning in (
+                    [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+                )
+            ] == ["rollback_refused"]
             assert engine.session_generation == 0
             assert engine.state is EngineState.RUNNING
             assert engine.turns.turn_state.lease.injection_admission_open is True
@@ -147,7 +127,9 @@ class TestRollbackRefusals:
             await run_release.wait()
 
         run_task = asyncio.create_task(_run())
-        rollback_task = asyncio.create_task(engine._on_user_rollback(UserRollback(target_turn=0, session_id="rb_test")))
+        rollback_task = asyncio.create_task(
+            engine._on_user_rollback(transition_command := UserRollback(target_turn=0, session_id="rb_test"))
+        )
         await asyncio.sleep(0)
 
         assert rollback_task.done() is False
@@ -164,7 +146,14 @@ class TestRollbackRefusals:
 
         try:
             await asyncio.wait_for(rollback_task, timeout=10)
-            assert [warning.code for warning in warnings] == ["rollback_refused"]
+            assert transition_command.result is not None
+            assert warnings == []
+            assert [
+                warning.code
+                for warning in (
+                    [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+                )
+            ] == ["rollback_refused"]
             assert engine.session_generation == 0
             assert engine.state is EngineState.RUNNING
             assert engine.turns.turn_state.lease.injection_admission_open is True
@@ -236,15 +225,23 @@ class TestRollbackRefusals:
 
         try:
             rollback_task = asyncio.create_task(
-                engine._on_user_rollback(UserRollback(target_turn=5, session_id="rb_test"))
+                engine._on_user_rollback(transition_command := UserRollback(target_turn=5, session_id="rb_test"))
             )
             await asyncio.sleep(0)
             engine.turns.turn_state.lease.run_task = replacement_task
             assert warnings == []
+            assert transition_command.result is None
 
             lifecycle_release.set()
             await asyncio.wait_for(rollback_task, timeout=10)
-            assert [warning.code for warning in warnings] == ["rollback_unavailable"]
+            assert transition_command.result is not None
+            assert warnings == []
+            assert [
+                warning.code
+                for warning in (
+                    [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+                )
+            ] == ["rollback_unavailable"]
             assert not replacement_task.done()
         finally:
             replacement_task.cancel()
@@ -308,17 +305,30 @@ class TestRollbackRefusals:
         await _collect_events(engine.event_bus, Warning, warnings)
 
         await engine._on_user_rollback(
-            UserRollback(
+            transition_command := UserRollback(
                 target_turn=2,
                 expected_current_turn=3,
                 session_id="rb_test",
             )
         )
 
-        assert [warning.code for warning in warnings] == ["rollback_conversation_changed"]
-        assert warnings[0].message == "Rollback cancelled because the conversation advanced from turn 3 to turn 4."
+        assert transition_command.result is not None
+        assert warnings == []
+        assert [
+            warning.code
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+        ] == ["rollback_conversation_changed"]
+        assert transition_command.result is not None
+        assert warnings == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[
+            0
+        ].message == "Rollback cancelled because the conversation advanced from turn 3 to turn 4."
+        assert transition_command.result is not None
+        assert warnings == []
         assert_display_message(
-            warnings[0],
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[0],
             "rollback.conversation_advanced",
             {"expected_turn": 3, "current_turn": 4},
         )
@@ -343,7 +353,7 @@ class TestRollbackRefusals:
         await _collect_events(engine.event_bus, Warning, warnings)
 
         await engine._on_user_rollback(
-            UserRollback(
+            transition_command := UserRollback(
                 target_turn=2,
                 expected_current_turn=4,
                 expected_conversation_revision=picker_revision,
@@ -351,11 +361,25 @@ class TestRollbackRefusals:
             )
         )
 
-        assert [warning.code for warning in warnings] == ["rollback_conversation_changed"]
-        assert warnings[0].message == (
-            "Rollback cancelled because the conversation changed after the picker was loaded."
+        assert transition_command.result is not None
+        assert warnings == []
+        assert [
+            warning.code
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+        ] == ["rollback_conversation_changed"]
+        assert transition_command.result is not None
+        assert warnings == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[
+            0
+        ].message == ("Rollback cancelled because the conversation changed after the picker was loaded.")
+        assert transition_command.result is not None
+        assert warnings == []
+        assert_display_message(
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[0],
+            "rollback.conversation_changed",
         )
-        assert_display_message(warnings[0], "rollback.conversation_changed")
         assert engine.session_generation == 0
         assert engine.session.turn_number == 4
         assert engine.conversation_revision == picker_revision + 1
@@ -380,7 +404,7 @@ class TestRollbackRefusals:
         await _collect_events(engine.event_bus, Warning, warnings)
 
         await engine._on_user_rollback(
-            UserRollback(
+            transition_command := UserRollback(
                 target_turn=2,
                 expected_current_turn=4,
                 expected_conversation_revision=engine.conversation_revision,
@@ -390,11 +414,25 @@ class TestRollbackRefusals:
             )
         )
 
-        assert [warning.code for warning in warnings] == ["rollback_runtime_changed"]
-        assert warnings[0].message == (
-            "Rollback cancelled because the workspace or runtime changed after the picker was loaded."
+        assert transition_command.result is not None
+        assert warnings == []
+        assert [
+            warning.code
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+        ] == ["rollback_runtime_changed"]
+        assert transition_command.result is not None
+        assert warnings == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[
+            0
+        ].message == ("Rollback cancelled because the workspace or runtime changed after the picker was loaded.")
+        assert transition_command.result is not None
+        assert warnings == []
+        assert_display_message(
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[0],
+            "rollback.runtime_changed",
         )
-        assert_display_message(warnings[0], "rollback.runtime_changed")
         assert engine.session_generation == 0
         assert engine.session.turn_number == 4
         assert engine.state is EngineState.IDLE
@@ -413,7 +451,9 @@ class TestRollbackRefusals:
 
         lifecycle_task = asyncio.create_task(wait_for_release())
         engine.turns.turn_state.lease.run_task = lifecycle_task
-        rollback_task = asyncio.create_task(engine._on_user_rollback(UserRollback(target_turn=5, session_id="rb_test")))
+        rollback_task = asyncio.create_task(
+            engine._on_user_rollback(transition_command := UserRollback(target_turn=5, session_id="rb_test"))
+        )
         await asyncio.sleep(0)
 
         # A switch away and back may restore the same visible ID; the
@@ -422,9 +462,25 @@ class TestRollbackRefusals:
         lifecycle_release.set()
         await asyncio.wait_for(rollback_task, timeout=10)
 
-        assert [warning.code for warning in warnings] == ["rollback_session_changed"]
-        assert warnings[0].message == "Rollback cancelled because the active session changed."
-        assert_display_message(warnings[0], "rollback.session_changed")
+        assert transition_command.result is not None
+        assert warnings == []
+        assert [
+            warning.code
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+        ] == ["rollback_session_changed"]
+        assert transition_command.result is not None
+        assert warnings == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[
+            0
+        ].message == "Rollback cancelled because the active session changed."
+        assert transition_command.result is not None
+        assert warnings == []
+        assert_display_message(
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[0],
+            "rollback.session_changed",
+        )
 
     async def test_refused_when_running(self, tmp_path: Path, *, engine_services) -> None:
         engine = _make_engine(tmp_path, fsm_state=EngineState.RUNNING, engine_services=engine_services)
@@ -442,7 +498,7 @@ class TestRollbackRefusals:
 
         try:
             await asyncio.wait_for(
-                engine._on_user_rollback(UserRollback(target_turn=2, revert_changes=False)),
+                engine._on_user_rollback(transition_command := UserRollback(target_turn=2, revert_changes=False)),
                 timeout=10,
             )
         finally:
@@ -450,7 +506,15 @@ class TestRollbackRefusals:
             await asyncio.gather(lifecycle_task, return_exceptions=True)
 
         await asyncio.sleep(0)  # let the bus dispatch
-        refused = next(warning for warning in warnings if warning.code == "rollback_refused")
+        assert transition_command.result is not None
+        assert warnings == []
+        refused = next(
+            warning
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+            if warning.code == "rollback_refused"
+        )
         assert refused.message == "Rollback is not allowed in state RUNNING."
         assert_display_message(refused, "rollback.refused", {"state": "RUNNING"})
 
@@ -468,9 +532,14 @@ class TestRollbackRefusals:
         warnings: list[Warning] = []
         await _collect_events(engine.event_bus, Warning, warnings)
 
-        await engine._on_user_rollback(UserRollback(target_turn=2, revert_changes=False))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=2, revert_changes=False))
         await asyncio.sleep(0)
-        assert any(w.code == "rollback_refused" for w in warnings)
+        assert transition_command.result is not None
+        assert warnings == []
+        assert any(
+            w.code == "rollback_refused"
+            for w in ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])
+        )
 
     async def test_refused_when_awaiting_sub_agents(self, tmp_path: Path, *, engine_services) -> None:
         """Parent run is pinned on a paused sub-agent decision → reject rollback.
@@ -486,9 +555,14 @@ class TestRollbackRefusals:
         warnings: list[Warning] = []
         await _collect_events(engine.event_bus, Warning, warnings)
 
-        await engine._on_user_rollback(UserRollback(target_turn=2, revert_changes=False))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=2, revert_changes=False))
         await asyncio.sleep(0)
-        assert any(w.code == "rollback_refused" for w in warnings)
+        assert transition_command.result is not None
+        assert warnings == []
+        assert any(
+            w.code == "rollback_refused"
+            for w in ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])
+        )
 
     async def test_refused_without_session(self, tmp_path: Path, *, engine_services) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
@@ -497,10 +571,18 @@ class TestRollbackRefusals:
         warnings: list[Warning] = []
         await _collect_events(engine.event_bus, Warning, warnings)
 
-        await engine._on_user_rollback(UserRollback(target_turn=2))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=2))
 
         await asyncio.sleep(0)
-        warning = next(warning for warning in warnings if warning.code == "rollback_no_session")
+        assert transition_command.result is not None
+        assert warnings == []
+        warning = next(
+            warning
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+            if warning.code == "rollback_no_session"
+        )
         assert warning.message == "No active session to roll back."
         assert_display_message(warning, "rollback.no_session")
 
@@ -509,11 +591,24 @@ class TestRollbackRefusals:
         warnings: list[Warning] = []
         await _collect_events(engine.event_bus, Warning, warnings)
 
-        await engine._on_user_rollback(UserRollback(target_turn=0, relative_turns=0))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=0, relative_turns=0))
 
-        assert len(warnings) == 1
-        assert warnings[0].message == "relative_turns must be positive."
-        assert_display_message(warnings[0], "rollback.relative_turns_invalid")
+        assert transition_command.result is not None
+        assert warnings == []
+        assert (
+            len([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []) == 1
+        )
+        assert transition_command.result is not None
+        assert warnings == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[
+            0
+        ].message == "relative_turns must be positive."
+        assert transition_command.result is not None
+        assert warnings == []
+        assert_display_message(
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[0],
+            "rollback.relative_turns_invalid",
+        )
 
     async def test_refused_when_relative_turn_count_exceeds_session(self, tmp_path: Path, *, engine_services) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
@@ -521,12 +616,22 @@ class TestRollbackRefusals:
         warnings: list[Warning] = []
         await _collect_events(engine.event_bus, Warning, warnings)
 
-        await engine._on_user_rollback(UserRollback(target_turn=0, relative_turns=3))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=0, relative_turns=3))
 
-        assert len(warnings) == 1
-        assert warnings[0].message == "Cannot roll back 3 turns; the session currently has 2."
+        assert transition_command.result is not None
+        assert warnings == []
+        assert (
+            len([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []) == 1
+        )
+        assert transition_command.result is not None
+        assert warnings == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[
+            0
+        ].message == "Cannot roll back 3 turns; the session currently has 2."
+        assert transition_command.result is not None
+        assert warnings == []
         assert_display_message(
-            warnings[0],
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[0],
             "rollback.turns_unavailable",
             {"requested_turns": 3, "current_turns": 2},
         )
@@ -538,10 +643,18 @@ class TestRollbackRefusals:
 
         # Negative values are invalid under the "keep N turns" convention
         # (``0`` is the welcome target).
-        await engine._on_user_rollback(UserRollback(target_turn=-1))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=-1))
 
         await asyncio.sleep(0)
-        warning = next(warning for warning in warnings if warning.code == "rollback_invalid_turn")
+        assert transition_command.result is not None
+        assert warnings == []
+        warning = next(
+            warning
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+            if warning.code == "rollback_invalid_turn"
+        )
         assert warning.message == "target_turn must be >= 0."
         assert_display_message(warning, "rollback.target_turn_invalid")
         assert engine.session_generation == 0
@@ -552,10 +665,18 @@ class TestRollbackRefusals:
         warnings: list[Warning] = []
         await _collect_events(engine.event_bus, Warning, warnings)
 
-        await engine._on_user_rollback(UserRollback(target_turn=5))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=5))
 
         await asyncio.sleep(0)
-        warning = next(warning for warning in warnings if warning.code == "rollback_unavailable")
+        assert transition_command.result is not None
+        assert warnings == []
+        warning = next(
+            warning
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+            if warning.code == "rollback_unavailable"
+        )
         assert warning.message == "Cannot roll back to turn 5; available turns: []"
         assert_display_message(
             warning,

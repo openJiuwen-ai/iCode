@@ -11,7 +11,6 @@ from chrys.foundation.events.types import (
     InvocationToolCallArgsUpdated,
     InvocationToolCallProgress,
     InvocationToolCallStatusUpdated,
-    RollbackResult,
     SessionReady,
     SettingsReloaded,
     TodoListUpdated,
@@ -44,7 +43,6 @@ async def test_subscribe_all_registers_each_handler_once() -> None:
         bus=bus,
         events=events,  # type: ignore[arg-type]
         sessions=sessions,  # type: ignore[arg-type]
-        rollback_result_handler=_rollback_handler,
         execution_handler=_rollback_handler,
         prompt_commands_running_handler=_rollback_handler,
         prompt_commands_ended_handler=_rollback_handler,
@@ -59,7 +57,6 @@ async def test_subscribe_all_registers_each_handler_once() -> None:
         SettingsReloaded,
         Warning,
         InvocationContextPressure,
-        RollbackResult,
         TodoListUpdated,
         InvocationToolCallStatusUpdated,
         InvocationToolCallArgsUpdated,
@@ -78,7 +75,6 @@ async def test_unsubscribe_all_is_idempotent_and_remount_does_not_duplicate_hand
         bus=bus,
         events=events,  # type: ignore[arg-type]
         sessions=sessions,  # type: ignore[arg-type]
-        rollback_result_handler=_rollback_handler,
         execution_handler=_rollback_handler,
         prompt_commands_running_handler=_rollback_handler,
         prompt_commands_ended_handler=_rollback_handler,
@@ -122,7 +118,6 @@ async def test_tui_routes_child_prose_activity_and_control() -> None:
         bus=bus,
         events=events,  # type: ignore[arg-type]
         sessions=_Handlers(),  # type: ignore[arg-type]
-        rollback_result_handler=_rollback_handler,
         execution_handler=_rollback_handler,
         prompt_commands_running_handler=_rollback_handler,
         prompt_commands_ended_handler=_rollback_handler,

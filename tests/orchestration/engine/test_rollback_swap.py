@@ -89,8 +89,8 @@ async def _cold_open(case, tmp_path, sid):
 
     cold = await case(tmp_path, store=cold_store, client=SpecClient([answer("continued")]))
     async with capture_event_sequence(cold.event_bus, Error, SessionRestored) as events:
-        await cold.event_bus.publish(SessionRestore(session_id=sid), raise_handler_errors=True)
-    (outcome,) = events
+        await cold.event_bus.publish(request := SessionRestore(session_id=sid))
+    outcome = request.result.error if request.result.error is not None else events[0]
     return cold, outcome
 
 
@@ -289,15 +289,16 @@ async def test_refusal_preserves_checkpoint_files_commands_and_next_save(
             request = UserRollback(target_turn=1, revert_changes=True, session_id="other" if fault == "owner" else sid)
             if fault == "precommit-cancel":
                 gate = workspace_case.gate(engine.rollback, "_prepare_user_rollback_with_permit")
-                task = asyncio.create_task(engine.event_bus.publish(request, raise_handler_errors=True))
+                task = asyncio.create_task(engine.event_bus.publish((request), raise_handler_errors=True))
                 await asyncio.wait_for(gate.entered.wait(), ENGINE_TURN_TIMEOUT)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
                 assert events == []
             else:
-                await engine.event_bus.publish(request, raise_handler_errors=True)
-                (refusal,) = events
+                await engine.event_bus.publish((request), raise_handler_errors=True)
+                assert events == []
+                refusal = request.result.error
                 assert isinstance(refusal, (Error, Warning)) and refusal.code == code
     assert checkpoint_bytes() == before
     assert engine.session_id == sid and engine.current.loaded is runtime
@@ -363,8 +364,11 @@ async def test_rollback_restores_the_turn_number_and_can_be_repeated(
 
             patch.setattr(platform_files, "replace_with_retry", fail_backup)
         async with capture_event_sequence(engine.event_bus, Error, RollbackResult, SessionRestored) as events:
-            await engine.event_bus.publish(UserRollback(target_turn=2), raise_handler_errors=True)
+            await engine.event_bus.publish(
+                (transition_command := UserRollback(target_turn=2)), raise_handler_errors=True
+            )
 
+    assert transition_command.result is not None and transition_command.result.error is None
     restored, result = events
     assert isinstance(restored, SessionRestored)
     assert isinstance(result, RollbackResult) and result.target_turn == 2
@@ -389,7 +393,8 @@ async def test_rollback_restores_the_turn_number_and_can_be_repeated(
 
     cold = await _check_save_and_cold_open(engine, workspace_case, tmp_path, sid, ["first", "second"])
     async with capture_event_sequence(cold.event_bus, Error, SessionRestored) as reopened:
-        await cold.event_bus.publish(SessionRestore(session_id=sid), raise_handler_errors=True)
+        await cold.event_bus.publish((transition_command := SessionRestore(session_id=sid)), raise_handler_errors=True)
+    assert transition_command.result is not None and transition_command.result.error is None
     assert len(reopened) == 1 and isinstance(reopened[0], SessionRestored)
     assert cold.session.turn_number == 2
     await ask(cold, "continued from disk")
@@ -398,7 +403,8 @@ async def test_rollback_restores_the_turn_number_and_can_be_repeated(
     assert engine.session.turn_number == 3
     assert 2 in engine.available_rollback_turns()
     async with capture_event_sequence(engine.event_bus, Error, RollbackResult, SessionRestored) as events:
-        await engine.event_bus.publish(UserRollback(target_turn=2), raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := UserRollback(target_turn=2)), raise_handler_errors=True)
+    assert transition_command.result is not None and transition_command.result.error is None
     restored, result = events
     assert isinstance(restored, SessionRestored)
     assert isinstance(result, RollbackResult) and result.target_turn == 2
@@ -427,7 +433,7 @@ async def test_cold_restore_after_a_committed_rollback_fails_to_stop_commands(tm
 
     monkeypatch.setattr(engine.session.background_tasks, "stop_turns_after", fail_stop)
     async with capture_event_sequence(engine.event_bus, Error, RollbackResult, SessionRestored) as events:
-        await engine.event_bus.publish(UserRollback(target_turn=1, revert_changes=False))
+        await engine.event_bus.publish(transition_command := UserRollback(target_turn=1, revert_changes=False))
 
     cold, restored = await _cold_open(workspace_case, tmp_path, sid)
     assert isinstance(restored, SessionRestored)
@@ -435,7 +441,9 @@ async def test_cold_restore_after_a_committed_rollback_fails_to_stop_commands(tm
     assert cold.session.turn_number == 1
     assert at_stop == [(1, False, generation + 1)]
     assert not sidecar.exists()
-    (error,) = events
+    assert events == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error) and error.code == "session_restore_failed"
     assert engine.current.loaded is None and not await engine.writer.save_current_session()
 
@@ -475,9 +483,11 @@ async def test_committed_rollback_retires_the_old_runtime_when_restore_fails(
         monkeypatch.setattr(store, "load_chat_for_restore", load_failed)
 
     async with capture_event_sequence(engine.event_bus, Error, RollbackResult, SessionRestored) as events:
-        await engine.event_bus.publish(UserRollback(target_turn=1, revert_changes=True))
+        await engine.event_bus.publish(transition_command := UserRollback(target_turn=1, revert_changes=True))
 
-    (error,) = events
+    assert events == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error)
     assert (error.code, error.session_id) == ("session_restore_failed", sid)
     assert engine.session_id is None
@@ -524,7 +534,7 @@ async def test_committed_rollback_reports_file_outcomes_when_the_chat_cannot_reo
 
     async with capture_event_sequence(engine.event_bus, Error, RollbackResult) as events:
         await engine.event_bus.publish(
-            UserRollback(
+            transition_command := UserRollback(
                 target_turn=target_turn, revert_changes=True, selected_paths=[str(restored), *map(str, blocked)]
             )
         )
@@ -532,7 +542,9 @@ async def test_committed_rollback_reports_file_outcomes_when_the_chat_cannot_reo
     assert restored.read_text(encoding="utf-8") == "before"
     assert all(path.is_dir() for path in blocked)
     assert unselected.read_text(encoding="utf-8") == "after"
-    (error,) = events
+    assert events == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error)
     assert error.code == "session_restore_failed"
     assert "1 file restored, 5 failed." in error.message
@@ -584,11 +596,14 @@ async def test_file_outcome_survives_restart(
 
         monkeypatch.setattr(engine.loader, "build", fail_build)
 
-    async with capture_event_sequence(engine.event_bus, Error, RollbackResult) as events:
+    async with capture_event_sequence(engine.event_bus, Error, RollbackResult):
         await engine.event_bus.publish(
-            UserRollback(target_turn=target_turn, revert_changes=True, selected_paths=selection)
+            transition_command := UserRollback(target_turn=target_turn, revert_changes=True, selected_paths=selection)
         )
-    (outcome,) = events
+    outcome = transition_command.result.error if restart_fails else transition_command.result.rollback
+    assert outcome is not None
+    if file_outcome == "interrupted-batch":
+        assert transition_command.result.error is not None
     assert unselected.read_text(encoding="utf-8") == "after"
     if file_outcome == "interrupted-batch":
         assert selected.read_text(encoding="utf-8") == "before"
@@ -645,9 +660,11 @@ async def test_committed_rollback_reports_a_plan_with_only_warnings(
     monkeypatch.setattr(tracker, "get_rollback_plan_for_turns", warning_plan)
     monkeypatch.setattr(engine.loader, "build", fail_build)
     async with capture_event_sequence(engine.event_bus, Error, RollbackResult) as events:
-        await engine.event_bus.publish(UserRollback(target_turn=1, revert_changes=True))
+        await engine.event_bus.publish(transition_command := UserRollback(target_turn=1, revert_changes=True))
 
-    (error,) = events
+    assert events == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error)
     assert "peer warning 0 peer warning 1 peer warning 2 (+2 more)" in error.message
     assert "peer warning 3" not in error.message
@@ -707,11 +724,16 @@ async def test_failed_rollback_reports_the_file_hint_and_retires_the_runtime(
 
     async with capture_event_sequence(engine.event_bus, Error, RollbackResult) as events:
         await engine.event_bus.publish(
-            UserRollback(target_turn=target_turn, revert_changes=True, selected_paths=[str(selected)])
+            transition_command := UserRollback(
+                target_turn=target_turn, revert_changes=True, selected_paths=[str(selected)]
+            )
         )
 
-    (error,) = events
-    assert during_error == [error]
+    assert events == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
+    assert during_error == []
+    assert transition_command.result.error is error
     assert isinstance(error, Error) and error.code == "session_restore_failed"
     assert engine.session_id is None and engine.current.loaded is None
     assert not await engine.writer.save_current_session()
@@ -753,8 +775,9 @@ async def test_rollback_publishes_restored_session_before_a_failing_restore_hook
             raise RuntimeError("session restored hook failed")
 
         monkeypatch.setattr(engine.lifecycle, "_fire_session_restored_hook", fail_hook)
-        await engine.event_bus.publish(UserRollback(target_turn=1), raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := UserRollback(target_turn=1)), raise_handler_errors=True)
 
+    assert transition_command.result is not None and transition_command.result.error is None
     restored, warning, result = events
     assert isinstance(restored, SessionRestored)
     assert restored.session_id == sid
@@ -790,11 +813,13 @@ async def test_refused_welcome_deletion_keeps_background_commands_running(tmp_pa
     before = (directory / "session.json").read_bytes()
 
     async with capture_event_sequence(engine.event_bus, Error, RollbackResult) as events:
-        await engine.event_bus.publish(UserRollback(target_turn=0), raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := UserRollback(target_turn=0)), raise_handler_errors=True)
 
     assert process.signals == []
     assert tasks.running == [task]
-    (error,) = events
+    assert events == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error) and error.code == "rollback_reset_failed"
     assert engine.session.turn_number == 2
     assert (directory / "session.json").read_bytes() == before
@@ -812,7 +837,10 @@ async def test_welcome_without_primary_directory_discards_only_the_chat(tmp_path
     _record_file_edit(engine.mutation_tracker, target)
     moved = folder.rename(tmp_path / "moved")
     async with capture_event_sequence(engine.event_bus, RollbackResult, Error) as events:
-        await engine.event_bus.publish(UserRollback(target_turn=0, revert_changes=False), raise_handler_errors=True)
+        await engine.event_bus.publish(
+            (transition_command := UserRollback(target_turn=0, revert_changes=False)), raise_handler_errors=True
+        )
+    assert transition_command.result is not None and transition_command.result.error is None
     (result,) = events
     assert isinstance(result, RollbackResult) and result.files_reverted == 0
     assert (moved / target.name).read_text(encoding="utf-8") == "after" and not folder.exists()
@@ -870,7 +898,8 @@ async def test_rollback_stops_background_commands_after_checkpoint_change_and_be
     async with capture_event_sequence(engine.event_bus, Error, RollbackResult) as events:
         rollback = asyncio.create_task(
             engine.event_bus.publish(
-                UserRollback(target_turn=target_turn, revert_changes=revert_changes), raise_handler_errors=True
+                (transition_command := UserRollback(target_turn=target_turn, revert_changes=revert_changes)),
+                raise_handler_errors=True,
             )
         )
         try:
@@ -881,6 +910,7 @@ async def test_rollback_stops_background_commands_after_checkpoint_change_and_be
             process.exit(-15)
             await rollback
 
+    assert transition_command.result is not None and transition_command.result.error is None
     (result,) = events
     assert isinstance(result, RollbackResult) and result.target_turn == target_turn
     assert process.signals == [False]
@@ -919,7 +949,7 @@ async def test_committed_rollback_restores_before_propagating_cancellation(
     results = await capture_events(engine.event_bus, RollbackResult)
 
     task = asyncio.create_task(
-        engine.event_bus.publish(UserRollback(target_turn=1, revert_changes=False), raise_handler_errors=True)
+        engine.event_bus.publish((UserRollback(target_turn=1, revert_changes=False)), raise_handler_errors=True)
     )
     try:
         await asyncio.wait_for(restore.entered.wait(), timeout=ENGINE_TURN_TIMEOUT)
@@ -958,7 +988,7 @@ async def test_committed_welcome_rollback_finishes_after_cancellation(tmp_path: 
     restart = workspace_case.gate(engine.lifecycle, "_reconcile_existing_spill_storage")
     results = await capture_events(engine.event_bus, RollbackResult)
 
-    task = asyncio.create_task(engine.event_bus.publish(UserRollback(target_turn=0), raise_handler_errors=True))
+    task = asyncio.create_task(engine.event_bus.publish((UserRollback(target_turn=0)), raise_handler_errors=True))
     try:
         await asyncio.wait_for(restart.entered.wait(), timeout=ENGINE_TURN_TIMEOUT)
         assert not primary.exists()
@@ -1506,10 +1536,18 @@ class TestRollbackSwap:
 
         monkeypatch.setattr(rollback_module, "FileLock", _TimedOutFileLock)
 
-        await engine._on_user_rollback(UserRollback(target_turn=1, revert_changes=False))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=1, revert_changes=False))
 
         await asyncio.sleep(0)
-        error = next(error for error in errors if error.code == "rollback_swap_locked")
+        assert transition_command.result is not None
+        assert errors == []
+        error = next(
+            error
+            for error in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Error) else []
+            )
+            if error.code == "rollback_swap_locked"
+        )
         assert error.message == "Timed out waiting for session lock: lock busy"
         assert_display_message(error, "rollback.swap_locked", {"detail": DisplayBlock("lock busy")})
         assert engine.session_generation == generation
@@ -1539,11 +1577,25 @@ class TestRollbackSwap:
 
         monkeypatch.setattr(engine.rollback, "first_rolled_back_user_text", _remove_snapshot_after_validation)
 
-        await engine._on_user_rollback(UserRollback(target_turn=1, revert_changes=False))
+        await engine._on_user_rollback(transition_command := UserRollback(target_turn=1, revert_changes=False))
 
-        assert len(warnings) == 1
-        assert warnings[0].message == "Snapshot for turn 1 is missing."
-        assert_display_message(warnings[0], "rollback.snapshot_missing", {"target_turn": 1})
+        assert transition_command.result is not None
+        assert warnings == []
+        assert (
+            len([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []) == 1
+        )
+        assert transition_command.result is not None
+        assert warnings == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[
+            0
+        ].message == "Snapshot for turn 1 is missing."
+        assert transition_command.result is not None
+        assert warnings == []
+        assert_display_message(
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else [])[0],
+            "rollback.snapshot_missing",
+            {"target_turn": 1},
+        )
 
     async def test_rollback_swap_lock_failure_does_not_revert_workspace_files(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, engine_services
@@ -1581,11 +1633,16 @@ class TestRollbackSwap:
         held = FileLock(lock_path, timeout=1.0)
         held.acquire()
         try:
-            await engine._on_user_rollback(UserRollback(target_turn=1, revert_changes=True))
+            await engine._on_user_rollback(transition_command := UserRollback(target_turn=1, revert_changes=True))
         finally:
             held.release()
 
-        assert [e.code for e in errors] == ["rollback_swap_locked"]
+        assert transition_command.result is not None
+        assert errors == []
+        assert [
+            e.code
+            for e in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+        ] == ["rollback_swap_locked"]
         assert results == []
         assert workspace_file.read_text(encoding="utf-8") == "changed"
         assert [turn.turn_id for turn in tracker.get_all_turns()] == [2]
@@ -1869,7 +1926,7 @@ async def test_peer_text_matching_a_file_warning_does_not_change_its_meaning(
         lambda turns: replace(get_plan(turns), warnings=[RollbackWarning("peer", peer_text)]),
     )
     async with capture_event_sequence(engine.event_bus, RollbackResult) as results:
-        await engine.event_bus.publish(UserRollback(target_turn=1, revert_changes=True), raise_handler_errors=True)
+        await engine.event_bus.publish((UserRollback(target_turn=1, revert_changes=True)), raise_handler_errors=True)
     (result,) = results
     assert json.loads(json.dumps(_rollback_result_payload(result)))["warnings"] == [peer_text]
     view = Mock(spec=RollbackView)

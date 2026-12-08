@@ -14,7 +14,7 @@ from chrys.app.tui.screens.sessions.presenter import SessionPick, WorkflowSessio
 from chrys.app.tui.screens.sessions.screen import SessionsScreen
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
-from chrys.foundation.events.types import Error
+from chrys.foundation.events.types import Error, SessionRestore
 from chrys.kernel import Message
 from tests.support.event_capture import capture_events
 from tests.support.tui_app_harness import make_chrys_app
@@ -80,7 +80,8 @@ async def test_f1_restores_only_the_workspace_shown_in_the_selected_row(live_wor
     registry.set_session_workspace(sid, current.id)
     original = engine.session_id
     runtime = engine.current.require_loaded()
-    errors = await capture_events(engine.event_bus, Error)
+    requests = await capture_events(engine.event_bus, SessionRestore)
+    broadcasts = await capture_events(engine.event_bus, Error)
 
     await pilot.press("f1")
     await wait_for(
@@ -100,22 +101,30 @@ async def test_f1_restores_only_the_workspace_shown_in_the_selected_row(live_wor
     await pilot.press("enter")
 
     if move_after_display:
-        await _assert_open_refused(pilot, main, engine, runtime, errors, sid, original, current.id)
+        await _assert_open_refused(pilot, main, engine, runtime, requests, sid, original, current.id)
         assert registry.snapshot().workspace_id_for_session(sid) == target.id
     else:
-        await wait_for(lambda: main.chat_session_id == sid, pilot=pilot)
+        await wait_for(
+            lambda: main.chat_session_id == sid and bool(requests) and requests[-1].result is not None,
+            pilot=pilot,
+        )
         assert engine.session_id == sid and engine.workspace.id == current.id
-        assert not errors
+        assert requests and all(request.result is not None and request.result.error is None for request in requests)
         await wait_for(lambda: pilot.app.screen is main, pilot=pilot)
         assert not main._state.session.restoring_session and not main._state.run.agent_loading
+    assert broadcasts == []
 
 
 _CHANGED_NOTICE = "The workspace of this session changed while it was opening. Open the session again."
 
 
-async def _assert_open_refused(pilot, main, engine, runtime, errors, sid: str, original: str, workspace_id: str):
+async def _assert_open_refused(pilot, main, engine, runtime, requests, sid: str, original: str, workspace_id: str):
     await wait_for(lambda: any(notice.message == _CHANGED_NOTICE for notice in pilot.app._notifications), pilot=pilot)
-    assert [(error.session_id, error.code) for error in errors] == [(sid, "session_workspace_changed")]
+    assert [
+        (request.result.error.session_id, request.result.error.code)
+        for request in requests
+        if request.result and request.result.error is not None
+    ] == [(sid, "session_workspace_changed")]
     assert engine.session_id == main.chat_session_id == original
     assert engine.current.require_loaded() is runtime
     assert engine.workspace.id == workspace_id
@@ -129,7 +138,8 @@ async def test_f1_current_row_is_refused_when_its_workspace_is_deleted_after_dis
     assert original is not None
     await save_chat_session(main._services.state_store, original, Path(current.primary_cwd))
     runtime = engine.current.require_loaded()
-    errors = await capture_events(engine.event_bus, Error)
+    requests = await capture_events(engine.event_bus, SessionRestore)
+    broadcasts = await capture_events(engine.event_bus, Error)
 
     await pilot.press("f1")
     await wait_for(
@@ -146,7 +156,8 @@ async def test_f1_current_row_is_refused_when_its_workspace_is_deleted_after_dis
     registry.delete(current.id)
     await pilot.press("enter")
 
-    await _assert_open_refused(pilot, main, engine, runtime, errors, original, original, current.id)
+    await _assert_open_refused(pilot, main, engine, runtime, requests, original, original, current.id)
+    assert broadcasts == []
 
 
 @pytest.mark.parametrize("change", ["unchanged", "move", "unassign", "delete"])
@@ -157,7 +168,8 @@ async def test_sidebar_restores_only_the_workspace_its_row_was_grouped_under(liv
     registry.set_session_workspace(sid, current.id)
     original = engine.session_id
     runtime = engine.current.require_loaded()
-    errors = await capture_events(engine.event_bus, Error)
+    requests = await capture_events(engine.event_bus, SessionRestore)
+    broadcasts = await capture_events(engine.event_bus, Error)
     panel = main.query_one(WorkspacePanel)
     panel.refresh_sessions()
     await wait_for(lambda: panel.can_restore_session(sid), pilot=pilot)
@@ -173,7 +185,7 @@ async def test_sidebar_restores_only_the_workspace_its_row_was_grouped_under(liv
     tree.select_node(next(node for node in tree.root.children if node.data == sid))
 
     if change != "unchanged":
-        await _assert_open_refused(pilot, main, engine, runtime, errors, sid, original, current.id)
+        await _assert_open_refused(pilot, main, engine, runtime, requests, sid, original, current.id)
         expected_workspace_id = target.id if change == "move" else None
         assert registry.snapshot().workspace_id_for_session(sid) == expected_workspace_id
         # The refusal refreshes the resident sidebar without reopening or switching its page.
@@ -187,13 +199,20 @@ async def test_sidebar_restores_only_the_workspace_its_row_was_grouped_under(liv
             pilot=pilot,
         )
         tree.select_node(next(node for node in tree.root.children if node.data == sid))
-        await wait_for(lambda: main.chat_session_id == sid, pilot=pilot)
+        await wait_for(
+            lambda: main.chat_session_id == sid and len(requests) == 2 and requests[-1].result is not None,
+            pilot=pilot,
+        )
         assert engine.session_id == sid and engine.workspace.id == (expected_workspace_id or "")
-        assert len(errors) == 1
+        assert sum(request.result is not None and request.result.error is not None for request in requests) == 1
     else:
-        await wait_for(lambda: main.chat_session_id == sid, pilot=pilot)
+        await wait_for(
+            lambda: main.chat_session_id == sid and bool(requests) and requests[-1].result is not None,
+            pilot=pilot,
+        )
         assert engine.session_id == sid and engine.workspace.id == current.id
-        assert not errors
+        assert requests and all(request.result is not None and request.result.error is None for request in requests)
+    assert broadcasts == []
 
 
 async def test_sidebar_row_whose_workspace_list_breaks_before_opening_leaves_the_current_chat_alone(
@@ -205,7 +224,8 @@ async def test_sidebar_row_whose_workspace_list_breaks_before_opening_leaves_the
     registry.set_session_workspace(sid, current.id)
     original = engine.session_id
     runtime = engine.current.require_loaded()
-    errors = await capture_events(engine.event_bus, Error)
+    requests = await capture_events(engine.event_bus, SessionRestore)
+    broadcasts = await capture_events(engine.event_bus, Error)
     panel = main.query_one(WorkspacePanel)
     panel.refresh_sessions()
     await wait_for(lambda: panel.can_restore_session(sid), pilot=pilot)
@@ -221,8 +241,13 @@ async def test_sidebar_row_whose_workspace_list_breaks_before_opening_leaves_the
         ]
 
     await wait_for(unreadable_notices, pilot=pilot)
-    assert [(error.session_id, error.code) for error in errors] == [(sid, "workspace_registry_unreadable")]
+    assert [
+        (request.result.error.session_id, request.result.error.code)
+        for request in requests
+        if request.result and request.result.error is not None
+    ] == [(sid, "workspace_registry_unreadable")]
     assert len(unreadable_notices()) == 1
+    assert broadcasts == []
     assert engine.session_id == main.chat_session_id == original
     assert engine.current.require_loaded() is runtime
     await wait_for(lambda: not main._state.session.restoring_session and not main._state.run.agent_loading, pilot=pilot)

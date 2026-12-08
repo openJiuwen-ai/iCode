@@ -691,6 +691,11 @@ def format_workspace_change_notice(notice: WorkspaceChangeNotice, *, cwd: str) -
     return "\n".join(lines)
 
 
+RETAINED_CHANGES_FALLBACK_NOTICE = (
+    "Files retained from the discarded conversation:\n- Conversation history was reset without reverting the workspace."
+)
+
+
 def format_retained_changes_notice(
     mutation_tracker: MutationTracker | None,
     *,
@@ -699,7 +704,7 @@ def format_retained_changes_notice(
 ) -> str | None:
     """Build the target-zero conversation-only rollback safety notice."""
     if mutation_tracker is None:
-        return "Files retained from the discarded conversation:\n- Conversation history was reset without reverting the workspace."
+        return RETAINED_CHANGES_FALLBACK_NOTICE
     summary = mutation_tracker.get_session_file_summary()
     entries = [
         AgentChange(

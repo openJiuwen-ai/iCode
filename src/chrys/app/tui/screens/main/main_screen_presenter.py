@@ -163,6 +163,10 @@ class MainScreenPresenter:
     ) -> bool:
         return self._view.rewrite_restored_input(restore, text, references=references)
 
+    @property
+    def is_mounted(self) -> bool:
+        return self._view.is_mounted
+
     def unlock_input_keep_if_locked(self) -> None:
         self._view.unlock_input_keep_if_locked()
 

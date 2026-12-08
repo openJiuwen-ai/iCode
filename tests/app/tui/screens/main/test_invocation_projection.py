@@ -29,7 +29,9 @@ async def test_nested_text_stays_on_the_owning_card(origin: InvocationOrigin, ph
             calls.append((invocation_id, segment_id, text))
 
     handler = make_backend_handler(
-        SimpleNamespace(_state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _: Panel())
+        SimpleNamespace(
+            is_mounted=True, _state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _: Panel()
+        )
     )
     event = projection_event(origin, phase)
     if isinstance(event, InvocationMessage):
@@ -57,7 +59,7 @@ async def test_a_child_answer_that_ends_after_its_run_stopped_shows_nothing_and_
             calls.append(text)
 
     state = MainScreenState(run=RunState(agent_running=True))
-    handler = make_backend_handler(SimpleNamespace(_state=state, query_one=lambda _: Panel()))
+    handler = make_backend_handler(SimpleNamespace(is_mounted=True, _state=state, query_one=lambda _: Panel()))
     origin = ORIGINS[1]
     await handler.on_agent_content(InvocationContentDelta(origin=origin, segment_id="s1", text="Half an"))
     # An interrupt stops the run before the child's cancellation ends its segment.

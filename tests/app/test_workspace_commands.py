@@ -13,10 +13,8 @@ from chrys.app.workspace_commands import (
     manage_workspace,
     parse_workspace_command,
 )
-from chrys.foundation.events.types import WorkspaceChangeFinished
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.workspaces.registry import WorkspaceRegistry
-from tests.support.event_capture import capture_events
 from tests.support.workspace_engine import workspace_case as workspace_case
 
 
@@ -106,9 +104,9 @@ async def _dispatch(engine, registry, current, action, argument):
     )
     if reply.change is None:
         return reply
-    finished = await capture_events(engine.event_bus, WorkspaceChangeFinished)
     await engine.event_bus.publish(reply.change, raise_handler_errors=True)
-    (result,) = finished
+    result = reply.change.result
+    assert result is not None
     assert result.request_id == reply.change.event_id
     if result.error is not None:
         return WorkspaceCommandReply((result.error.display_message,), error=True)

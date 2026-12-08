@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -265,8 +266,10 @@ async def test_failed_workspace_change_without_executor_keeps_the_old_root(
     )
     monkeypatch.setattr(engine.loader, "build", failing_build)
 
-    with pytest.raises(RuntimeError, match="build failed"):
-        await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(new_root)))
+    await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=str(new_root)))
+    assert transition_command.result is not None
+    assert transition_command.result.error is not None
+    assert re.search("build failed", transition_command.result.error.message)
 
     assert engine.workspace is not None
     assert engine.workspace.primary_cwd == Workspace.from_cwd(str(old_root)).primary_cwd
@@ -297,15 +300,20 @@ async def test_failed_workspace_change_load_publishes_a_terminal_error(
     monkeypatch.setattr("chrys.orchestration.engine.state.controls.load_settings", failing_load)
 
     request = WorkspaceChange(primary_cwd=str(new_root))
-    with pytest.raises(RuntimeError, match="unreadable config"):
-        await engine._on_workspace_change(request)
+    await engine._on_workspace_change(transition_command := request)
+    assert transition_command.result is not None
+    assert transition_command.result.error is not None
+    assert re.search("unreadable config", transition_command.result.error.message)
 
     assert not engine.turns.turn_state.lease.prompt_admission_closed
 
     assert engine.settings is old_settings
-    assert [(error.code, error.message, error.session_id) for error in errors] == [
-        ("workspace_change_failed", "unreadable config", "sid")
-    ]
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        (error.code, error.message, error.session_id)
+        for error in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == [("workspace_change_failed", "unreadable config", "sid")]
 
 
 async def test_workspace_change_soft_restarts_live_executor(
@@ -649,15 +657,15 @@ async def test_runtime_control_denials_publish_captured_session_id(
     engine.session.session_id = "old-session"
     await engine._on_settings_reload(SettingsReload())
     engine.session.session_id = "old-session"
-    await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(tmp_path)))
+    await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=str(tmp_path)))
 
-    assert [event.code for event in errors] == [
-        "runtime_mutation_session_changed",
-        "runtime_mutation_session_changed",
-        "runtime_mutation_session_changed",
-        "runtime_mutation_session_changed",
-    ]
-    assert {event.session_id for event in errors} == {"old-session"}
+    assert transition_command.result is not None
+    assert [(event.code, event.session_id) for event in errors] == [
+        ("runtime_mutation_session_changed", "old-session")
+    ] * 3
+    error = transition_command.result.error
+    assert isinstance(error, Error)
+    assert (error.code, error.session_id) == ("runtime_mutation_session_changed", "old-session")
 
 
 async def test_workspace_change_to_a_missing_directory_is_refused_before_any_rebuild(
@@ -682,11 +690,26 @@ async def test_workspace_change_to_a_missing_directory_is_refused_before_any_reb
     missing = tmp_path / "missing"
     loaded = engine.current.loaded
 
-    await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(missing)))
+    await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=str(missing)))
 
-    assert [(event.code, event.session_id) for event in errors] == [("workspace_change_failed", "sid")]
-    assert errors[0].message == f"Working directory does not exist: {missing}"
-    assert_display_message(errors[0], "controls.workspace_missing", {"path": DisplayPath(str(missing))})
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        (event.code, event.session_id)
+        for event in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == [("workspace_change_failed", "sid")]
+    assert transition_command.result is not None
+    assert errors == []
+    assert ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[
+        0
+    ].message == f"Working directory does not exist: {missing}"
+    assert transition_command.result is not None
+    assert errors == []
+    assert_display_message(
+        ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[0],
+        "controls.workspace_missing",
+        {"path": DisplayPath(str(missing))},
+    )
     assert acquire_calls == []
     assert engine.current.loaded is loaded
     assert engine.session.workspace.primary_cwd == str(tmp_path)
@@ -796,13 +819,13 @@ async def test_terminal_denials_are_not_masked_by_live_satisfied_state(
     engine.session.session_id = "old-session"
     await engine._on_set_model_profile(SetModelProfile(profile_id="model-1"))
     engine.session.session_id = "old-session"
-    await engine._on_workspace_change(WorkspaceChange(primary_cwd=current))
+    await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=current))
 
-    assert [(event.code, event.session_id) for event in errors] == [
-        (code, "old-session"),
-        (code, "old-session"),
-        (code, "old-session"),
-    ]
+    assert transition_command.result is not None
+    assert [(event.code, event.session_id) for event in errors] == [(code, "old-session")] * 2
+    error = transition_command.result.error
+    assert isinstance(error, Error)
+    assert (error.code, error.session_id) == (code, "old-session")
     assert profile_events == []
     assert model_events == []
     assert workspace_events == []
@@ -865,7 +888,7 @@ async def test_runtime_mutation_without_agent_publishes_not_ready_error(mutation
     engine.session.session_id = "sid"
 
     if mutation == "workspace_change":
-        await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(tmp_path)))
+        await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=str(tmp_path)))
         message, key = (
             "No active agent — cannot change the working directory or workspace",
             "controls.workspace_switch_not_ready",
@@ -874,10 +897,18 @@ async def test_runtime_mutation_without_agent_publishes_not_ready_error(mutation
         await engine._on_set_model_profile(SetModelProfile(profile_id="model-1"))
         message, key = "No active agent — cannot switch model", "controls.model_switch_not_ready"
 
-    assert [(event.code, event.message, event.session_id) for event in errors] == [
+    if mutation == "workspace_change":
+        assert transition_command.result is not None
+        assert errors == []
+    outcomes = (
+        ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+        if mutation == "workspace_change"
+        else errors
+    )
+    assert [(event.code, event.message, event.session_id) for event in outcomes] == [
         ("runtime_mutation_not_ready", message, "sid")
     ]
-    assert_display_message(errors[0], key)
+    assert_display_message(outcomes[0], key)
 
 
 @pytest.mark.parametrize("mutation", ["model_switch", "settings_reload"])

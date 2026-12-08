@@ -31,7 +31,7 @@ from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.app.tui.widgets.chat.transcript_panel import note_fold
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Collection, Iterable, Iterator
 
 
 class ProcessHost(Protocol):
@@ -50,6 +50,8 @@ class ProcessHost(Protocol):
     def process_members_changed(self) -> None: ...
 
     def forget_transcript_widget(self, widget: Widget) -> None: ...
+
+    def clear_selection_for(self, widgets: Collection[Widget]) -> None: ...
 
 
 def _display_order(
@@ -171,7 +173,7 @@ class ProcessController:
         return await self._host.mount_transcript_widget(row)
 
     async def mount_live_member(self, member: LiveProcessMember, *, answer: AgentMessage | None = None) -> bool:
-        """Mount activity in occurrence order while keeping the pending preview visible."""
+        """Mount activity in occurrence order and attach any pending reply preview to the row."""
         if answer is not None and not answer.is_attached:
             answer = None
         row, new = self._register_live_member(member, answer=answer)
@@ -217,9 +219,9 @@ class ProcessController:
                 self._resume_stopped_segment(row)
         if self.owner_of(member) is row:
             return row, False
-        row.answering = answer
-        row.summarize_answer_preview = True
+        self._attach_answer(row, answer)
         self._join_row(row, member)
+        self._sync_answer_visibility(row)
         self._update_live_row(row)
         return row, new
 
@@ -312,8 +314,8 @@ class ProcessController:
             if not row.is_attached:
                 row.collapsed = block.collapsed
             members = (*block.members, *reversed(tail))
-        if row.answering is None:
-            row.answering = answering
+        if not row.settled and row.answering is None and answering is not None:
+            self._attach_answer(row, answering)
         for member in members:
             self._owners.pop(member, None)
             if not member.is_attached:
@@ -327,6 +329,8 @@ class ProcessController:
             else:
                 # An earlier notice a replay folded shows again, as notices do while a turn runs.
                 member.set_process_hidden(False)
+        if not row.settled and row.answering is not None:
+            self._sync_answer_visibility(row)
         self._resumed_title_members.update(row.stopped_members)
 
     def _join_row(self, row: LiveProcessRow, member: LiveProcessMember) -> None:
@@ -355,6 +359,7 @@ class ProcessController:
         row, self._active_row = self._active_row, None
         self._segment_start = None
         if row is not None:
+            self._detach_answer(row)
             self.set_live_row_collapsed(row, True)
             self._stop_live_preview(row)
             row.settle()
@@ -373,6 +378,7 @@ class ProcessController:
             note_fold(rows[-1])
         for row in rows:
             self._stop_live_preview(row)
+            self._detach_answer(row, reveal=reveal_members)
             self._host.forget_transcript_widget(row)
             row.display = False
             for member in row.members:
@@ -424,10 +430,12 @@ class ProcessController:
                     row.summarized = row.resumed
                     row.update_status(resample=row.latest is not old_latest)
                 else:
+                    self._sync_answer_visibility(row)
                     self._update_live_row(row)
                 continue
             if row is self._active_row:
                 self._active_row = None
+            self._detach_answer(row)
             self._live_rows.remove(row)
             row.set_running(False)
             self._host.forget_transcript_widget(row)
@@ -439,10 +447,10 @@ class ProcessController:
             self._host.process_members_changed()
 
     async def withdraw_live_answers(self, segment_ids: frozenset[str]) -> None:
-        """Drop ownership and stop summarizing before the transcript removes a withdrawn answer."""
+        """Drop ownership and detach any pending reply preview before removing a withdrawn answer."""
         row = self._active_row
         if row is not None and row.answering is not None and row.answering.segment_ids & segment_ids:
-            self.set_answer_preview(None)
+            self.clear_answer_preview(row.answering, reveal=False)
         await self.remove_live_members(
             [
                 member
@@ -486,35 +494,133 @@ class ProcessController:
 
     def live_status_changed(self, member: ProcessMember) -> None:
         row = self._active_row
-        if row is None or self.owner_of(member) is not row:
+        if row is None:
             return
+        if member is row.answering:
+            if row.collapsed:
+                self._sync_answer_visibility(row)
+                self._update_live_row(row)
+                self._host.process_members_changed()
+            return
+        if self.owner_of(member) is not row:
+            return
+        previous_source = row.status_member()
         if isinstance(member, ThinkingMessage):
             if member.live_status_animates:
                 row.running_members.add(member)
             else:
                 row.running_members.discard(member)
-        if row.collapsed:
-            was_summarized = row.summarized
-            self._sync_live_summary(row)
-            if row.latest is member or row.summarized != was_summarized:
-                row.update_status()
+        self._sync_collapsed_activity(row, previous_source, changed_member=member)
 
-    def set_answer_preview(self, answer: AgentMessage | None, *, summarize: bool = True) -> None:
-        """Attach the preview to the process guide and allow the folded status to summarize."""
+    async def mount_answer_preview(self, answer: AgentMessage) -> bool:
+        """Attach *answer* before mounting so a folded row never flashes a standalone line."""
         row = self._active_row
         if row is not None:
-            row.answering = answer
-            row.summarize_answer_preview = summarize
+            self._attach_answer(row, answer)
+            self._sync_answer_visibility(row)
             self._update_live_row(row)
+        try:
+            mounted = await self._host.mount_transcript_widget(answer)
+        except BaseException:
+            if not answer.is_attached:
+                self.clear_answer_preview(answer)
+            raise
+        if not mounted and not answer.is_attached:
+            self.clear_answer_preview(answer)
+        elif row is not None and self._active_row is row:
+            self._host.process_members_changed()
+        return mounted
+
+    def clear_answer_preview(self, answer: AgentMessage, *, reveal: bool = True) -> None:
+        """Detach *answer* if it is still the active row's pending preview."""
+        row = self._active_row
+        if row is not None and row.answering is answer:
+            self._detach_answer(row, reveal=reveal)
+            self._update_live_row(row)
+            self._host.process_members_changed()
+
+    @classmethod
+    def _attach_answer(cls, row: LiveProcessRow, answer: AgentMessage | None) -> None:
+        if row.answering is answer:
+            return
+        cls._detach_answer(row)
+        row.answering = answer
+        if answer is not None:
+            answer.set_live_status_reporting(True)
+
+    @staticmethod
+    def _detach_answer(row: LiveProcessRow, *, reveal: bool = True) -> None:
+        answer, row.answering = row.answering, None
+        if answer is not None:
+            answer.set_live_status_reporting(False)
+            if reveal:
+                answer.set_process_hidden(False)
+
+    def _set_hidden(
+        self, widget: LiveProcessMember, hidden: bool, *, collapse: bool, clear_selection: bool = True
+    ) -> bool:
+        newly_hidden = hidden and widget.is_attached and not widget.process_hidden
+        if hidden:
+            if newly_hidden:
+                focused = widget.app.focused
+                if focused is not None and (focused is widget or widget in focused.ancestors):
+                    widget.screen.set_focus(None, scroll_visible=False)
+                if clear_selection:
+                    self._host.clear_selection_for((widget,))
+            if collapse:
+                widget.collapsed = True
+        if hidden and widget.is_attached and widget.display:
+            note_fold(widget)
+        widget.set_process_hidden(hidden)
+        return newly_hidden
+
+    def _sync_answer_visibility(
+        self, row: LiveProcessRow, *, force_collapse: bool = False, clear_selection: bool = True
+    ) -> bool:
+        answer = row.answering
+        if answer is None or not answer.is_provisional:
+            return False
+        if force_collapse and row.collapsed:
+            answer.collapsed = True
+        occupied = row.title_occupied_by_running
+        protected = not force_collapse and not answer.collapsed
+        return self._set_hidden(
+            answer, row.collapsed and not protected and not occupied, collapse=True, clear_selection=clear_selection
+        )
+
+    def _sync_collapsed_activity(
+        self,
+        row: LiveProcessRow,
+        previous_source: LiveProcessMember | None,
+        *,
+        changed_member: ProcessMember | None = None,
+        notify: bool = True,
+    ) -> None:
+        if not row.collapsed or row.settled:
+            return
+        was_hidden = row.answering.process_hidden if row.answering is not None else None
+        self._sync_answer_visibility(row)
+        was_summarized = row.summarized
+        self._sync_live_summary(row)
+        current_source = row.status_member()
+        answer_toggled = row.answering is not None and row.answering.process_hidden != was_hidden
+        if (
+            (changed_member is not None and current_source is changed_member)
+            or row.summarized != was_summarized
+            or current_source is not previous_source
+            or answer_toggled
+        ):
+            row.update_status()
+        if notify and answer_toggled:
             self._host.process_members_changed()
 
     @staticmethod
     def _sync_live_summary(row: LiveProcessRow) -> None:
-        row.summarized = (
-            row.collapsed
-            and (row.resumed or (row.answering is not None and row.summarize_answer_preview))
-            and not row.running_members
-        )
+        answer = row.answering
+        if answer is not None and answer.is_provisional:
+            row.summarized = row.collapsed and not row.title_occupied_by_running and not answer.process_hidden
+        else:
+            row.summarized = row.collapsed and row.resumed and not row.running_members
 
     def refresh_localization(self) -> None:
         for row in self._live_rows:
@@ -524,34 +630,32 @@ class ProcessController:
         """Record tool changes before a new answer can overtake their queued UI messages."""
         row = self.owner_of(group)
         if isinstance(row, LiveProcessRow):
+            previous_source = row.status_member()
             row.set_group_tally(group, tally)
             if not row.settled:
                 if group.live_status_animates:
                     row.running_members.add(group)
                 else:
                     row.running_members.discard(group)
+                self._sync_collapsed_activity(row, previous_source)
 
     def group_lock_changed(self, group: ToolGroup) -> None:
         row = self.owner_of(group)
         if isinstance(row, LiveProcessRow):
             self._sync_member_visibility(row, group)
 
-    @staticmethod
-    def _sync_member_visibility(row: LiveProcessRow, member: LiveProcessMember) -> None:
+    def _sync_member_visibility(
+        self, row: LiveProcessRow, member: LiveProcessMember, *, clear_selection: bool = True
+    ) -> bool:
         protected = (isinstance(member, ToolGroup) and member.collapse_locked) or (
             isinstance(member, ThinkingMessage) and not member.foldable and not member.collapsed
         )
-        hidden = row.collapsed and not protected
-        if hidden:
-            if member.is_attached and not member.process_hidden:
-                focused = member.app.focused
-                if focused is not None and (focused is member or member in focused.ancestors):
-                    member.screen.set_focus(None, scroll_visible=False)
-            if isinstance(member, ToolGroup) or member.foldable:
-                member.collapsed = True
-        if hidden and member.is_attached and member.display:
-            note_fold(member)
-        member.set_process_hidden(hidden)
+        return self._set_hidden(
+            member,
+            row.collapsed and not protected,
+            collapse=isinstance(member, ToolGroup) or member.foldable,
+            clear_selection=clear_selection,
+        )
 
     def _update_live_row(self, row: LiveProcessRow) -> None:
         self._sync_live_summary(row)
@@ -560,9 +664,11 @@ class ProcessController:
     def thinking_finished(self, member: ThinkingMessage) -> None:
         owner = self.owner_of(member)
         if isinstance(owner, LiveProcessRow):
+            previous_source = owner.status_member()
             owner.running_members.discard(member)
             if owner.collapsed and not member.process_hidden:
                 self._sync_member_visibility(owner, member)
+            self._sync_collapsed_activity(owner, previous_source, notify=False)
         if owner is not None:
             self._host.process_members_changed()
 
@@ -570,8 +676,17 @@ class ProcessController:
         if row not in self._live_rows or row.collapsed == collapsed:
             return
         row.collapsed = collapsed
+        newly_hidden: set[Widget] = set()
         for member in row.members:
-            self._sync_member_visibility(row, member)
+            if self._sync_member_visibility(row, member, clear_selection=False):
+                newly_hidden.add(member)
+        if (
+            self._sync_answer_visibility(row, force_collapse=collapsed, clear_selection=False)
+            and row.answering is not None
+        ):
+            newly_hidden.add(row.answering)
+        if newly_hidden:
+            self._host.clear_selection_for(newly_hidden)
         self._update_live_row(row)
         self._host.process_members_changed()
 
