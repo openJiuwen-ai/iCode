@@ -20,6 +20,29 @@ from chrys.foundation.config.settings_store import LoadedSettings, load_settings
 from tests.support.secure_files import plant_owner_only_bytes
 
 
+@pytest.mark.parametrize("backend", ["jiuwenbox", "process"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_saved_selection_round_trips_through_user_yaml_and_startup(backend: str, enabled: bool) -> None:
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings_store import persist
+    from chrys.foundation.config.user_settings import user_settings_path
+
+    freeze_process_env()
+    updates = {"sandbox.backend": backend, "sandbox.enabled": enabled}
+    saved = persist(updates)
+    assert saved.ok
+    assert saved.written == updates
+    assert type(saved.written["sandbox.backend"]) is str
+    loaded = load_settings()
+    assert type(loaded.settings.sandbox_backend) is str
+    selection = loaded.settings.sandbox_selection()
+    assert (selection.backend, selection.enabled, selection.problem) == (backend, enabled, "")
+    _, decision = guard.decide(["run", "hello"], user_settings_path().parent, env={})
+    assert type(decision.backend) is str
+    assert (decision.backend, decision.selected_enabled) == (backend, enabled)
+    assert decision.enabled is (enabled and backend == "process")
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_user_file_selects_process_before_runtime_start(tmp_path: Path, nested: bool) -> None:
     content = (

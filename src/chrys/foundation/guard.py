@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.branding import APP_DISPLAY_NAME
-from chrys.foundation.sandbox.selection import SandboxBackend, SandboxSelection, select_backend
+from chrys.foundation.sandbox.selection import BACKEND_CHOICES, SandboxBackend, SandboxSelection, select_backend
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -455,7 +455,7 @@ def decide(
         decision.on_unavailable = policy
     if flag is not None:
         decision.enabled, decision.source = flag, "cli"
-    backend_coercer = choice_coercer(choices=("", *SandboxBackend))
+    backend_coercer = choice_coercer(choices=BACKEND_CHOICES)
     backend_value = backend_coercer(environ.get("CHRYS_SANDBOX_BACKEND"))
     if backend_value.status is CoerceStatus.MISSING:
         backend_value = backend_coercer(doc.get("sandbox.backend"))

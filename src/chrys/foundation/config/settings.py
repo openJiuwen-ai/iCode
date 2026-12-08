@@ -49,7 +49,7 @@ from chrys.foundation.config.web_values import (
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.locale import SUPPORTED_LOCALES
 from chrys.foundation.platform.paths import real_path
-from chrys.foundation.sandbox.selection import SandboxBackend, SandboxSelection, select_backend
+from chrys.foundation.sandbox.selection import BACKEND_CHOICES, SandboxSelection, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -2132,11 +2132,11 @@ class Settings:
             key="sandbox.backend",
             label=_LABEL_SANDBOX_BACKEND,
             env="CHRYS_SANDBOX_BACKEND",
-            coerce=choice_coercer(choices=("", *SandboxBackend)),
+            coerce=choice_coercer(choices=BACKEND_CHOICES),
             apply=Apply.RESTART,
             group="sandbox",
             kind=Kind.ENUM,
-            choices=("", *SandboxBackend),
+            choices=BACKEND_CHOICES,
             workdir_merge=WorkdirMerge.DENY,
             risk=Risk.DANGEROUS,
             invalid_policy=InvalidPolicy.SAFE_DEFAULT,

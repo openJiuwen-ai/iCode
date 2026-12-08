@@ -13,6 +13,9 @@ class SandboxBackend(StrEnum):
     JIUWENBOX = "jiuwenbox"
 
 
+BACKEND_CHOICES = ("", *(backend.value for backend in SandboxBackend))
+
+
 @dataclass(frozen=True, slots=True)
 class SandboxSelection:
     backend: str
@@ -37,5 +40,5 @@ def select_backend(*, backend: str, enabled: bool, files_enabled: bool = False) 
     if files_enabled:
         if enabled:
             return SandboxSelection("", False, "Both legacy sandboxes are enabled; select one sandbox.backend.")
-        return SandboxSelection(SandboxBackend.PROCESS, True)
-    return SandboxSelection(SandboxBackend.JIUWENBOX, enabled)
+        return SandboxSelection(SandboxBackend.PROCESS.value, True)
+    return SandboxSelection(SandboxBackend.JIUWENBOX.value, enabled)
