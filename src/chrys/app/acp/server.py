@@ -355,6 +355,7 @@ class ChrysAcpServer:
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
         self._session_pending_approvals: dict[str, dict[str, ApprovalRequest]] = {}
+        self._legacy_chrys_permission_client = False
         self._input_cancel_tombstones: set[tuple[str, str]] = set()
         self._permission_cancel_tombstones: set[tuple[str, str]] = set()
         # One ``Warning`` object can reach the client from two senders at once:
@@ -375,7 +376,13 @@ class ChrysAcpServer:
         **kwargs: Any,
     ) -> acp_schema.InitializeResponse:
         """Return Chrys ACP capabilities."""
-        _ = client_info, kwargs
+        _ = kwargs
+        chrys_meta = (client_capabilities.field_meta or {}).get("chrys") if client_capabilities is not None else None
+        self._legacy_chrys_permission_client = (
+            client_info is not None
+            and client_info.name == "chrys"
+            and (not isinstance(chrys_meta, dict) or chrys_meta.get("humanOnlyPermission") is not True)
+        )
         # Only a client that answers a paused sub-agent's sub_agent/retry or
         # sub_agent/abort may be left waiting on one; any other would wait forever.
         self._manager.pause_failed_sub_agents = _declares_sub_agent_pause(client_capabilities)
@@ -2168,6 +2175,16 @@ class ChrysAcpServer:
     async def _request_permission(self, session_id: str, event: ApprovalRequest, *, reason: str = "") -> None:
         client = self._client_or_error()
         event_bus = self._manager.get(session_id).host.event_bus
+        if event.human_only and self._legacy_chrys_permission_client:
+            await event_bus.publish(
+                ApprovalResponse(
+                    request_id=event.request_id,
+                    approved=False,
+                    reason="This ACP client must be updated to handle requests that require human approval.",
+                    session_id=event.session_id or session_id,
+                )
+            )
+            return
         display_args = event.args
         if event.file_referent is not None:
             display_args = {**display_args, "symlink_referent": event.file_referent}
@@ -2185,6 +2202,7 @@ class ChrysAcpServer:
                 {
                     "toolName": event.tool_name,
                     "toolKind": event.tool_kind,
+                    **({"humanOnly": True} if event.human_only else {}),
                 },
             ),
         )

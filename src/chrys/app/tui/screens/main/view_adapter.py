@@ -1360,6 +1360,7 @@ class MainScreenViewAdapter:
             event.tool_kind,
             event.args,
             workspace_cwd=event.workspace_cwd,
+            file_referent=event.file_referent,
         )
 
     def approval_body_no_preview(self, body: object | None) -> str:

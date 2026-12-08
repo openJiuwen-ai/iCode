@@ -203,10 +203,11 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
                 current.append(command[i : i + 5])
                 i += 5
                 continue
-            if posix and in_double and not current and command.startswith("$HOME/", i):
-                current.append("$HOME/")
+            if posix and in_double and not current and command.startswith(("$HOME/", "${HOME}/"), i):
+                prefix = "${HOME}/" if next_char == "{" else "$HOME/"
+                current.append(prefix)
                 home_prefix = True
-                i += len("$HOME/")
+                i += len(prefix)
                 continue
             current_dynamic = True
         if (posix and not in_single and ch == "`") or (cmd and ch in "%!"):

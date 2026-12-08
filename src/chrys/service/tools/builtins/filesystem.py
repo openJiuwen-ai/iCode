@@ -280,6 +280,7 @@ def plan_write_file(
     overwrite: bool = False,
     *,
     base_cwd: str | None = None,
+    read_referent: str | None = None,
 ) -> WriteFilePlan | FileToolPreviewError:
     """Prepare a ``write_file`` operation without touching the destination."""
     if is_document_artifact_handle(path):
@@ -293,7 +294,10 @@ def plan_write_file(
         )
     try:
         resolved = resolve_workspace_path(path, base_cwd=base_cwd)
-        if os.path.isdir(resolved):
+        # The entry is still what the write replaces. A pinned referent supplies
+        # the source data independently of what the final symlink points to now.
+        source = read_referent if read_referent is not None else resolved
+        if os.path.isdir(source):
             return FileToolPreviewError(
                 kind="directory",
                 message=tool_error(
@@ -303,7 +307,7 @@ def plan_write_file(
                 ),
                 resolved_path=resolved,
             )
-        if os.path.exists(resolved) and not overwrite:
+        if os.path.exists(source) and not overwrite:
             return FileToolPreviewError(
                 kind="exists",
                 message=tool_error(
@@ -316,10 +320,10 @@ def plan_write_file(
 
         before_display_content = ""
         content_only_reason = ""
-        overwrites_existing = overwrite and os.path.isfile(resolved)
+        overwrites_existing = overwrite and os.path.isfile(source)
         # Determine line ending: preserve existing file's style, or pick a smart default.
         if overwrites_existing:
-            with open(resolved, "rb") as f:
+            with open(source, "rb") as f:
                 raw = f.read()
             eol = _detect_line_ending(raw, resolved)
             before_display_content, content_only_reason = _decode_write_preview_before(raw)
@@ -756,6 +760,7 @@ def plan_edit_file(
     replace_all: bool = False,
     *,
     base_cwd: str | None = None,
+    read_referent: str | None = None,
 ) -> EditFilePlan | FileToolPreviewError:
     """Prepare an ``edit_file`` operation in memory without writing the file."""
     from pathlib import Path
@@ -790,7 +795,10 @@ def plan_edit_file(
 
     try:
         resolved = resolve_workspace_path(path, base_cwd=base_cwd)
-        if not os.path.exists(resolved):
+        # The entry is still what the write replaces. A pinned referent supplies
+        # the source data independently of what the final symlink points to now.
+        source = read_referent if read_referent is not None else resolved
+        if not os.path.exists(source):
             return FileToolPreviewError(
                 kind="missing",
                 message=tool_error(
@@ -800,7 +808,7 @@ def plan_edit_file(
                 ),
                 resolved_path=resolved,
             )
-        if os.path.isdir(resolved):
+        if os.path.isdir(source):
             return FileToolPreviewError(
                 kind="directory",
                 message=tool_error(
@@ -811,7 +819,7 @@ def plan_edit_file(
                 resolved_path=resolved,
             )
 
-        detection = detector.detect_file(Path(resolved))
+        detection = detector.detect_file(Path(source))
         if detection.is_binary:
             return FileToolPreviewError(
                 kind="binary",
@@ -825,7 +833,7 @@ def plan_edit_file(
         encoding = detection.encoding or "utf-8"
 
         # Read once in binary — detect EOL from raw bytes, then decode.
-        with open(resolved, "rb") as f:
+        with open(source, "rb") as f:
             raw = f.read()
         original_eol = _detect_line_ending(raw, resolved)
         decode_errors = "replace" if encoding.startswith(("utf-16", "utf-32")) else "surrogateescape"

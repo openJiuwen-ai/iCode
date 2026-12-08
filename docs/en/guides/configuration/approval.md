@@ -20,7 +20,7 @@ The three approval modes behave as follows:
 >
 > **Manual mode does not mean every tool call opens a dialog.** It means that calls requiring approval are decided by the user. Calls that do not require approval or qualify for automatic approval run directly. See [Understand automatic approval and safety protections](#understand-automatic-approval-and-safety-protections).
 
-In MANUAL and AUTO, iCode asks you before a built-in file write or edit can touch a location outside the session's working directories. The dialog shows the resolved destination, and if the operation reads through a file symlink it also shows that link's resolved target. Each confirmation covers one call. If the destination changes, the agent must ask again. BYPASS skips this approval.
+In MANUAL and AUTO, iCode asks you before a built-in file write or edit can touch a location outside the session's working directories. The dialog shows the resolved destination. When a write replaces a file symlink, the preview reads from the resolved link target shown in the dialog. Each confirmation covers one call. If the destination changes, the agent must ask again. BYPASS skips this approval. iCode preserves this requirement when it forwards the request to another iCode instance over ACP. A third-party ACP client is responsible for presenting the request to a person before returning approval.
 
 ## Switch approval modes in the TUI
 

@@ -697,6 +697,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                             tool_kind=tool_kind,
                             args=request_args,
                             file_referent=file_referent,
+                            human_only=external_write,
                             # intent_summary stays empty: the middleware has no real intent
                             # to report, and a fabricated "Execute {tool_name}" placeholder
                             # would win over the informative title fallbacks downstream

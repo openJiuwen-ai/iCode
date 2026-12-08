@@ -485,7 +485,11 @@ def _posix_command_indirection_may_access_sensitive_data(command: str, *, shell_
     return False
 
 
-_SIMPLE_ECHO_ENV = re.compile(r"echo[ \t]+(?:\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)[ \t]*")
+_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_POSIX_VARIABLE = rf"(?:\${_NAME}|\$\{{{_NAME}\}})"
+_SIMPLE_POSIX_ECHO = re.compile(rf'echo[ \t]+(?:{_POSIX_VARIABLE}|"{_POSIX_VARIABLE}")')
+_SIMPLE_CMD_ECHO = re.compile(r"echo[ \t]+[A-Za-z0-9 \t.,:_+!?%\-]+", re.IGNORECASE)
+_SIMPLE_POWERSHELL_COMPARISON = re.compile(rf"Compare-Object(?:[ \t]+\${_NAME})+", re.IGNORECASE)
 
 
 def _shell_words_need_review(command: str, shell_name: str) -> bool:
@@ -494,9 +498,18 @@ def _shell_words_need_review(command: str, shell_name: str) -> bool:
         return True
     if any(target_may_access_sensitive_data(word) for word, _ in words):
         return True
-    # A plain echo of an environment variable does not use its value as
-    # a filename or option. The environment-name check still applies.
-    return any(dynamic for _, dynamic in words) and _SIMPLE_ECHO_ENV.fullmatch(command) is None
+    if not any(dynamic for _, dynamic in words):
+        return False
+    command = command.strip(" \t\r\n")
+    # These exact commands use simple variables as data, without using their
+    # values as paths, actions, or shell syntax.
+    if shell_name in {"pwsh", "powershell"}:
+        return _SIMPLE_POWERSHELL_COMPARISON.fullmatch(command) is None
+    if shell_name == "cmd":
+        # A lone delimiter can matter to a filename when delayed expansion
+        # is enabled. Exempt it only in a plain echo with no expansion pair.
+        return not (_SIMPLE_CMD_ECHO.fullmatch(command) and command.count("%") < 2 and command.count("!") < 2)
+    return _SIMPLE_POSIX_ECHO.fullmatch(command) is None
 
 
 def _shell_command_may_access_sensitive_data(command: str, *, shell_name: str, depth: int) -> bool:

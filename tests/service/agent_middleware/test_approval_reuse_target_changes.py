@@ -377,6 +377,7 @@ async def test_external_write_gate_uses_the_frozen_physical_target(tmp_path, ope
             (request,) = requests
             assert request.args["path"] == str(destination.resolve())
             assert request.judging is False
+            assert request.human_only is True
             assert request.reuse_offer is None
             assert request.may_fail_unasked is False
         else:

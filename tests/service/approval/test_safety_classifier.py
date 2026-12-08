@@ -89,3 +89,21 @@ def test_approval_shell_words_join_literal_fragments() -> None:
         ("cat", False),
         ("Release Notes.txt", False),
     )
+
+
+@pytest.mark.parametrize(
+    ("shell", "command"),
+    [
+        ("cmd", "echo Done!"),
+        ("cmd", "echo 100%"),
+        ("pwsh", "Compare-Object $a $b"),
+        ("bash", 'echo "$PATH"'),
+        ("bash", 'cat "${HOME}/.env.example"'),
+    ],
+)
+def test_literal_punctuation_and_simple_data_words_do_not_require_sensitive_review(shell, command):
+    assert not shell_command_may_access_sensitive_data(command, shell_name=shell)
+
+
+def test_cmd_environment_expansion_still_requires_review():
+    assert shell_command_may_access_sensitive_data("echo %PATH%", shell_name="cmd")
