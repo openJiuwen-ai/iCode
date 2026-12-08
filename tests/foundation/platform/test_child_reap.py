@@ -18,10 +18,11 @@ import pytest
 from chrys.foundation.platform import child_reap
 from chrys.foundation.platform.child_reap import install_stopped_child_reap_fix
 from tests.support.stopped_child import STOPS_ITSELF
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 # Importing the process module is what installs the shim in the app; the
 # behavioural test below depends on that having happened.
-from chrys.foundation.platform import process as process_mod  # noqa: F401  isort: skip
+from chrys.foundation.platform import process as process_mod  # isort: skip
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX job control only")
@@ -242,3 +243,52 @@ async def test_reap_notifies_the_loop_with_the_child_returncode() -> None:
     )
 
     assert await asyncio.wait_for(proc.wait(), timeout=10) == 7
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin uses the threaded child watcher")
+@pytest.mark.parametrize("killed", [False, True])
+async def test_transport_cleanup_does_not_reap_before_watcher_notification(
+    killed: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Close after the child exits, but before its queued watcher notification runs."""
+    from asyncio import unix_events
+
+    import psutil
+
+    loop = asyncio.get_running_loop()
+    watcher = loop._watcher
+    if not isinstance(watcher, unix_events._ThreadedChildWatcher):
+        pytest.skip("This event loop does not use the threaded child watcher")
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; sys.stdin.buffer.read(1); raise SystemExit(7)",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert proc.stdin is not None
+    identity = psutil.Process(proc.pid)
+    waiter = watcher._threads[proc.pid]
+    try:
+        if killed:
+            proc.kill()
+        else:
+            proc.stdin.write(b"x")
+            proc.stdin.close()
+        # Intentionally hold loop delivery at the watcher boundary. The child
+        # exits independently, so joining its waiter fixes the race's ordering.
+        waiter.join(timeout=ENGINE_TURN_TIMEOUT)
+        assert not waiter.is_alive()
+        assert proc.returncode is None
+        process_mod.finalize_subprocess_transport(proc)
+        assert await asyncio.wait_for(proc.wait(), timeout=5) == (-signal.SIGKILL if killed else 7)
+        assert not identity.is_running()
+        assert "Unknown child process" not in caplog.text
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        await asyncio.wait_for(proc.wait(), timeout=5)
+        process_mod.finalize_subprocess_transport(proc)
+        with suppress(BrokenPipeError, ConnectionResetError):
+            await proc.stdin.wait_closed()
