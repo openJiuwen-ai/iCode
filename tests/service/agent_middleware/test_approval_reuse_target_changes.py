@@ -20,9 +20,23 @@ from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.profiles.agents.schema import ApprovalConfig
+from chrys.service.tools.approval_targets import file_write_target
 from chrys.service.tools.builtins import filesystem
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from tests.support.symlinks import symlink_or_skip
+
+
+def test_write_containment_requires_directory_identity_when_casing_differs(tmp_path):
+    root = tmp_path / "Workspace"
+    root.mkdir()
+    spelling = tmp_path / "workspace"
+    same_directory = spelling.exists()
+    if not same_directory:
+        spelling.mkdir()
+    # Missing parents are ordinary new write destinations, so the workspace
+    # ancestor is the only existing path we can compare.
+    target = file_write_target(str(spelling / "new-parent" / "notes.txt"))
+    assert target.is_within([str(root.resolve())]) is same_directory
 
 
 @pytest.fixture

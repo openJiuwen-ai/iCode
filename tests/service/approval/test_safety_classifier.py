@@ -110,3 +110,18 @@ def test_literal_punctuation_and_simple_data_words_do_not_require_sensitive_revi
 
 def test_cmd_environment_expansion_still_requires_review():
     assert shell_command_may_access_sensitive_data("echo %PATH%", shell_name="cmd")
+
+
+@pytest.mark.parametrize(
+    ("shell", "command", "reason"),
+    [
+        ("pwsh", "Get-Content 'report-?.txt'", ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("powershell", 'Get-Content "report-[0-9].txt"', ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("cmd", "dir report-*.txt", ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("pwsh", "Get-Content report.txt", None),
+        ("cmd", "dir report.txt", None),
+        ("bash", "grep 'a*b' report.txt", None),
+    ],
+)
+def test_wildcards_in_windows_path_arguments_require_review(shell, command, reason):
+    assert shell_command_review_reason(command, shell_name=shell) is reason

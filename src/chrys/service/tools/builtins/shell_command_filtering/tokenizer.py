@@ -158,6 +158,7 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
     cmd = shell_name == "cmd"
     powershell = shell_name in ("pwsh", "powershell")
     posix = not (cmd or powershell)
+    windows_wildcards = "*?[" if powershell else "*?" if cmd else ""
     current_dynamic = False
     home_prefix = False
     i = 0
@@ -184,7 +185,7 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
                 current.append(ch)
                 i += 1
                 continue
-            if cmd and next_char in "%!":
+            if (cmd and next_char in "%!") or next_char in windows_wildcards:
                 current_dynamic = True
             current.append(next_char)
             current_quoted = True
@@ -211,6 +212,10 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
                 continue
             current_dynamic = True
         if (posix and not in_single and ch == "`") or (cmd and ch in "%!"):
+            current_dynamic = True
+        # Windows command or provider path arguments can interpret
+        # wildcards after the shell has already removed quotes or escapes.
+        if ch in windows_wildcards:
             current_dynamic = True
         if posix and not in_single and not in_double and (ch in "*?[" or (ch == "{" and next_char != "}")):
             current_dynamic = True

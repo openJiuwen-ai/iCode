@@ -119,7 +119,7 @@ Approvals for a session are deleted with that session and are not copied to a br
 
 The following operations usually run without an approval dialog:
 
-- Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`. If iCode cannot determine a command's targets or actions before the shell expands globs or variables, it sends the call through approval and does not reuse a remembered approval for it.
+- Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`. If iCode cannot determine a command's targets or actions before the shell expands globs or variables, it sends the call through approval and does not reuse a remembered approval for it. PowerShell and cmd can interpret wildcards in quoted path arguments too.
 - File writes inside a Git repository in the session's folders that do not access sensitive targets. Turn off **Allow file edits in Git repositories** in **Settings → Safety → Approval** to use the current approval mode for these writes; `auto` and `skip` rules and remembered approvals still run them directly.
 
 In the TUI, when an edit or write cannot be applied to the file, for example because the text to replace is not in it, there is no diff to ask about: the error goes back to the model without asking, and nothing is written. If the agent may not read that file without asking, the call goes through approval as usual.
