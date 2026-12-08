@@ -596,6 +596,15 @@ permission forwarded from an ACP sub-agent names no local tool call and carries
 an id of its own. The client answers by the request's JSON-RPC `id`;
 `toolCallId` is not an approval handle.
 
+A request may carry `toolCall._meta.chrys.humanOnly: true`. An approval host
+must preserve this requirement when forwarding the request and may only select
+`allow_once` after a person confirms it. If no person can answer, decline the
+request. Chrys approval hosts advertise support with
+`clientCapabilities._meta.chrys.humanOnlyPermission: true` at initialization.
+The server declines these requests when it recognizes an older Chrys client
+without this capability. Third-party clients still receive the standard
+permission request and are responsible for obtaining the person's decision.
+
 A hook's `action: ask` (a blocking `before_tool_call` or `user_prompt_submit`
 hook leaving the decision to the user) is also a standard
 `session/request_permission`, with its own `toolCallId`

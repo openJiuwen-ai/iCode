@@ -2397,7 +2397,7 @@
         ["async_context", "async with correlation", "unresolved"],
         ["awaitable", "await self._arbiter.ensure_subscription()", "unresolved"],
         ["awaitable", "await approval_trace.requested(tool_name=f'acp:{presentation_title}', approval_mode=mode.value, approval_level='require')", "unresolved"],
-        ["awaitable", "await self._bus.publish(ApprovalRequest(request_id=request_id, caller_name=self._caller_name, tool_name=f'acp:{presentation_title}', tool_kind='', presentation_kind=judge_kind or 'remote', args=published_args, intent_summary=f'Allow remote tool: {presentation_title}', user_message=self._turn_context.user_message, workspace_roots=list(self._workspace_roots), workspace_cwd=self._workspace_cwd, judging=judging, session_id=self._session_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(ApprovalRequest(request_id=request_id, caller_name=self._caller_name, tool_name=f'acp:{presentation_title}', tool_kind='', presentation_kind=judge_kind or 'remote', args=published_args, intent_summary=f'Allow remote tool: {presentation_title}', user_message=self._turn_context.user_message, workspace_roots=list(self._workspace_roots), workspace_cwd=self._workspace_cwd, judging=judging, human_only=human_only, session_id=self._session_id))", "unresolved"],
         ["wrapper", "await self._publish_initial_dialog_cleanup(ApprovalCancelled(request_id=request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
         ["wrapper", "await self._publish_initial_dialog_cleanup(ApprovalCancelled(request_id=request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
         ["wrapper", "await self._publish_initial_dialog_cleanup(ApprovalCancelled(request_id=request_id, session_id=self._session_id))", "unresolved", "chrys.orchestration.invoker.acp_protocol.AcpPermissionBroker._publish_initial_dialog_cleanup"],
@@ -3952,7 +3952,7 @@
         ["async_context", "async with asyncio.timeout_at(self._handshake_deadline)", "unresolved"],
         ["wrapper", "await spawn_acp_process(launch_spec)", "unresolved", "chrys.service.acp_client.spawn.spawn_acp_process"],
         ["wrapper", "await _dispose_spawn(spawn)", "unresolved", "chrys.service.acp_client.client._dispose_spawn"],
-        ["awaitable", "await self._require_conn().initialize(protocol_version=PROTOCOL_VERSION, client_capabilities=ClientCapabilities(fs=FileSystemCapabilities(read_text_file=False, write_text_file=False), terminal=False), client_info=self._spec.client_info)", "unresolved"],
+        ["awaitable", "await self._require_conn().initialize(protocol_version=PROTOCOL_VERSION, client_capabilities=ClientCapabilities(fs=FileSystemCapabilities(read_text_file=False, write_text_file=False), terminal=False, field_meta={'chrys': {'humanOnlyPermission': True}}), client_info=self._spec.client_info)", "unresolved"],
         ["wrapper", "await self.force_close()", "unresolved", "chrys.service.acp_client.client.AcpAgentClient.force_close"],
         ["wrapper", "await self.force_close()", "unresolved", "chrys.service.acp_client.client.AcpAgentClient.force_close"]
       ],
@@ -4028,17 +4028,19 @@
         ["awaitable", "await self._approval_arbiter.ensure_subscription()", "unresolved"]
       ],
       "ApprovalMiddleware._process_with_evidence": [
+        ["wrapper", "await run_abandonable('icode-write-target', self._prepare_file_write, fs_writer, parsed_args)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["awaitable", "await call_next()", "unresolved"],
+        ["awaitable", "await call_next()", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-write-git-check', _targets_in_workspace_git, file_targets, self._workspace_roots)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
-        ["awaitable", "await call_next()", "unresolved"],
-        ["awaitable", "await call_next()", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(binding.prepare, context, reusable=not sensitive)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(binding.prepare, context, reusable=reusable, targets=file_targets)", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["async_context", "async with correlation", "unresolved"],
         ["wrapper", "await self._ensure_auto_fulfill_block_subscription()", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._ensure_auto_fulfill_block_subscription"],
-        ["awaitable", "await self._bus.publish(ApprovalRequest(request_id=request_id, call_id=call_id, tool_name=tool_name, tool_kind=tool_kind, args=parsed_args, session_id=self._session_id, caller_name=self._caller_name, user_message=self._user_message, workspace_roots=list(self._workspace_roots), workspace_cwd=self._workspace_cwd or '', judging=judging, may_fail_unasked=writer is not None, reuse_offer=reuse.candidate.offer() if reuse is not None and reuse.candidate else None))", "unresolved"],
-        ["awaitable", "await approval_trace.requested(tool_name=tool_name, approval_mode=self._approval_mode.value, approval_level=_approval_level(policy=policy_requires_approval, dev_sub_agent_review=dev_sub_agent_review, sensitive=sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write))", "unresolved"],
+        ["awaitable", "await self._bus.publish(ApprovalRequest(request_id=request_id, call_id=call_id, tool_name=tool_name, tool_kind=tool_kind, args=request_args, file_referent=file_referent, human_only=external_write, session_id=self._session_id, caller_name=self._caller_name, user_message=self._user_message, workspace_roots=list(self._workspace_roots), workspace_cwd=self._workspace_cwd or '', judging=judging, may_fail_unasked=writer is not None, reuse_offer=reuse.candidate.offer() if reuse is not None and reuse.candidate else None))", "unresolved"],
+        ["awaitable", "await approval_trace.requested(tool_name=tool_name, approval_mode=mode.value, approval_level=_approval_level(policy=policy_requires_approval, external_write=external_write, dev_sub_agent_review=dev_sub_agent_review, sensitive=shell_review is ShellReviewReason.SENSITIVE_TARGET or sensitive_filesystem_read or sensitive_filesystem_write, shell_review=shell_review))", "unresolved"],
         ["wrapper", "await await_approval_with_hooks(future=future, judge_task=judge_task, manager=self._hook_manager, session_id=self._session_id, profile_name=self._profile_name, workspace_cwd=self._workspace_cwd or '', caller_name=self._caller_name, request_id=request_id, tool_name=tool_name, tool_kind=tool_kind, call_id=call_id, args=parsed_args, target_operation_id=approval_trace.request_id if approval_trace is not None else None, origin=publisher.origin if publisher is not None else None, attempt=attempt)", "unresolved", "chrys.service.agent_middleware.control.approval_hooks.await_approval_with_hooks"],
         ["future", "await judge_task", "unresolved"],
         ["wrapper", "await run_abandonable('icode-write-check', contextvars.copy_context().run, writer.failure_without_writing, context.function, parsed_args)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
@@ -4445,7 +4447,7 @@
         ["wrapper", "await self.evaluate(user_message=judge_input.user_message, user_messages=list(judge_input.user_messages), tool_name=judge_input.tool_name, tool_kind=judge_input.tool_kind, args=judge_input.args, workspace_roots=list(judge_input.workspace_roots), request_id=request.request_id, log_dir=request.log_dir)", "unresolved", "chrys.service.approval.judge.ApprovalJudge.evaluate"]
       ],
       "ApprovalJudge.review_direct": [
-        ["wrapper", "await self.ask(system=_SYSTEM_PROMPT, user=build_user_prompt(request), parse=parse, correction='Invalid response. You must respond with ONLY a JSON object: {\"approved\": true, \"reason\": \"...\"}. Write reason in the same language as the latest user prompt whenever possible.', exhausted_reason='Judge returned invalid response', stage='direct', log_path=log_path, meter=meter)", "unresolved", "chrys.service.approval.judge.ApprovalJudge.ask"]
+        ["wrapper", "await self.ask(system=_SYSTEM_PROMPT, user=build_user_prompt(request), parse=parse, correction='Invalid response. Return one JSON object with only \"approved\" (boolean) and \"reason\" (string). Write reason in the same language as the latest user prompt whenever possible.', exhausted_reason='Judge returned invalid response', stage='direct', log_path=log_path, meter=meter)", "unresolved", "chrys.service.approval.judge.ApprovalJudge.ask"]
       ]
     },
     "chrys.service.approval.review_types": {

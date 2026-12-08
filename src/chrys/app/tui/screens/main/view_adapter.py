@@ -1360,6 +1360,7 @@ class MainScreenViewAdapter:
             event.tool_kind,
             event.args,
             workspace_cwd=event.workspace_cwd,
+            file_referent=event.file_referent,
         )
 
     def approval_body_no_preview(self, body: object | None) -> str:
@@ -1378,11 +1379,14 @@ class MainScreenViewAdapter:
         from chrys.app.tui.screens.dialogs.approval import ApprovalBody, ApprovalDialog
 
         body = approval_body if isinstance(approval_body, ApprovalBody) else None
+        args = event.args
+        if event.file_referent is not None:
+            args = {**args, "symlink_referent": event.file_referent}
         dialog = ApprovalDialog(
             caller_name=event.caller_name,
             tool_name=event.tool_name,
             tool_kind=event.tool_kind,
-            args=event.args,
+            args=args,
             judging=event.judging,
             approval_body=body,
             presentation_kind=event.presentation_kind,
@@ -1779,7 +1783,7 @@ class MainScreenViewAdapter:
             if self._state.shell.active or self._state.shell.fullscreen_terminal:
                 return
             with contextlib.suppress(Exception):
-                self._screen.query_one(InputBar).focus_input()
+                self._screen.query_one(InputBar).focus_input_if_unfocused()
 
         pushed = _push_screen_untyped(self._screen.app, dialog, _restore_input_focus)
         if inspect.isawaitable(pushed):

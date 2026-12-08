@@ -1708,6 +1708,13 @@ class InputBar(Widget):
                     text_area.move_cursor(text_area.document.end)
             text_area.focus()
 
+    def focus_input_if_unfocused(self) -> None:
+        """Restore the keyboard after a dialog without overriding a newer focus choice."""
+        screen = self.screen
+        if self.display and screen.is_active and screen.focused is None:
+            # Set focus in this callback: a queued focus could overwrite a later request.
+            screen.set_focus(self.query_one("#chat-input", _ChatTextArea))
+
     def snapshot_draft(self) -> InputDraftSnapshot:
         """Capture the current chat draft and cursor without mutating them."""
         text_area = self.query_one("#chat-input", _ChatTextArea)
