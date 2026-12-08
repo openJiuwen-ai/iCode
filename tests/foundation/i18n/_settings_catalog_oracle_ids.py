@@ -77,6 +77,7 @@ SETTINGS_MESSAGE_IDS: frozenset[str | tuple[str, str]] = frozenset(
         "settings.sandbox.files.floor.extra.label",
         "settings.sandbox.files.main.allow_paths.label",
         "settings.sandbox.files.on_unavailable.label",
+        "settings.sandbox.backend.label",
         "settings.sandbox.enabled.label",
         "settings.sandbox.token.label",
         "settings.sandbox.url.label",

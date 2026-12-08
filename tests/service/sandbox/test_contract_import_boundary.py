@@ -9,14 +9,11 @@ import pytest
 from .test_supervisor import _boundary_violations
 
 
-def test_boundary_allows_only_the_pure_contract_discriminator_and_diagnostic(tmp_path: Path) -> None:
-    options = tmp_path / "foundation" / "sandbox" / "options.py"
+def test_boundary_allows_only_the_backend_enum_value(tmp_path: Path) -> None:
+    options = tmp_path / "foundation" / "sandbox" / "selection.py"
     options.parent.mkdir(parents=True)
     options.write_text(
-        "def parse_options(backend):\n"
-        "    if backend != 'jiuwenbox':\n"
-        "        raise SandboxError('unknown_backend')\n"
-        "    raise SandboxError('invalid_options: unknown jiuwenbox option')\n",
+        "from enum import StrEnum\nclass SandboxBackend(StrEnum):\n    JIUWENBOX = 'jiuwenbox'\n",
         encoding="utf-8",
     )
     allowed = tmp_path / "service" / "sandbox" / "supervisor.py"
@@ -36,13 +33,13 @@ def test_boundary_allows_only_the_pure_contract_discriminator_and_diagnostic(tmp
     ],
 )
 def test_contract_schema_exception_does_not_allow_engine_dependencies(tmp_path: Path, snippet: str) -> None:
-    options = tmp_path / "foundation" / "sandbox" / "options.py"
+    options = tmp_path / "foundation" / "sandbox" / "selection.py"
     options.parent.mkdir(parents=True)
     options.write_text(snippet + "\n", encoding="utf-8")
     allowed = tmp_path / "service" / "sandbox" / "supervisor.py"
     violations = _boundary_violations(tmp_path, allowed_file=allowed)
     assert len(violations) == 1
-    assert violations[0].startswith("foundation/sandbox/options.py:")
+    assert violations[0].startswith("foundation/sandbox/selection.py:")
     assert ":jiuwenbox-" in violations[0]
 
 

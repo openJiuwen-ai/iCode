@@ -78,6 +78,7 @@ _RESTART_FIELDS_OUTSIDE_THE_SNAPSHOT = {
     "chat_image_graphics": "read once when the TUI builds its main screen, to pick how images are drawn",
     # The sandbox is decided before the settings loader runs, by
     # chrys/foundation/guard.py and icode_sandbox/bootstrap.py reading the user document directly.
+    "sandbox_backend": "selected before runtime threads start; backend changes require restart",
     "sandbox_files_enabled": "read once by the sandbox bootstrap before any settings load",
     "sandbox_files_on_unavailable": "read once by the sandbox bootstrap before any settings load",
     "sandbox_files_main_allow_paths": "read once by the sandbox bootstrap before any settings load",

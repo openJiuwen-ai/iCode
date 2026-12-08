@@ -338,7 +338,7 @@ def test_a_workdir_cannot_set_sandbox_network(config_dir: Path, workdir: Path) -
 
 @pytest.mark.parametrize("shell_enabled", [False, True])
 @pytest.mark.parametrize("files_enabled", [False, True])
-def test_shell_and_file_sandbox_user_settings_remain_independent(
+def test_legacy_user_settings_keep_their_meaning_and_reject_stacking(
     config_dir: Path, shell_enabled: bool, files_enabled: bool
 ) -> None:
     from chrys.foundation import guard
@@ -351,6 +351,11 @@ def test_shell_and_file_sandbox_user_settings_remain_independent(
     loaded = load_settings()
     assert loaded.settings.sandbox_enabled is shell_enabled
     assert loaded.settings.sandbox_files_enabled is files_enabled
+    if shell_enabled and files_enabled:
+        with pytest.raises(ValueError, match="Both legacy"):
+            guard.decide(["run"], config_dir, env={})
+        assert loaded.settings.sandbox_selection().problem
+        return
     rest, decision = guard.decide(["run"], config_dir, env={})
     assert rest == ["run"]
     assert decision.enabled is files_enabled
@@ -365,7 +370,7 @@ def test_shell_and_file_sandbox_user_settings_remain_independent(
 
 @pytest.mark.parametrize("shell_enabled", [False, True])
 @pytest.mark.parametrize("files_enabled", [False, True])
-def test_shell_and_file_sandbox_environment_switches_remain_independent(
+def test_legacy_environment_switches_keep_their_meaning_and_reject_stacking(
     config_dir: Path, monkeypatch: pytest.MonkeyPatch, shell_enabled: bool, files_enabled: bool
 ) -> None:
     from chrys.foundation import guard
@@ -375,6 +380,10 @@ def test_shell_and_file_sandbox_environment_switches_remain_independent(
     freeze_process_env()
     loaded = load_settings()
     assert loaded.settings.sandbox_enabled is shell_enabled
+    if shell_enabled and files_enabled:
+        with pytest.raises(ValueError, match="Both legacy"):
+            guard.decide(["run"], config_dir)
+        return
     rest, decision = guard.decide(["run"], config_dir)
     assert rest == ["run"]
     assert decision.enabled is files_enabled

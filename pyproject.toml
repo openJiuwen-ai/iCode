@@ -88,6 +88,9 @@ Releases = "https://github.com/openJiuwen-ai/iCode/releases"
 [project.scripts]
 icode = "chrys.app.cli.app:main"
 
+[project.entry-points."chrys.runtime_guards"]
+sandbox = "icode_sandbox.guard"
+
 [tool.uv]
 # uv rebuilds the editable install, whose build hook (hatch_build.py) compiles
 # the gitignored zh-Hans MO, when a file key's mtime changes (a fresh checkout,
@@ -103,14 +106,6 @@ cache-keys = [
     { file = "locales/zh-Hans/LC_MESSAGES/chrys.po" },
     { dir = "src/chrys/foundation/i18n/_catalogs" },
 ]
-
-[tool.uv.workspace]
-members = ["packages/icode-sandbox"]
-
-[tool.uv.sources]
-icode-sandbox = { workspace = true }
-#rich = { path = "../rich", editable = true }
-#textual = { path = "../textual", editable = true }
 
 [build-system]
 # Babel compiles the zh-Hans MO in hatch_build.py; bump it with the dev group's pin.
@@ -130,9 +125,6 @@ dev = [
     "ty==0.0.89",
     "pre-commit==4.7.0",
     "pytest-cov==7.1.0",
-    # The file-access sandbox (packages/icode-sandbox), from this workspace: a distribution of its own,
-    # which iCode loads only when the sandbox is turned on. Not a runtime dependency of icode-tui.
-    "icode-sandbox",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -149,7 +141,7 @@ packages = ["src/chrys"]
 [tool.hatch.build.targets.wheel.hooks.custom]
 # hatch_build.py compiles locales/zh-Hans/LC_MESSAGES/chrys.po into the wheel's
 # chrys/foundation/i18n/_catalogs/zh-Hans/LC_MESSAGES/chrys.mo, and force-includes
-# the vendored jiuwenbox package for a standard wheel.
+# both sandbox implementations for a standard wheel.
 
 [tool.hatch.build]
 # Include vendored assets that are gitignored (downloaded at build time)

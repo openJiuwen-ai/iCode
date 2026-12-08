@@ -23,6 +23,8 @@ pytestmark = needs_kernel
 @pytest.mark.parametrize(
     "case",
     [
+        "common-enabled",
+        "common-disabled",
         "default",
         "user",
         "nested",
@@ -73,7 +75,7 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
         assert len(records) == 1, proc.stdout + proc.stderr
         row = records[0]
         assert row["exit_code"] == 0, (row, proc.stderr)
-        active = case != "disabled"
+        active = case not in {"disabled", "common-disabled"}
         assert row["active"] == row["confined"] == active, row
         assert row["storage_correct"] and row["restored_cwd"] == str(home / "workspace"), row
         assert row["model_calls"] == 2, row
@@ -210,5 +212,7 @@ def test_status_reports_the_same_storage_boundary_and_session_log(sandbox: Sandb
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     status = json.loads(proc.stdout)
+    assert status["backend"] == "process"
+    assert status["selected_backend"] == "jiuwenbox" and status["selected_enabled"] is False
     assert str(sessions) in status["write_floor"], status
     assert status["events"] == [{"scope": sid, "event": "own-log"}], status

@@ -2,10 +2,11 @@
 
 """The core meets the file-access sandbox only through ``chrys.foundation.guard``.
 
-The sandbox lives in its own distribution (``packages/icode-sandbox``); iCode
-loads it by entry point. These guards keep it that way: no core module names
+The sandbox remains a separate module (``packages/icode-sandbox``), bundled
+in the main wheel and loaded lazily through that distribution's entry point.
+These guards keep it that way: no core module names
 the package, and the facade itself holds no sandbox logic (paths, platforms,
-kernel calls), so with no guard installed the core is what upstream ships.
+kernel calls), so disabled protection does not load or activate the backend.
 """
 
 from __future__ import annotations

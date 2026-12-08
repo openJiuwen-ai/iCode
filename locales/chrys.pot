@@ -1742,8 +1742,14 @@ msgstr ""
 msgid "settings.rollback.snapshots_keep.label"
 msgstr ""
 
-#. English: Run shell in a sandbox
-#. chrys-meta={"fingerprint":"657cf33cf0779cc7ba4bdd5ac818e4bdcb3c9eb68e84f1656073ef2f4b2b6daa","multiline":false,"placeholders":[]}
+#. English: Sandbox backend (next start)
+#. chrys-meta={"fingerprint":"e99f13124e196648bead230fb7ce9164d5a25754365ad97fc5a66c4ac3277ad1","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.backend.label"
+msgstr ""
+
+#. English: Enable selected sandbox
+#. chrys-meta={"fingerprint":"e0fbc77f43ac67bef2e9913047eb4c9049527b8d8b5788bed988b5d0124cbc51","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.sandbox.enabled.label"
 msgstr ""

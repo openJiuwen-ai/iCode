@@ -1,37 +1,58 @@
-# 配置 Shell 沙箱
+# 配置沙箱
 
-iCode 可以把智能体的 Shell 命令放进沙箱里运行。沙箱限制的是这条命令的进程能做什么。本指南说明如何在用户设置里打开沙箱、打开之后你会看到什么，以及哪些行为保持不变。
-
-这项设置只作用于 Shell 命令，其他工具不变。
-
-此开关控制通过 jiuwenbox 执行 Shell 命令。可选的文件访问保护使用独立的 `sandbox.files.*` 配置和 `CHRYS_FILE_SANDBOX` 环境变量；启用其中一个不会自动启用另一个。`sandbox.enabled` 的变更在重建智能体时生效，文件访问保护的变更需要重启 iCode。提案中的版本化 profiles 尚未接入生产环境的后端选择。
-
-## 打开沙箱
-
-沙箱默认关闭。要打开它，编辑用户设置文件 `~/.chrys/settings.yaml`。在 Windows 上，这个文件是 `%APPDATA%\chrys\settings.yaml`。
-
-把 `sandbox.enabled` 设为 `true`：
+用一个用户文件 `~/.chrys/settings.yaml`（Windows 为 `%APPDATA%\chrys\settings.yaml`）选择一种沙箱。两种实现都随 iCode 安装，但保护范围不同；选择一种不会叠加两种保护。
 
 ```yaml
 sandbox:
   enabled: true
+  backend: process
+```
+
+| 后端 | 保护范围 | 平台 |
+|---|---|---|
+| `process` | 文件工具与子进程：读写边界、保护路径和按作用域授权 | macOS Seatbelt、Linux Landlock |
+| `jiuwenbox` | Shell 命令：主干自带引擎或指定服务，使用其网络和文件系统策略 | Linux |
+
+`enabled: false` 在下次启动时关闭所选后端。未知后端、无效开关值或冲突的旧开关会被拒绝，不会悄悄换成其他实现。process 不可用时默认拒绝启动；jiuwenbox 出错时拒绝执行该 Shell 命令。已有的 process 显式 `warn` 策略仍允许告警后在无保护状态下运行。
+
+可以自己编辑这个文件，也可以授权具备正常文件访问权限的 Agent 修改，然后重启 iCode。受限 Agent 不能自行授权覆盖受保护的用户设置。项目配置不能选择 `sandbox.backend` 或修改公共开关。不需要第二个配置文件、profile 注册表或适配器注册机制。
+
+## process 后端
+
+上面的示例启用[文件访问沙箱](./file-sandbox.md)。原有的 `sandbox.files.main.*`、`sandbox.files.commands.*`、`sandbox.files.floor.*`、审计和失败策略仍写在同一文件里。保留流式输出、后台命令和授权生命周期；不实现 `sandbox.network`，该选项属于 jiuwenbox。
+
+## jiuwenbox 后端
+
+```yaml
+sandbox:
+  enabled: true
+  backend: jiuwenbox
   url: ""
   token: ""
   network: guarded
 ```
 
-- `sandbox.enabled`：`true` 表示打开沙箱。`false` 表示关闭。
-- `sandbox.url`：留空，让 iCode 在这台计算机上启动自带的沙箱。只有当你已经有一个沙箱服务、希望 iCode 连过去时，才填写地址。填写地址后，iCode 连接该服务，不再自己启动沙箱。
-- `sandbox.token`：可选。`sandbox.url` 留空时，这里也留空。这时 iCode 会启动自带的沙箱，并发送一个由 iCode 为该沙箱生成的令牌。只有当 `sandbox.url` 指向的沙箱服务要求令牌时，才填写 `sandbox.token`。iCode 会把这个令牌发给该服务。
-- `sandbox.network`：`guarded`、`host` 或 `offline`。默认是 `guarded`。见[网络访问](#网络访问)。
+- `sandbox.url`：留空启动内置引擎，否则连接指定服务。
+- `sandbox.token`：可选服务令牌；地址为空时由 iCode 自动生成。
+- `sandbox.network`：`guarded`（默认）、`host` 或 `offline`，控制内置引擎；远程服务使用自己的策略。
 
-请把这些键写在用户设置文件里。项目中的 `.chrys/settings.yaml` 不能打开沙箱，也不能修改地址、令牌或网络。
+本页后半部分说明 jiuwenbox 的行为。此模式下其他工具保持原有行为。
+
+## 旧配置与切换
+
+不指定 `sandbox.backend` 时，`sandbox.enabled: true` 仍表示 jiuwenbox，`sandbox.files.enabled: true` 表示 process；两个旧开关同时开启会被拒绝。迁移到公共入口时，删除旧的 `sandbox.files.enabled` 键；旧键为 true 且与公共后端或 `enabled: false` 冲突时会报错。设置面板的文件沙箱开关属于旧 process 入口，公共选择请使用此文件。
+
+`CHRYS_SANDBOX_BACKEND`、`CHRYS_SANDBOX_ENABLED` 优先于文件中的公共设置。`--sandbox`、`--no-sandbox` 和 `CHRYS_FILE_SANDBOX` 仍只控制 process，不会启用或关闭 jiuwenbox。不要把 process 请求与已启用的 jiuwenbox 混用。工作目录的旧配置仍可请求 process 保护，但不能削弱用户已有要求。
+
+更换后端必须重启。process 的启用和关闭也必须重启，因为运行中进程的限制无法解除。保持 jiuwenbox 后端不变时，沿用其已有的智能体重载行为。继承了进程限制的子进程也不能启动 jiuwenbox（含远程服务）；切换时应启动一个新的、未受限的 iCode 进程。
+
+`icode sandbox status --json` 报告所选后端、保护范围及下次启动开关。process 会通过一次性子进程检查真实隔离，但不表示检查进程或其他会话已经受保护。jiuwenbox 返回 `works: null`：状态查询不会启动或连接服务，真实可用性在执行 Shell 时验证。`grants` 和 `probe` 只检查 process 后端。
 
 ## 沙箱关闭时
 
-默认是关闭的。关闭时，Shell 命令的行为和现在一样。iCode 在这台计算机上运行命令，运行过程中显示输出，也可以把命令转到后台。详见[在后台继续运行的命令](./tools.md#在后台继续运行的命令)。
+命令正常执行，保留流式输出与后台任务。详见[后台命令](./tools.md#在后台继续运行的命令)。
 
-## 仅在 Linux 上运行，以及 iCode 启动的沙箱
+## jiuwenbox：Linux 与 iCode 启动的沙箱
 
 沙箱只在 Linux 上运行。这台计算机必须是 Linux，并且必须已安装 bubblewrap 和 python3。内核必须提供 Landlock。沙箱会运行 python3。iCode 不会替你安装 bubblewrap 或 python3。如果内核不提供 Landlock，沙箱会启动失败，iCode 不会在沙箱以外运行这条命令。
 
@@ -108,7 +129,7 @@ iCode 不会以 root 启动这个沙箱。如果以 root 启动 iCode，沙箱�
 
 ## 设置何时生效
 
-修改这些设置后，要到下一次重新加载智能体时才会生效，不会在一轮进行到一半时生效。
+保持 jiuwenbox 后端不变时，开关、地址、令牌和网络设置在下一次重新加载智能体时生效，不会在一轮中途切换。更换后端，或启用、关闭 process 保护，必须重启 iCode。
 
 保存用户设置文件，然后退出 iCode 再启动，让智能体重新加载。重新加载之后的 Shell 命令使用新设置。已经在进行的这一轮仍使用原来的设置：iCode 不会在这一轮进行到一半时，把命令改到沙箱里或改回沙箱外运行。
 
@@ -120,8 +141,8 @@ iCode 退出时，也会删除它在用过的每个 `sandbox.url` 上创建的�
 
 ## Windows 和 macOS
 
-在 Windows 和 macOS 上，打开沙箱会使 Shell 命令失败。工具返回的错误会说明沙箱只支持 Linux，iCode 不会运行这条命令。
+在 Windows 和 macOS 上，选择并启用 jiuwenbox 会使 Shell 命令失败。process 后端支持 macOS 和 Linux；两种后端都不提供 Windows 隔离保护。工具返回的错误会说明沙箱只支持 Linux，iCode 不会运行这条命令。
 
 保持关闭则没有任何变化，Shell 命令的行为与现在相同。
 
-当前版本将两种实现作为可选方案，不支持叠加。文件访问沙箱生效时（包括继承了沙箱限制的子进程），请求 jiuwenbox Shell 执行会在启动内置服务或连接已配置服务之前明确失败，不会回退到宿主机 Shell。使用 jiuwenbox 时，请以 `--no-sandbox` 重新启动 iCode；使用文件访问沙箱时，保持 `sandbox.enabled: false`，并启用 `sandbox.files.enabled` 或 `--sandbox`。修改配置不能解除运行中进程已有的限制。远程服务也不受文件访问沙箱的本地文件策略约束，因此不能将其视为两层保护已经叠加。
+即使 process 已关闭，`status --session ID` 仍可检查其已保存的授权和日志。该报告的 `backend` 表示正在检查的后端；`selected_backend` 和 `selected_enabled` 单独表示配置中下次启动的选择。

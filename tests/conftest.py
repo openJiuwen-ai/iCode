@@ -75,8 +75,8 @@ def _sandbox_package_installed() -> bool:
 
 
 if not _sandbox_package_installed() or sys.platform == "win32":
-    # The file-access sandbox is its own distribution (packages/icode-sandbox): without it
-    # these tests have nothing to run against, and iCode must behave as upstream does.
+    # Source snapshots without the bundled backend cannot run its native tests.
+    # Standard editable and wheel installs both include it.
     # It has no Windows backend: there its runtime (fcntl, symlinks, Seatbelt/Landlock) isn't there either.
     collect_ignore_glob = ["foundation/sandbox", "app/tui/screens/main/test_sandbox_indicator_flow.py"]
 

@@ -10,13 +10,13 @@
 
 - 仅本次启动：`icode --sandbox`（`icode run --sandbox …`、`icode acp --sandbox` 同理）。`--no-sandbox` 仅本次关闭。
 - 仅本次启动，通过环境变量：`CHRYS_FILE_SANDBOX=1`。
-- 每次都开：在 **设置 → 安全管控** 中打开 **文件访问沙箱（下次启动生效）**，或在 `~/.chrys/settings.yaml` 中加入 `sandbox.files.enabled: true`。
+- 每次都开：在 `~/.chrys/settings.yaml` 中设置 `sandbox.backend: process` 和 `sandbox.enabled: true`。旧的 `sandbox.files.enabled` 和设置面板开关仍保留为兼容入口。
 
 工作目录自己的设置（只有你开启了工作目录设置才生效）可以打开沙箱，但不能关闭。工作目录的设置试图关闭时，iCode 会在启动时提示，沙箱保持开启。
 
 如果要求开启沙箱、但这台电脑无法提供，iCode 不会启动，并说明原因。若希望改为不带沙箱启动，把 **沙箱不可用时** 设为 `warn`（或 `CHRYS_FILE_SANDBOX_ON_UNAVAILABLE=warn`）；此时整个会话期间底栏都会显示 **⚠ 沙箱未生效**。
 
-沙箱是一个独立的包 `icode-sandbox`。离线安装包自带它；从 PyPI 安装（`pip install icode-tui`、`uv tool install icode-tui`）则不包含。iCode 只在开启沙箱时才加载它，也只在装了它时才在**设置**和 `icode --help` 里提供这个开关。如果它没有安装，`icode sandbox status` 会提示；要求开启沙箱的启动按上面的规则处理：不启动，或在 `warn` 时不带沙箱启动。工作目录的设置要求开启沙箱而沙箱不可用时，只会警告：仓库不能让 iCode 无法启动。
+process 后端随 iCode 主安装包提供，只有请求保护时才加载。统一的 `sandbox.enabled` / `sandbox.backend: process` 配置及旧开关兼容规则见[配置沙箱](./sandbox.md)。仅由工作目录请求保护而后端不可用时，仍告警而不阻止启动；项目配置不能削弱用户配置中的保护要求。
 
 ## 能读什么
 

@@ -10,13 +10,13 @@ The sandbox is decided when iCode starts and stays that way until iCode exits. C
 
 - For one start: `icode --sandbox` (also `icode run --sandbox …` and `icode acp --sandbox`). `--no-sandbox` turns it off for one start.
 - For one start, from the environment: `CHRYS_FILE_SANDBOX=1`.
-- Every time: in **Settings → Safety**, turn on **File-access sandbox (next start)**, or add `sandbox.files.enabled: true` to `~/.chrys/settings.yaml`.
+- Every time: set `sandbox.backend: process` and `sandbox.enabled: true` in `~/.chrys/settings.yaml`. The previous `sandbox.files.enabled` and Settings panel switch remain available as legacy selectors.
 
 A working directory's own settings (used only if you turned on working directory settings) can switch the sandbox on, but not off. If they try to switch it off, iCode says so at startup and the sandbox stays on.
 
 If the sandbox is requested but this computer can't provide it, iCode does not start and tells you why. To start without it instead, set **If the sandbox is unavailable** to `warn` (or `CHRYS_FILE_SANDBOX_ON_UNAVAILABLE=warn`); iCode then shows **⚠ Sandbox NOT active** in the footer for the whole session.
 
-The sandbox is a package of its own, `icode-sandbox`. The offline installers include it; an install from PyPI (`pip install icode-tui`, `uv tool install icode-tui`) does not. iCode loads it only when the sandbox is on, and offers the switch in **Settings** and `icode --help` only when it is installed. If it is missing, `icode sandbox status` says so, and a start that asks for the sandbox is handled as above: iCode does not start, or with `warn` starts without it. A working directory's settings that ask for the sandbox only warn when it can't be had: a repository can't stop iCode starting.
+The process backend ships in the main iCode installation and loads only when requested. For the common `sandbox.enabled` / `sandbox.backend: process` configuration and legacy switch compatibility, see [Configure a sandbox](./sandbox.md). A working-directory-only request still warns rather than stopping startup if protection is unavailable; it cannot weaken a request in the user settings.
 
 ## What can be read
 

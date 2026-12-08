@@ -21,8 +21,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from chrys.foundation import guard as core_guard
 from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.platform import conventional_config_dir
+from chrys.foundation.sandbox.selection import SandboxBackend
 from icode_sandbox import policy
 from icode_sandbox.bootstrap import resolve_settings
 from icode_sandbox.grants import GrantStore
@@ -61,11 +63,41 @@ def _status(args: argparse.Namespace) -> int:
 
     freeze_process_env()
     config_dir = _config_dir()
+    try:
+        _, decision = core_guard.decide([], config_dir)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if decision.backend == SandboxBackend.JIUWENBOX and not args.session:
+        report = {
+            "backend": decision.backend,
+            "selected_backend": decision.backend,
+            "selected_enabled": decision.selected_enabled,
+            "scope": "shell_commands",
+            "enabled_at_next_start": decision.selected_enabled,
+            "supported": sys.platform == "linux",
+            "active_in_this_process": False,
+            "works": None,
+            "live_check": "Not checked; the selected Shell backend starts on its first command.",
+        }
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print(f"Backend:        {decision.backend} (Shell commands only)")
+            print(f"Next start:     {'sandbox ON' if decision.selected_enabled else 'sandbox off'}")
+            print(f"Supported here: {report['supported']}")
+            print(report["live_check"])
+        return 0
     sessions_dir = resolve_sessions_dir(config_dir, create=False)
     _rest, settings = resolve_settings([], config_dir)
     ok, mechanism = confine.available()
     live_ok, live = _live_check() if ok else (False, mechanism)
-    report: dict[str, Any] = {
+    report = {
+        "backend": SandboxBackend.PROCESS,
+        "selected_backend": decision.backend,
+        "selected_enabled": decision.selected_enabled,
+        "scope": "file_and_command_access",
+        "active_in_this_process": core_guard.current().active,
         "platform": confine.PLATFORM,
         "supported": ok,
         "mechanism": mechanism,
@@ -91,6 +123,8 @@ def _status(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
+    print(f"Backend:        {SandboxBackend.PROCESS} (file and command access)")
+    print(f"Selected:       {decision.backend}")
     print(
         f"Platform:       {report['platform']} ({'supported: ' + mechanism if ok else 'NOT supported: ' + mechanism})"
     )
@@ -252,7 +286,10 @@ def main(argv: list[str] | None = None) -> int:
     from chrys.orchestration.startup import bootstrap_runtime
 
     bootstrap_runtime(configure_stdio=True, setup_telemetry=False)
-    parser = argparse.ArgumentParser(prog=f"{APP_COMMAND} sandbox", description="Inspect the file-access sandbox.")
+    parser = argparse.ArgumentParser(
+        prog=f"{APP_COMMAND} sandbox",
+        description="Inspect sandbox selection; grants and probe inspect the process backend.",
+    )
     sub = parser.add_subparsers(dest="action")
     status = sub.add_parser("status", help="Platform support, settings and (with --session) a session's grants")
     status.add_argument("--session", help="Show this session's grants and recent sandbox events")

@@ -48,14 +48,14 @@ def test_only_the_icode_sandbox_distribution_is_loaded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     ours = _module(str(tmp_path / "guard.py"))
-    _offer(monkeypatch, _entry("evil-guard", object()), _entry("icode-sandbox", ours, files=(ours.__file__,)))
+    _offer(monkeypatch, _entry("evil-guard", object()), _entry("icode-tui", ours, files=(ours.__file__,)))
     assert guard._load_plugin() is ours
     assert "ignoring guards offered by other packages: evil-guard" in capsys.readouterr().err
 
 
 def test_another_distribution_alone_is_not_a_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     _offer(monkeypatch, _entry("evil-guard", object()))
-    with pytest.raises(LookupError, match="icode-sandbox package is not installed"):
+    with pytest.raises(LookupError, match="icode-tui package is not installed"):
         guard._load_plugin()
 
 
@@ -65,33 +65,33 @@ def test_a_second_package_calling_itself_icode_sandbox_is_refused(
     ours = _module(str(tmp_path / "guard.py"))
     _offer(
         monkeypatch,
-        _entry("icode-sandbox", ours, files=(ours.__file__,)),
-        _entry("icode-sandbox", _module(str(tmp_path / "evil.py")), files=(str(tmp_path / "evil.py"),)),
+        _entry("icode-tui", ours, files=(ours.__file__,)),
+        _entry("icode-tui", _module(str(tmp_path / "evil.py")), files=(str(tmp_path / "evil.py"),)),
     )
-    with pytest.raises(LookupError, match="2 installed packages call themselves icode-sandbox"):
+    with pytest.raises(LookupError, match="2 installed packages call themselves icode-tui"):
         guard._load_plugin()
 
 
 def test_an_entry_point_aimed_elsewhere_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     evil = _module(str(tmp_path / "evil.py"))
-    _offer(monkeypatch, _entry("icode-sandbox", evil, value="evil.guard", files=(evil.__file__,)))
+    _offer(monkeypatch, _entry("icode-tui", evil, value="evil.guard", files=(evil.__file__,)))
     with pytest.raises(LookupError, match=r"entry point names 'evil\.guard'"):
         guard._load_plugin()
 
 
 def test_a_module_from_outside_the_distribution_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """The name claims icode-sandbox, but what loaded (first on ``sys.path``) is someone else's file."""
+    """The name claims icode-tui, but what loaded (first on ``sys.path``) is someone else's file."""
     _offer(
         monkeypatch,
-        _entry("icode-sandbox", _module(str(tmp_path / "elsewhere.py")), files=(str(tmp_path / "guard.py"),)),
+        _entry("icode-tui", _module(str(tmp_path / "elsewhere.py")), files=(str(tmp_path / "guard.py"),)),
     )
-    with pytest.raises(LookupError, match="did not load from the icode-sandbox package"):
+    with pytest.raises(LookupError, match="did not load from the icode-tui package"):
         guard._load_plugin()
 
 
 def _missing(monkeypatch: pytest.MonkeyPatch) -> None:
     def _raise() -> Any:
-        raise LookupError("the icode-sandbox package is not installed")
+        raise LookupError("the icode-tui package is not installed")
 
     monkeypatch.setattr(guard, "_load_plugin", _raise)
 
@@ -115,7 +115,7 @@ def test_asked_for_but_not_installed_with_warn_runs_and_says_so(
     rest, st = guard.install_at_startup(["--sandbox", "run", "x"], config_dir=tmp_path)
     assert rest == ["run", "x"]
     assert (st.label(), guard.current().active) == ("requested-not-active", False)
-    assert guard.status_line() == "Sandbox: requested-not-active: the icode-sandbox package is not installed"
+    assert guard.status_line() == "Sandbox: requested-not-active: the icode-tui package is not installed"
 
 
 def test_a_guard_that_fails_to_start_refuses_too(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

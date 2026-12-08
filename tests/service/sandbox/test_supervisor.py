@@ -1743,9 +1743,9 @@ import chrys.service.sandbox.types
 import chrys.service.sandbox.client
 import chrys.service.sandbox.backend
 import chrys.service.sandbox.supervisor
-from chrys.foundation.sandbox.options import parse_options
-parse_options("process", {})
-parse_options("jiuwenbox", {})
+from chrys.foundation.sandbox.selection import select_backend
+select_backend(backend="process", enabled=True)
+select_backend(backend="jiuwenbox", enabled=True)
 banned = [
     name
     for name in sys.modules
@@ -1813,9 +1813,9 @@ import chrys.service.sandbox.types
 import chrys.service.sandbox.client
 import chrys.service.sandbox.backend
 import chrys.service.sandbox.supervisor
-from chrys.foundation.sandbox.options import parse_options
-parse_options("process", {})
-parse_options("jiuwenbox", {})
+from chrys.foundation.sandbox.selection import select_backend
+select_backend(backend="process", enabled=True)
+select_backend(backend="jiuwenbox", enabled=True)
 added = set(sys.modules) - before
 banned = [
     name
@@ -1885,32 +1885,23 @@ def _scan_boundary(root: Path) -> list[_BoundaryHit]:
 
 
 def _schema_literal_ids(tree: ast.Module, relative: str) -> frozenset[int]:
-    """Only the backend discriminator and its safe diagnostic, never import arguments."""
-    if relative != "foundation/sandbox/options.py":
+    """The public backend enum names an engine without loading it."""
+    if relative != "foundation/sandbox/selection.py":
         return frozenset()
     found: set[int] = set()
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Compare)
-            and isinstance(node.left, ast.Name)
-            and node.left.id == "backend"
-            and len(node.ops) == 1
-            and isinstance(node.ops[0], (ast.Eq, ast.NotEq))
-            and len(node.comparators) == 1
-            and isinstance(value := node.comparators[0], ast.Constant)
-            and value.value == "jiuwenbox"
-        ):
-            found.add(id(value))
-        if (
-            isinstance(node, ast.Raise)
-            and isinstance(node.exc, ast.Call)
-            and isinstance(node.exc.func, ast.Name)
-            and node.exc.func.id == "SandboxError"
-            and len(node.exc.args) == 1
-            and isinstance(value := node.exc.args[0], ast.Constant)
-            and value.value == "invalid_options: unknown jiuwenbox option"
-        ):
-            found.add(id(value))
+    for owner in tree.body:
+        if not isinstance(owner, ast.ClassDef) or owner.name != "SandboxBackend":
+            continue
+        for node in owner.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "JIUWENBOX"
+                and isinstance(node.value, ast.Constant)
+                and node.value.value == "jiuwenbox"
+            ):
+                found.add(id(node.value))
     return frozenset(found)
 
 
@@ -1949,7 +1940,7 @@ def _walk_boundary(
                 hits.append(_BoundaryHit(path, node.lineno, f"{package}-import", in_function))
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         lowered = node.value.lower()
-        if "jiuwenbox" in lowered and id(node) not in schema_literals:
+        if "jiuwenbox" in lowered and id(node) not in schema_literals and id(node) not in docstrings:
             hits.append(_BoundaryHit(path, node.lineno, "jiuwenbox-string", in_function))
         if "jiuwenswarm" in lowered and id(node) not in docstrings:
             hits.append(_BoundaryHit(path, node.lineno, "jiuwenswarm-string", in_function))

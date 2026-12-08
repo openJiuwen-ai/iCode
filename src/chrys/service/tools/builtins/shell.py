@@ -53,6 +53,7 @@ from chrys.foundation.platform.process import (
 from chrys.foundation.platform.pty_output import PtyOutputProtocol
 from chrys.foundation.platform.runtime_paths import build_shell_subprocess_env
 from chrys.foundation.platform.win_console import preserve_console_mode
+from chrys.foundation.sandbox.selection import SandboxBackend
 from chrys.foundation.text.model_json import model_path
 from chrys.foundation.text.tool_output import (
     process_carriage_returns as _process_carriage_returns,
@@ -1035,12 +1036,18 @@ class ShellTools:
 
     async def _run(self, command: str, reason: str, cwd: str, timeout: int, budget: int, workdir: str | None) -> str:
         shell = self._shell
-        if self._settings is not None and self._settings.sandbox_enabled:
-            return await self._run_sandboxed(command, shell, cwd, timeout, budget)
-        # A rejected sandbox.enabled is sealed to False, which is the host path below.
-        if self._settings is not None and self._settings.sandbox_enabled_was_rejected():
-            _record_shell_error()
-            return tool_error("sandbox_unavailable", "sandbox.enabled is invalid, so the command was not run.")
+        if self._settings is not None:
+            from chrys.foundation import guard
+
+            selection = guard.runtime_selection(self._settings.sandbox_selection())
+            problem = selection.problem
+            if selection.enabled and selection.backend == "process":
+                problem = problem or guard.process_selection_problem()
+            if problem:
+                _record_shell_error()
+                return tool_error("sandbox_unavailable", problem)
+            if selection.enabled and selection.backend == SandboxBackend.JIUWENBOX:
+                return await self._run_sandboxed(command, shell, cwd, timeout, budget)
         if self._settings is not None:
             # A session that turned the sandbox off stops the bundled server it used.
             from chrys.service.sandbox.runtime_hold import retire_bundled_server

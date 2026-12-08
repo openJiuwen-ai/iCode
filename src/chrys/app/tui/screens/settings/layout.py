@@ -597,7 +597,8 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "mutations.coordination.enabled",
         "mutations.parallel_implicit_tools",
         "workspace.change_notice.max_entries",
-        # Sandbox controls are not in the panel yet.
+        # Unified sandbox selection is configured in the user settings file.
+        "sandbox.backend",
         "sandbox.enabled",
         "sandbox.url",
         "sandbox.token",

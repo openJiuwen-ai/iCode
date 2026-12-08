@@ -64,6 +64,9 @@ def _project(tmp_path: Path) -> tuple[Path, bytes]:
     package = tmp_path / "third_party" / "jiuwenbox" / "src" / "jiuwenbox"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("", encoding="utf-8")
+    process = tmp_path / "packages" / "icode-sandbox" / "src" / "icode_sandbox"
+    process.mkdir(parents=True)
+    (process / "guard.py").write_text("", encoding="utf-8")
     return tmp_path, mo_path.read_bytes()
 
 
@@ -83,7 +86,9 @@ def test_editable_build_writes_the_copy_the_editable_install_reads(tmp_path: Pat
     assert (root / i18n_mo.SOURCE_MO_PATH).read_bytes() == compiled
     [(source, target)] = build_data["force_include"].items()
     assert target == hook_module._ENGINE_PATH_NAME
-    assert Path(source).read_text(encoding="utf-8") == f"{root / 'third_party' / 'jiuwenbox' / 'src'}\n"
+    assert Path(source).read_text(encoding="utf-8") == (
+        f"{root / 'third_party' / 'jiuwenbox' / 'src'}\n{root / 'packages' / 'icode-sandbox' / 'src'}\n"
+    )
     hook.finalize("editable", build_data, str(tmp_path / "artifact.whl"))
     assert not Path(source).parent.exists()
     assert app.warnings == []
@@ -125,6 +130,7 @@ def test_wheel_build_force_includes_a_scratch_copy_and_removes_it(tmp_path: Path
     assert not (root / i18n_mo.SOURCE_MO_PATH).exists()
     engine = [path for path, target in included.items() if target == hook_module._ENGINE_DISTRIBUTION_PATH]
     assert engine == [str(root / "third_party" / "jiuwenbox" / "src" / "jiuwenbox")]
+    assert included[str(root / "packages" / "icode-sandbox" / "src" / "icode_sandbox")] == "icode_sandbox"
     hook.finalize("standard", build_data, str(tmp_path / "artifact.whl"))
     assert not Path(source).parent.exists()
     assert (root / "third_party" / "jiuwenbox" / "src" / "jiuwenbox" / "__init__.py").is_file()
@@ -151,3 +157,16 @@ def test_wheel_build_fails_rather_than_ship_without_translations(
 
     assert build_data == {"force_include": {}}
     assert not scratch.exists()
+
+
+@pytest.mark.parametrize("version", ["standard", "editable"])
+def test_install_cannot_omit_the_process_backend(tmp_path: Path, hook_module: ModuleType, version: str) -> None:
+    root, _compiled = _project(tmp_path)
+    (root / "packages" / "icode-sandbox" / "src" / "icode_sandbox" / "guard.py").unlink()
+    hook = hook_module.CatalogBuildHook(root, _App())
+    build_data: dict[str, Any] = {"force_include": {}}
+    try:
+        with pytest.raises(RuntimeError, match="Bundled process sandbox is missing"):
+            hook.initialize(version, build_data)
+    finally:
+        hook.finalize(version, build_data, str(tmp_path / "artifact.whl"))

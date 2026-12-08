@@ -337,6 +337,16 @@ REGULAR_RULES = (
         "tests/foundation/test_guard.py",
         ("src/chrys/app/cli/**", "src/chrys/service/agent_middleware/control/**", "src/chrys/service/tools/**"),
     ),
+    TestRule(
+        "tests/foundation/sandbox/test_unified_entry.py",
+        (
+            "src/chrys/foundation/config/**",
+            "src/chrys/foundation/guard.py",
+            "src/chrys/foundation/sandbox/**",
+            "src/chrys/service/tools/builtins/shell.py",
+            "packages/icode-sandbox/src/**",
+        ),
+    ),
     # Real tools and sandbox approval run inside fresh confined subprocesses.
     TestRule(
         "tests/foundation/sandbox/test_tools_and_attacks.py",

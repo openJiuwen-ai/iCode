@@ -3,7 +3,7 @@
 """The one place iCode's core meets a process-level guard (the file-access sandbox).
 
 A guard confines what iCode and every program it starts can read and change.
-It is a separate distribution (``icode-sandbox``) that iCode loads only when
+It is bundled with iCode and loaded only when
 the person asked for it, at startup and before any thread exists; the rest of
 iCode talks to it only through this module. With no guard asked for, every
 function here does nothing, so iCode behaves as it does without one.
@@ -14,7 +14,7 @@ Rules this module enforces, not the guard:
   then ``CHRYS_FILE_SANDBOX``, then ``sandbox.files.enabled`` in the working directory's
   settings (only when the person enabled those, and they can only turn it on), then in the user's ``settings.yaml``.
 - **Where it comes from**: the ``chrys.runtime_guards`` entry point of the
-  ``icode-sandbox`` distribution only; another distribution offering the same
+  ``icode-tui`` distribution only; another distribution offering the same
   entry is ignored.
 - **Asked for but unavailable** (not installed, failing to load, failing its
   own check): iCode refuses to start, or with ``on_unavailable: warn`` starts
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.branding import APP_DISPLAY_NAME
+from chrys.foundation.sandbox.selection import SandboxBackend, SandboxSelection, select_backend
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.execution_validity import ExecutionValidity
 
 ENTRY_POINT_GROUP = "chrys.runtime_guards"
-DISTRIBUTION = "icode-sandbox"
+DISTRIBUTION = "icode-tui"
 ENV_ENABLED = "CHRYS_FILE_SANDBOX"
 ENV_ON_UNAVAILABLE = "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE"
 EXIT_UNAVAILABLE = 78
@@ -51,6 +52,9 @@ class Decision:
     """Whether a guard was asked for, and what to do when it can't be had."""
 
     enabled: bool = False
+    backend: str = "process"
+    selected_enabled: bool = False
+    """Common selection; ``enabled`` above refers only to the process guard."""
     source: str = "default"  # default | settings | workdir | env | cli
     on_unavailable: str = "refuse"  # refuse | warn
     workdir_off_ignored: bool = False
@@ -295,7 +299,7 @@ def as_bool(value: Any) -> bool | None:
 
 
 def settings_doc(path: Path, *, owned: bool = False, problems: list[str] | None = None) -> dict[str, Any]:
-    """``sandbox.files.*`` and ``workdir.config_enabled`` from a settings document (nested or dotted keys).
+    """``sandbox.*`` and ``workdir.config_enabled`` from a settings document (nested or dotted keys).
 
     *owned* is the user's own document: read by its real path, so a config
     folder or settings file kept elsewhere through a link (dotfiles) still counts.
@@ -316,17 +320,13 @@ def settings_doc(path: Path, *, owned: bool = False, problems: list[str] | None 
         if owned and problems is not None:
             problems.append(str(exc) or type(exc).__name__)
         return {}
-    flat: dict[str, Any] = {}
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.config.spec import specs_by_field
+    from chrys.foundation.config.user_settings import flatten_user_doc
 
-    def walk(prefix: str, node: Any) -> None:
-        if isinstance(node, dict):
-            for key, value in node.items():
-                walk(f"{prefix}.{key}" if prefix else str(key), value)
-        else:
-            flat[prefix] = node
-
-    walk("", doc)
-    return {k: v for k, v in flat.items() if k.startswith("sandbox.files.") or k == "workdir.config_enabled"}
+    known = frozenset(entry.key for entry in specs_by_field(Settings).values())
+    flat, _unknown = flatten_user_doc(doc, known)
+    return {k: v for k, v in flat.items() if k.startswith("sandbox.") or k == "workdir.config_enabled"}
 
 
 def launch_dirs(argv: list[str]) -> list[str]:
@@ -455,6 +455,31 @@ def decide(
         decision.on_unavailable = policy
     if flag is not None:
         decision.enabled, decision.source = flag, "cli"
+    backend_coercer = choice_coercer(choices=("", *SandboxBackend))
+    backend_value = backend_coercer(environ.get("CHRYS_SANDBOX_BACKEND"))
+    if backend_value.status is CoerceStatus.MISSING:
+        backend_value = backend_coercer(doc.get("sandbox.backend"))
+    if backend_value.status is CoerceStatus.INVALID:
+        raise ValueError("sandbox.backend must select a supported backend.")
+    backend = backend_value.value if backend_value.usable else ""
+    common_env = bool_coercer()(environ.get("CHRYS_SANDBOX_ENABLED"))
+    enabled_value = common_env
+    if enabled_value.status is CoerceStatus.MISSING:
+        enabled_value = bool_coercer()(doc.get("sandbox.enabled"))
+    if enabled_value.status is CoerceStatus.INVALID:
+        raise ValueError("sandbox.enabled is invalid; no sandbox selection can be made.")
+    enabled = enabled_value.value if enabled_value.usable else False
+    legacy_enabled = decision.enabled
+    if backend == "process" and (flag is not None or env_value.usable):
+        enabled, legacy_enabled = decision.enabled, False
+    selection = select_backend(backend=backend, enabled=enabled, files_enabled=legacy_enabled)
+    if selection.problem:
+        raise ValueError(selection.problem)
+    decision.backend = selection.backend
+    decision.selected_enabled = selection.enabled
+    decision.enabled = selection.enabled and selection.backend == "process"
+    if decision.enabled and enabled and decision.source not in {"env", "cli"}:
+        decision.source = "env" if common_env.usable else "settings"
     if decision.enabled:
         roots()
     return rest, decision
@@ -475,7 +500,7 @@ ENTRY_POINT_TARGET = "icode_sandbox.guard"
 
 
 def _load_plugin() -> _Plugin:
-    """The ``icode-sandbox`` distribution's entry point; raises ``LookupError`` when it isn't there.
+    """The ``icode-tui`` distribution's entry point; raises ``LookupError`` when it isn't there.
 
     A distribution names itself, so the name alone proves little: there must be
     exactly one, its entry must point where ours does, and the module that loads
@@ -485,7 +510,13 @@ def _load_plugin() -> _Plugin:
 
     offered = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
     ours = [ep for ep in offered if ep.dist is not None and ep.dist.name.lower() == DISTRIBUTION]
-    others = sorted({ep.dist.name if ep.dist is not None else "?" for ep in offered} - {DISTRIBUTION})
+    others = sorted(
+        {
+            ep.dist.name if ep.dist is not None else "?"
+            for ep in offered
+            if ep.dist is None or ep.dist.name.lower() != DISTRIBUTION
+        }
+    )
     if others:
         sys.stderr.write(f"{APP_DISPLAY_NAME}: ignoring guards offered by other packages: {', '.join(others)}\n")
     if not ours:
@@ -556,6 +587,39 @@ def confined() -> bool:
     return _process_confined or _current.active or os.environ.get(ENV_INHERITED) == "1"
 
 
+def runtime_selection(configured: SandboxSelection) -> SandboxSelection:
+    """Keep startup-only selection and explicit file-guard flags effective on reload."""
+    decision = _launch_decision
+    if configured.problem or decision is None:
+        return configured
+    if decision.backend == "process":
+        if configured.enabled and configured.backend == SandboxBackend.JIUWENBOX:
+            return SandboxSelection("process", decision.enabled, "Changing sandbox.backend requires restarting iCode.")
+        return SandboxSelection("process", decision.enabled)
+    if configured.backend == "process" and decision.source in {"env", "cli"} and not decision.enabled:
+        return SandboxSelection("process", False)
+    return configured
+
+
+def process_selection_problem() -> str:
+    """A settings reload cannot install process protection after startup.
+
+    An explicit legacy warn policy keeps its visibly degraded behavior; a
+    missing startup call or a newly enabled setting is not that permission.
+    """
+    if current().active:
+        return ""
+    decision = _launch_decision
+    if (
+        decision is not None
+        and decision.enabled
+        and status().requested
+        and (decision.on_unavailable == "warn" or decision.source == "workdir")
+    ):
+        return ""
+    return "The process sandbox is not active. Restart iCode to apply sandbox.backend/enabled."
+
+
 def installed() -> bool:
     """Whether a guard distribution is installed (its entry point is offered); nothing is loaded.
 
@@ -606,7 +670,11 @@ def install_at_startup(
         return rest, _current.status()
     if config_dir is None:
         config_dir = _config_dir()
-    rest, decision = decide(argv, config_dir, resolve_launch_roots=resolve_launch_roots)
+    try:
+        rest, decision = decide(argv, config_dir, resolve_launch_roots=resolve_launch_roots)
+    except ValueError as exc:
+        sys.stderr.write(f"{APP_DISPLAY_NAME}: {exc}\n")
+        raise SystemExit(EXIT_UNAVAILABLE) from None
     for warning in decision.configuration_warnings:
         sys.stderr.write(f"{APP_DISPLAY_NAME}: WARNING: {warning}\n")
     if decision.configuration_warnings:

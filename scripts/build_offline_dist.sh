@@ -263,10 +263,6 @@ CHRYS_SOURCE="${WHEEL:-$PROJECT_ROOT}"
 uv pip install --python "$(native_path "$PY")" --no-deps --compile-bytecode \
     "$(native_path "$CHRYS_SOURCE")" --quiet
 
-echo "==> Installing the file-access sandbox..."
-uv pip install --python "$(native_path "$PY")" --no-deps --compile-bytecode \
-    "$(native_path "$PROJECT_ROOT/packages/icode-sandbox")" --quiet
-
 # ── Prune ─────────────────────────────────────────────────────────────
 # Pruning runs before verification so the verify step vouches for exactly what
 # ships.  With PYAPP_SKIP_INSTALL nothing in the distribution ever installs

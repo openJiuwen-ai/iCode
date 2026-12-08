@@ -1,39 +1,58 @@
-# Configure the Shell sandbox
+# Configure a sandbox
 
-iCode can run an agent's Shell commands inside a sandbox. The sandbox limits what that command's process can do. This guide explains how to turn the sandbox on in your user settings, what you will see, and what stays the same.
-
-This setting applies to Shell commands. Other tools are unchanged.
-
-This switch controls Shell execution through jiuwenbox. The optional file-access guard uses separate `sandbox.files.*` settings and `CHRYS_FILE_SANDBOX`; enabling either switch does not enable the other. `sandbox.enabled` changes apply when the agent is rebuilt, while file-access guard changes require restarting iCode. The proposed versioned profiles are not yet wired into production backend selection.
-
-The two implementations are alternatives in this release. While the file-access guard is active (including in an inherited confined process), requesting jiuwenbox Shell execution fails before starting its bundled server or contacting a configured service. There is no host-shell fallback. To use jiuwenbox, restart iCode with `--no-sandbox`; to use the file-access guard, leave `sandbox.enabled: false` and enable `sandbox.files.enabled` or `--sandbox`. Changing a setting cannot remove confinement from a running process. A remote service is also outside the file-access guard’s local filesystem policy, so it is not treated as a way to combine the two protections.
-
-## Turn the sandbox on
-
-The sandbox is off until you turn it on in your user settings file, `~/.chrys/settings.yaml`. On Windows, that file is `%APPDATA%\chrys\settings.yaml`.
-
-Set `sandbox.enabled` to `true`:
+One user file, `~/.chrys/settings.yaml` (`%APPDATA%\chrys\settings.yaml` on Windows), selects one sandbox. Both implementations ship with iCode. They protect different operations; selecting one does not stack their protections.
 
 ```yaml
 sandbox:
   enabled: true
+  backend: process
+```
+
+| Backend | Protection | Platforms |
+|---|---|---|
+| `process` | File tools and child processes: reads, writes, protected paths and scoped grants | macOS Seatbelt; Linux Landlock |
+| `jiuwenbox` | Shell commands: the main branch's bundled engine or configured service, with its network and filesystem policy | Linux |
+
+`enabled: false` disables the selected backend on the next start. An unknown backend, invalid enable value or conflicting legacy switches is rejected; iCode does not silently select another implementation. An unavailable process backend refuses startup by default. jiuwenbox errors refuse the Shell command. Existing explicit process `warn` policy still permits visibly unprotected operation.
+
+Edit this file yourself or have an agent edit it with your authorization and normal filesystem access, then restart iCode. A confined agent cannot grant itself permission to overwrite protected user settings. The project file cannot choose `sandbox.backend` or change the common enable switch. No second configuration file, profile registry or adapter registration is required.
+
+## Process backend
+
+The example above enables the [file-access sandbox](./file-sandbox.md). Its existing `sandbox.files.main.*`, `sandbox.files.commands.*`, `sandbox.files.floor.*`, audit and failure-policy settings remain in this same file. It preserves streaming, background commands and the existing grant lifecycle. It does not implement `sandbox.network`; those options belong to jiuwenbox.
+
+## jiuwenbox backend
+
+```yaml
+sandbox:
+  enabled: true
+  backend: jiuwenbox
   url: ""
   token: ""
   network: guarded
 ```
 
-- `sandbox.enabled`: `true` turns the sandbox on. `false` leaves it off.
-- `sandbox.url`: Leave this empty to let iCode start its own sandbox on this computer. Set a URL only if you already have a sandbox service to connect to. When a URL is set, iCode connects to that service and does not start a sandbox itself.
-- `sandbox.token`: Optional. Leave it empty when `sandbox.url` is empty. iCode then starts its own sandbox and sends a token it creates for that sandbox. Set `sandbox.token` only when `sandbox.url` points at a sandbox service that requires a token. iCode sends that token to the service.
-- `sandbox.network`: `guarded`, `host`, or `offline`. `guarded` is the default. See [Network access](#network-access).
+- `sandbox.url`: empty starts the bundled engine; otherwise use the configured service.
+- `sandbox.token`: optional service token. With an empty URL, iCode creates its own token.
+- `sandbox.network`: `guarded` (default), `host` or `offline`; applies to the bundled engine. A remote service sets its own policy.
 
-Write these keys in the user settings file. A project's `.chrys/settings.yaml` cannot turn the sandbox on, or change the URL, token, or network.
+The rest of this guide describes jiuwenbox. Other tools retain their existing behavior in this mode.
+
+## Existing configuration and switching
+
+Without `sandbox.backend`, `sandbox.enabled: true` retains its jiuwenbox meaning, and `sandbox.files.enabled: true` selects process. Both legacy switches on together are rejected. When migrating to the common selector, remove the old `sandbox.files.enabled` key; a true legacy file switch conflicting with the common backend or `enabled: false` is rejected. The Settings panel's file-sandbox switch is a legacy process selector; use this file for common selection.
+
+`CHRYS_SANDBOX_BACKEND` and `CHRYS_SANDBOX_ENABLED` override the common file settings. `--sandbox`, `--no-sandbox` and `CHRYS_FILE_SANDBOX` retain their process-only meaning; they do not enable or disable jiuwenbox. Do not combine a process request with enabled jiuwenbox. Working-directory configuration may retain its legacy request for process protection but cannot weaken a user request.
+
+Changing backend always needs a restart. Process enable/disable also needs a restart: confinement cannot be removed from a live process. The same jiuwenbox backend keeps its existing agent-reload behavior. An inherited confined process cannot start jiuwenbox, including a remote service; start a fresh unconfined iCode process to switch.
+
+`icode sandbox status --json` reports the selected backend, its scope and the next-start enable state. For process it runs a throwaway confinement check; this does not mean the inspecting process or another session is protected. For jiuwenbox it reports `works: null`: no server is started or contacted by status, and readiness is established by the actual Shell command. `grants` and `probe` inspect the process backend only.
 
 ## While the sandbox is off
 
-The default is off. While it is off, Shell commands behave as they do today. iCode runs them on this computer, shows output as the command runs, and can move a command to the background. See [Commands that keep running in the background](./tools.md#commands-that-keep-running-in-the-background).
+Commands run normally, with streaming and background tasks. See [background commands](./tools.md#commands-that-keep-running-in-the-background).
 
-## Linux, and the sandbox iCode starts
+## jiuwenbox: Linux and the sandbox iCode starts
 
 The sandbox runs on Linux only. The computer must be Linux, and it must have bubblewrap and python3 installed. The kernel must provide Landlock. The sandbox runs python3. iCode does not install bubblewrap or python3 for you. If the kernel does not provide Landlock, the sandbox fails to start, and iCode does not run that command outside the sandbox.
 
@@ -110,7 +129,7 @@ Commands also cannot call system calls that only change the kernel, mount filesy
 
 ## When a change takes effect
 
-Changing these settings takes effect the next time the agent is reloaded, not in the middle of a turn.
+For the same jiuwenbox backend, changing enabled, URL, token or network takes effect the next time the agent is reloaded, not in the middle of a turn. Changing backend, or enabling/disabling process protection, requires restarting iCode.
 
 Save the user settings file, then quit iCode and start it again so the agent reloads. Shell commands after that reload use the new settings. A turn that is already running keeps the previous settings: iCode does not move a command into or out of the sandbox partway through that turn.
 
@@ -122,6 +141,8 @@ When iCode exits, it also deletes the sandboxes it created on each `sandbox.url`
 
 ## Windows and macOS
 
-On Windows and macOS, turning the sandbox on makes Shell commands fail. The tool returns an error that the sandbox is only supported on Linux, and iCode does not run the command.
+On Windows and macOS, selecting jiuwenbox and turning it on makes Shell commands fail. The process backend is available on macOS and Linux; neither backend provides protection on Windows. The tool returns an error that the sandbox is only supported on Linux, and iCode does not run the command.
 
 Leaving the sandbox off changes nothing. Shell commands behave as they do today.
+
+`status --session ID` continues to inspect saved process-backend grants and logs even when that backend is off. In this report, `backend` names the inspected backend; `selected_backend` and `selected_enabled` separately describe the configured next-start selection.

@@ -69,6 +69,9 @@ def main() -> None:
             link = root / "linked storage"
             link.symlink_to(store_root, target_is_directory=True)
             doc["storage.session_root_dir"] = str(link)
+        if case.startswith("common-"):
+            doc["workdir.config_enabled"] = False
+            doc["sandbox"] = {"backend": "process", "enabled": case == "common-enabled"}
         if case == "explicit-user":
             doc["sandbox.files.enabled"] = True
         plant_owner_only_bytes(config / "settings.yaml", json.dumps(doc).encode())

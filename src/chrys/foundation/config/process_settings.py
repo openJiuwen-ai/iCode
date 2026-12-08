@@ -209,14 +209,19 @@ def _hold(
     a value typed wrong is worth reporting whether or not this process was
     ever going to act on it.
     """
+    from chrys.foundation.config.settings import apply_sandbox_rejection_seals
+
+    effective_seals = (loaded.sealed_keys - keys) | sealed
+    effective_settings = replace(loaded.settings, **values)
+    apply_sandbox_rejection_seals(effective_settings, effective_seals)
     return replace(
         loaded,
-        settings=replace(loaded.settings, **values),
+        settings=effective_settings,
         provenance={
             **{key: origin for key, origin in loaded.provenance.items() if key not in keys},
             **provenance,
         },
-        sealed_keys=(loaded.sealed_keys - keys) | sealed,
+        sealed_keys=effective_seals,
     )
 
 
@@ -247,8 +252,18 @@ def route_restart_settings(
 
     specs = specs_by_field(Settings)
     snapshot_names = set(_snapshot_field_names())
+    # The process backend cannot be enabled/disabled after confinement. A
+    # deferred backend switch must also hold its enable bit, or it could
+    # accidentally enable the old backend. jiuwenbox-only changes still reload.
+    hold_sandbox_enable = (
+        in_force.settings.sandbox_selection().backend == "process"
+        or candidate.settings.sandbox_backend != in_force.settings.sandbox_backend
+    )
+    conditional_names = {"sandbox_enabled"} if hold_sandbox_enable else set()
     held_names = tuple(
-        name for name, entry in specs.items() if entry.apply is Apply.RESTART and name not in snapshot_names
+        name
+        for name, entry in specs.items()
+        if (entry.apply is Apply.RESTART or name in conditional_names) and name not in snapshot_names
     )
     held_keys = {specs[name].key for name in held_names}
     in_force_values = asdict(in_force.settings)
@@ -265,7 +280,7 @@ def route_restart_settings(
     deferred = tuple(
         entry.key
         for name, entry in specs.items()
-        if entry.apply is Apply.RESTART and routed_values[name] != candidate_values[name]
+        if (entry.apply is Apply.RESTART or name in conditional_names) and routed_values[name] != candidate_values[name]
     )
     return routed, deferred
 
