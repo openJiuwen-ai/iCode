@@ -17,7 +17,7 @@ from chrys.foundation.models.workspace import Workspace
 from chrys.kernel import FunctionTool
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
-from chrys.service.approval.policy import ApprovalPolicy
+from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.profiles.agents.schema import ApprovalConfig
 from chrys.service.tools.builtins import filesystem
@@ -315,6 +315,114 @@ async def test_unresolved_one_time_target_does_not_disable_worker_guard(setup, d
         await middleware.process(context, execute)
         assert (first / "result.txt").read_text(encoding="utf-8") == "original"
         assert str(context.result).startswith("Error:")
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, respond)
+
+
+@pytest.mark.parametrize("operation", ["write_file", "edit_file"])
+@pytest.mark.parametrize(
+    "mode, allow, edit_content",
+    [(ApprovalMode.AUTO, False, False), (ApprovalMode.AUTO, True, True), (ApprovalMode.BYPASS, True, False)],
+)
+async def test_external_write_gate_uses_the_frozen_physical_target(tmp_path, operation, mode, allow, edit_content):
+    workspace = tmp_path / "workspace"
+    external = tmp_path / "external"
+    workspace.mkdir()
+    external.mkdir()
+    destination = external / "result.txt"
+    destination.write_text("original", encoding="utf-8")
+    symlink_or_skip(workspace / "output", external, target_is_directory=True)
+
+    runtime = SessionEnvironment.capture("session-a", Workspace.from_cwd(str(workspace)))
+    runtime = replace(runtime, platform=replace(runtime.platform, config_dir=tmp_path / "config"))
+    tools = FilesystemTools(runtime).tools()
+    context = file_context(tools, operation)
+    binding = ApprovalReuseBinding(runtime, tools)
+    existing_grant = reuse_candidate(binding, context)
+    assert existing_grant is not None
+    assert await asyncio.to_thread(binding.service.remember, existing_grant, "EXACT_SESSION")
+    judge = AsyncMock()
+    requests = []
+    bus = EventBus()
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="auto")),
+        bus,
+        approval_mode=mode,
+        approval_judge=judge,
+        workspace_cwd=str(workspace),
+        reuse=binding,
+    )
+
+    async def respond(event):
+        requests.append(event)
+        await bus.publish(
+            ApprovalResponse(
+                request_id=event.request_id,
+                approved=allow,
+                modified_args={("content" if operation == "write_file" else "new_string"): "edited"}
+                if edit_content
+                else None,
+            )
+        )
+
+    async def execute():
+        assert requests or mode is ApprovalMode.BYPASS
+        context.result = await context.function.invoke(context=context, skip_parsing=True)
+
+    await bus.subscribe(ApprovalRequest, respond)
+    try:
+        await middleware.process(context, execute)
+        if mode is ApprovalMode.AUTO:
+            (request,) = requests
+            assert request.args["path"] == str(destination.resolve())
+            assert request.judging is False
+            assert request.reuse_offer is None
+            assert request.may_fail_unasked is False
+        else:
+            assert not requests
+        judge.evaluate.assert_not_awaited()
+        assert destination.read_text(encoding="utf-8") == (
+            "edited" if edit_content else "changed" if allow else "original"
+        )
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, respond)
+
+
+async def test_external_symlink_request_shows_entry_and_referent(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    referent = tmp_path / "source.txt"
+    referent.write_text("original", encoding="utf-8")
+    entry = workspace / "output"
+    symlink_or_skip(entry, referent)
+    runtime = SessionEnvironment.capture("session-a", Workspace.from_cwd(str(workspace)))
+    tool = FilesystemTools(runtime).write_file
+    context = FunctionInvocationContext(tool, {"path": "output", "content": "edited", "overwrite": True})
+    bus = EventBus()
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="auto")), bus, workspace_roots=[str(workspace)]
+    )
+    requests = []
+
+    async def respond(event):
+        requests.append(event)
+        await bus.publish(
+            ApprovalResponse(request_id=event.request_id, approved=True, modified_args={"path": str(referent)})
+        )
+
+    execute = AsyncMock()
+    await bus.subscribe(ApprovalRequest, respond)
+    try:
+        await middleware.process(context, execute)
+        (request,) = requests
+        assert request.args["path"] == str(workspace.resolve() / entry.name)
+        assert request.file_referent == str(referent.resolve())
+        execute.assert_not_awaited()
+        assert "request approval again" in str(context.result)
+        assert entry.is_symlink()
+        assert referent.read_text(encoding="utf-8") == "original"
     finally:
         await middleware.close()
         await bus.unsubscribe(ApprovalRequest, respond)

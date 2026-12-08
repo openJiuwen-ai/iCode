@@ -27,7 +27,7 @@ from chrys.foundation.platform.files import replace_with_retry, surrogate_safe_t
 from chrys.foundation.platform.paths import resolve_existing_path, resolve_workspace_path
 from chrys.foundation.text.images import MAX_IMAGE_BYTES, ImageProcessingError, load_image_file
 from chrys.foundation.text.lines import normalize_line_endings, split_lines
-from chrys.kernel import Content
+from chrys.kernel import Content, FunctionTool
 from chrys.service.tools.approval_targets import ApprovedTargets, approved_write_path, file_write_target
 from chrys.service.tools.kinds import KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE, tool
 from chrys.service.tools.result_metadata import tool_error
@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.models.session_env import SessionEnvironment
-    from chrys.kernel import FunctionTool
 
 _DEFAULT_MAX_TOKENS = 10000
 _DEFAULT_READ_OFFSET = 1
@@ -190,7 +189,7 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
                     raise RuntimeError("A POSIX atomic write requires a target file mode.")
                 os.fchmod(f.fileno(), target_mode)
             os.fsync(f.fileno())
-        replace_with_retry(tmp_path, path)
+        replace_with_retry(tmp_path, approved_write_path(path))
     except BaseException:
         # Clean up the temp file on any failure
         if fd is not None:
@@ -656,20 +655,21 @@ def _write_file_impl(
     if missing_base is not None:
         return missing_base
     try:
-        path = approved_write_path(path, base_cwd=base_cwd)
         with contextlib.nullcontext() if dry_run else _fs_write_lock(path, base_cwd):
-            plan = plan_write_file(path, content, overwrite=overwrite, base_cwd=base_cwd)
+            checked_path = approved_write_path(path, base_cwd=base_cwd)
+            plan = plan_write_file(checked_path, content, overwrite=overwrite, base_cwd=base_cwd)
             if isinstance(plan, FileToolPreviewError):
                 return plan.message
             if dry_run:
                 return ""
 
             # Ensure parent directory exists
-            parent = os.path.dirname(plan.resolved_path)
+            destination = approved_write_path(plan.resolved_path)
+            parent = os.path.dirname(destination)
             if parent:
                 os.makedirs(parent, exist_ok=True)
 
-            _atomic_write(plan.resolved_path, plan.write_content)
+            _atomic_write(destination, plan.write_content)
         line_count = len(split_lines(normalize_line_endings(content)))
         return f"Written {len(content)} chars ({line_count} lines) to {surrogate_safe_text(plan.resolved_path)}."
     except Exception as e:
@@ -911,9 +911,9 @@ def _edit_file_impl(
     if missing_base is not None:
         return missing_base
     try:
-        path = approved_write_path(path, base_cwd=base_cwd)
         with contextlib.nullcontext() if dry_run else _fs_write_lock(path, base_cwd):
-            plan = plan_edit_file(path, old_string, new_string, replace_all=replace_all, base_cwd=base_cwd)
+            checked_path = approved_write_path(path, base_cwd=base_cwd)
+            plan = plan_edit_file(checked_path, old_string, new_string, replace_all=replace_all, base_cwd=base_cwd)
             if isinstance(plan, FileToolPreviewError):
                 return plan.message
             if dry_run:
@@ -986,8 +986,10 @@ class FilesystemTools:
         return [self.read_file, self.view_image, self.write_file, self.edit_file]
 
     @classmethod
-    def writer_of(cls, function: FunctionTool) -> FilesystemTools | None:
+    def writer_of(cls, function: object) -> FilesystemTools | None:
         """The instance *function* writes with, when it is a built-in write or edit tool."""
+        if not isinstance(function, FunctionTool):
+            return None
         owner = function.bound_instance
         own = isinstance(owner, cls) and function.func in (cls.write_file.func, cls.edit_file.func)
         return owner if own else None
@@ -999,6 +1001,10 @@ class FilesystemTools:
         """
         impl = _edit_file_impl if function.func is FilesystemTools.edit_file.func else _write_file_impl
         return impl(**arguments, base_cwd=self._runtime.cwd, dry_run=True)
+
+    @property
+    def working_directory(self) -> str:
+        return self._runtime.cwd
 
     def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
         """The entries a write/edit replaces; an unresolved path authorizes no write."""

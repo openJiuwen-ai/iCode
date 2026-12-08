@@ -10,6 +10,8 @@ import re
 import shlex
 from typing import Any
 
+from chrys.service.tools.builtins.shell_filter import approval_shell_words
+
 _SENSITIVE_TARGET_RE = re.compile(
     r"""(?ix)
     (^|[\s'"`=:/\\])
@@ -483,6 +485,20 @@ def _posix_command_indirection_may_access_sensitive_data(command: str, *, shell_
     return False
 
 
+_SIMPLE_ECHO_ENV = re.compile(r"echo[ \t]+(?:\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)[ \t]*")
+
+
+def _shell_words_need_review(command: str, shell_name: str) -> bool:
+    words = approval_shell_words(command, shell_name=shell_name)
+    if words is None:
+        return True
+    if any(target_may_access_sensitive_data(word) for word, _ in words):
+        return True
+    # A plain echo of an environment variable does not use its value as
+    # a filename or option. The environment-name check still applies.
+    return any(dynamic for _, dynamic in words) and _SIMPLE_ECHO_ENV.fullmatch(command) is None
+
+
 def _shell_command_may_access_sensitive_data(command: str, *, shell_name: str, depth: int) -> bool:
     """Recursive implementation for shell sensitive-data classification."""
     powershell_env_access = shell_name in ("pwsh", "powershell") and _POWERSHELL_ENV_ACCESS_RE.search(command)
@@ -498,6 +514,7 @@ def _shell_command_may_access_sensitive_data(command: str, *, shell_name: str, d
         )
         or (windows_env_access and _windows_command_references_sensitive_env(command))
         or target_may_access_sensitive_data(command)
+        or _shell_words_need_review(command, shell_name)
     )
 
 

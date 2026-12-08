@@ -1378,11 +1378,14 @@ class MainScreenViewAdapter:
         from chrys.app.tui.screens.dialogs.approval import ApprovalBody, ApprovalDialog
 
         body = approval_body if isinstance(approval_body, ApprovalBody) else None
+        args = event.args
+        if event.file_referent is not None:
+            args = {**args, "symlink_referent": event.file_referent}
         dialog = ApprovalDialog(
             caller_name=event.caller_name,
             tool_name=event.tool_name,
             tool_kind=event.tool_kind,
-            args=event.args,
+            args=args,
             judging=event.judging,
             approval_body=body,
             presentation_kind=event.presentation_kind,

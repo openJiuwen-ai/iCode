@@ -12,6 +12,7 @@ from chrys.service.approval.safety_classifier import (
     shell_command_may_access_sensitive_data,
     target_may_access_sensitive_data,
 )
+from chrys.service.tools.builtins.shell_filter import approval_shell_words
 
 
 def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> None:
@@ -75,3 +76,16 @@ def test_env_template_exclusions_are_not_sensitive_but_env_is(path: str) -> None
 def test_shell_args_json_payload_classifies_and_malformed_json_fails_open() -> None:
     assert shell_arg_may_access_sensitive_data('{"command": "echo $API_KEY"}') is True
     assert shell_arg_may_access_sensitive_data('{"command":') is False
+
+
+def test_shell_classification_uses_decoded_words_and_preserves_templates() -> None:
+    assert shell_command_may_access_sensitive_data('cat ".env"', shell_name="bash")
+    assert not shell_command_may_access_sensitive_data('cat "$HOME/.env.example"', shell_name="bash")
+    assert shell_command_may_access_sensitive_data('cat "$path"', shell_name="bash")
+
+
+def test_approval_shell_words_join_literal_fragments() -> None:
+    assert approval_shell_words("""cat 'Release 'Notes.txt""", shell_name="bash") == (
+        ("cat", False),
+        ("Release Notes.txt", False),
+    )

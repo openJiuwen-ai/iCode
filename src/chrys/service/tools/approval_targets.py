@@ -29,6 +29,19 @@ class FileWriteTarget:
     link_target: str | None = None
     referent: str | None = None
 
+    def is_within(self, roots: list[str]) -> bool:
+        """Check both the entry being replaced and any referent read for that write."""
+
+        def under_root(path: str, root: str) -> bool:
+            try:
+                return os.path.commonpath((path, root)) == root
+            except ValueError:
+                return False  # Different drives, or an unresolved path.
+
+        return all(
+            any(under_root(path, root) for root in roots) for path in (self.path, self.referent) if path is not None
+        )
+
 
 @dataclass(frozen=True)
 class ApprovedTargets:

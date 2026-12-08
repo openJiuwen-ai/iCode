@@ -1013,6 +1013,9 @@ class ApprovalRequest(Event):
     Only where the agent may read that file without asking: the call's error tells what is in it.
     """
 
+    file_referent: str | None = None
+    """Resolved target read through a file symlink during an external write."""
+
 
 @dataclass
 class ApprovalReviewed(Event):

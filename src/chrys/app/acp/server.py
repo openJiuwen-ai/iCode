@@ -2168,6 +2168,9 @@ class ChrysAcpServer:
     async def _request_permission(self, session_id: str, event: ApprovalRequest, *, reason: str = "") -> None:
         client = self._client_or_error()
         event_bus = self._manager.get(session_id).host.event_bus
+        display_args = event.args
+        if event.file_referent is not None:
+            display_args = {**display_args, "symlink_referent": event.file_referent}
         tool_call = acp_schema.ToolCallUpdate(
             # Approval responses correlate by request_id; the permission card
             # identifies the invocation call that owns its progress updates.
@@ -2175,7 +2178,7 @@ class ChrysAcpServer:
             title=tool_call_title(event.tool_name, event.tool_kind, event.args, intent_summary=event.intent_summary),
             kind=acp_tool_kind(event.tool_kind),
             status="pending",
-            rawInput=to_json_object(event.args),
+            rawInput=to_json_object(display_args),
             rawOutput=reason or None,
             field_meta=with_chrys_metadata(
                 None,
