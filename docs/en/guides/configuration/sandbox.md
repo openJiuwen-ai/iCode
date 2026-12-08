@@ -98,6 +98,8 @@ With `host`, this is not a read-isolated sandbox. The sandbox does not mount the
 
 `sandbox.network` applies only to the sandbox iCode starts itself. When `sandbox.url` is set, the service at that URL decides what network the command has.
 
+A host service that replaces its listening socket at the same path is treated as a new listener, even when the filesystem reuses the old socket file’s attributes. A sandbox that can reach the replacement is stopped and replaced before the next command.
+
 ## Memory and processes
 
 When this computer lets the sandbox create a cgroup, that sandbox is limited to 4 GiB of memory and 1024 processes. Every command in the sandbox shares those limits. Reaching either limit stops work in that sandbox. If the computer cannot create that cgroup, commands still run, and those limits are not applied.

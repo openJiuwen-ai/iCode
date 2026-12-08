@@ -194,7 +194,9 @@ def test_the_socket_table_lists_bound_pathnames_only(tmp_path: Path, monkeypatch
     assert process_module._host_unix_sockets() == []
 
 
-def test_the_guard_reports_a_socket_bound_later_or_replaced_where_the_sandbox_reaches_it(short_dir: Path) -> None:
+def test_the_guard_reports_a_socket_bound_later_or_replaced_where_the_sandbox_reaches_it(
+    short_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from jiuwenbox.server.runtime.process import _SocketGuard
     from jiuwenbox.supervisor.bwrap import BwrapConfig
 
@@ -209,8 +211,9 @@ def test_the_guard_reports_a_socket_bound_later_or_replaced_where_the_sandbox_re
             rw_binds=[(workspace, workspace)],
             host_sockets=[covered_path, outside_path],
         ).to_args_with_view()
-        guard = _SocketGuard.covering(view)
         table = [("1", covered_path), ("2", outside_path)]
+        monkeypatch.setattr("jiuwenbox.server.runtime.process._host_unix_sockets", lambda: list(table))
+        guard = _SocketGuard.covering(view)
         assert guard.exposed(table) is None
         assert ("2", outside_path) in guard.unreachable
         later = _listen(Path(later_path))
@@ -488,3 +491,34 @@ def test_under_real_bubblewrap_an_unlinked_socket_still_listening_does_not_stop_
     assert "Read-only file system" in runs["unfiltered"].stderr
     assert runs["present"].returncode == 0, runs["present"].stderr
     assert not os.path.lexists(gone)
+
+
+@pytest.mark.parametrize("observed_unlink", [False, True])
+def test_socket_replacement_does_not_reuse_a_cover_when_file_identity_repeats(
+    short_dir: Path, monkeypatch: pytest.MonkeyPatch, observed_unlink: bool
+) -> None:
+    from jiuwenbox.server.runtime import process as process_module
+    from jiuwenbox.supervisor.bwrap import BwrapConfig
+
+    workspace, path = _workspace(short_dir)
+    server = _listen(Path(path))
+    table = [("old-listener", path)]
+    monkeypatch.setattr(process_module, "_host_unix_sockets", lambda: list(table))
+    try:
+        _argv, view = BwrapConfig(
+            command=["true"], rw_binds=[(workspace, workspace)], host_sockets=[path]
+        ).to_args_with_view()
+        identity = process_module._socket_identity(path)
+        assert identity is not None
+        guard = process_module._SocketGuard.covering(view)
+        assert guard.exposed(table) is None
+        if observed_unlink:
+            monkeypatch.setattr(process_module, "_socket_identity", lambda _path: None)
+            assert guard.exposed(table) is None
+        # Inode recycling within the filesystem clock tick can repeat all
+        # three stat fields; the listening socket is nevertheless a new one.
+        monkeypatch.setattr(process_module, "_socket_identity", lambda _path: identity)
+        table[:] = [("new-listener", path)]
+        assert guard.exposed(table) == path
+    finally:
+        server.close()
