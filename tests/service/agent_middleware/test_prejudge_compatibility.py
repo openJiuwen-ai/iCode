@@ -110,8 +110,10 @@ async def test_defer_keeps_legacy_readonly_approval(
 
     try:
         await middleware.process(context, execute)
-        assert executed is readonly
-        assert len(requests) == (0 if readonly else 1)
+        # Ordinary syntax review takes precedence even when the readonly filter accepts a glob.
+        auto_approved = readonly and command != "ls *.py"
+        assert executed is auto_approved
+        assert len(requests) == (0 if auto_approved else 1)
     finally:
         await middleware.close()
         await bus.unsubscribe(ApprovalRequest, reject)

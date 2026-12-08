@@ -15,6 +15,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 
 from chrys.foundation.platform.paths import resolve_workspace_path
 
@@ -28,6 +29,29 @@ class FileWriteTarget:
     path: str
     link_target: str | None = None
     referent: str | None = None
+
+    def is_within(self, roots: list[str]) -> bool:
+        """Check both the entry being replaced and any referent read for that write."""
+
+        def under_root(path: str, root: str) -> bool:
+            try:
+                if os.path.commonpath((path, root)) == root:
+                    return True
+                # realpath can preserve the caller's casing, including before
+                # a parent that doesn't exist yet. Compare the candidate's
+                # existing workspace prefix by identity on this slow path:
+                # folding alone could accept a sibling on a case-sensitive volume.
+                root_depth = len(Path(root).parts)
+                prefix = os.fspath(Path(*Path(path).parts[:root_depth]))
+                return os.path.normcase(prefix).casefold() == os.path.normcase(root).casefold() and os.path.samefile(
+                    prefix, root
+                )
+            except OSError, ValueError:
+                return False  # Different drives, or an unresolved path.
+
+        return all(
+            any(under_root(path, root) for root in roots) for path in (self.path, self.referent) if path is not None
+        )
 
 
 @dataclass(frozen=True)

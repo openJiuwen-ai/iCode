@@ -7,13 +7,16 @@ from __future__ import annotations
 import pytest
 
 from chrys.service.approval.safety_classifier import (
+    ShellReviewReason,
     path_arg_may_access_sensitive_data,
     prejudge_source_may_access_sensitive_data,
     shell_arg_may_access_sensitive_data,
     shell_argv_may_access_sensitive_data,
     shell_command_may_access_sensitive_data,
+    shell_command_review_reason,
     target_may_access_sensitive_data,
 )
+from chrys.service.tools.builtins.shell_filter import approval_shell_words
 from tests.support.prejudge import require_grammars
 
 
@@ -209,7 +212,9 @@ def test_child_source_input_preserves_legacy_shell_names(shell):
 def test_child_source_input_from_source(command, sensitive, dialect):
     require_grammars("tree_sitter", "tree_sitter_bash")
     assert prejudge_source_may_access_sensitive_data(command, shell_name=dialect) is sensitive
-    assert shell_command_may_access_sensitive_data(command, shell_name=dialect) is (sensitive is True)
+    assert (shell_command_review_reason(command, shell_name=dialect) is ShellReviewReason.SENSITIVE_TARGET) is (
+        sensitive is True
+    )
 
 
 @pytest.mark.parametrize(
@@ -328,21 +333,21 @@ def test_stream_source_carrier_incomplete_argv(argv, expected):
 def test_stream_source_carrier_source(command, expected, dialect):
     require_grammars("tree_sitter", "tree_sitter_bash")
     assert prejudge_source_may_access_sensitive_data(command, shell_name=dialect) is expected
-    assert shell_command_may_access_sensitive_data(command, shell_name=dialect) is command.startswith(
-        "source /dev/stdin;"
+    assert (shell_command_review_reason(command, shell_name=dialect) is ShellReviewReason.SENSITIVE_TARGET) is (
+        command.startswith("source /dev/stdin;")
     )
 
 
 def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> None:
     """Large malformed substitution input is conservatively judged instead of rescanned quadratically."""
     command = "$(" * 5000
-    assert shell_command_may_access_sensitive_data(command, shell_name="zsh") is True
+    assert shell_command_review_reason(command, shell_name="zsh") is ShellReviewReason.UNRESOLVED_SYNTAX
     assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is True
 
 
 @pytest.mark.parametrize("shell_name", ["bash", "git_bash"])
 @pytest.mark.parametrize(
-    ("command", "enhanced", "legacy"),
+    ("command", "enhanced", "ordinary_sensitive"),
     [
         ('echo "$(bash -c printenv)"', True, True),
         ('echo "$(BaSh -c printenv)"', True, False),
@@ -370,7 +375,7 @@ def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> 
         ('echo "$(time printenv)"', True, False),
         ('echo "$(time -p x=1 printenv)"', True, False),
         ('echo "$(x=1 printenv)"', True, False),
-        ('echo "$( (cat .env) )"', None, False),
+        ('echo "$( (cat .env) )"', None, True),
         ('echo "$(x=1 env)"', True, False),
         ('echo "$(coproc fixture { printf fixture; })"', None, False),
         ('echo "$(f () { printf fixture; }; f)"', None, False),
@@ -412,7 +417,7 @@ def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> 
         ('echo "`\\"xargs\\" -0 bash -c printenv`"', True, False),
         ('echo "$(xargs -n 1 bash -c printenv)"', True, False),
         ("echo \"$(xargs -n $(printf '%s' 1) bash -c printenv)\"", None, False),
-        ("echo \"$(cat .e'n'v)\"", True, False),
+        ("echo \"$(cat .e'n'v)\"", True, True),
         ('echo "$((1 + 2))"', False, False),
         ('echo "$((1 + $(xargs -n 1 bash -c printenv)))"', True, False),
         ("echo '$((1 + 2))'", False, False),
@@ -420,10 +425,12 @@ def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> 
         ('echo "$(\u00a0)"', None, False),
     ],
 )
-def test_carrier_aware_prejudge_source_analysis(command, enhanced, legacy, shell_name):
+def test_carrier_aware_prejudge_source_analysis(command, enhanced, ordinary_sensitive, shell_name):
     require_grammars("tree_sitter", "tree_sitter_bash")
     assert prejudge_source_may_access_sensitive_data(command, shell_name=shell_name) is enhanced
-    assert shell_command_may_access_sensitive_data(command, shell_name=shell_name) is legacy
+    assert (shell_command_review_reason(command, shell_name=shell_name) is ShellReviewReason.SENSITIVE_TARGET) is (
+        ordinary_sensitive
+    )
 
 
 @pytest.mark.parametrize(
@@ -476,7 +483,7 @@ def test_uncertified_child_source_preserves_approval_on_parser_failure(monkeypat
     monkeypatch.setattr(prejudge_v2, "analyze", failed_analysis)
     command = 'echo "$(printf fixture)"'
     assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is None
-    assert shell_command_may_access_sensitive_data(command, shell_name="bash") is False
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
 
 
 @pytest.mark.parametrize(
@@ -583,7 +590,7 @@ def test_review_p2_bash_command_argv(arguments, sensitive, dialect):
 )
 def test_review_p2_bash_command_source(command, sensitive):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    assert not shell_command_may_access_sensitive_data(command, shell_name="bash")
+    assert shell_command_review_reason(command, shell_name="bash") is not ShellReviewReason.SENSITIVE_TARGET
     assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is sensitive
 
 
@@ -620,5 +627,52 @@ def test_review_p2_busybox_environment_argv(argv, complete, dialect):
 )
 def test_review_p2_busybox_environment_source(command, sensitive):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    assert not shell_command_may_access_sensitive_data(command, shell_name="bash")
+    assert shell_command_review_reason(command, shell_name="bash") is not ShellReviewReason.SENSITIVE_TARGET
     assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is sensitive
+
+
+def test_shell_classification_uses_decoded_words_and_preserves_templates() -> None:
+    assert shell_command_may_access_sensitive_data('cat ".env"', shell_name="bash")
+    assert not shell_command_may_access_sensitive_data('cat "$HOME/.env.example"', shell_name="bash")
+    assert shell_command_review_reason('cat "$path"', shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
+    assert shell_command_review_reason('cat ".env" "$path"', shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
+
+
+def test_approval_shell_words_join_literal_fragments() -> None:
+    assert approval_shell_words("""cat 'Release 'Notes.txt""", shell_name="bash") == (
+        ("cat", False),
+        ("Release Notes.txt", False),
+    )
+
+
+@pytest.mark.parametrize(
+    ("shell", "command"),
+    [
+        ("cmd", "echo Done!"),
+        ("cmd", "echo 100%"),
+        ("pwsh", "Compare-Object $a $b"),
+        ("bash", 'echo "$PATH"'),
+        ("bash", 'cat "${HOME}/.env.example"'),
+    ],
+)
+def test_literal_punctuation_and_simple_data_words_do_not_require_sensitive_review(shell, command):
+    assert not shell_command_may_access_sensitive_data(command, shell_name=shell)
+
+
+def test_cmd_environment_expansion_still_requires_review():
+    assert shell_command_may_access_sensitive_data("echo %PATH%", shell_name="cmd")
+
+
+@pytest.mark.parametrize(
+    ("shell", "command", "reason"),
+    [
+        ("pwsh", "Get-Content 'report-?.txt'", ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("powershell", 'Get-Content "report-[0-9].txt"', ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("cmd", "dir report-*.txt", ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("pwsh", "Get-Content report.txt", None),
+        ("cmd", "dir report.txt", None),
+        ("bash", "grep 'a*b' report.txt", None),
+    ],
+)
+def test_wildcards_in_windows_path_arguments_require_review(shell, command, reason):
+    assert shell_command_review_reason(command, shell_name=shell) is reason

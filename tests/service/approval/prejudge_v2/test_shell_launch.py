@@ -144,7 +144,7 @@ def _stdout(result: str) -> str:
     [
         ("echo hello", [["echo", "hello"]], "hello\n"),
         ("printf 'hello\\n' | head -n 1", [["printf", "hello\\n"], ["head", "-n", "1"]], "hello\n"),
-        ("{ echo left; echo right; }", [["echo", "left"], ["echo", "right"]], "left\nright\n"),
+        ("{ echo left; echo right; }", [["echo", "left"], ["echo", "right"]], None),
     ],
     ids=["builtin", "pipeline", "compound"],
 )
@@ -162,6 +162,14 @@ async def test_certified_bash_source_uses_the_configured_shell(bash_tool, source
     monkeypatch.setattr(shell_module, "_shell_launch", capture)
     async with _approval(tool) as (middleware, requests):
         result = await _invoke(middleware, tool, source)
+        if expected is None:
+            policy = load_policy(get_platform().config_dir / "prejudge.yaml")
+            assert route(source, bash_tool.shell.name, policy).route is Route.ALLOW
+            assert len(requests) == 1
+            assert [entry["status"] for entry in middleware.drain_decisions()] == ["user_rejected"]
+            assert not seen
+            assert isolated_shell_call.get() is None
+            return
         assert _stdout(result.result) == expected.rstrip("\n")
         assert not requests
         assert [entry["status"] for entry in middleware.drain_decisions()] == ["prejudge_approved"]

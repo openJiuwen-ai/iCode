@@ -36,6 +36,7 @@ from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.prejudge_v2 import Matcher, Policy, PreJudgeResult, Route, Rule, load_policy, route
 from chrys.service.approval.prejudge_v2.execution import isolated_shell_call
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
+from chrys.service.approval.safety_classifier import ShellReviewReason, shell_command_review_reason
 from chrys.service.profiles.agents.schema import ApprovalConfig
 from chrys.service.tools.builtins.shell import ShellTools
 from tests.support.event_capture import capture_events
@@ -370,7 +371,7 @@ async def test_enforce_without_command_text_logs_defer_and_asks(monkeypatch, cap
     [
         ("git status", 1, 0),
         ("git 'status'", 1, 0),  # Valid quoted literal still ALLOWs
-        ("ls *.py", 1, 0),  # DEFER retains the existing readonly shortcut
+        ("ls *.py", 0, 1),  # Ordinary syntax review takes precedence over readonly.
         ("rm x", 0, 1),  # Unmatched commands enter ordinary approval
         ("$'rm' x", 0, 1),
         ("$'\\x72m' x", 0, 1),
@@ -427,7 +428,7 @@ async def test_real_parser_yaml_policy_and_approval_integration(
         await middleware.process(context, execute)
         assert executions == expected_executions
         assert len(requests) == expected_requests
-        if command in ("ls *.py", "echo ~"):
+        if command == "echo ~":
             assert middleware._decisions[-1]["status"] == "auto_approved"
         if expected_requests:
             assert context.metadata[approval_module._REJECTION_SOURCE_KEY] == "user"
@@ -439,10 +440,11 @@ async def test_real_parser_yaml_policy_and_approval_integration(
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
 @pytest.mark.parametrize("path", ["policy-auto", "legacy-readonly", "daa", "auto-judge"])
-async def test_decoded_target_changes_only_enforce_approval(tmp_path, monkeypatch, caplog, mode, matches, path):
+async def test_decoded_target_requires_approval_in_all_modes(tmp_path, monkeypatch, caplog, mode, matches, path):
     require_grammars("tree_sitter", "tree_sitter_bash")
     executable = "cat" if path == "legacy-readonly" else "review_fixture_tool"
     command = f"{executable} .e'n'v"
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
     policy_file = tmp_path / "prejudge.yaml"
     rules = (
         "rules:\n  - id: fixture\n    effect: allow\n    target: command\n"
@@ -506,25 +508,16 @@ async def test_decoded_target_changes_only_enforce_approval(tmp_path, monkeypatc
             assert f"policy_candidate={'allow' if matches else 'defer'} decoded_sensitive_target=true" in prediction
             assert command not in prediction
             assert ".env" not in prediction
-        if mode == "enforce":
-            execute.assert_not_awaited()
-            (request,) = requests
-            assert request.reuse_offer is None
-            assert request.judging is (judge is not None)
-            if judge is not None:
-                judge.evaluate_request.assert_awaited_once()
-                (review,) = judge.evaluate_request.await_args.args
-                assert review.request_id == request.request_id
-                assert review.judge_input.args == context.arguments
-                assert review.evidence.inherited_context is inherited_context
-        else:
-            execute.assert_awaited_once()
-            assert not requests
-            if path in {"legacy-readonly", "daa"}:
-                (decision,) = middleware.drain_decisions()
-                assert decision["status"] == ("reuse_approved" if path == "daa" else "auto_approved")
-            if judge is not None:
-                judge.evaluate_request.assert_not_awaited()
+        execute.assert_not_awaited()
+        (request,) = requests
+        assert request.reuse_offer is None
+        assert request.judging is (judge is not None)
+        if judge is not None:
+            judge.evaluate_request.assert_awaited_once()
+            (review,) = judge.evaluate_request.await_args.args
+            assert review.request_id == request.request_id
+            assert review.judge_input.args == context.arguments
+            assert review.evidence.inherited_context is inherited_context
         assert current_approval_evidence.get() is None
     finally:
         await middleware.close()
@@ -540,7 +533,7 @@ async def test_decoded_target_changes_only_enforce_approval(tmp_path, monkeypatc
         "sort f",
     ],
 )
-async def test_real_parser_empty_policy_keeps_readonly_approval(tmp_path, monkeypatch, command):
+async def test_real_parser_empty_policy_preserves_ordinary_review(tmp_path, monkeypatch, command):
     require_grammars("tree_sitter", "tree_sitter_bash")
     from chrys.service.approval.prejudge_v2 import load_policy
 
@@ -555,6 +548,13 @@ async def test_real_parser_empty_policy_keeps_readonly_approval(tmp_path, monkey
     tool = FunctionTool(name="bash")
     set_tool_kind(tool, KIND_SHELL)
     bus = EventBus()
+    requests = []
+
+    async def reject(request: ApprovalRequest) -> None:
+        requests.append(request)
+        await bus.publish(ApprovalResponse(request_id=request.request_id, approved=False))
+
+    await bus.subscribe(ApprovalRequest, reject)
     middleware = ApprovalMiddleware(
         ApprovalPolicy(ApprovalConfig(default="require"), tools=[tool]),
         bus,
@@ -569,8 +569,10 @@ async def test_real_parser_empty_policy_keeps_readonly_approval(tmp_path, monkey
 
     try:
         await middleware.process(context, execute)
-        assert executed
-        assert middleware._decisions[-1]["status"] == "auto_approved"
+        reviewed = command == "ls *.py"
+        assert len(requests) == int(reviewed)
+        assert executed is not reviewed
+        assert middleware._decisions[-1]["status"] == ("user_rejected" if reviewed else "auto_approved")
     finally:
         await middleware.close()
 
@@ -748,9 +750,11 @@ async def test_review_p2_leading_redirection_approval(monkeypatch, caplog, mode,
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True])
-async def test_plain_arithmetic_does_not_require_approval(monkeypatch, caplog, mode, matches):
+async def test_plain_arithmetic_follows_ordinary_syntax_review(monkeypatch, caplog, mode, matches):
+    command = 'echo "$((1 + 2))"'
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
     await _assert_carrier_sensitivity(
-        monkeypatch, caplog, mode, matches, 'echo "$((1 + 2))"', "echo", "clear", clear_reason="dynamic_word"
+        monkeypatch, caplog, mode, matches, command, "echo", "clear", clear_reason="dynamic_word"
     )
 
 
@@ -1007,6 +1011,9 @@ async def _assert_carrier_sensitivity(
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     observed = route(command, "bash", policy)
     unresolved = additional_uncertainty or detected == "unresolved"
+    ordinary_review = shell_command_review_reason(command, shell_name="bash")
+    if detected == "legacy":
+        assert ordinary_review is ShellReviewReason.SENSITIVE_TARGET
 
     tool = bound_bash_tool()
     bus = EventBus()
@@ -1023,7 +1030,7 @@ async def _assert_carrier_sensitivity(
     try:
         with caplog.at_level(logging.INFO, logger=approval_module._prejudge_logger.name):
             await middleware.process(FunctionInvocationContext(tool, {"command": command}), execute)
-        if detected == "legacy" or (mode == "enforce" and detected != "clear"):
+        if ordinary_review is not None or (mode == "enforce" and detected != "clear"):
             assert len(requests) == 1, (observed.reason_code, execute.await_count)
             (decision,) = middleware.drain_decisions()
             assert decision["status"] == "user_rejected"
@@ -1034,6 +1041,8 @@ async def _assert_carrier_sensitivity(
             execute.assert_awaited_once()
         if mode != "off":
             reason = {"unresolved": "unresolved_carrier", "clear": clear_reason}.get(detected, "sensitive_target")
+            if ordinary_review is ShellReviewReason.SENSITIVE_TARGET:
+                reason = "sensitive_target"
             assert f"{mode} route=defer reason={reason}" in caplog.text
             assert f"decoded_sensitive_target={str(detected == 'decoded').lower()}" in caplog.text
             assert f"unresolved_carrier={str(unresolved).lower()}" in caplog.text

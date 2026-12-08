@@ -16,13 +16,14 @@ from chrys.service.tools.builtins.shell_command_filtering.presets import (
     preset_names,
 )
 from chrys.service.tools.builtins.shell_command_filtering.readonly import is_safe_readonly_command
-from chrys.service.tools.builtins.shell_command_filtering.tokenizer import parse_commands
+from chrys.service.tools.builtins.shell_command_filtering.tokenizer import approval_shell_words, parse_commands
 
 __all__ = [
     "READONLY",
     "UNRESTRICTED",
     "FilterResult",
     "ShellCommandFilter",
+    "approval_shell_words",
     "get_preset",
     "is_safe_readonly_command",
     "parse_commands",

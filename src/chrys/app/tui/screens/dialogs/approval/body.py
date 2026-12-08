@@ -33,7 +33,7 @@ class ApprovalBody:
 
 type ApprovalBodyResult = ApprovalBody | None
 type ApprovalBodyBuilder = Callable[
-    [str, dict[str, Any], str | None], ApprovalBodyResult | Awaitable[ApprovalBodyResult]
+    [str, dict[str, Any], str | None, str | None], ApprovalBodyResult | Awaitable[ApprovalBodyResult]
 ]
 
 _REGISTRY: dict[str, ApprovalBodyBuilder] = {}
@@ -64,6 +64,7 @@ async def create_approval_body(
     args: dict[str, Any],
     *,
     workspace_cwd: str | None = None,
+    file_referent: str | None = None,
 ) -> ApprovalBody | None:
     """Return a custom approval body for *tool_name*, if one is registered."""
     _ensure_loaded()
@@ -76,7 +77,7 @@ async def create_approval_body(
 
     for builder in builders:
         try:
-            candidate = builder(tool_kind, args, workspace_cwd)
+            candidate = builder(tool_kind, args, workspace_cwd, file_referent)
             if _is_approval_body_awaitable(candidate):
                 result: object = await candidate
             else:

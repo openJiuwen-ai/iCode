@@ -78,6 +78,8 @@ def _has_unquoted(command: str, targets: set[str]) -> str | None:
 class _ShellToken:
     text: str
     quoted: bool = False
+    dynamic: bool = False
+    home_prefix: bool = False
 
 
 _SHELL_OPERATORS = (
@@ -153,26 +155,72 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
     in_single = False
     in_double = False
     escape_char = _shell_escape_char(shell_name)
-    supports_single_quotes = shell_name != "cmd"
+    cmd = shell_name == "cmd"
+    powershell = shell_name in ("pwsh", "powershell")
+    posix = not (cmd or powershell)
+    windows_wildcards = "*?[" if powershell else "*?" if cmd else ""
+    current_dynamic = False
+    home_prefix = False
     i = 0
 
     def flush() -> None:
-        nonlocal current_quoted
+        nonlocal current_quoted, current_dynamic, home_prefix
         if current or current_quoted:
-            tokens.append(_ShellToken("".join(current), current_quoted))
+            tokens.append(_ShellToken("".join(current), current_quoted, current_dynamic, home_prefix))
             current.clear()
-            current_quoted = False
+            current_quoted = current_dynamic = home_prefix = False
 
     while i < len(command):
         ch = command[i]
+        next_char = command[i + 1 : i + 2]
 
-        if ch == escape_char and not in_single and i + 1 < len(command):
-            current.append(command[i + 1])
+        if powershell and ch in "\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f":
+            msg = "PowerShell uses typographic quotation marks"
+            raise ValueError(msg)
+        if ch == escape_char and not in_single and not (cmd and in_double) and next_char:
+            if next_char == "\n" and not cmd:
+                i += 2
+                continue
+            if posix and in_double and next_char not in '$`"\\':
+                current.append(ch)
+                i += 1
+                continue
+            if (cmd and next_char in "%!") or next_char in windows_wildcards:
+                current_dynamic = True
+            current.append(next_char)
             current_quoted = True
             i += 2
             continue
 
-        if supports_single_quotes and ch == "'" and not in_double:
+        if not in_single and not in_double and ch == "$" and next_char in {"'", '"'} and posix:
+            msg = "Shell uses a quoting form that is not statically analyzed"
+            raise ValueError(msg)
+        if not in_single and not cmd and ch == "$":
+            if (
+                powershell
+                and command[i : i + 5].lower() == "$null"
+                and (i + 5 == len(command) or command[i + 5] in " \t\r\n;|&<>")
+            ):
+                current.append(command[i : i + 5])
+                i += 5
+                continue
+            if posix and in_double and not current and command.startswith(("$HOME/", "${HOME}/"), i):
+                prefix = "${HOME}/" if next_char == "{" else "$HOME/"
+                current.append(prefix)
+                home_prefix = True
+                i += len(prefix)
+                continue
+            current_dynamic = True
+        if (posix and not in_single and ch == "`") or (cmd and ch in "%!"):
+            current_dynamic = True
+        # Windows command or provider path arguments can interpret
+        # wildcards after the shell has already removed quotes or escapes.
+        if ch in windows_wildcards:
+            current_dynamic = True
+        if posix and not in_single and not in_double and (ch in "*?[" or (ch == "{" and next_char != "}")):
+            current_dynamic = True
+
+        if not cmd and ch == "'" and not in_double:
             in_single = not in_single
             current_quoted = True
             i += 1
@@ -212,3 +260,11 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
 
     flush()
     return tokens
+
+
+def approval_shell_words(command: str, *, shell_name: str = "") -> tuple[tuple[str, bool], ...] | None:
+    """Return decoded words and whether their value is uncertain, or None for unsupported quoting."""
+    try:
+        return tuple((token.text, token.dynamic) for token in _operator_tokens(command, shell_name=shell_name))
+    except ValueError:
+        return None
