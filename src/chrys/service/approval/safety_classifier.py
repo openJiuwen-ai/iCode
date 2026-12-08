@@ -159,15 +159,15 @@ _COMPOUND_HEADS = frozenset(
         "function",
     }
 )
-# Skip assignments and redirections with literals or simple variable references.
+# Skip interleaved assignments and redirections with literals or simple variable references.
 # The resulting command position is evidence of a carrier, never certified argv.
 _POSIX_PREFIX_WORD_PART = (
     rf"""(?:'[^']*'|"(?:[^"\\$`]|\\[^\n]|{_POSIX_VARIABLE})*"|"""
     rf"""\\[^\n]|{_POSIX_VARIABLE}|[^\s'"\\$`<>()|;&])"""
 )
 _LEADING_REDIRECTIONS_RE = re.compile(
-    rf"(?:[ \t]*{_NAME}={_POSIX_PREFIX_WORD_PART}*+(?=[ \t<>]))*"
-    r"""(?:[ \t]*(?:&>>?|[0-9]*(?:<>|>>|[<>]&|[<>](?![<>])))[ \t]*"""
+    rf"(?:(?:[ \t]*{_NAME}={_POSIX_PREFIX_WORD_PART}*+(?=[ \t<>]))*"
+    r"""[ \t]*(?:&>>?|[0-9]*(?:<>|>>|[<>]&|[<>](?![<>])))[ \t]*"""
     rf"{_POSIX_PREFIX_WORD_PART}++(?=[ \t<>]|$))+"
 )
 _CARRIER_OPTIONS = {
