@@ -1382,7 +1382,8 @@ async def test_rollback_only_cancels_side_question_on_success(
         else:
             if rollback == "failure":
                 monkeypatch.setattr(platform_files, "replace_with_retry", fail_primary)
-            await session.bus.publish(ev.UserRollback(target_turn=1, revert_changes=False))
+            command = ev.UserRollback(target_turn=1, revert_changes=False)
+            await session.bus.publish(command)
         if rollback == "failure":
             assert session.engine._permits.session_generation == generation
         else:
@@ -1394,7 +1395,8 @@ async def test_rollback_only_cancels_side_question_on_success(
             assert panel.gc_freeze_block_reason() is None
         else:
             if rollback == "failure":
-                assert any(error.code == "rollback_swap_failed" for error in session.seen.of(ev.Error))
+                assert command.result is not None and command.result.error.code == "rollback_swap_failed"
+                assert not session.seen.of(ev.Error)
             assert not task.done()
             assert panel.running and panel.request_id == request_id
             side.release.set()

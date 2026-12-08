@@ -229,6 +229,7 @@ def test_input_bar_retry_leaves_status_action_until_admission() -> None:
 
     flow = SimpleNamespace(request_retry=lambda text, _draft=None: calls.append(("retry", text)))
     screen = SimpleNamespace(
+        is_mounted=True,
         query_one=query_one,
         _input_flow=flow,
         _model_unconfigured=lambda: False,
@@ -262,6 +263,7 @@ def test_inline_status_retry_resumes_without_consuming_input_draft() -> None:
 
     flow = SimpleNamespace(request_retry=lambda text, _draft=None: calls.append(("retry", text)))
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(),
         query_one=query_one,
         _input_flow=flow,
@@ -491,6 +493,7 @@ def test_retry_distinguishes_admission_rejections_from_fast_run_errors(
     input_bar = _FailureInputBar(lambda: order.append("unlock"), retry_mode=initial_retry_mode)
     view = _FlowView()
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _session_title=fake_session_title(),
         query_one=query_one,
@@ -557,6 +560,7 @@ def _load_failure_handler(state: MainScreenState, order: list[object]) -> Any:
 
     widgets = {"StatusBar": _FailureStatusBar(order), "InputBar": _FailureInputBar(lambda: None)}
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         query_one=lambda cls: widgets[cls.__name__],
         _debug=lambda *_args: None,
@@ -572,10 +576,21 @@ async def test_explicit_new_session_build_failure_is_only_presented_once() -> No
     state.session.creating_new_session = True
     order: list[object] = []
     handler, _input_bar = _load_failure_handler(state, order)
-    await handler.on_agent_load_failed(AgentLoadFailed(operation="new_session", session_id="new", message="no model"))
-    await handler.on_error(Error(code="session_new_failed", session_id="new", message="no model"))
+    await handler.on_agent_load_failed(
+        AgentLoadFailed(operation="new_session", session_id="new", message="no model", report_error=False)
+    )
+    from chrys.foundation.events.types import SessionTransitionResult
 
-    assert order == ["flash:Agent load failed: no model:True"]
+    await handler.finish_transition(
+        SessionTransitionResult(
+            request_id="new",
+            session_id="old",
+            runtime_session_id="old",
+            error=Error(code="session_new_failed", session_id="old", message="no model"),
+        )
+    )
+
+    assert order == ["toast:no model"]
     assert not state.session.creating_new_session
 
 
@@ -670,6 +685,7 @@ async def test_rejected_retry_keeps_mounted_action_until_next_retry_is_accepted(
             raise AssertionError(f"Unexpected widget: {cls}")
 
         screen = SimpleNamespace(
+            is_mounted=True,
             _state=state,
             query_one=query_one,
             notify=lambda message, **_kwargs: notifications.append(status_text(message)),
@@ -1000,6 +1016,7 @@ def test_send_user_message_defers_fast_error_until_user_bubble_is_rendered() -> 
     input_bar = _FakeInputBar()
     view = _FlowView()
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _session_title=fake_session_title(),
         query_one=query_one,

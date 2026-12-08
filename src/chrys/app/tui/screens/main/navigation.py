@@ -61,6 +61,7 @@ class MainNavigationController:
         view: NavigationView,
         is_agent_loading: Callable[[], bool],
         is_agent_running: Callable[[], bool],
+        is_transition_busy: Callable[[], bool] | None = None,
         is_submit_pending: Callable[[], bool],
         is_workflow_mode: Callable[[], bool],
         has_messages: Callable[[], bool],
@@ -81,6 +82,7 @@ class MainNavigationController:
         self._services = services
         self._view = view
         self._is_agent_loading = is_agent_loading
+        self._is_transition_busy = is_transition_busy or is_agent_loading
         self._is_agent_running = is_agent_running
         self._is_submit_pending = is_submit_pending
         self._is_workflow_mode = is_workflow_mode
@@ -147,7 +149,7 @@ class MainNavigationController:
 
     def sessions(self) -> None:
         """Open the sessions modal."""
-        if not self._services.state_store or self._is_agent_running() or self._is_agent_loading():
+        if not self._services.state_store or self._is_agent_running() or self._is_transition_busy():
             return
         self._view.open_sessions_screen(
             self._services.state_store,
@@ -230,7 +232,7 @@ class MainNavigationController:
         """Keep the agent dashboard in Chat mode, after execution has fully settled."""
         return not self._is_workflow_mode() and (
             self._is_dashboard_visible()
-            or not (self._is_agent_loading() or self._is_agent_running() or self._is_submit_pending())
+            or not (self._is_transition_busy() or self._is_agent_running() or self._is_submit_pending())
         )
 
     def toggle_trajectory_dashboard(self) -> None:
@@ -362,7 +364,7 @@ class MainNavigationController:
         return (
             self._services.execution_busy()
             or self._is_agent_running()
-            or self._is_agent_loading()
+            or self._is_transition_busy()
             or self._is_submit_pending()
         )
 

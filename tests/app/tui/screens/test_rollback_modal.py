@@ -1838,3 +1838,23 @@ async def test_plan_warnings_surface_in_modal_before_confirm(tmp_path: Path) -> 
         note_text = str(note.render())
         assert "active command" in note_text
         assert note_text.count("active command") == 1
+
+
+async def test_rollback_progress_unexpected_failure_reports_before_dismissing(monkeypatch):
+    notices = []
+
+    async def operation():
+        raise RuntimeError("unexpected [failure]")
+
+    modal = RollbackProgressModal(operation)
+    notify = modal.notify
+
+    def record(message, *, severity, markup):
+        notices.append((message, severity, markup))
+        return notify(message, severity=severity, markup=markup)
+
+    monkeypatch.setattr(modal, "notify", record)
+    host = _ModalHostApp(modal)
+    async with host.run_test() as pilot:
+        await wait_for(lambda: host.dismiss_result is None, pilot=pilot)
+        assert notices == [("Discard failed: unexpected [failure]", "error", False)]

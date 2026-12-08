@@ -139,7 +139,7 @@ class RuntimeConfigController:
         """Open the agent picker modal."""
         if (
             self._state.run.agent_running
-            or self._state.run.agent_loading
+            or self._state.transition_busy
             or self._services.execution_busy()
             or self._services.agent_registry is None
         ):
@@ -165,7 +165,7 @@ class RuntimeConfigController:
             # The lock outlasts any run, so it is explained even while one is busy.
             self._explain_model_lock()
             return
-        if self._services.execution_busy():
+        if self._services.execution_busy() or self._state.transition_busy:
             return
         match mode:
             case "configure":
@@ -207,7 +207,7 @@ class RuntimeConfigController:
         The pick is for this session and the default together, so it also ends
         the session's own model (a prompt shortcut's, a restored session's).
         """
-        if self._services.execution_busy():
+        if self._services.execution_busy() or self._state.transition_busy:
             return
         from chrys.foundation.events.types import SettingsReload
         from chrys.service.profiles.models.env_bridge import activate_model_profile
@@ -231,7 +231,7 @@ class RuntimeConfigController:
 
     async def switch_agent_profile(self, profile_name: str) -> None:
         """Publish an AgentProfileSwitch event to the backend."""
-        if self._state.run.agent_running or self._state.run.agent_loading or self._services.execution_busy():
+        if self._state.run.agent_running or self._state.transition_busy or self._services.execution_busy():
             return
         from chrys.foundation.events.types import AgentProfileSwitch
 
@@ -250,7 +250,7 @@ class RuntimeConfigController:
 
     def open_model_config(self) -> None:
         """Schedule opening the model configuration modal."""
-        if self._state.run.agent_loading:
+        if self._state.transition_busy:
             self._view.notify(_MODEL_CONFIG_LOADING.bind(), title=_BUSY_TITLE.bind(), severity="warning")
             return
         if self._services.model_registry is None or self._model_config_opening:
@@ -274,7 +274,7 @@ class RuntimeConfigController:
             registry = self._services.model_registry
             if registry is None:
                 return
-            if self._state.run.agent_loading:
+            if self._state.transition_busy:
                 self._view.notify(_MODEL_CONFIG_LOADING.bind(), title=_BUSY_TITLE.bind(), severity="warning")
                 return
 
@@ -390,7 +390,7 @@ class RuntimeConfigController:
         self._open_agent_config_at_tab(tab)
 
     def _open_agent_config_at_tab(self, tab: str | None) -> None:
-        if self._state.run.agent_loading:
+        if self._state.transition_busy:
             self._view.notify(_AGENT_CONFIG_LOADING.bind(), title=_BUSY_TITLE.bind(), severity="warning")
             return
         if self._services.agent_registry is None:

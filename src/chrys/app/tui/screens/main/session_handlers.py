@@ -10,10 +10,11 @@ import inspect
 import logging
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.screens.main.main_screen_presenter import MainScreenPresenter
@@ -58,6 +59,7 @@ from chrys.foundation.events.types import (
     SessionRestored,
     SessionSaved,
     SessionTitleUpdated,
+    SessionTransitionResult,
     WorkspaceUpdated,
 )
 from chrys.foundation.i18n import DisplayPath, MessageRef, msg
@@ -100,10 +102,7 @@ _FINISH_PROFILE_SWITCHED = msg(
 )
 _FORK_TITLE = msg("tui.session.title.fork", fallback="Fork")
 CLEAR_SESSION_TITLE = msg("tui.main.confirm.clear_title", fallback="Clear Session")
-_CLEAR_FAILED = msg(
-    "tui.session.clear.failed",
-    fallback="The current session was kept: {message}",
-)
+
 _SESSION_TITLE_TITLE = msg("tui.session.title.session_title", fallback="Session Title")
 _NO_SAVED_SESSIONS = msg("tui.session.resume.none", fallback="No saved sessions found in this mode")
 _FORK_TURN_RUNNING = msg(
@@ -148,6 +147,7 @@ class RestoreRequest(Enum):
 class _RestoreAttempt:
     source: tuple[int, str]
     loading: bool = False
+    startup: bool = False
     explicit_session_id: str | None = None
     request: SessionRestore | None = None
 
@@ -164,6 +164,10 @@ async def _confirm_workspace_leave_unasked(
     _cwd: str, _session_id: str, _workspace: Workspace | None
 ) -> tuple[bool, WorkspaceConfirmation | None]:
     return True, None
+
+
+async def _finish_transition_unmounted(_result: SessionTransitionResult) -> None:
+    return
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +190,7 @@ class SessionCallbacks:
     refresh_model_indicator: Callable[[], None]
     choose_missing_working_dir: Callable[[str, str | None], Awaitable[str | None]] = _decline_missing_working_dir
     refresh_workspace: Callable[[], None] = lambda: None
+    finish_transition: Callable[[SessionTransitionResult], Awaitable[None]] = _finish_transition_unmounted
     session_saved: Callable[[SessionSaved], None] = lambda _event: None
     session_loaded: Callable[[str, SessionMeta], None] = lambda _session_id, _meta: None
     session_list_changed: Callable[[], None] = lambda: None
@@ -238,8 +243,6 @@ class SessionHandler:
         self._profile_descriptions = profile_descriptions or runtime_info
         self._locale_controller = locale_controller
         self._fork_dialog: ForkSessionDialog | None = None
-        self._restore_awaiting_cwd: SessionRestore | None = None
-        self._restore_missing_cwd: tuple[str, str | None] | None = None
         self._fork_session_id = ""
         self._fork_new_session_id = ""
         # Serializes custom-title saves: FileLock acquisition is not FIFO,
@@ -446,14 +449,7 @@ class SessionHandler:
     # -------------------------------------------------------------- #
 
     async def delete_current_and_new(self, session_id: str) -> None:
-        """Delete the current session and start fresh as ONE fenced backend operation.
-
-        Input is blocked for the whole operation (typed text is kept), and the
-        fresh session only starts once the backend acknowledged the delete with
-        ``SessionDeleted``. A failed delete keeps the current session: the
-        backend reports ``session_clear_failed`` (toast via
-        :meth:`on_session_clear_error`) and never starts a new session.
-        """
+        """Delete and restart under one request, then consume its terminal result."""
         s = self
         source = self._session_action_owner()
         if not await self._callbacks.confirm_stopping_background_tasks() or source != self._session_action_owner():
@@ -463,32 +459,32 @@ class SessionHandler:
         # is still being admitted (``submit.active``; ``agent_running`` flips
         # only afterwards) vetoes the clear, and nothing can be admitted once
         # ``agent_loading`` is set.
-        if s.agent_loading or s.agent_running or self._state.submit.active or self._services.execution_busy():
+        if (
+            self._state.transition_busy
+            or s.agent_running
+            or self._state.submit.active
+            or self._services.execution_busy()
+        ):
             return
-        self._callbacks.reset_rollback_request()
-        s.set_agent_loading(True)
-        s.creating_new_session = True
-        from chrys.foundation.events.types import SessionClear
+        claim = self._state.session.try_claim_transition()
+        if claim is None:
+            return
+        with claim:
+            self._callbacks.reset_rollback_request()
+            s.set_agent_loading(True)
+            s.creating_new_session = True
+            from chrys.foundation.events.types import SessionClear
 
-        deleted = False
-
-        async def _on_deleted(event: SessionDeleted) -> None:
-            nonlocal deleted
-            if event.session_id == session_id:
-                deleted = True
-
-        try:
-            await s.bus.subscribe(SessionDeleted, _on_deleted)
-            if source == self._session_action_owner():
-                await s.bus.publish(SessionClear(session_id=session_id))
-        finally:
-            await s.bus.unsubscribe(SessionDeleted, _on_deleted)
-            if not deleted and source == self._session_action_owner():
-                # Nothing was deleted, so no fresh session was started: undo the
-                # optimistic new-session/loading state (idempotent with the
-                # ``session_clear_failed`` toast path).
-                s.creating_new_session = False
-                s.set_agent_loading(False)
+            command = SessionClear(session_id=session_id)
+            try:
+                if source == self._session_action_owner():
+                    await s.bus.publish(command)
+            finally:
+                if command.result is not None:
+                    await self._callbacks.finish_transition(command.result)
+                elif source == self._session_action_owner():
+                    s.creating_new_session = False
+                    s.set_agent_loading(False)
 
     async def create_new_session(
         self, event: SessionNew | None = None, *, confirmation_is_current: Callable[[], bool] | None = None
@@ -498,22 +494,31 @@ class SessionHandler:
         if not await self._callbacks.confirm_stopping_background_tasks() or source != self._session_action_owner():
             return
         if (
-            s.agent_loading
+            self._state.transition_busy
             or s.agent_running
+            or self._state.submit.active
             or self._services.execution_busy()
             or (confirmation_is_current is not None and not confirmation_is_current())
         ):
             return
-        from chrys.foundation.events.types import SessionNew
+        claim = self._state.session.try_claim_transition()
+        if claim is None:
+            return
+        with claim:
+            from chrys.foundation.events.types import SessionNew
 
-        self._callbacks.reset_rollback_request()
-        s.creating_new_session = True
-        try:
-            await s.bus.publish(event or SessionNew())
-        finally:
-            # The duplicate failure marker belongs only to this synchronous dispatch.
-            if source == self._session_action_owner():
-                self._state.session.failed_new_session_id = None
+            self._callbacks.reset_rollback_request()
+            s.set_agent_loading(True)
+            s.creating_new_session = True
+            command = event or SessionNew()
+            try:
+                await s.bus.publish(command)
+            finally:
+                if command.result is not None:
+                    await self._callbacks.finish_transition(command.result)
+                elif source == self._session_action_owner():
+                    s.creating_new_session = False
+                    s.set_agent_loading(False)
 
     async def resume_session(self, selector: str = "") -> None:
         """Open a saved session by ID, or resume the latest chat when no ID is given.
@@ -570,7 +575,7 @@ class SessionHandler:
         s = self
         ui = self._ui()
 
-        if s.agent_loading:
+        if self._state.transition_busy or self._state.submit.active:
             return
         if s.agent_running or self._services.execution_busy():
             s.notify(_FORK_TURN_RUNNING.bind(), title=_FORK_TITLE.bind(), severity="warning", timeout=3)
@@ -654,13 +659,13 @@ class SessionHandler:
         workspace_id: str | None = None,
         confirmation: WorkspaceConfirmation | None = None,
         workspace_snapshot: RegistrySnapshot | None = None,
-    ) -> RestoreRequest:
+    ) -> RestoreRequest | SessionTransitionResult:
         """Restore *session_id*, in *primary_cwd* when given instead of its saved folder.
 
         A session whose saved folder is gone is restored only in a folder the
         user picks; declining leaves the current session as it was.
         """
-        attempt = _RestoreAttempt(self._session_action_owner())
+        attempt = _RestoreAttempt(self._session_action_owner(), startup=allow_while_loading)
         if not self._can_restore(attempt, allow_while_loading=allow_while_loading):
             return RestoreRequest.SKIPPED
         if allow_while_loading and self.agent_loading:
@@ -692,6 +697,7 @@ class SessionHandler:
         return (
             attempt.source == self._session_action_owner()
             and self._state.session.load_owner is (attempt if attempt.loading else None)
+            and self._state.session.foreground_transition in (None, attempt)
             and not self.agent_running
             and not self._state.submit.active
             and not self._services.execution_busy()
@@ -708,7 +714,7 @@ class SessionHandler:
         confirmation: WorkspaceConfirmation | None = None,
         workspace_snapshot: RegistrySnapshot | None = None,
         saved_cwd: str | None = None,
-    ) -> RestoreRequest:
+    ) -> RestoreRequest | SessionTransitionResult:
         snapshot = workspace_snapshot
         if snapshot is None:
             snapshot = await run_abandonable("icode-workspace-registry", store_workspace_snapshot, self.state_store)
@@ -719,7 +725,7 @@ class SessionHandler:
         def is_current() -> bool:
             return self._can_restore(attempt) and (owner is None or owner == self._workspace_action_owner())
 
-        def decline() -> RestoreRequest:
+        def decline() -> RestoreRequest | SessionTransitionResult:
             self._cancel_restore_load(attempt)
             return RestoreRequest.DECLINED
 
@@ -758,30 +764,81 @@ class SessionHandler:
             return decline()
         if not is_current():
             return decline()
-        if not await self._begin_chat_restore_load(session_id, attempt):
-            return RestoreRequest.SKIPPED
-        if not is_current():
-            return decline()
-        request = SessionRestore(
-            session_id=session_id,
-            primary_cwd=primary_cwd,
-            workspace_operation=WorkspaceOperation.SELECT if workspace_id else WorkspaceOperation.NONE,
-            workspace_id=workspace_id,
-            confirmation=confirmation,
-            workspace_snapshot=snapshot,
-            opened_cwd=opened_cwd,
-            apply_saved_model=self._services.apply_saved_model_on_restore,
+        claim = (
+            contextlib.nullcontext()
+            if self._state.session.foreground_transition is attempt
+            else self._state.session.try_claim_transition(attempt)
         )
-        return await self._publish_chat_restore(request, attempt)
+        if claim is None:
+            return decline()
+        with claim:
+            if not await self._begin_chat_restore_load(session_id, attempt):
+                return RestoreRequest.SKIPPED
+            if not is_current():
+                return decline()
+            request = SessionRestore(
+                session_id=session_id,
+                primary_cwd=primary_cwd,
+                workspace_operation=WorkspaceOperation.SELECT if workspace_id else WorkspaceOperation.NONE,
+                workspace_id=workspace_id,
+                confirmation=confirmation,
+                workspace_snapshot=snapshot,
+                opened_cwd=opened_cwd,
+                apply_saved_model=self._services.apply_saved_model_on_restore,
+            )
+            return await self._publish_chat_restore(request, attempt)
 
-    async def _publish_chat_restore(self, request: SessionRestore, attempt: _RestoreAttempt) -> RestoreRequest:
+    async def _publish_chat_restore(
+        self, request: SessionRestore, attempt: _RestoreAttempt
+    ) -> RestoreRequest | SessionTransitionResult:
         if request.session_id is None:
             raise ValueError("A chat restore requires a session ID.")
         attempt.request = request
-        if request.workspace_id is not None:
-            await self.bus.publish(request, raise_handler_errors=True)
-            return RestoreRequest.REQUESTED
-        return await self._publish_restore_with_cwd_check(request, request.session_id, attempt)
+        try:
+            await self.bus.publish(request)
+        except asyncio.CancelledError:
+            if request.result is not None and not attempt.startup:
+                self._release_restore_ui(attempt)
+                await self._callbacks.finish_transition(request.result)
+            raise
+        finally:
+            result = request.result
+            if result is not None and result.error is not None:
+                self._cancel_restore_load(attempt)
+        if result is None:
+            return RestoreRequest.SKIPPED
+        error = result.error
+        if (
+            isinstance(error, Error)
+            and error.code == "session_cwd_missing"
+            and result.missing_cwd is not None
+            and request.workspace_id is None
+            and not request.primary_cwd
+        ):
+            if not self._can_restore(attempt):
+                self._cancel_restore_load(attempt)
+                return RestoreRequest.DECLINED
+            snapshot = request.workspace_snapshot or RegistrySnapshot()
+            return await self._choose_restore_directory(
+                request.session_id,
+                result.missing_cwd,
+                snapshot.workspace_id_for_session(request.session_id),
+                attempt=attempt,
+                snapshot=snapshot,
+            )
+        if attempt.startup:
+            return result
+        if error is not None and not result.committed and attempt.source != self._session_action_owner():
+            return RestoreRequest.DECLINED
+        # Takeover and directory retries always create a new command instance.
+        if isinstance(error, Error) and error.code in {"session_in_use", "session_not_found"}:
+            self._state.session.load_owner = attempt
+            if self.capture_takeover_conflict(error) or self.capture_missing_explicit_session(error):
+                return RestoreRequest.REQUESTED
+            self._state.session.load_owner = None
+        self._release_restore_ui(attempt)
+        await self._callbacks.finish_transition(result)
+        return RestoreRequest.REQUESTED
 
     def _workspace_action_owner(self) -> WorkspaceActionOwner:
         # The attempt may open its own loading dialog while checking the same workspace choice.
@@ -822,35 +879,6 @@ class SessionHandler:
             return False
         return True
 
-    async def _publish_restore_with_cwd_check(
-        self, request: SessionRestore, session_id: str, attempt: _RestoreAttempt
-    ) -> RestoreRequest:
-        if request.primary_cwd:
-            await self.bus.publish(request)
-            return RestoreRequest.REQUESTED
-
-        self._restore_awaiting_cwd = request
-        self._restore_missing_cwd = None
-        missing = None
-        try:
-            await self.bus.publish(request)
-        finally:
-            if self._restore_awaiting_cwd is request:
-                missing = self._restore_missing_cwd
-                self._restore_awaiting_cwd = None
-                self._restore_missing_cwd = None
-        if missing is not None:
-            if not self._can_restore(attempt):
-                self._cancel_restore_load(attempt)
-                return RestoreRequest.DECLINED
-            return await self._choose_restore_directory(
-                session_id,
-                *missing,
-                attempt=attempt,
-                snapshot=request.workspace_snapshot or RegistrySnapshot(),
-            )
-        return RestoreRequest.REQUESTED
-
     def capture_takeover_conflict(self, event: Error) -> bool:
         attempt = self._state.session.load_owner
         store = self.state_store
@@ -886,16 +914,20 @@ class SessionHandler:
         async def retry() -> None:
             if not is_current():
                 return
-            if not await self._begin_chat_restore_load(session_id, attempt):
+            claim = self._state.session.try_claim_transition(attempt)
+            if claim is None:
                 return
-            try:
-                if is_current():
-                    await self._publish_chat_restore(request, attempt)
-                else:
+            with claim:
+                if not await self._begin_chat_restore_load(session_id, attempt):
+                    return
+                try:
+                    if is_current():
+                        await self._publish_chat_restore(replace(request, event_id=uuid4().hex[:12]), attempt)
+                    else:
+                        self._cancel_restore_load(attempt)
+                except Exception, asyncio.CancelledError:
                     self._cancel_restore_load(attempt)
-            except Exception, asyncio.CancelledError:
-                self._cancel_restore_load(attempt)
-                raise
+                    raise
 
         def settle(confirmed: bool | None) -> None:
             if confirmed or dialog.owner_changed:
@@ -918,23 +950,6 @@ class SessionHandler:
         self.notify(SESSION_NOT_FOUND.bind(session_id=event.session_id), title=RESUME_TITLE.bind(), severity="warning")
         return True
 
-    def capture_restore_missing_cwd(self, event: Error) -> bool:
-        request = self._restore_awaiting_cwd
-        if (
-            event.code != "session_cwd_missing"
-            or event.session_id is None
-            or request is None
-            or request.session_id != event.session_id
-            or event.display_message is None
-        ):
-            return False
-        path = dict(event.display_message.args).get("path")
-        if not isinstance(path, DisplayPath):
-            return False
-        workspace_id = (request.workspace_snapshot or RegistrySnapshot()).workspace_id_for_session(event.session_id)
-        self._restore_missing_cwd = (path.value, workspace_id)
-        return True
-
     async def _choose_restore_directory(
         self,
         session_id: str,
@@ -943,7 +958,7 @@ class SessionHandler:
         *,
         attempt: _RestoreAttempt,
         snapshot: RegistrySnapshot,
-    ) -> RestoreRequest:
+    ) -> RestoreRequest | SessionTransitionResult:
         # Replace this attempt's loading dialog with the directory prompt.
         self._cancel_restore_load(attempt)
         owner = self._workspace_action_owner()
@@ -1098,6 +1113,7 @@ class SessionHandler:
             await ui.change_shell_directory(cwd)
         ui.set_input_retry_mode(False)
         ui.set_input_paste_cwd(cwd)
+        self._state.session.clipboard_dir_dirty = False
         ui.set_input_clipboard_dir(event.session_id)
         display = event.display_name or event.agent_profile
         # The previous session's hook runs ended with its manager. The restored
@@ -1312,21 +1328,6 @@ class SessionHandler:
             timeout=3,
         )
         s.debug("SessionForked", fork_short_id)
-
-    def on_session_clear_error(self, event: Error, *, message: str) -> None:
-        """A /clear failed before anything was deleted: the current session stays."""
-        s = self
-        ui = self._ui()
-
-        s.creating_new_session = False
-        s.set_agent_loading(False)
-        ui.unlock_input_keep_if_locked()
-        s.notify(
-            _CLEAR_FAILED.bind(message=message),
-            title=CLEAR_SESSION_TITLE.bind(),
-            severity="error",
-            timeout=5,
-        )
 
     def on_session_fork_error(self, event: Error, *, message: str, severity: NotificationSeverity) -> None:
         """Show a fork failure in the active fork dialog, if present."""

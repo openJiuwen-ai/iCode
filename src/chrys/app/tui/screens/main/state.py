@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
@@ -22,6 +23,8 @@ from chrys.foundation.events.types import (
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.platform import safe_getcwd
 from chrys.service.approval.policy import ApprovalMode
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
@@ -210,6 +213,25 @@ class RuntimeState:
             del self.hook_snapshots[key]
 
 
+class TransitionClaim:
+    """Exclusive ownership token for one in-flight TUI foreground transition."""
+
+    __slots__ = ("_session", "token")
+
+    def __init__(self, session: SessionViewState, token: object) -> None:
+        self._session = session
+        self.token = token
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+    def release(self) -> None:
+        self._session.release_transition(self)
+
+
 @dataclass
 class SessionViewState:
     """Session lifecycle flags owned by the UI."""
@@ -218,7 +240,40 @@ class SessionViewState:
     # A restore preflight owns its UI until it releases it or a backend load takes over.
     load_owner: object | None = None
     creating_new_session: bool = False
-    failed_new_session_id: str | None = None
+    # Serializes foreground TUI transitions from check-and-claim until settlement finishes.
+    _foreground_claim: TransitionClaim | None = field(default=None, init=False, repr=False, compare=False)
+    on_transition_change: Callable[[], None] | None = field(default=None, init=False, repr=False, compare=False)
+    clipboard_dir_dirty: bool = field(default=False, init=False, repr=False, compare=False)
+
+    @property
+    def foreground_transition(self) -> object | None:
+        claim = self._foreground_claim
+        return claim.token if claim is not None else None
+
+    def _notify_transition_change(self) -> None:
+        callback = self.on_transition_change
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            logger.exception("on_transition_change callback failed")
+
+    def try_claim_transition(self, token: object | None = None) -> TransitionClaim | None:
+        """Atomically claim the foreground transition slot, refusing overwrite or re-entry."""
+        if self._foreground_claim is not None:
+            return None
+        claimed = token if token is not None else object()
+        claim = TransitionClaim(self, claimed)
+        self._foreground_claim = claim
+        self._notify_transition_change()
+        return claim
+
+    def release_transition(self, claim: TransitionClaim) -> None:
+        """Release the foreground transition slot only if *claim* still owns it."""
+        if self._foreground_claim is claim:
+            self._foreground_claim = None
+            self._notify_transition_change()
 
 
 @dataclass
@@ -504,3 +559,8 @@ class MainScreenState:
     submit: SubmitCoordinator = field(default_factory=SubmitCoordinator)
     render_gate: TurnRenderGate = field(default_factory=TurnRenderGate)
     pending_injection: PendingInjectionState = field(default_factory=PendingInjectionState)
+
+    @property
+    def transition_busy(self) -> bool:
+        """Whether a foreground session/workspace transition or agent load owns the UI."""
+        return self.run.agent_loading or self.session.foreground_transition is not None

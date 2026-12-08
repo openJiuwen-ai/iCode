@@ -85,6 +85,7 @@ def test_session_in_use_error_uses_modal_not_chat_or_status() -> None:
 
     restoring: list[bool] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(session=SessionViewState(restoring_session=True)),
         _set_restoring_session=restoring.append,
         app=SimpleNamespace(push_screen=push_screen),
@@ -134,6 +135,7 @@ def test_hosted_web_warning_uses_modal_once_per_configuration(code: str) -> None
         debug_calls.append((key, message))
 
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=push_screen),
         notify=notify,
         _debug=debug,
@@ -207,6 +209,8 @@ def test_restore_refusal_dismisses_active_load_modal(code: str) -> None:
     def query_one(cls: object) -> object:
         if cls.__name__ == "StatusBar":
             return _FakeStatusBar()
+        if cls.__name__ == "InputBar":
+            return SimpleNamespace(locked=False, unlock_and_keep=lambda: None)
         raise AssertionError(f"unexpected query_one({cls.__name__})")
 
     def push_screen(dialog: object) -> None:
@@ -218,6 +222,7 @@ def test_restore_refusal_dismisses_active_load_modal(code: str) -> None:
     fake_dialog = _FakeDialog()
     restoring: list[bool] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_loading=True), session=SessionViewState(restoring_session=True)),
         _set_restoring_session=restoring.append,
         app=SimpleNamespace(push_screen=push_screen),
@@ -231,13 +236,20 @@ def test_restore_refusal_dismisses_active_load_modal(code: str) -> None:
     handler._agent_load_dialog = fake_dialog
     handler._agent_load_status_snapshot = status_snapshot
 
+    from chrys.foundation.events.types import SessionTransitionResult
+
     message = f"Session '40d9a0483e08' is already open in another {APP_DISPLAY_NAME} instance (pid=47219)."
     if code == "session_in_use":
         event = Error(code=code, message=message)
+        asyncio.run(handler.on_error(event))
     else:
         error = LeaveConfirmationRequired()
         event = Error(code=code, message=str(error), display_message=error.display_message)
-    asyncio.run(handler.on_error(event))
+        asyncio.run(
+            handler.finish_transition(
+                SessionTransitionResult(request_id="restore", runtime_session_id="current", error=event)
+            )
+        )
 
     assert screen._state.session.restoring_session is False
     assert restoring == [False]
@@ -250,10 +262,10 @@ def test_restore_refusal_dismisses_active_load_modal(code: str) -> None:
         assert running == [False]
         assert len(pushed) == 1
         assert isinstance(pushed[0], ConfirmDialog)
+        assert debug_calls and debug_calls[0][0] == "Error"
     else:
         assert pushed == []
         assert notifications == [event.message]
-    assert debug_calls and debug_calls[0][0] == "Error"
 
 
 def test_session_fork_error_uses_notification_without_retry_mode() -> None:
@@ -290,6 +302,7 @@ def test_session_fork_error_uses_notification_without_retry_mode() -> None:
 
     restoring: list[bool] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_running=True), session=SessionViewState(restoring_session=True)),
         _set_restoring_session=restoring.append,
         _set_agent_running=running.append,
@@ -348,6 +361,7 @@ def _make_screen_for_image_rejection(
     state = MainScreenState() if cwd is None else main_screen_state_at(cwd)
     state.submit.begin(text)
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         app=_FakeApp(),
         _pushed_callbacks=callbacks,
@@ -475,6 +489,7 @@ def test_pending_turn_error_leaves_the_draft_for_the_sender_without_inline_retry
         raise AssertionError(f"unexpected query_one({cls.__name__})")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=_blocked_prompt_state(),
         _set_agent_running=running.append,
         query_one=query_one,
@@ -513,7 +528,7 @@ async def test_a_hook_rejection_leaves_the_crash_recovered_turn_expanded() -> No
 
         state = _blocked_prompt_state()
         widgets = {"ChatPanel": panel, "StatusBar": _StatusBar()}
-        screen = SimpleNamespace(_state=state, query_one=lambda cls: widgets[cls.__name__])
+        screen = SimpleNamespace(is_mounted=True, _state=state, query_one=lambda cls: widgets[cls.__name__])
         handler = make_backend_handler(screen)
         state.submit.publish_from_current_task()
         await handler.on_error(Error(code="hook_blocked", message="Prompt denied"))
@@ -578,6 +593,7 @@ async def test_error_preserves_settled_history_and_ends_a_live_turn(previous: st
         input_bar = _InputBar()
         widgets = {"ChatPanel": panel, "StatusBar": _StatusBar(), "InputBar": input_bar}
         screen = SimpleNamespace(
+            is_mounted=True,
             _state=state,
             _session_title=fake_session_title(),
             query_one=lambda cls: widgets[cls.__name__],
@@ -655,6 +671,7 @@ def test_directory_error_outside_submit_keeps_the_existing_retry_surface(
         Workspace(primary_cwd=state.workspace.current_cwd, id="workspace-id") if with_workdir else None
     )
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _set_agent_running=running.append,
         notify=lambda shown, **_kwargs: notifications.append(shown),
@@ -663,22 +680,22 @@ def test_directory_error_outside_submit_keeps_the_existing_retry_surface(
     )
     handler = make_backend_handler(screen)
     handler._agent_load_dialog = None
+    from chrys.foundation.events.types import SessionTransitionResult
+
     error = Error(code=code, message=message)
 
-    asyncio.run(handler.on_error(error))
+    asyncio.run(
+        handler.finish_transition(
+            SessionTransitionResult(request_id="workspace", runtime_session_id="current", error=error)
+        )
+    )
 
     assert state.submit.blocked is False
-    if code == "workspace_change_failed" and not with_workdir:
-        assert running == [False]
-        assert chat_errors == [message]
-        assert [error for _flashed, error in flashes] == [True]
-        assert input_bar.retry_mode is True
-    else:
-        assert running == []
-        assert chat_errors == []
-        assert flashes == []
-        assert notifications == [message]
-        assert input_bar.retry_mode is initial_retry
+    assert running == []
+    assert chat_errors == []
+    assert flashes == []
+    assert notifications == [message]
+    assert input_bar.retry_mode is initial_retry
 
 
 def test_pending_submit_error_display_localizes_chat_but_debug_keeps_protocol_english() -> None:
@@ -715,6 +732,7 @@ def test_pending_submit_error_display_localizes_chat_but_debug_keeps_protocol_en
         raise AssertionError(f"unexpected query_one({cls.__name__})")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=_blocked_prompt_state(),
         query_one=query_one,
         _debug=lambda key, msg: debug_calls.append((key, msg)),
@@ -754,6 +772,7 @@ def test_prior_run_error_cannot_interrupt_newer_run(error_code: str, pending_sub
         raise AssertionError("stale errors must not touch the current run's widgets")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         query_one=query_one,
         _debug=lambda *_args: None,
@@ -778,6 +797,7 @@ def test_backend_handler_defers_error_while_user_bubble_is_rendering() -> None:
         raise AssertionError("error should be deferred before querying live widgets")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         query_one=query_one,
     )
@@ -841,6 +861,7 @@ def test_live_turn_error_requests_terminal_absorb_after_render() -> None:
 
     gc_messages = _GcMessages()
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_running=True)),
         _gc_messages=gc_messages,
         _session_title=fake_session_title(mark_terminal_title_failed=lambda: order.append("failed")),
@@ -894,6 +915,7 @@ def test_live_turn_error_render_failure_releases_input_without_absorb() -> None:
     running: list[bool] = []
     gc_messages: list[object] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_running=True)),
         _gc_messages=gc_messages,
         _session_title=fake_session_title(),
@@ -973,6 +995,7 @@ def test_submit_blocking_warning_returns_only_injection_and_retry_drafts(kind: S
     text = "retry after the other agent finishes"
     state.submit.begin(text, kind=kind)
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         app=SimpleNamespace(push_screen=pushed.append),
         notify=notify,
@@ -1051,6 +1074,7 @@ def test_error_event_empty_message_uses_code_fallback() -> None:
 
     restoring: list[bool] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(session=SessionViewState(restoring_session=True)),
         _set_restoring_session=restoring.append,
         _set_agent_running=set_agent_running,
@@ -1112,6 +1136,7 @@ def test_error_display_message_localizes_ui_surfaces_and_keeps_raw_debug() -> No
         raise AssertionError(f"unexpected query_one({cls})")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         query_one=query_one,
         _debug=lambda key, msg: debug_calls.append((key, msg)),
     )
@@ -1200,6 +1225,7 @@ def _make_agent_load_error_handler(dialog: object) -> tuple[BackendEventHandler,
         raise AssertionError(f"unexpected query_one({cls})")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_loading=True), session=SessionViewState(restoring_session=True)),
         _set_agent_loading=probe.loading.append,
         _set_agent_running=probe.running.append,

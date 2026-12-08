@@ -54,7 +54,9 @@ async def test_main_and_child_approval_edits_reach_their_own_cards(tmp_path, mon
 
     panel = Panel()
     handler = make_backend_handler(
-        SimpleNamespace(_state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _: panel)
+        SimpleNamespace(
+            is_mounted=True, _state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _: panel
+        )
     )
 
     async def approve(event: ApprovalRequest):
@@ -137,7 +139,9 @@ async def test_waiting_approval_keeps_captured_origin_after_unbind(
 
     panel = Panel()
     handler = make_backend_handler(
-        SimpleNamespace(_state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _: panel)
+        SimpleNamespace(
+            is_mounted=True, _state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _: panel
+        )
     )
 
     async def approve(event):

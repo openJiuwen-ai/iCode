@@ -198,3 +198,5 @@ Automation scripts can use the exit status to determine the outcome:
 | `2` | Invalid command-line arguments, such as a missing `--agent`, or both or neither of a prompt and `--task`. The usage message is written to standard error as plain text, even with `--json`. |
 | `124` | An internal operation timed out. `icode run` has no overall time limit for a task. |
 | `130` | The run was interrupted. |
+
+When `icode run -s <id> --json` fails to restore a session (including when history loads but the runtime cannot start), it exits with status 1 and includes the specific error `code` (such as `session_restore_failed` or `workspace_membership_saved_open_failed`), canonical `session_id`, and any configuration repair hint.

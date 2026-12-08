@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -19,7 +20,7 @@ from chrys.app.tui.screens.diff.rollback_modal import (
 from chrys.app.tui.screens.main.engine_read_model import EngineReadModel, EngineSnapshotSource, RollbackReadState
 from chrys.app.tui.screens.main.state import MainScreenServices
 from chrys.app.tui.support.gc_freeze import GcReclaimReason, GcReclaimRequested
-from chrys.foundation.events.types import RollbackResult, UserRollback
+from chrys.foundation.events.types import Error, RollbackResult, SessionTransitionResult, UserRollback, Warning
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.platform import safe_getcwd
@@ -139,7 +140,11 @@ class RollbackController:
         locale_controller: LocaleController | None = None,
         confirm_stopping_background_tasks: Callable[[int], Awaitable[bool]] | None = None,
         is_agent_running: Callable[[], bool] | None = None,
+        finish_transition: Callable[[SessionTransitionResult], Awaitable[None]] | None = None,
+        try_claim_transition: Callable[[], contextlib.AbstractContextManager[object] | None] | None = None,
     ) -> None:
+        self._finish_transition = finish_transition
+        self._try_claim_transition = try_claim_transition
         self._refresh_diff_preview = refresh_diff_preview
         self._services = services
         self._view = view
@@ -458,7 +463,7 @@ class RollbackController:
                         expected_revision,
                     ):
                         return
-                    await self._services.bus.publish(event, raise_handler_errors=True)
+                    await self._publish(event)
                 finally:
                     on_complete()
 
@@ -531,16 +536,48 @@ class RollbackController:
             return
         if not await self._wait_for_lifecycle(read_model, request_owner, captured_lifecycle_task, expected_revision):
             return
-        await self._services.bus.publish(
+        await self._publish(
             UserRollback(
                 target_turn=command.target_turn or 0,
                 relative_turns=command.relative_turns,
                 expected_conversation_revision=expected_revision,
                 revert_changes=True,
                 session_id=request_owner.session_id,
-            ),
-            raise_handler_errors=True,
+            )
         )
+
+    async def _publish(self, command: UserRollback) -> None:
+        claim = self._try_claim_transition() if self._try_claim_transition is not None else contextlib.nullcontext()
+        if claim is None:
+            self._view.notify(
+                _AGENT_RUNNING.bind(),
+                title=ROLLBACK_TITLE.bind(),
+                severity="warning",
+                timeout=3,
+            )
+            return
+        with claim:
+            owner = self._request_owner()
+            try:
+                await self._services.bus.publish(command)
+            finally:
+                result = command.result
+                if result is not None and (result.committed or owner == self._request_owner()):
+                    try:
+                        if result.rollback is not None and result.rollback.reached_target:
+                            await self.on_result(result.rollback, error=result.error)
+                            result = replace(result, error=None)
+                    finally:
+                        if self._finish_transition is not None:
+                            await self._finish_transition(result)
+                        elif result.error is not None:
+                            error = result.error
+                            self._view.notify(
+                                error.display_message or error.message,
+                                title=ROLLBACK_TITLE.bind(),
+                                severity="warning",
+                                timeout=8,
+                            )
 
     async def _may_stop_background_tasks(self, target_turn: int) -> bool:
         confirm = self._confirm_stopping_background_tasks
@@ -747,7 +784,7 @@ class RollbackController:
         )
         return True
 
-    async def on_result(self, event: RollbackResult) -> None:
+    async def on_result(self, event: RollbackResult, *, error: Error | Warning | None = None) -> None:
         """Surface rollback outcomes, refresh welcome state, and restore rolled-back input."""
         # A rollback restores files outside any turn, so no turn end marks the
         # resident ``@`` snapshot stale for it.
@@ -783,9 +820,22 @@ class RollbackController:
             self._render_message(line)
             for line in rollback_file_result_messages(event, self._workspace_cwd() or safe_getcwd())
         )
+        if error is not None:
+            lines.append(self._render_message(error.display_message) if error.display_message else error.message)
+            if error.display_hint is not None:
+                hint = self._render_message(error.display_hint)
+                if hint not in "\n".join(lines):
+                    lines.append(hint)
         failed_count = sum(not result.ok for result in event.restore_results)
-        severity = "warning" if failed_count or event.exclusions or event.warnings else "information"
-        self._view.notify("\n".join(lines), title=ROLLBACK_TITLE.bind(), severity=severity, timeout=4)
+        notice = "\n".join(lines)
+        if error is not None:
+            await self._view.add_error_notice(notice)
+        severity = (
+            "error"
+            if error is not None
+            else ("warning" if failed_count or event.exclusions or event.warnings else "information")
+        )
+        self._view.notify(notice, title=ROLLBACK_TITLE.bind(), severity=severity, timeout=8 if error else 4)
 
         detail = target_desc
         if event.restore_results:

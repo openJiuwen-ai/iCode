@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -379,8 +380,12 @@ async def test_saved_model_restore_changes_nothing_when_start_fails_before_its_c
     monkeypatch.setattr(engine.lifecycle, "start", fail_start)
 
     try:
-        with pytest.raises(RuntimeError, match="start failed"):
-            await engine.on_session_restore(SessionRestore(session_id="restore_me", apply_saved_model=True))
+        await engine.on_session_restore(
+            transition_command := SessionRestore(session_id="restore_me", apply_saved_model=True)
+        )
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("start failed", transition_command.result.error.message)
     finally:
         engine.session.guard.release()
 
@@ -423,8 +428,12 @@ async def test_saved_model_restore_failure_after_executor_install_leaves_a_new_s
     stub_workspace_start(monkeypatch, engine, fail_after_install, close=fake_shutdown)
 
     try:
-        with pytest.raises(RuntimeError, match="post-install failure"):
-            await engine.on_session_restore(SessionRestore(session_id="restore_me", apply_saved_model=True))
+        await engine.on_session_restore(
+            transition_command := SessionRestore(session_id="restore_me", apply_saved_model=True)
+        )
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("post-install failure", transition_command.result.error.message)
     finally:
         engine.session.guard.release()
 
@@ -463,8 +472,12 @@ async def test_saved_model_restore_late_hydrate_failure_leaves_a_new_session(
     monkeypatch.setattr(engine.usage_publisher, "make_usage_event", fail_usage_event)
 
     try:
-        with pytest.raises(RuntimeError, match="late hydrate failure"):
-            await engine.on_session_restore(SessionRestore(session_id="restore_me", apply_saved_model=True))
+        await engine.on_session_restore(
+            transition_command := SessionRestore(session_id="restore_me", apply_saved_model=True)
+        )
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("late hydrate failure", transition_command.result.error.message)
     finally:
         engine.session.guard.release()
 

@@ -100,6 +100,7 @@ from chrys.foundation.config.settings import (
 )
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle, load_settings
 from chrys.foundation.config.spec import SettingOrigin, Source
+from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import Error, Warning
 from chrys.foundation.i18n import Localizer, MessageRef, msg
@@ -1368,6 +1369,8 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         screen.set_startup_agent_loading(True)
         meta = await lookup_session(self._state_store, selector, require_inactive=True)
         if isinstance(meta, MessageRef):
+            if workspace_start:
+                raise RuntimeError(render_str(self.localizer, meta))
             return meta
         await self._dismiss_startup_load_dialog_before_restore(screen)
         try:
@@ -1389,14 +1392,18 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=str(exc))
         if outcome == "restored":
             return None
-        if isinstance(outcome, Error) and outcome.code == "session_in_use":
-            return SESSION_IN_USE.bind(session_id=selector)
-        if isinstance(outcome, Error) and outcome.code == "session_not_found":
-            return SESSION_NOT_FOUND.bind(session_id=selector)
+
+        def error_detail(error: Error) -> str:
+            return with_display_hint(
+                error.message if error.display_message is None else render_str(self.localizer, error.display_message),
+                render_str(self.localizer, error.display_hint) if error.display_hint is not None else None,
+                render=lambda message: render_str(self.localizer, message),
+            )
+
         if workspace_start:
             # --workspace never falls back to another folder or workspace: it exits.
-            if isinstance(outcome, Error) and outcome.display_message is not None:
-                raise RuntimeError(render_str(self.localizer, outcome.display_message))
+            if isinstance(outcome, Error):
+                raise RuntimeError(error_detail(outcome))
             if outcome == "declined":
                 status = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_DECLINED.bind())
                 restart = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_RESTART.bind())
@@ -1407,14 +1414,13 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                     _WORKSPACE_SESSION_RESTORE_FAILED.bind(session_id=session_short_id(meta.session_id)),
                 )
             )
+        if isinstance(outcome, Error) and outcome.code == "session_in_use":
+            return SESSION_IN_USE.bind(session_id=selector)
+        if isinstance(outcome, Error) and outcome.code == "session_not_found":
+            return SESSION_NOT_FOUND.bind(session_id=selector)
         if isinstance(outcome, Error):
             # A workspace or settings error carries its own text; the startup message still names the session.
-            error = (
-                outcome.message
-                if outcome.display_message is None
-                else render_str(self.localizer, outcome.display_message)
-            )
-            return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=error)
+            return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=error_detail(outcome))
         return _SESSION_RESTORE_FALLBACK.bind(session_id=selector)
 
     async def _dismiss_startup_load_dialog_before_restore(self, screen: MainScreen) -> None:
