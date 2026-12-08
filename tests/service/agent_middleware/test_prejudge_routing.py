@@ -742,10 +742,17 @@ async def test_review_p2_dec07_approval(monkeypatch, caplog, mode, matches, comm
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
-async def test_review_p2_leading_redirection_approval(monkeypatch, caplog, mode, matches):
-    await _assert_carrier_sensitivity(
-        monkeypatch, caplog, mode, matches, "<fixture.txt time printf café", "time", "unresolved"
-    )
+@pytest.mark.parametrize(
+    ("command", "ordinary_review"),
+    [
+        pytest.param("<fixture.txt time printf café", None, id="literal"),
+        pytest.param('<"$FIXTURE_PATH" time printf café', ShellReviewReason.UNRESOLVED_SYNTAX, id="variable"),
+        pytest.param("FIXTURE_MODE=1 <fixture.txt time printf café", None, id="assignment"),
+    ],
+)
+async def test_review_p2_leading_redirection_approval(monkeypatch, caplog, mode, matches, command, ordinary_review):
+    assert shell_command_review_reason(command, shell_name="bash") is ordinary_review
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, matches, command, "time", "unresolved")
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
@@ -1065,8 +1072,18 @@ async def _assert_carrier_sensitivity(
         "printf fixture | source /dev/stdin",
         "bash -c - 'printenv PR_DEC03_FIXTURE'",
         "busybox printenv PR_DEC03_FIXTURE",
+        '<"$FIXTURE_PATH" time printf café',
+        "FIXTURE_MODE=1 <fixture.txt time printf café",
     ],
-    ids=["existing", "child_source_input", "stream_source_carrier", "review_p2_bash", "review_p2_busybox"],
+    ids=[
+        "existing",
+        "child_source_input",
+        "stream_source_carrier",
+        "review_p2_bash",
+        "review_p2_busybox",
+        "leading_redirection_variable",
+        "leading_redirection_assignment",
+    ],
 )
 async def test_bypass_skips_invalid_policy_loading_and_shadow(monkeypatch, caplog, command):
     def forbidden_loader(_):

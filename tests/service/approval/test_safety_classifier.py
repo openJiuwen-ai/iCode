@@ -458,7 +458,11 @@ def test_review_p2_dec07_decoded_prefix_is_checked_before_uncertainty():
     ("command", "expected"),
     [
         ("<fixture.txt time printf café", None),
+        ('<"$FIXTURE_PATH" time printf café', None),
+        ("FIXTURE_MODE=1 <fixture.txt time printf café", None),
         ("2>fixture.txt time printf café", None),
+        ('<"${FIXTURE_PATH}" printf café time', False),
+        ("FIXTURE_MODE=1 <time printf café", False),
         ("<time printf café time", False),
         ("""'>' fixture.txt time printf café""", False),
         ("2 >fixture.txt time printf café", False),

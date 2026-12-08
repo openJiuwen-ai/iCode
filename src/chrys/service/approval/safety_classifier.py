@@ -87,7 +87,9 @@ _SENSITIVE_ENV_NAME_RE = re.compile(
     """
 )
 _WINDOWS_ENV_REFERENCE_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
-_POSIX_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_POSIX_VARIABLE = rf"(?:\${_NAME}|\$\{{{_NAME}\}})"
+_POSIX_ENV_ASSIGNMENT_RE = re.compile(rf"{_NAME}=.*")
 _POSIX_COMMAND_OPERATORS = frozenset({";", "&", "&&", "|", "|&", "||", "\n"})
 POSIX_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "tcsh", "csh"})
 # Keep the expanded shell recognition exclusive to Structured Pre-Judge.
@@ -157,11 +159,16 @@ _COMPOUND_HEADS = frozenset(
         "function",
     }
 )
-# Account for literal redirection operands only. The fallback uses the resulting
-# command position as evidence of a carrier, never as certified argv.
+# Skip assignments and redirections with literals or simple variable references.
+# The resulting command position is evidence of a carrier, never certified argv.
+_POSIX_PREFIX_WORD_PART = (
+    rf"""(?:'[^']*'|"(?:[^"\\$`]|\\[^\n]|{_POSIX_VARIABLE})*"|"""
+    rf"""\\[^\n]|{_POSIX_VARIABLE}|[^\s'"\\$`<>()|;&])"""
+)
 _LEADING_REDIRECTIONS_RE = re.compile(
+    rf"(?:[ \t]*{_NAME}={_POSIX_PREFIX_WORD_PART}*+(?=[ \t<>]))*"
     r"""(?:[ \t]*(?:&>>?|[0-9]*(?:<>|>>|[<>]&|[<>](?![<>])))[ \t]*"""
-    r"""(?:'[^']*'|"(?:[^"\\$`]|\\[^\n])*"|\\[^\n]|[^\s'"\\$`<>()|;&])++(?=[ \t<>]|$))+"""
+    rf"{_POSIX_PREFIX_WORD_PART}++(?=[ \t<>]|$))+"
 )
 _CARRIER_OPTIONS = {
     "builtin": (set(), set()),
@@ -1141,8 +1148,6 @@ def _posix_indirection_review_reason(command: str, *, shell_name: str, depth: in
     return reason
 
 
-_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
-_POSIX_VARIABLE = rf"(?:\${_NAME}|\$\{{{_NAME}\}})"
 _SIMPLE_POSIX_ECHO = re.compile(rf'echo[ \t]+(?:{_POSIX_VARIABLE}|"{_POSIX_VARIABLE}")')
 _SIMPLE_CMD_ECHO = re.compile(r"echo[ \t]+[A-Za-z0-9 \t.,:_+!?%\-]+", re.IGNORECASE)
 _SIMPLE_POWERSHELL_COMPARISON = re.compile(rf"Compare-Object(?:[ \t]+\${_NAME})+", re.IGNORECASE)
