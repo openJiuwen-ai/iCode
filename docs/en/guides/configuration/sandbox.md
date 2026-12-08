@@ -98,7 +98,7 @@ With `host`, this is not a read-isolated sandbox. The sandbox does not mount the
 
 `sandbox.network` applies only to the sandbox iCode starts itself. When `sandbox.url` is set, the service at that URL decides what network the command has.
 
-A host service that replaces its listening socket at the same path is treated as a new listener, even when the filesystem reuses the old socket file’s attributes. A sandbox that can reach the replacement is stopped and replaced before the next command.
+A host service that replaces its listening socket at the same path is treated as a new listener, even when the filesystem reuses the old socket file’s attributes. A sandbox that can reach the replacement is stopped and replaced before the next command. Ordinary accepted connections to an unchanged listener do not trigger replacement.
 
 ## Memory and processes
 

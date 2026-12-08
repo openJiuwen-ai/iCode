@@ -522,3 +522,57 @@ def test_socket_replacement_does_not_reuse_a_cover_when_file_identity_repeats(
         assert guard.exposed(table) == path
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("kind", ["0001", "0005"])
+def test_the_socket_table_distinguishes_listeners_from_accepted_connections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    from jiuwenbox.server.runtime import process as process_module
+
+    table = tmp_path / "unix"
+    table.write_text(
+        "Num RefCount Protocol Flags Type St Inode Path\n"
+        f"0: 00000002 00000000 00010000 {kind} 01 11 /srv/service.sock\n"
+        f"0: 00000003 00000000 00000000 {kind} 03 12 /srv/service.sock\n"
+        f"0: 00000002 00000000 00000000 {kind} 01 13 /srv/not-listening.sock\n"
+        "0: 00000002 00000000 00000000 0002 01 14 /srv/datagram.sock\n"
+        "0: 00000002 00000000 00000000 0002 03 15 /srv/connected-datagram.sock\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(process_module, "_PROC_NET_UNIX", str(table))
+    assert process_module._host_unix_sockets() == [
+        ("11", "/srv/service.sock"),
+        ("14", "/srv/datagram.sock"),
+        ("15", "/srv/connected-datagram.sock"),
+    ]
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/net/unix"), reason="the socket table is Linux's")
+@pytest.mark.parametrize("kind", [socket.SOCK_STREAM, socket.SOCK_SEQPACKET], ids=["stream", "seqpacket"])
+def test_accepted_host_connections_do_not_replace_a_socket_cover(short_dir: Path, kind: int) -> None:
+    from jiuwenbox.server.runtime import process as process_module
+    from jiuwenbox.supervisor.bwrap import BwrapConfig
+
+    workspace, path = _workspace(short_dir)
+    with socket.socket(socket.AF_UNIX, kind) as server:
+        server.bind(path)
+        server.listen(1)
+        _argv, view = BwrapConfig(
+            command=["true"], rw_binds=[(workspace, workspace)], host_sockets=[path]
+        ).to_args_with_view()
+        guard = process_module._SocketGuard.covering(view)
+        identity = process_module._socket_identity(path)
+        assert guard.exposed(process_module._host_unix_sockets()) is None
+        with socket.socket(socket.AF_UNIX, kind) as client:
+            client.connect(path)
+            accepted, _address = server.accept()
+            with accepted:
+                assert process_module._socket_identity(path) == identity
+                assert guard.exposed(process_module._host_unix_sockets()) is None
+                # A real replacement is still reported while an old connection survives.
+                os.unlink(path)
+                with socket.socket(socket.AF_UNIX, kind) as replacement:
+                    replacement.bind(path)
+                    replacement.listen(1)
+                    assert guard.exposed(process_module._host_unix_sockets()) == path
