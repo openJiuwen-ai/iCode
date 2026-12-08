@@ -916,9 +916,14 @@ async def test_answer_does_not_wait_for_saves_in_completion_order(
             "First?",
             "Second?",
         ]
+        await click_when_settled(session.pilot, "#btw-close")
+        await wait_for(lambda: not panel.display, pilot=session.pilot)
         session.chat.load_text("/btw")
         session.bar.submit_input()
-        await wait_for(lambda: str(panel.query_one("#btw-position", Static).content) == "2/2", pilot=session.pilot)
+        await wait_for(
+            lambda: panel.display and str(panel.query_one("#btw-position", Static).content) == "2/2",
+            pilot=session.pilot,
+        )
         assert shown_question(panel) == "Second?"
 
 

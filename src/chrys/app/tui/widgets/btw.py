@@ -1118,6 +1118,7 @@ class BtwPanel(Vertical):
     def show_history_notice(self, request_id: str, *, loading: bool = False, reveal: bool = True) -> None:
         self._reset_round_tracking()
         self.request_id = request_id
+        self.thread_id = ""
         self.running = False
         self._stop_thinking()
         self._show("", None, request_id)
