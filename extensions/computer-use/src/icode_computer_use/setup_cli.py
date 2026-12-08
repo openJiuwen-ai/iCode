@@ -1,0 +1,408 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Standalone CLI (``icode-cua-setup``) to check, build, or install the native ``icode-cua-helper`` binary.
+
+Security invariants:
+- Single-pass copy+hash into a private staging file (held via ``mkstemp`` fd, never reopened by path),
+  eliminating hash-vs-install TOCTOU races.
+- Handshake probe (``hello`` + ``version`` + ``permission_ok`` + ``shutdown`` + exit code 0) runs on the
+  staging binary BEFORE atomic ``os.replace()``, so a broken binary never overwrites a working install.
+- Remote ``--install-from`` requires ``https://`` (including across redirects) and ``--sha256``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.request
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, BinaryIO, cast
+
+from .helper.process import (
+    default_user_helper_dir,
+    discover_helper,
+    which_trusted,
+    windows_hidden_kwargs,
+    windows_system_exe,
+)
+
+_MAX_BINARY_BYTES = 64 * 1024 * 1024  # 64 MiB ceiling for helper binaries
+
+
+def _exe_name() -> str:
+    return "icode-cua-helper.exe" if sys.platform == "win32" else "icode-cua-helper"
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if not newurl.startswith("https://"):
+            raise ValueError(f"Refusing non-HTTPS redirect to {newurl!r}.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _stage_stream_and_hash(stream: BinaryIO, dest_dir: Path) -> tuple[Path, str]:
+    """Read *stream* once into a private staging file inside *dest_dir*, returning ``(staged_path, sha256)``."""
+    dest_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=".cua-helper-", suffix=".tmp", dir=str(dest_dir))
+    staged = Path(tmp_name)
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while chunk := stream.read(65536):
+                total += len(chunk)
+                if total > _MAX_BINARY_BYTES:
+                    raise ValueError(f"Helper binary exceeded {_MAX_BINARY_BYTES} bytes limit.")
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+        if sys.platform != "win32":
+            os.chmod(staged, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+        return staged, digest.hexdigest()
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _kill_probe_tree(proc: subprocess.Popen[bytes]) -> None:
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [windows_system_exe("System32", "taskkill.exe"), "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+                **windows_hidden_kwargs(),
+            )
+    else:
+        posix_os = cast(Any, os)
+        with contextlib.suppress(OSError):
+            posix_os.killpg(proc.pid, 9)
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
+def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str]:
+    """Run sequential ``hello`` -> reply -> ``shutdown`` -> reply -> exit handshake with bounded tree kill."""
+    hidden = windows_hidden_kwargs()
+    proc = subprocess.Popen(
+        [str(binary)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=sys.platform != "win32",
+        creationflags=int(hidden.get("creationflags", 0)) if sys.platform == "win32" else 0,
+        startupinfo=hidden.get("startupinfo") if sys.platform == "win32" else None,
+    )
+    result_box: list[tuple[int, str, str]] = []
+    err_box: list[BaseException] = []
+
+    def _io_worker() -> None:
+        lines: list[str] = []
+        try:
+            if proc.stdin is None or proc.stdout is None or proc.stderr is None:
+                raise OSError("Helper stdio pipes were not created.")
+            proc.stdin.write(b'{"id": 1, "method": "hello", "params": {}}\n')
+            proc.stdin.flush()
+            first = proc.stdout.readline(1024 * 1024)
+            if first:
+                lines.append(first.decode("utf-8", errors="replace"))
+            proc.stdin.write(b'{"id": 2, "method": "shutdown", "params": {}}\n')
+            proc.stdin.flush()
+            second = proc.stdout.readline(1024 * 1024)
+            if second:
+                lines.append(second.decode("utf-8", errors="replace"))
+            proc.stdin.close()
+            stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+            rc = proc.wait(timeout=max(0.5, timeout))
+            result_box.append((rc, "".join(lines), stderr_text))
+        except BaseException as exc:  # noqa: BLE001
+            err_box.append(exc)
+
+    worker = threading.Thread(target=_io_worker, name="cua-probe-io", daemon=True)
+    worker.start()
+    worker.join(timeout=timeout)
+    if worker.is_alive():
+        _kill_probe_tree(proc)
+        worker.join(timeout=0.5)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    pipe.close()
+        raise subprocess.TimeoutExpired([str(binary)], timeout)
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+            with contextlib.suppress(OSError, ValueError):
+                pipe.close()
+    if err_box:
+        raise err_box[0]
+    if not result_box:
+        raise OSError("Helper handshake produced no result.")
+    return result_box[0]
+
+
+def _probe_helper(binary: Path) -> tuple[bool, str]:
+    """Run a strict ``hello`` + ``shutdown`` JSONL handshake and verify version, permission_ok, and exit 0."""
+    try:
+        rc, stdout_text, stderr_text = _run_handshake(binary, timeout=5.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Failed to execute helper {binary}: {exc}"
+    if rc != 0:
+        err_out = stderr_text.strip()
+        return False, f"Helper exited with non-zero code {rc}: {err_out}"
+
+    replies: dict[int, dict[str, Any]] = {}
+    for ln in stdout_text.splitlines():
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError as exc:
+            return False, f"Helper returned invalid JSONL line: {exc}"
+        if not isinstance(obj, dict):
+            return False, "Helper returned non-object JSONL reply."
+        if "id" in obj:
+            raw_id = obj["id"]
+            if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+                return False, f"Helper returned invalid non-integer reply id: {raw_id!r}"
+            replies[raw_id] = obj
+
+    hello = replies.get(1)
+    if not hello or hello.get("ok") is not True:
+        return False, f"Helper hello failed: {hello}"
+    result = hello.get("result")
+    if not isinstance(result, dict):
+        return False, f"Helper hello returned malformed result: {hello}"
+    raw_version = result.get("version")
+    version = raw_version.strip() if isinstance(raw_version, str) else ""
+    if not version:
+        return False, "Helper hello omitted required string 'version' field."
+    state = result.get("state")
+    if not isinstance(state, dict):
+        return False, "Helper hello omitted required 'state' object."
+    raw_platform = state.get("platform")
+    platform_name = raw_platform.strip() if isinstance(raw_platform, str) and raw_platform.strip() else "unknown"
+    if state.get("permission_ok") is not True:
+        hint = str(state.get("permission_hint") or "platform backend unavailable")
+        return False, f"Helper reported permission_ok!=true on {platform_name}: {hint}"
+
+    shutdown = replies.get(2)
+    if not shutdown or shutdown.get("ok") is not True or not isinstance(shutdown.get("result"), dict):
+        return False, f"Helper shutdown handshake failed: {shutdown}"
+    if shutdown["result"].get("shutdown") is not True:
+        return False, f"Helper did not confirm shutdown: {shutdown}"
+
+    return True, f"platform={platform_name} version={version}"
+
+
+def _install_from_staged(
+    staged: Path,
+    actual_sha256: str,
+    expected_sha256: str,
+    install_dir: Path,
+    *,
+    skip_probe: bool = False,
+) -> int:
+    """Verify hash & probe on *staged* BEFORE atomically replacing the live helper binary."""
+    dest = install_dir / _exe_name()
+    try:
+        if expected_sha256 and actual_sha256 != expected_sha256:
+            print(
+                f"FAIL: SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}",
+                file=sys.stderr,
+            )
+            return 1
+        detail = ""
+        if not skip_probe:
+            ok, detail = _probe_helper(staged)
+            if not ok:
+                print(
+                    f"FAIL: Staged helper failed handshake probe (existing install untouched): {detail}",
+                    file=sys.stderr,
+                )
+                return 1
+        os.replace(staged, dest)
+    finally:
+        # Clean up staged file on any error/mismatch/probe failure (no-op after successful os.replace).
+        staged.unlink(missing_ok=True)
+    if detail:
+        print(f"Installed & verified: {dest} ({detail}, sha256={actual_sha256})")
+    else:
+        print(f"Installed: {dest} (sha256={actual_sha256})")
+    return 0
+
+
+def _cmd_check(configured_path: str) -> int:
+    helper = discover_helper(configured_path)
+    if helper is None:
+        print(
+            "icode-cua-helper NOT found.\n"
+            "Install one via:\n"
+            "  icode-cua-setup --build [--source-dir <path-to-cua-helper>]\n"
+            "  icode-cua-setup --install-from <path-or-https-url> --sha256 <hex>\n"
+            "Or point ICODE_CUA_HELPER=/path/to/icode-cua-helper",
+            file=sys.stderr,
+        )
+        return 2
+    ok, detail = _probe_helper(helper)
+    if not ok:
+        print(f"FAIL: Found helper at {helper}, but probe failed: {detail}", file=sys.stderr)
+        return 1
+    print(f"OK: {helper} ({detail})")
+    return 0
+
+
+def _find_manifest(source_dir: str) -> Path | None:
+    if source_dir:
+        candidate = Path(source_dir).expanduser().resolve()
+        if candidate.is_file() and candidate.name == "Cargo.toml":
+            return candidate
+        for sub in (candidate / "Cargo.toml", candidate / "native" / "cua-helper" / "Cargo.toml"):
+            if sub.is_file():
+                return sub
+        return None
+    ext_root = Path(__file__).resolve().parents[2]
+    for candidate in (
+        ext_root / "native" / "cua-helper" / "Cargo.toml",
+        Path.cwd() / "native" / "cua-helper" / "Cargo.toml",
+        Path.cwd() / "extensions" / "computer-use" / "native" / "cua-helper" / "Cargo.toml",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _cmd_build(source_dir: str, install_dir: Path) -> int:
+    manifest = _find_manifest(source_dir)
+    if manifest is None:
+        print(
+            "FAIL: Could not locate native/cua-helper/Cargo.toml. "
+            "Pure-Python wheel installs do not bundle Rust sources; pass --source-dir <path-to-cua-helper> "
+            "or use --install-from <binary-or-https-url>.",
+            file=sys.stderr,
+        )
+        return 2
+    cargo = which_trusted("cargo")
+    if cargo is None:
+        print("FAIL: Rust toolchain ('cargo') not found on PATH. Install from https://rustup.rs/.", file=sys.stderr)
+        return 2
+    cmd = [cargo, "build", "--release", "--manifest-path", str(manifest)]
+    if (manifest.parent / "Cargo.lock").is_file():
+        cmd.append("--locked")
+    print(f"Building native helper from {manifest} ...")
+    res = subprocess.run(cmd, cwd=str(manifest.parent), stdin=subprocess.DEVNULL, check=False)
+    if res.returncode != 0:
+        return res.returncode
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        raw_target = Path(env_target).expanduser()
+        target_dir = raw_target if raw_target.is_absolute() else (manifest.parent / raw_target).resolve()
+    else:
+        target_dir = manifest.parent / "target"
+    built = target_dir / "release" / _exe_name()
+    if not built.is_file():
+        print(f"FAIL: Build succeeded but expected binary not found at {built}", file=sys.stderr)
+        return 1
+    with open(built, "rb") as src:
+        staged, digest = _stage_stream_and_hash(src, install_dir)
+    return _install_from_staged(staged, digest, "", install_dir, skip_probe=False)
+
+
+def _cmd_install_from(source: str, expected_sha256: str, install_dir: Path, *, skip_probe: bool = False) -> int:
+    expected = expected_sha256.strip().lower()
+    is_url = source.startswith(("https://", "http://"))
+    if is_url:
+        if not source.startswith("https://"):
+            print("FAIL: Remote helper downloads must use https:// URLs.", file=sys.stderr)
+            return 2
+        if not expected:
+            print(
+                "FAIL: Remote --install-from downloads require --sha256 <hex> for integrity verification.",
+                file=sys.stderr,
+            )
+            return 2
+        opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+        req = urllib.request.Request(source, headers={"User-Agent": "icode-cua-setup/0.1"})
+        try:
+            with opener.open(req, timeout=60) as resp:
+                staged, actual = _stage_stream_and_hash(resp, install_dir)
+        except (OSError, ValueError) as exc:
+            print(f"FAIL: Download error: {exc}", file=sys.stderr)
+            return 1
+    else:
+        local_path = Path(source).expanduser().resolve()
+        if not local_path.is_file():
+            print(f"FAIL: Local helper file not found: {local_path}", file=sys.stderr)
+            return 2
+        try:
+            with open(local_path, "rb") as src:
+                staged, actual = _stage_stream_and_hash(src, install_dir)
+        except (OSError, ValueError) as exc:
+            print(f"FAIL: Failed reading local helper file: {exc}", file=sys.stderr)
+            return 1
+    return _install_from_staged(staged, actual, expected, install_dir, skip_probe=skip_probe)
+
+
+def _cmd_uninstall(install_dir: Path) -> int:
+    target = install_dir / _exe_name()
+    if not target.exists():
+        print(f"No helper binary present at {target}")
+        return 0
+    target.unlink()
+    print(f"Removed {target}")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="icode-cua-setup",
+        description="Manage the standalone native icode-cua-helper binary for icode-computer-use.",
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true", help="Locate and handshake-probe the active native helper")
+    group.add_argument("--build", action="store_true", help="Compile native/cua-helper with cargo and install it")
+    group.add_argument("--install-from", metavar="PATH_OR_HTTPS_URL", help="Install a prebuilt helper binary")
+    group.add_argument("--uninstall", action="store_true", help="Remove the user-installed helper binary")
+    parser.add_argument("--source-dir", default="", help="Path to native/cua-helper directory (with --build)")
+    parser.add_argument("--sha256", default="", help="Expected SHA-256 hex digest (required for https:// URLs)")
+    parser.add_argument(
+        "--install-dir",
+        default="",
+        help=f"Target directory (default: {default_user_helper_dir()})",
+    )
+    parser.add_argument(
+        "--no-probe", action="store_true", help="Skip hello/shutdown handshake verification after install"
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    install_dir = Path(args.install_dir).expanduser() if args.install_dir else default_user_helper_dir()
+
+    if args.build:
+        return _cmd_build(args.source_dir, install_dir)
+    if args.install_from:
+        return _cmd_install_from(args.install_from, args.sha256, install_dir, skip_probe=args.no_probe)
+    if args.uninstall:
+        return _cmd_uninstall(install_dir)
+    return _cmd_check(os.environ.get("ICODE_CUA_HELPER", ""))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

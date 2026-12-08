@@ -1,0 +1,579 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""JSONL stdio ``HelperDriver`` with orthogonal OS-ownership liveness, late-spawn reaping, and bounded frames.
+
+Key lifecycle invariants:
+- ``is_open`` reflects REAL live ownership: True while a spawn is pending OR an OS child process
+  tree is still alive. Setting ``_closing = True`` rejects new requests immediately WITHOUT ever
+  masking a live OS process or pending spawn from ``ComputerRegistry``'s exit confirmation.
+- ``spawn_helper`` runs inside an owned task that checks ``_closing`` the moment it returns and
+  reaps any late-arriving ``ChildProcess`` before clearing pending state.
+- ``stdout`` is closed ONLY after the child exits and the reader thread is joined, avoiding
+  Windows ``readline()`` / ``close()`` deadlocks.
+- JSONL lines are bounded (``MAX_RPC_LINE_BYTES``) and screenshot base64 decoding runs off the
+  event loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any, cast
+
+from ..policy import ComputerConfig, Owner
+from ..protocol import (
+    ActionOutcome,
+    AppAction,
+    AppListOutcome,
+    ClipboardAction,
+    ClipboardOutcome,
+    ComputerError,
+    DesktopState,
+    ErrorCode,
+    NormalizedStep,
+    ObserveOutcome,
+    ObserveRequest,
+    ScreenshotOutcome,
+    StopReason,
+    WaitRequest,
+)
+from ._wire import (
+    MAX_SCREENSHOT_BYTES,
+    VALID_ERROR_CODES,
+    VALID_STOP_REASONS,
+    decode_screenshot_sync,
+    parse_state,
+    parse_step_report,
+    parse_window,
+    serialize_step,
+)
+from .process import ChildProcess, discover_helper, spawn_helper
+
+logger = logging.getLogger(__name__)
+
+MAX_RPC_LINE_BYTES = 32 * 1024 * 1024  # 32 MiB ceiling per JSONL reply frame
+# Only IO-control methods handled directly by the helper's IO thread (never queued on worker)
+# are exempt from closing rejection and unsettled-worker tracking. ``release_held_inputs`` runs
+# on the worker thread and MUST be tracked as an unsettled RPC!
+_IO_CONTROL_METHODS: frozenset[str] = frozenset({"cancel", "shutdown"})
+
+__all__ = ["MAX_RPC_LINE_BYTES", "MAX_SCREENSHOT_BYTES", "HelperDriver"]
+
+
+_parse_state = parse_state
+_parse_window = parse_window
+_parse_step_report = parse_step_report
+_serialize_step = serialize_step
+_decode_screenshot_sync = decode_screenshot_sync
+_VALID_ERROR_CODES = VALID_ERROR_CODES
+_VALID_STOP_REASONS = VALID_STOP_REASONS
+
+
+class HelperDriver:
+    """Drives one ``icode-cua-helper`` subprocess via newline-delimited JSON-RPC over stdin/stdout."""
+
+    def __init__(self, owner: Owner, config: ComputerConfig, *, helper_argv: Sequence[str] | None = None) -> None:
+        self._owner = owner
+        self._config = config
+        self._helper_argv = list(helper_argv) if helper_argv is not None else None
+        self._proc: ChildProcess | None = None
+        self._proc_lock = threading.Lock()
+        self._spawn_inflight = False
+        self._spawn_done = threading.Event()
+        self._spawn_done.set()
+        self._spawn_task: asyncio.Task[ChildProcess] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._on_disconnect: Callable[[], None] | None = None
+        self._disconnect_notified = False
+        self._closing = False
+        self._state: DesktopState | None = None
+        self._next_id = 0
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._unsettled_rpcs: set[int] = set()
+        self._cancelled_rpc_ids: set[int] = set()
+        self._pending_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._reader_thread: threading.Thread | None = None
+        self._log_dir: Path | None = None
+
+    @property
+    def pid(self) -> int | None:
+        with self._proc_lock:
+            return self._proc.pid if self._proc is not None else None
+
+    @property
+    def is_open(self) -> bool:
+        """True while a spawn is pending OR an OS process tree is still alive (NEVER masked by ``_closing``)."""
+        with self._proc_lock:
+            if self._spawn_inflight:
+                return True
+            proc = self._proc
+        return proc is not None and proc.alive
+
+    def peek_state(self) -> DesktopState | None:
+        return self._state if not self._closing else None
+
+    def _resolve_argv(self) -> list[str]:
+        if self._helper_argv is not None:
+            return list(self._helper_argv)
+        binary = discover_helper(self._config.helper_path)
+        if binary is None:
+            raise ComputerError(
+                "unavailable",
+                "Native CUA helper binary ('icode-cua-helper') not found. Run 'icode-cua-setup --build', "
+                "'icode-cua-setup --install-from <path-or-https-url> --sha256 <hex>', or set ICODE_CUA_HELPER.",
+            )
+        return [str(binary)]
+
+    def _spawn_owned_sync(self, argv: list[str], log_path: Path) -> ChildProcess:
+        """Worker thread: run ``spawn_helper`` and atomically hand off or reap if closed while spawning."""
+        try:
+            proc = spawn_helper(argv, log_path=log_path)
+        except BaseException:
+            with self._proc_lock:
+                self._spawn_inflight = False
+                self._spawn_done.set()
+            raise
+
+        with self._proc_lock:
+            self._proc = proc
+            closing_already = self._closing
+            self._spawn_inflight = False
+            self._spawn_done.set()
+
+        if closing_already:
+            # Late-arriving spawn after cancel/close: reap synchronously right here.
+            proc.terminate_tree_sync(timeout=3.0)
+            if not proc.alive:
+                proc.close_stdout()
+                with self._proc_lock:
+                    if self._proc is proc:
+                        self._proc = None
+                self._cleanup_log_dir()
+            raise ComputerError("unavailable", "Native CUA helper closed during startup.")
+        return proc
+
+    async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
+        with self._proc_lock:
+            if self._proc is not None or self._spawn_inflight:
+                raise ComputerError("unavailable", "HelperDriver was already started.")
+            self._closing = False
+            self._disconnect_notified = False
+            self._spawn_inflight = True
+            self._spawn_done.clear()
+
+        self._loop = asyncio.get_running_loop()
+        self._on_disconnect = on_disconnect
+        try:
+            argv = self._resolve_argv()
+            self._log_dir = Path(tempfile.mkdtemp(prefix="icode-cua-helper-"))
+            log_path = self._log_dir / "helper.stderr.log"
+        except BaseException:
+            with self._proc_lock:
+                self._spawn_inflight = False
+                self._spawn_done.set()
+            await asyncio.to_thread(self._cleanup_log_dir)
+            raise
+
+        spawn_task: asyncio.Task[ChildProcess] = asyncio.ensure_future(
+            asyncio.to_thread(self._spawn_owned_sync, argv, log_path)
+        )
+        self._spawn_task = spawn_task
+        spawn_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+
+        try:
+            proc = await asyncio.shield(spawn_task)
+            with self._proc_lock:
+                if self._closing:
+                    raise ComputerError("unavailable", "Native CUA helper closed during startup.")
+            self._reader_thread = threading.Thread(
+                target=self._reader_main,
+                args=(proc,),
+                name=f"cua-helper-reader-{proc.pid}",
+                daemon=True,
+            )
+            self._reader_thread.start()
+            hello = await self._rpc(
+                "hello",
+                {
+                    "allow_elevated": self._config.allow_elevated,
+                    "blocked_apps": sorted(self._config.blocked_apps),
+                    "allowed_apps": sorted(self._config.allowed_apps),
+                    "blocked_hotkeys": sorted(self._config.blocked_hotkeys),
+                },
+            )
+            self._state = _parse_state(hello.get("state"))
+        except BaseException:
+            with self._proc_lock:
+                self._closing = True
+            with contextlib.suppress(BaseException):
+                # Never lose cancellation or original startup error; late-spawn reaper stays armed.
+                await self.close()
+            raise
+
+    def _notify_disconnect(self) -> None:
+        if self._closing or self._disconnect_notified:
+            return
+        self._disconnect_notified = True
+        cb = self._on_disconnect
+        loop = self._loop
+        if cb is not None and loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(cb)
+
+    def _fail_all_pending(self, reason: str) -> None:
+        with self._pending_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        for fut in pending:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(
+                    lambda f=fut: None if f.done() else f.set_exception(ComputerError("unavailable", reason))
+                )
+
+    def _reader_main(self, proc: ChildProcess) -> None:
+        try:
+            stdout = proc.stdout
+            while True:
+                line = stdout.readline(MAX_RPC_LINE_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > MAX_RPC_LINE_BYTES or (not line.endswith(b"\n") and len(line) >= MAX_RPC_LINE_BYTES):
+                    logger.error(
+                        "CUA helper (pid=%d) exceeded max RPC line size (%d bytes); terminating",
+                        proc.pid,
+                        MAX_RPC_LINE_BYTES,
+                    )
+                    proc.terminate_tree_sync(timeout=2.0)
+                    self._fail_all_pending("Native CUA helper reply exceeded maximum frame size.")
+                    break
+                try:
+                    msg = json.loads(line.decode("utf-8"))
+                except UnicodeDecodeError, json.JSONDecodeError:
+                    logger.warning("Ignoring malformed JSON line from CUA helper (pid=%d)", proc.pid)
+                    continue
+                if not isinstance(msg, dict) or "id" not in msg:
+                    continue
+                req_id = int(msg["id"])
+                with self._pending_lock:
+                    fut = self._pending.pop(req_id, None)
+                    self._unsettled_rpcs.discard(req_id)
+                    self._cancelled_rpc_ids.discard(req_id)
+                loop = self._loop
+                if fut is not None and loop is not None and not loop.is_closed():
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(lambda f=fut, m=msg: None if f.done() else f.set_result(m))
+        except OSError, ValueError:
+            pass
+        finally:
+            self._fail_all_pending("Native CUA helper process disconnected unexpectedly.")
+            with self._proc_lock:
+                closing = self._closing
+                if self._reader_thread is threading.current_thread():
+                    self._reader_thread = None
+            if closing and not proc.alive:
+                proc.close_stdout()
+                with self._proc_lock:
+                    if self._proc is proc:
+                        self._proc = None
+            self._notify_disconnect()
+
+    def _write_line(self, proc: ChildProcess, req_id: int, is_control: bool, payload: bytes) -> None:
+        with self._write_lock:
+            with self._proc_lock:
+                cur_proc = self._proc
+                closing = self._closing
+            if cur_proc is not proc or not proc.alive:
+                raise ComputerError("unavailable", "Native CUA helper is not running.")
+            if not is_control:
+                with self._pending_lock:
+                    cancelled = req_id in self._cancelled_rpc_ids
+                if closing or cancelled:
+                    raise ComputerError("unavailable", "Native CUA helper RPC cancelled before write.")
+            view = memoryview(payload)
+            written = 0
+            try:
+                while written < len(view):
+                    n = proc.stdin.write(view[written:])
+                    if n is None or n <= 0:
+                        raise OSError("Short write (0 bytes) to CUA helper stdin.")
+                    written += n
+                proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise ComputerError("unavailable", f"Failed writing to CUA helper: {exc}") from exc
+
+    async def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        with self._proc_lock:
+            closing = self._closing
+            proc = self._proc
+        if closing and method not in _IO_CONTROL_METHODS:
+            raise ComputerError("unavailable", "Native CUA helper is closing.")
+        loop = self._loop
+        if proc is None or loop is None or not proc.alive:
+            raise ComputerError("unavailable", "Native CUA helper is not running.")
+        is_control = method in _IO_CONTROL_METHODS
+        with self._pending_lock:
+            self._next_id += 1
+            req_id = self._next_id
+        # Serialize BEFORE registering pending/unsettled state so lone surrogates never leak RPC slots.
+        try:
+            wire = (json.dumps({"id": req_id, "method": method, "params": params}, ensure_ascii=False) + "\n").encode(
+                "utf-8"
+            )
+        except (TypeError, ValueError, UnicodeEncodeError) as exc:
+            raise ComputerError("bad_request", f"Invalid RPC payload for {method!r}: {exc}") from exc
+        with self._pending_lock:
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._pending[req_id] = fut
+            if not is_control:
+                self._unsettled_rpcs.add(req_id)
+        try:
+            await asyncio.to_thread(self._write_line, proc, req_id, is_control, wire)
+            reply = await fut
+        except BaseException:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+                if not is_control and req_id in self._unsettled_rpcs:
+                    self._cancelled_rpc_ids.add(req_id)
+            raise
+        if not reply.get("ok", False):
+            err_raw = reply.get("error")
+            err: Mapping[str, Any] = err_raw if isinstance(err_raw, Mapping) else {}
+            code_raw = str(err.get("code", "unavailable"))
+            code: ErrorCode = cast(ErrorCode, code_raw if code_raw in _VALID_ERROR_CODES else "unavailable")
+            message = str(err.get("message") or f"Helper call {method!r} failed.")
+            raise ComputerError(code, message)
+        result = reply.get("result")
+        return dict(result) if isinstance(result, Mapping) else {}
+
+    async def list_apps(self) -> AppListOutcome:
+        res = await self._rpc("list_apps", {})
+        state = _parse_state(res.get("state"))
+        self._state = state
+        windows = tuple(_parse_window(w) for w in res.get("windows", ()) if isinstance(w, Mapping)) or state.windows
+        return AppListOutcome(state=state, windows=windows)
+
+    async def observe(self, request: ObserveRequest) -> ObserveOutcome:
+        res = await self._rpc(
+            "observe",
+            {
+                "mode": request.mode,
+                "app_id": request.app_id,
+                "window_id": request.window_id,
+                "max_depth": request.max_depth,
+                "max_elements": request.max_elements,
+            },
+        )
+        state = _parse_state(res.get("state"))
+        self._state = state
+        shot: ScreenshotOutcome | None = None
+        shot_raw = res.get("screenshot")
+        if isinstance(shot_raw, Mapping) and shot_raw.get("data_base64"):
+            shot = await asyncio.to_thread(_decode_screenshot_sync, shot_raw)
+        return ObserveOutcome(state=state, mode=request.mode, screenshot=shot, max_chars=request.max_chars)
+
+    async def act(self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False) -> ActionOutcome:
+        res = await self._rpc(
+            "act",
+            {
+                "steps": [_serialize_step(s) for s in steps],
+                "block_system_input": block_system_input,
+                "allow_elevated": self._config.allow_elevated,
+            },
+        )
+        state = _parse_state(res.get("state"))
+        self._state = state
+        reports = tuple(
+            _parse_step_report(r, steps[min(i, len(steps) - 1)].op)
+            for i, r in enumerate(res.get("steps", ()))
+            if isinstance(r, Mapping)
+        )
+        stop_raw = str(res.get("stop_reason", ""))
+        stop_reason: StopReason = cast(StopReason, stop_raw if stop_raw in _VALID_STOP_REASONS else "step_failed")
+        return ActionOutcome(
+            state=state,
+            steps=reports,
+            stop_reason=stop_reason,
+            warning=str(res.get("warning", "")),
+            total_steps=int(res.get("total_steps", len(steps))),
+        )
+
+    async def app(
+        self,
+        *,
+        action: AppAction,
+        app_id: str = "",
+        window_id: str = "",
+        app_name: str = "",
+    ) -> ActionOutcome:
+        res = await self._rpc(
+            "app",
+            {
+                "action": action,
+                "app_id": app_id,
+                "window_id": window_id,
+                "app_name": app_name,
+                "allow_elevated": self._config.allow_elevated,
+            },
+        )
+        state = _parse_state(res.get("state"))
+        self._state = state
+        return ActionOutcome(state=state, warning=str(res.get("warning", "")))
+
+    async def clipboard(self, *, action: ClipboardAction, text: str = "") -> ClipboardOutcome:
+        res = await self._rpc("clipboard", {"action": action, "text": text})
+        return ClipboardOutcome(
+            action=action,
+            text=str(res.get("text", text if action == "write" else "")),
+            truncated=bool(res.get("truncated", False)),
+        )
+
+    async def wait(self, request: WaitRequest) -> ActionOutcome:
+        res = await self._rpc(
+            "wait",
+            {
+                "until": request.until,
+                "app_id": request.app_id,
+                "window_id": request.window_id,
+                "text": request.text,
+                "timeout_ms": request.timeout_ms,
+            },
+        )
+        state = _parse_state(res.get("state"))
+        self._state = state
+        return ActionOutcome(state=state, warning=str(res.get("warning", "")))
+
+    async def cancel_inflight(self) -> None:
+        """Send cooperative ``cancel`` signal to the helper's IO control thread."""
+        with self._proc_lock:
+            proc = self._proc
+        if proc is None or not proc.alive:
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self._rpc("cancel", {}), timeout=1.0)
+
+    async def release_held_inputs(self) -> None:
+        with self._proc_lock:
+            proc = self._proc
+        if proc is None or not proc.alive:
+            return
+        res = await self._rpc("release_held_inputs", {})
+        if not res.get("released", False):
+            raise ComputerError("unavailable", "Native CUA helper failed to release all held inputs.")
+
+    def _join_reader_and_close_stdout(self, proc: ChildProcess) -> None:
+        thread = self._reader_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+            if not thread.is_alive():
+                self._reader_thread = None
+        if self._reader_thread is None:
+            proc.close_stdout()
+
+    async def close(self) -> None:
+        with self._proc_lock:
+            self._closing = True
+            spawn_task = self._spawn_task
+        with self._pending_lock:
+            had_inflight = bool(self._pending or self._unsettled_rpcs or self._cancelled_rpc_ids)
+        self._fail_all_pending("Native CUA helper closed.")
+
+        # Wait for any in-flight spawn to settle so no late ChildProcess escapes ownership.
+        if spawn_task is not None and not spawn_task.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(asyncio.shield(spawn_task), timeout=5.0)
+        if spawn_task is not None and spawn_task.done():
+            self._spawn_task = None
+
+        with self._proc_lock:
+            proc = self._proc
+        if proc is None:
+            if not self.is_open:
+                await asyncio.to_thread(self._cleanup_log_dir)
+            return
+
+        shutdown_cleanup_err: ComputerError | None = None
+        if proc.alive:
+            exited = False
+            shutdown_timeout = 0.6 if had_inflight else 1.0
+            if had_inflight:
+                await self.cancel_inflight()
+            try:
+                res = await asyncio.wait_for(self._rpc("shutdown", {}), timeout=shutdown_timeout)
+                if not res.get("shutdown", False):
+                    shutdown_cleanup_err = ComputerError(
+                        "unavailable",
+                        "Desktop helper exited without confirming clean shutdown/input release.",
+                    )
+            except ComputerError as exc:
+                # Preserve explicit native shutdown/release failures; ignore expected disconnect errors.
+                if (
+                    "disconnected" not in exc.message.lower()
+                    and "closed" not in exc.message.lower()
+                    and "not running" not in exc.message.lower()
+                ):
+                    shutdown_cleanup_err = ComputerError(
+                        exc.code,
+                        f"Desktop helper exited, but shutdown cleanup failed: {exc.message}",
+                    )
+            except TimeoutError, OSError:
+                logger.debug("Graceful shutdown RPC timed out or pipe closed for CUA helper (pid=%d)", proc.pid)
+            exited = await proc.wait_for_exit(timeout=shutdown_timeout)
+            if not exited:
+                await proc.terminate_tree(timeout=3.0)
+
+        self._fail_all_pending("Native CUA helper closed.")
+        if not proc.alive:
+            await asyncio.to_thread(self._join_reader_and_close_stdout, proc)
+            with self._proc_lock:
+                if self._proc is proc and self._reader_thread is None:
+                    self._proc = None
+            await asyncio.to_thread(self._cleanup_log_dir)
+            if shutdown_cleanup_err is not None:
+                raise shutdown_cleanup_err
+
+    def terminate_sync(self) -> None:
+        with self._proc_lock:
+            self._closing = True
+            inflight = self._spawn_inflight
+        if inflight:
+            self._spawn_done.wait(timeout=2.0)
+        with self._proc_lock:
+            proc = self._proc
+        if proc is not None:
+            proc.terminate_tree_sync(timeout=3.0)
+            if not proc.alive:
+                self._join_reader_and_close_stdout(proc)
+                with self._proc_lock:
+                    if self._proc is proc and self._reader_thread is None:
+                        self._proc = None
+        self._fail_all_pending("Native CUA helper terminated.")
+        if not self.is_open:
+            self._cleanup_log_dir()
+
+    def _cleanup_log_dir(self) -> None:
+        log_dir = self._log_dir
+        self._log_dir = None
+        if log_dir is None:
+            return
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                for entry in log_dir.iterdir():
+                    entry.unlink(missing_ok=True)
+                log_dir.rmdir()
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.03)

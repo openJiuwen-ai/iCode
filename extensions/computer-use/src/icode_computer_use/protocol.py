@@ -1,0 +1,477 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Pure Computer-Use Port types, ``ComputerDriver`` protocol, and strict input validation (zero chrys/OS imports)."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal, Protocol, Required, TypedDict
+
+ErrorCode = Literal[
+    "bad_request",
+    "not_found",
+    "stale_ref",
+    "occluded",
+    "elevated_target",
+    "human_takeover",
+    "permission_denied",
+    "blocked",
+    "lease_busy",
+    "timeout",
+    "unavailable",
+]
+ObserveMode = Literal["screenshot", "ui_tree", "both"]
+AppAction = Literal["open", "focus", "close", "minimize", "maximize", "restore"]
+ClipboardAction = Literal["read", "write"]
+WaitUntil = Literal["delay", "window", "text"]
+StepOp = Literal[
+    "click",
+    "double_click",
+    "right_click",
+    "move",
+    "drag",
+    "scroll",
+    "type",
+    "key",
+    "press",
+    "hotkey",
+    "wait",
+    "focus",
+]
+ScrollDirection = Literal["up", "down", "left", "right"]
+StopReason = Literal[
+    "",
+    "human_takeover",
+    "elevated_target",
+    "occluded",
+    "app_changed",
+    "dialog_opened",
+    "step_failed",
+]
+StepStatus = Literal["ok", "stopped", "uncertain", "error"]
+
+MAX_BATCH_STEPS = 8
+DEFAULT_VIEW_CHARS = 5500
+DEFAULT_MAX_ELEMENTS = 150
+DEFAULT_MAX_DEPTH = 14
+MAX_MAX_DEPTH = 24
+DEFAULT_WAIT_TIMEOUT_MS = 5000
+MAX_WAIT_TIMEOUT_MS = 15000
+MAX_TYPE_CHARS = 4000
+MAX_CLIPBOARD_CHARS = 32000
+
+_REF_RE = re.compile(r"^@?e?(\d+)$", re.IGNORECASE)
+_KEY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+.-]{1,48}$")
+
+
+class ActionStep(TypedDict, total=False):
+    """Pure scalar action step (0 ``anyOf``) for ``computer_act`` micro-batches."""
+
+    op: Required[StepOp]
+    ref: str
+    x: float
+    y: float
+    to_x: float
+    to_y: float
+    text: str
+    key: str
+    direction: ScrollDirection
+    amount: int
+    clear: bool
+    app_id: str
+    window_id: str
+    timeout_ms: int
+
+
+class ComputerError(Exception):
+    """Expected, typed failure surfaced to the model as ``ToolError(message, code=code)``."""
+
+    def __init__(self, code: ErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.code: ErrorCode = code
+        self.message: str = message
+
+
+@dataclass(frozen=True, slots=True)
+class Bounds:
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True, slots=True)
+class DisplayInfo:
+    width: int
+    height: int
+    scale_factor: float = 1.0
+    virtual_left: int = 0
+    virtual_top: int = 0
+    virtual_width: int = 0
+    virtual_height: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class WindowInfo:
+    window_id: str
+    app_id: str
+    pid: int
+    title: str
+    process_name: str = ""
+    process_create_time: int = 0
+    bounds: Bounds | None = None
+    is_active: bool = False
+    is_minimized: bool = False
+    is_elevated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class UiElement:
+    ref: str
+    role: str
+    name: str
+    value: str = ""
+    states: tuple[str, ...] = ()
+    bounds: Bounds | None = None
+    window_id: str = ""
+    changed: bool = False
+    patterns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopState:
+    platform: str = ""
+    display: DisplayInfo = DisplayInfo(0, 0)
+    active_window: WindowInfo | None = None
+    windows: tuple[WindowInfo, ...] = ()
+    elements: tuple[UiElement, ...] = ()
+    truncated_elements: int = 0
+    observation_notes: tuple[str, ...] = ()
+    permission_ok: bool = True
+    permission_hint: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenshotOutcome:
+    data: bytes
+    mime_type: str = "image/png"
+    width: int = 0
+    height: int = 0
+    scale_factor: float = 1.0
+    origin_x: int = 0
+    origin_y: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ObserveRequest:
+    mode: ObserveMode = "both"
+    app_id: str = ""
+    window_id: str = ""
+    max_depth: int = DEFAULT_MAX_DEPTH
+    max_elements: int = DEFAULT_MAX_ELEMENTS
+    max_chars: int = DEFAULT_VIEW_CHARS
+
+
+@dataclass(frozen=True, slots=True)
+class ObserveOutcome:
+    state: DesktopState
+    mode: ObserveMode = "both"
+    screenshot: ScreenshotOutcome | None = None
+    max_chars: int = DEFAULT_VIEW_CHARS
+
+
+@dataclass(frozen=True, slots=True)
+class NormalizedStep:
+    op: StepOp
+    ref: str = ""
+    x: float | None = None
+    y: float | None = None
+    to_x: float | None = None
+    to_y: float | None = None
+    text: str = ""
+    key: str = ""
+    direction: ScrollDirection = "down"
+    amount: int = 3
+    clear: bool = False
+    app_id: str = ""
+    window_id: str = ""
+    timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS
+
+
+@dataclass(frozen=True, slots=True)
+class StepReport:
+    index: int
+    op: StepOp
+    status: StepStatus
+    target: str = ""
+    detail: str = ""
+    error_code: ErrorCode | Literal[""] = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ActionOutcome:
+    state: DesktopState
+    steps: tuple[StepReport, ...] = ()
+    stop_reason: StopReason = ""
+    warning: str = ""
+    total_steps: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class AppListOutcome:
+    state: DesktopState
+    windows: tuple[WindowInfo, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ClipboardOutcome:
+    action: ClipboardAction
+    text: str = ""
+    truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class WaitRequest:
+    until: WaitUntil = "delay"
+    app_id: str = ""
+    window_id: str = ""
+    text: str = ""
+    timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS
+
+
+class ComputerDriver(Protocol):
+    """One owned desktop helper backend, driven by a single registry instance and started at most once.
+
+    Behavioral contract (pinned by ``tests/test_driver_conformance.py``):
+    - Registry serializes operations, but ``close()`` may run concurrently with ``start()`` or any
+      operation and must settle promptly.
+    - Expected failures raise ``ComputerError``; unsanitized desktop content must never leak into
+      unhandled exception strings.
+    - ``act()`` never raises for a step-level failure once step 1 is dispatched: it returns an
+      ``ActionOutcome`` with ``stop_reason`` set so earlier step progress is preserved.
+    - Every ``act()`` batch, cancel, or close must release held modifier/mouse inputs via
+      ``release_held_inputs()`` so no keys stay stuck on the user's desktop.
+    - ``on_disconnect`` must be invoked on the registry's event-loop thread if the helper dies.
+    """
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the native helper is still connected; cheap and synchronous."""
+        ...
+
+    def peek_state(self) -> DesktopState | None:
+        """Last observed desktop state without I/O."""
+        ...
+
+    async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
+        """Launch and handshake with the native helper."""
+        ...
+
+    async def list_apps(self) -> AppListOutcome: ...
+
+    async def observe(self, request: ObserveRequest) -> ObserveOutcome: ...
+
+    async def act(self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False) -> ActionOutcome: ...
+
+    async def app(
+        self,
+        *,
+        action: AppAction,
+        app_id: str = "",
+        window_id: str = "",
+        app_name: str = "",
+    ) -> ActionOutcome: ...
+
+    async def clipboard(self, *, action: ClipboardAction, text: str = "") -> ClipboardOutcome: ...
+
+    async def wait(self, request: WaitRequest) -> ActionOutcome: ...
+
+    async def release_held_inputs(self) -> None:
+        """Idempotently release any modifier keys or mouse buttons held by automation."""
+        ...
+
+    async def close(self) -> None:
+        """Release held inputs and gracefully shut down the helper."""
+        ...
+
+    def terminate_sync(self) -> None:
+        """Force-kill the helper process tree synchronously; safe before start, twice, and at exit."""
+        ...
+
+
+def normalize_ref(raw: str) -> str:
+    if not (text := raw.strip()):
+        return ""
+    if (match := _REF_RE.fullmatch(text)) is None:
+        raise ComputerError("bad_request", f"Invalid UI ref {raw!r}; pass a short ref from [VIEW] such as 'e12'.")
+    return f"e{match.group(1)}"
+
+
+def normalize_hotkey(raw: str) -> str:
+    cleaned = "+".join(part.strip().lower() for part in raw.strip().split("+") if part.strip())
+    if not cleaned or not _KEY_TOKEN_RE.fullmatch(cleaned):
+        raise ComputerError("bad_request", f"Invalid key or hotkey {raw!r}.")
+    return cleaned
+
+
+def _finite_coord(val: object, name: str, idx: int) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ComputerError("bad_request", f"step[{idx}] {name} must be a finite number.")
+    return float(val)
+
+
+def _int_field(val: object, name: str, idx: int, *, default: int, lo: int, hi: int) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ComputerError("bad_request", f"step[{idx}] {name} must be an integer.")
+    return max(lo, min(hi, val))
+
+
+def validate_observe_request(
+    mode: ObserveMode,
+    app_id: str,
+    window_id: str,
+    max_depth: int,
+    max_elements: int,
+    max_chars: int,
+) -> ObserveRequest:
+    if mode not in {"screenshot", "ui_tree", "both"}:
+        raise ComputerError("bad_request", f"Invalid observe mode {mode!r}; use 'screenshot', 'ui_tree', or 'both'.")
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int):
+        raise ComputerError("bad_request", "max_depth must be an integer.")
+    if isinstance(max_elements, bool) or not isinstance(max_elements, int):
+        raise ComputerError("bad_request", "max_elements must be an integer.")
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
+        raise ComputerError("bad_request", "max_chars must be an integer.")
+    return ObserveRequest(
+        mode=mode,
+        app_id=app_id.strip(),
+        window_id=window_id.strip(),
+        max_depth=max(1, min(MAX_MAX_DEPTH, max_depth)),
+        max_elements=max(10, min(300, max_elements)),
+        max_chars=max(400, min(12000, max_chars)),
+    )
+
+
+def validate_wait_request(until: WaitUntil, app_id: str, window_id: str, text: str, timeout_ms: int) -> WaitRequest:
+    if until not in {"delay", "window", "text"}:
+        raise ComputerError("bad_request", f"Invalid wait condition {until!r}; use delay, window, or text.")
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int):
+        raise ComputerError("bad_request", "timeout_ms must be an integer.")
+    clean_app = app_id.strip()
+    clean_win = window_id.strip()
+    clean_text = text.strip()
+    if until == "window" and not (clean_app or clean_win):
+        raise ComputerError("bad_request", "wait until='window' requires app_id or window_id.")
+    if until == "text" and not clean_text:
+        raise ComputerError("bad_request", "wait until='text' requires non-empty text.")
+    return WaitRequest(
+        until=until,
+        app_id=clean_app,
+        window_id=clean_win,
+        text=clean_text,
+        timeout_ms=max(100, min(MAX_WAIT_TIMEOUT_MS, timeout_ms)),
+    )
+
+
+def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
+    if not 1 <= len(steps) <= MAX_BATCH_STEPS:
+        raise ComputerError("bad_request", f"steps must contain 1 to {MAX_BATCH_STEPS} steps (got {len(steps)}).")
+    out: list[NormalizedStep] = []
+    for idx, raw in enumerate(steps, 1):
+        if not isinstance(raw, Mapping):
+            raise ComputerError("bad_request", f"step[{idx}] must be an action object.")
+        match str(raw.get("op") or "").strip().lower():
+            case (
+                "click"
+                | "double_click"
+                | "right_click"
+                | "move"
+                | "drag"
+                | "scroll"
+                | "type"
+                | "key"
+                | "press"
+                | "hotkey"
+                | "wait"
+                | "focus"
+            ) as op:
+                pass
+            case _:
+                raise ComputerError("bad_request", f"step[{idx}] has unsupported op {raw.get('op')!r}.")
+        match str(raw.get("direction") or "down").strip().lower():
+            case "up" | "down" | "left" | "right" as direction:
+                pass
+            case _:
+                raise ComputerError("bad_request", f"step[{idx}] has invalid direction {raw.get('direction')!r}.")
+        ref = normalize_ref(str(raw.get("ref") or ""))
+        x = _finite_coord(raw.get("x"), "x", idx)
+        y = _finite_coord(raw.get("y"), "y", idx)
+        to_x = _finite_coord(raw.get("to_x"), "to_x", idx)
+        to_y = _finite_coord(raw.get("to_y"), "to_y", idx)
+        text = str(raw.get("text") or "")
+        key_raw = str(raw.get("key") or "").strip()
+        key = normalize_hotkey(key_raw) if key_raw else ""
+        amount = _int_field(raw.get("amount"), "amount", idx, default=3, lo=1, hi=50)
+        timeout_ms = _int_field(raw.get("timeout_ms"), "timeout_ms", idx, default=500, lo=50, hi=MAX_WAIT_TIMEOUT_MS)
+        clear = bool(raw.get("clear", False))
+        app_id = str(raw.get("app_id") or "").strip()
+        window_id = str(raw.get("window_id") or "").strip()
+
+        uses_xy = op in {"click", "double_click", "right_click", "move", "drag", "scroll"} and not ref
+        if not uses_xy:
+            x = None
+            y = None
+        if op != "drag":
+            to_x = None
+            to_y = None
+        has_xy = x is not None and y is not None
+        if uses_xy and (x is None) != (y is None):
+            raise ComputerError("bad_request", f"step[{idx}] ({op}) must pass both x and y together.")
+        if op == "drag" and (to_x is None) != (to_y is None):
+            raise ComputerError("bad_request", f"step[{idx}] ({op}) must pass both to_x and to_y together.")
+        if op in {"click", "double_click", "right_click"} and not (ref or has_xy):
+            raise ComputerError("bad_request", f"step[{idx}] ({op}) requires ref or (x, y).")
+        if op == "move" and not (ref or has_xy):
+            raise ComputerError("bad_request", f"step[{idx}] (move) requires ref or (x, y).")
+        if op == "drag" and not (has_xy and to_x is not None and to_y is not None):
+            raise ComputerError("bad_request", f"step[{idx}] (drag) requires x, y, to_x, and to_y.")
+        if op == "type":
+            if raw.get("text") is None:
+                raise ComputerError("bad_request", f"step[{idx}] (type) requires text.")
+            if len(text) > MAX_TYPE_CHARS:
+                raise ComputerError("bad_request", f"step[{idx}] (type) text exceeds {MAX_TYPE_CHARS} characters.")
+        if op in {"key", "press", "hotkey", "scroll"} and ref:
+            raise ComputerError(
+                "bad_request",
+                f"step[{idx}] ({op}) sends global input and does not accept ref; focus the target window first.",
+            )
+        if op in {"key", "press", "hotkey"} and not key:
+            raise ComputerError("bad_request", f"step[{idx}] ({op}) requires a non-empty key.")
+        if op == "focus" and not (ref or app_id or window_id):
+            raise ComputerError("bad_request", f"step[{idx}] (focus) requires ref, app_id, or window_id.")
+        out.append(
+            NormalizedStep(
+                op=op,
+                ref=ref,
+                x=x,
+                y=y,
+                to_x=to_x,
+                to_y=to_y,
+                text=text,
+                key=key,
+                direction=direction,
+                amount=amount,
+                clear=clear,
+                app_id=app_id,
+                window_id=window_id,
+                timeout_ms=timeout_ms,
+            )
+        )
+    return tuple(out)
