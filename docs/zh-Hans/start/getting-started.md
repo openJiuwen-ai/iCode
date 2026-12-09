@@ -94,8 +94,6 @@ icode --version
 
 使用离线安装包时，在 macOS 或 Linux 上，如果系统找不到 `icode`，请按安装器的提示将 `~/.local/bin` 加入 `PATH`；如果安装器提示 `~/.local/bin/icode` 已存在，该命令会启动其他程序，请改用 `chrys` 命令。在 Windows 上请打开新的终端；如果安装器提示更新用户 PATH 失败，请手动将 `%LOCALAPPDATA%\chrys\bin` 加入用户 `PATH`。
 
-在 Windows 上，新建的私有会话目录和沙箱目录可供同一账户在管理员终端与普通终端之间切换使用。已有目录保留原有权限；此修复不会自动修复旧版本创建的目录所导致的拒绝访问问题。
-
 ### 卸载 iCode
 
 运行：

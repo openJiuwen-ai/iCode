@@ -94,8 +94,6 @@ The command should print the iCode version number. If you installed with uv and 
 
 With an offline package, if your system cannot find `icode` on macOS or Linux, add `~/.local/bin` to `PATH` as the installer instructs. If the installer reported that `~/.local/bin/icode` already exists, that command starts another program; use `chrys` instead. On Windows, open a new terminal; if the installer reported that updating the user PATH failed, add `%LOCALAPPDATA%\chrys\bin` to your user `PATH` manually.
 
-On Windows, newly created private session and sandbox directories remain accessible to the same account when switching between administrator and ordinary terminals. Existing directories keep their permissions; this does not repair access denied errors caused by directories created by older versions.
-
 ### Uninstall iCode
 
 Run:
