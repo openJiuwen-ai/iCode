@@ -34,7 +34,7 @@ from chrys.foundation.config.settings import (
     Settings,
     default_session_root_dir,
 )
-from chrys.foundation.config.spec import Apply, ChoiceProvider, Kind, Risk, SettingSpec, field_names_by_key
+from chrys.foundation.config.spec import Apply, ChoiceProvider, Kind, Risk, SettingSpec, Source, field_names_by_key
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageDef, MessageRef, msg
 
 if TYPE_CHECKING:
@@ -206,9 +206,18 @@ class SettingRow(Vertical):
         value = self._ports.projected_value(self.spec.key)
         self._last_value = value
         self._error = None
-        self.write_control(value, editable=provenance.editable and self.read_only_reason is None)
+        if self.spec.key == "sandbox.files.enabled":
+            self.display = not self._common_sandbox_selected()
+        self.write_control(value, editable=self.display and provenance.editable and self.read_only_reason is None)
         self.refresh_localization()
         self._projected = True
+
+    def _common_sandbox_selected(self) -> bool:
+        return bool(
+            self._ports.projected_value("sandbox.backend")
+            or self._ports.projected_value("sandbox.enabled")
+            or self._ports.loaded.source_for("sandbox.enabled").layer is not Source.DEFAULT
+        )
 
     def write_control(self, value: Any, *, editable: bool) -> None:
         """Push *value* into the control without triggering a save."""
@@ -279,6 +288,9 @@ class SettingRow(Vertical):
         if self.read_only_reason is not None:
             if value != self._last_value:
                 self.project()
+            return
+        if self.spec.key == "sandbox.files.enabled" and self._common_sandbox_selected():
+            self.project()
             return
         if not self._projected or value == self._last_value:
             # Controls announce their initial state while mounting; nothing

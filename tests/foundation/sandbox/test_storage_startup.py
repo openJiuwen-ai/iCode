@@ -40,6 +40,8 @@ pytestmark = needs_kernel
         "registered-same",
         "registered-relative",
         "registered-alias",
+        "registered-empty",
+        "registered-empty-short",
     ],
 )
 def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sandbox, case: str) -> None:
@@ -56,16 +58,27 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
     )
     sid = "12345678-1234-4234-8234-123456789abc"
     for phase in ("prepare", "resume"):
-        proc = subprocess.run(
-            [sys.executable, str(Path(__file__).with_name("_storage_startup_child.py")), case, str(home), phase, sid],
-            cwd=repo,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("_storage_startup_child.py")),
+                    case,
+                    str(home),
+                    phase,
+                    sid,
+                ],
+                cwd=repo,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+            pytest.fail(f"{case}/{phase} exceeded the unchanged 20s budget; child stages:\n{stderr}", pytrace=True)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         records = [
             json.loads(line.removeprefix("@@RESULT@@"))

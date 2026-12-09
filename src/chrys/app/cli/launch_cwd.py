@@ -127,7 +127,7 @@ def restored_launch_roots(selector: str, *, workdir: str | None = None) -> list[
         if meta is None:
             return []
         target = None
-        if workdir is not None:
+        if workdir:
             target = resolve_workspace_directory(os.path.expanduser(workdir)) or str(
                 Path(workdir).expanduser().absolute()
             )

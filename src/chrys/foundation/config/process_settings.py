@@ -257,7 +257,7 @@ def route_restart_settings(
     # accidentally enable the old backend. jiuwenbox-only changes still reload.
     hold_sandbox_enable = (
         in_force.settings.sandbox_selection().backend == "process"
-        or candidate.settings.sandbox_backend != in_force.settings.sandbox_backend
+        or candidate.settings.sandbox_selection().backend != in_force.settings.sandbox_selection().backend
     )
     conditional_names = {"sandbox_enabled"} if hold_sandbox_enable else set()
     held_names = tuple(

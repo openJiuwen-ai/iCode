@@ -623,11 +623,22 @@ def load_settings(
         _workdir_layers(specs, file_layers, eval_context) if file_layers is not None else _NO_WORKDIR_LAYERS
     )
 
+    # A trusted common selector owns the backend, even when explicitly off.
+    # The project may request legacy process protection only without one.
+    common_sandbox_selection = any(
+        name == "sandbox_enabled" or not coerced.usable or bool(coerced.value)
+        for name in ("sandbox_backend", "sandbox_enabled")
+        for coerced, origin in _layers(name, specs[name], pins, source, real_process, file_layers, directory_layer)
+        if origin.layer is not Source.WORKDIR
+    )
+
     warnings: list[SettingsWarning] = list(directory_layer.warnings)
     sealed: set[str] = set()
 
     for name, entry in specs.items():
         for coerced, origin in _layers(name, entry, pins, source, real_process, file_layers, directory_layer):
+            if name == "sandbox_files_enabled" and common_sandbox_selection and origin.layer is Source.WORKDIR:
+                continue
             if coerced.status is CoerceStatus.INVALID:
                 # Working directory verdicts were already reported whole in phase one
                 # (shadowed-still-warns); consulting one here only decides.
@@ -682,7 +693,7 @@ def load_settings(
         for name, entry in specs.items():
             if not entry.persist:
                 continue
-            if name in directory_layer.values:
+            if name in directory_layer.values and not (name == "sandbox_files_enabled" and common_sandbox_selection):
                 file_values[name] = directory_layer.values[name]
             elif entry.key in file_layers.user_yaml:
                 verdict = _user_doc_verdict(entry, file_layers.user_yaml[entry.key])

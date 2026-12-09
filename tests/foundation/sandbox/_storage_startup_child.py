@@ -9,30 +9,40 @@ import io
 import json
 import os
 import sys
+import time
 from functools import partial
 from pathlib import Path
 from unittest.mock import create_autospec
 
 import pytest
 
-from chrys.app.cli import app, run
-from chrys.foundation import guard
-from chrys.foundation.config.settings import resolve_sessions_dir
-from chrys.foundation.platform import get_platform
-from chrys.foundation.util.session_ids import session_short_id
-from chrys.orchestration.engine.build import builder
-from chrys.orchestration.session_host import ChrysSessionHost
-from chrys.service.llm.mock import MockChatClient, MockResponse
-from chrys.service.profiles.agents.schema import ToolsConfig
-from chrys.service.state.store import JsonFileStateStore
-from chrys.service.workspaces.registry import WorkspaceRegistry
-from icode_sandbox import client as sandbox_client
-from tests.orchestration import _session_host_helpers as helpers
-from tests.service.state._store_helpers import legacy_envelope
-from tests.support.secure_files import plant_owner_only_bytes
+_STARTED = time.monotonic()
+
+
+def _phase(name: str) -> None:
+    sys.stderr.write(f"storage probe: {name} at {time.monotonic() - _STARTED:.3f}s\n")
+    sys.stderr.flush()
 
 
 def main() -> None:
+    _phase("imports")
+    from chrys.app.cli import app, run
+    from chrys.foundation import guard
+    from chrys.foundation.config.settings import resolve_sessions_dir
+    from chrys.foundation.platform import get_platform
+    from chrys.foundation.util.session_ids import session_short_id
+    from chrys.orchestration.engine.build import builder
+    from chrys.orchestration.session_host import ChrysSessionHost
+    from chrys.service.llm.mock import MockChatClient, MockResponse
+    from chrys.service.profiles.agents.schema import ToolsConfig
+    from chrys.service.state.store import JsonFileStateStore
+    from chrys.service.workspaces.registry import WorkspaceRegistry
+    from icode_sandbox import client as sandbox_client
+    from tests.orchestration import _session_host_helpers as helpers
+    from tests.service.state._store_helpers import legacy_envelope
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    _phase("imports complete")
     case, root_arg, phase, sid = sys.argv[1:]
     root = Path(root_arg).resolve()
     os.chdir(root)
@@ -139,22 +149,39 @@ def main() -> None:
             run, "ChrysSessionHost", partial(ChrysSessionHost, agent_registry=profiles, model_registry=models)
         )
         args = ["icode", "run", "-a", "Headless", "Execute the requested checks.", "--json"]
-        args += ["-C", str(saved)] if case == "new" and phase == "prepare" else ["-s", sid]
+        args += (
+            ["-C", str(saved)]
+            if case == "new" and phase == "prepare"
+            else ["-s", session_short_id(sid) if case == "registered-empty-short" else sid]
+        )
         if registered and case != "registered-omitted":
             selected = {
                 "registered-same": str(saved),
                 "registered-relative": "workspace",
                 "registered-alias": str(root / "workspace-link"),
+                "registered-empty": "",
+                "registered-empty-short": "",
             }[case]
             args += ["-C", selected]
         if case == "cli-on":
             args.insert(1, "--sandbox")
         if case == "disabled":
             args.insert(1, "--no-sandbox")
+        enable_sandbox = app._enable_sandbox
+
+        def traced_startup(argv: list[str]) -> list[str]:
+            _phase("guard startup")
+            rest = enable_sandbox(argv)
+            _phase("guard ready")
+            return rest
+
+        patch.setattr(app, "_enable_sandbox", traced_startup)
         patch.setattr(sys, "argv", args)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
+            _phase("CLI start")
             code = app.main()
+            _phase("CLI complete")
         payloads = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith("{")]
         sid = payloads[-1].get("session_id", sid) if payloads else sid
         runtime = sandbox_client.runtime()

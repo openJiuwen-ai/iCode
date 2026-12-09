@@ -421,12 +421,11 @@ def decide(
         return decision.launch_roots
 
     workdir_dirs = roots() if as_bool(doc.get("workdir.config_enabled")) is True else ()
+    workdir_enabled = None
     if workdir_dirs:
         workdir_doc = settings_doc(Path(workdir_dirs[0]) / ".chrys" / "settings.yaml")
         workdir_enabled = as_bool(workdir_doc.get("sandbox.files.enabled"))
-        if workdir_enabled is True and not decision.enabled:
-            decision.enabled, decision.source = True, "workdir"
-        elif workdir_enabled is False:
+        if workdir_enabled is False:
             decision.workdir_off_ignored = True
     from chrys.foundation.config.coercion import CoerceStatus, bool_coercer, choice_coercer
 
@@ -456,7 +455,8 @@ def decide(
     if flag is not None:
         decision.enabled, decision.source = flag, "cli"
     backend_coercer = choice_coercer(choices=BACKEND_CHOICES)
-    backend_value = backend_coercer(environ.get("CHRYS_SANDBOX_BACKEND"))
+    backend_env = backend_coercer(environ.get("CHRYS_SANDBOX_BACKEND"))
+    backend_value = backend_env
     if backend_value.status is CoerceStatus.MISSING:
         backend_value = backend_coercer(doc.get("sandbox.backend"))
     if backend_value.status is CoerceStatus.INVALID:
@@ -469,6 +469,14 @@ def decide(
     if enabled_value.status is CoerceStatus.INVALID:
         raise ValueError("sandbox.enabled is invalid; no sandbox selection can be made.")
     enabled = enabled_value.value if enabled_value.usable else False
+    if (
+        workdir_enabled is True
+        and not backend
+        and not enabled_value.usable
+        and not decision.enabled
+        and decision.source not in {"env", "cli"}
+    ):
+        decision.enabled, decision.source = True, "workdir"
     legacy_enabled = decision.enabled
     if backend == "process" and (flag is not None or env_value.usable):
         enabled, legacy_enabled = decision.enabled, False
@@ -478,8 +486,8 @@ def decide(
     decision.backend = selection.backend
     decision.selected_enabled = selection.enabled
     decision.enabled = selection.enabled and selection.backend == "process"
-    if decision.enabled and enabled and decision.source not in {"env", "cli"}:
-        decision.source = "env" if common_env.usable else "settings"
+    if selection.backend == "process" and decision.source not in {"env", "cli"} and (backend or enabled_value.usable):
+        decision.source = "env" if common_env.usable or backend_env.usable else "settings"
     if decision.enabled:
         roots()
     return rest, decision
