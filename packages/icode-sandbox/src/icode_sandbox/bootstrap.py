@@ -57,7 +57,7 @@ def resolve_settings(
 
 def settings_for(decision: core_guard.Decision, config_dir: Path) -> sandbox_client.SandboxSettings:
     """The sandbox's settings for a start iCode decided on."""
-    doc = core_guard.settings_doc(config_dir / "settings.yaml")
+    doc = core_guard.settings_doc(config_dir / "settings.yaml", owned=True)
     return sandbox_client.SandboxSettings(
         enabled=decision.enabled,
         source=decision.source,

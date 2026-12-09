@@ -331,6 +331,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._guard_validity: contextvars.ContextVar[ExecutionValidity | None] = contextvars.ContextVar(
             "guard_execution_validity", default=None
         )
+        self._guard_mode: contextvars.ContextVar[ApprovalMode | None] = contextvars.ContextVar(
+            "guard_approval_mode", default=None
+        )
         self._fallback_commit_tasks = CommitTaskGroup()
         self._close_once = OnceClose(self._close_owned)
         self._bus = event_bus
@@ -432,11 +435,13 @@ class ApprovalMiddleware(FunctionMiddleware):
         )
         token = current_approval_evidence.set(evidence)
         guard_token = self._guard_validity.set(validity)
+        mode_token = self._guard_mode.set(mode)
         try:
             await self._guard_calls.run(
                 context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding, mode)
             )
         finally:
+            self._guard_mode.reset(mode_token)
             self._guard_validity.reset(guard_token)
             current_approval_evidence.reset(token)
 
@@ -470,7 +475,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         return get_tool_kind(context.function) or self._tool_kinds.get(context.function.name, "")
 
     def may_ask(self) -> bool:
-        return self._approval_mode is ApprovalMode.MANUAL
+        mode = self._guard_mode.get()
+        return (self._approval_mode if mode is None else mode) is ApprovalMode.MANUAL
 
     def user_messages(self) -> list[str]:
         return self._turn_context.user_messages

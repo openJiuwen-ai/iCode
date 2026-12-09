@@ -3,6 +3,7 @@
 """The settings panel cannot manufacture contradictory sandbox selectors."""
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -10,10 +11,16 @@ from textual.widgets import Checkbox
 
 from chrys.foundation import guard
 from chrys.foundation.config.process_env import freeze_process_env
+from chrys.foundation.config.process_settings import (
+    install_process_settings,
+    reset_process_settings,
+    route_restart_settings,
+)
 from chrys.foundation.config.settings_store import load_settings, persist
 from chrys.foundation.platform import get_platform
 from tests.app.tui.screens.settings.support import Host, StubPorts
 from tests.app.tui.screens.settings.test_dialog import _open, _rows
+from tests.support.secure_files import plant_owner_only_bytes
 from tests.support.waiting import wait_for
 
 
@@ -66,3 +73,44 @@ async def test_legacy_only_user_can_still_enable_process_from_panel() -> None:
         await dialog.dismiss(None)
     _, decision = guard.decide(["run", "hello"], get_platform().config_dir, env={})
     assert decision.backend == "process" and decision.enabled is True
+
+
+@pytest.mark.parametrize("case", ["sealed-enabled", "sealed-backend", "external-reload", "external-invalid-backend"])
+async def test_legacy_switch_cannot_write_over_sealed_or_restart_pending_selection(case: str, tmp_path: Path) -> None:
+    if case.startswith("sealed"):
+        key = "CHRYS_SANDBOX_ENABLED" if case == "sealed-enabled" else "CHRYS_SANDBOX_BACKEND"
+        loaded = load_settings(env={key: "invalid"})
+        assert loaded.sealed_keys
+    else:
+        freeze_process_env()
+        old = load_settings()
+        config = get_platform().config_dir
+        config.mkdir(parents=True, exist_ok=True)
+        document = (
+            b"sandbox.backend: invalid\n"
+            if case == "external-invalid-backend"
+            else b"sandbox.backend: process\nsandbox.enabled: true\n"
+        )
+        plant_owner_only_bytes(config / "settings.yaml", document)
+        candidate = load_settings(manual_reload=True)
+        try:
+            install_process_settings(old)
+            loaded, deferred = route_restart_settings(candidate, old)
+            assert deferred or candidate.sealed_keys
+        finally:
+            reset_process_settings()
+    ports = _PersistPorts()
+    ports.handle.install(loaded)
+    app = Host()
+    async with app.run_test(size=(100, 46)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        row = _rows(dialog)["sandbox.files.enabled"]
+        control = row.query_one(Checkbox)
+        assert row.display is False and control.disabled is True
+        control.value = True
+        await pilot.pause()
+        assert ports.persisted == []
+        await dialog.dismiss(None)
+    if case == "external-reload":
+        _, decision = guard.decide(["run", "hello"], get_platform().config_dir, env={})
+        assert decision.backend == "process" and decision.enabled is True

@@ -46,6 +46,8 @@ Without `sandbox.backend`, `sandbox.enabled: true` retains its jiuwenbox meaning
 
 Changing the effective backend always needs a restart, including changes made through legacy switches. The old backend and its enable state remain in force together until restart. Process enable/disable also needs a restart: confinement cannot be removed from a live process. The same jiuwenbox backend keeps its existing agent-reload behavior. An inherited confined process cannot start jiuwenbox, including a remote service; start a fresh unconfined iCode process to switch.
 
+Invalid or conflicting reload candidates keep the running sandbox selection intact. The Settings panel also hides the legacy switch while a common selection is invalid or saved for the next restart. A new terminal window preserves an environment-selected jiuwenbox backend and its enable state even when the terminal host does not inherit the environment.
+
 `icode sandbox status --json` reports the selected backend, its scope and the next-start enable state. For process it runs a throwaway confinement check; this does not mean the inspecting process or another session is protected. For jiuwenbox it reports `works: null`: no server is started or contacted by status, and readiness is established by the actual Shell command. `grants` and `probe` inspect the process backend only.
 
 ## While the sandbox is off
@@ -129,7 +131,7 @@ Commands also cannot call system calls that only change the kernel, mount filesy
 
 A process-backend path grant permits access to that path; it does not approve the tool operation. In MANUAL and AUTO, built-in writes and edits outside the session’s working directories still require human approval for every call, even with a turn or session path grant. Declining that approval prevents the write.
 
-Changing the approval mode while a call waits for sandbox access does not change that call’s ordinary approval requirement; the new mode applies to subsequent calls.
+Changing the approval mode while a call waits for sandbox access does not change that call’s path prompts or ordinary approval requirement, including a call accessing multiple paths. The new mode applies to subsequent calls.
 
 ## When a change takes effect
 

@@ -18,6 +18,8 @@ If the sandbox is requested but this computer can't provide it, iCode does not s
 
 The process backend ships in the main iCode installation and loads only when requested. For the common `sandbox.enabled` / `sandbox.backend: process` configuration and legacy switch compatibility, see [Configure a sandbox](./sandbox.md). A working-directory-only request still warns rather than stopping startup if protection is unavailable; it cannot weaken a request in the user settings.
 
+A user-owned `settings.yaml` symlink is supported, including its path allowances, extra protected paths and audit redaction settings. This does not make working-directory settings symlinks trusted.
+
 ## What can be read
 
 | Location | iCode's tools and commands |
@@ -106,6 +108,8 @@ When a turn is stopped, steered or replaced, pending sandbox access requests bel
 - `icode sandbox probe` starts a sandboxed process and checks every boundary for real.
 - `icode run`, `icode workflow run` and each session's trajectory record a read iCode refused for a tool (`sandbox.access.denied`). An editor connected over ACP also receives `chrys/sandbox_denied`. When a command's own read is refused, the operating system answers the command directly, so only the command's error output shows it.
 - **Keep paths out of the sandbox's logs:** turn on **Sandbox: hide paths in its logs and trajectories** in **Settings → Safety** (`sandbox.files.audit.redact_paths`). The logs then hold a keyed digest instead of each path: the same path keeps the same digest, so you can still follow one through a log.
+
+The process probe uses a temporary home and empty configuration, independently of the selected backend and sandbox environment overrides. Its checks do not enable a sandbox in the calling session or change your sandbox selection.
 
 ## Limits
 

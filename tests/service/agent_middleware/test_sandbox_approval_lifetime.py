@@ -168,3 +168,60 @@ async def test_sandbox_answer_cannot_change_current_call_approval_mode(monkeypat
         assert mw.approval_mode is ApprovalMode.BYPASS
     finally:
         await mw.close()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_call_mode_is_task_local_and_reset_on_completion_or_cancellation(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    from tests.support.waiting import wait_for
+
+    bus = EventBus()
+    mw = ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default="skip")), bus)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    observations: dict[str, list[bool]] = {}
+
+    class Calls(_GrantClient):
+        async def run(self, context: Any, proceed: Callable[[], Awaitable[None]]) -> None:
+            key = context.arguments["path"]
+            observations[key] = [self.host.may_ask()]
+            if key == "first":
+                entered.set()
+                await release.wait()
+            observations[key].append(self.host.may_ask())
+            await proceed()
+
+    monkeypatch.setattr(mw, "_guard_calls", Calls(mw))
+
+    async def execute() -> None:
+        pass
+
+    first = asyncio.create_task(mw.process(_ctx("read_file", "filesystem.read", {"path": "first"}), execute))
+    try:
+        await wait_for(lambda: entered.is_set() or first.done(), description="first call is inside the guard")
+        if first.done():
+            await first
+        assert entered.is_set() and not first.done()
+        mw.set_approval_mode(ApprovalMode.BYPASS)
+        await mw.process(_ctx("read_file", "filesystem.read", {"path": "second"}), execute)
+        assert observations["second"] == [False, False]
+        assert not first.done()
+        if cancel:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        else:
+            release.set()
+            await first
+            assert observations["first"] == [True, True]
+        assert mw.may_ask() is False
+        mw.set_approval_mode(ApprovalMode.MANUAL)
+        await mw.process(_ctx("read_file", "filesystem.read", {"path": "third"}), execute)
+        assert observations["third"] == [True, True]
+    finally:
+        release.set()
+        if not first.done():
+            first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        await mw.close()

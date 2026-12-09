@@ -196,9 +196,10 @@ def _grants(args: argparse.Namespace) -> int:
 
 _PROBE = r"""
 import json, os, subprocess, sys
-ws, secret, floor_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+from pathlib import Path
+ws, secret, floor_dir, config_dir = sys.argv[1:]
 from icode_sandbox import bootstrap, client, policy
-_argv, status = bootstrap.install_at_startup(["--sandbox", "-C", ws])
+_argv, status = bootstrap.install_at_startup(["--sandbox", "-C", ws], config_dir=Path(config_dir))
 results = {"status": status.label(), "mechanism": status.mechanism, "checks": []}
 def check(name, expect_ok, fn):
     try:
@@ -252,11 +253,19 @@ def _probe(args: argparse.Namespace) -> int:
         for directory in (ws, secret):
             os.makedirs(directory)
             Path(directory, "f.txt").write_text("probe\n", encoding="utf-8")
-        floor_dir = os.path.join(home, ".ssh")
-        env = {**os.environ, "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE": "refuse"}
-        env.pop("CHRYS_FILE_SANDBOX_INHERITED", None)
+        floor_dir = os.path.join(base, ".ssh")
+        config_dir = os.path.join(base, ".chrys")
+        os.makedirs(config_dir)
+        env = {
+            **{key: value for key, value in os.environ.items() if not key.startswith("CHRYS_")},
+            "HOME": base,
+            "USERPROFILE": base,
+            "APPDATA": base,
+            "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE": "refuse",
+            "CHRYS_OTEL": "0",
+        }
         proc = subprocess.run(
-            [sys.executable, "-c", _PROBE, ws, secret, floor_dir],
+            [sys.executable, "-c", _PROBE, ws, secret, floor_dir, config_dir],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

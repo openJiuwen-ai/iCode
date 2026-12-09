@@ -45,6 +45,7 @@ DISTRIBUTION = "icode-tui"
 ENV_ENABLED = "CHRYS_FILE_SANDBOX"
 ENV_ON_UNAVAILABLE = "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE"
 EXIT_UNAVAILABLE = 78
+FORK_SELECTION_OPTION = "--__sandbox-selection="
 
 
 @dataclass
@@ -393,10 +394,39 @@ def fork_flags() -> list[str]:
     decision = _launch_decision
     if decision is None:
         return startup_flags(True) if status().requested else []
+    if decision.backend == "jiuwenbox" and decision.source in {"env", "cli"}:
+        state = "on" if decision.selected_enabled else "off"
+        return [f"{FORK_SELECTION_OPTION}jiuwenbox:{state}", *startup_flags(False)]
     if not decision.enabled:
         return startup_flags(False) if decision.source != "default" else []
     policy = "warn" if decision.source == "workdir" else decision.on_unavailable
     return startup_flags(True, policy)
+
+
+def restore_fork_selection(argv: list[str]) -> list[str]:
+    """Restore the small selector payload of an internal TUI child before bootstrap.
+
+    Terminal servers may replace the environment. This transports only the
+    backend and enable bit, never arbitrary variables or executable text.
+    The CLI calls this only for its private TUI-subprocess entrypoint.
+    """
+    rest: list[str] = []
+    args = iter(argv)
+    for arg in args:
+        if arg == "--":
+            rest.extend([arg, *args])
+            break
+        if not arg.startswith(FORK_SELECTION_OPTION):
+            rest.append(arg)
+            continue
+        backend, _, state = arg.removeprefix(FORK_SELECTION_OPTION).partition(":")
+        if backend != "jiuwenbox" or state not in {"on", "off"}:
+            sys.stderr.write(f"{APP_DISPLAY_NAME}: invalid sandbox selection for the new window.\n")
+            raise SystemExit(2)
+        os.environ["CHRYS_SANDBOX_BACKEND"] = backend
+        os.environ["CHRYS_SANDBOX_ENABLED"] = "1" if state == "on" else "0"
+        os.environ[ENV_ENABLED] = "0"
+    return rest
 
 
 def decide(
@@ -486,7 +516,7 @@ def decide(
     decision.backend = selection.backend
     decision.selected_enabled = selection.enabled
     decision.enabled = selection.enabled and selection.backend == "process"
-    if selection.backend == "process" and decision.source not in {"env", "cli"} and (backend or enabled_value.usable):
+    if decision.source not in {"env", "cli"} and (backend or enabled_value.usable):
         decision.source = "env" if common_env.usable or backend_env.usable else "settings"
     if decision.enabled:
         roots()

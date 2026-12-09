@@ -285,6 +285,10 @@ def _enable_sandbox(argv: list[str]) -> list[str]:
     """
     from chrys.foundation.guard import parse_flags, startup_flags
 
+    if argv and argv[0] == _TUI_SUBPROCESS_COMMAND:
+        from chrys.foundation.guard import restore_fork_selection
+
+        argv = restore_fork_selection(argv)
     rest, wanted, policy = parse_flags(argv)
     command = rest[0] if rest else ""
     if command == "serve":

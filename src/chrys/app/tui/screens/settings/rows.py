@@ -213,10 +213,21 @@ class SettingRow(Vertical):
         self._projected = True
 
     def _common_sandbox_selected(self) -> bool:
+        loaded = self._ports.loaded
         return bool(
             self._ports.projected_value("sandbox.backend")
             or self._ports.projected_value("sandbox.enabled")
-            or self._ports.loaded.source_for("sandbox.enabled").layer is not Source.DEFAULT
+            or any(
+                loaded.controlling_source_for(key).layer is not Source.DEFAULT
+                for key in ("sandbox.backend", "sandbox.enabled")
+            )
+            # Reload holds RESTART fields at their running values, while this
+            # snapshot still records the user's newly saved common selection.
+            or any(name in loaded.file_values for name in ("sandbox_backend", "sandbox_enabled"))
+            or any(
+                warning.rejected and warning.key in {"sandbox.backend", "sandbox.enabled"}
+                for warning in loaded.warnings
+            )
         )
 
     def write_control(self, value: Any, *, editable: bool) -> None:

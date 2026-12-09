@@ -255,9 +255,14 @@ def route_restart_settings(
     # The process backend cannot be enabled/disabled after confinement. A
     # deferred backend switch must also hold its enable bit, or it could
     # accidentally enable the old backend. jiuwenbox-only changes still reload.
+    from chrys.foundation import guard
+
+    running_selection = guard.runtime_selection(in_force.settings.sandbox_selection())
+    candidate_selection = candidate.settings.sandbox_selection()
     hold_sandbox_enable = (
-        in_force.settings.sandbox_selection().backend == "process"
-        or candidate.settings.sandbox_selection().backend != in_force.settings.sandbox_selection().backend
+        running_selection.backend == "process"
+        or bool(candidate_selection.problem)
+        or candidate_selection.backend != running_selection.backend
     )
     conditional_names = {"sandbox_enabled"} if hold_sandbox_enable else set()
     held_names = tuple(
