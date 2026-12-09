@@ -1308,7 +1308,8 @@ def test_peer_row_deduped_when_external_diff_already_reports_it(tmp_path: Path) 
     mutations.start_turn(1)
     write = mutations.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "peer-write")
     assert write is not None
-    target.write_text("peer", encoding="utf-8")
+    # Equal-size rewrites can share an mtime; this case requires an external diff.
+    target.write_text("peer-modified", encoding="utf-8")
     mutations.record_after(write)
     write.provenance = MutationProvenance.FOREIGN
 
