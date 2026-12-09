@@ -31,7 +31,7 @@ from tests.support.event_capture import capture_events
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.waiting import wait_for, wait_until, wait_until_quiet
 
-pytestmark = pytest.mark.usefixtures("clear_model_profile_env")
+pytestmark = pytest.mark.usefixtures("clear_model_profile_env", "frozen_earlier_heap")
 
 
 @pytest.fixture(autouse=True)
