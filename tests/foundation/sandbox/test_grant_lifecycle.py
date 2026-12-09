@@ -9,6 +9,21 @@ from .test_tools_and_attacks import TOOLS
 
 pytestmark = needs_kernel
 
+WRITE_APPROVALS = r"""
+# A sandbox grant covers path access, not the upstream per-call approval of
+# writes outside the workspace. Keep both decisions independently observable.
+CORE_ASKED = []
+CORE_APPROVED = True
+_access_response = _respond
+async def _respond(event):
+    if event.tool_kind != 'filesystem.write':
+        await _access_response(event)
+        return
+    CORE_ASKED.append({'human_only': event.human_only, 'reuse_offer': event.reuse_offer is not None})
+    await BUS.publish(ApprovalResponse(request_id=event.request_id, approved=CORE_APPROVED,
+                                      remember_choice='EXACT_SESSION'))
+"""
+
 MATRIX = r"""
 def make(session='sess-1', child=False):
     return ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default='skip',overrides={})),BUS,
@@ -46,6 +61,7 @@ async def scenario():
         results['following']={'ok':True,'value':await access(active,'SECOND')}
         results['new_prompts']={'ok':True,'value':len(ASKED)-before}
         results['grants']={'ok':True,'value':[g.kind for g in RT.grants.entries('sess-1')]}
+        results['core_asked']={'ok':True,'value':CORE_ASKED[:]}
     finally:
         for owner in owners: await owner.close()
 run(scenario)
@@ -57,7 +73,7 @@ run(scenario)
 @pytest.mark.parametrize("boundary", ["end-turn", "last-close", "sibling-close", "child-close", "other-session"])
 def test_grant_lifetime_and_ownership(sandbox, kind, lifetime, boundary):
     inputs = f"KIND={kind!r}\nLIFETIME={lifetime!r}\nBOUNDARY={boundary!r}\n"
-    result = sandbox.run(TOOLS + inputs + MATRIX)
+    result = sandbox.run(TOOLS + WRITE_APPROVALS + inputs + MATRIX)
     assert result["__status__"]["value"] == "active"
     assert not result["initial"]["value"].startswith("Error:")
     allowed = (
@@ -72,6 +88,10 @@ def test_grant_lifetime_and_ownership(sandbox, kind, lifetime, boundary):
     else:
         assert result["new_prompts"]["value"] == 1, "expired/foreign grant must require a fresh approval"
         assert value.startswith("Error: sandbox:"), "declined access must not execute the tool"
+    operations = result["core_asked"]["value"]
+    assert operations == [{"human_only": True, "reuse_offer": False}] * (
+        (2 if allowed else 1) if kind == "write" else 0
+    )
     if kind == "read":
         assert ("GRANTED" in value) is allowed
     else:
@@ -113,3 +133,30 @@ run(scenario)
     assert result["new_prompts"]["value"] == 0
     if kind == "write":
         assert (sandbox.granted / "f.txt").read_text() == "FIRST"
+
+
+@pytest.mark.parametrize("mode", ["manual", "auto"])
+def test_remembered_path_grant_does_not_approve_another_external_write(sandbox, mode):
+    body = r"""
+async def scenario():
+    global CORE_APPROVED
+    mw=middleware()
+    path=os.path.join(GRANT,'f.txt')
+    try:
+        ANSWER.update(approved=True,remember='EXACT_SESSION')
+        results['initial']={'ok':True,'value':await call(mw,'write_file',path=path,content='FIRST',overwrite=True)}
+        CORE_APPROVED=False
+        mw.set_approval_mode(ApprovalMode(MODE))
+        before=len(ASKED)
+        results['following']={'ok':True,'value':await call(mw,'write_file',path=path,content='SECOND',overwrite=True)}
+        results['new_access_prompts']={'ok':True,'value':len(ASKED)-before}
+        results['core_asked']={'ok':True,'value':CORE_ASKED[:]}
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    result = sandbox.run(TOOLS + WRITE_APPROVALS + f"MODE={mode!r}\n" + body)
+    assert not result["initial"]["value"].startswith("Error:")
+    assert result["new_access_prompts"]["value"] == 0
+    assert result["core_asked"]["value"] == [{"human_only": True, "reuse_offer": False}] * 2
+    assert (sandbox.granted / "f.txt").read_text() == "FIRST"

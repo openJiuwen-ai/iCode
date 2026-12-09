@@ -127,6 +127,8 @@ One file the command creates cannot grow past 4 GiB. If the filesystem that hold
 
 Commands also cannot call system calls that only change the kernel, mount filesystems, or trace other processes.
 
+A process-backend path grant permits access to that path; it does not approve the tool operation. In MANUAL and AUTO, built-in writes and edits outside the session’s working directories still require human approval for every call, even with a turn or session path grant. Declining that approval prevents the write.
+
 ## When a change takes effect
 
 For the same jiuwenbox backend, changing enabled, URL, token or network takes effect the next time the agent is reloaded, not in the middle of a turn. Changing backend, or enabling/disabling process protection, requires restarting iCode.

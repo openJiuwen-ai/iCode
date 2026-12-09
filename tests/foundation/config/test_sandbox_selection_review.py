@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -107,6 +108,7 @@ async def test_deferred_backend_switch_cannot_fall_through_to_host_shell(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from chrys.foundation.models.session_env import SessionEnvironment
+    from chrys.service.sandbox import backend
     from chrys.service.tools.builtins.shell import ShellTools
 
     current = LoadedSettings(settings=Settings(sandbox_enabled=True), provenance={})
@@ -115,6 +117,8 @@ async def test_deferred_backend_switch_cannot_fall_through_to_host_shell(
         guard, "_launch_decision", guard.Decision(backend="jiuwenbox", selected_enabled=True, source="settings")
     )
     monkeypatch.chdir(tmp_path)
+    run_backend = create_autospec(backend.run_shell, side_effect=backend.SandboxError("backend unavailable"))
+    monkeypatch.setattr(backend, "run_shell", run_backend)
     try:
         install_process_settings(current)
         effective, deferred = route_restart_settings(candidate, current)
@@ -122,5 +126,6 @@ async def test_deferred_backend_switch_cannot_fall_through_to_host_shell(
         shell = ShellTools(SessionEnvironment.capture(), settings=effective.settings)
         await shell.execute("echo UNPROTECTED > route-marker.txt", reason="Check deferred backend routing")
         assert not (tmp_path / "route-marker.txt").exists()
+        run_backend.assert_called_once()
     finally:
         reset_process_settings()

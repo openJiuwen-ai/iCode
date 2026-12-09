@@ -548,7 +548,7 @@ run(scenario)
     assert "GRANTED" in r["read"]["value"] and "GRANTED" in r["cat"]["value"]
     assert "rc=0" not in r["shell write"]["value"], r["shell write"]
     assert r["tool write"]["value"].startswith("Error: sandbox"), r["tool write"]
-    assert [a["kind"] for a in r["asked"]["value"]] == ["sandbox.read", "sandbox.write"]
+    assert [a["kind"] for a in r["asked"]["value"]] == ["sandbox.read", "shell", "sandbox.write"]
     assert (sandbox.granted / "f.txt").read_text(encoding="utf-8") == "GRANTED"
     assert not (sandbox.granted / "new.txt").exists()
 
@@ -601,7 +601,24 @@ run(scenario)
     assert "rc=0" not in r["after revoke"]["value"]
     assert r["workdir"]["value"].startswith("Error: sandbox"), r["workdir"]  # never outlives the session
     assert not (sandbox.granted / "p.txt").exists()
-    assert all(a["kind"] == "sandbox.write" for a in r["asked"]["value"] if a["tool"] != "read_file")
+    requests = r["asked"]["value"]
+    assert [Path(a["path"]).name for a in requests if a["kind"] == "sandbox.write"] == [
+        "a.txt",
+        "b.txt",
+        "c.txt",
+        "d.txt",
+        "e.txt",
+        "p.txt",
+    ]
+    # New main requires a separate per-call human decision for outside writes,
+    # including an edit covered by an existing sandbox turn grant.
+    assert [Path(a["path"]).name for a in requests if a["kind"] == "filesystem.write"] == [
+        "a.txt",
+        "c.txt",
+        "c.txt",
+        "e.txt",
+    ]
+    assert all(a["kind"] in {"sandbox.write", "filesystem.write", "shell"} for a in requests)
 
 
 @pytest.mark.parametrize("mode", ["BYPASS", "AUTO"])
