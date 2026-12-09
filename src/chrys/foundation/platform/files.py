@@ -796,6 +796,15 @@ def verify_owner_identity_fd(fd: int) -> None:
         _verify_posix_owner_identity(fd)
 
 
+def _strip_windows_extended_prefix(text: str) -> str:
+    """Normalize Win32 extended-length path prefixes (``\\\\?\\`` / ``\\\\?\\UNC\\``)."""
+    if text.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + text[8:]
+    if text.startswith("\\\\?\\"):
+        return text[4:]
+    return text
+
+
 def _windows_final_path(api: _WindowsFileAPI, handle: int) -> str:
     """Resolve the opened handle's final DOS path for identity verification."""
     size = 32768
@@ -803,12 +812,7 @@ def _windows_final_path(api: _WindowsFileAPI, handle: int) -> str:
     length = api.kernel32.GetFinalPathNameByHandleW(handle, buffer, size, 0)
     if not length or length >= size:
         raise _windows_error(api, "Unable to resolve the secure Windows file path.")
-    text = buffer.value
-    if text.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + text[8:]
-    if text.startswith("\\\\?\\"):
-        return text[4:]
-    return text
+    return _strip_windows_extended_prefix(buffer.value)
 
 
 def _windows_os_error(code: int, path: Path) -> OSError:
@@ -914,7 +918,8 @@ def _windows_secure_open(
         # The pathname-based parent walk is racy against junction swaps;
         # re-verify by handle that traversal landed on the validated path.
         final_path = _windows_final_path(api, handle)
-        if ntpath.normcase(final_path) != ntpath.normcase(ntpath.abspath(str(path))):
+        expected_path = _strip_windows_extended_prefix(ntpath.abspath(str(path)))
+        if ntpath.normcase(final_path) != ntpath.normcase(expected_path):
             raise SecureFileError("Secure Windows file resolved outside its validated parents.")
         fd_flags = os.O_RDONLY if read and not write else os.O_WRONLY
         if read and write:
@@ -990,22 +995,38 @@ def _windows_secure_unlink(path: Path, identity: os.stat_result | None) -> None:
         os.close(fd)
 
 
-def secure_unlink_owner_verified(path: Path) -> bool:
-    """Best-effort deletion of an owner-verified artifact, never by bare name.
+def secure_unlink_owner_verified(
+    path: Path,
+    *,
+    expected_signature: tuple[int, ...] | None = None,
+    verify_owner: bool = True,
+) -> bool:
+    """Best-effort deletion of a verified regular file, never by bare name.
 
     A bare ``path.unlink()`` re-traverses every parent component by name; a
     directory swapped for a symlink/junction between an artifact's verified
     read and its deletion would redirect the unlink onto an unrelated
     same-named file. Reach the parent through the no-follow component walk
     and delete via ``dir_fd`` (POSIX) or a verified handle (Windows), after
-    re-checking the target is a regular file owned by the current user.
+    re-checking the target is a regular file (and owned by the current user
+    when *verify_owner* is True; pass ``verify_owner=False`` for regular files
+    written without an explicit owner-only DACL, which on Windows inherit
+    ``BUILTIN\\Administrators`` as owner under elevated tokens).
+    When *expected_signature* is given, the already-opened handle (Windows) or
+    resolved entry (POSIX) must also match ``(st_dev, st_ino, st_size,
+    st_mtime_ns)`` (plus ``st_ctime_ns`` on POSIX) before unlinking, or the file is left untouched.
     Owner-*verified* (not owner-only) on purpose: this deletes the same
     legacy artifacts ``secure_open_owner_verified_binary`` reads. If any
     gate fails the artifact is left in place and ``False`` is returned —
     leftover debris is re-verified by every consumer while a wrong deletion
     is unrecoverable.
     """
-    return _owner_verified_unlink(path, unlink=True)
+    return _owner_verified_unlink(
+        path,
+        unlink=True,
+        expected_signature=expected_signature,
+        verify_owner=verify_owner,
+    )
 
 
 def can_unlink_owner_verified(path: Path) -> bool:
@@ -1019,9 +1040,20 @@ def can_unlink_owner_verified(path: Path) -> bool:
     return _owner_verified_unlink(path, unlink=False)
 
 
-def _owner_verified_unlink(path: Path, *, unlink: bool) -> bool:
+def _owner_verified_unlink(
+    path: Path,
+    *,
+    unlink: bool,
+    expected_signature: tuple[int, ...] | None = None,
+    verify_owner: bool = True,
+) -> bool:
     if _is_windows():
-        return _windows_secure_unlink_owner_verified(path, unlink=unlink)
+        return _windows_secure_unlink_owner_verified(
+            path,
+            unlink=unlink,
+            expected_signature=expected_signature,
+            verify_owner=verify_owner,
+        )
     try:
         directory_fd, filename = _open_posix_parent(path)
     except SecureFileError, OSError:
@@ -1031,7 +1063,12 @@ def _owner_verified_unlink(path: Path, *, unlink: bool) -> bool:
             entry = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
         except OSError:
             return False
-        if not stat.S_ISREG(entry.st_mode) or entry.st_uid != _posix_effective_uid():
+        if not stat.S_ISREG(entry.st_mode) or (verify_owner and entry.st_uid != _posix_effective_uid()):
+            return False
+        if (
+            expected_signature is not None
+            and (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns) != expected_signature
+        ):
             return False
         if not unlink:
             return os.access(".", os.W_OK | os.X_OK, dir_fd=directory_fd, effective_ids=True)
@@ -1044,7 +1081,13 @@ def _owner_verified_unlink(path: Path, *, unlink: bool) -> bool:
         os.close(directory_fd)
 
 
-def _windows_secure_unlink_owner_verified(path: Path, *, unlink: bool) -> bool:
+def _windows_secure_unlink_owner_verified(
+    path: Path,
+    *,
+    unlink: bool,
+    expected_signature: tuple[int, ...] | None = None,
+    verify_owner: bool = True,
+) -> bool:
     try:
         _validate_link_free_parent(path)
         fd = _windows_secure_open(
@@ -1054,7 +1097,8 @@ def _windows_secure_unlink_owner_verified(path: Path, *, unlink: bool) -> bool:
             create=False,
             truncate=False,
             delete=True,
-            verify_identity_only=True,
+            verify_identity_only=verify_owner,
+            legacy_import=not verify_owner,
         )
     except SecureFileError, OSError:
         return False
@@ -1070,6 +1114,24 @@ def _windows_secure_unlink_owner_verified(path: Path, *, unlink: bool) -> bool:
     FILE_DISPOSITION_INFO_CLASS = 4
     handle = wintypes.HANDLE(_windows_osfhandle(fd))
     try:
+        if expected_signature is not None:
+            entry = os.fstat(fd)
+            exp_dev, exp_ino, exp_size, exp_mtime_ns = expected_signature
+            # On Windows, os.lstat() (name-based) can report a 64-bit or 0 st_dev
+            # while os.fstat() (GetFileInformationByHandle) reports a 32-bit
+            # dwVolumeSerialNumber; _windows_secure_open already verified the
+            # handle's final path matches *path*.
+            dev_matches = (
+                exp_dev == 0 or entry.st_dev == 0 or entry.st_dev == exp_dev or entry.st_dev == (exp_dev & 0xFFFFFFFF)
+            )
+            ino_matches = (
+                exp_ino == 0
+                or entry.st_ino == 0
+                or entry.st_ino == exp_ino
+                or entry.st_ino == (exp_ino & 0xFFFFFFFFFFFFFFFF)
+            )
+            if not (dev_matches and ino_matches and entry.st_size == exp_size and entry.st_mtime_ns == exp_mtime_ns):
+                return False
         return bool(
             api.kernel32.SetFileInformationByHandle(
                 handle,

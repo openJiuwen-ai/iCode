@@ -1070,6 +1070,14 @@ msgstr "响应流中断"
 msgid "retry.sub_agent_paused"
 msgstr "请先处理已暂停的子智能体（在卡片上选择 Retry/Abort），然后再重试主运行。"
 
+#. English: The rollback range includes missing or unreadable backups, so files
+#. cannot be restored automatically. First roll back newer turns with intact
+#. backups, or discard only the conversation.
+#. chrys-meta={"fingerprint":"66565402e414b20cabd1f1fe52a72bbcc9c5fa6c1a1a7b634bf27a92801b75e9","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/rollback.py
+msgid "rollback.backup_removed"
+msgstr "回滚区间内有备份缺失或无法读取，无法自动恢复文件。可先单独回滚备份完好的较新轮次，或选择仅丢弃对话。"
+
 #. English: Discard cancelled because the conversation advanced from turn
 #. {expected_turn} to turn {current_turn}.
 #. chrys-meta={"fingerprint":"89acd6451e6a38058e8a9c6484a8b33756051f94136c64cfe7fc54f779034e0e","multiline":false,"placeholders":["current_turn","expected_turn"]}
@@ -1089,6 +1097,12 @@ msgstr "选择器加载后对话已更改，撤回已取消。"
 #: src/chrys/service/mutations/types.py
 msgid "rollback.detection_incomplete"
 msgstr "未能检测到撤回轮次中的全部文件变更。"
+
+#. English: backup missing or unreadable
+#. chrys-meta={"fingerprint":"8ef6089c079c092e2dab5e7efe19c8f62384f03a0d16fb17dddce8bb7d4c802e","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.exclusion.backup_removed"
+msgstr "备份缺失或无法读取"
 
 #. English: modified internally and externally
 #. chrys-meta={"fingerprint":"d5a1840fc9dccd439bbfc13c50e30c4a5336d3364ff3b9261ca3a2ff410397f4","multiline":false,"placeholders":[]}
@@ -1645,6 +1659,12 @@ msgstr "并行隐式工具"
 msgid "settings.mutations.snapshot.max_file_mb.label"
 msgstr "快照单文件上限 (MB)"
 
+#. English: Cleanup after (days)
+#. chrys-meta={"fingerprint":"8fcdcca48d620b77f0c8e62c284b7dae053a7ddad93fdbd5b42d7f90be36a87a","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.mutations.snapshot.max_idle_days.label"
+msgstr "闲置清理天数"
+
 #. English: Skip binary files in snapshots
 #. chrys-meta={"fingerprint":"dba97bc24ab2e506584ee1a9977a7f752ab06933136b99e061b214d40c7157cc","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -1747,6 +1767,13 @@ msgstr "已忽略 {source}={raw}：应为 {choices} 之一。"
 msgid "settings.rejected.directory"
 msgstr "已忽略 {source}={raw}：不是可用的目录。"
 
+#. English: {source} is specified more than once. Resolve the duplicate before
+#. enabling idle backup cleanup.
+#. chrys-meta={"fingerprint":"244d6e48ce913171baeafff85f16942e85399a36114113a27f52b646939649aa","multiline":false,"placeholders":["source"]}
+#: src/chrys/foundation/config/warnings.py
+msgid "settings.rejected.duplicate_yaml_key"
+msgstr "{source} 存在重复定义。请修正后再启用闲置备份清理。"
+
 #. English: Ignoring {source}={raw}: each entry needs a distinct http(s) url
 #. and may list credential_env_names.
 #. chrys-meta={"fingerprint":"e18817c6cf0231f05598323c3e4295818f94af072a1c7e150900cd1ffd6581ab","multiline":false,"placeholders":["raw","source"]}
@@ -1759,6 +1786,13 @@ msgstr "已忽略 {source}={raw}：每一项都需要一个不重复的 http(s) 
 #: src/chrys/foundation/config/warnings.py
 msgid "settings.rejected.finite_number"
 msgstr "已忽略 {source}={raw}：应为有限数值。"
+
+#. English: Ignoring {source}={raw}: confirm idle backup cleanup before
+#. applying this change.
+#. chrys-meta={"fingerprint":"6a7654ed113f85eb9abe91b63d816adf82e51598e09f0a5058d96e5da62defcf","multiline":false,"placeholders":["raw","source"]}
+#: src/chrys/foundation/config/warnings.py
+msgid "settings.rejected.idle_cleanup_confirmation_required"
+msgstr "已忽略 {source}={raw}：请先确认闲置备份清理再应用此更改。"
 
 #. English: Ignoring {source}={raw}: expected an integer.
 #. chrys-meta={"fingerprint":"9cb76297927710dbd0e4b36c744722e9fbf6fa5bbe7b36bc56d2757fbd0007c0","multiline":false,"placeholders":["raw","source"]}
@@ -1822,6 +1856,12 @@ msgstr "保留的回滚快照数"
 msgid "settings.sandbox.enabled.label"
 msgstr "在沙箱中运行 Shell"
 
+#. English: Sandbox network
+#. chrys-meta={"fingerprint":"1e8683a7a0b48c600e821be0b086e79289fc50cbaabb94d13e2ce9e24c6b112e","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.network.label"
+msgstr "沙箱网络"
+
 #. English: Sandbox token
 #. chrys-meta={"fingerprint":"fb01cf744e7cbf30227f8366288b899adfcb9468b30eb2e6259a75818ba90ff3","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -1834,11 +1874,13 @@ msgstr "沙箱令牌"
 msgid "settings.sandbox.url.label"
 msgstr "沙箱地址"
 
-#. English: Sandbox network
-#. chrys-meta={"fingerprint":"1e8683a7a0b48c600e821be0b086e79289fc50cbaabb94d13e2ce9e24c6b112e","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.network.label"
-msgstr "沙箱网络"
+#. English: Saving these settings requires confirmation for idle backup
+#. cleanup. Review {keys} in settings.yaml or confirm the change in the
+#. settings panel.
+#. chrys-meta={"fingerprint":"7936539b5925165c06f967b53e99be43362c81352386aedd4428e826236f36c3","multiline":false,"placeholders":["keys"]}
+#: src/chrys/foundation/config/errors.py
+msgid "settings.save_idle_cleanup_confirmation_required"
+msgstr "无法保存设置。请检查 settings.yaml 中的 {keys}，或在设置面板中确认闲置备份清理。"
 
 #. English: Auto-generate session titles
 #. chrys-meta={"fingerprint":"cd2486f2b154cb5b2fd8d6f71b221150a4099c93a305280eb5e73b2ea8bae622","multiline":false,"placeholders":[]}
@@ -6969,6 +7011,12 @@ msgstr "选择文件以查看变更"
 msgid "tui.diff.session_title"
 msgstr "文件变更查看器 - 会话：{session_id}"
 
+#. English: file backup missing or unreadable
+#. chrys-meta={"fingerprint":"10065f406b685908fb3da2074e31e8a409ba897f3373982dcd004625addf4b0b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/util/diff_entries.py
+msgid "tui.diff.skip_reason.backup_removed"
+msgstr "文件备份缺失或无法读取"
+
 #. English: binary file
 #. chrys-meta={"fingerprint":"d66299581abcdf616fb8e01edf04486fe2a7d9136409e92accc1232dd8c76a0e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/screen.py
@@ -11372,11 +11420,24 @@ msgstr "智能体运行时无法撤回。"
 msgid "tui.rollback.already_in_progress"
 msgstr "正在撤回，请稍候。"
 
+#. English: Backups unavailable. Discarding keeps files unchanged; these turns
+#. can no longer restore files.
+#. chrys-meta={"fingerprint":"c92be628ee7f3306522b7b10d2ba20b73af934247bb6c48dc3884b04c87a0e52","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.backup_removed_note"
+msgstr "备份不可用。丢弃对话会保留当前文件；之后无法再通过这些轮次还原文件。"
+
 #. English: Cancel
 #. chrys-meta={"fingerprint":"ee3eb6e02cd8772be8786b7d714f54bf90abe5d0f0523aebf9c292a1e48c7d3d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.button.close"
 msgstr "取消"
+
+#. English: Discard conversation only
+#. chrys-meta={"fingerprint":"c034a547c2004f8b4d73fae023e9ef740395451997d45f4da829e78e351e6aa8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.button.conversation_only"
+msgstr "仅丢弃对话"
 
 #. English: Discard turns {first}–{last}
 #. chrys-meta={"fingerprint":"ed35e3dd37b0af9f64a5b74842efa05ced25390fa470011031d9d0d93b0d7ed1","multiline":false,"placeholders":["first","last"]}
@@ -12447,6 +12508,31 @@ msgstr "继续"
 msgid "tui.settings.confirm.dangerous"
 msgstr "这会降低一项安全设置。是否继续？"
 
+#. English: Idle backup cleanup requires a usable absolute session storage
+#. path. Save this setting?
+#. chrys-meta={"fingerprint":"4c8252c81d3aa1730b1c6f72ceba6c04d44689e5c90a4c5046456010d32f0546","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.confirm.idle_cleanup_no_target"
+msgstr "闲置备份清理需要可用的绝对会话存储路径。仍然保存此设置吗？"
+
+#. English: Permanently delete file backups of sessions idle for more than
+#. {days} days in {path}. Turning cleanup off cannot restore deleted backups.
+#. Do not use older {app} versions without idle cleanup support to roll back
+#. files in these sessions. Continue?
+#. chrys-meta={"fingerprint":"37b77f87e6108a9c12d17d2f4dd9d97bf9ef89682af9f99a1a8c9138e6f817f3","multiline":false,"placeholders":["app","days","path"]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.confirm.mutations_idle_cleanup_duration"
+msgstr "将永久清理闲置超过 {days} 天的会话文件备份（目录：{path}）。关闭清理无法恢复已删除的备份。请勿使用不支持闲置清理的旧版 {app} 回滚这些会话的文件。是否继续？"
+
+#. English: Permanently delete file backups after as few as {days} idle days in
+#. {path}. Turning cleanup off cannot restore deleted backups. Do not use older
+#. {app} versions without idle cleanup support to roll back files in these
+#. sessions. Continue?
+#. chrys-meta={"fingerprint":"16ed37ad1905d269a01333f7883a1432b47edd4fc1594713f6855edc8d1c6546","multiline":false,"placeholders":["app","days","path"]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.confirm.mutations_idle_cleanup_scope"
+msgstr "将永久清理闲置超期的会话文件备份，最早在闲置超过 {days} 天后（目录：{path}）。关闭清理无法恢复已删除的备份。请勿使用不支持闲置清理的旧版 {app} 回滚这些会话的文件。是否继续？"
+
 #. English: This records prompts, model responses, tool arguments, and tool
 #. results in telemetry. Continue?
 #. chrys-meta={"fingerprint":"e334b050881f0e1048a67903f660bfb3b2a44745574a5548d681ed89e2959ce0","multiline":false,"placeholders":[]}
@@ -12650,6 +12736,15 @@ msgstr "撰写伙伴被抚摸时所说的话的模型。"
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.model.role.session_title"
 msgstr "撰写会话标题的模型。"
+
+#. English: Delete file backups of idle sessions at startup. Conversations and
+#. turn /rollback stay intact, only file restore and diff previews are removed.
+#. Cleanup requires an absolute session storage path and a sessions folder
+#. without a symlink or junction. Default {default} disables.
+#. chrys-meta={"fingerprint":"6eaad32f559dcf743d5b78b049a56ab26f76c3a435d5f46024c2ec2eada21e38","multiline":false,"placeholders":["default"]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.mutations.snapshot.max_idle_days"
+msgstr "启动时清理超期闲置会话的文件备份。对话和逐轮 /rollback 快照会保留，这些会话的文件还原和差异预览将不可用。清理要求绝对存储路径，且 sessions 目录不能是符号链接或联接点。默认 {default} 表示关闭。"
 
 #. English: Record traces and logs of what the agent does.
 #. chrys-meta={"fingerprint":"bf1d5d0ef8963d08d67603391ccb7bd2521a51196b29605cc9e321d748082882","multiline":false,"placeholders":[]}
@@ -13028,6 +13123,12 @@ msgstr "诊断"
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.display"
 msgstr "显示偏好"
+
+#. English: File backups
+#. chrys-meta={"fingerprint":"0616abdbfd5f46525656a2067bccee5ed16c82e2cf86512b6af79178d319d3a9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.section.file_backups"
+msgstr "文件备份"
 
 #. English: File search
 #. chrys-meta={"fingerprint":"0679fe2ae5bf35ce2a964e8ecb0990ff3acef5402722eae73cf86c98fb32cc8e","multiline":false,"placeholders":[]}

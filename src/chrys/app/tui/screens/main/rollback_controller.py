@@ -239,8 +239,13 @@ class RollbackController:
                     self._view.notify(_UNAVAILABLE.bind(), title=ROLLBACK_TITLE.bind(), severity="warning", timeout=3)
                     return
                 plan = await self._load_entry_plan(read_model, owner, revision, state, target)
-                # Files the turn changed but cannot restore still need the preview.
-                if target == state.current_turn - 1 and not plan.entries and not plan.exclusions:
+                # An empty blocked plan still needs the conversation-only option.
+                if (
+                    target == state.current_turn - 1
+                    and not plan.blocked_by_missing_backup
+                    and not plan.entries
+                    and not plan.exclusions
+                ):
                     command = _RollbackCommand(
                         target_turn=target_turn, relative_turns=1 if target_turn is None else None
                     )

@@ -41,6 +41,7 @@ def test_diff_chrome_catalog_keeps_english_and_localizes_chinese() -> None:
         "too_large": "file too large",
         "binary": "binary file",
         "unreadable": "file unreadable",
+        "backup_removed": "file backup missing or unreadable",
     }
 
     assert format_message(_EXTERNAL_TREE.bind()) == "External"
@@ -199,3 +200,18 @@ def test_unlaid_out_tree_falls_back_to_widest_body_column() -> None:
     pane._assign_badge_pads([(short, 0), (long, 0)], _FakeTree(0))
     assert pane._leaf_label(long).plain.endswith("much_longer_filename.py ~")
     assert pane._badge_pad[short.path] > pane._badge_pad[long.path] == 1
+
+
+def test_missing_backup_subtitle_does_not_invent_encoding_or_line_endings() -> None:
+    entry = _entry(source="edit_file")
+    entry.content_omitted = "backup_removed"
+    assert _entry_content_subtitle(entry).plain == ""
+    entry.contested = True
+    assert _entry_content_subtitle(entry).plain == "!: modified internally and externally"
+
+
+def test_binary_subtitle_keeps_known_encoding() -> None:
+    entry = _entry(source="edit_file")
+    entry.content_omitted = "binary"
+    entry.is_binary = True
+    assert _entry_content_subtitle(entry).plain == "UTF-8"

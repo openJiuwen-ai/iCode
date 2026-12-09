@@ -169,9 +169,9 @@ async def test_session_root_browse_and_migrate_open_their_dialogs(tmp_path: Path
         await pilot.pause()
         assert ports.persisted == [{SESSION_ROOT_KEY: str(tmp_path / "picked")}]
 
-        # The write is still queued (nothing projected yet), but the migration
-        # destination already follows the root just committed, not the one in force.
-        assert ports.desired == {}
+        # The migration destination follows the saved root while the in-force
+        # root continues to supply its source.
+        assert ports.desired == {SESSION_ROOT_KEY: str(tmp_path / "picked")}
         row.query_one(".session-root-migrate", Button).press()
         await pilot.pause()
         migrate = app.screen
@@ -179,6 +179,30 @@ async def test_session_root_browse_and_migrate_open_their_dialogs(tmp_path: Path
         assert migrate.query_one("#migrate-from", Input).value == str(tmp_path / "sessions")
         # The destination is the projected root's sessions folder.
         assert migrate.query_one("#migrate-to", Input).value == str(tmp_path / "picked" / "sessions")
+
+
+@pytest.mark.asyncio
+async def test_migrate_offers_the_submitted_root_while_save_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ports = StubPorts(root=tmp_path)
+    pending = []
+    monkeypatch.setattr(ports, "schedule_cleanup_edit", lambda values, _receipt, **_options: pending.append(values))
+    app = Host()
+    async with app.run_test(size=(100, 40)) as pilot:
+        row = await _open_sessions_tab(app, ports)
+        new_root = tmp_path / "new"
+        row.query_one(Input).value = str(new_root)
+        row.commit_pending()
+        assert pending == [{SESSION_ROOT_KEY: str(new_root)}]
+        assert not ports.persisted
+
+        row.query_one(".session-root-migrate", Button).press()
+        await pilot.pause()
+        migrate = app.screen
+        assert isinstance(migrate, MigrateSessionsDialog)
+        assert migrate.query_one("#migrate-from", Input).value == str(tmp_path / "sessions")
+        assert migrate.query_one("#migrate-to", Input).value == str(new_root / "sessions")
 
 
 @pytest.mark.asyncio

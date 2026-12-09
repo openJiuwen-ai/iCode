@@ -8,12 +8,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED
 from chrys.app.tui.util.mutation_sources import merge_mutation_source
 from chrys.foundation.platform.paths import display_relpath
 from chrys.service.mutations.types import MutationOp
 
 if TYPE_CHECKING:
     from chrys.app.tui.util.diff_entries import DiffFileEntry
+    from chrys.service.mutations.store import SnapshotStore
 
 
 LiveMutationOp = Literal["create", "modify", "delete", "move"]
@@ -42,6 +44,9 @@ class LiveFileMutation:
     # then empty/None without meaning "no content".  "" = content
     # available.
     content_omitted: str = ""
+    # True when a non-None hash on that endpoint failed to read from disk.
+    before_missing: bool = False
+    after_missing: bool = False
     # MutationProvenance value of the underlying mutation(s); "" for
     # legacy metadata.  Foreign rows are filtered before reaching the
     # live model, so this is "proven" / "assumed" in practice.
@@ -120,6 +125,8 @@ def merge_live_mutation(
         # Sticky: once either side of the net view relies on withheld
         # content, the merged texts stay untruthful.
         content_omitted=latest.content_omitted or original.content_omitted,
+        before_missing=original.before_missing,
+        after_missing=latest.after_missing,
         # Sticky-assumed: once the net view includes an inferred delta,
         # the merged row stays inferred.  Contested is sticky-True.
         provenance=merge_provenance(original.provenance, latest.provenance),
@@ -138,20 +145,28 @@ def build_live_diff_entries(
     entries: list[DiffFileEntry] = []
     for path, mutation in live_mutations.items():
         rel_path = display_relpath(path, cwd)
+        content_omitted = mutation.content_omitted
+        before_text = mutation.before_text
+        after_text = mutation.after_text
+        if not content_omitted and (mutation.before_missing or mutation.after_missing):
+            content_omitted = CONTENT_OMITTED_BACKUP_REMOVED
+            before_text = ""
+            after_text = ""
         entry = DiffFileEntry(
             path=path,
             rel_path=rel_path,
             operation=mutation_op_for_live_op(mutation.operation),
             old_path=None,
-            before_text=mutation.before_text,
-            after_text=mutation.after_text,
+            before_text=before_text,
+            after_text=after_text,
             is_binary=False,
             encoding="utf-8",
             bytes_changed=mutation.bytes_changed,
             before_hash=mutation.before_hash,
             after_hash=mutation.after_hash,
             source=mutation.source,
-            content_omitted=mutation.content_omitted,
+            content_omitted=content_omitted,
+            before_available=not content_omitted,
             contested=mutation.contested,
             inferred=mutation.provenance == "assumed",
             last_changed_at=mutation.last_changed_at,
@@ -165,8 +180,12 @@ def build_live_diff_entries(
 def merge_live_entries_into_all(
     all_entries: Sequence[DiffFileEntry],
     live_entries: Sequence[DiffFileEntry],
+    *,
+    live_mutations: Mapping[str, LiveFileMutation] | None = None,
+    store: SnapshotStore | None = None,
 ) -> list[DiffFileEntry]:
     """Merge current-turn live entries into the session-wide diff entries."""
+    from chrys.app.tui.util.diff_content import read_diff_content
     from chrys.app.tui.util.diff_entries import DiffFileEntry
 
     merged_entries = list(all_entries)
@@ -223,20 +242,83 @@ def merge_live_entries_into_all(
         else:
             net_op = MutationOp.MODIFY
 
+        existing_policy = "" if existing.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED else existing.content_omitted
+        live_policy = "" if live.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED else live.content_omitted
+        policy_omitted = live_policy or existing_policy
+        net_before_text = existing.before_text
+        net_after_text = live.after_text
+        net_is_binary = existing.is_binary or live.is_binary
+        net_encoding = existing.encoding
+        before_ok = existing.before_available
+        if policy_omitted:
+            net_content_omitted = policy_omitted
+        elif (
+            existing.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED
+            or live.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED
+        ):
+            live_mut = live_mutations.get(live.path) if live_mutations is not None else None
+            before_ok = False
+            before_is_binary = False
+            if existing.before_available:
+                before_ok = True
+                net_before_text = existing.before_text
+            elif existing.before_hash is None:
+                before_ok = True
+                net_before_text = ""
+            elif store is not None:
+                before_resolved = read_diff_content(store, existing.before_hash, None)
+                if before_resolved.available:
+                    before_ok = True
+                    net_before_text = before_resolved.before_text
+                    before_is_binary = before_resolved.is_binary
+                    net_encoding = before_resolved.encoding
+
+            after_ok = False
+            after_is_binary = False
+            if live.content_omitted != CONTENT_OMITTED_BACKUP_REMOVED:
+                after_ok = True
+                net_after_text = live.after_text
+                after_is_binary = live.is_binary
+            elif live_mut is not None and not live_mut.after_missing:
+                after_ok = True
+                net_after_text = live_mut.after_text
+            elif live.after_hash is None:
+                after_ok = True
+                net_after_text = ""
+            elif store is not None:
+                after_resolved = read_diff_content(store, None, live.after_hash)
+                if after_resolved.available:
+                    after_ok = True
+                    net_after_text = after_resolved.after_text
+                    after_is_binary = after_resolved.is_binary
+                    net_encoding = after_resolved.encoding
+
+            if before_ok and after_ok:
+                net_is_binary = before_is_binary or after_is_binary
+                net_content_omitted = ""
+            else:
+                net_before_text = ""
+                net_after_text = ""
+                before_ok = False
+                net_content_omitted = CONTENT_OMITTED_BACKUP_REMOVED
+        else:
+            net_content_omitted = ""
+
         merged_entries[idx] = DiffFileEntry(
             path=existing.path,
             rel_path=existing.rel_path,
             operation=net_op,
             old_path=existing.old_path,
-            before_text=existing.before_text,
-            after_text=live.after_text,
-            is_binary=existing.is_binary or live.is_binary,
-            encoding=existing.encoding,
+            before_text=net_before_text,
+            after_text=net_after_text,
+            is_binary=net_is_binary,
+            encoding=net_encoding,
             bytes_changed=net_bytes_changed,
             before_hash=existing.before_hash,
             after_hash=live.after_hash,
             source=merge_mutation_source(existing.source, live.source),
-            content_omitted=live.content_omitted or existing.content_omitted,
+            content_omitted=net_content_omitted,
+            before_available=before_ok if not policy_omitted else existing.before_available,
             contested=existing.contested or live.contested,
             inferred=existing.inferred or live.inferred,
             last_changed_at=max(existing.last_changed_at, live.last_changed_at),

@@ -72,6 +72,8 @@ class CoerceReason(Enum):
     EXPECTED_NUMBER = auto()
     EXPECTED_FINITE_NUMBER = auto()
     EXPECTED_TEXT = auto()
+    IDLE_CLEANUP_CONFIRMATION_REQUIRED = auto()
+    DUPLICATE_YAML_KEY = auto()
     NOT_A_CHOICE = auto()
     EXPECTED_JSON_ARRAY = auto()
     EXPECTED_WEB_ORIGIN = auto()

@@ -1858,3 +1858,76 @@ async def test_rollback_progress_unexpected_failure_reports_before_dismissing(mo
     async with host.run_test() as pilot:
         await wait_for(lambda: host.dismiss_result is None, pilot=pilot)
         assert notices == [("Discard failed: unexpected [failure]", "error", False)]
+
+
+async def test_missing_backup_preview_explicitly_discards_only_conversation(tmp_path: Path) -> None:
+    tracker = _make_tracker_with_two_changes(tmp_path)
+    for blob in (tmp_path / "mutations").iterdir():
+        blob.unlink()
+    modal = RollbackModal(tracker=tracker, available_turns=[0, 1], cwd=str(tmp_path), initial_selection=0)
+    host = _ModalHostApp(modal)
+    async with host.run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        assert "Discard conversation only" in str(modal.query_one("#btn-rollback", Button).label)
+        note = str(modal.query_one("#rollback-backup-removed-note", Static).content)
+        assert "keeps files unchanged" in note
+        assert "can no longer restore files" in note
+        assert not modal.query_one("#revert-checkbox", Checkbox).display
+        modal.query_one("#btn-rollback", Button).press()
+        await wait_for(lambda: host.dismiss_result != "<unset>", description="conversation-only discard")
+        assert host.dismiss_result == (0, False, None)
+
+
+async def test_failed_preview_clears_previous_missing_backup_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracker = _make_tracker_with_two_changes(tmp_path)
+    tracker.store.remove_all()
+    modal = RollbackModal(tracker=tracker, available_turns=[0, 1], cwd=str(tmp_path), initial_selection=0)
+    host = _ModalHostApp(modal)
+
+    async def fail_preview_load() -> tuple[list[DiffFileEntry], object]:
+        raise RuntimeError("injected turn preview failure")
+
+    async with host.run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        button = modal.query_one("#btn-rollback", Button)
+        assert str(button.label) == "Discard conversation only"
+        monkeypatch.setattr(modal, "_load_preview_state", fail_preview_load)
+        modal.query_one("#rollback-turn-select", Select).value = 1
+        await wait_for(lambda: modal._preview_failed and button.disabled, pilot=pilot)
+        assert str(button.label) == "Discard turn 2"
+        assert host.dismiss_result == "<unset>"
+
+
+@pytest.mark.parametrize("size", [(40, 12), (60, 17), (80, 24), (120, 35)])
+@pytest.mark.parametrize("locale", ["en", "zh-Hans"])
+async def test_backup_removed_consequences_and_cancel_remain_visible(
+    tmp_path: Path, size: tuple[int, int], locale: str
+) -> None:
+    from chrys.app.tui.i18n import LocaleController
+    from tests.support.tui_helpers import click_when_settled
+
+    tracker = _make_tracker_with_two_changes(tmp_path)
+    tracker.store.remove_all()
+    modal = RollbackModal(
+        tracker,
+        [0, 1],
+        str(tmp_path),
+        initial_selection=0,
+        locale_controller=LocaleController(Settings(locale=locale)),
+    )
+    host = _ModalHostApp(modal)
+    async with host.run_test(size=size) as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        await wait_for(lambda: screen_is_settled(host, modal), description="rollback layout settled")
+        close = modal.query_one("#btn-close", Button)
+        note = modal.query_one("#rollback-backup-removed-note", Static)
+        wrapper = modal.query_one("#rollback-diff-wrapper")
+        assert close.region.width > 0 and close.region.height > 0
+        assert host.screen.region.contains_region(close.region)
+        assert modal.query_one("#rollback-container").content_region.contains_region(close.region)
+        assert wrapper.content_region.contains_region(note.region)
+        assert note.region.bottom <= close.region.y
+        await click_when_settled(pilot, "#btn-close")
+        assert host.dismiss_result is None

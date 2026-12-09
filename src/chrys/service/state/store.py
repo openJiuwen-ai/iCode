@@ -27,6 +27,7 @@ from chrys.foundation.models.session_surface import SessionSurface, parse_sessio
 from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.platform.files import atomic_write_text as _common_atomic_write_text
 from chrys.foundation.platform.files import open_binary_read_with_retry
+from chrys.foundation.platform.paths import dir_identity
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
@@ -220,6 +221,8 @@ class StateStore(Protocol):
 
     @property
     def sessions_root(self) -> Path: ...
+    @property
+    def sessions_root_identity(self) -> tuple[int, int] | None: ...
     @property
     def workspace_registry(self) -> WorkspaceRegistry | None: ...
     def session_folder_cwds(self) -> dict[str, str]: ...
@@ -443,6 +446,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             )
         self._workspace_registry = workspace_registry
         self._dir.mkdir(parents=True, exist_ok=True)
+        self._dir_identity: tuple[int, int] | None = dir_identity(self._dir)
         # Custom titles set before a session's first save.  A never-saved
         # session must not be materialized on disk just for its title (it
         # would list as a ghost entry and may still be discarded), so the
@@ -2580,6 +2584,11 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
     def sessions_root(self) -> Path:
         """The directory holding the session folders."""
         return self._dir
+
+    @property
+    def sessions_root_identity(self) -> tuple[int, int] | None:
+        """Physical ``(st_dev, st_ino)`` identity captured when this store opened its root."""
+        return self._dir_identity
 
     @property
     def workspace_registry(self) -> WorkspaceRegistry:

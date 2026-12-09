@@ -81,11 +81,11 @@ class FakeHost:
 
     def __init__(self, **kwargs) -> None:
         self.kwargs = kwargs
-        self.shutdown_called = False
-        self.started = False
+        self.shutdown_called = self.started = False
         self.session_id = "session-1"
         self.model_profile_pinned = False
         self.event_bus = EventBus()
+        self.sessions_root, self.sessions_root_identity = Path("host-sessions"), (1, 2)
         self.engine = SimpleNamespace(
             pin_model_profile=lambda: setattr(self, "model_profile_pinned", True),
             loaded_settings=type(self).restored_loaded or LoadedSettings(settings=Settings(), provenance={}),
@@ -156,9 +156,9 @@ class FakeModelRegistry:
 def _patch_host(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeHost.instances.clear()
     FakeHost.restored_loaded = None
-    FakeHost.run_events = []
-    FakeHost.start_events = []
+    FakeHost.run_events, FakeHost.start_events = [], []
     monkeypatch.setattr(run_cli, "ChrysSessionHost", FakeHost)
+    monkeypatch.setattr(run_cli, "start_idle_mutation_cleanup", lambda *_args, **_kwargs: None)
 
 
 def _patch_runtime(monkeypatch: pytest.MonkeyPatch) -> None:

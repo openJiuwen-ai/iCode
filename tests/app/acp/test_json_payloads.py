@@ -94,6 +94,8 @@ _SHELL_SNAPSHOT_JSON = {
     "after_hash": None,
     "before_skip": None,
     "after_skip": "binary",
+    "before_missing": False,
+    "after_missing": False,
     "provenance": "observed",
     "contested": False,
     "last_changed_at": 1_793_664_000.25,

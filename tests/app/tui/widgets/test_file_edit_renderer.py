@@ -27,6 +27,7 @@ from chrys.app.tui.widgets.chat.file_snapshot import (
     FileSnapshotRef,
     file_snapshot_inline_char_limit,
     should_externalize_snapshot,
+    snapshot_payload_from_hashes,
 )
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.renderers.file_edit import (
@@ -883,34 +884,53 @@ async def test_file_tool_renderers_use_structured_failure_metadata(
     ],
 )
 @pytest.mark.asyncio
-async def test_file_tool_renderers_set_error_status_for_failed_results(
+async def test_file_tool_renderers_show_the_error_even_when_a_backup_was_removed(
     tool_cls: type[EditFileToolCall] | type[WriteFileToolCall],
     tool_name: str,
     args: dict[str, str],
+    tmp_path: Path,
 ) -> None:
     tool = tool_cls("c1", tool_name, args=args)
+    store = SnapshotStore(tmp_path)
+    digest = store.save_data_as_blob(b"before").content_hash
+    store.remove_blobs({digest})
+    snapshot = snapshot_payload_from_hashes(store.mutations_dir, digest, None)
 
     async with _FileToolInstanceApp(tool).run_test() as pilot:
         mounted = pilot.app.query_one(tool_cls)
-
-        mounted.set_complete("Error: failed", duration_ms=10, metadata={TOOL_FAILED_METADATA_KEY: True})
+        error = "Error: failed"
+        mounted.set_complete(error, metadata={TOOL_FAILED_METADATA_KEY: True}, file_snapshot=snapshot)
         await pilot.pause()
 
         assert mounted.status == "error"
         assert mounted.has_class("-error")
+        [details] = mounted._tool_view_output_widgets()
+        assert isinstance(details, Static)
+        assert details.render().plain == error
+        assert error in mounted.format_tool_execution_copy()
 
 
 @pytest.mark.parametrize(
     ("tool_cls", "tool_name"), [(EditFileToolCall, "edit_file"), (WriteFileToolCall, "write_file")]
 )
 @pytest.mark.parametrize("mode", ["live", "lazy", "collapsed"])
+@pytest.mark.parametrize("snapshot_lines", [1, 20_000])
 @pytest.mark.asyncio
 async def test_disk_backed_snapshot_mounts_when_group_is_expanded(
-    tmp_path: Path, tool_cls: type[EditFileToolCall] | type[WriteFileToolCall], tool_name: str, mode: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_cls: type[EditFileToolCall] | type[WriteFileToolCall],
+    tool_name: str,
+    mode: str,
+    snapshot_lines: int,
 ) -> None:
     store = SnapshotStore(tmp_path)
-    before_hash = store.save_data_as_blob(b"old\n").content_hash
-    after_hash = store.save_data_as_blob(b"new\n").content_hash
+    # Keep the disk payload large while limiting the inline highlight to one hunk.
+    unchanged_tail = "".join(f"keep_{index}\n" for index in range(snapshot_lines - 1))
+    before = "old\n" + unchanged_tail
+    after = "new\n" + unchanged_tail
+    before_hash = store.save_data_as_blob(before.encode()).content_hash
+    after_hash = store.save_data_as_blob(after.encode()).content_hash
     ref = FileSnapshotRef(store.mutations_dir, before_hash, after_hash)
 
     async with ChatPanelApp().run_test() as pilot:
@@ -930,6 +950,13 @@ async def test_disk_backed_snapshot_mounts_when_group_is_expanded(
             group.collapsed = True
 
         group.complete_tool("file1", "Changed src/app.py", 25, file_snapshot=ref, lazy=mode == "lazy")
+
+        title_updates: list[str] = []
+
+        def record_title_update(result: str, *, defer_snapshot: bool = False) -> None:
+            title_updates.append(result)
+
+        monkeypatch.setattr(tool, "_update_title", record_title_update)
 
         # Completing a disk-backed tool must not read its snapshots inline.
         assert tool._after_content is None
@@ -951,7 +978,8 @@ async def test_disk_backed_snapshot_mounts_when_group_is_expanded(
 
         await _wait_for_inline_diff(pilot, tool)
 
-        assert tool._get_after_content() == "new\n"
+        assert title_updates == [], "successful deferred snapshot must not recompute title diffs on the UI thread"
+        assert tool._get_after_content() == after
         assert tool.has_class("-done")
         assert not tool._diff_pending
         assert not tool.query_one("#ft-spinner").display
@@ -1226,3 +1254,65 @@ def test_large_file_copy_preview_includes_line_ending_change() -> None:
 
     assert "-line [EOL: CRLF]" in diff
     assert "+line [EOL: LF]" in diff
+
+
+def test_missing_snapshot_identity_never_reads_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    digest = "a" * 64
+    (tmp_path / digest).write_bytes(b"unrelated")
+    ref = FileSnapshotRef(None, digest, digest, missing=True)
+    assert ref.total_blob_size == 0
+    assert ref.resolve() is None
+
+
+@pytest.mark.parametrize("tool_cls", [EditFileToolCall, WriteFileToolCall])
+@pytest.mark.parametrize("load_async", [False, True])
+async def test_snapshot_read_failure_remains_missing_in_inline_details_and_copy(
+    tmp_path: Path,
+    tool_cls: type[EditFileToolCall] | type[WriteFileToolCall],
+    load_async: bool,
+) -> None:
+    store = SnapshotStore(tmp_path)
+    before = store.save_data_as_blob(b"before\n").content_hash
+    after = store.save_data_as_blob(b"after\n").content_hash
+    ref = FileSnapshotRef(store.mutations_dir, before, after)
+    assert ref.resolve() == ("before\n", "after\n")
+    store.remove_blobs({after})
+    async with ChatPanelApp().run_test():
+        tool = tool_cls("c1", "edit_file", args={"path": "src/app.py"})
+        tool._snapshot_ref = ref
+        if load_async:
+            await tool._ensure_snapshot_loaded_async()
+        else:
+            tool._ensure_snapshot_loaded()
+        assert tool._snapshot_missing
+        assert tool._snapshot_ref is None
+        assert tool._after_content == ""
+        inline = tool._build_diff()
+        assert isinstance(inline, Static)
+        assert "file backup missing or unreadable" in inline.render().plain
+        details = tool._tool_view_output_widgets()
+        assert len(details) == 1
+        assert "file backup missing or unreadable" in details[0].render().plain
+        assert "file backup missing or unreadable" in tool.format_tool_execution_copy()
+        assert "-before" not in tool.format_tool_execution_copy()
+
+
+def test_inline_snapshot_read_failure_retains_missing_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SnapshotStore(tmp_path)
+    before = store.save_data_as_blob(b"before\n").content_hash
+    after = store.save_data_as_blob(b"after\n").content_hash
+    original_read = Path.read_bytes
+
+    def unreadable_after(path: Path) -> bytes:
+        if path.name == after:
+            raise PermissionError("backup unreadable")
+        return original_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable_after)
+    payload = snapshot_payload_from_hashes(store.mutations_dir, before, after, inline_char_limit=1000)
+    assert isinstance(payload, FileSnapshotRef)
+    assert payload.missing
+    assert payload.resolve() is None

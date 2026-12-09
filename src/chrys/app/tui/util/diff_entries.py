@@ -7,11 +7,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
+from chrys.foundation.i18n import msg
 from chrys.foundation.models.mutation_scope import MutationScope
-from chrys.service.mutations.types import MutationOp
+from chrys.service.mutations.types import MutationOp, RollbackExclusionReason
 
 MAX_PREVIEW_FILES = 10
 MAX_COUNTED_LINES = 20000
+CONTENT_OMITTED_BACKUP_REMOVED = RollbackExclusionReason.BACKUP_REMOVED.value
+SKIP_BACKUP_REMOVED = msg("tui.diff.skip_reason.backup_removed", fallback="file backup missing or unreadable")
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,10 @@ class DiffFileEntry:
     # shown/actionable but has no diff content to render.  "" = content
     # available.
     content_omitted: str = ""
+    # True when ``before_text`` was decoded from an available start endpoint
+    # (allows cross-turn merge to reuse it even when the end backup is missing).
+    # Metadata-only entries leave it false so the merge can fetch the endpoint.
+    before_available: bool = field(default=False, compare=False)
     # Folded provenance badges: a peer
     # session also wrote this path / the net change includes window-diff
     # inference.

@@ -580,3 +580,280 @@ def test_bad_edit_keeps_last_document_across_readers_and_refuses_writes(config_d
     assert isinstance(persist_theme("chrys"), ConfigDocumentError)
     assert path.read_bytes() == poison
     assert backup_path_for(path).read_text(encoding="utf-8") == "tools.ask_user.timeout_seconds: 50\n"
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "mutations:\n  snapshot:\n    max_idle_days: 0\n    max_idle_days: 1\n",
+        "mutations: {snapshot: {<<: {max_idle_days: 0, max_idle_days: 1}}}\n",
+        "mutations: bad\nmutations:\n  snapshot:\n    max_idle_days: 1\n",
+        "mutations:\n  snapshot: bad\n  snapshot:\n    max_idle_days: 1\n",
+        "storage:\n  session_root_dir: ''\n  session_root_dir: ''\nmutations:\n  snapshot:\n    max_idle_days: 1\n",
+    ],
+)
+def test_duplicate_yaml_cleanup_keys_never_authorize_cleanup(config_dir: Path, yaml_text: str) -> None:
+    from chrys.foundation.config.settings_store import trusted_idle_cleanup_days
+
+    path = _write_user_yaml(config_dir, yaml_text)
+    freeze_process_env()
+    loaded = load_settings()
+    assert trusted_idle_cleanup_days(loaded) == 0
+    assert any(warning.outcome.reason is CoerceReason.DUPLICATE_YAML_KEY for warning in loaded.warnings)
+    assert persist({"ui.theme": "nord"}).ok
+    reloaded = load_settings()
+    assert reloaded.settings.theme == "nord"
+    assert trusted_idle_cleanup_days(reloaded) == 0
+    assert any(warning.outcome.reason is CoerceReason.DUPLICATE_YAML_KEY for warning in reloaded.warnings)
+    saved = path.read_bytes()
+    assert not persist({"mutations.snapshot.max_idle_days": 7}).ok
+    assert path.read_bytes() == saved
+
+
+def test_switching_enabled_cleanup_root_requires_confirmation(config_dir: Path, tmp_path: Path) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    path = _write_user_yaml(
+        config_dir, f"storage:\n  session_root_dir: {first}\nmutations:\n  snapshot:\n    max_idle_days: 30\n"
+    )
+    freeze_process_env()
+    original = path.read_bytes()
+    rejected = persist({"storage.session_root_dir": str(second)})
+    assert not rejected.ok
+    assert rejected.rejected["storage.session_root_dir"].reason is CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED
+    assert path.read_bytes() == original
+    from chrys.foundation.config.settings_store import resolve_cleanup_sessions_target
+
+    accepted = persist(
+        {"storage.session_root_dir": str(second)},
+        confirmed_idle_cleanup=(30, resolve_cleanup_sessions_target(str(second))),
+    )
+    assert accepted.ok
+
+
+def test_unrelated_duplicate_yaml_keys_normalize_on_save(config_dir: Path) -> None:
+    path = _write_user_yaml(config_dir, "ui:\n  theme: chrys\n  theme: nord\nzzz: 1\nzzz: 2\n")
+    freeze_process_env()
+    assert persist({"tools.ask_user.timeout_seconds": 50}).ok
+    assert path.read_text(encoding="utf-8").count("theme:") == 1
+    assert path.read_text(encoding="utf-8").count("zzz:") == 1
+
+
+def test_yaml_cleanup_root_change_is_guarded_even_when_env_disables(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _write_user_yaml(
+        config_dir,
+        f"mutations: {{snapshot: {{max_idle_days: 7}}}}\nstorage: {{session_root_dir: '{tmp_path / 'A'}'}}\n",
+    )
+    monkeypatch.setenv("CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS", "0")
+    freeze_process_env()
+    original = path.read_bytes()
+    assert not persist({"storage.session_root_dir": str(tmp_path / "B")}).ok
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("change_root_in_batch", [False, True])
+def test_cleanup_confirmation_is_bound_to_directory(
+    config_dir: Path,
+    tmp_path: Path,
+    change_root_in_batch: bool,
+) -> None:
+    first, second = str(tmp_path / "A"), str(tmp_path / "B")
+    path = _write_user_yaml(config_dir, f"storage: {{session_root_dir: '{first}'}}\n")
+    freeze_process_env()
+    updates = {"mutations.snapshot.max_idle_days": 7}
+    if change_root_in_batch:
+        updates["storage.session_root_dir"] = second
+    else:
+        assert persist({"storage.session_root_dir": second}).ok
+    original = path.read_bytes()
+    assert not persist(updates, confirmed_idle_cleanup=(7, first)).ok
+    assert path.read_bytes() == original
+
+
+def test_explicit_disable_normalizes_duplicate_cleanup_key(config_dir: Path) -> None:
+    _write_user_yaml(config_dir, "mutations: {snapshot: {max_idle_days: 0, max_idle_days: 1}}\n")
+    freeze_process_env()
+    assert persist({"mutations.snapshot.max_idle_days": 0}).ok
+    assert load_settings().settings.mutation_snapshot_max_idle_days == 0
+
+
+@pytest.mark.parametrize("override", ["", ", max_idle_days: 90"])
+def test_legal_yaml_merge_overrides_keep_precedence(config_dir: Path, override: str) -> None:
+    import yaml
+
+    from chrys.foundation.config.settings_store import trusted_idle_cleanup_days
+
+    text = "mutations: {snapshot: {<<: [{max_idle_days: 7}, {max_idle_days: 30}]" + override + "}}\n"
+    expected = yaml.safe_load(text)["mutations"]["snapshot"]["max_idle_days"]
+    _write_user_yaml(config_dir, text)
+    freeze_process_env()
+    loaded = load_settings()
+    assert trusted_idle_cleanup_days(loaded) == expected
+    assert not loaded.warnings
+
+
+def test_cleanup_confirmation_allows_longer_retention_and_yaml_env_divergence(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chrys.foundation.config.settings_store import resolve_cleanup_sessions_target
+
+    first, second = str(tmp_path / "A"), str(tmp_path / "B")
+    second_sessions = resolve_cleanup_sessions_target(second)
+    _write_user_yaml(
+        config_dir,
+        f"mutations: {{snapshot: {{max_idle_days: 30}}}}\nstorage: {{session_root_dir: '{first}'}}\n",
+    )
+    monkeypatch.setenv("CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS", "7")
+    freeze_process_env()
+    assert persist({"storage.session_root_dir": second}, confirmed_idle_cleanup=(7, second_sessions)).ok
+    assert persist({"mutations.snapshot.max_idle_days": 14}, confirmed_idle_cleanup=(7, second_sessions)).ok
+    assert not persist({"mutations.snapshot.max_idle_days": 3}, confirmed_idle_cleanup=(7, second_sessions)).ok
+
+
+def test_confirmed_sessions_target_does_not_authorize_nested_sessions_child(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chrys.foundation.config.settings_store import resolve_cleanup_sessions_target
+
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    archive = tmp_path / "archive"
+    archive_sessions = archive / "sessions"
+    archive_sessions.mkdir(parents=True)
+    _write_user_yaml(config_dir, f"storage: {{session_root_dir: '{archive_sessions}'}}\n")
+    freeze_process_env()
+    # User confirmed /archive/sessions, NOT /archive/sessions/sessions.
+    assert not persist(
+        {"mutations.snapshot.max_idle_days": 7},
+        confirmed_idle_cleanup=(7, resolve_cleanup_sessions_target(str(archive))),
+    ).ok
+    assert persist(
+        {"mutations.snapshot.max_idle_days": 7},
+        confirmed_idle_cleanup=(7, resolve_cleanup_sessions_target(str(archive_sessions))),
+    ).ok
+
+
+def test_retargeting_confirmed_path_via_symlink_does_not_authorize_new_target(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chrys.foundation.config.settings_store import resolve_cleanup_sessions_target
+    from tests.support.symlinks import symlink_or_skip
+
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    root_a, root_b = tmp_path / "root-a", tmp_path / "root-b"
+    (root_a / "sessions").mkdir(parents=True)
+    (root_b / "sessions").mkdir(parents=True)
+    confirmed_a = resolve_cleanup_sessions_target(str(root_a))
+    # Retarget root_a/sessions -> root_b/sessions after user confirmed root_a/sessions.
+    (root_a / "sessions").rmdir()
+    symlink_or_skip(root_a / "sessions", root_b / "sessions", target_is_directory=True)
+    _write_user_yaml(config_dir, f"storage: {{session_root_dir: '{root_b}'}}\n")
+    freeze_process_env()
+    assert not persist({"mutations.snapshot.max_idle_days": 7}, confirmed_idle_cleanup=(7, confirmed_a)).ok
+
+
+def test_cleanup_confirmation_accepts_dual_yaml_and_env_roots(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chrys.foundation.config.settings_store import resolve_cleanup_sessions_target
+
+    root_a, root_b = tmp_path / "yaml-root", tmp_path / "env-root"
+    root_a.mkdir()
+    root_b.mkdir()
+    _write_user_yaml(config_dir, f"storage: {{session_root_dir: '{root_a}'}}\n")
+    monkeypatch.setenv("CHRYS_SESSION_ROOT_DIR", str(root_b))
+    freeze_process_env()
+    target_a = resolve_cleanup_sessions_target(str(root_a))
+    target_b = resolve_cleanup_sessions_target(str(root_b))
+    assert not persist({"mutations.snapshot.max_idle_days": 7}, confirmed_idle_cleanup=(7, target_a)).ok
+    assert not persist({"mutations.snapshot.max_idle_days": 7}, confirmed_idle_cleanup=(7, target_b)).ok
+    assert persist(
+        {"mutations.snapshot.max_idle_days": 7},
+        confirmed_idle_cleanup=((7, target_b), (7, target_a)),
+    ).ok
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "storage: {}\nstorage: {}\nmutations: {snapshot: {max_idle_days: 0}}\n",
+        "mutations: {snapshot: {max_idle_days: 0}}\nmutations: {snapshot: {max_idle_days: 0}}\n",
+        "mutations: {snapshot: {max_idle_days: 0, max_idle_days: 0}}\n",
+    ],
+)
+def test_disabled_duplicate_cleanup_policy_normalizes_on_unrelated_save(config_dir: Path, yaml_text: str) -> None:
+    path = _write_user_yaml(config_dir, yaml_text)
+    freeze_process_env()
+    assert load_settings().settings.mutation_snapshot_max_idle_days == 0
+    result = persist({"ui.theme": "nord"})
+    assert result.ok
+    assert result.written == {"ui.theme": "nord"}
+    assert load_settings().settings.theme == "nord"
+    text = path.read_text(encoding="utf-8")
+    assert text.count("mutations:") == 1
+    assert text.count("max_idle_days:") == 1
+    assert text.count("storage:") <= 1
+
+
+@pytest.mark.parametrize("prefix", ["", "mutations:\n  snapshot:\n"])
+def test_repeated_merge_keys_disable_trusted_cleanup(config_dir: Path, prefix: str) -> None:
+    from chrys.foundation.config.settings_store import trusted_idle_cleanup_days
+
+    safe = "{mutations: {snapshot: {max_idle_days: 0}}}" if not prefix else "{max_idle_days: 0}"
+    fast = "{mutations: {snapshot: {max_idle_days: 1}}}" if not prefix else "{max_idle_days: 1}"
+    indent = "    " if prefix else ""
+    path = _write_user_yaml(
+        config_dir, f"safe: &safe {safe}\nfast: &fast {fast}\n{prefix}{indent}<<: *safe\n{indent}<<: *fast\n"
+    )
+    freeze_process_env()
+    loaded = load_settings()
+    assert trusted_idle_cleanup_days(loaded) == 0
+    assert any(warning.rejected and warning.key == settings_store._IDLE_CLEANUP_KEY for warning in loaded.warnings)
+    assert persist({"ui.theme": "nord"}).ok
+    reloaded = load_settings()
+    assert reloaded.settings.theme == "nord"
+    assert trusted_idle_cleanup_days(reloaded) == 0
+    assert path.read_text(encoding="utf-8").count("max_idle_days:") >= 2
+
+
+def test_persist_replaces_settings_symlink_without_writing_external_target(config_dir: Path, tmp_path: Path) -> None:
+    config_dir.mkdir()
+    external = tmp_path / "external.yaml"
+    original = b"ui: {theme: chrys}\n"
+    external.write_bytes(original)
+    path = config_dir / "settings.yaml"
+    symlink_or_skip(path, external)
+    freeze_process_env()
+    assert persist({"ui.theme": "nord"}).ok
+    assert not path.is_symlink()
+    assert yaml.safe_load(path.read_text(encoding="utf-8")) == {"schema_version": 1, "ui": {"theme": "nord"}}
+    assert external.read_bytes() == original
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_invalid_idle_cleanup_yaml_is_reported_once(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, shadowed: bool
+) -> None:
+    if shadowed:
+        monkeypatch.setenv("CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS", "7")
+        monkeypatch.setenv("CHRYS_SESSION_ROOT_DIR", str(config_dir))
+    _write_user_yaml(
+        config_dir, "mutations: {snapshot: {max_idle_days: invalid}}\nstorage: {session_root_dir: [invalid]}\n"
+    )
+    freeze_process_env()
+    warnings = [warning for warning in load_settings().warnings if warning.origin.layer is Source.USER]
+    assert [(warning.key, warning.outcome.reason) for warning in warnings] == [
+        ("mutations.snapshot.max_idle_days", CoerceReason.EXPECTED_INT),
+        ("storage.session_root_dir", CoerceReason.EXPECTED_TEXT),
+    ]
