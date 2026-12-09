@@ -75,12 +75,12 @@ from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding, PreparedReuse
 from chrys.service.approval.safety_classifier import (
+    ShellReviewReason,
     path_arg_may_access_sensitive_data,
-    shell_arg_may_access_sensitive_data,
-    shell_command_may_access_sensitive_data,
+    shell_arg_review_reason,
     target_may_access_sensitive_data,
 )
-from chrys.service.tools.approval_targets import approved_targets
+from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.result_metadata import tool_error
 from chrys.service.trajectory.approvals import ApprovalTrace
@@ -168,6 +168,10 @@ def _is_workspace_git_path(file_path: str, resolved_roots: list[str], *, base_cw
     except OSError, ValueError:
         return False
 
+    return _is_resolved_workspace_git_path(resolved, resolved_roots)
+
+
+def _is_resolved_workspace_git_path(resolved: str, resolved_roots: list[str]) -> bool:
     # Check if inside any workspace root (roots are pre-resolved)
     if not any(resolved == root or resolved.startswith(root + os.sep) for root in resolved_roots):
         return False
@@ -191,6 +195,11 @@ def _is_workspace_git_path(file_path: str, resolved_roots: list[str], *, base_cw
     return False
 
 
+def _targets_in_workspace_git(targets: ApprovedTargets, resolved_roots: list[str]) -> bool:
+    paths = {path for target in targets.files or () for path in (target.path, target.referent) if path is not None}
+    return bool(paths) and all(_is_resolved_workspace_git_path(path, resolved_roots) for path in paths)
+
+
 def _decision(
     *,
     request_id: str,
@@ -208,8 +217,19 @@ def _decision(
     return decision
 
 
-def _approval_level(*, policy: bool, dev_sub_agent_review: bool, sensitive: bool) -> str:
+def _approval_level(
+    *,
+    policy: bool,
+    dev_sub_agent_review: bool,
+    sensitive: bool,
+    external_write: bool,
+    shell_review: ShellReviewReason | None,
+) -> str:
     """Why the dialog was shown, for ``approval.requested.approval_level``."""
+    if external_write:
+        return "outside_workspace"
+    if shell_review is ShellReviewReason.UNRESOLVED_SYNTAX:
+        return shell_review.value
     if policy:
         return "policy"
     if dev_sub_agent_review:
@@ -334,6 +354,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._on_auto_fulfill_blocked = self._approval_arbiter._on_blocked
         resolved = roots if roots is not None else ApprovalRoots.resolve(workspace_roots, session_archive_read_roots)
         self._workspace_roots: list[str] = list(resolved.workspace)
+        self._write_roots = self._workspace_roots or list(
+            ApprovalRoots.resolve([workspace_cwd] if workspace_cwd else None, None).workspace
+        )
         self._session_archive_read_roots: list[str] = list(resolved.archive)
         self._guard_calls = guard.current().tool_calls(self)
 
@@ -384,6 +407,14 @@ class ApprovalMiddleware(FunctionMiddleware):
     @property
     def approval_mode(self) -> ApprovalMode:
         return self._approval_mode
+
+    def _prepare_file_write(self, writer: FilesystemTools, args: dict[str, Any]) -> tuple[ApprovedTargets, bool]:
+        targets = writer.approval_targets(args, require_resolved=True)
+        # A read-only artifact handle is rejected by the write tool itself.
+        if targets.files is None:
+            return targets, False
+        roots = self._write_roots or list(ApprovalRoots.resolve([writer.working_directory], None).workspace)
+        return targets, any(not target.is_within(roots) for target in targets.files)
 
     async def process(
         self,
@@ -535,6 +566,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         pass_binding: PassExecutionBinding | None,
     ) -> None:
         publisher = self._publisher
+        mode = self._approval_mode
         validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
         validity.require_valid()
 
@@ -543,12 +575,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         tool_order = get_tool_invocation_order(context)
 
         tool_kind = get_tool_kind(context.function) or self._tool_kinds.get(tool_name, "")
-        dev_sub_agent_review = (
-            self._dev_mode and tool_kind == KIND_SUB_AGENT and self._approval_mode != ApprovalMode.BYPASS
-        )
-        sensitive_shell = tool_kind == KIND_SHELL and shell_arg_may_access_sensitive_data(
-            context.arguments,
-            shell_name=tool_name,
+        dev_sub_agent_review = self._dev_mode and tool_kind == KIND_SUB_AGENT and mode != ApprovalMode.BYPASS
+        shell_review = (
+            shell_arg_review_reason(context.arguments, shell_name=tool_name) if tool_kind == KIND_SHELL else None
         )
         sensitive_filesystem_read = tool_kind == KIND_FILESYSTEM_READ and path_arg_may_access_sensitive_data(
             context.arguments
@@ -556,31 +585,61 @@ class ApprovalMiddleware(FunctionMiddleware):
         sensitive_filesystem_write = tool_kind == KIND_FILESYSTEM_WRITE and path_arg_may_access_sensitive_data(
             context.arguments
         )
+        raw_args = context.arguments
+        try:
+            if isinstance(raw_args, str):
+                raw_args = json.loads(raw_args)
+            elif not isinstance(raw_args, dict):
+                raw_args = dict(raw_args) if raw_args else {}
+        except ValueError, TypeError:
+            raw_args = {}
+        parsed_args = cast("dict[str, Any]", raw_args) if isinstance(raw_args, dict) else {}
+
+        fs_writer = FilesystemTools.writer_of(context.function) if tool_kind == KIND_FILESYSTEM_WRITE else None
+        file_targets: ApprovedTargets | None = None
+        external_write = False
+        if fs_writer is not None and mode is not ApprovalMode.BYPASS:
+            try:
+                file_targets, external_write = await run_abandonable(
+                    "icode-write-target", self._prepare_file_write, fs_writer, parsed_args
+                )
+            except (OSError, ValueError) as exc:
+                validity.require_valid()
+                context.result = tool_error(
+                    "write_target_unresolved", f"could not resolve the file write target — {exc}"
+                )
+                return
+            validity.require_valid()
+            sensitive_filesystem_write |= any(
+                target_may_access_sensitive_data(target.path)
+                or (target.referent is not None and target_may_access_sensitive_data(target.referent))
+                for target in file_targets.files or ()
+            )
+
         policy_requires_approval = self._policy.should_require_approval(
             tool_name, tool_kind, tool_requires_approval=declares_requires_approval(context.function)
         )
         if (
             not policy_requires_approval
             and not dev_sub_agent_review
-            and not sensitive_shell
+            and shell_review is None
             and not sensitive_filesystem_read
             and not sensitive_filesystem_write
+            and not external_write
         ):
             validity.require_valid()
-            await call_next()
+            with approved_targets(file_targets) if file_targets is not None else contextlib.nullcontext():
+                await call_next()
             return
 
         # Auto-approve safe read-only shell commands (e.g. ls, cat, grep)
         # without showing the approval dialog.
-        if tool_kind == KIND_SHELL:
-            raw = context.arguments
-            cmd = raw.get("command", "") if isinstance(raw, dict) else ""
-            if cmd:
+        if tool_kind == KIND_SHELL and shell_review is None:
+            cmd = parsed_args.get("command")
+            if isinstance(cmd, str) and cmd:
                 from chrys.service.tools.builtins.shell_filter import is_safe_readonly_command
 
-                if is_safe_readonly_command(cmd, shell_name=tool_name) and not shell_command_may_access_sensitive_data(
-                    cmd, shell_name=tool_name
-                ):
+                if is_safe_readonly_command(cmd, shell_name=tool_name):
                     validity.require_valid()
                     self._decisions.append(
                         _decision(
@@ -595,14 +654,26 @@ class ApprovalMiddleware(FunctionMiddleware):
                     return
 
         # Auto-approve file writes inside workspace git repos.
-        if tool_kind == KIND_FILESYSTEM_WRITE and self._workspace_roots and self._allow_git_writes():
-            raw = context.arguments
-            file_path = raw.get("path", "") if isinstance(raw, dict) else ""
-            if (
-                file_path
-                and _is_workspace_git_path(file_path, self._workspace_roots, base_cwd=self._workspace_cwd)
-                and not target_may_access_sensitive_data(file_path)
-            ):
+        if (
+            tool_kind == KIND_FILESYSTEM_WRITE
+            and not external_write
+            and not sensitive_filesystem_write
+            and self._workspace_roots
+            and self._allow_git_writes()
+        ):
+            file_path = parsed_args.get("path")
+            if file_targets is not None:
+                git_write = await run_abandonable(
+                    "icode-write-git-check", _targets_in_workspace_git, file_targets, self._workspace_roots
+                )
+                validity.require_valid()
+            else:
+                git_write = (
+                    isinstance(file_path, str)
+                    and bool(file_path)
+                    and _is_workspace_git_path(file_path, self._workspace_roots, base_cwd=self._workspace_cwd)
+                )
+            if git_write:
                 validity.require_valid()
                 self._decisions.append(
                     _decision(
@@ -613,7 +684,8 @@ class ApprovalMiddleware(FunctionMiddleware):
                         tool_order=tool_order,
                     )
                 )
-                await call_next()
+                with approved_targets(file_targets):
+                    await call_next()
                 return
 
         # Auto-approve reads of session-owned compaction archives (spilled
@@ -647,7 +719,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 return
 
         # BYPASS — silently auto-approve without ever publishing a request.
-        if self._approval_mode == ApprovalMode.BYPASS:
+        if mode == ApprovalMode.BYPASS:
             validity.require_valid()
             self._decisions.append(
                 _decision(
@@ -661,29 +733,14 @@ class ApprovalMiddleware(FunctionMiddleware):
             await call_next()
             return
 
-        # Tool needs approval — parse args and publish request.
-        raw_args = context.arguments
-        if isinstance(raw_args, dict):
-            parsed_args = raw_args
-        elif isinstance(raw_args, str):
-            try:
-                parsed_args = json.loads(raw_args)
-            except json.JSONDecodeError, TypeError:
-                parsed_args = {}
-        else:
-            # Pydantic model or other — try dict conversion
-            parsed_args = dict(raw_args) if raw_args else {}
-        # Kernel tool-call validation guarantees object-shaped, string-keyed
-        # arguments before this middleware runs; retain the tolerant parsing
-        # branches above without copying or coercing their result.
-        parsed_args = cast("dict[str, Any]", parsed_args)
-
-        binding = self._reuse if self._reuse is not None and self._reuse.supports(context) else None
+        binding = (
+            self._reuse if not external_write and self._reuse is not None and self._reuse.supports(context) else None
+        )
         reuse: PreparedReuse | None = None
         if binding is not None:
             validity.require_valid()
-            sensitive = sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write
-            reuse = await asyncio.to_thread(binding.prepare, context, reusable=not sensitive)
+            reusable = shell_review is None and not (sensitive_filesystem_read or sensitive_filesystem_write)
+            reuse = await asyncio.to_thread(binding.prepare, context, reusable=reusable, targets=file_targets)
             validity.require_valid()
             if reuse.grant_ids:
                 decision = _decision(
@@ -701,13 +758,22 @@ class ApprovalMiddleware(FunctionMiddleware):
 
         # The error of a write that cannot succeed tells what is in the file, so it goes back unasked
         # only where the agent may read that file without asking.
+        targets = reuse.targets if reuse is not None else file_targets
+        request_args = parsed_args
+        file_referent = None
+        if external_write and file_targets is not None and file_targets.files:
+            target = file_targets.files[0]
+            request_args = {**parsed_args, "path": target.path}
+            file_referent = target.referent
+
         writer = None
         if (
-            not sensitive_filesystem_write
+            not external_write
+            and not sensitive_filesystem_write
             and self._tool_kinds.get("read_file") == KIND_FILESYSTEM_READ
             and not self._policy.should_require_approval("read_file", KIND_FILESYSTEM_READ)
         ):
-            writer = FilesystemTools.writer_of(context.function)
+            writer = fs_writer
 
         request_id = uuid4().hex[:_SHORT_ID_LEN]
         decision = _decision(
@@ -755,9 +821,10 @@ class ApprovalMiddleware(FunctionMiddleware):
                 future = correlation.future
                 try:
                     judging = (
-                        self._approval_mode is ApprovalMode.AUTO
+                        mode is ApprovalMode.AUTO
                         and self._approval_judge is not None
                         and not dev_sub_agent_review
+                        and not external_write
                     )
                     if judging:
                         # Frontends may synchronously block auto-fulfilment while handling
@@ -778,7 +845,9 @@ class ApprovalMiddleware(FunctionMiddleware):
                             call_id=call_id,
                             tool_name=tool_name,
                             tool_kind=tool_kind,
-                            args=parsed_args,
+                            args=request_args,
+                            file_referent=file_referent,
+                            human_only=external_write,
                             # intent_summary stays empty: the middleware has no real intent
                             # to report, and a fabricated "Execute {tool_name}" placeholder
                             # would win over the informative title fallbacks downstream
@@ -799,11 +868,17 @@ class ApprovalMiddleware(FunctionMiddleware):
                     if approval_trace is not None:
                         await approval_trace.requested(
                             tool_name=tool_name,
-                            approval_mode=self._approval_mode.value,
+                            approval_mode=mode.value,
                             approval_level=_approval_level(
                                 policy=policy_requires_approval,
+                                external_write=external_write,
                                 dev_sub_agent_review=dev_sub_agent_review,
-                                sensitive=sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write,
+                                sensitive=(
+                                    shell_review is ShellReviewReason.SENSITIVE_TARGET
+                                    or sensitive_filesystem_read
+                                    or sensitive_filesystem_write
+                                ),
+                                shell_review=shell_review,
                             ),
                         )
                         validity.require_valid()
@@ -870,7 +945,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             if attempt.no_preview and writer is not None:
                 # Nobody decided, so the decision stays pending (unrecorded) and the tool is not run:
                 # it only says, for the confirmed targets, which error it would end in.
-                with approved_targets(reuse.targets if reuse is not None else None):
+                with approved_targets(targets):
                     failure = await run_abandonable(
                         "icode-write-check",
                         contextvars.copy_context().run,
@@ -895,9 +970,10 @@ class ApprovalMiddleware(FunctionMiddleware):
             attempt.set_resolution_details(reason=reason, arguments_modified=bool(modified_args))
 
             if approved:
-                targets = reuse.targets if reuse is not None else None
                 if modified_args:
                     context.arguments = {**parsed_args, **modified_args}
+                    if fs_writer is not None and context.arguments.get("path") == request_args.get("path"):
+                        context.arguments["path"] = parsed_args.get("path")
                     if not attempt.try_start_hook("modified_args"):
                         validity.require_valid()
                         raise asyncio.CancelledError("approval attempt cannot start modified-args hook")
@@ -956,8 +1032,15 @@ class ApprovalMiddleware(FunctionMiddleware):
                         # finalize the trace as approved-but-blocked and skip ``call_next``.
                         attempt.finalize_blocked("post_approval_hook_blocked")
                         return
-                    if binding is not None:
-                        # An edit is approved once, for where the edited call acts now.
+                    if fs_writer is not None:
+                        if final_args.get("path") != parsed_args.get("path"):
+                            context.result = tool_error(
+                                "write_target_changed", "the write path changed; request approval again."
+                            )
+                            attempt.finalize_blocked("write_target_changed")
+                            return
+                    elif binding is not None:
+                        # An edit is approved once, for where the edited shell call acts now.
                         targets = await asyncio.to_thread(binding.targets, context)
                         validity.require_valid()
                 elif remember_choice and binding is not None and reuse is not None and reuse.candidate is not None:

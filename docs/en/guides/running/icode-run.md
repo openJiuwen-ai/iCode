@@ -199,6 +199,8 @@ Automation scripts can use the exit status to determine the outcome:
 | `124` | An internal operation timed out. `icode run` has no overall time limit for a task. |
 | `130` | The run was interrupted. |
 
+When `icode run -s <id> --json` fails to restore a session (including when history loads but the runtime cannot start), it exits with status 1 and includes the specific error `code` (such as `session_restore_failed` or `workspace_membership_saved_open_failed`), canonical `session_id`, and any configuration repair hint.
+
 ## Sandbox startup policy
 
 `--sandbox` requests the optional file-access sandbox; `--no-sandbox` turns it off for this start. `--sandbox-on-unavailable=refuse` stops startup if a requested sandbox cannot start; `--sandbox-on-unavailable=warn` permits startup with an explicit warning. This option overrides `CHRYS_FILE_SANDBOX_ON_UNAVAILABLE` and the user's `sandbox.files.on_unavailable` setting.

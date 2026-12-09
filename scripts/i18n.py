@@ -1131,11 +1131,14 @@ def _write_po(path: Path, catalog: Catalog) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
+        buffer = io.BytesIO()
+        write_po(buffer, catalog, width=0, sort_output=True, include_lineno=False)
+        content = buffer.getvalue().rstrip(b"\n") + b"\n"
         with tempfile.NamedTemporaryFile(
             dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
         ) as stream:
             temporary_path = Path(stream.name)
-            write_po(stream, catalog, width=0, sort_output=True, include_lineno=False)
+            stream.write(content)
         _replace_generated_file(temporary_path, path)
         temporary_path = None
     except OSError as error:

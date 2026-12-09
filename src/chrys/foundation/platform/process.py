@@ -270,11 +270,26 @@ _windows_hidden_subprocess_kwargs = windows_hidden_subprocess_kwargs
 
 
 def finalize_subprocess_transport(proc: asyncio.subprocess.Process) -> None:
-    """Close an asyncio subprocess transport, including Proactor pipe transports."""
+    """End a child and close its pipes without stealing the child watcher's reap."""
     transport = getattr(proc, "_transport", None)
-    if transport is not None:
+    if transport is None:
+        return
+    if sys.platform == "win32" or proc.returncode is not None:
         with contextlib.suppress(OSError):
             transport.close()
+        return
+    # POSIX transport.close() calls Popen.poll(), which can reap a child
+    # before asyncio's queued watcher callback records its actual exit status.
+    # asyncio's signal method does not poll. Close the pipes immediately so
+    # inherited handles cannot delay cleanup; the stream protocol closes the
+    # whole transport after the watcher delivers process_exited().
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+    for fd in (0, 1, 2):
+        pipe = transport.get_pipe_transport(fd)
+        if pipe is not None:
+            with contextlib.suppress(OSError):
+                pipe.close()
 
 
 def resolve_windows_comspec(parent_env: dict[str, str] | None = None) -> str:
@@ -1120,8 +1135,8 @@ async def _managed_subprocess_gen(*args: Any, **kwargs: Any) -> AsyncGenerator[a
                 # unavailable or a custom setup kept the child outside the group.
                 with contextlib.suppress(ProcessLookupError, OSError):
                     proc.kill()
-                # Close the subprocess transport BEFORE wait() so pipe
-                # transports are released immediately.  Without this,
+                # Close the subprocess pipes BEFORE wait() so their
+                # transports are released immediately. Without this,
                 # wait() blocks until all inherited pipe handles close —
                 # which hangs when a wrapper process (e.g. `uv run python`)
                 # spawns a child that inherits the pipes and outlives the

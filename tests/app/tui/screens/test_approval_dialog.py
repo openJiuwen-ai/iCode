@@ -50,7 +50,9 @@ _CHRYS_CSS = SRC_ROOT / "chrys" / "app" / "tui" / "chrys.tcss"
 async def test_create_approval_body_rejects_invalid_builder_result(monkeypatch: pytest.MonkeyPatch) -> None:
     tool_name = "invalid-approval-body-result"
 
-    def invalid_builder(_tool_kind: str, _args: dict[str, Any], _workspace_cwd: str | None) -> object:
+    def invalid_builder(
+        _tool_kind: str, _args: dict[str, Any], _workspace_cwd: str | None, _file_referent: str | None
+    ) -> object:
         return "not-an-approval-body"
 
     monkeypatch.setitem(
@@ -992,6 +994,33 @@ async def test_file_approval_body_resolves_relative_paths_against_workspace_cwd(
     assert edit_preview._path == str(target)
     assert edit_preview._before == "old\ncontent\n"
     assert edit_preview._after == "new\ncontent\n"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "args"),
+    [
+        ("write_file", {"content": "after", "overwrite": True}),
+        ("edit_file", {"old_string": "before", "new_string": "after"}),
+    ],
+)
+async def test_file_approval_body_uses_the_saved_read_source(tmp_path, tool_name, args):
+    from chrys.app.tui.screens.dialogs.approval.bodies.file_edit import ApprovalDiffPreview
+
+    entry = tmp_path / "entry.txt"
+    referent = tmp_path / "snapshot-source.txt"
+    await asyncio.to_thread(entry.write_text, "different", encoding="utf-8")
+    await asyncio.to_thread(referent.write_text, "before", encoding="utf-8")
+
+    body = await create_approval_body(
+        tool_name, KIND_FILESYSTEM_WRITE, {"path": str(entry), **args}, file_referent=str(referent)
+    )
+
+    assert body is not None
+    preview = body.widgets[0]
+    assert isinstance(preview, ApprovalDiffPreview)
+    assert preview._path == str(entry)
+    assert preview._before == "before"
+    assert preview._after == "after"
 
 
 @pytest.mark.parametrize(

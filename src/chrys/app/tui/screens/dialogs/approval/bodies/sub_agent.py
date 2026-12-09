@@ -68,8 +68,9 @@ def _build_sub_agent_body(
     tool_kind: str,
     args: dict[str, Any],
     workspace_cwd: str | None = None,
+    file_referent: str | None = None,
 ) -> ApprovalBody | None:
-    del workspace_cwd
+    del workspace_cwd, file_referent
     if tool_kind != KIND_SUB_AGENT:
         return None
 

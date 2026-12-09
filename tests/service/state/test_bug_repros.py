@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from unittest.mock import create_autospec, patch
@@ -368,15 +369,16 @@ async def test_session_restore_refuses_session_active_in_another_instance(tmp_pa
     await bus.subscribe(Error, collect_error)
     engine = assemble_agent_engine(bus, settings=Settings(), state_store=store)
     try:
-        await engine.on_session_restore(SessionRestore(session_id="busy"))
+        await engine.on_session_restore(transition_command := SessionRestore(session_id="busy"))
     finally:
         held.release()
         await engine.shutdown()
 
-    assert [e.code for e in errors] == ["session_in_use"]
-    assert "pid=12345" in errors[0].message
-    assert "host=" not in errors[0].message
-    assert "cwd=" not in errors[0].message
+    assert errors == []
+    assert transition_command.result.error.code == "session_in_use"
+    assert "pid=12345" in transition_command.result.error.message
+    assert "host=" not in transition_command.result.error.message
+    assert "cwd=" not in transition_command.result.error.message
     assert engine.session.session_id is None
 
 
@@ -412,7 +414,7 @@ async def test_session_restore_active_lock_conflict_fails_fast(tmp_path: Path) -
         ):
             with earlier_tests_heap_frozen():
                 start = time.monotonic()
-                await engine.on_session_restore(SessionRestore(session_id="busy"))
+                await engine.on_session_restore(transition_command := SessionRestore(session_id="busy"))
                 elapsed = time.monotonic() - start
             load_session.assert_not_called()
             load_chat.assert_not_called()
@@ -420,7 +422,8 @@ async def test_session_restore_active_lock_conflict_fails_fast(tmp_path: Path) -
         held.release()
         await engine.shutdown()
 
-    assert [e.code for e in errors] == ["session_in_use"]
+    assert errors == []
+    assert transition_command.result.error.code == "session_in_use"
     assert elapsed < 1.0
     assert engine.session.session_id is None
 
@@ -451,8 +454,10 @@ async def test_session_restore_releases_target_lock_when_setup_fails(
 
     monkeypatch.setattr(engine_services(engine).persistence, "load_chat_for_restore", fail_load_chat_for_restore)
 
-    with pytest.raises(RuntimeError, match="checkpoint read failed"):
-        await engine.on_session_restore(SessionRestore(session_id="target"))
+    await engine.on_session_restore(transition_command := SessionRestore(session_id="target"))
+    assert transition_command.result is not None
+    assert transition_command.result.error is not None
+    assert re.search("checkpoint read failed", transition_command.result.error.message)
 
     assert not store.active_owner_path("target").exists()
     with FileLock(store.active_lock_path("target"), timeout=1.0):

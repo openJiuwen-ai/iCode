@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from typing import Any
 
 from acp import schema as acp_schema
 
-from chrys.app.acp.session_manager import AcpSessionError
+from chrys.app.acp.session_manager import AcpSessionError, ManagedSession
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentRuntimeDetails,
@@ -26,6 +27,7 @@ from chrys.foundation.events.types import (
     WorkspaceUpdated,
 )
 from chrys.foundation.text.images import MAX_IMAGE_BYTES
+from chrys.foundation.util.once_close import finish_close
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.types import (
     FileHashDiff,
@@ -183,6 +185,12 @@ class _FakeHost:
     retry_texts: list[str | None] = field(default_factory=list)
     engine: _FakeEngine = field(default_factory=_FakeEngine)
 
+    async def shutdown(self) -> None:
+        return
+
+    async def cancel_current_turn(self) -> None:
+        return
+
     async def iter_turn_events(self, _message: Any):
         for event in self.events:
             yield event
@@ -196,8 +204,9 @@ class _FakeHost:
 
 
 @dataclass
-class _FakeSession:
-    host: _FakeHost
+class _FakeSession(ManagedSession):
+    cwd: str = ""
+    host: _FakeHost = field(default_factory=lambda: _FakeHost(event_bus=EventBus()))
     profile_name: str = "Code"
     session_id: str = "s1"
     prompt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -253,7 +262,8 @@ class _FakeStateStore:
 
 
 @dataclass
-class _LoadedSession:
+class _LoadedSession(ManagedSession):
+    cwd: str = ""
     session_id: str
     profile_name: str = "Code"
     host: _FakeHost = field(default_factory=lambda: _FakeHost(event_bus=EventBus()))
@@ -345,6 +355,7 @@ class _FakeManager:
         target_turn: int,
         revert_changes: bool,
         selected_paths: list[str] | None,
+        synchronize=None,
     ) -> Any:
         self.rollbacks.append(
             {
@@ -354,7 +365,8 @@ class _FakeManager:
                 "selected_paths": selected_paths,
             }
         )
-        return RollbackResult(
+        result = RollbackResult(
+            reached_target=True,
             session_id=session_id,
             target_turn=target_turn,
             rolled_back_user_text="discarded prompt",
@@ -362,6 +374,10 @@ class _FakeManager:
             restore_results=[RestoreResult(path="/workspace/a.py", outcome=RestoreOutcome.APPLIED)],
             superseded_turn_ids=list(self.rollback_superseded_turn_ids),
         )
+
+        if synchronize is not None:
+            await synchronize(self._session, result)
+        return result
 
     async def retry_sub_agent(self, session_id: str, invocation_id: str) -> None:
         self.sub_agent_retries.append((session_id, invocation_id))
@@ -396,9 +412,13 @@ class _FakeManager:
         primary_cwd: str,
         *,
         warnings: list[Warning] | None = None,
+        synchronize: Callable[[ManagedSession, WorkspaceUpdated], Awaitable[None]] | None = None,
     ) -> WorkspaceUpdated:
         self.workspace_updates.append((session_id, primary_cwd))
-        return WorkspaceUpdated(primary_cwd=primary_cwd, working_dirs=[primary_cwd], reference_files=[])
+        updated = WorkspaceUpdated(primary_cwd=primary_cwd, working_dirs=[primary_cwd], reference_files=[])
+        if synchronize is not None:
+            await synchronize(self.get(session_id), updated)
+        return updated
 
     def list_agent_profiles(self) -> list[dict[str, object]]:
         return [{"name": "Code", "displayName": "Code"}]
@@ -455,6 +475,17 @@ class _FakeManager:
         await self.reload_settings(session_id, warnings=warnings)
         return result
 
+    async def delete_session(self, *, cwd: str | None, session_id: str) -> None:
+        canonical_id = await self.begin_delete_session(cwd=cwd, session_id=session_id)
+        try:
+            try:
+                await self.cancel(canonical_id)
+                await self.release_waits(self._session)
+            finally:
+                await self.finish_delete_session(canonical_id)
+        finally:
+            self.clear_cancellation_state(canonical_id)
+
     async def begin_delete_session(self, *, cwd: str | None, session_id: str) -> str:
         self.lifecycle_calls.append(f"begin_delete:{session_id}")
         # The real manager resolves saved metadata from disk before it can
@@ -472,12 +503,6 @@ class _FakeManager:
     async def finish_delete_session(self, canonical_id: str) -> None:
         self.deleted_sessions.append((self.last_delete_cwd, canonical_id))
         self.lifecycle_calls.append(f"delete:{canonical_id}")
-        # Generous async gap before the teardown reaches the prompt lock, like
-        # the real manager's lock and state-store awaits: if the session is not
-        # already closing when the server releases waits, a queued prompt gets
-        # admitted here and this acquisition wedges behind its new turn.
-        for _ in range(50):
-            await asyncio.sleep(0)
         self._session.closing = True
         async with self._session.prompt_lock:
             pass
@@ -487,15 +512,27 @@ class _FakeManager:
         self.lifecycle_calls.append(f"cancel:{session_id}")
         self._session.cancels_requested += 1
 
-    async def begin_close(self, session_id: str) -> None:
-        self.lifecycle_calls.append(f"begin_close:{session_id}")
-        self._session.closing = True
+    async def close(self, session_id: str, *, expected=None) -> None:
+        if expected is not None and expected is not self._session:
+            return
+        if self._session.close_task is None:
+            self.lifecycle_calls.append(f"begin_close:{session_id}")
+            self._session.begin_close()
+            self._session.close_task = asyncio.create_task(self._close_session(session_id))
+        await finish_close(self._session.close_task)
 
-    async def close(self, session_id: str) -> None:
-        self.closed_sessions.append(session_id)
-        self.lifecycle_calls.append(f"close:{session_id}")
-        async with self._session.prompt_lock:
-            pass
+    async def _close_session(self, session_id: str) -> None:
+        try:
+            try:
+                await self.cancel(session_id)
+                await self.release_waits(self._session)
+            finally:
+                self.closed_sessions.append(session_id)
+                self.lifecycle_calls.append(f"close:{session_id}")
+                async with self._session.prompt_lock:
+                    await self._session.shutdown()
+        finally:
+            self.clear_cancellation_state(session_id)
 
 
 class _FakeLoadManager:

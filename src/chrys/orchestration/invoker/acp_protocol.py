@@ -1015,8 +1015,12 @@ class AcpPermissionBroker:
         # Polarity is checked before every mode, including BYPASS.
         if allow is None:
             return PermissionDecision.deny(reject.option_id) if reject is not None else PermissionDecision.cancelled()
+        chrys_meta = (tool_call.field_meta or {}).get("chrys")
+        human_only = isinstance(chrys_meta, Mapping) and chrys_meta.get("humanOnly") is True
+        if human_only and not self._allow_user_interaction:
+            return PermissionDecision.deny(reject.option_id) if reject is not None else PermissionDecision.cancelled()
         mode = self._mode_getter()
-        if mode == ApprovalMode.BYPASS:
+        if mode == ApprovalMode.BYPASS and not human_only:
             if self._aborted or not validity.is_valid:
                 return PermissionDecision.cancelled()
             return PermissionDecision.allow(allow.option_id)
@@ -1056,7 +1060,7 @@ class AcpPermissionBroker:
                 future = correlation.future
                 self._permission_waits[request_id] = future
                 self._permission_wait_bindings[request_id] = binding
-                judging = mode is ApprovalMode.AUTO and self._judge is not None
+                judging = mode is ApprovalMode.AUTO and self._judge is not None and not human_only
                 judge_title, judge_kind, raw_args = _permission_judge_fields(tool_call)
                 presentation_title = preview_text(tool_call.title or "tool", limit=_MAX_FIELD_CHARS - 4)
                 published_args = _raw_args_dict(tool_call.raw_input)
@@ -1097,6 +1101,7 @@ class AcpPermissionBroker:
                             workspace_roots=list(self._workspace_roots),
                             workspace_cwd=self._workspace_cwd,
                             judging=judging,
+                            human_only=human_only,
                             session_id=self._session_id,
                         )
                     )

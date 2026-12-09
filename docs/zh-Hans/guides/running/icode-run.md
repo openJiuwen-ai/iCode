@@ -199,6 +199,8 @@ icode run "根据上一轮的结果，补充缺少的测试" --agent Code -s <se
 | `124` | 内部操作超时。`icode run` 不限制任务的总运行时间。 |
 | `130` | 运行被中断。 |
 
+`icode run -s <id> --json` 恢复失败时（包括历史已读入但运行时未能启动），退出码为 1，并在错误中返回具体 `code`（如 `session_restore_failed`、`workspace_membership_saved_open_failed`）、目标会话的规范 `session_id` 以及可用的配置修复提示。
+
 ## 沙箱启动策略
 
 `--sandbox` 请求可选的文件访问沙箱；`--no-sandbox` 为本次启动关闭沙箱。请求的沙箱不可用时，`--sandbox-on-unavailable=refuse` 拒绝启动，`--sandbox-on-unavailable=warn` 则明确告警后继续运行。这个参数优先于 `CHRYS_FILE_SANDBOX_ON_UNAVAILABLE` 和用户的 `sandbox.files.on_unavailable` 设置。

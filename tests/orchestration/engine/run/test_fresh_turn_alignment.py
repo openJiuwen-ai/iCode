@@ -545,9 +545,16 @@ async def test_cleanup_fault_still_finalizes_the_admitted_prompt(
         warnings: list[Warning] = []
         await engine.event_bus.subscribe(RollbackResult, lambda event: collect_events(results, event))
         await engine.event_bus.subscribe(Warning, lambda event: collect_events(warnings, event))
-        await engine.event_bus.publish(UserRollback(relative_turns=1))
+        await engine.event_bus.publish(transition_command := UserRollback(relative_turns=1))
         assert results == []
-        assert [warning.code for warning in warnings] == ["rollback_unavailable"]
+        assert transition_command.result is not None
+        assert warnings == []
+        assert [
+            warning.code
+            for warning in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
+            )
+        ] == ["rollback_unavailable"]
         assert engine.session.turn_number == count
 
 
@@ -673,12 +680,14 @@ async def test_no_work_replacement_rewrites_its_start_snapshot(
     warnings: list[Warning] = []
     await engine.event_bus.subscribe(RollbackResult, lambda event: collect_events(results, event))
     await engine.event_bus.subscribe(Warning, lambda event: collect_events(warnings, event))
-    await engine.event_bus.publish(UserRollback(target_turn=1))
+    await engine.event_bus.publish(transition_command := UserRollback(target_turn=1))
 
     assert len(results) == 1
     assert results[0].rolled_back_user_text == "fresh input"
     assert results[0].discarded_turn_count == 1
+    assert transition_command.result is not None
     assert warnings == []
+    assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []) == []
     assert engine.session.turn_number == 1
 
 
@@ -866,7 +875,7 @@ async def test_first_empty_turn_replacement_never_snapshots_the_unsaved_old_prom
     assert engine.session.turn_number == 1
     assert not (session_dir / "snapshots" / "turn_1.json").exists()
     assert engine.available_rollback_turns() == [0]
-    await engine.on_session_restore(SessionRestore(session_id=sid))
+    await engine.on_session_restore(transition_command := SessionRestore(session_id=sid))
     state = engine.current.require_loaded().bindings.backend.history_state
     assert [message.text for message in state["messages"] if message.role == "user"] == ["B replacement"]
     assert engine.available_rollback_turns() == [0]
@@ -884,9 +893,11 @@ async def test_first_empty_turn_replacement_never_snapshots_the_unsaved_old_prom
     warnings: list[Warning] = []
     await engine.event_bus.subscribe(RollbackResult, lambda event: collect_events(results, event))
     await engine.event_bus.subscribe(Warning, lambda event: collect_events(warnings, event))
-    await engine.event_bus.publish(UserRollback(target_turn=1))
+    await engine.event_bus.publish(transition_command := UserRollback(target_turn=1))
     assert not results
-    assert warnings
+    assert transition_command.result is not None
+    assert warnings == []
+    assert [transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []
     assert engine.session.turn_number == 2
 
     # A damaged copy must not recover A from an incorrectly targeted turn_1 snapshot.

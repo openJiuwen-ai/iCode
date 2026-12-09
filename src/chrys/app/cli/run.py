@@ -462,13 +462,12 @@ def main(argv: list[str] | None = None) -> int:
             message = headless.exception_message(exc)
         else:
             message = runtime.localizer.render(event.display_message)
-            if event.display_hint is not None:
-                message = with_display_hint(
-                    message, runtime.localizer.render(event.display_hint), render=runtime.localizer.render
-                )
             if event.code == "executor_error":
                 # The display says what went wrong; the raw text is the evidence.
                 detail = event.message.strip() or None
+        if event.display_hint is not None:
+            render = runtime.localizer.render if runtime is not None and not args.json else format_message
+            message = with_display_hint(message, render(event.display_hint), render=render)
         if event.code == "session_cwd_missing":
             hint = _localized_or_english(_SESSION_CWD_MISSING_HINT.bind(), as_json=args.json, runtime=runtime)
             render = runtime.localizer.render if runtime is not None and not args.json else None

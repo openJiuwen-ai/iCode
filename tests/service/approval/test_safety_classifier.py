@@ -7,17 +7,20 @@ from __future__ import annotations
 import pytest
 
 from chrys.service.approval.safety_classifier import (
+    ShellReviewReason,
     path_arg_may_access_sensitive_data,
     shell_arg_may_access_sensitive_data,
     shell_command_may_access_sensitive_data,
+    shell_command_review_reason,
     target_may_access_sensitive_data,
 )
+from chrys.service.tools.builtins.shell_filter import approval_shell_words
 
 
 def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> None:
     """Large malformed substitution input is conservatively judged instead of rescanned quadratically."""
     command = "$(" * 5000
-    assert shell_command_may_access_sensitive_data(command, shell_name="zsh") is True
+    assert shell_command_review_reason(command, shell_name="zsh") is ShellReviewReason.UNRESOLVED_SYNTAX
 
 
 @pytest.mark.parametrize(
@@ -75,3 +78,50 @@ def test_env_template_exclusions_are_not_sensitive_but_env_is(path: str) -> None
 def test_shell_args_json_payload_classifies_and_malformed_json_fails_open() -> None:
     assert shell_arg_may_access_sensitive_data('{"command": "echo $API_KEY"}') is True
     assert shell_arg_may_access_sensitive_data('{"command":') is False
+
+
+def test_shell_classification_uses_decoded_words_and_preserves_templates() -> None:
+    assert shell_command_may_access_sensitive_data('cat ".env"', shell_name="bash")
+    assert not shell_command_may_access_sensitive_data('cat "$HOME/.env.example"', shell_name="bash")
+    assert shell_command_review_reason('cat "$path"', shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
+    assert shell_command_review_reason('cat ".env" "$path"', shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
+
+
+def test_approval_shell_words_join_literal_fragments() -> None:
+    assert approval_shell_words("""cat 'Release 'Notes.txt""", shell_name="bash") == (
+        ("cat", False),
+        ("Release Notes.txt", False),
+    )
+
+
+@pytest.mark.parametrize(
+    ("shell", "command"),
+    [
+        ("cmd", "echo Done!"),
+        ("cmd", "echo 100%"),
+        ("pwsh", "Compare-Object $a $b"),
+        ("bash", 'echo "$PATH"'),
+        ("bash", 'cat "${HOME}/.env.example"'),
+    ],
+)
+def test_literal_punctuation_and_simple_data_words_do_not_require_sensitive_review(shell, command):
+    assert not shell_command_may_access_sensitive_data(command, shell_name=shell)
+
+
+def test_cmd_environment_expansion_still_requires_review():
+    assert shell_command_may_access_sensitive_data("echo %PATH%", shell_name="cmd")
+
+
+@pytest.mark.parametrize(
+    ("shell", "command", "reason"),
+    [
+        ("pwsh", "Get-Content 'report-?.txt'", ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("powershell", 'Get-Content "report-[0-9].txt"', ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("cmd", "dir report-*.txt", ShellReviewReason.UNRESOLVED_SYNTAX),
+        ("pwsh", "Get-Content report.txt", None),
+        ("cmd", "dir report.txt", None),
+        ("bash", "grep 'a*b' report.txt", None),
+    ],
+)
+def test_wildcards_in_windows_path_arguments_require_review(shell, command, reason):
+    assert shell_command_review_reason(command, shell_name=shell) is reason

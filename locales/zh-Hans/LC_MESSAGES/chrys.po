@@ -146,7 +146,9 @@ msgstr "自动加载的记忆内容已在词元上限处截断。已加载 {load
 #. chrys-meta={"fingerprint":"54a3a12277627c009dd25019148e508e2dc8d02dccb25415e738ef31035fe248","multiline":false,"placeholders":["keys"]}
 #: src/chrys/orchestration/engine/build/builder.py
 msgid "builder.protected_chat_options_stripped"
-msgstr "已移除受保护的 Chat 选项键：{keys}。这些键不能再在配置文件 YAML 中设置，因为它们会绕过上下文准入。该处不支持可复用提示词和配置文件固定的续接 ID；store: true 仅启用自动管理的 Responses 续接。"
+msgstr ""
+"已移除受保护的 Chat 选项键：{keys}。这些键不能再在配置文件 YAML 中设置，因为它们会绕过上下文准入。该处不支持可复用提示词和配置文件固定的续接 ID；store: true 仅启用自动管理的 "
+"Responses 续接。"
 
 #. English: Agent {agent} starts without its web tools: {reason}
 #. chrys-meta={"fingerprint":"f46183a2ff19ece59e3ce3ca28c4b38e7d36a9ca513bff3f1ca3fbf018df26f8","multiline":false,"placeholders":["agent","reason"]}
@@ -491,11 +493,12 @@ msgstr "会运行命令的快捷指令提示词不会加入正在运行的任务
 msgid "coordinator.prompt_shortcut_unavailable"
 msgstr "/{name} 已不是这个工作目录中的快捷指令，它的命令没有运行，消息未发送。"
 
-#. English: Could not clear the session: {detail}
-#. chrys-meta={"fingerprint":"453bf6e94aafd423f7e06f2f241972db9c8f1847bf23d2b13cba4eea3666e096","multiline":false,"placeholders":["detail"]}
+#. English: Could not clear the session. The original session has been kept:
+#. {detail}
+#. chrys-meta={"fingerprint":"7d0e84462ef81d560adbf48290058538378e2ed2157a4aa5d226a8e220cdef3c","multiline":false,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
 msgid "engine.clear_session_failed"
-msgstr "无法清空会话：{detail}"
+msgstr "无法清空会话，原会话已保留：{detail}"
 
 #. English: Cannot fork while the agent is still loading.
 #. chrys-meta={"fingerprint":"58707a7fdc91fb94c1d0a6b41ca778e9dd23734a19936db26b4b12b62962e20e","multiline":false,"placeholders":[]}
@@ -602,6 +605,18 @@ msgstr "当前没有活动的智能体，无法开始新会话。"
 msgid "engine.rollback.workflow_active"
 msgstr "工作流运行时无法撤回。请先取消工作流。"
 
+#. English: Session transition was cancelled.
+#. chrys-meta={"fingerprint":"405193d99b2e7ad59ed74f5a2ae0e1c091e3b250808be5343806fad4d3cd425d","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/engine.py
+msgid "engine.transition.cancelled"
+msgstr "会话切换已取消。"
+
+#. English: Session transition did not return an outcome.
+#. chrys-meta={"fingerprint":"496db780084a5c6964c69dbd73ece6a228abd6f5b04a83e441cc896787709f58","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/engine.py
+msgid "engine.transition.no_outcome"
+msgstr "会话切换未返回结果。"
+
 #. English: The working directory no longer exists: {path}
 #. chrys-meta={"fingerprint":"2ec9b264988bd8d372b55afd83c92c0543296ebe3b67668a111cee2ef6171237","multiline":false,"placeholders":["path"]}
 #: src/chrys/orchestration/engine/run/working_dir.py
@@ -679,7 +694,9 @@ msgstr "请求超出了模型的上下文窗口。请确认模型配置中的上
 #. chrys-meta={"fingerprint":"c3820643c41aae09c4bba74bfd172ca069645c682651c497e6111a106a80fcd5","multiline":false,"placeholders":["configured_max_context_tokens","server_max_context_tokens"]}
 #: src/chrys/foundation/errors/display.py
 msgid "error.kind.context_overflow_config_mismatch"
-msgstr "当前模型配置的最大上下文窗口（{configured_max_context_tokens}）大于服务端实际支持的上限（{server_max_context_tokens}）。请在模型配置中把“最大上下文窗口”改为 {server_max_context_tokens} 或更小。"
+msgstr ""
+"当前模型配置的最大上下文窗口（{configured_max_context_tokens}）大于服务端实际支持的上限（{server_max_context_tokens}）。请在模型配置中把“最大上下文窗口”改为"
+" {server_max_context_tokens} 或更小。"
 
 #. English: Can't resolve {host}. Check your network connection and DNS; if the
 #. address is wrong, fix the base URL in the model profile.
@@ -1121,6 +1138,14 @@ msgstr ""
 "文件恢复结果：\n"
 "{detail}"
 
+#. English: Rollback reached the target, but finishing it failed: {detail}
+#. chrys-meta={"fingerprint":"08c2d72e5301041db7d7d3a85398d009166bc67e61776452044f079ba1110eb4","multiline":true,"placeholders":["detail"]}
+#: src/chrys/orchestration/engine/rollback.py
+msgid "rollback.finish_failed"
+msgstr ""
+"已回滚到目标轮，但后续处理失败：\n"
+"{detail}"
+
 #. English: No active session to discard turns from.
 #. chrys-meta={"fingerprint":"090b9592d82c0a0e393f5ed7a70d49de4fbe4daa2afc4b8a27263ccba6af0d7f","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/rollback.py
@@ -1327,6 +1352,20 @@ msgstr "未找到模型配置：{model}。以下配置文件无法读取：{file
 msgid "run.session_cwd_missing_hint"
 msgstr "使用 -C <dir> 在另一个目录中继续该会话。"
 
+#. English: The old chat was deleted, but starting a new session failed:
+#. {detail}
+#. chrys-meta={"fingerprint":"d90eeacc5144fb7ca133e269784de72891bdf2583d7737e6a670a394d667409d","multiline":false,"placeholders":["detail"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.clear_deleted_open_failed"
+msgstr "旧聊天已删除，但新会话启动失败：{detail}"
+
+#. English: Deletion did not finish and some session files may have been
+#. deleted: {detail}
+#. chrys-meta={"fingerprint":"81d17931926ac8f74fe56e2e8bd2d8ed0a53517aca0ccbe9e245235cc25a56f2","multiline":false,"placeholders":["detail"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.clear_partial_failed"
+msgstr "删除未完成，部分会话文件可能已被删除：{detail}"
+
 #. English: Failed to reopen the session: {detail}
 #. chrys-meta={"fingerprint":"528b63792fbb184810c4b0ad40ea4acebae447b40edbe6755dd2b1c61f59bdf6","multiline":true,"placeholders":["detail"]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
@@ -1352,6 +1391,12 @@ msgstr "打开会话期间，其所属工作区已更改。请重新打开会话
 #: src/chrys/orchestration/engine/session_lifecycle.py
 msgid "session.restored_hook_failed"
 msgstr "无法运行 session_restored 钩子：{detail}"
+
+#. English: Session transition stopped because the session is closing.
+#. chrys-meta={"fingerprint":"d9fded5b29b19153c33847513ed5a5f33e3e8c8db37c25db0f3770107092f5a4","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "session.transition_closing"
+msgstr "会话正在关闭，切换已停止。"
 
 #. English: Agent profile not found: {name}
 #. chrys-meta={"fingerprint":"ec893f5d09a72a0bc5334e2a6bbd62d2fa0fcd1a41f9aa7b97e2bbafc304ab63","multiline":false,"placeholders":["name"]}
@@ -1775,65 +1820,13 @@ msgstr "已忽略 {source}={raw}：工作目录设置只能收紧此键。"
 msgid "settings.rollback.snapshots_keep.label"
 msgstr "保留的回滚快照数"
 
-#. English: Sandbox backend (next start)
-#. chrys-meta={"fingerprint":"e99f13124e196648bead230fb7ce9164d5a25754365ad97fc5a66c4ac3277ad1","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.backend.label"
-msgstr "沙箱后端（下次启动生效）"
-
+#. English: Run shell in a sandbox
+#. chrys-meta={"fingerprint":"657cf33cf0779cc7ba4bdd5ac818e4bdcb3c9eb68e84f1656073ef2f4b2b6daa","multiline":false,"placeholders":[]}
 #. English: Enable selected sandbox
 #. chrys-meta={"fingerprint":"e0fbc77f43ac67bef2e9913047eb4c9049527b8d8b5788bed988b5d0124cbc51","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.sandbox.enabled.label"
-msgstr "启用所选沙箱"
-
-#. English: Sandbox: hide paths in its logs and trajectories
-#. chrys-meta={"fingerprint":"2c81e34ab9996dcf75031847296e9a944d5cbe01669cca86ed4cec0ff788a217","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.files.audit.redact_paths.label"
-msgstr "沙箱：在其日志和轨迹中隐藏路径"
-
-#. English: Sandbox: extra paths commands may read
-#. chrys-meta={"fingerprint":"4c4db386668eb2bc246f1b370f5f0cd5b9980caa5d9c2184f38bf0c040903786","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.files.commands.allow_paths.label"
-msgstr "沙箱：命令额外可读路径"
-
-#. English: Sandbox: extra paths commands may change
-#. chrys-meta={"fingerprint":"f294c4709ed579553d2b1a05cfc5024b8f2b21dd25b9c5b59aebaf35f3f603e4","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.files.commands.write_paths.label"
-msgstr "沙箱：命令可额外写入的路径"
-
-#. English: File-access sandbox (next start)
-#. chrys-meta={"fingerprint":"16ee330a654ba8e3335f8414c77b647998ed9d3df4fced2c47c739ac6d0fbda1","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.files.enabled.label"
-msgstr "文件访问沙箱（下次启动生效）"
-
-#. English: Sandbox: extra never-granted paths
-#. chrys-meta={"fingerprint":"70cf357cd596bb41e5af11ec2f6135bb8963e5d6c170103d85cc036dca06af0d","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.files.floor.extra.label"
-msgstr "沙箱：额外的永不授权路径"
-
-#. English: Sandbox: extra paths iCode may read
-#. chrys-meta={"fingerprint":"cf6ebf2331e4f075328302e5e4e56ff35f754d51baad88c42c786ab4a8845a8f","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.files.main.allow_paths.label"
-msgstr "沙箱：iCode 额外可读路径"
-
-#. English: If the sandbox is unavailable
-#. chrys-meta={"fingerprint":"e4b77d384997b2eea6b74bb6413481fa24b44630086d978121da1dbddcbdabdf","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.files.on_unavailable.label"
-msgstr "沙箱不可用时"
-
-#. English: Sandbox network
-#. chrys-meta={"fingerprint":"1e8683a7a0b48c600e821be0b086e79289fc50cbaabb94d13e2ce9e24c6b112e","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.network.label"
-msgstr "沙箱网络"
+msgstr "在沙箱中运行 Shell"
 
 #. English: Sandbox token
 #. chrys-meta={"fingerprint":"fb01cf744e7cbf30227f8366288b899adfcb9468b30eb2e6259a75818ba90ff3","multiline":false,"placeholders":[]}
@@ -1846,6 +1839,12 @@ msgstr "沙箱令牌"
 #: src/chrys/foundation/config/settings.py
 msgid "settings.sandbox.url.label"
 msgstr "沙箱地址"
+
+#. English: Sandbox network
+#. chrys-meta={"fingerprint":"1e8683a7a0b48c600e821be0b086e79289fc50cbaabb94d13e2ce9e24c6b112e","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.network.label"
+msgstr "沙箱网络"
 
 #. English: Auto-generate session titles
 #. chrys-meta={"fingerprint":"cd2486f2b154cb5b2fd8d6f71b221150a4099c93a305280eb5e73b2ea8bae622","multiline":false,"placeholders":[]}
@@ -2075,7 +2074,9 @@ msgstr "在 {path} 中发现工作目录钩子，但尚未加载。如需运行�
 #. chrys-meta={"fingerprint":"b38b6a5bc16263e700af0ffb44dcf824cf78b00b51036ee6ebfe879770abb059","multiline":false,"placeholders":["path"]}
 #: src/chrys/foundation/config/warnings.py
 msgid "settings.workdir_skills_dormant"
-msgstr "在 {path} 中发现工作目录 Skills，不会自动加载。如需加载，请在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 Skills”（workdir.skills_enabled），并保持智能体的“从工作目录和参考文件夹加载 Skills”选项开启。"
+msgstr ""
+"在 {path} 中发现工作目录 Skills，不会自动加载。如需加载，请在 设置 → 安全管控 → 工作目录信任 中勾选“加载工作目录 "
+"Skills”（workdir.skills_enabled），并保持智能体的“从工作目录和参考文件夹加载 Skills”选项开启。"
 
 #. English: File change notices
 #. chrys-meta={"fingerprint":"719aa18e93f012eaf5f71d00e58be690eecf3e8bde884515d323fe9c0744dbf2","multiline":false,"placeholders":[]}
@@ -4664,12 +4665,6 @@ msgstr "编辑文件"
 msgid "tui.approval.presentation.read_files"
 msgstr "读取文件"
 
-#. English: Read outside the workspace
-#. chrys-meta={"fingerprint":"fbb0a50d4871933609be0548fd38284ff33f34e076f1aeabbeb716e3dbab4334","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
-msgid "tui.approval.presentation.read_outside"
-msgstr "读取工作区以外的文件"
-
 #. English: Remote tool
 #. chrys-meta={"fingerprint":"f33aa17733f8d6df641b05bdfbc32e58e822baa6b6a538452f0a9703965794e0","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
@@ -4687,12 +4682,6 @@ msgstr "运行命令"
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.presentation.search"
 msgstr "搜索"
-
-#. English: Write outside the workspace
-#. chrys-meta={"fingerprint":"a4a6498465b8dca76f443511822cc3efdf776af1c4f1a8a831d35109e1891463","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
-msgid "tui.approval.presentation.write_outside"
-msgstr "写入工作区以外"
 
 #. English: Reason (optional, sent to agent on Decline)
 #. chrys-meta={"fingerprint":"7c06530807a0cb5cda897d93004b0f7ffef8b45afabca58c24fff871059bfdd1","multiline":false,"placeholders":[]}
@@ -4736,25 +4725,12 @@ msgstr "允许在命令末尾添加参数"
 msgid "tui.approval.reuse.files"
 msgstr "修改这些文件不再询问"
 
-#. English: Approve alone allows only this one request; tick the box to allow
-#. the whole folder for longer.
-#. chrys-meta={"fingerprint":"ddaa2127124ef3f1d5be8ea7e4abf0d15ffc89bb969b009f073f9432f2f4b724","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
-msgid "tui.approval.reuse.once_hint"
-msgstr "只点批准，仅允许这一次请求；勾选下方选项可在更长时间内允许整个文件夹。"
-
 #. English: Dangerous extra flags (such as --force) will also run without
 #. asking.
 #. chrys-meta={"fingerprint":"2ad4ebd0721e33da1220e6dfcdb2401222780695c16b4145a020abc891b5ebaf","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.reuse.prefix_warning"
 msgstr "新增的危险参数（如 --force）也会免确认。"
-
-#. English: Don't ask again to read in this folder
-#. chrys-meta={"fingerprint":"2b7c937315d65b3a76755c0b9de9fc989fb24ed05e8a491afec4abb405343692","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
-msgid "tui.approval.reuse.read_folder"
-msgstr "以后读取此文件夹时不再询问"
 
 #. English: This session
 #. chrys-meta={"fingerprint":"12b3b02a90d375bfcac56fa2e2e2480dfaa6d8b3403623740039d86b07fad1d9","multiline":false,"placeholders":[]}
@@ -4773,18 +4749,6 @@ msgstr "恢复同一会话后仍然有效。"
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.reuse.title"
 msgstr "记住审批"
-
-#. English: This turn
-#. chrys-meta={"fingerprint":"823faa63bd722780fe8c6c7105372225e699fa2c9d9d4f65f235eb6aa429d519","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
-msgid "tui.approval.reuse.turn"
-msgstr "本轮"
-
-#. English: Until the agent finishes answering this message.
-#. chrys-meta={"fingerprint":"db5db7e020669474610c9fcf839218a9b4433a68516e03f8096b9871022314d1","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
-msgid "tui.approval.reuse.turn_hint"
-msgstr "直到智能体回答完这条消息为止。"
 
 #. English: This working directory
 #. chrys-meta={"fingerprint":"73c1f271073a585f6a3e9402b7d4c55df975c62b4134f1d5bee46765a7f051aa","multiline":false,"placeholders":[]}
@@ -4809,12 +4773,6 @@ msgstr "此工作区"
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.reuse.workspace_hint"
 msgstr "在此工作区的其他会话中也生效。"
-
-#. English: Don't ask again to write in this folder
-#. chrys-meta={"fingerprint":"47a7c2731609f8b38e6c2b93669b8da9b4c5a13561bbec41916d0cbac99f0100","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
-msgid "tui.approval.reuse.write_folder"
-msgstr "以后写入此文件夹时不再询问"
 
 #. English: The risk definitions could not be loaded.
 #. chrys-meta={"fingerprint":"1bb7592ee2026f1ec271d16fd198cb4be1e1677c0077172fdf0ebb09bfb07d96","multiline":false,"placeholders":[]}
@@ -5408,12 +5366,6 @@ msgstr "粘贴"
 #: src/chrys/app/tui/binding_display.py
 msgid "tui.binding.quit"
 msgstr "退出"
-
-#. English: Sandbox
-#. chrys-meta={"fingerprint":"2d57328c39be50e23df01174d7439ad822b0913f10edadfb271b429952ecf62f","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/main/screen.py
-msgid "tui.binding.sandbox"
-msgstr "沙箱"
 
 #. English: Sessions
 #. chrys-meta={"fingerprint":"c5cc776a4d7579ddf82b6d982259975f712ab352028d2c5a15b02fa329179077","multiline":false,"placeholders":[]}
@@ -7653,12 +7605,6 @@ msgstr "正在派生会话"
 #: src/chrys/app/tui/screens/dialogs/fork_session.py
 msgid "tui.fork_session.title.success"
 msgstr "会话已派生"
-
-#. English: ⚠ Sandbox NOT active
-#. chrys-meta={"fingerprint":"a905410d53795fcb82bc49f6fee2a8bd94e8002bb7c01453cbd90cd0c92dc62c","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/widgets/chrome/sandbox_warning.py
-msgid "tui.guard.unavailable"
-msgstr "⚠ 沙箱未启用"
 
 #. English: Language
 #. chrys-meta={"fingerprint":"069c539d6372dc4257c89640a609eca0013e26dc53aa15417e68e7a44b16c955","multiline":false,"placeholders":[]}
@@ -10957,7 +10903,9 @@ msgstr "视觉模型"
 #. chrys-meta={"fingerprint":"54a3a12277627c009dd25019148e508e2dc8d02dccb25415e738ef31035fe248","multiline":true,"placeholders":["keys"]}
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.warning.protected_chat_options"
-msgstr "已移除受保护的 Chat 选项键：{keys}。这些键不能再在配置文件 YAML 中设置，因为它们会绕过上下文准入。该处不支持可复用提示词和配置文件固定的续接 ID；store: true 仅启用自动管理的 Responses 续接。"
+msgstr ""
+"已移除受保护的 Chat 选项键：{keys}。这些键不能再在配置文件 YAML 中设置，因为它们会绕过上下文准入。该处不支持可复用提示词和配置文件固定的续接 ID；store: true 仅启用自动管理的 "
+"Responses 续接。"
 
 #. English: chat_options {{"store": true}} enables service-side continuation.
 #. Context compaction is not supported in this mode yet: long sessions will not
@@ -11496,10 +11444,10 @@ msgid "tui.rollback.exclusions.more"
 msgstr "另有 {extra_count} 个"
 
 #. English: Discard failed: {error}
-#. chrys-meta={"fingerprint":"52f385759dfd0769908165d49abca408e682b9d92da6d8b11edaf4ec33d7c425","multiline":false,"placeholders":["error"]}
+#. chrys-meta={"fingerprint":"52f385759dfd0769908165d49abca408e682b9d92da6d8b11edaf4ec33d7c425","multiline":true,"placeholders":["error"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.failed"
-msgstr "撤回失败：{error}"
+msgstr "丢弃失败：{error}"
 
 #. English: {count} file excluded from revert: {preview}
 #. English-plural: {count} files excluded from revert: {preview}
@@ -11959,182 +11907,6 @@ msgstr "{count_text} 个词元"
 msgid "tui.runtime_details.tools"
 msgstr "工具"
 
-#. English: Additional working folders
-#. chrys-meta={"fingerprint":"e47b400a1207d132770df73ca6b34200ae8da45c142b2df770a70a934112d05f","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.additional"
-msgstr "其他工作文件夹"
-
-#. English: Never granted
-#. chrys-meta={"fingerprint":"c2e4e08fec4560cb2784335c3e3f48227ba9b5447316a54e453b87167e1328ab","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.floor"
-msgstr "永不授权"
-
-#. English: {kind} {path} (since {when})
-#. chrys-meta={"fingerprint":"f2e4c5c296244293099ddfb4647ebeb3c0873bf235298eb540b20324de913ba5","multiline":false,"placeholders":["kind","path","when"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.grant_row"
-msgstr "{kind} {path}（自 {when} 起）"
-
-#. English: {kind}, can write: {path} (since {when})
-#. chrys-meta={"fingerprint":"11a3ecd4c6687c9109e5078442663542cc931e77be07db2ca560f06d52f82e36","multiline":false,"placeholders":["kind","path","when"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.grant_write_row"
-msgstr "{kind}，可写：{path}（自 {when}）"
-
-#. English: Grants
-#. chrys-meta={"fingerprint":"34c1375846d2607862c36f5c4debbd5f8de17b2a1fb0ab52e38a4b7649c59b71","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.grants"
-msgstr "授权"
-
-#. English: 🛡
-#. chrys-meta={"fingerprint":"f67703b76f26ff71091ef8c2039b03d76dee08d23db5b2ba51a1b95712864e62","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
-msgid "tui.sandbox.indicator.active"
-msgstr "🛡"
-
-#. English: 🛡 Sandbox: degraded
-#. chrys-meta={"fingerprint":"75a7cd42cf875eee126d4f52ab4ab042bec0004b7d2b1d5a25200017d5eeb869","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
-msgid "tui.sandbox.indicator.degraded"
-msgstr "🛡 沙箱：已降级"
-
-#. English: ⚠ Sandbox NOT active
-#. chrys-meta={"fingerprint":"a905410d53795fcb82bc49f6fee2a8bd94e8002bb7c01453cbd90cd0c92dc62c","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
-msgid "tui.sandbox.indicator.off"
-msgstr "⚠ 沙箱未生效"
-
-#. English: Click for details and grants.
-#. chrys-meta={"fingerprint":"b7542e04745ec22ca2e4619d38c7ec2ef95f0da1bd694a7fd3c9e1c9d9f940b5","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
-msgid "tui.sandbox.indicator.tooltip_hint"
-msgstr "点击查看详情与授权。"
-
-#. English: File-access sandbox: {state} ({mechanism})
-#. chrys-meta={"fingerprint":"8fcacb3759952ceef1d168bc46e891f214e7f41731b887d2d7ab1e86ca6dcaba","multiline":false,"placeholders":["mechanism","state"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
-msgid "tui.sandbox.indicator.tooltip_state"
-msgstr "文件访问沙箱：{state}（{mechanism}）"
-
-#. English: Once
-#. chrys-meta={"fingerprint":"1ae8e00bab07e720ed5641e0a0ee7510f53d724c117fc824416430810d97d0a2","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.kind.once"
-msgstr "仅一次"
-
-#. English: This session
-#. chrys-meta={"fingerprint":"12b3b02a90d375bfcac56fa2e2e2480dfaa6d8b3403623740039d86b07fad1d9","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.kind.session"
-msgstr "本会话"
-
-#. English: This turn
-#. chrys-meta={"fingerprint":"823faa63bd722780fe8c6c7105372225e699fa2c9d9d4f65f235eb6aa429d519","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.kind.turn"
-msgstr "本轮"
-
-#. English: This working directory
-#. chrys-meta={"fingerprint":"73c1f271073a585f6a3e9402b7d4c55df975c62b4134f1d5bee46765a7f051aa","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.kind.workdir"
-msgstr "此工作目录"
-
-#. English: {app} itself may read
-#. chrys-meta={"fingerprint":"b0868d24f474d72fe0422e575f5528597061d5bb998758aca60e6a7ce7d41935","multiline":false,"placeholders":["app"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.main_allow"
-msgstr "{app} 自身可读"
-
-#. English: no backend
-#. chrys-meta={"fingerprint":"df207facd08484380f8d105946f28771ba18cb60d7d9e5a4698af6dd0f747972","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.no_backend"
-msgstr "无可用机制"
-
-#. English: (none)
-#. chrys-meta={"fingerprint":"4d78877441b22277abed2738d3fc73346d1ea68c4222f97c88114191429fd144","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.none"
-msgstr "（无）"
-
-#. English: This process is not confined. Start {app} with --sandbox, or turn
-#. on the sandbox in Settings, to enable it.
-#. chrys-meta={"fingerprint":"6d3c14b1bb80486c96e069f8e133f806fb6affe96969de85ddb6cb1a55c62913","multiline":false,"placeholders":["app"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.not_confined"
-msgstr "当前进程未受限。使用 --sandbox 启动 {app}，或在设置中开启沙箱后重启即可启用。"
-
-#. English: Private (unreadable except below)
-#. chrys-meta={"fingerprint":"a7ccad96b8b1effacc6fac1a8a86bd25a3e47dc608aa75fbc8cb337e20047ea8","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.private_roots"
-msgstr "私有区域（以下列出的之外均不可读）"
-
-#. English: Recent refusals
-#. chrys-meta={"fingerprint":"653dcf24cd575555a14d9cf670fe8996ac8f37a4bee5e5fcba54652808343381","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.refusals"
-msgstr "最近的拒绝记录"
-
-#. English: Outcomes: refused (nobody could be asked), declined (you said no),
-#. granted, protected (never grantable).
-#. chrys-meta={"fingerprint":"8ebdb65ae5bc267f4db1665ad6f43f66fa58dcc1055ba55816bf57efaaad875b","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.refusals_hint"
-msgstr "结果说明：refused（无人可询问）、declined（你拒绝了）、granted（已授权）、protected（永不授权）。"
-
-#. English: Revoke
-#. chrys-meta={"fingerprint":"2f521a3fe3425cb40a22a726ddc3229e8f35c52ec9e7cd72e8ad7fe7aefc63bc","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.revoke"
-msgstr "撤销"
-
-#. English: Self-check: {result}
-#. chrys-meta={"fingerprint":"bcd138f6b459ebed24216345a0ea036c131416366ad143fe6906089f0360ee48","multiline":false,"placeholders":["result"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.self_check"
-msgstr "自检：{result}"
-
-#. English: Workspaces served
-#. chrys-meta={"fingerprint":"b8fda9ebe4768e7b05bf2800e5e46cdec025efe2afa9c75565b3b6c271bb4917","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.served"
-msgstr "已提供的工作区"
-
-#. English: Session {session}
-#. chrys-meta={"fingerprint":"2cd9060a64c5067eb28c468b1531dc99472ac42bc1d522dbe5b561617e919feb","multiline":false,"placeholders":["session"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.session"
-msgstr "会话 {session}"
-
-#. English: State: {state} ({mechanism})
-#. chrys-meta={"fingerprint":"132db361dfd80d365bd6996f0cfb2f2e3e00cf2d80ed99a9901f21a9f05bcbdc","multiline":false,"placeholders":["mechanism","state"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.state"
-msgstr "状态：{state}（{mechanism}）"
-
-#. English: File-access sandbox
-#. chrys-meta={"fingerprint":"0c6a5601f95b1d7b47d291ef62475982bdda4e579b1e1d63a7f5bb8f402fac08","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.title"
-msgstr "文件访问沙箱"
-
-#. English: Working folders
-#. chrys-meta={"fingerprint":"bf2720ec32f7f80215e0e9bd0a9645baeb6e79358c2953ddeee1bfe12e5518d4","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
-msgid "tui.sandbox.workspace"
-msgstr "工作文件夹"
-
-#. English: The current session was kept: {message}
-#. chrys-meta={"fingerprint":"3d0817d72d88d949a1b2c3814885f49c9ab1cc85312820aaccabb52266ad70c8","multiline":false,"placeholders":["message"]}
-#: src/chrys/app/tui/screens/main/session_handlers.py
-msgid "tui.session.clear.failed"
-msgstr "当前会话已保留：{message}"
-
 #. English: Created fork {fork_id}
 #. chrys-meta={"fingerprint":"d8f9a61a3ba03c96e42495b958673a985513d72ee1829bf00f08ddc3d60bc9a8","multiline":false,"placeholders":["fork_id"]}
 #: src/chrys/app/tui/screens/main/session_handlers.py
@@ -12170,6 +11942,13 @@ msgstr "智能体配置已切换：{from_label} → {to_label}"
 #: src/chrys/app/tui/screens/main/session_handlers.py
 msgid "tui.session.resume.none"
 msgstr "当前模式下没有已保存的会话"
+
+#. English: The session could not be opened because no agent runtime is
+#. available. Choose an agent and try again.
+#. chrys-meta={"fingerprint":"b977131a305d2fbcd68df2e45241d0d8538718f324b147dbf84f8475607bfd10","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/event_handlers.py
+msgid "tui.session.runtime_unavailable"
+msgstr "无法打开会话，因为没有可用的智能体运行时。请选择智能体后重试。"
 
 #. English: Fork
 #. chrys-meta={"fingerprint":"1cb2bc3ad04aa2a8f4e83d1b20e0b1011b4162f16d65592741d41e5686afc61c","multiline":false,"placeholders":[]}
@@ -12908,21 +12687,6 @@ msgstr "在遥测数据中记录提示词、模型回复、工具参数和工具
 msgid "tui.settings.hint.rollback.snapshots_keep"
 msgstr "为 /rollback 保留的每轮快照数；默认 {default}。"
 
-#. English: Confine file reads to the working folders and the folders you
-#. grant. Applies from the next start; a running session keeps what it started
-#. with.
-#. chrys-meta={"fingerprint":"ff2a8b898532a6da65312d8373e6292e2da1fa3908213137b3b87deb41b39845","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/settings/layout.py
-msgid "tui.settings.hint.sandbox.files.enabled"
-msgstr "把文件读取限制在工作文件夹和你授权的文件夹内。下次启动生效；正在运行的会话保持启动时的状态。"
-
-#. English: What to do when the sandbox is on but this computer can't provide
-#. it: refuse to start, or warn and start without it.
-#. chrys-meta={"fingerprint":"f867412e525fa7e8e5e1ce142517cdb1253e9148b85112ec1e804a3b776816c8","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/settings/layout.py
-msgid "tui.settings.hint.sandbox.files.on_unavailable"
-msgstr "开启了沙箱但这台电脑无法提供时的处理方式：拒绝启动，或警告后不带沙箱启动。"
-
 #. English: Update the session title after each successful turn.
 #. chrys-meta={"fingerprint":"407e817daab632ba1d7c8a6e5aa8088608abb29e921b5fe8787b73433fe4ab19","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
@@ -13032,7 +12796,9 @@ msgstr "JSON 列表，列出网络搜索可以访问的私有网络或本地网�
 #. chrys-meta={"fingerprint":"5c545554ef6729a1c740b6e9cbd8a4f2f57fb3e2fa449b522fd7e61aa0b635a6","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.ui.chat.image_graphics"
-msgstr "在 Ghostty、kitty、iTerm2 3.7.5 及以上版本、WezTerm、开启了终端图片的 VS Code 和 Windows Terminal 1.22 及以上版本中以全彩显示图片，为此启动时会询问终端类型。关闭此项或在其他终端中，图片以彩色色块绘制。"
+msgstr ""
+"在 Ghostty、kitty、iTerm2 3.7.5 及以上版本、WezTerm、开启了终端图片的 VS Code 和 Windows Terminal 1.22 "
+"及以上版本中以全彩显示图片，为此启动时会询问终端类型。关闭此项或在其他终端中，图片以彩色色块绘制。"
 
 #. English: Language of menus, hints and messages; changes apply immediately.
 #. chrys-meta={"fingerprint":"ec66e93eeffb79198acd8c49e3aa25373a97497033d12f0fa6f302864a2d4554","multiline":false,"placeholders":[]}
@@ -18835,6 +18601,12 @@ msgstr "忙碌"
 msgid "tui.workspace.title.invalid_path"
 msgstr "路径无效"
 
+#. English: {detail}
+#. chrys-meta={"fingerprint":"0eac8d4c1e7c229ecc247981a0fdb45d5ad5bfdfa778f7d35be3251e4e9cd1f6","multiline":true,"placeholders":["detail"]}
+#: src/chrys/app/tui/screens/main/workspace_picker_actions.py
+msgid "tui.workspace.update_diagnostic"
+msgstr "{detail}"
+
 #. English: + Add folder…
 #. chrys-meta={"fingerprint":"d9534017903b586aa19f0947bd19d43fc4ef32fba171c72a56194de4970c192f","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/workspace_text.py
@@ -19679,6 +19451,294 @@ msgstr "工作区“{name}”的主文件夹 {path} 不存在。请先选择替�
 msgid "workspaces.write_failed"
 msgstr "工作区列表无法保存：{reason}"
 
+#. English: Sandbox backend (next start)
+#. chrys-meta={"fingerprint":"e99f13124e196648bead230fb7ce9164d5a25754365ad97fc5a66c4ac3277ad1","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.backend.label"
+msgstr "沙箱后端（下次启动生效）"
+
+#. English: Sandbox: hide paths in its logs and trajectories
+#. chrys-meta={"fingerprint":"2c81e34ab9996dcf75031847296e9a944d5cbe01669cca86ed4cec0ff788a217","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.audit.redact_paths.label"
+msgstr "沙箱：在其日志和轨迹中隐藏路径"
+
+#. English: Sandbox: extra paths commands may read
+#. chrys-meta={"fingerprint":"4c4db386668eb2bc246f1b370f5f0cd5b9980caa5d9c2184f38bf0c040903786","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.commands.allow_paths.label"
+msgstr "沙箱：命令额外可读路径"
+
+#. English: Sandbox: extra paths commands may change
+#. chrys-meta={"fingerprint":"f294c4709ed579553d2b1a05cfc5024b8f2b21dd25b9c5b59aebaf35f3f603e4","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.commands.write_paths.label"
+msgstr "沙箱：命令可额外写入的路径"
+
+#. English: File-access sandbox (next start)
+#. chrys-meta={"fingerprint":"16ee330a654ba8e3335f8414c77b647998ed9d3df4fced2c47c739ac6d0fbda1","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.enabled.label"
+msgstr "文件访问沙箱（下次启动生效）"
+
+#. English: Sandbox: extra never-granted paths
+#. chrys-meta={"fingerprint":"70cf357cd596bb41e5af11ec2f6135bb8963e5d6c170103d85cc036dca06af0d","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.floor.extra.label"
+msgstr "沙箱：额外的永不授权路径"
+
+#. English: Sandbox: extra paths iCode may read
+#. chrys-meta={"fingerprint":"cf6ebf2331e4f075328302e5e4e56ff35f754d51baad88c42c786ab4a8845a8f","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.main.allow_paths.label"
+msgstr "沙箱：iCode 额外可读路径"
+
+#. English: If the sandbox is unavailable
+#. chrys-meta={"fingerprint":"e4b77d384997b2eea6b74bb6413481fa24b44630086d978121da1dbddcbdabdf","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.on_unavailable.label"
+msgstr "沙箱不可用时"
+
+#. English: Read outside the workspace
+#. chrys-meta={"fingerprint":"fbb0a50d4871933609be0548fd38284ff33f34e076f1aeabbeb716e3dbab4334","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.presentation.read_outside"
+msgstr "读取工作区以外的文件"
+
+#. English: Write outside the workspace
+#. chrys-meta={"fingerprint":"a4a6498465b8dca76f443511822cc3efdf776af1c4f1a8a831d35109e1891463","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.presentation.write_outside"
+msgstr "写入工作区以外"
+
+#. English: Approve alone allows only this one request; tick the box to allow
+#. the whole folder for longer.
+#. chrys-meta={"fingerprint":"ddaa2127124ef3f1d5be8ea7e4abf0d15ffc89bb969b009f073f9432f2f4b724","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.once_hint"
+msgstr "只点批准，仅允许这一次请求；勾选下方选项可在更长时间内允许整个文件夹。"
+
+#. English: Don't ask again to read in this folder
+#. chrys-meta={"fingerprint":"2b7c937315d65b3a76755c0b9de9fc989fb24ed05e8a491afec4abb405343692","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.read_folder"
+msgstr "以后读取此文件夹时不再询问"
+
+#. English: This turn
+#. chrys-meta={"fingerprint":"823faa63bd722780fe8c6c7105372225e699fa2c9d9d4f65f235eb6aa429d519","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.turn"
+msgstr "本轮"
+
+#. English: Until the agent finishes answering this message.
+#. chrys-meta={"fingerprint":"db5db7e020669474610c9fcf839218a9b4433a68516e03f8096b9871022314d1","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.turn_hint"
+msgstr "直到智能体回答完这条消息为止。"
+
+#. English: Don't ask again to write in this folder
+#. chrys-meta={"fingerprint":"47a7c2731609f8b38e6c2b93669b8da9b4c5a13561bbec41916d0cbac99f0100","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.write_folder"
+msgstr "以后写入此文件夹时不再询问"
+
+#. English: Sandbox
+#. chrys-meta={"fingerprint":"2d57328c39be50e23df01174d7439ad822b0913f10edadfb271b429952ecf62f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.binding.sandbox"
+msgstr "沙箱"
+
+#. English: ⚠ Sandbox NOT active
+#. chrys-meta={"fingerprint":"a905410d53795fcb82bc49f6fee2a8bd94e8002bb7c01453cbd90cd0c92dc62c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chrome/sandbox_warning.py
+msgid "tui.guard.unavailable"
+msgstr "⚠ 沙箱未启用"
+
+#. English: Additional working folders
+#. chrys-meta={"fingerprint":"e47b400a1207d132770df73ca6b34200ae8da45c142b2df770a70a934112d05f","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.additional"
+msgstr "其他工作文件夹"
+
+#. English: Never granted
+#. chrys-meta={"fingerprint":"c2e4e08fec4560cb2784335c3e3f48227ba9b5447316a54e453b87167e1328ab","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.floor"
+msgstr "永不授权"
+
+#. English: {kind} {path} (since {when})
+#. chrys-meta={"fingerprint":"f2e4c5c296244293099ddfb4647ebeb3c0873bf235298eb540b20324de913ba5","multiline":false,"placeholders":["kind","path","when"]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.grant_row"
+msgstr "{kind} {path}（自 {when} 起）"
+
+#. English: {kind}, can write: {path} (since {when})
+#. chrys-meta={"fingerprint":"11a3ecd4c6687c9109e5078442663542cc931e77be07db2ca560f06d52f82e36","multiline":false,"placeholders":["kind","path","when"]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.grant_write_row"
+msgstr "{kind}，可写：{path}（自 {when}）"
+
+#. English: Grants
+#. chrys-meta={"fingerprint":"34c1375846d2607862c36f5c4debbd5f8de17b2a1fb0ab52e38a4b7649c59b71","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.grants"
+msgstr "授权"
+
+#. English: 🛡
+#. chrys-meta={"fingerprint":"f67703b76f26ff71091ef8c2039b03d76dee08d23db5b2ba51a1b95712864e62","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+msgid "tui.sandbox.indicator.active"
+msgstr "🛡"
+
+#. English: 🛡 Sandbox: degraded
+#. chrys-meta={"fingerprint":"75a7cd42cf875eee126d4f52ab4ab042bec0004b7d2b1d5a25200017d5eeb869","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+msgid "tui.sandbox.indicator.degraded"
+msgstr "🛡 沙箱：已降级"
+
+#. English: ⚠ Sandbox NOT active
+#. chrys-meta={"fingerprint":"a905410d53795fcb82bc49f6fee2a8bd94e8002bb7c01453cbd90cd0c92dc62c","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+msgid "tui.sandbox.indicator.off"
+msgstr "⚠ 沙箱未生效"
+
+#. English: Click for details and grants.
+#. chrys-meta={"fingerprint":"b7542e04745ec22ca2e4619d38c7ec2ef95f0da1bd694a7fd3c9e1c9d9f940b5","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+msgid "tui.sandbox.indicator.tooltip_hint"
+msgstr "点击查看详情与授权。"
+
+#. English: File-access sandbox: {state} ({mechanism})
+#. chrys-meta={"fingerprint":"8fcacb3759952ceef1d168bc46e891f214e7f41731b887d2d7ab1e86ca6dcaba","multiline":false,"placeholders":["mechanism","state"]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+msgid "tui.sandbox.indicator.tooltip_state"
+msgstr "文件访问沙箱：{state}（{mechanism}）"
+
+#. English: Once
+#. chrys-meta={"fingerprint":"1ae8e00bab07e720ed5641e0a0ee7510f53d724c117fc824416430810d97d0a2","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.kind.once"
+msgstr "仅一次"
+
+#. English: This session
+#. chrys-meta={"fingerprint":"12b3b02a90d375bfcac56fa2e2e2480dfaa6d8b3403623740039d86b07fad1d9","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.kind.session"
+msgstr "本会话"
+
+#. English: This turn
+#. chrys-meta={"fingerprint":"823faa63bd722780fe8c6c7105372225e699fa2c9d9d4f65f235eb6aa429d519","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.kind.turn"
+msgstr "本轮"
+
+#. English: This working directory
+#. chrys-meta={"fingerprint":"73c1f271073a585f6a3e9402b7d4c55df975c62b4134f1d5bee46765a7f051aa","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.kind.workdir"
+msgstr "此工作目录"
+
+#. English: {app} itself may read
+#. chrys-meta={"fingerprint":"b0868d24f474d72fe0422e575f5528597061d5bb998758aca60e6a7ce7d41935","multiline":false,"placeholders":["app"]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.main_allow"
+msgstr "{app} 自身可读"
+
+#. English: no backend
+#. chrys-meta={"fingerprint":"df207facd08484380f8d105946f28771ba18cb60d7d9e5a4698af6dd0f747972","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.no_backend"
+msgstr "无可用机制"
+
+#. English: (none)
+#. chrys-meta={"fingerprint":"4d78877441b22277abed2738d3fc73346d1ea68c4222f97c88114191429fd144","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.none"
+msgstr "（无）"
+
+#. English: This process is not confined. Start {app} with --sandbox, or turn
+#. on the sandbox in Settings, to enable it.
+#. chrys-meta={"fingerprint":"6d3c14b1bb80486c96e069f8e133f806fb6affe96969de85ddb6cb1a55c62913","multiline":false,"placeholders":["app"]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.not_confined"
+msgstr "当前进程未受限。使用 --sandbox 启动 {app}，或在设置中开启沙箱后重启即可启用。"
+
+#. English: Private (unreadable except below)
+#. chrys-meta={"fingerprint":"a7ccad96b8b1effacc6fac1a8a86bd25a3e47dc608aa75fbc8cb337e20047ea8","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.private_roots"
+msgstr "私有区域（以下列出的之外均不可读）"
+
+#. English: Recent refusals
+#. chrys-meta={"fingerprint":"653dcf24cd575555a14d9cf670fe8996ac8f37a4bee5e5fcba54652808343381","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.refusals"
+msgstr "最近的拒绝记录"
+
+#. English: Outcomes: refused (nobody could be asked), declined (you said no),
+#. granted, protected (never grantable).
+#. chrys-meta={"fingerprint":"8ebdb65ae5bc267f4db1665ad6f43f66fa58dcc1055ba55816bf57efaaad875b","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.refusals_hint"
+msgstr "结果说明：refused（无人可询问）、declined（你拒绝了）、granted（已授权）、protected（永不授权）。"
+
+#. English: Revoke
+#. chrys-meta={"fingerprint":"2f521a3fe3425cb40a22a726ddc3229e8f35c52ec9e7cd72e8ad7fe7aefc63bc","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.revoke"
+msgstr "撤销"
+
+#. English: Self-check: {result}
+#. chrys-meta={"fingerprint":"bcd138f6b459ebed24216345a0ea036c131416366ad143fe6906089f0360ee48","multiline":false,"placeholders":["result"]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.self_check"
+msgstr "自检：{result}"
+
+#. English: Workspaces served
+#. chrys-meta={"fingerprint":"b8fda9ebe4768e7b05bf2800e5e46cdec025efe2afa9c75565b3b6c271bb4917","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.served"
+msgstr "已提供的工作区"
+
+#. English: Session {session}
+#. chrys-meta={"fingerprint":"2cd9060a64c5067eb28c468b1531dc99472ac42bc1d522dbe5b561617e919feb","multiline":false,"placeholders":["session"]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.session"
+msgstr "会话 {session}"
+
+#. English: State: {state} ({mechanism})
+#. chrys-meta={"fingerprint":"132db361dfd80d365bd6996f0cfb2f2e3e00cf2d80ed99a9901f21a9f05bcbdc","multiline":false,"placeholders":["mechanism","state"]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.state"
+msgstr "状态：{state}（{mechanism}）"
+
+#. English: File-access sandbox
+#. chrys-meta={"fingerprint":"0c6a5601f95b1d7b47d291ef62475982bdda4e579b1e1d63a7f5bb8f402fac08","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.title"
+msgstr "文件访问沙箱"
+
+#. English: Working folders
+#. chrys-meta={"fingerprint":"bf2720ec32f7f80215e0e9bd0a9645baeb6e79358c2953ddeee1bfe12e5518d4","multiline":false,"placeholders":[]}
+#: packages/icode-sandbox/src/icode_sandbox/tui/panel.py
+msgid "tui.sandbox.workspace"
+msgstr "工作文件夹"
+
+#. English: Confine file reads to the working folders and the folders you
+#. grant. Applies from the next start; a running session keeps what it started
+#. with.
+#. chrys-meta={"fingerprint":"ff2a8b898532a6da65312d8373e6292e2da1fa3908213137b3b87deb41b39845","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.sandbox.files.enabled"
+msgstr "把文件读取限制在工作文件夹和你授权的文件夹内。下次启动生效；正在运行的会话保持启动时的状态。"
+
+#. English: What to do when the sandbox is on but this computer can't provide
+#. it: refuse to start, or warn and start without it.
+#. chrys-meta={"fingerprint":"f867412e525fa7e8e5e1ce142517cdb1253e9148b85112ec1e804a3b776816c8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.sandbox.files.on_unavailable"
+msgstr "开启了沙箱但这台电脑无法提供时的处理方式：拒绝启动，或警告后不带沙箱启动。"
+
 #~ msgid "attachments.retry_history_image_unsupported"
 #~ msgstr ""
 #~ "此次重试无法包含原始图像附件。\n"
@@ -20005,6 +20065,9 @@ msgstr "工作区列表无法保存：{reason}"
 
 #~ msgid "tui.runtime_details.shortcut.model"
 #~ msgstr "模型 {model}"
+
+#~ msgid "tui.session.clear.failed"
+#~ msgstr "当前会话已保留：{message}"
 
 #~ msgid "tui.session.fork.empty_session"
 #~ msgstr "无法派生空会话"

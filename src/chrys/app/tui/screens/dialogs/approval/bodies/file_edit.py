@@ -132,7 +132,9 @@ def _bool_arg(args: dict[str, Any], key: str) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-async def _plan[Plan](planner: Callable[..., Plan], *args: Any, workspace_cwd: str | None) -> Plan:
+async def _plan[Plan](
+    planner: Callable[..., Plan], *args: Any, workspace_cwd: str | None, file_referent: str | None
+) -> Plan:
     """Keep preview errors out of the waiting call's result and let exit abandon the read.
 
     The empty context isolates the call's tool result metadata, which a thread
@@ -141,7 +143,10 @@ async def _plan[Plan](planner: Callable[..., Plan], *args: Any, workspace_cwd: s
     """
 
     def plan() -> Plan:
-        return contextvars.Context().run(planner, *args, base_cwd=workspace_cwd or None)
+        kwargs = {"base_cwd": workspace_cwd or None}
+        if file_referent is not None:
+            kwargs["read_referent"] = file_referent
+        return contextvars.Context().run(planner, *args, **kwargs)
 
     return await run_abandonable("icode-write-preview", plan)
 
@@ -150,6 +155,7 @@ async def _build_write_file_body(
     tool_kind: str,
     args: dict[str, Any],
     workspace_cwd: str | None = None,
+    file_referent: str | None = None,
 ) -> ApprovalBody | None:
     if tool_kind != KIND_FILESYSTEM_WRITE:
         return None
@@ -160,7 +166,9 @@ async def _build_write_file_body(
     if path is None or content is None or overwrite is None:
         return None
 
-    plan = await _plan(plan_write_file, path, content, overwrite, workspace_cwd=workspace_cwd)
+    plan = await _plan(
+        plan_write_file, path, content, overwrite, workspace_cwd=workspace_cwd, file_referent=file_referent
+    )
     if isinstance(plan, FileToolPreviewError):
         return ApprovalBody(no_preview=plan.kind)
 
@@ -184,6 +192,7 @@ async def _build_edit_file_body(
     tool_kind: str,
     args: dict[str, Any],
     workspace_cwd: str | None = None,
+    file_referent: str | None = None,
 ) -> ApprovalBody | None:
     if tool_kind != KIND_FILESYSTEM_WRITE:
         return None
@@ -195,7 +204,15 @@ async def _build_edit_file_body(
     if path is None or old_string is None or new_string is None or replace_all is None:
         return None
 
-    plan = await _plan(plan_edit_file, path, old_string, new_string, replace_all, workspace_cwd=workspace_cwd)
+    plan = await _plan(
+        plan_edit_file,
+        path,
+        old_string,
+        new_string,
+        replace_all,
+        workspace_cwd=workspace_cwd,
+        file_referent=file_referent,
+    )
     if isinstance(plan, FileToolPreviewError):
         return ApprovalBody(no_preview=plan.kind)
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from dataclasses import replace
 from unittest.mock import create_autospec
@@ -29,7 +30,6 @@ from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.profiles.agents.schema import MCPServerConfig
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.workspaces import paths as workspace_paths
-from chrys.service.workspaces.paths import MissingWorkspacePrimary
 from chrys.service.workspaces.registry import WorkspaceRegistryError
 from tests.support.async_tasks import running_task, wait_for_completion, wait_for_started
 from tests.support.event_capture import capture_event_sequence
@@ -65,7 +65,7 @@ async def test_shutdown_prevents_new_session_after_outgoing_directory_probe(
         return isdir(path)
 
     monkeypatch.setattr(session_lifecycle.os.path, "isdir", delayed_isdir)
-    request = engine.event_bus.publish(SessionNew(workspace_id=target.id), raise_handler_errors=True)
+    request = engine.event_bus.publish((SessionNew(workspace_id=target.id)), raise_handler_errors=True)
     async with capture_event_sequence(engine.event_bus, SessionReady) as ready, running_task(request) as operation:
         try:
             await wait_for(entered.is_set, description="outgoing directory probe")
@@ -153,7 +153,7 @@ async def test_empty_workspace_session_membership_follows_directory_cleanup(work
         assert registry.snapshot().workspace_id_for_session(session_id) == workspace.id
         return
     if action == "new":
-        await engine.event_bus.publish(SessionNew(), raise_handler_errors=True)
+        await engine.event_bus.publish((SessionNew()), raise_handler_errors=True)
         assert not session_dir.exists()
         assert not registry.snapshot().maps_session(session_id)
         session_id = engine.session_id
@@ -187,7 +187,7 @@ async def test_consecutive_new_sessions_record_workspace_use_once_each(workspace
     for count in (1, 2):
         previous_id = engine.session_id
         previous_use = registry.snapshot().last_used_at[workspace.id]
-        await engine.event_bus.publish(SessionNew(), raise_handler_errors=True)
+        await engine.event_bus.publish((SessionNew()), raise_handler_errors=True)
         assert engine.session_id != previous_id
         snapshot = registry.snapshot()
         assert snapshot.workspace_id_for_session(engine.session_id) == workspace.id
@@ -225,10 +225,11 @@ async def test_explicit_new_refuses_before_committing(workspace_case, tmp_path, 
     before = (engine.session_id, engine.session_generation, engine.session.workspace_plan, engine.current.loaded)
     async with capture_event_sequence(engine.event_bus, Error, SessionReady) as events:
         if failure == "replaced":
-            await engine.event_bus.publish(event)
+            await engine.event_bus.publish(transition_command := event)
         else:
-            with pytest.raises((OSError, ValueError)):
-                await engine.event_bus.publish(event, raise_handler_errors=True)
+            await engine.event_bus.publish((transition_command := event), raise_handler_errors=True)
+            assert transition_command.result is not None
+            assert transition_command.result.error is not None
     assert (
         engine.session_id,
         engine.session_generation,
@@ -236,8 +237,10 @@ async def test_explicit_new_refuses_before_committing(workspace_case, tmp_path, 
         engine.current.loaded,
     ) == before
     assert engine.workspace.id == first.id
-    assert [event.code for event in events if isinstance(event, Error)] == ["session_new_failed"]
-    assert not [event for event in events if isinstance(event, SessionReady)]
+    assert events == []
+    assert transition_command.result is not None
+    assert transition_command.result.error is not None
+    assert transition_command.result.error.code == "session_new_failed"
     assert not engine.permits.gate_lock.locked()
 
 
@@ -254,7 +257,9 @@ async def test_explicit_new_cancel_during_settings_load_preserves_a(workspace_ca
 
     monkeypatch.setattr(session_lifecycle, "load_settings", create_autospec(load_settings, side_effect=hold_settings))
     before = (engine.session_id, engine.session_generation, engine.session.workspace_plan)
-    task = asyncio.create_task(engine.event_bus.publish(SessionNew(workspace_id=target.id), raise_handler_errors=True))
+    task = asyncio.create_task(
+        engine.event_bus.publish((SessionNew(workspace_id=target.id)), raise_handler_errors=True)
+    )
     try:
         await wait_for(lambda: entered.is_set() or task.done(), description="settings staged")
         assert not task.done()
@@ -288,9 +293,10 @@ async def test_replacement_closes_the_runtime_after_a_teardown_failure(workspace
     async with capture_event_sequence(engine.event_bus, Error, SessionReady) as events:
         await engine.event_bus.publish(event)
 
-    (error,) = events
+    assert events == []
+    error = event.result.error
     assert isinstance(error, Error)
-    assert (error.code, error.session_id) == ("session_restore_failed", sid)
+    assert (error.code, error.session_id) == (f"session_{action}_failed", sid)
     assert engine.session_id is None
     assert engine.current.loaded is None
     assert primary.exists() is (action == "new")
@@ -307,13 +313,20 @@ async def test_missing_workspace_primary_refuses_replacement_before_closing(work
 
     async with capture_event_sequence(engine.event_bus, Error) as errors:
         if action == "new":
-            with pytest.raises(MissingWorkspacePrimary):
-                await engine.event_bus.publish(SessionNew(), raise_handler_errors=True)
+            await engine.event_bus.publish((transition_command := SessionNew()), raise_handler_errors=True)
+            assert transition_command.result is not None
+            assert transition_command.result.error is not None
         else:
-            await engine.event_bus.publish(SessionClear(session_id=session_id), raise_handler_errors=True)
+            await engine.event_bus.publish(
+                (transition_command := SessionClear(session_id=session_id)), raise_handler_errors=True
+            )
 
-    assert [event.code for event in errors] == [f"session_{action}_failed"]
-    (error,) = errors
+    assert errors == []
+    assert transition_command.result is not None
+    assert [event.code for event in [transition_command.result.error]] == [f"session_{action}_failed"]
+    assert errors == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert error.display_message is not None
     assert error.display_message.definition.key == "workspaces.named_primary_missing"
     assert dict(error.display_message.args)["name"] == workspace.name
@@ -335,10 +348,13 @@ async def test_new_unspecified_names_a_missing_primary_only_for_the_source_direc
     event = SessionNew(start_unspecified=True, primary_cwd="" if destination == "current" else str(path))
 
     async with capture_event_sequence(engine.event_bus, Error) as errors:
-        with pytest.raises(MissingWorkspacePrimary):
-            await engine.event_bus.publish(event, raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := event), raise_handler_errors=True)
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
 
-    (error,) = errors
+    assert errors == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error) and error.code == "session_new_failed"
     assert error.display_message is not None
     args = {"path": DisplayPath(str(path))}
@@ -371,7 +387,9 @@ async def test_implicit_session_uses_latest_definition_or_warns_once(workspace_c
             (forked,) = [event for event in events if isinstance(event, SessionForked)]
             assert engine.session_id == outgoing
             assert engine.workspace.name == "A"
-            await engine.event_bus.publish(SessionRestore(session_id=forked.new_session_id), raise_handler_errors=True)
+            await engine.event_bus.publish(
+                (SessionRestore(session_id=forked.new_session_id)), raise_handler_errors=True
+            )
         else:
             await engine.event_bus.publish(
                 SessionNew() if action == "new" else SessionClear(session_id=outgoing), raise_handler_errors=True
@@ -422,22 +440,27 @@ async def test_explicit_new_installs_one_target_after_commit(workspace_case, tmp
     sessions_before = dict(registry.snapshot().sessions)
     async with capture_event_sequence(engine.event_bus, Error, SessionReady, Warning) as events:
         if mode == "build-failure":
-            with pytest.raises(RuntimeError, match="build failed"):
-                await engine.event_bus.publish(event, raise_handler_errors=True)
+            await engine.event_bus.publish((transition_command := event), raise_handler_errors=True)
+            assert transition_command.result is not None
+            assert transition_command.result.error is not None
+            assert re.search("build failed", transition_command.result.error.message)
         else:
-            await engine.event_bus.publish(event, raise_handler_errors=True)
+            await engine.event_bus.publish((transition_command := event), raise_handler_errors=True)
     assert engine.session_id != outgoing
     assert registry.snapshot().workspace_id_for_session(outgoing) == first.id
     if mode in {"unspecified", "unspecified-with-directory", "write-failure", "build-failure"}:
         assert registry.snapshot().last_used_at == last_used_at
+    assert not any(isinstance(item, Error) for item in events)
+    assert transition_command.result is not None
     ready = [item for item in events if isinstance(item, SessionReady)]
     if mode == "build-failure":
         assert ready == []
         assert engine.current.loaded is None
         assert engine.session_id is None
         assert dict(registry.snapshot().sessions) == sessions_before
-        (error,) = [item for item in events if isinstance(item, Error)]
-        assert (error.code, error.session_id) == ("session_restore_failed", outgoing)
+        error = transition_command.result.error
+        assert isinstance(error, Error)
+        assert (error.code, error.session_id) == ("session_new_failed", outgoing)
         assert error.display_message == session_lifecycle._NEW_SESSION_FAILED.bind(detail="build failed")
         return
     (landed,) = ready
@@ -447,7 +470,7 @@ async def test_explicit_new_installs_one_target_after_commit(workspace_case, tmp
         expected.primary_cwd if expected else str(directory) if event.primary_cwd else first.primary_cwd
     )
     assert landed.working_dirs == []
-    assert not any(isinstance(item, Error) for item in events)
+    assert transition_command.result.error is None
     assert [(item.code, item.session_id) for item in events if isinstance(item, Warning)] == (
         [("workspace_membership_write_failed", landed.session_id)] if mode == "write-failure" else []
     )
@@ -462,8 +485,11 @@ async def test_invalid_new_session_parameters_publish_error(workspace_case, tmp_
     engine = await workspace_case(tmp_path, store=None)
     outgoing = engine.session_id
     async with capture_event_sequence(engine.event_bus, Error, SessionReady) as events:
-        await engine.event_bus.publish(SessionNew(primary_cwd=str(tmp_path)))
-    assert [(event.code, event.session_id) for event in events] == [("session_new_failed", outgoing)]
+        await engine.event_bus.publish(transition_command := SessionNew(primary_cwd=str(tmp_path)))
+    assert events == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
+    assert error is not None and (error.code, error.session_id) == ("session_new_failed", outgoing)
     assert engine.session_id == outgoing
 
 

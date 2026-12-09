@@ -24,6 +24,7 @@ from chrys.foundation.models.workspace import (
 )
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
+from chrys.orchestration.engine.transitions import transition_committed
 from chrys.service.workspaces.paths import (
     MissingWorkspacePrimary,
     keeps_workspace_primary,
@@ -299,6 +300,8 @@ class MembershipWrite:
                 raise
             self.failure = error
         else:
+            if self.saved:
+                transition_committed()
             # Pre-build membership writes leave Stop armed until installation. A best-effort failure leaves it armed too.
             if stop_at_write and gate is not None and self.saved:
                 gate.close()

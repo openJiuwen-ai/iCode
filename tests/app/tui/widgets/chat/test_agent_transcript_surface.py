@@ -162,7 +162,9 @@ async def _subscribe_chat_card(bus: EventBus, shown: list[str]) -> None:
                 shown.append("tool")
 
     handler = make_backend_handler(
-        SimpleNamespace(_state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _: Panel())
+        SimpleNamespace(
+            is_mounted=True, _state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _: Panel()
+        )
     )
     # As the main screen subscribes them.
     await bus.subscribe(InvocationContentDelta, handler.on_agent_content)

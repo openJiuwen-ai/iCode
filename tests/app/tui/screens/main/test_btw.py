@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 import pytest
 from textual.widgets import Button, Static
 
+from chrys.app.tui.screens.dialogs.agent_load import AgentLoadDialog
+from chrys.app.tui.screens.main import view_adapter
 from chrys.app.tui.widgets.btw import (
     BtwAnswer,
     BtwFollowUpInput,
@@ -64,9 +66,10 @@ from tests.support.waiting import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from textual.app import App
     from textual.await_complete import AwaitComplete
 
     from chrys.service.profiles.models.schema import ModelProfile
@@ -284,6 +287,20 @@ async def test_asking_a_side_question_hands_the_keyboard_to_the_card(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The card opens on its own composer; closing it returns the keyboard to the main bar."""
+    focus_restores: list[Callable[[None], None]] = []
+    push_screen = view_adapter._push_screen_untyped
+
+    def hold_load_result(app: App[object], screen: object, callback: object | None = None) -> object:
+        if isinstance(screen, AgentLoadDialog):
+            assert callable(callback)
+
+            def on_dismiss(_result: None) -> None:
+                focus_restores.append(callback)
+
+            return push_screen(app, screen, on_dismiss)
+        return push_screen(app, screen, callback)
+
+    monkeypatch.setattr(view_adapter, "_push_screen_untyped", hold_load_result)
     side = SideAnswer()
     side.release.set()
     monkeypatch.setattr(side_questions, "answer_side_question", side)
@@ -299,6 +316,16 @@ async def test_asking_a_side_question_hands_the_keyboard_to_the_card(
             description="the card takes the keyboard when it opens",
         )
         assert not session.chat.has_focus
+
+        # The startup dialog can dismiss before its focus callback runs.
+        await wait_for(lambda: bool(focus_restores), pilot=session.pilot, description="load focus callback captured")
+        focus_restores.pop()(None)
+        await wait_for(
+            lambda: screen_is_settled(session.app, session.main),
+            pilot=session.pilot,
+            description="load focus restoration settles",
+        )
+        assert session.app.focused is composer
 
         await click_when_settled(session.pilot, "#btw-close")
         await wait_for(lambda: session.chat.has_focus, pilot=session.pilot, description="the main input returns")
@@ -1355,7 +1382,8 @@ async def test_rollback_only_cancels_side_question_on_success(
         else:
             if rollback == "failure":
                 monkeypatch.setattr(platform_files, "replace_with_retry", fail_primary)
-            await session.bus.publish(ev.UserRollback(target_turn=1, revert_changes=False))
+            command = ev.UserRollback(target_turn=1, revert_changes=False)
+            await session.bus.publish(command)
         if rollback == "failure":
             assert session.engine._permits.session_generation == generation
         else:
@@ -1367,7 +1395,8 @@ async def test_rollback_only_cancels_side_question_on_success(
             assert panel.gc_freeze_block_reason() is None
         else:
             if rollback == "failure":
-                assert any(error.code == "rollback_swap_failed" for error in session.seen.of(ev.Error))
+                assert command.result is not None and command.result.error.code == "rollback_swap_failed"
+                assert not session.seen.of(ev.Error)
             assert not task.done()
             assert panel.running and panel.request_id == request_id
             side.release.set()
