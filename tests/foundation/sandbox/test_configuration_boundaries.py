@@ -137,3 +137,74 @@ run(scenario)
     assert result["following"].startswith("Error: sandbox:")
     assert result["all_requests"] == result["requests"]
     assert result["may_ask_after"] is False
+
+
+@needs_kernel
+@pytest.mark.parametrize("lifetime", ["session", "workdir"])
+def test_whole_private_root_never_poison_commands(sandbox: Sandbox, lifetime: str) -> None:
+    result = sandbox.run(
+        f"LIFETIME = {lifetime!r}\n"
+        r"""
+root = '/Volumes' if sys.platform == 'darwin' else '/mnt'
+scope = policy.Scope(key='private-root', roots=(WS,), workdir_root=WS)
+def command():
+    with client.scoped(scope):
+        return subprocess.run(['sh', '-c', 'printf alive'], capture_output=True, text=True, check=True).stdout
+check('before', command)
+check('grant', lambda: RT.grant(scope, LIFETIME, root).path)
+check('stored', lambda: [g.path for g in RT.grants.entries(scope.key)])
+check('after', command)
+# Previously persisted invalid grants must be ignored when constructing access.
+legacy = RT.grants.add(scope.key, LIFETIME, root, WS, 'user', 'read')
+check('legacy_after', command)
+check('legacy_covered', lambda: RT.access_set(scope).covers(root))
+check('revoke', lambda: RT.revoke(legacy.id).id == legacy.id)
+check('recovered', command)
+check('valid_grant', lambda: RT.grant(scope, LIFETIME, OTHER).path)
+with client.scoped(scope):
+    check('granted_read', lambda: cat(os.path.join(OTHER, 'f.txt')))
+"""
+    )
+    assert result["grant"]["ok"] is False, result
+    assert result["stored"]["value"] == [], result
+    assert result["legacy_covered"]["value"] is False, result
+    assert result["revoke"]["value"] is True, result
+    assert all(result[key].get("value") == "alive" for key in ("before", "after", "legacy_after", "recovered")), result
+    assert result["granted_read"]["value"] == "OTHER", result
+
+
+@needs_kernel
+def test_file_immediately_below_private_root_keeps_call_only_read(sandbox: Sandbox) -> None:
+    home = sandbox.root / "home"
+    home.mkdir()
+    (home / "one.txt").write_text("ONE")
+    result = sandbox.run(
+        TOOLS
+        + r"""
+async def scenario():
+    mw = middleware()
+    original = _respond
+    offers = []
+    async def respond(event):
+        offers.append(event.reuse_offer)
+        await original(event)
+    await BUS.unsubscribe(ApprovalRequest, _respond)
+    await BUS.subscribe(ApprovalRequest, respond)
+    ANSWER.update(approved=True, remember='')
+    try:
+        value = await call(mw, 'read_file', path=os.path.join(os.path.expanduser('~'), 'one.txt'))
+        results['file'] = {'ok': True, 'value': value}
+        results['only_call'] = {'ok': True, 'value': len(offers) == 1 and offers[0] is None}
+        results['remaining'] = {'ok': True, 'value': [g.path for g in RT.grants.entries('s')]}
+        results['command'] = {'ok': True, 'value': subprocess.run(
+            ['sh', '-c', 'printf alive'], capture_output=True, text=True, check=True).stdout}
+    finally:
+        await BUS.unsubscribe(ApprovalRequest, respond)
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert "ONE" in result["file"]["value"], result
+    assert result["only_call"]["value"] is True, result
+    assert result["remaining"]["value"] == [], result
+    assert result["command"]["value"] == "alive", result

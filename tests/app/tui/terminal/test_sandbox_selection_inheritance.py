@@ -29,18 +29,22 @@ print(json.dumps({"rest": rest, "backend": selection.backend, "enabled": selecti
 """
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_new_window_preserves_environment_selected_jiuwenbox(
-    enabled: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    enabled: bool, legacy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
     config = home / ("chrys" if sys.platform == "win32" else ".chrys")
     config.mkdir(parents=True)
-    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: process\nsandbox.enabled: true\n")
+    plant_owner_only_bytes(
+        config / "settings.yaml",
+        b"sandbox.files.enabled: true\n" if legacy else b"sandbox.backend: process\nsandbox.enabled: true\n",
+    )
     _, parent = guard.decide(
         ["run", "hello"],
         config,
-        env={"CHRYS_SANDBOX_BACKEND": "jiuwenbox", "CHRYS_SANDBOX_ENABLED": str(enabled)},
+        env={"CHRYS_SANDBOX_BACKEND": "jiuwenbox", "CHRYS_SANDBOX_ENABLED": str(enabled), "CHRYS_FILE_SANDBOX": "0"},
     )
     assert (parent.backend, parent.selected_enabled, parent.enabled) == ("jiuwenbox", enabled, False)
     monkeypatch.setattr(guard, "_launch_decision", parent)

@@ -57,6 +57,8 @@ class Decision:
     selected_enabled: bool = False
     """Common selection; ``enabled`` above refers only to the process guard."""
     source: str = "default"  # default | settings | workdir | env | cli
+    file_flag: bool | None = None
+    """Explicit legacy CLI switch, retained for the settings loader's CLI layer."""
     on_unavailable: str = "refuse"  # refuse | warn
     workdir_off_ignored: bool = False
     """The working directory's settings asked to turn it off, which they cannot."""
@@ -480,6 +482,7 @@ def decide(
             f"invalid {ENV_ON_UNAVAILABLE}; expected refuse or warn; keeping lower-priority policy"
         )
     rest, flag, policy = parse_flags(argv)
+    decision.file_flag = flag
     if policy is not None:
         decision.on_unavailable = policy
     if flag is not None:
@@ -623,6 +626,11 @@ def note_confined() -> None:
 def confined() -> bool:
     """Whether this process runs under a guard: its own, or one it was started inside."""
     return _process_confined or _current.active or os.environ.get(ENV_INHERITED) == "1"
+
+
+def startup_file_flag() -> bool | None:
+    """The immutable CLI file switch; absent for a launch without that option."""
+    return _launch_decision.file_flag if _launch_decision is not None else None
 
 
 def runtime_selection(configured: SandboxSelection) -> SandboxSelection:

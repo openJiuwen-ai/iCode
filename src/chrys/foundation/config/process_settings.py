@@ -256,10 +256,23 @@ def route_restart_settings(
     # deferred backend switch must also hold its enable bit, or it could
     # accidentally enable the old backend. jiuwenbox-only changes still reload.
     from chrys.foundation import guard
+    from chrys.foundation.sandbox.selection import SandboxBackend, select_backend
 
-    running_selection = guard.runtime_selection(in_force.settings.sandbox_selection())
+    # Routing needs the installed backend even while a reloadable enable value
+    # is rejected. Execution still consults the rejection on Settings; ignoring
+    # it here lets a later valid reload recover instead of holding it forever.
+    running_selection = guard.runtime_selection(
+        select_backend(
+            backend=in_force.settings.sandbox_backend,
+            enabled=in_force.settings.sandbox_enabled,
+            files_enabled=in_force.settings.sandbox_files_enabled,
+        )
+    )
     candidate_selection = candidate.settings.sandbox_selection()
-    hold_sandbox_enable = (
+    rejected_live_enable = (
+        running_selection.backend == SandboxBackend.JIUWENBOX and "sandbox.enabled" in candidate.sealed_keys
+    )
+    hold_sandbox_enable = not rejected_live_enable and (
         running_selection.backend == "process"
         or bool(candidate_selection.problem)
         or candidate_selection.backend != running_selection.backend

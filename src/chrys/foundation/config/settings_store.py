@@ -658,6 +658,28 @@ def load_settings(
             provenance[entry.key] = origin
             break
 
+    if real_process and "sandbox_files_enabled" not in pins:
+        from chrys.foundation import guard
+
+        flag = guard.startup_file_flag()
+        if flag is not None:
+            values["sandbox_files_enabled"] = flag
+            provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+
+    # With an explicit process backend, the legacy startup switch controls
+    # that backend's common enable bit too (the same precedence as decide()).
+    # Rejection seals remain intact: an invalid common selector is never healed
+    # by a legacy override.
+    file_origin = provenance.get("sandbox.files.enabled")
+    if (
+        values.get("sandbox_backend") == "process"
+        and file_origin is not None
+        and file_origin.layer in {Source.CLI, Source.ENV}
+        and "sandbox_enabled" not in pins
+    ):
+        values["sandbox_enabled"] = values["sandbox_files_enabled"]
+        provenance["sandbox.enabled"] = file_origin
+
     # The frontend's retry policy is a property of how Chrys was launched, not
     # a configured value, so it never appears in any file and is never saved.
     values[_FRONTEND_DEFAULT_FIELD] = eval_context.frontend_default_max_transient_retries

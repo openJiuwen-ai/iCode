@@ -337,11 +337,13 @@ class Runtime:
         accepted, refused = [], []
         for root in roots:
             resolved = confine.real(root)
-            if not policy.is_private(resolved):
-                continue  # readable directly
-            if policy.is_home(resolved) or policy.is_protected(resolved, self.settings.floor_extra):
+            if policy.contains_private_root(resolved, self.private_roots) or policy.is_protected(
+                resolved, self.settings.floor_extra
+            ):
                 refused.append(resolved)
                 continue
+            if not policy.is_private(resolved):
+                continue  # readable directly
             accepted.append(resolved)
         with self._state_lock:
             if self._service_roots.get(owner) == tuple(sorted(accepted)):
@@ -431,12 +433,13 @@ class Runtime:
         self._refresh_scope(scope.key)
 
     def access_set(self, scope: policy.Scope) -> policy.AccessSet:
-        roots = [
-            confine.real(r) for r in scope.roots if not policy.is_protected(confine.real(r), self.settings.floor_extra)
-        ]
-        allowed = lambda g: not policy.is_protected(g, self.settings.floor_extra)  # noqa: E731
+        def allowed(path: str) -> bool:
+            return not policy.is_protected(path, self.settings.floor_extra) and not policy.contains_private_root(
+                path, self.private_roots
+            )
+
         return policy.AccessSet(
-            roots=[r for r in roots if not policy.is_home(r)],
+            roots=[confine.real(r) for r in scope.roots if allowed(confine.real(r))],
             grants=[g for g in self.grants.paths(scope.key, scope.workdir_root, "read") if allowed(g)],
             write_grants=[g for g in self.grants.paths(scope.key, scope.workdir_root, "write") if allowed(g)],
         )
@@ -555,15 +558,12 @@ class Runtime:
         self, scope: policy.Scope, kind: GrantKind, path: str, *, source: str = "user", access: GrantAccess = "read"
     ) -> Grant:
         resolved = confine.real(path)
-        refused = policy.is_protected(resolved, self.settings.floor_extra) or policy.is_home(resolved)
+        refused = policy.is_protected(resolved, self.settings.floor_extra) or policy.contains_private_root(
+            resolved, self.private_roots
+        )
         if access == "write":
             # Across sessions a write grant would outlive what it was given for.
-            refused = (
-                refused
-                or kind == "workdir"
-                or resolved in self.private_roots
-                or self.is_write_protected(resolved, holding_install=True)
-            )
+            refused = refused or kind == "workdir" or self.is_write_protected(resolved, holding_install=True)
         if refused:
             self.audit("grant_refused", scope=scope.key, path=resolved, kind=kind, access=access)
             raise SandboxDenied(resolved, protected=True)
@@ -681,7 +681,11 @@ class Runtime:
         writable_extra = [*self.settings.shell_write, *launch_writes.get()]
         access = self._served_access(cwd) if scope is None else self.access_set(scope)
         git_dirs = self._git_dirs(access.roots)
-        roots = [*roots, *git_dirs, *(p for p in [*extra, *writable_extra] if not policy.is_home(p))]
+        roots = [
+            *roots,
+            *git_dirs,
+            *(p for p in [*extra, *writable_extra] if not policy.contains_private_root(p, self.private_roots)),
+        ]
         writes = self._child_writes(access)
         key = (*roots, "\0", *writes)
         cached = self._child_profiles.get(key)

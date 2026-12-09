@@ -448,3 +448,63 @@ def test_toolchain_folders_of_the_account_home_count_when_home_points_elsewhere(
     allowed = policy.child_allow(tmp_path / "config", [str(tmp_path / "ws")])
     assert confine.real(str(account / ".local" / "bin")) in allowed
     assert confine.real(str(moved / ".local" / "bin")) in allowed
+
+
+@pytest.mark.parametrize("ancestor", [False, True])
+def test_private_root_boundaries_match_grants_roots_profiles_and_read_offers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ancestor: bool
+) -> None:
+    from icode_sandbox import client
+
+    private = tmp_path / "private"
+    child = private / "child"
+    child.mkdir(parents=True)
+    leaf = private / "one.txt"
+    leaf.write_text("single file")
+    valid = confine.real(str(child))
+    root = confine.real(str(private))
+    broad = confine.real(str(tmp_path if ancestor else private))
+    roots = [*policy.private_roots(), root]
+    monkeypatch.setattr(policy, "private_roots", lambda: roots)
+    rt = client.Runtime(config_dir=tmp_path / "config", settings=client.SandboxSettings())
+    monkeypatch.setattr(client, "runtime", lambda: rt)
+    scope = policy.Scope(key="bounds", roots=(broad, valid), workdir_root=valid)
+    assert rt.register_roots("bounds", scope.roots) == [broad]
+    assert rt.access_set(scope).roots == [valid]
+    for access in ("read", "write"):
+        with pytest.raises(client.SandboxDenied):
+            rt.grant(scope, "session", broad, access=access)
+    assert rt.grants.entries(scope.key) == []
+    assert sandbox_reads.blocked_paths(scope, [broad]) == [sandbox_reads.Blocked(broad, protected=True)]
+    assert sandbox_reads.blocked_paths(scope, [str(leaf)]) == [sandbox_reads.Blocked(str(leaf), protected=False)]
+    assert sandbox_reads.offer_for(str(leaf)) is None
+    assert sandbox_reads.offer_for(str(child)).targets == (valid,)
+    for allowed in (
+        policy.main_allow(tmp_path / "config", [broad, valid]),
+        policy.child_allow(tmp_path / "config", [broad, valid]),
+        policy.child_write(tmp_path / "config", [broad, valid]),
+    ):
+        assert broad not in allowed and valid in allowed
+    # Settings command allow lists and inherited launch grants use the same boundary.
+    rt.settings.shell_allow = [broad, valid]
+    rt.settings.shell_write = [broad, valid]
+    profile = rt.child_profile(scope)
+    assert broad not in profile.allow and broad not in profile.write_allow
+    assert valid in profile.allow and valid in profile.write_allow
+
+
+def test_private_root_alias_cannot_bypass_grant_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from icode_sandbox import client
+    from tests.support.symlinks import symlink_or_skip
+
+    root = tmp_path / "private"
+    root.mkdir()
+    alias = tmp_path / "alias"
+    symlink_or_skip(alias, root)
+    roots = [*policy.private_roots(), confine.real(str(root))]
+    monkeypatch.setattr(policy, "private_roots", lambda: roots)
+    rt = client.Runtime(config_dir=tmp_path / "config", settings=client.SandboxSettings())
+    scope = policy.Scope(key="alias", roots=())
+    with pytest.raises(client.SandboxDenied):
+        rt.grant(scope, "session", str(alias))
+    assert rt.grants.entries(scope.key) == []

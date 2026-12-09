@@ -68,3 +68,98 @@ def test_reload_compares_actual_cli_or_environment_backend(
         assert "sandbox.enabled" in deferred
     finally:
         reset_process_settings()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_invalid_enable_reload_refuses_shell_and_corrected_reload_recovers(
+    enabled: bool, explicit: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.foundation.config.settings_store import load_settings
+
+    monkeypatch.setattr(guard, "_launch_decision", None)
+    env = {"CHRYS_SANDBOX_BACKEND": "jiuwenbox"} if explicit else {}
+    old = load_settings(env={**env, "CHRYS_SANDBOX_ENABLED": str(enabled)})
+    invalid = load_settings(env={**env, "CHRYS_SANDBOX_ENABLED": "yess"})
+    run_backend = create_autospec(backend.run_shell, side_effect=backend.SandboxError("test backend unavailable"))
+    monkeypatch.setattr(backend, "run_shell", run_backend)
+    try:
+        install_process_settings(old)
+        rejected, _ = route_restart_settings(invalid, old)
+        shell = ShellTools(SessionEnvironment.capture(), settings=rejected.settings)
+        await shell.execute("echo UNPROTECTED > invalid-reload-marker", reason="Check invalid reload")
+        assert not (Path.cwd() / "invalid-reload-marker").exists()
+        assert "sandbox.enabled" in rejected.sealed_keys
+        assert rejected.settings.sandbox_selection().problem
+        run_backend.assert_not_called()
+        for corrected in (False, True):
+            valid = load_settings(env={**env, "CHRYS_SANDBOX_ENABLED": str(corrected)})
+            recovered, deferred = route_restart_settings(valid, rejected)
+            assert recovered.settings.sandbox_selection() == valid.settings.sandbox_selection()
+            assert "sandbox.enabled" not in recovered.sealed_keys
+            assert not deferred
+    finally:
+        reset_process_settings()
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_explicit_legacy_disable_stays_effective_after_settings_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool
+) -> None:
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.config.spec import Source
+    from chrys.foundation.platform import get_platform
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    config = get_platform().config_dir
+    config.mkdir(parents=True, exist_ok=True)
+    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.files.enabled: true\n")
+    env = {"CHRYS_SANDBOX_BACKEND": "jiuwenbox", "CHRYS_SANDBOX_ENABLED": "1"}
+    # CLI must outrank an opposing environment value as well as the file.
+    env["CHRYS_FILE_SANDBOX"] = "1" if flag else "0"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    _, decision = guard.decide(["--no-sandbox", "run"] if flag else ["run"], config, env=env)
+    monkeypatch.setattr(guard, "_launch_decision", decision)
+    freeze_process_env()
+    loaded = load_settings(manual_reload=True)
+    selection = guard.runtime_selection(loaded.settings.sandbox_selection())
+    assert (selection.backend, selection.enabled, selection.problem) == ("jiuwenbox", True, "")
+    assert loaded.settings.sandbox_files_enabled is False
+    assert loaded.provenance["sandbox.files.enabled"].layer is (Source.CLI if flag else Source.ENV)
+    assert loaded.file_values["sandbox_files_enabled"] is True
+    # An injected environment stays hermetic, even with a real CLI decision installed.
+    assert load_settings(env={"CHRYS_FILE_SANDBOX": "1"}).settings.sandbox_files_enabled is True
+    for key in ("CHRYS_SANDBOX_ENABLED", "CHRYS_SANDBOX_BACKEND"):
+        invalid = load_settings(env={**env, key: "invalid"})
+        assert guard.runtime_selection(invalid.settings.sandbox_selection()).problem
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("flag", [False, True])
+def test_explicit_process_switch_matches_loaded_selection(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, flag: bool
+) -> None:
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.platform import get_platform
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    config = get_platform().config_dir
+    config.mkdir(parents=True, exist_ok=True)
+    plant_owner_only_bytes(
+        config / "settings.yaml",
+        f"sandbox.backend: process\nsandbox.enabled: {str(not enabled).lower()}\n".encode(),
+    )
+    env = {"CHRYS_FILE_SANDBOX": str(not enabled if flag else enabled)}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    _, decision = guard.decide(
+        ["--sandbox" if enabled else "--no-sandbox", "run"] if flag else ["run"], config, env=env
+    )
+    monkeypatch.setattr(guard, "_launch_decision", decision)
+    freeze_process_env()
+    loaded = load_settings()
+    selection = guard.runtime_selection(loaded.settings.sandbox_selection())
+    assert (selection.backend, selection.enabled, selection.problem) == ("process", enabled, "")

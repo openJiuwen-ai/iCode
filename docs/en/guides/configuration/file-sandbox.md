@@ -20,6 +20,8 @@ The process backend ships in the main iCode installation and loads only when req
 
 A user-owned `settings.yaml` symlink is supported, including its path allowances, extra protected paths and audit redaction settings. This does not make working-directory settings symlinks trusted.
 
+Whole private roots (such as the home folder, `/Volumes` or `/mnt`) and their ancestors cannot be granted or used as workspace/command allowances. Old grants covering these roots are ignored. A specific file directly below such a root can still be approved for one call, but its entire parent folder cannot be remembered; ordinary subdirectory grants are unchanged.
+
 ## What can be read
 
 | Location | iCode's tools and commands |

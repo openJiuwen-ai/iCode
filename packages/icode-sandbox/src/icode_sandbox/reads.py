@@ -141,8 +141,7 @@ def blocked_writes(scope: policy.Scope, paths: list[str]) -> list[Blocked]:
         protected = (
             rt.is_write_protected(path)
             or rt.is_write_protected(target)
-            or policy.is_home(target)
-            or target in rt.private_roots
+            or policy.contains_private_root(target, rt.private_roots)
         )
         blocked.append(Blocked(path, protected))
     return blocked
@@ -155,11 +154,14 @@ def blocked_paths(scope: policy.Scope, paths: list[str]) -> list[Blocked]:
     blocked = []
     access = rt.access_set(scope)
     for path in paths:
+        if policy.contains_private_root(path, rt.private_roots):
+            blocked.append(Blocked(path, protected=True))
+            continue
         if not policy.is_private(path) or access.covers(path):
             continue
         if any(confine.is_within(path, p) for p in _session_internal(rt)):
             continue
-        blocked.append(Blocked(path, policy.is_protected(path, rt.settings.floor_extra) or policy.is_home(path)))
+        blocked.append(Blocked(path, policy.is_protected(path, rt.settings.floor_extra)))
     return blocked
 
 
@@ -180,7 +182,7 @@ def mentioned_paths(user_messages: list[str], cwd: str | None) -> list[str]:
             except OSError, ValueError, RuntimeError:
                 continue
             # Naming a whole private root (``@~``) doesn't open everything under it.
-            if resolved != "/" and not policy.is_home(resolved) and resolved not in policy.private_roots():
+            if not policy.contains_private_root(resolved):
                 found.append(resolved)
     return found
 
@@ -200,10 +202,13 @@ def grant_target(path: str) -> str:
     return parent
 
 
-def offer_for(path: str, access: GrantAccess = "read") -> ApprovalReuseOffer:
-    return ApprovalReuseOffer(
-        kind="write_folder" if access == "write" else "read_folder", targets=(grant_target(path),)
-    )
+def offer_for(path: str, access: GrantAccess = "read") -> ApprovalReuseOffer | None:
+    target = grant_target(path)
+    # A single file immediately below a private root can be read for this
+    # call, but remembering its parent would grant the whole root.
+    if policy.contains_private_root(target):
+        return None
+    return ApprovalReuseOffer(kind="write_folder" if access == "write" else "read_folder", targets=(target,))
 
 
 def apply_answer(scope: policy.Scope, path: str, remember_choice: str, access: GrantAccess = "read") -> str | None:

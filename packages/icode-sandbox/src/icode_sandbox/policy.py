@@ -310,6 +310,12 @@ def is_home(path: str) -> bool:
     return path in {home(), account_home()}
 
 
+def contains_private_root(path: str, roots: list[str] | tuple[str, ...] | None = None) -> bool:
+    """A grant must never expose an entire private root, including through an alias."""
+    resolved = confine.real(path)
+    return any(confine.is_within(root, resolved) for root in (private_roots() if roots is None else roots))
+
+
 def is_private(path: str) -> bool:
     return any(confine.is_within(path, root) for root in private_roots())
 
@@ -376,7 +382,7 @@ def main_allow(config_dir: Path, extra: list[str] | tuple[str, ...] = ()) -> lis
         if entry and os.path.isabs(entry):
             candidates.add(confine.real(entry))
     # Only what lies inside a private root needs listing; the rest is readable anyway.
-    return sorted(p for p in candidates if is_private(p) and not is_protected(p) and p not in {base, account_home()})
+    return sorted(p for p in candidates if is_private(p) and not is_protected(p) and not contains_private_root(p))
 
 
 def ensure_user_cache_dirs() -> None:
@@ -543,7 +549,6 @@ def child_write(
     # A workflow worker's bytecode cache, asked for only when starting that worker.
     worker_cache = confine.real(os.path.join(config, "workflows", ".pycache"))
     # ``TMPDIR`` may name anything; a home or a whole private root is never scratch space.
-    broad = {*private_roots(), "/"}
     fixed = {*temp_write_paths(), *(confine.real(os.path.join(base, p)) for p in WRITABLE_CACHES)}
     # Scratch and caches are automatic grants, not an explicit request to edit
     # an iCode checkout. Never let one expose an installation nested below it.
@@ -555,7 +560,7 @@ def child_write(
     }
     if "/dev" in fixed:
         kept.add("/dev")
-    return sorted(kept - broad)
+    return sorted(p for p in kept if not contains_private_root(p))
 
 
 def child_allow(
@@ -588,9 +593,8 @@ def child_allow(
         # A cache a command may change, it may also read.
         *(confine.real(os.path.join(base, p)) for p in WRITABLE_CACHES),
     }
-    homes = {base, account_home()}
     kept = [*_existing(list(candidates)), *toolchain]
-    return sorted({p for p in kept if is_private(p) and not is_protected(p) and p not in homes})
+    return sorted({p for p in kept if is_private(p) and not is_protected(p) and not contains_private_root(p)})
 
 
 @dataclass(frozen=True)

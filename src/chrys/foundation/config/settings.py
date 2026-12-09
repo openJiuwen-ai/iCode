@@ -1713,6 +1713,7 @@ class Settings:
         default=False,
         metadata=spec(
             key="sandbox.files.enabled",
+            env="CHRYS_FILE_SANDBOX",
             label=_LABEL_FILE_SANDBOX_ENABLED,
             coerce=bool_coercer(),
             apply=Apply.RESTART,

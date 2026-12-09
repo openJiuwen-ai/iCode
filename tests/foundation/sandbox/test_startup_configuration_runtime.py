@@ -122,3 +122,46 @@ finally:
     assert result["active"] is True
     assert "sandbox.enabled" in result["deferred"]
     assert "reload-ok" in result["shell"] and "[exit_code: 0]" in result["shell"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("environment", [False, True])
+def test_real_startup_switch_overrides_opposite_common_process_value(
+    tmp_path: Path, enabled: bool, environment: bool
+) -> None:
+    home = tmp_path / "home"
+    (home / ".chrys").mkdir(parents=True)
+    (home / "workspace").mkdir()
+    (home / "other").mkdir()
+    (home / "other/secret").write_text("PRIVATE-CONTROL")
+    plant_owner_only_bytes(
+        home / ".chrys/settings.yaml",
+        f"sandbox.backend: process\nsandbox.enabled: {str(not enabled).lower()}\n".encode(),
+    )
+    flags = [] if environment else ["--sandbox" if enabled else "--no-sandbox"]
+    result = _child(
+        home,
+        f"FLAGS = {flags!r}\n"
+        r"""
+import asyncio, json, shlex
+from pathlib import Path
+from chrys.foundation import guard
+guard.install_at_startup([*FLAGS, 'run', 'test'])
+from chrys.foundation.config.process_env import freeze_process_env
+from chrys.foundation.config.settings_store import load_settings
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.service.tools.builtins.shell import ShellTools
+freeze_process_env()
+settings = load_settings().settings
+shell = ShellTools(SessionEnvironment.capture(), settings=settings)
+async def main():
+    good = await shell.execute('printf command-ok | cat', reason='startup control')
+    private = await shell.execute('cat ' + shlex.quote(str(Path.home()/'other/secret')), reason='privacy control')
+    return {'active': guard.current().active, 'good': good, 'private': private}
+print(json.dumps(asyncio.run(main())))
+""",
+        {"CHRYS_FILE_SANDBOX": str(enabled if environment else not enabled)},
+    )
+    assert result["active"] is enabled, result
+    assert "command-ok" in result["good"] and "[exit_code: 0]" in result["good"], result
+    assert ("PRIVATE-CONTROL" in result["private"]) is (not enabled), result
