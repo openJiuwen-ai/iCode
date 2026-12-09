@@ -394,9 +394,9 @@ def fork_flags() -> list[str]:
     decision = _launch_decision
     if decision is None:
         return startup_flags(True) if status().requested else []
-    if decision.backend == "jiuwenbox" and decision.source in {"env", "cli"}:
+    if decision.backend == SandboxBackend.JIUWENBOX and decision.source in {"env", "cli"}:
         state = "on" if decision.selected_enabled else "off"
-        return [f"{FORK_SELECTION_OPTION}jiuwenbox:{state}", *startup_flags(False)]
+        return [f"{FORK_SELECTION_OPTION}{SandboxBackend.JIUWENBOX}:{state}", *startup_flags(False)]
     if not decision.enabled:
         return startup_flags(False) if decision.source != "default" else []
     policy = "warn" if decision.source == "workdir" else decision.on_unavailable
@@ -420,7 +420,7 @@ def restore_fork_selection(argv: list[str]) -> list[str]:
             rest.append(arg)
             continue
         backend, _, state = arg.removeprefix(FORK_SELECTION_OPTION).partition(":")
-        if backend != "jiuwenbox" or state not in {"on", "off"}:
+        if backend != SandboxBackend.JIUWENBOX or state not in {"on", "off"}:
             sys.stderr.write(f"{APP_DISPLAY_NAME}: invalid sandbox selection for the new window.\n")
             raise SystemExit(2)
         os.environ["CHRYS_SANDBOX_BACKEND"] = backend
