@@ -978,3 +978,45 @@ async def test_permission_and_tool_updates_share_call_id_without_reusing_approva
     assert len(responses) == 1
     assert responses[0].request_id == "approval-456"
     assert responses[0].approved is (option_id == "allow")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["sandbox.read", "sandbox.write", "shell"])
+@pytest.mark.parametrize("has_offer", [True, False])
+@pytest.mark.parametrize("answer", ["allow", "allow_session", "reject"])
+async def test_folder_permission_requires_a_reuse_offer(kind: str, has_offer: bool, answer: str) -> None:
+    from chrys.foundation.models.approval_reuse import ApprovalReuseOffer
+
+    async def respond(_session_id: str, _tool_call: Any) -> acp_schema.RequestPermissionResponse:
+        return acp_schema.RequestPermissionResponse(
+            outcome=acp_schema.AllowedOutcome(outcome="selected", optionId=answer)
+        )
+
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient(permission_responder=respond)
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    responses: list[ApprovalResponse] = []
+
+    async def collect(event: ApprovalResponse) -> None:
+        responses.append(event)
+
+    await host.event_bus.subscribe(ApprovalResponse, collect)
+    offer = ApprovalReuseOffer(kind="read_folder", targets=("/folder",)) if has_offer else None
+    await server._request_permission(
+        "s1",
+        ApprovalRequest(
+            request_id="folder",
+            tool_name="read_file",
+            presentation_kind=kind,
+            args={},
+            session_id="s1",
+            reuse_offer=offer,
+        ),
+    )
+    can_remember = has_offer and kind in {"sandbox.read", "sandbox.write"}
+    options = [option.option_id for option in client.permission_requests[0].options]
+    assert options == (["allow", "allow_session", "reject"] if can_remember else ["allow", "reject"])
+    assert len(responses) == 1
+    assert responses[0].approved is (answer == "allow" or (answer == "allow_session" and can_remember))
+    assert responses[0].remember_choice == ("EXACT_SESSION" if answer == "allow_session" and can_remember else "")

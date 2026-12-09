@@ -130,3 +130,7 @@ When opening a named workspace with `--workspace`, the sandbox uses its primary 
 Temporary access follows the logical operation: a chat answer releases its turn grants when it completes or stops; steering and a resumed attempt within the same workflow invocation retain them until that operation ends. Closing one shared adapter does not revoke a live sibling’s grants. Releasing the final owner discards temporary call/turn grants, while session and workdir grants keep their existing lifetime.
 
 Commands retain their pipe semantics under the sandbox: closing stdout, stderr or an explicitly passed descriptor delivers EOF even while the command remains running. The sandbox wait process does not keep those descriptors open.
+
+A nested iCode process inherits the kernel restriction and can run Shell tools within that restriction; it cannot obtain a broader sandbox or read the parent’s settings. Relative program names (including relative or empty PATH entries) are resolved from the command’s requested working directory. Explicitly passed file descriptors retain their numbers, including numbers above 100.
+
+A read-only one-call grant is not consumed by a denied write. ACP offers folder reuse only when the approval request supplies a folder reuse choice. With audit path redaction enabled, concurrent instances share one complete, atomically published key; an existing key with an invalid length is rejected instead of being used for path digests.

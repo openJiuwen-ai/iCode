@@ -30,6 +30,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -38,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from chrys.foundation.platform.files import publish_file_no_replace
 from chrys.foundation.util.session_ids import session_short_id
 from icode_sandbox import policy
 from icode_sandbox.grants import Grant, GrantAccess, GrantKind, GrantStore
@@ -616,7 +618,7 @@ class Runtime:
         if policy.is_protected(resolved, self.settings.floor_extra):
             self.record_denial(resolved, scope.key, tool, "protected")
             raise SandboxDenied(resolved, protected=True)
-        once = self.grants.take_once(scope.key, resolved)
+        once = None if flags & _WRITE_FLAGS else self.grants.take_once(scope.key, resolved)
         if once is not None:
             fd = self._open_once(resolved, flags)
             self.audit("once_used", scope=scope.key, path=resolved)
@@ -758,25 +760,39 @@ class Runtime:
         return f"hmac:{digest[:16]}"
 
     def _audit_key(self) -> bytes:
-        if self._redact_key is None:
-            target = self.audit_path.with_name("audit.key")
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            try:
-                fd = _raw_os_open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                fd = _raw_os_open(target, os.O_RDONLY)
+        with self._state_lock:
+            if self._redact_key is None:
+                target = self.audit_path.with_name("audit.key")
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 try:
-                    self._redact_key = os.read(fd, 32)
-                finally:
-                    os.close(fd)
-            else:
-                key = secrets.token_bytes(32)
-                try:
-                    os.write(fd, key)
-                finally:
-                    os.close(fd)
+                    key = self._read_audit_key(target)
+                except FileNotFoundError:
+                    fd, name = tempfile.mkstemp(prefix=".audit-key-", dir=target.parent)
+                    temporary = Path(name)
+                    try:
+                        with os.fdopen(fd, "wb") as stream:
+                            stream.write(secrets.token_bytes(32))
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        # Complete before publication, and never replace another process's key.
+                        with contextlib.suppress(FileExistsError):
+                            publish_file_no_replace(temporary, target)
+                        key = self._read_audit_key(target)
+                    finally:
+                        temporary.unlink(missing_ok=True)
                 self._redact_key = key
-        return self._redact_key
+            return self._redact_key
+
+    @staticmethod
+    def _read_audit_key(target: Path) -> bytes:
+        fd = _raw_os_open(target, os.O_RDONLY)
+        try:
+            key = os.read(fd, 33)
+        finally:
+            os.close(fd)
+        if len(key) != 32:
+            raise OSError(errno_mod.EINVAL, "sandbox audit key must contain exactly 32 bytes", str(target))
+        return key
 
     def _logged_field(self, name: str, value: Any) -> Any:
         if name not in _AUDIT_PATH_FIELDS or not self.settings.audit_redact_paths:
@@ -940,7 +956,12 @@ def configured_program_paths(command: str, args: tuple[str, ...] | list[str] = (
     if cwd and os.path.isdir(cwd):
         # The person chose where it runs (an MCP server's or ACP agent's ``cwd``).
         found.append(confine.real(cwd))
-    resolved = command if os.sep in command else shutil.which(command)
+    base = cwd if cwd is not None else os.getcwd()
+    if os.sep in command:
+        resolved = command if os.path.isabs(command) else os.path.join(base, command)
+    else:
+        search = os.pathsep.join(p if os.path.isabs(p) else os.path.join(base, p) for p in os.get_exec_path())
+        resolved = shutil.which(command, path=search)
     if resolved:
         found.append(os.path.dirname(confine.real(resolved)))
     for arg in args:

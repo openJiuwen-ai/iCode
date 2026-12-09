@@ -20,14 +20,21 @@ _EXEC_FAILED = 127
 
 
 def _place_fds(fd_map: list[list[int]]) -> None:
+    if not fd_map:
+        return
+    # No temporary may overlap any destination, including a high pass_fds fd.
+    base = max(3, *(target + 1 for _, target in fd_map))
     staged = []
-    for source, target in fd_map:
-        posix_fcntl = cast(Any, fcntl)
-        staged.append((posix_fcntl.fcntl(source, posix_fcntl.F_DUPFD_CLOEXEC, 100), target))
-        os.close(source)
-    for temp, target in staged:
-        os.dup2(temp, target, inheritable=True)
-        os.close(temp)
+    posix_fcntl = cast(Any, fcntl)
+    try:
+        for source, target in fd_map:
+            staged.append((posix_fcntl.fcntl(source, posix_fcntl.F_DUPFD_CLOEXEC, base), target))
+            os.close(source)
+        for temp, target in staged:
+            os.dup2(temp, target, inheritable=True)
+    finally:
+        for temp, _ in staged:
+            os.close(temp)
 
 
 def main() -> int:

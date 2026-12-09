@@ -686,18 +686,16 @@ def _program_and_args(args: Any, executable: Any, shell: bool) -> tuple[str, lis
     return program, argv
 
 
-def _resolve_program(program: str, env: Any) -> str:
-    """Fail like ``Popen`` would when the program can't be found."""
+def _resolve_program(program: str, env: Any, cwd: str) -> str:
+    """Resolve after the requested chdir, as POSIX Popen/exec would."""
     if os.sep in program:
-        if not os.path.exists(program):
+        candidate = program if os.path.isabs(program) else os.path.join(cwd, program)
+        if not os.path.exists(candidate):
             raise FileNotFoundError(2, "No such file or directory", program)
-        return program
-    search = None
-    if env is not None:
-        search = (env.get("PATH") if isinstance(env, dict) else None) or (
-            os.fsdecode(env.get(b"PATH")) if isinstance(env, dict) and env.get(b"PATH") else None
-        )
-    found = shutil.which(program, path=search if search is not None else os.environ.get("PATH", os.defpath))
+        return candidate
+    # Relative and empty PATH entries are relative to the child's cwd too.
+    search = os.pathsep.join(p if os.path.isabs(p) else os.path.join(cwd, p) for p in os.get_exec_path(env))
+    found = shutil.which(program, path=search)
     if found is None:
         raise FileNotFoundError(2, "No such file or directory", program)
     return found
@@ -713,11 +711,15 @@ def _patched_execute_child(self, args, executable, preexec_fn, close_fds, pass_f
     program, argv = _program_and_args(args, executable, shell)
     if cwd is not None:
         cwd_text = os.fsdecode(cwd)
+        if not cwd_text:
+            raise FileNotFoundError(2, "No such file or directory", cwd_text)
+        if not os.path.isabs(cwd_text):
+            cwd_text = os.path.join(_patched_getcwd(), cwd_text)
         if not os.path.isdir(cwd_text):
             raise FileNotFoundError(2, "No such file or directory", cwd_text)
     else:
         cwd_text = _patched_getcwd()
-    resolved = _resolve_program(program, env)
+    resolved = _resolve_program(program, env, cwd_text)
     unconfined = os.path.realpath(resolved) in UNCONFINED_COMMANDS
     stub_sock, slot_id = rt.reserve_slot(sandbox_client.current_scope.get(), unconfined=unconfined, cwd=cwd_text)
     spec = {"argv": argv, "program": resolved if unconfined else program, "cwd": cwd_text, "pass_fds": list(pass_fds)}

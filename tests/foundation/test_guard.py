@@ -474,3 +474,21 @@ def test_invalid_environment_does_not_weaken_enabled_user_policy(monkeypatch, tm
     assert stopped.value.code == guard.EXIT_UNAVAILABLE
     assert guard.status().requested is True
     assert guard.ENV_ENABLED in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "inherited,state,requested,allowed",
+    [
+        (True, "active", True, True),
+        (True, "inactive", False, False),
+        (False, "active", True, False),
+        (False, "inactive", False, False),
+    ],
+)
+def test_process_selection_accepts_only_active_inherited_status(
+    monkeypatch: pytest.MonkeyPatch, inherited: bool, state: str, requested: bool, allowed: bool
+) -> None:
+    st = guard.GuardStatus(state=state, inherited=inherited, requested=requested)
+    monkeypatch.setattr(guard, "_current", guard._NoGuard(st))
+    monkeypatch.setattr(guard, "_launch_decision", guard.Decision(enabled=True, source="cli", on_unavailable="refuse"))
+    assert (guard.process_selection_problem() == "") is allowed

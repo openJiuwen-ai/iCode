@@ -10,7 +10,9 @@ this module, and it starts for every command iCode runs under the sandbox.
 # can read nothing outside its allow list once confined (Landlock), so it is
 # loaded here, before any process confines itself.
 import array  # noqa: F401
+import contextlib
 import json
+import os
 import socket
 import struct
 
@@ -31,20 +33,30 @@ def send(sock: socket.socket, message: dict, fds: list[int] | tuple[int, ...] = 
 def recv(sock: socket.socket) -> tuple[dict | None, list[int]]:
     """Receive one framed message; ``(None, [])`` on a clean EOF."""
     head, fds, _flags, _addr = getattr(socket, "recv_fds")(sock, HEADER.size, MAX_FDS)  # noqa: B009 — POSIX-only
-    if not head:
-        return None, []
-    while len(head) < HEADER.size:
-        more = sock.recv(HEADER.size - len(head))
-        if not more:
-            raise ConnectionError("truncated frame header")
-        head += more
-    (length,) = HEADER.unpack(head)
-    if length > MAX_MESSAGE:
-        raise ConnectionError("frame too large")
-    body = bytearray()
-    while len(body) < length:
-        chunk = sock.recv(min(65536, length - len(body)))
-        if not chunk:
-            raise ConnectionError("truncated frame body")
-        body += chunk
-    return json.loads(body), list(fds)
+    try:
+        if _flags & getattr(socket, "MSG_CTRUNC", 0):
+            raise ConnectionError("truncated frame descriptors")
+        if not head:
+            if fds:
+                raise ConnectionError("descriptors without a frame")
+            return None, []
+        while len(head) < HEADER.size:
+            more = sock.recv(HEADER.size - len(head))
+            if not more:
+                raise ConnectionError("truncated frame header")
+            head += more
+        (length,) = HEADER.unpack(head)
+        if length > MAX_MESSAGE:
+            raise ConnectionError("frame too large")
+        body = bytearray()
+        while len(body) < length:
+            chunk = sock.recv(min(65536, length - len(body)))
+            if not chunk:
+                raise ConnectionError("truncated frame body")
+            body += chunk
+        return json.loads(body), list(fds)
+    except BaseException:
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise

@@ -653,13 +653,14 @@ def process_selection_problem() -> str:
     An explicit legacy warn policy keeps its visibly degraded behavior; a
     missing startup call or a newly enabled setting is not that permission.
     """
-    if current().active:
+    st = status()
+    if current().active or (st.inherited and st.state == "active"):
         return ""
     decision = _launch_decision
     if (
         decision is not None
         and decision.enabled
-        and status().requested
+        and st.requested
         and (decision.on_unavailable == "warn" or decision.source == "workdir")
     ):
         return ""

@@ -2267,7 +2267,7 @@ class ChrysAcpServer:
                                 kind="allow_always",
                             )
                         ]
-                        if event.presentation_kind in _SANDBOX_GRANT_KINDS
+                        if event.presentation_kind in _SANDBOX_GRANT_KINDS and event.reuse_offer is not None
                         else []
                     ),
                     acp_schema.PermissionOption(
@@ -2301,6 +2301,7 @@ class ChrysAcpServer:
                     if (
                         allowed
                         and event.presentation_kind in _SANDBOX_GRANT_KINDS
+                        and event.reuse_offer is not None
                         and response.outcome.option_id == _ALLOW_SESSION_OPTION_ID
                     ):
                         approved, remember = True, "EXACT_SESSION"

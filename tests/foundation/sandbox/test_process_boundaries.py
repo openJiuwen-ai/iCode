@@ -1,0 +1,202 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Process inheritance, descriptor transport and cwd under the real kernel boundary."""
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from icode_sandbox import client
+from tests.support.secure_files import plant_owner_only_bytes
+
+from .conftest import Sandbox, needs_kernel
+
+
+@needs_kernel
+@pytest.mark.parametrize("depth", [1, 2])
+def test_inherited_process_shell_remains_usable_and_confined(sandbox: Sandbox, depth: int) -> None:
+    config = sandbox.ws / "nested-config"
+    config.mkdir()
+    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: process\nsandbox.enabled: true\n")
+    script = sandbox.ws / "nested.py"
+    script.write_text(
+        r"""
+import asyncio, json, os, subprocess, sys
+from pathlib import Path
+from chrys.foundation import guard
+from chrys.foundation.config.settings import Settings
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.models.workspace import Workspace
+from chrys.service.tools.builtins.shell import ShellTools
+from icode_sandbox import client
+from icode_sandbox.runtime import confine
+_, st = guard.install_at_startup(['--sandbox', '-C', os.getcwd()], config_dir=Path('nested-config'))
+assert st.inherited and st.state == 'active' and st.requested
+assert confine.looks_confined() and client.runtime() is None
+if int(sys.argv[1]) > 1:
+    child = subprocess.run([sys.executable, __file__, str(int(sys.argv[1])-1)], capture_output=True, text=True, timeout=15)
+    assert child.returncode == 0, child.stderr
+    print(child.stdout.strip())
+else:
+    env = SessionEnvironment.capture('nested', Workspace.from_cwd(os.getcwd()))
+    tool = ShellTools(env, settings=Settings(sandbox_backend='process', sandbox_enabled=True))
+    output = asyncio.run(tool.execute('printf NESTED_OK', 'regression', timeout=10))
+    private = subprocess.run(['cat', os.path.join(os.environ['AUDIT_OTHER'], 'f.txt')], capture_output=True, text=True)
+    print(json.dumps({'output': output, 'problem': guard.process_selection_problem(), 'private_exit': private.returncode}))
+""",
+        encoding="utf-8",
+    )
+    result = sandbox.run(
+        f"DEPTH={depth!r}\n"
+        r"""
+env = dict(os.environ, AUDIT_OTHER=OTHER)
+p = subprocess.run([sys.executable, os.path.join(WS, 'nested.py'), str(DEPTH)], env=env, cwd=WS,
+                   capture_output=True, text=True, timeout=35)
+results['child'] = {'code': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr}
+"""
+    )["child"]
+    assert result["code"] == 0, result
+    observed = json.loads(result["stdout"])
+    assert observed["problem"] == "", observed
+    assert "NESTED_OK" in observed["output"], observed
+    assert observed["private_exit"] != 0, observed
+
+
+@needs_kernel
+@pytest.mark.parametrize("targets", [(30,), (100,), (101, 100), (100, 101)])
+def test_pass_fds_reaches_real_command_without_collision(sandbox: Sandbox, targets: tuple[int, ...]) -> None:
+    result = sandbox.run(
+        f"TARGETS={targets!r}\n"
+        r"""
+for i, target in enumerate(TARGETS):
+    source, writer = os.pipe()
+    os.write(writer, bytes([65+i])); os.close(writer)
+    os.dup2(source, target); os.close(source)
+try:
+    code = 'import os,json; print(json.dumps([os.read(n,1).decode() for n in '+repr(TARGETS)+']))'
+    p = subprocess.run([sys.executable, '-c', code], pass_fds=TARGETS, capture_output=True, text=True, timeout=15)
+    results['child'] = {'code': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr}
+finally:
+    for target in TARGETS: os.close(target)
+"""
+    )["child"]
+    assert result["code"] == 0, result
+    assert json.loads(result["stdout"]) == [chr(65 + i) for i in range(len(targets))]
+
+
+@needs_kernel
+@pytest.mark.parametrize("mode", ["relative", "absolute", "executable", "path-relative", "path-empty", "path-bytes"])
+def test_program_resolves_in_child_cwd(sandbox: Sandbox, mode: str) -> None:
+    folder = sandbox.ws / "target"
+    folder.mkdir()
+    program = folder / "hello"
+    program.write_text("#!/bin/sh\nprintf CHILD_OK\n", encoding="utf-8")
+    program.chmod(0o700)
+    result = sandbox.run(
+        f"MODE={mode!r}\n"
+        r"""
+folder = os.path.join(WS, 'target')
+kwargs = {}
+if MODE == 'absolute': argv = [os.path.join(folder, 'hello')]
+elif MODE == 'executable': argv = ['different-argv-zero']; kwargs['executable'] = './hello'
+elif MODE.startswith('path-'):
+    argv = ['hello']; kwargs['env'] = dict(os.environ, PATH='' if MODE == 'path-empty' else '.')
+    if MODE == 'path-bytes': kwargs['env'] = {os.fsencode(k): os.fsencode(v) for k,v in kwargs['env'].items()}
+else: argv = ['./hello']
+check('program', lambda: subprocess.run(argv, cwd=folder, capture_output=True, text=True, check=True, timeout=15, **kwargs).stdout)
+"""
+    )["program"]
+    assert result == {"ok": True, "value": "CHILD_OK"}
+
+
+@needs_kernel
+@pytest.mark.parametrize("relative", [True, False])
+def test_cwd_tracks_chdir_after_broker_start(sandbox: Sandbox, relative: bool) -> None:
+    (sandbox.ws / "a" / "sub").mkdir(parents=True)
+    (sandbox.ws / "sub").mkdir(exist_ok=True)
+    result = sandbox.run(
+        f"RELATIVE={relative!r}\n"
+        r"""
+os.chdir(os.path.join(WS, 'a'))
+cwd = 'sub' if RELATIVE else os.path.join(WS, 'a', 'sub')
+check('cwd', lambda: subprocess.run(['/bin/pwd'], cwd=cwd, capture_output=True, text=True, check=True, timeout=15).stdout.strip())
+"""
+    )["cwd"]
+    assert result == {"ok": True, "value": str(sandbox.ws / "a" / "sub")}
+
+
+@pytest.mark.parametrize("relative_cwd", [True, False])
+def test_configured_program_paths_use_the_requested_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative_cwd: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "target" / "bin").mkdir(parents=True)
+    (tmp_path / "target" / "bin" / "server").touch()
+    cwd = "target" if relative_cwd else str(tmp_path / "target")
+    paths = client.configured_program_paths("./bin/server", cwd=cwd)
+    assert str(tmp_path / "target" / "bin") in paths
+    assert str(tmp_path / "bin") not in paths
+
+
+@needs_kernel
+@pytest.mark.parametrize("flags", [os.O_WRONLY, os.O_RDWR, os.O_WRONLY | os.O_TRUNC, os.O_RDONLY | os.O_TRUNC])
+def test_write_attempt_does_not_consume_read_once(sandbox: Sandbox, flags: int) -> None:
+    result = sandbox.run(
+        f"FLAGS={flags!r}\n"
+        r"""
+scope = policy.Scope(key='once-write', roots=(WS,), workdir_root=WS)
+target = os.path.join(OTHER, 'f.txt')
+RT.grant(scope, 'once', target)
+try:
+    fd = RT.open_scoped(scope, target, FLAGS)
+except client.SandboxDenied as exc:
+    results['denial'] = {'writing': 'sandbox: write of ' in str(exc), 'access': RT.denials[-1].access}
+else:
+    os.close(fd); results['denial'] = None
+results['remaining'] = [g.kind for g in RT.grants.entries(scope.key)]
+def read():
+    fd = RT.open_scoped(scope, target, os.O_RDONLY)
+    try: return os.read(fd, 20).decode()
+    finally: os.close(fd)
+check('read', read)
+results['after_read'] = [g.kind for g in RT.grants.entries(scope.key)]
+"""
+    )
+    assert result["denial"] == {"writing": True, "access": "write"}, result
+    assert result["remaining"] == ["once"], result
+    assert result["read"] == {"ok": True, "value": "OTHER"}
+    assert result["after_read"] == []
+
+
+@needs_kernel
+@pytest.mark.parametrize("cwd", ["", b"", "missing-directory"])
+def test_invalid_cwd_does_not_fall_back_to_parent(sandbox: Sandbox, cwd: str | bytes) -> None:
+    result = sandbox.run(
+        f"CWD={cwd!r}\n"
+        "check('launch', lambda: subprocess.run(['/bin/pwd'], cwd=CWD, capture_output=True, text=True, check=True))\n"
+    )["launch"]
+    assert result["ok"] is False
+    assert result["error"] == "FileNotFoundError"
+
+
+@needs_kernel
+def test_authorized_write_keeps_pending_read_once(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        r"""
+scope = policy.Scope(key='write-with-once', roots=(WS,), workdir_root=WS)
+target = os.path.join(OTHER, 'f.txt')
+RT.grant(scope, 'once', target)
+RT.grant(scope, 'call', OTHER, access='write')
+fd = RT.open_scoped(scope, target, os.O_WRONLY | os.O_TRUNC)
+try: os.write(fd, b'UPDATED')
+finally: os.close(fd)
+results['pending'] = len([g for g in RT.grants.entries(scope.key) if g.kind == 'once'])
+fd = RT.open_scoped(scope, target, os.O_RDONLY)
+try: results['value'] = os.read(fd, 30).decode()
+finally: os.close(fd)
+results['after'] = len([g for g in RT.grants.entries(scope.key) if g.kind == 'once'])
+"""
+    )
+    assert (result["pending"], result["value"], result["after"]) == (1, "UPDATED", 0)

@@ -393,6 +393,11 @@ REGULAR_RULES = (
             "tests/orchestration/workflows/test_agent_node_retry.py",
         ),
     ),
+    # Nested process probes import the guard and Shell inside a fresh interpreter.
+    TestRule(
+        "tests/foundation/sandbox/test_process_boundaries.py",
+        ("src/chrys/foundation/**", "src/chrys/service/tools/builtins/shell.py", "packages/icode-sandbox/src/**"),
+    ),
     # The sandbox package lives outside src/: its tests are selected by path, not through the import graph.
     TestRule("tests/foundation/sandbox", ("packages/icode-sandbox/src/**",)),
     # Reads vendored engine sources and sandbox package files by path.
