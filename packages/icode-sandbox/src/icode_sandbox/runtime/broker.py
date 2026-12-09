@@ -232,13 +232,13 @@ class Broker:
             profile.deny_roots = sorted({*profile.deny_roots, *self.private_roots, *outside})
             for path in profile.allow:
                 for root in profile.deny_roots:
-                    if confine.is_within(root, path):
+                    if confine.contains_path(path, root):
                         raise Refused(f"{path} would expose all of {root}")
             # A linked name of a file elsewhere: what it opens isn't what was checked.
             profile.allow = [p for p in profile.allow if not _is_hard_linked(p)]
             for path in profile.write_allow:
                 for root in profile.deny_roots:
-                    if confine.is_within(root, path):
+                    if confine.contains_path(path, root):
                         raise Refused(f"{path} would make all of {root} writable")
             profile.write_allow = [p for p in profile.write_allow if not _is_hard_linked(p)]
         else:

@@ -155,6 +155,22 @@ def _identity(path: str) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
+def contains_path(parent: str, path: str) -> bool:
+    """Whether *parent* contains *path*, including directory aliases.
+
+    This is directional: a child of a private root is not the whole root.
+    Use the same conservative macOS spelling rule as the protected floor,
+    plus filesystem identities for aliases such as bind mounts.
+    """
+    parent, path = real(parent), real(path)
+    if is_within(path, parent):
+        return True
+    if PLATFORM == "macos" and is_within(path.casefold(), parent.casefold()):
+        return True
+    parent_id = _identity(parent)
+    return parent_id is not None and parent_id in _ids(path)
+
+
 def same_or_nested(a: str, b: str) -> bool:
     """True when one path contains the other, under any spelling of either.
 

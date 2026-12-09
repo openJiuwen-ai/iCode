@@ -141,11 +141,20 @@ run(scenario)
 
 @needs_kernel
 @pytest.mark.parametrize("lifetime", ["session", "workdir"])
-def test_whole_private_root_never_poison_commands(sandbox: Sandbox, lifetime: str) -> None:
+@pytest.mark.parametrize("alias", ["canonical", "case", "filesystem"])
+def test_whole_private_root_never_poison_commands(sandbox: Sandbox, lifetime: str, alias: str) -> None:
+    root = "/Volumes" if sys.platform == "darwin" else "/mnt"
+    if alias != "canonical":
+        alternate = root.swapcase() if alias == "case" else "/System/Volumes/Data" + root
+        if os.path.exists(alternate) and os.path.samefile(root, alternate):
+            root = alternate
+        else:
+            link = sandbox.root / "private-root-alias"
+            symlink_or_skip(link, Path(root))
+            root = str(link)
     result = sandbox.run(
-        f"LIFETIME = {lifetime!r}\n"
+        f"LIFETIME = {lifetime!r}\nroot = {root!r}\n"
         r"""
-root = '/Volumes' if sys.platform == 'darwin' else '/mnt'
 scope = policy.Scope(key='private-root', roots=(WS,), workdir_root=WS)
 def command():
     with client.scoped(scope):

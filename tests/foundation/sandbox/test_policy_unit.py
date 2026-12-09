@@ -508,3 +508,29 @@ def test_private_root_alias_cannot_bypass_grant_boundary(tmp_path: Path, monkeyp
     with pytest.raises(client.SandboxDenied):
         rt.grant(scope, "session", str(alias))
     assert rt.grants.entries(scope.key) == []
+
+
+@pytest.mark.parametrize("write", [False, True])
+@pytest.mark.parametrize("alias", ["case", "filesystem"])
+def test_broker_refuses_whole_private_root_under_directory_alias(
+    broker, tmp_path: Path, write: bool, alias: str
+) -> None:
+    from tests.support.symlinks import symlink_or_skip
+
+    instance, module = broker
+    root = tmp_path / "PrivateRoot"
+    root.mkdir()
+    alternate = str(root).swapcase() if alias == "case" else "/System/Volumes/Data" + str(root)
+    if not (os.path.exists(alternate) and os.path.samefile(root, alternate)):
+        link = tmp_path / "root-link"
+        symlink_or_skip(link, root)
+        alternate = str(link)
+    instance.private_roots.append(str(root))
+    profile = {"mode": "except", "allow": [], "deny_roots": []}
+    profile["write_allow" if write else "allow"] = [alternate]
+    with pytest.raises(module.Refused):
+        instance.check(profile)
+    child = root / "child"
+    child.mkdir()
+    profile["write_allow" if write else "allow"] = [os.path.join(alternate, "child")]
+    assert instance.check(profile).mode == "except"

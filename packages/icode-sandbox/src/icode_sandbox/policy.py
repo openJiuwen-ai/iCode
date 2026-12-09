@@ -313,7 +313,7 @@ def is_home(path: str) -> bool:
 def contains_private_root(path: str, roots: list[str] | tuple[str, ...] | None = None) -> bool:
     """A grant must never expose an entire private root, including through an alias."""
     resolved = confine.real(path)
-    return any(confine.is_within(root, resolved) for root in (private_roots() if roots is None else roots))
+    return any(confine.contains_path(resolved, root) for root in (private_roots() if roots is None else roots))
 
 
 def is_private(path: str) -> bool:
