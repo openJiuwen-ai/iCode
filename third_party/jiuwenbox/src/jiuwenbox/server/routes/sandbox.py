@@ -518,3 +518,9 @@ async def search_files(
             status_code=404, content={"error": f"Directory not found: {sandbox_path}"}
         )
     return {"items": items}
+
+
+@router.get("/capabilities")
+async def capabilities() -> dict[str, list[str]]:
+    """Features a client can rely on beyond the original health answer."""
+    return {"exec_env_remove": ["env_remove", "env_remove_prefixes"]}

@@ -208,7 +208,7 @@ _HIDDEN_WORKDIR = (
 )
 _ROOT_MOUNT = "The sandbox cannot mount the filesystem root (/). Use a project directory as the workspace instead."
 _HIDDEN_HOST_PATHS_FEATURE = "hidden_host_paths"
-_EXEC_ENV_REMOVE_FEATURE = "exec_env_remove"
+_CAPABILITIES_PATH = "/api/v1/capabilities"
 _SERVER_CANNOT_HIDE = (
     "The sandbox service at sandbox.url cannot hide the iCode config and session directories, and this "
     "workspace contains one of them. Update the sandbox service, or use a workspace that does not contain them."
@@ -491,7 +491,7 @@ async def _run_on_server(
         hides = _HIDDEN_HOST_PATHS_FEATURE in features
         if not hides and server_key != _BUNDLED_SERVER_KEY:
             _reject_unhidden_private_dirs(cwd, workspace_root, workspace_dirs)
-        if (env_remove or env_remove_prefixes) and _EXEC_ENV_REMOVE_FEATURE not in features:
+        if (env_remove or env_remove_prefixes) and not await _supports_env_remove(client):
             # An older service ignores the removal fields, which would run an
             # approval-safe command with the inherited startup hooks intact.
             raise SandboxError(_SERVER_CANNOT_CLEAN_ENV)
@@ -535,6 +535,20 @@ async def _require_health(client: httpx.AsyncClient) -> frozenset[str]:
     if not isinstance(features, list):
         return frozenset()
     return frozenset(feature for feature in features if isinstance(feature, str))
+
+
+async def _supports_env_remove(client: httpx.AsyncClient) -> bool:
+    """Whether the server implements both exec environment-removal fields.
+
+    Older services answered 404 or 405 and ignored the fields in an exec
+    request, which would run an approval-safe command without cleanup.
+    """
+    response = await client.get(_CAPABILITIES_PATH)
+    if response.status_code in {404, 405}:
+        return False
+    payload = _json_object(response)
+    capabilities = payload.get("exec_env_remove")
+    return isinstance(capabilities, list) and {"env_remove", "env_remove_prefixes"} <= set(capabilities)
 
 
 def _reject_unhidden_private_dirs(cwd: str, workspace_root: str | None, workspace_dirs: Sequence[str]) -> None:

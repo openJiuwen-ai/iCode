@@ -47,7 +47,8 @@ class _Script:
     def __init__(self) -> None:
         self.events: list[tuple[str, str, object, str | None, str]] = []
         self.health_status = 200
-        self.health: dict[str, object] = {"status": "ok", "features": ["hidden_host_paths", "exec_env_remove"]}
+        self.health: dict[str, object] = {"status": "ok", "features": ["hidden_host_paths"]}
+        self.capabilities: dict[str, object] | None = {"exec_env_remove": ["env_remove", "env_remove_prefixes"]}
         self.create_phase = "ready"
         self.start_phase = "ready"
         self.start_status = 200
@@ -89,6 +90,10 @@ class _Script:
             return httpx.Response(200, content=b"{not-json")
         if path == "/health":
             return httpx.Response(self.health_status, json=self.health)
+        if path == "/api/v1/capabilities":
+            if self.capabilities is None:
+                return httpx.Response(404, json={"error": "not found"})
+            return httpx.Response(200, json=self.capabilities)
         if request.method == "POST" and path == "/api/v1/sandboxes":
             if self.create_status < 200 or self.create_status >= 300:
                 return httpx.Response(self.create_status, json={"error": "unavailable"})
@@ -651,7 +656,7 @@ async def test_exec_carries_the_requested_environment_overrides(monkeypatch: pyt
 async def test_exec_env_remove_requires_a_supporting_server(monkeypatch: pytest.MonkeyPatch):
     """An older external service must not silently ignore the cleanup request."""
     script = _Script()
-    script.health = {"status": "ok", "features": ["hidden_host_paths"]}
+    script.capabilities = None
     _install(monkeypatch, script)
     settings = _Settings(sandbox_token="")
 
@@ -666,7 +671,7 @@ async def test_exec_env_remove_requires_a_supporting_server(monkeypatch: pytest.
             env_remove_prefixes=("BASH_FUNC_",),
         )
 
-    assert _paths(script) == [("GET", "/health")]
+    assert _paths(script) == [("GET", "/health"), ("GET", "/api/v1/capabilities")]
 
 
 async def test_create_starts_when_the_new_sandbox_is_not_ready(monkeypatch: pytest.MonkeyPatch):

@@ -681,7 +681,9 @@ async def test_the_server_health_lists_the_sandbox_features(
     headers = {"Authorization": "Bearer health-token"}
     async with httpx.AsyncClient(transport=transport, base_url="http://sandbox.test", headers=headers) as client:
         features = await backend._require_health(client)
-    assert {"hidden_host_paths", "exec_env_remove"} <= features
+        assert "hidden_host_paths" in features
+        capabilities = (await client.get("/api/v1/capabilities")).json()
+        assert capabilities["exec_env_remove"] == ["env_remove", "env_remove_prefixes"]
     assert HealthResponse(version="0").features == []
 
 

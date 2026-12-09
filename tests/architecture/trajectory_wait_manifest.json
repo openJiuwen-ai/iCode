@@ -5545,6 +5545,7 @@
       "_run_on_server": [
         ["wrapper", "async with connect(base_url, token, http_timeout, trust_env=trust_env)", "unresolved", "chrys.service.sandbox.client.connect"],
         ["wrapper", "await _require_health(client)", "unresolved", "chrys.service.sandbox.backend._require_health"],
+        ["wrapper", "await _supports_env_remove(client)", "unresolved", "chrys.service.sandbox.backend._supports_env_remove"],
         ["wrapper", "await _sandbox_for_command(client, cwd, timeout_seconds, server_key=server_key, workspace_root=workspace_root, workspace_dirs=workspace_dirs)", "unresolved", "chrys.service.sandbox.backend._sandbox_for_command"],
         ["wrapper", "await _exec(client, sandbox_id, argv, workdir, timeout_seconds, remaining, env=env, env_remove=env_remove, env_remove_prefixes=env_remove_prefixes)", "unresolved", "chrys.service.sandbox.backend._exec"],
         ["wrapper", "await _stop_on_cancel(sandbox_id)", "unresolved", "chrys.service.sandbox.backend._stop_on_cancel"],
@@ -5559,6 +5560,9 @@
       ],
       "_stop_on_cancel": [
         ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+      ],
+      "_supports_env_remove": [
+        ["queue", "await client.get(_CAPABILITIES_PATH)", "unresolved"]
       ],
       "release_external_sandboxes": [
         ["wrapper", "await finish_close(asyncio.create_task(delete_all()))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
