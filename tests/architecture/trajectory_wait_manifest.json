@@ -4034,7 +4034,7 @@
         ["awaitable", "await self._close_once()", "unresolved"]
       ],
       "ApprovalMiddleware.process": [
-        ["awaitable", "await self._guard_calls.run(context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding))", "unresolved"]
+        ["awaitable", "await self._guard_calls.run(context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding, mode))", "unresolved"]
       ],
       "ApprovalMiddleware.publish": [
         ["awaitable", "await self._bus.publish(event)", "unresolved"]

@@ -422,6 +422,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
         pass_binding = self._pass_binding
+        mode = self._approval_mode
         validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
         validity.require_valid()
         evidence = build_local_approval_evidence(
@@ -433,7 +434,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         guard_token = self._guard_validity.set(validity)
         try:
             await self._guard_calls.run(
-                context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding)
+                context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding, mode)
             )
         finally:
             self._guard_validity.reset(guard_token)
@@ -564,9 +565,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         call_next: Callable[[], Awaitable[None]],
         evidence: ApprovalEvidence,
         pass_binding: PassExecutionBinding | None,
+        mode: ApprovalMode,
     ) -> None:
         publisher = self._publisher
-        mode = self._approval_mode
         validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
         validity.require_valid()
 

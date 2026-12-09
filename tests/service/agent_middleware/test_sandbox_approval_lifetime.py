@@ -15,7 +15,7 @@ from chrys.foundation.events.types import ApprovalCancelled, ApprovalRequest, Ap
 from chrys.foundation.models.approval_evidence import current_approval_evidence
 from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
-from chrys.service.approval.policy import ApprovalPolicy
+from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.profiles.agents.schema import ApprovalConfig
 from tests.service.agent_middleware.test_approval import _ctx
 
@@ -141,3 +141,30 @@ async def test_sandbox_answer_is_one_shot_and_no_preview_never_grants(
     assert backend.grants == (["FOLDER_SESSION"] if allowed else [])
     assert ran == (["ran"] if allowed else [])
     assert backend.evidence_seen
+
+
+async def test_sandbox_answer_cannot_change_current_call_approval_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    bus = EventBus()
+    mw = ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default="require")), bus)
+    monkeypatch.setattr(mw, "_guard_calls", _GrantClient(mw))
+    requests: list[ApprovalRequest] = []
+    ran: list[str] = []
+
+    async def request(event: ApprovalRequest) -> None:
+        requests.append(event)
+        sandbox = event.presentation_kind == "sandbox_read"
+        if sandbox:
+            mw.set_approval_mode(ApprovalMode.BYPASS)
+        await bus.publish(ApprovalResponse(request_id=event.request_id, approved=sandbox))
+
+    async def run() -> None:
+        ran.append("ran")
+
+    await bus.subscribe(ApprovalRequest, request)
+    try:
+        await mw.process(_ctx("read_file", "filesystem.read", {"path": "/outside/report"}), run)
+        assert ran == []
+        assert len(requests) == 2
+        assert mw.approval_mode is ApprovalMode.BYPASS
+    finally:
+        await mw.close()

@@ -160,3 +160,37 @@ run(scenario)
     assert result["new_access_prompts"]["value"] == 0
     assert result["core_asked"]["value"] == [{"human_only": True, "reuse_offer": False}] * 2
     assert (sandbox.granted / "f.txt").read_text() == "FIRST"
+
+
+def test_mode_change_while_granting_does_not_bypass_the_current_external_write(sandbox):
+    body = r"""
+async def scenario():
+    global CORE_APPROVED
+    mw=middleware()
+    # The subscribed handler remains the original dispatcher, so replace its
+    # access-response callback while preserving the per-call core decision.
+    global _access_response
+    original_access=_access_response
+    async def change_mode(event):
+        mw.set_approval_mode(ApprovalMode.BYPASS)
+        await original_access(event)
+    _access_response=change_mode
+    path=os.path.join(GRANT,'f.txt')
+    try:
+        ANSWER.update(approved=True,remember='EXACT_SESSION')
+        CORE_APPROVED=False
+        results['current']={'ok':True,'value':await call(mw,'write_file',path=path,content='WRONG',overwrite=True)}
+        with client.scoped(policy.Scope(key='sess-1',roots=(WS,),workdir_root=WS)):
+            with open(path) as stream:
+                results['after_current']={'ok':True,'value':stream.read()}
+        results['next']={'ok':True,'value':await call(mw,'write_file',path=path,content='NEXT',overwrite=True)}
+        results['core_asked']={'ok':True,'value':CORE_ASKED[:]}
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    result = sandbox.run(TOOLS + WRITE_APPROVALS + body)
+    assert result["after_current"]["value"] == "GRANTED"
+    assert result["core_asked"]["value"] == [{"human_only": True, "reuse_offer": False}]
+    assert not result["next"]["value"].startswith("Error:")
+    assert (sandbox.granted / "f.txt").read_text() == "NEXT"
