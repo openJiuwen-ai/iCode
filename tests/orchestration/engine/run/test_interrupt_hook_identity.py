@@ -16,6 +16,7 @@ from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import HookManager
 from chrys.service.session.persistence import SessionPersistence
 from tests.support.components import make_current, make_hooks, make_session, plan_workspace
+from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.waiting import wait_for
 
 
@@ -51,36 +52,37 @@ async def test_interrupt_hook_uses_manager_and_identity_captured_before_dispatch
 
 
 async def test_interrupt_dispatcher_retains_unreachable_waiting_task_until_completion() -> None:
-    session = make_session(persistence=SessionPersistence(None, EventBus()), workspace=None, approval_mode=None)
-    manager = create_autospec(HookManager, instance=True)
-    manager.has_hooks_for.return_value = True
-    session.hook_manager = manager
-    entered = asyncio.Event()
-    task_refs = []
-    future_refs = []
+    with earlier_tests_heap_frozen():
+        session = make_session(persistence=SessionPersistence(None, EventBus()), workspace=None, approval_mode=None)
+        manager = create_autospec(HookManager, instance=True)
+        manager.has_hooks_for.return_value = True
+        session.hook_manager = manager
+        entered = asyncio.Event()
+        task_refs = []
+        future_refs = []
 
-    async def park(event, payload, *, scope):
-        task_refs.append(weakref.ref(asyncio.current_task()))
-        future = asyncio.get_running_loop().create_future()
-        future_refs.append(weakref.ref(future))
-        entered.set()
-        await future
+        async def park(event, payload, *, scope):
+            task_refs.append(weakref.ref(asyncio.current_task()))
+            future = asyncio.get_running_loop().create_future()
+            future_refs.append(weakref.ref(future))
+            entered.set()
+            await future
 
-    manager.fire.side_effect = park
-    hooks = make_hooks(session=session, current=make_current())
-    hooks.schedule_user_interrupt()
-    await wait_for(entered.is_set, description="interrupt task is parked on an otherwise unreachable future")
-    gc.collect()
-    assert task_refs[0]() is not None
-    assert future_refs[0]() is not None
-    future_refs[0]().set_result(None)
-    task = task_refs[0]()
-    await task
-    completed_ref = weakref.ref(task)
-    del task
-    resumed = asyncio.Event()
-    asyncio.get_running_loop().call_soon(resumed.set)
-    await resumed.wait()
-    gc.collect()
-    assert completed_ref() is None
-    manager.fire.assert_awaited_once()
+        manager.fire.side_effect = park
+        hooks = make_hooks(session=session, current=make_current())
+        hooks.schedule_user_interrupt()
+        await wait_for(entered.is_set, description="interrupt task is parked on an otherwise unreachable future")
+        gc.collect()
+        assert task_refs[0]() is not None
+        assert future_refs[0]() is not None
+        future_refs[0]().set_result(None)
+        task = task_refs[0]()
+        await task
+        completed_ref = weakref.ref(task)
+        del task
+        resumed = asyncio.Event()
+        asyncio.get_running_loop().call_soon(resumed.set)
+        await resumed.wait()
+        gc.collect()
+        assert completed_ref() is None
+        manager.fire.assert_awaited_once()

@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
     from tests.support.engines import AgentEngineFactory
 
-pytestmark = pytest.mark.usefixtures("clear_model_profile_env")
+pytestmark = pytest.mark.usefixtures("clear_model_profile_env", "frozen_earlier_heap")
 
 SPARE_MODEL = "mock-spare"
 BOUND_MODEL = "mock-bound"
