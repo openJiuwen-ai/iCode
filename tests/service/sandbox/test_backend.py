@@ -47,7 +47,7 @@ class _Script:
     def __init__(self) -> None:
         self.events: list[tuple[str, str, object, str | None, str]] = []
         self.health_status = 200
-        self.health: dict[str, object] = {"status": "ok", "features": ["hidden_host_paths"]}
+        self.health: dict[str, object] = {"status": "ok", "features": ["hidden_host_paths", "exec_env_remove"]}
         self.create_phase = "ready"
         self.start_phase = "ready"
         self.start_status = 200
@@ -646,6 +646,27 @@ async def test_exec_carries_the_requested_environment_overrides(monkeypatch: pyt
     assert execs[0][2]["env"] == pins
     assert execs[0][2]["env_remove"] == list(remove)
     assert execs[0][2]["env_remove_prefixes"] == list(prefixes)
+
+
+async def test_exec_env_remove_requires_a_supporting_server(monkeypatch: pytest.MonkeyPatch):
+    """An older external service must not silently ignore the cleanup request."""
+    script = _Script()
+    script.health = {"status": "ok", "features": ["hidden_host_paths"]}
+    _install(monkeypatch, script)
+    settings = _Settings(sandbox_token="")
+
+    with pytest.raises(SandboxError, match="approval-safe environment cleanup"):
+        await run_shell(
+            settings,
+            argv=("ls",),
+            cwd="/work",
+            timeout_seconds=12,
+            linux=True,
+            env_remove=("BASH_ENV",),
+            env_remove_prefixes=("BASH_FUNC_",),
+        )
+
+    assert _paths(script) == [("GET", "/health")]
 
 
 async def test_create_starts_when_the_new_sandbox_is_not_ready(monkeypatch: pytest.MonkeyPatch):

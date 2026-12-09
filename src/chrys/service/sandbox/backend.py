@@ -208,9 +208,14 @@ _HIDDEN_WORKDIR = (
 )
 _ROOT_MOUNT = "The sandbox cannot mount the filesystem root (/). Use a project directory as the workspace instead."
 _HIDDEN_HOST_PATHS_FEATURE = "hidden_host_paths"
+_EXEC_ENV_REMOVE_FEATURE = "exec_env_remove"
 _SERVER_CANNOT_HIDE = (
     "The sandbox service at sandbox.url cannot hide the iCode config and session directories, and this "
     "workspace contains one of them. Update the sandbox service, or use a workspace that does not contain them."
+)
+_SERVER_CANNOT_CLEAN_ENV = (
+    "The sandbox service at sandbox.url does not support approval-safe environment cleanup. Update the sandbox "
+    "service, or disable the sandbox for this command."
 )
 # Host trees that must not be bind-mounted merely because the process cwd
 # is there. The account home is added at the call. Comparison is realpath
@@ -482,9 +487,14 @@ async def _run_on_server(
     # for a configured URL and is off for the bundled server this process started.
     http_timeout = float(timeout_seconds) + _HTTP_TIMEOUT_SLACK_SECONDS
     async with connect(base_url, token, http_timeout, trust_env=trust_env) as client:
-        hides = await _require_health(client)
+        features = await _require_health(client)
+        hides = _HIDDEN_HOST_PATHS_FEATURE in features
         if not hides and server_key != _BUNDLED_SERVER_KEY:
             _reject_unhidden_private_dirs(cwd, workspace_root, workspace_dirs)
+        if (env_remove or env_remove_prefixes) and _EXEC_ENV_REMOVE_FEATURE not in features:
+            # An older service ignores the removal fields, which would run an
+            # approval-safe command with the inherited startup hooks intact.
+            raise SandboxError(_SERVER_CANNOT_CLEAN_ENV)
         sandbox_id, workdir, remaining = await _sandbox_for_command(
             client,
             cwd,
@@ -516,13 +526,15 @@ async def _run_on_server(
                 await _delete_sandbox(client, sandbox_id)
 
 
-async def _require_health(client: httpx.AsyncClient) -> bool:
-    """Raise unless the server is healthy; return whether it hides ``hidden_host_paths``."""
+async def _require_health(client: httpx.AsyncClient) -> frozenset[str]:
+    """Raise unless the server is healthy; return the feature names it advertises."""
     payload = _json_object(await client.get("/health"))
     if payload.get("status") != "ok":
         raise SandboxError("Sandbox server health is not ok.")
     features = payload.get("features")
-    return isinstance(features, list) and _HIDDEN_HOST_PATHS_FEATURE in features
+    if not isinstance(features, list):
+        return frozenset()
+    return frozenset(feature for feature in features if isinstance(feature, str))
 
 
 def _reject_unhidden_private_dirs(cwd: str, workspace_root: str | None, workspace_dirs: Sequence[str]) -> None:

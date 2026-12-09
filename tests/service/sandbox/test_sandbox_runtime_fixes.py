@@ -666,7 +666,7 @@ async def test_dropped_duplicate_create_keeps_the_existing_sandbox(
     assert runtime.cleaned == []
 
 
-async def test_the_server_health_lists_the_hidden_host_paths_feature(
+async def test_the_server_health_lists_the_sandbox_features(
     jiuwenbox_importable: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -680,7 +680,8 @@ async def test_the_server_health_lists_the_hidden_host_paths_feature(
     transport = httpx.ASGITransport(app=create_app())
     headers = {"Authorization": "Bearer health-token"}
     async with httpx.AsyncClient(transport=transport, base_url="http://sandbox.test", headers=headers) as client:
-        assert await backend._require_health(client) is True
+        features = await backend._require_health(client)
+    assert {"hidden_host_paths", "exec_env_remove"} <= features
     assert HealthResponse(version="0").features == []
 
 
