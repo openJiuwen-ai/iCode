@@ -5546,7 +5546,7 @@
         ["wrapper", "async with connect(base_url, token, http_timeout, trust_env=trust_env)", "unresolved", "chrys.service.sandbox.client.connect"],
         ["wrapper", "await _require_health(client)", "unresolved", "chrys.service.sandbox.backend._require_health"],
         ["wrapper", "await _sandbox_for_command(client, cwd, timeout_seconds, server_key=server_key, workspace_root=workspace_root, workspace_dirs=workspace_dirs)", "unresolved", "chrys.service.sandbox.backend._sandbox_for_command"],
-        ["wrapper", "await _exec(client, sandbox_id, argv, workdir, timeout_seconds, remaining, env=env)", "unresolved", "chrys.service.sandbox.backend._exec"],
+        ["wrapper", "await _exec(client, sandbox_id, argv, workdir, timeout_seconds, remaining, env=env, env_remove=env_remove, env_remove_prefixes=env_remove_prefixes)", "unresolved", "chrys.service.sandbox.backend._exec"],
         ["wrapper", "await _stop_on_cancel(sandbox_id)", "unresolved", "chrys.service.sandbox.backend._stop_on_cancel"],
         ["wrapper", "await _delete_sandbox(client, sandbox_id)", "unresolved", "chrys.service.sandbox.backend._delete_sandbox"]
       ],
@@ -6037,7 +6037,7 @@
         ["wrapper", "await self._bound_result(partial, budget, exc.captures, lead=f'{message}\\n')", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._bound_result"]
       ],
       "ShellTools._run_sandboxed": [
-        ["wrapper", "await run_shell(settings, argv=launch_argv, cwd=cwd, timeout_seconds=timeout, linux=sys.platform == 'linux', workspace_root=self._runtime.cwd, workspace_dirs=workspace_dirs, env=_approval_safe_sandbox_env() if sanitized else None)", "unresolved", "chrys.service.sandbox.backend.run_shell"],
+        ["wrapper", "await run_shell(settings, argv=launch_argv, cwd=cwd, timeout_seconds=timeout, linux=sys.platform == 'linux', workspace_root=self._runtime.cwd, workspace_dirs=workspace_dirs, env=_approval_safe_sandbox_env() if sanitized else None, env_remove=tuple(sorted(APPROVAL_SAFE_ENV_DROP)) if sanitized else (), env_remove_prefixes=APPROVAL_SAFE_ENV_DROP_PREFIXES if sanitized else ())", "unresolved", "chrys.service.sandbox.backend.run_shell"],
         ["wrapper", "await self._bound_result(partial, budget, captures, lead=f'{message}\\n')", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._bound_result"],
         ["wrapper", "await self._bound_result('\\n'.join(parts), budget, captures)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._bound_result"]
       ],

@@ -402,6 +402,8 @@ async def run_shell(
     workspace_root: str | None = None,
     workspace_dirs: Sequence[str] = (),
     env: dict[str, str] | None = None,
+    env_remove: Sequence[str] = (),
+    env_remove_prefixes: Sequence[str] = (),
 ) -> SandboxExec:
     """Run ``argv`` in the sandbox and return its exit code and output.
 
@@ -421,7 +423,10 @@ async def run_shell(
     session workspace (plus ``workspace_dirs`` outside it), not ``cwd``.
     When it is omitted, the first command cwd remains the writable root.
     ``env`` overrides only the listed variables for this exec; the sandbox
-    keeps its own base environment for everything else.
+    keeps its own base environment for everything else. ``env_remove`` and
+    ``env_remove_prefixes`` drop inherited variables before the overrides are
+    applied, so shell startup hooks and stale Git command-line configuration
+    cannot reach an approval-safe command.
     """
     if not linux:
         raise SandboxError("Sandbox execution is supported only on Linux.")
@@ -441,6 +446,8 @@ async def run_shell(
         workspace_root=workspace_root,
         workspace_dirs=workspace_dirs,
         env=env,
+        env_remove=env_remove,
+        env_remove_prefixes=env_remove_prefixes,
     )
     if settings.sandbox_url:
         _external_servers[settings.sandbox_url] = settings.sandbox_token
@@ -465,6 +472,8 @@ async def _run_on_server(
     workspace_root: str | None,
     workspace_dirs: Sequence[str],
     env: dict[str, str] | None,
+    env_remove: Sequence[str],
+    env_remove_prefixes: Sequence[str],
 ) -> SandboxExec:
     from chrys.service.sandbox.client import connect
 
@@ -488,7 +497,17 @@ async def _run_on_server(
         # with no await before the release.
         try:
             try:
-                return await _exec(client, sandbox_id, argv, workdir, timeout_seconds, remaining, env=env)
+                return await _exec(
+                    client,
+                    sandbox_id,
+                    argv,
+                    workdir,
+                    timeout_seconds,
+                    remaining,
+                    env=env,
+                    env_remove=env_remove,
+                    env_remove_prefixes=env_remove_prefixes,
+                )
             except asyncio.CancelledError:
                 await _stop_on_cancel(sandbox_id)
                 raise
@@ -846,6 +865,8 @@ async def _exec(
     remaining: float,
     *,
     env: dict[str, str] | None = None,
+    env_remove: Sequence[str] = (),
+    env_remove_prefixes: Sequence[str] = (),
 ) -> SandboxExec:
     command_timeout = _exec_timeout_seconds(timeout_seconds, remaining)
     body: dict[str, object] = {
@@ -855,6 +876,10 @@ async def _exec(
     }
     if env:
         body["env"] = dict(env)
+    if env_remove:
+        body["env_remove"] = list(env_remove)
+    if env_remove_prefixes:
+        body["env_remove_prefixes"] = list(env_remove_prefixes)
     payload = _json_object(
         await _post_json(
             client,

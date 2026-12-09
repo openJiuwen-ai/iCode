@@ -45,7 +45,7 @@ After the sandbox is on, iCode runs the Shell command in the sandbox. If the san
 
 Approval still applies before the command runs. If the command needs approval, iCode asks you, or follows the approval mode you are already using, and only then runs the command in the sandbox. If you decline, the command does not run. See [Configure approval modes](./approval.md).
 
-When approval can auto-approve a command that runs directly, the sandbox runs the same validated argv, not the command text through a shell, and applies the same Git and pager settings as the host path.
+When approval can auto-approve a command that runs directly, the sandbox runs the same validated argv, not the command text through a shell, and applies the same pager and Git settings as the host path. For an approval-safe command, iCode also asks the built-in sandbox server to remove shell startup hooks (`BASH_ENV`, `ENV`, `ZDOTDIR`), language or dynamic-loader injection variables, and Git command-line configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_*`) before the command starts, so it begins from the same clean base as an approval-safe command on the host.
 
 ## Output and background commands
 

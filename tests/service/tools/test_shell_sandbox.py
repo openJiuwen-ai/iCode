@@ -69,6 +69,8 @@ class _ShellCall:
         workspace_root: str | None = None,
         workspace_dirs: tuple[str, ...] = (),
         env: dict[str, str] | None = None,
+        env_remove: tuple[str, ...] = (),
+        env_remove_prefixes: tuple[str, ...] = (),
     ) -> None:
         self.settings = settings
         self.argv = argv
@@ -78,6 +80,8 @@ class _ShellCall:
         self.workspace_root = workspace_root
         self.workspace_dirs = workspace_dirs
         self.env = env
+        self.env_remove = env_remove
+        self.env_remove_prefixes = env_remove_prefixes
 
 
 @pytest.fixture
@@ -378,6 +382,8 @@ def _patch_run_shell(
         workspace_root: str | None = None,
         workspace_dirs: Sequence[str] = (),
         env: dict[str, str] | None = None,
+        env_remove: Sequence[str] = (),
+        env_remove_prefixes: Sequence[str] = (),
     ) -> SandboxExec:
         calls.append(
             _ShellCall(
@@ -389,6 +395,8 @@ def _patch_run_shell(
                 workspace_root,
                 tuple(workspace_dirs),
                 env,
+                tuple(env_remove),
+                tuple(env_remove_prefixes),
             )
         )
         if isinstance(result, SandboxError):
@@ -671,10 +679,10 @@ async def test_sandbox_argv_follows_selected_shell(
     _assert_host_idle(counts)
 
 
-async def test_sandbox_receives_the_validated_argv_and_git_pins(
+async def test_sandbox_receives_the_validated_argv_and_approval_pins(
     runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An auto-approved exec keeps its exact argv and approval-safe environment."""
+    """An approval-safe exec keeps its exact argv and sanitized environment."""
     counts = _spy_host(monkeypatch)
     calls: list[_ShellCall] = []
     _patch_run_shell(monkeypatch, calls, SandboxExec(0, "ok", ""))
@@ -684,15 +692,18 @@ async def test_sandbox_receives_the_validated_argv_and_git_pins(
         settings=Settings(sandbox_enabled=True),
     )
 
-    result = await shell.execute("git ls-files --cached", reason="test")
+    result = await shell.execute("ls -la src", reason="test")
 
     assert result.endswith("[exit_code: 0]")
     assert len(calls) == 1
-    assert calls[0].argv == ("git", "ls-files", "--cached")
+    assert calls[0].argv == ("ls", "-la", "src")
     assert calls[0].env is not None
     assert calls[0].env["GIT_CONFIG_COUNT"] == "7"
     assert calls[0].env["GIT_CONFIG_KEY_2"] == "core.hooksPath"
     assert calls[0].env["GIT_CONFIG_VALUE_2"] == os.devnull
+    assert "BASH_ENV" in calls[0].env_remove
+    assert "GIT_CONFIG_PARAMETERS" in calls[0].env_remove
+    assert "GIT_CONFIG_KEY_" in calls[0].env_remove_prefixes
     _assert_host_idle(counts)
 
 
@@ -715,6 +726,8 @@ async def test_sandbox_command_outside_the_boundary_keeps_shell_argv_and_env(
     assert len(calls) == 1
     assert calls[0].argv == _pipe_argv(shell.shell, "git status --short")
     assert calls[0].env is None
+    assert calls[0].env_remove == ()
+    assert calls[0].env_remove_prefixes == ()
     _assert_host_idle(counts)
 
 

@@ -73,6 +73,7 @@ from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import OnceClose
 from chrys.kernel.tools import FunctionTool, SyncToolCancelledAfterCompletion
 from chrys.service.mutations.trace import discard_trace_file, prefix_trace_file, shell_trace_argv
+from chrys.service.sandbox.env import APPROVAL_SAFE_ENV_DROP, APPROVAL_SAFE_ENV_DROP_PREFIXES, scrub_env
 from chrys.service.tools.approval_targets import (
     CHANGED_AFTER_APPROVAL,
     ApprovedTargets,
@@ -329,65 +330,9 @@ def _prepare_pipe_command(command: str, shell: ShellInfo) -> str:
     return f"{_POWERSHELL_UTF8_PREAMBLE}\n{command}"
 
 
-_APPROVAL_SAFE_ENV_DROP = frozenset(
-    {
-        # Shell startup/expansion hooks.
-        "BASH_ENV",
-        "BASHOPTS",
-        "CDPATH",
-        "ENV",
-        "GLOBIGNORE",
-        "IFS",
-        "SHELLOPTS",
-        "ZDOTDIR",
-        # Tool configuration that can turn a read-only command into an exec.
-        "GIT_ASKPASS",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_EXTERNAL_DIFF",
-        "LESS",
-        "LESSCLOSE",
-        "LESSOPEN",
-        "RIPGREP_CONFIG_PATH",
-        "SSH_ASKPASS",
-        # Language startup hooks that run before the requested program.
-        "JAVA_TOOL_OPTIONS",
-        "NODE_OPTIONS",
-        "NODE_PATH",
-        "PERL5LIB",
-        "PERL5OPT",
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "RUBYLIB",
-        "RUBYOPT",
-        "_JAVA_OPTIONS",
-        # Dynamic-loader injection.
-        "DYLD_FRAMEWORK_PATH",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "LD_AUDIT",
-        "LD_LIBRARY_PATH",
-        "LD_PRELOAD",
-    }
-)
-"""Variables removed for commands the approval layer classified as safe.
-
-The sanitized environment applies whether that decision was automatic or the
-user explicitly approved the command: the classifier is the boundary, and the
-same argv/environment must be used on both paths. Commands outside the boundary
-keep the normal shell environment.
-"""
-
-
 def _approval_safe_env() -> dict[str, str]:
     """The environment for an approval-safe command, without startup/config hooks."""
-    env = build_shell_subprocess_env()
-    for name in _APPROVAL_SAFE_ENV_DROP:
-        env.pop(name, None)
-    for name in tuple(env):
-        if name.startswith(("BASH_FUNC_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
-            env.pop(name, None)
+    env = scrub_env(build_shell_subprocess_env())
     # A pager would block on the PTY and, worse, its command is configurable.
     # build_shell_subprocess_env already sets cat; pin it again after cleanup.
     env["PAGER"] = "cat"
@@ -1338,7 +1283,9 @@ class ShellTools:
         argv is the pipe path's bare shell argv (a Linux shell argv, not a Windows
         PowerShell launch): shell path, pipefail args, shell args, and the command,
         with no fsatrace prefix. When *sanitized* is set, the approval-safe Git and
-        pager pins travel with the exec. Non-Linux does not execute the command.
+        pager pins travel with the exec, and the sandbox child drops the same
+        shell-startup, loader, and Git parameter variables as the host path.
+        Non-Linux does not execute the command.
         """
         # Imported here so a disabled shell never loads the sandbox package.
         from chrys.service.sandbox.backend import SandboxError, run_shell
@@ -1371,6 +1318,8 @@ class ShellTools:
                 workspace_root=self._runtime.cwd,
                 workspace_dirs=workspace_dirs,
                 env=_approval_safe_sandbox_env() if sanitized else None,
+                env_remove=tuple(sorted(APPROVAL_SAFE_ENV_DROP)) if sanitized else (),
+                env_remove_prefixes=APPROVAL_SAFE_ENV_DROP_PREFIXES if sanitized else (),
             )
         except SandboxError as exc:
             _record_shell_error()

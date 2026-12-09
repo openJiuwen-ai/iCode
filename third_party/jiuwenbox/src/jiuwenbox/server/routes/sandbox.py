@@ -159,6 +159,8 @@ class ExecRequest(BaseModel):
     command: list[str]
     workdir: str | None = None
     env: dict[str, str] | None = None
+    env_remove: list[str] | None = None
+    env_remove_prefixes: list[str] | None = None
     stdin: str | None = None
     timeout_seconds: int | None = None
 
@@ -323,6 +325,8 @@ async def exec_in_sandbox(
                 command=list(request.command),
                 workdir=request.workdir,
                 env=request.env,
+                env_remove=tuple(request.env_remove) if request.env_remove else None,
+                env_remove_prefixes=tuple(request.env_remove_prefixes) if request.env_remove_prefixes else None,
                 stdin_data=stdin_data,
                 timeout=request.timeout_seconds,
             ),

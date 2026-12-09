@@ -163,6 +163,8 @@ class SandboxExecRequest:
     command: list[str]
     workdir: str | None = None
     env: dict[str, str] | None = None
+    env_remove: tuple[str, ...] | None = None
+    env_remove_prefixes: tuple[str, ...] | None = None
     stdin_data: bytes | None = None
     timeout: float | None = None
 
@@ -1128,6 +1130,8 @@ class SandboxManager:
             command=request.command,
             workdir=request.workdir,
             env=request.env,
+            env_remove=request.env_remove,
+            env_remove_prefixes=request.env_remove_prefixes,
             stdin_data=request.stdin_data,
             timeout=request.timeout,
         )

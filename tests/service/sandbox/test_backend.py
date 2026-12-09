@@ -628,6 +628,8 @@ async def test_exec_carries_the_requested_environment_overrides(monkeypatch: pyt
         "GIT_CONFIG_KEY_0": "core.pager",
         "GIT_CONFIG_VALUE_0": "cat",
     }
+    remove = ("BASH_ENV", "GIT_CONFIG_PARAMETERS")
+    prefixes = ("BASH_FUNC_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
     await run_shell(
         settings,
@@ -636,10 +638,14 @@ async def test_exec_carries_the_requested_environment_overrides(monkeypatch: pyt
         timeout_seconds=12,
         linux=True,
         env=pins,
+        env_remove=remove,
+        env_remove_prefixes=prefixes,
     )
 
     execs = [event for event in script.events if event[1].endswith("/exec")]
     assert execs[0][2]["env"] == pins
+    assert execs[0][2]["env_remove"] == list(remove)
+    assert execs[0][2]["env_remove_prefixes"] == list(prefixes)
 
 
 async def test_create_starts_when_the_new_sandbox_is_not_ready(monkeypatch: pytest.MonkeyPatch):
