@@ -380,7 +380,7 @@ class TurnFinalizer:
         waited_hook_operation_ids: list[str],
     ) -> bool:
         """Save the session, fire after-turn hooks, then drain turn hooks."""
-        interval = self._settings_handle.settings.approval_baseline_learn_every
+        interval = self._settings_handle.settings.approval_baseline_learning_interval_replies
         session_id = self._session.session_id
         due = False
         if not failed and interval > 0 and session_id is not None:
@@ -397,7 +397,7 @@ class TurnFinalizer:
             profile = self._current.manifest.active_profile
             if store is not None and profile is not None:
                 try:
-                    await self._turn_state.baseline_learner.submit(
+                    self._turn_state.baseline_learner.submit(
                         get_platform().config_dir, store.session_dir(session_id), session_id, profile
                     )
                 except Exception:

@@ -1,6 +1,6 @@
 # iCode 个性化权限审批
 
-`feature/personalized-approval` 分支让主智能体复用当前用户在同一工作区的审批偏好。例如，用户可以允许覆盖 `docs/` 直属的 Markdown 文件。只要目标文件已存在，内置 `write_file` 和受支持的 Bash 写入都可以匹配同一条规则。新建文件、追加内容和编辑局部文本各自需要对应的规则。
+本分支让主智能体复用当前用户在同一工作区的审批偏好。例如，用户可以允许覆盖 `docs/` 直属的 Markdown 文件。目标文件已存在时，内置 `write_file` 可使用这条覆盖规则。创建新文件和使用 `edit_file` 局部编辑分别需要创建规则和编辑规则。
 
 ## 在线审批如何使用规则
 
@@ -11,18 +11,11 @@
 | 工具调用 | 个性化审批的处理 |
 | --- | --- |
 | `write_file` 写入 `docs/guide.md`，并指定 `overwrite=true` | 识别为覆盖，命中规则 |
-| POSIX Bash 以单条固定文本命令覆盖同一文件，格式见下例 | 同样识别为覆盖，命中同一条规则 |
 | `edit_file` 替换该文件中的一段文字 | 识别为 `file.edit`，交回原审批 |
 | 写入尚不存在的 `docs/new.md`，或覆盖 `docs/api/guide.md` | 前者是新建，后者位于子目录，均交回原审批 |
-| 先 `cd docs` 再用 `&&` 连接写入命令 | 整条交回原审批 |
+| 通过 Shell 命令写入同一个文件 | 按 iCode 的 Shell 审批和执行设置处理 |
 
-支持的 Bash 写法使用固定相对路径和单引号包住的结束标记。下例中的 `>` 覆盖已有文件，换成 `>>` 则是追加。
-
-```bash
-cat <<'END' > docs/guide.md
-项目使用说明
-END
-```
+学习器只处理内置 `write_file` 和 `edit_file` 的审批记录。旧会话里的 Shell 调用也会跳过。旧版的 `file.append` 规则可以查看和撤销，不能再激活或放行调用。
 
 ## 从一次已保存的会话学习
 
@@ -30,12 +23,12 @@ END
 
 ```yaml
 approval:
-  baseline_learn_every: 1
+  baseline_learning_interval_replies: 1
 ```
 
-默认值为 `0`，只在手动运行 `learn` 时学习。设为 `3` 时，各会话在第 3、6、9 次成功保存回复后分别学习；恢复会话继续计数，新会话从零开始。工具调用和中断的回复不计数。手改配置后在 TUI 空闲时执行 `/reload`。也可在设置的“安全 → 审批”中修改。
+默认值 `0` 暂停自动学习。设为正整数后，每累计相应次数的成功保存回复就安排一次后台处理。同一会话的重复触发会合并。学习器先处理撤销，再对新增或变化的证据提出建议。**新规则须手动激活。**
 
-每次触发都从当时已保存的完整会话提取审批证据，使用会话当前模型和 `both` 锚点。若上一次提取仍在运行，本次快照进入后台队列。聊天可以继续，学习器按顺序处理每个快照。新规则仍需手动激活。
+聊天中的撤销要等自动或手动学习处理。需要立即停用时，先用 `icode approval baseline list` 查找 ID，再用 `icode approval baseline revoke RULE_ID` 撤销并确认。仅暂停当前会话时加上 `--session SESSION_ID`。详见[审批方式选择与计数规则](docs/zh-Hans/guides/configuration/approval.md#个性化审批基线)。
 
 也可以随时手动学习：
 
@@ -70,7 +63,15 @@ uv run pytest -n0 -q tests/service/approval/test_personalized_baselines.py
 
 [审批模式与个性化基线](docs/zh-Hans/guides/configuration/approval.md#个性化审批基线) · [查找已保存的会话](docs/zh-Hans/guides/daily-use/sessions.md)
 
+明确说“以后覆盖 `./docs/guide.md` 先问我”时，只会撤销匹配的覆盖许可。引用调用时的目录链接也会使用当时记录的物理目标。如果上一轮没有对应操作，或存在多个可能目标，请按规则 ID 撤销。
+
+存储为撤销预留了空间。如果写入失败且留下 `approval-baselines.paused` 或 `approval-baselines.blocked`，个性化放行会暂停。请先查看 `approval baseline list` 的提示，并按[恢复说明](docs/zh-Hans/guides/configuration/approval.md#个性化审批暂停时如何处理)核对撤销。
+
 ### 审阅候选证据
+
+共享反例先到时，学习器会过滤匹配的候选。候选已经存在时，匹配的共享反例会将它标为 `revoked`，保留原批准证据，并在 `candidate_withdrawal` 中记录一条触发撤销的反例。失效的会话候选不会自动变成会话拒绝。重放旧会话可以修正此前遗漏的候选。按 ID 手动重新激活后，同一反例不会再次撤销规则，新的反例仍会生效。
+
+`approval baseline list` 在 `shared_counterexamples` 中单独列出最多 64 条匹配的共享反例，包含路径和证据 ID。`shared_counterexample_count` 是匹配总数。审阅时请同时查看规则状态，已重新激活的规则也可能有历史反例。
 
 `approval baseline list` 中的 `details` 逐条显示批准来源、原始会话、用户消息引用和实际路径。`inference_types` 区分用户明确表达的持续偏好（`ongoing`）和从已批准调用推断的候选（`inferred`）。历史记录无法证明来源时显示 `unknown`。
 
@@ -80,4 +81,4 @@ uv run pytest -n0 -q tests/service/approval/test_personalized_baselines.py
 uv run icode approval baseline activate RULE_ID --selector 'docs/*.md'
 ```
 
-新审批在原调用中记录逻辑轮次、原始证据 ID 和当时已送达模型的用户消息引用。压缩和 fork 保留这些引用。缺少必要原文时跳过学习；旧格式会话仍支持有限提取。保存审阅元数据时使用版本 3，保存带证据 ID 的共享反例时使用版本 4。旧规则保留原 ID、作用域和状态。
+新审批在原调用中记录逻辑轮次、原始证据 ID 和当时已送达模型的用户消息引用。压缩和 fork 保留这些引用。缺少必要原文时跳过学习；旧格式会话仍支持有限提取。版本 3 保存审阅元数据，版本 4 保存共享反例 ID，版本 5 单独保存会话撤销 ID。每条规则最多展示 64 条证据，较早的撤销仍可去重。旧规则保留原 ID、作用域和状态。升级时只能导入旧文件中仍然存在的撤销 ID。

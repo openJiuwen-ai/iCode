@@ -19,8 +19,10 @@ from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
 from chrys.kernel import Content, Message
-from chrys.service.approval.baseline_learning import learn, read_examples
-from chrys.service.approval.baselines import BaselineStore, Rule, path_pattern
+from chrys.service.approval.baseline_history import read_examples
+from chrys.service.approval.baseline_learning import learn
+from chrys.service.approval.baseline_rules import Rule, path_pattern
+from chrys.service.approval.baselines import BaselineStore
 from chrys.service.context.providers.history import CompressibleHistoryProvider
 from chrys.service.session.history import SessionHistoryManager, stamp_history_item_ids
 from chrys.service.state.serializers import serialize_state
@@ -81,6 +83,10 @@ async def _replay(config, folder, history):
         ("刚才 docs/guide.md 的操作还是问我\uff0c不要免审。", True),
         ("Ask me before editing docs/guide.md.", True),
         ("Ask me first for that action.", True),
+        ("Ask me before editing that file again", True),
+        ("以后修改这个文件先问我", True),
+        ("Don't ask me before editing that file again.", False),
+        ("以后修改这个文件不要再问我\uff0c直接允许。", False),
         ("下次这个操作还是先问我。", True),
         ("不要再修改 docs/guide.md。", True),
         ("以后 docs/guide.md 不要再询问\uff0c直接允许修改。", False),
@@ -97,9 +103,10 @@ async def test_followup_controls_the_persisted_rule(session, tmp_path, marker, i
         str(tmp_path), "docs", "file.edit", "docs/guide.md", path_pattern("docs/guide.md"), "active", ("prior",)
     )
     store = BaselineStore(config)
-    store.update([rule])
+    store.propose([replace(rule, state="candidate")])
+    store.activate(rule.id)
     approval = "baseline_approved" if withdraw else "user_approved"
-    source = "baseline" if withdraw else "approved"
+    kind = "baseline" if withdraw else "approval"
     history.messages.extend([Message("user", ["update the guide"]), _call(tmp_path, rule.selector, "op1", approval)])
     if marker in {"interrupted", "interrupted_then_normal"}:
         history.insert_interrupted_marker()
@@ -108,11 +115,11 @@ async def test_followup_controls_the_persisted_rule(session, tmp_path, marker, i
     history.messages.append(Message("user", [instruction]))
     for _ in range(2):
         examples = await _replay(config, folder, history)
-        assert [x.source for x in examples] == ([source, "negative"] if withdraw else [source])
+        assert [x.kind for x in examples] == ([kind, "negative"] if withdraw else [kind])
         assert store.load()[0].state == ("revoked" if withdraw else "active")
     # A spurious persisted counterexample would also suppress a new overlapping proposal.
     broader = replace(rule, selector="docs/*.md", pattern=path_pattern("docs/*.md"), state="candidate")
-    store.update([broader])
+    store.propose([broader])
     assert any(r.id == broader.id for r in store.load()) is not withdraw
 
 
@@ -128,14 +135,14 @@ def test_reference_does_not_revoke_another_call_or_cross_an_empty_turn(session, 
     history.insert_turn_marker()
     history.messages.append(Message("user", ["刚才 docs/a.md 的操作还是问我。"]))
     _save(folder, history)
-    assert [e.path for e in read_examples(folder) if e.source == "negative"] == ["docs/a.md"]
+    assert [e.path for e in read_examples(folder) if e.kind == "negative"] == ["docs/a.md"]
     history.messages[-1] = Message("user", ["Ask me first for that action."])
     _save(folder, history)
-    assert not [e for e in read_examples(folder) if e.source == "negative"]
+    assert not [e for e in read_examples(folder) if e.kind == "negative"]
     history.insert_turn_marker()
     history.messages.append(Message("user", ["请不要修改 docs/b.md。"]))
     _save(folder, history)
-    assert not [e for e in read_examples(folder) if e.source == "negative"]
+    assert not [e for e in read_examples(folder) if e.kind == "negative"]
 
 
 async def test_learner_replays_originals_across_multiple_compressions(session, tmp_path):
@@ -171,15 +178,16 @@ async def test_learner_replays_originals_across_multiple_compressions(session, t
         store = BaselineStore(config)
         if marker:
             store.path.rename(config / f"rules-before-{marker}.json")
-        store.update([rule])
+        store.propose([replace(rule, state="candidate")])
+        store.activate(rule.id)
         examples = await _replay(config, folder, history)
         if expected is None:
             expected = examples
         assert examples == expected
-        assert [(e.source, e.path) for e in examples] == [
+        assert [(e.kind, e.path) for e in examples] == [
             ("negative", "docs/private.md"),
-            ("auto", "docs/public.md"),
-            ("auto", "README.md"),
+            ("approval", "docs/public.md"),
+            ("approval", "README.md"),
         ]
         assert {(r.selector, r.state, tuple(r.evidence)) for r in store.load()} == {
             ("docs/*.md", "revoked", ("old",)),
@@ -213,10 +221,10 @@ def test_bare_permission_word_is_not_a_filename_reference(session, tmp_path):
     history.insert_turn_marker()
     history.messages.append(Message("user", ["never ask me"]))
     _save(folder, history)
-    assert [e.source for e in read_examples(folder)] == ["baseline"]
+    assert [e.kind for e in read_examples(folder)] == ["baseline"]
     history.messages[-1] = Message("user", ["Ask me before editing `never`."])
     _save(folder, history)
-    assert [e.source for e in read_examples(folder)] == ["baseline", "negative"]
+    assert [e.kind for e in read_examples(folder)] == ["baseline", "negative"]
 
 
 def test_live_withdrawal_can_refer_to_an_archived_turn(session, tmp_path):
@@ -228,7 +236,7 @@ def test_live_withdrawal_can_refer_to_an_archived_turn(session, tmp_path):
     history.messages.append(Message("user", ["Ask me first for that action."]))
     _save(folder, history)
     expected = read_examples(folder)
-    assert [e.source for e in expected] == ["baseline", "negative"]
+    assert [e.kind for e in expected] == ["baseline", "negative"]
     CompressibleHistoryProvider.compress(history.state, "turn_1", "No approval information.")
     _save(folder, history)
     assert read_examples(folder) == expected
@@ -249,7 +257,8 @@ async def test_scoped_correction_leaves_other_sessions_and_files_usable(
     config, folder, history, _ = session
     rule = Rule(str(tmp_path), "docs", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "active", ("old",))
     store = BaselineStore(config)
-    store.update([rule])
+    store.propose([replace(rule, state="candidate")])
+    store.activate(rule.id)
     call = _call(tmp_path, "docs/public.md", "a", "baseline_approved")
     approval = call.contents[0].additional_properties["_approval"]
     action = json.loads(approval["baseline_action"])
@@ -259,14 +268,14 @@ async def test_scoped_correction_leaves_other_sessions_and_files_usable(
     history.messages.append(Message("user", [query]))
     for _ in range(2):
         examples = await _replay(config, folder, history)
-        assert [(e.source, e.session_only) for e in examples][-1] == ("negative", local)
+        assert [(e.kind, e.session_only) for e in examples][-1] == ("negative", local)
         assert not store.matching(rule.root, "docs", "file.edit", "docs/public.md", _SESSION)
         other = store.matching(rule.root, "docs", "file.edit", "docs/public.md", "000000000001")
         sibling = store.matching(rule.root, "docs", "file.edit", "docs/other.md", _SESSION)
         assert other == sibling == ((rule.id,) if local else ())
     if local:
         exception = next(r for r in store.load() if r.session_id == _SESSION)
-        store.update([], activate=exception.id)
+        store.activate(exception.id)
         await _replay(config, folder, history)
         assert store.matching(rule.root, "docs", "file.edit", "docs/public.md", _SESSION) == (exception.id,)
 
@@ -307,7 +316,8 @@ async def test_rejection_after_a_session_pause_stays_local(session, tmp_path):
     config, folder, history, _ = session
     store = BaselineStore(config)
     rule = Rule(str(tmp_path), "docs", "file.edit", "doc.md", path_pattern("doc.md"), "active", ("old",))
-    store.update([rule])
+    store.propose([replace(rule, state="candidate")])
+    store.activate(rule.id)
     call = _call(tmp_path, "doc.md", "asked-again", "user_rejected")
     approval = call.contents[0].additional_properties["_approval"]
     action = json.loads(approval["baseline_action"])
@@ -322,14 +332,15 @@ async def test_shared_withdrawal_replay_preserves_later_manual_activation(sessio
     config, folder, history, _ = session
     store = BaselineStore(config)
     rule = Rule(str(tmp_path), "docs", "file.edit", "*.md", path_pattern("*.md"), "active", ("old",))
-    store.update([rule])
+    store.propose([replace(rule, state="candidate")])
+    store.activate(rule.id)
     for operation in ("first", "second"):
         history.messages.extend(
             [Message("user", ["update the guide"]), _call(tmp_path, "doc.md", operation, "user_rejected")]
         )
         await _replay(config, folder, history)
         assert store.load()[0].state == "revoked"
-        store.update([], activate=rule.id)
+        store.activate(rule.id)
         await _replay(config, folder, history)
         assert store.load()[0].state == "active"
 
@@ -355,7 +366,7 @@ async def test_legacy_fork_baseline_calls_need_local_provenance(session, tmp_pat
     stamp_history_item_ids(state)
     await sessions.save_session(child, state)
     call, correction = read_examples(sessions.session_dir(child))
-    assert (call.source, call.path) == ("baseline", "child.md")
+    assert (call.kind, call.path) == ("baseline", "child.md")
     assert correction.session_withdrawal().session_id == call.session_id
 
 
@@ -404,13 +415,27 @@ async def test_missing_reference_and_future_record_version_do_not_learn_from_sum
     assert read_examples(folder) == []
 
 
-async def test_automatic_learning_snapshots_each_trigger_and_keeps_candidates_inert(session, tmp_path):
+async def test_automatic_learning_coalesces_triggers_and_keeps_candidates_inert(session, tmp_path, monkeypatch):
     import asyncio
 
     from chrys.service.approval.auto_learning import AutoBaselineLearner
     from chrys.service.profiles.models.schema import ModelProfile
 
     config, folder, history, model = session
+    from chrys.service.approval import session_learning
+
+    reads = []
+    original = session_learning.saved_examples
+
+    def observe_read(config_dir, path, selected):
+        reads.append(selected)
+        return original(config_dir, path, selected)
+
+    monkeypatch.setattr(session_learning, "saved_examples", observe_read)
+    store = BaselineStore(config)
+    existing = Rule(str(tmp_path), "docs", "file.edit", "private.md", path_pattern("private.md"), "candidate", ("old",))
+    store.propose([existing])
+    store.activate(existing.id)
     learner = AutoBaselineLearner()
     profile = ModelProfile(id="review", name="Review", provider="mock")
     started, release = asyncio.Event(), asyncio.Event()
@@ -428,27 +453,32 @@ async def test_automatic_learning_snapshots_each_trigger_and_keeps_candidates_in
     model.side_effect = suggest
     history.messages.append(Message("user", ["update the files"]))
     _save(folder, history)
-    await learner.submit(config, folder, _SESSION, profile)
+    learner.submit(config, folder, _SESSION, profile)
     await learner.drain()
     model.assert_not_awaited()
 
     history.messages.append(_call(tmp_path, "a.md", "op1", "user_approved"))
     _save(folder, history)
-    await learner.submit(config, folder, _SESSION, profile)
+    learner.submit(config, folder, _SESSION, profile)
     await asyncio.wait_for(started.wait(), timeout=5)
+    history.messages.append(_call(tmp_path, "private.md", "denied", "user_rejected"))
+    _save(folder, history)
+    learner.submit(config, folder, _SESSION, profile)
     history.messages.append(_call(tmp_path, "b.md", "op2", "user_approved"))
     _save(folder, history)
     try:
-        await asyncio.wait_for(learner.submit(config, folder, _SESSION, profile), timeout=5)
+        for _ in range(10):
+            learner.submit(config, folder, _SESSION, profile)
         assert inputs == [["a.md"]]
     finally:
         release.set()
     await learner.drain()
-    assert inputs[0] == ["a.md"]
-    assert "b.md" in [path for batch in inputs[1:] for path in batch]
+    assert len(reads) == 3
+    assert inputs == [["a.md"], ["b.md"]]
     assert {(r.selector, r.state) for r in BaselineStore(config).load()} == {
         ("a.md", "candidate"),
         ("b.md", "candidate"),
+        ("private.md", "revoked"),
     }
 
 
@@ -472,16 +502,19 @@ async def test_saved_learning_count_survives_resume_resets_on_fork_and_rolls_bac
 @pytest.mark.parametrize("failure", ["invalid", "timeout", "client"])
 @pytest.mark.parametrize("local", [True, False])
 async def test_withdrawals_survive_failed_candidate_extraction(session, tmp_path, monkeypatch, failure, local):
-    from chrys.service.approval.baseline_learning import Example
+    from chrys.service.approval.baseline_evidence import Example
     from chrys.service.approval.session_learning import learn_examples
     from chrys.service.profiles.models.schema import ModelProfile
 
     config, _, _, model = session
     store = BaselineStore(config)
     rule = Rule(str(tmp_path), "docs", "file.edit", "doc.md", path_pattern("doc.md"), "active", ("old",))
-    store.update([rule])
-    withdrawal = Example("w", 1, "ask me", rule.root, "docs", "file.edit", "doc.md", "negative", _SESSION, local)
-    positive = replace(withdrawal, id="p", path="other.md", source="user")
+    store.propose([replace(rule, state="candidate")])
+    store.activate(rule.id)
+    withdrawal = Example(
+        "w", 1, "ask me", rule.root, "docs", "file.edit", "doc.md", "user", _SESSION, local, kind="negative"
+    )
+    positive = replace(withdrawal, id="p", path="other.md", kind="approval")
     if failure == "invalid":
         model.return_value = SimpleNamespace(text="{")
         error = ValueError
@@ -518,7 +551,7 @@ def test_whole_paths_disambiguate_withdrawals(session, tmp_path, quoted, targets
     history.insert_turn_marker()
     history.messages.append(Message("user", [f"Ask me before editing {refs}."]))
     _save(folder, history)
-    assert [e.path for e in read_examples(folder) if e.source == "negative"] == (
+    assert [e.path for e in read_examples(folder) if e.kind == "negative"] == (
         list(targets) if len(targets) == 1 else []
     )
 
@@ -569,15 +602,16 @@ async def test_fork_keeps_withdrawal_with_the_message_author(session, tmp_path, 
     owner = _SESSION if inherited_correction else session_id_key(child)
     store = BaselineStore(config)
     shared = Rule(str(tmp_path), "docs", "file.edit", "doc.md", path_pattern("doc.md"), "active", ("old",))
-    store.update([shared])
+    store.propose([replace(shared, state="candidate")])
+    store.activate(shared.id)
     evidence = []
     for sid in (child, grandchild, child):
         rows = read_examples(sessions.session_dir(sid))
         positive, negative = rows
-        assert positive.session_id == _SESSION and positive.source == source
-        assert negative.source == "negative" and negative.session_id == owner
+        assert positive.session_id == _SESSION and positive.kind == ("baseline" if source == "baseline" else "approval")
+        assert negative.kind == "negative" and negative.session_id == owner
         evidence.append((negative.id, negative.user_message_refs))
-        store.update([], session_withdrawals=(negative.session_withdrawal(),))
+        store.withdraw((), (negative.session_withdrawal(),))
     assert len(set(evidence)) == 1
     for sid in (_SESSION, child, grandchild):
         expected = () if session_id_key(sid) == owner else (shared.id,)
@@ -623,7 +657,7 @@ async def test_learner_honors_close_deadline_during_model_cleanup(session, tmp_p
     learner = auto_learning.AutoBaselineLearner()
     profile = ModelProfile(id="review", name="Review", provider="mock")
     monkeypatch.setattr(auto_learning, "_CLOSE_TIMEOUT_SECONDS", 0)
-    await learner.submit(config, folder, _SESSION, profile)
+    learner.submit(config, folder, _SESSION, profile)
     try:
         await wait_for(entered.is_set)
         await asyncio.wait_for(learner.close(), timeout=2)
@@ -632,3 +666,374 @@ async def test_learner_honors_close_deadline_during_model_cleanup(session, tmp_p
     finally:
         release.set()
         await learner.close()
+
+
+@pytest.mark.parametrize("decider", ["user", "judge", "auto", "baseline"])
+@pytest.mark.parametrize("local", [False, True])
+async def test_verified_correction_supplies_its_own_context(session, tmp_path, decider, local):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "*.md", path_pattern("*.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    op = new_analytics_id()
+    call = _call(tmp_path, "guide.md", op, f"{decider}_approved")
+    approval = call.contents[0].additional_properties["_approval"]
+    approval["authorization"] = json.dumps(
+        {
+            "schema_version": 1,
+            "origin_evidence_id": op,
+            "origin_session_id": _SESSION,
+            "turn_id": new_analytics_id(),
+            "call_id": op,
+            "decision_source": decider,
+            "decision": "approved",
+            "arguments_modified": False,
+            "user_message_refs": [new_analytics_id()],
+            "approved_action": json.loads(approval["baseline_action"]),
+        }
+    )
+    history.messages.extend([Message("user", ["unrelated text"]), call])
+    history.insert_turn_marker()
+    scope = "this session" if local else "this workspace"
+    history.messages.append(Message("user", [f"For {scope}, ask me before editing guide.md."]))
+    original, correction = await _replay(config, folder, history)
+    assert original.context == "missing" and not original.can_suggest
+    assert correction.context == "recorded" and correction.can_withdraw
+    assert correction.decision_source == "user" and correction.user_message_refs != original.user_message_refs
+    assert not store.matching(rule.root, "docs", rule.operation, "guide.md", _SESSION)
+    assert bool(store.matching(rule.root, "docs", rule.operation, "guide.md", "123456789abc")) is local
+    model.assert_not_awaited()
+
+
+async def test_auto_replay_skips_processed_evidence_but_applies_new_withdrawals(session, tmp_path):
+    from chrys.service.approval.auto_learning import AutoBaselineLearner
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, history, model = session
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    history.messages.extend([Message("user", ["edit"]), _call(tmp_path, "guide.md", "one", "user_approved")])
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    for iteration in range(2):
+        if iteration:
+            history.insert_turn_marker()
+            history.messages.append(Message("user", ["Ask me before editing guide.md."]))
+        _save(folder, history)
+        learner = AutoBaselineLearner()
+        learner.submit(config, folder, _SESSION, profile)
+        await learner.drain()
+        await learner.close()
+        assert store.load()[0].state == ("revoked" if iteration else "active")
+    model.assert_awaited_once()
+
+
+async def test_auto_retry_only_revisits_failed_batches(session, tmp_path):
+    from chrys.service.approval.baseline_evidence import Example
+    from chrys.service.approval.session_learning import learn_examples
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, _, model = session
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    store = BaselineStore(config)
+    checkpoint = folder / "approval-learning.json"
+    first = Example("one", 1, "edit", str(tmp_path), "docs", "file.edit", "a.md", "user")
+    second = replace(first, id="two", turn=2, path="b.md")
+    empty = SimpleNamespace(text="[]")
+    model.side_effect = [empty, TimeoutError(), empty, empty]
+    with pytest.raises(TimeoutError):
+        await learn_examples([first, second], store, profile, "both", checkpoint=checkpoint)
+    await learn_examples([first, second], store, profile, "both", checkpoint=checkpoint)
+    await learn_examples(
+        [replace(first, query="different guidance"), second], store, profile, "both", checkpoint=checkpoint
+    )
+    assert [json.loads(call.args[1][-1].text)["calls"][0]["id"] for call in model.await_args_list] == [
+        "one",
+        "two",
+        "two",
+        "one",
+    ]
+
+
+async def test_interval_changes_keep_saved_progress_until_next_success():
+    from chrys.service.approval.auto_learning import save_counted_reply
+
+    state = {}
+    save = AsyncMock(return_value=True)
+    assert await save_counted_reply(state, _SESSION, 4, save) == (True, False)
+    assert await save_counted_reply(state, _SESSION, 5, save) == (True, False)
+    assert await save_counted_reply(state, _SESSION, 1, AsyncMock(return_value=False)) == (False, False)
+    assert await save_counted_reply(state, _SESSION, 2, save) == (True, True)
+    assert await save_counted_reply(state, _SESSION, 2, save) == (True, False)
+
+
+def test_saved_shell_authorization_is_ignored_even_with_a_matching_file_action(session, tmp_path):
+    from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+
+    _, folder, history, _ = session
+    user = Message("user", ["Update the guide"])
+    op = new_analytics_id()
+    shell = Content.from_function_call(op, "bash", arguments={"command": "echo hello"})
+    shell.additional_properties[OPERATION_ID_KEY] = op
+    shell.additional_properties["_approval"] = {
+        "status": "user_approved",
+        "authorization": json.dumps(
+            {
+                "schema_version": 1,
+                "origin_evidence_id": op,
+                "origin_session_id": _SESSION,
+                "call_id": op,
+                "turn_id": new_analytics_id(),
+                "user_message_refs": [ensure_analytics_item_id(user.additional_properties)],
+                "decision_source": "user",
+                "decision": "approved",
+                "arguments_modified": False,
+                "approved_action": {
+                    "version": 1,
+                    "root": str(tmp_path),
+                    "workspace": "",
+                    "operation": "file.overwrite",
+                    "path": "guide.md",
+                },
+            }
+        ),
+    }
+    history.messages.extend([user, Message("assistant", [shell]), _call(tmp_path, "guide.md", "file", "auto_approved")])
+    _save(folder, history)
+    assert [(e.path, e.operation) for e in read_examples(folder)] == [("guide.md", "file.edit")]
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["Ask me first for that action."]))
+    _save(folder, history)
+    assert not [e for e in read_examples(folder) if e.kind == "negative"]
+    history.messages[-1] = Message("user", ["Ask me before editing guide.md."])
+    _save(folder, history)
+    assert [e.path for e in read_examples(folder) if e.kind == "negative"] == ["guide.md"]
+
+
+@pytest.mark.parametrize("same_file", [True, False])
+@pytest.mark.parametrize("named", [True, False])
+async def test_correction_resolves_case_aliases_without_guessing_between_files(
+    session, tmp_path, monkeypatch, same_file, named
+):
+    import os
+
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    history.messages.extend(
+        [
+            Message("user", ["Edit the guide"]),
+            _call(tmp_path, "docs/Guide.md", "first", "baseline_approved"),
+            _call(tmp_path, "docs/guide.md", "second", "baseline_approved"),
+        ]
+    )
+    history.insert_turn_marker()
+    target = "docs/guide.md" if named else "that file"
+    history.messages.append(Message("user", [f"Ask me before editing {target} again."]))
+    original = os.path.samefile
+
+    def samefile(left, right):
+        if str(left).casefold() == str(right).casefold() == str(tmp_path / "docs/guide.md").casefold():
+            return same_file
+        return original(left, right)
+
+    monkeypatch.setattr(os.path, "samefile", samefile)
+    examples = await _replay(config, folder, history)
+    corrections = [e for e in examples if e.can_withdraw]
+    assert len(corrections) == int(named or same_file)
+    if named:
+        assert corrections[0].path == "docs/guide.md"
+    assert store.load()[0].state == ("revoked" if named or same_file else "active")
+    model.assert_not_awaited()
+
+
+async def test_model_switch_keeps_successful_evidence_and_processes_new_withdrawals(session, tmp_path):
+    from chrys.service.approval.baseline_evidence import Example
+    from chrys.service.approval.session_learning import learn_examples
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, _, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "*.md", path_pattern("*.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    checkpoint = folder / "approval-learning.json"
+    first = Example("one", 1, "edit", str(tmp_path), "docs", "file.edit", "a.md", "user")
+    second = replace(first, id="two", turn=2, path="b.md")
+    denial = replace(first, id="three", turn=3, kind="negative")
+    for name, examples in (("a", [first]), ("b", [first]), ("a", [first, second, denial])):
+        profile = ModelProfile(id=name, name=name, provider="mock")
+        await learn_examples(examples, store, profile, "both", checkpoint=checkpoint)
+    assert [json.loads(c.args[1][-1].text)["calls"][0]["id"] for c in model.await_args_list] == ["one", "one", "two"]
+    assert store.load()[0].state == "revoked"
+
+
+def test_checkpoint_bounds_old_fingerprints_but_keeps_current_evidence(tmp_path, monkeypatch):
+    from chrys.service.approval import session_learning
+
+    path = tmp_path / "approval-learning.json"
+    monkeypatch.setattr(session_learning, "_MAX_OTHER_FINGERPRINTS", 2)
+    session_learning._save_progress(path, {"a", "b", "c"})
+    session_learning._save_progress(path, {"d", "e", "f"})
+    assert json.loads(path.read_text()) == ["b", "c", "d", "e", "f"]
+
+
+def _observed_file_call(root, operation, path, requested=None):
+    name = "edit_file" if operation == "file.edit" else "write_file"
+    op = new_analytics_id()
+    call = Content.from_function_call(op, name, arguments={"path": requested or path})
+    action = {"version": 1, "root": str(root), "workspace": "docs", "operation": operation, "path": path}
+    if requested is not None:
+        action["requested_path"] = requested
+    call.additional_properties[OPERATION_ID_KEY] = op
+    call.additional_properties["_approval"] = {"status": "baseline_approved", "baseline_action": json.dumps(action)}
+    return Message("assistant", [call])
+
+
+@pytest.mark.parametrize(
+    ("instruction", "expected"),
+    [
+        ("以后覆盖 `docs/edit.md` 先问我", "file.overwrite"),
+        ("以后编辑 docs/edit.md 先问我", "file.edit"),
+        ("以后新建 docs/edit.md 先问我", "file.create"),
+        ("Ask me before overwriting that file again.", "file.overwrite"),
+        ("Ask me before editing docs/edit.md.", "file.edit"),
+        ("Ask me before creating docs/edit.md.", "file.create"),
+        ("以后修改 docs/edit.md 先问我", None),
+        ("Ask me before writing docs/edit.md.", None),
+        ("Don't ask me before overwriting docs/edit.md.", None),
+    ],
+)
+async def test_withdrawal_uses_explicit_operation_before_checking_ambiguity(session, tmp_path, instruction, expected):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    history.messages.append(Message("user", ["Update the guide"]))
+    for operation in ("file.create", "file.edit", "file.overwrite"):
+        rule = Rule(str(tmp_path), "docs", operation, "docs/*.md", path_pattern("docs/*.md"), "candidate", ("prior",))
+        store.propose([rule])
+        store.activate(rule.id)
+        history.messages.append(_observed_file_call(tmp_path, operation, "docs/edit.md"))
+    history.insert_turn_marker()
+    history.messages.append(Message("user", [instruction]))
+    rows = await _replay(config, folder, history)
+    assert [e.operation for e in rows if e.can_withdraw] == ([expected] if expected else [])
+    assert {r.operation for r in store.load() if r.state == "revoked"} == ({expected} if expected else set())
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("instruction", ["以后覆盖 docs/guide.md 先问我", "Ask me before creating that file."])
+def test_withdrawal_never_substitutes_the_only_observed_operation(session, tmp_path, instruction):
+    _, folder, history, _ = session
+    history.messages.extend([Message("user", ["Edit"]), _observed_file_call(tmp_path, "file.edit", "docs/guide.md")])
+    history.insert_turn_marker()
+    history.messages.append(Message("user", [instruction]))
+    _save(folder, history)
+    assert [e.kind for e in read_examples(folder)] == ["baseline"]
+
+
+@pytest.mark.parametrize("quoted", [True, False])
+@pytest.mark.parametrize("spelling", ["relative", "dot", "absolute", "outside", "traversal"])
+async def test_withdrawal_normalizes_paths_within_original_root(session, tmp_path, quoted, spelling):
+    config, folder, history, _ = session
+    path = "docs/guide.md"
+    name = {
+        "relative": path,
+        "dot": "./" + path,
+        "absolute": str(tmp_path / path),
+        "outside": str(tmp_path.parent / path),
+        "traversal": "other/../" + path,
+    }[spelling]
+    if quoted:
+        name = f"`{name}`"
+    history.messages.extend([Message("user", ["Edit"]), _observed_file_call(tmp_path, "file.edit", path)])
+    history.insert_turn_marker()
+    history.messages.append(Message("user", [f"Ask me before editing {name}."]))
+    rows = await _replay(config, folder, history)
+    assert [e.path for e in rows if e.can_withdraw] == ([] if spelling in {"outside", "traversal"} else [path])
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_withdrawal_uses_saved_alias_after_parent_link_changes(session, tmp_path, legacy):
+    from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+    from chrys.service.approval.actions import parse_action
+
+    config, folder, history, _ = session
+    for name in ("original", "other"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "guide.md").write_text(name)
+    link = tmp_path / "alias"
+    try:
+        link.symlink_to(tmp_path / "original", target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory links unavailable")
+    requested = "alias/guide.md"
+    action = parse_action("edit_file", {"path": requested}, str(tmp_path))
+    assert action and action.path == "original/guide.md"
+    user = Message("user", ["Edit the guide"])
+    call = _observed_file_call(tmp_path, action.operation, action.path, requested)
+    content = call.contents[0]
+    approval = content.additional_properties["_approval"]
+    observed = json.loads(approval["baseline_action"])
+    if legacy:
+        del observed["requested_path"]
+    else:
+        assert action.requested_path == requested
+        # The captured spelling survives subsequent argument edits or redaction.
+        content.arguments = {"path": "changed.md"}
+    approval["authorization"] = json.dumps(
+        {
+            "schema_version": 1,
+            "origin_evidence_id": content.call_id,
+            "origin_session_id": _SESSION,
+            "call_id": content.call_id,
+            "turn_id": new_analytics_id(),
+            "user_message_refs": [ensure_analytics_item_id(user.additional_properties)],
+            "decision_source": "baseline",
+            "decision": "approved",
+            "arguments_modified": False,
+            "approved_action": observed,
+        }
+    )
+    store = BaselineStore(config)
+    for path in ("original/guide.md", "other/guide.md"):
+        rule = Rule(str(tmp_path), "docs", "file.edit", path, path_pattern(path), "candidate", ("prior",))
+        store.propose([rule])
+        store.activate(rule.id)
+    history.messages.extend([user, call])
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["Ask me before editing `alias/guide.md`."]))
+    link.unlink()
+    link.symlink_to(tmp_path / "other", target_is_directory=True)
+    rows = await _replay(config, folder, history)
+    assert [e.path for e in rows if e.can_withdraw] == ["original/guide.md"]
+    assert {r.selector: r.state for r in store.load()} == {"original/guide.md": "revoked", "other/guide.md": "active"}
+
+
+async def test_saved_correction_retires_a_learned_candidate_but_replay_respects_reactivation(session, tmp_path):
+    config, folder, history, model = session
+    query = "Always allow editing docs/*.md"
+    history.messages.extend([Message("user", [query]), _call(tmp_path, "docs/guide.md", "op1", "user_approved")])
+    _save(folder, history)
+    (positive,) = read_examples(folder)
+    model.return_value = SimpleNamespace(
+        text=json.dumps([{"call": positive.id, "selector": "docs/*.md", "duration": "ongoing", "quote": query}])
+    )
+    await _replay(config, folder, history)
+    store = BaselineStore(config)
+    (candidate,) = store.load()
+    assert candidate.state == "candidate"
+    assert candidate.selector == "docs/*.md"
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["For this workspace, ask me before editing docs/guide.md."]))
+    _, correction = await _replay(config, folder, history)
+    (retired,) = store.load()
+    assert retired.state == "revoked"
+    assert retired.candidate_withdrawal == correction.counterexample()
+    assert retired.details == candidate.details
+    store.activate(candidate.id)
+    await _replay(config, folder, history)
+    assert store.matching(candidate.root, candidate.workspace, candidate.operation, "docs/guide.md") == (candidate.id,)

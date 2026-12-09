@@ -1460,10 +1460,11 @@ msgstr ""
 msgid "settings.approval.auto_review.label"
 msgstr ""
 
-#. English: Learn approval baselines every N replies (0 = off)
-#. chrys-meta={"fingerprint":"c277586caf1d6a0677447bb69a351d23df01b0297a40bd1b8ba4635615ebb153","multiline":false,"placeholders":[]}
+#. English: Suggest rules every N saved main replies (0 = off, activate
+#. manually)
+#. chrys-meta={"fingerprint":"43ddc06ee0646ed1741eecb7a84ce99dcb89f23317c066cb3dffef83ab658c1a","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
-msgid "settings.approval.baseline_learn_every.label"
+msgid "settings.approval.baseline_learning_interval_replies.label"
 msgstr ""
 
 #. English: Default approval mode

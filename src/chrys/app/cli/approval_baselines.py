@@ -62,6 +62,12 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
     if not result.examples:
         sys.stdout.write("No supported approval evidence in this session.\n")
         return 0
+    withdrawals = sum(item.can_withdraw for item in examples)
+    sys.stdout.write(
+        f"Recognized {withdrawals} withdrawal record(s), including any previously processed. "
+        "Check rule states with 'approval baseline list'. If a request was ambiguous, "
+        "use 'approval baseline revoke RULE_ID' directly.\n"
+    )
     sys.stdout.write(
         f"Validated {result.suggestions} baseline suggestion(s); use 'approval baseline list' to inspect current states.\n"
     )
@@ -69,7 +75,14 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog=f"{APP_COMMAND} approval baseline")
+    parser = argparse.ArgumentParser(
+        prog=f"{APP_COMMAND} approval baseline",
+        description=(
+            "Learning proposes rules for review and processes recorded withdrawals. "
+            "Use activate to grant permission. For immediate withdrawal use revoke RULE_ID, "
+            "optionally with --session SESSION_ID."
+        ),
+    )
     actions = parser.add_subparsers(dest="action")
     actions.add_parser("list", help="Show rules, states, regex and evidence as JSON")
     for action in ("activate", "revoke"):
@@ -84,7 +97,7 @@ def main(argv: list[str]) -> int:
             target.add_argument(
                 "--workspace", help="Bind a legacy rule to a workspace by name or ID when activating it"
             )
-    collect = actions.add_parser("learn", help="Extract rules from a saved session")
+    collect = actions.add_parser("learn", help="Propose candidates and apply recorded withdrawals from a saved session")
     collect.add_argument("--session", required=True)
     collect.add_argument("--model", required=True, help="An existing iCode model profile ID")
     collect.add_argument("--anchors", choices=("query", "call", "both"), default="both")
@@ -93,18 +106,24 @@ def main(argv: list[str]) -> int:
     config_dir = get_platform().config_dir
     store = BaselineStore(config_dir)
     try:
+        if reason := store.pause_reason():
+            sys.stderr.write(f"{reason}\n")
         if args.action == "learn":
             return asyncio.run(_learn(config_dir, store, args))
         session = None
         if args.action in {"activate", "revoke"} and args.session is not None:
             session = _scope_session_id(config_dir, args.session)
         if args.action == "revoke":
-            store.update([], revoke=args.id, session_id=session)
+            rule = store.revoke(args.id, session_id=session)
+            sys.stdout.write(
+                f"Revoked {rule.id} ({rule.scope}) for {rule.operation} {rule.selector}. Other grants may still apply.\n"
+            )
         elif args.action == "activate":
             workspace = None
             if args.workspace is not None:
                 workspace, _ = resolve_workspace_selector(args.workspace)
-            store.update([], activate=args.id, bind_workspace=workspace, session_id=session, selector=args.selector)
+            rule = store.activate(args.id, bind_workspace=workspace, session_id=session, selector=args.selector)
+            sys.stdout.write(f"Activated {rule.id} ({rule.scope}) for {rule.operation} {rule.selector}.\n")
         else:
             sys.stdout.write(
                 json.dumps(
@@ -116,8 +135,13 @@ def main(argv: list[str]) -> int:
                             "inference_types": r.inference_types,
                             "generalization": r.generalization,
                             "details": [asdict(e) for e in r.review_evidence()],
+                            "candidate_withdrawal": r.candidate_withdrawal._asdict()
+                            if r.candidate_withdrawal
+                            else None,
+                            "shared_counterexamples": [sample._asdict() for sample in conflicts],
+                            "shared_counterexample_count": count,
                         }
-                        for r in store.load()
+                        for r, conflicts, count in store.review()
                     ],
                     ensure_ascii=True,
                     indent=2,

@@ -72,6 +72,7 @@ from chrys.service.agent_middleware.events.hook_dispatch import (
     get_call_id,
     get_tool_invocation_order,
 )
+from chrys.service.approval.actions import BASELINE_TOOLS
 from chrys.service.approval.arbitration import ApprovalDecisionArbiter, ApprovalJudgeInput
 from chrys.service.approval.correlation import OneShotCorrelation
 from chrys.service.approval.evidence import build_local_approval_evidence
@@ -733,9 +734,14 @@ class ApprovalMiddleware(FunctionMiddleware):
                 decision = _decision(
                     request_id="", tool_name=tool_name, status="auto_approved", call_id=call_id, tool_order=tool_order
                 )
-                if self._reuse is not None:
-                    action = self._reuse.action(context)
-                    observed = self._reuse.observation(action) if action else None
+                if self._reuse is not None and tool_name in BASELINE_TOOLS:
+                    action = await run_abandonable("icode-write-observation", self._reuse.action, context)
+                    validity.require_valid()
+                    observed = (
+                        self._reuse.observation(action)
+                        if action and file_targets is not None and file_targets.files == (action.target,)
+                        else None
+                    )
                     if observed is not None:
                         decision["baseline_action"] = json.dumps(observed)
                     decision["authorization"] = json.dumps(self._authorization(context, observed, "auto", "approved"))
@@ -850,7 +856,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             decision["baseline_action"] = json.dumps(reuse.observation)
         authorization = (
             self._authorization(context, reuse.observation if reuse else None, "unknown", "pending")
-            if self._reuse is not None
+            if self._reuse is not None and tool_name in BASELINE_TOOLS
             else None
         )
         # Keep this dict in _decisions and mutate it after the approval

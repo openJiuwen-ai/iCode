@@ -852,7 +852,7 @@ async def test_engine_shutdown_cancels_pending_baseline_learning(monkeypatch, tm
     started, cleaned, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     model_tasks = []
 
-    async def stalled(*args):
+    async def stalled(*args, checkpoint):
         model_tasks.append(asyncio.current_task())
         started.set()
         try:
@@ -869,13 +869,13 @@ async def test_engine_shutdown_cancels_pending_baseline_learning(monkeypatch, tm
 
     monkeypatch.setattr(session_learning, "saved_examples", snapshot)
     profile = ModelProfile(id="review", name="Review", provider="mock")
-    await learner.submit(tmp_path, tmp_path, "0123456789ab", profile)
+    learner.submit(tmp_path, tmp_path, "0123456789ab", profile)
     try:
         await wait_for(started.is_set)
         await asyncio.wait_for(engine.shutdown(), timeout=5)
         assert cleaned.is_set() and model_tasks[0].cancelled()
         await learner.close()
-        await learner.submit(tmp_path, tmp_path, "0123456789ab", profile)
+        learner.submit(tmp_path, tmp_path, "0123456789ab", profile)
         assert len(reads) == len(model_tasks) == 1
     finally:
         release.set()

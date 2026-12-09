@@ -25,7 +25,7 @@ from chrys.service.approval.reuse import (
     workdir_path,
 )
 from chrys.service.approval.safety_classifier import target_may_access_sensitive_data
-from chrys.service.tools.approval_targets import ApprovedTargets, AuthorizedLiteral
+from chrys.service.tools.approval_targets import ApprovedTargets
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
 
@@ -111,7 +111,7 @@ class ApprovalReuseBinding:
         if grants:
             return PreparedReuse(targets, candidate, grants)
         action = self.action(context)
-        if action is None:
+        if action is None or targets.files != (action.target,):
             return PreparedReuse(targets, candidate)
         observation = self.observation(action)
         if not reusable or target_may_access_sensitive_data(action.target.path):
@@ -123,34 +123,25 @@ class ApprovalReuseBinding:
             observation["baseline_scope"] = matches[0].scope
             if matches[0].state == "revoked":
                 return PreparedReuse(targets, candidate, observation=observation)
-            literal = action.literal
-            if literal is not None:
-                targets = ApprovedTargets(
-                    cwd=action.root,
-                    literal=AuthorizedLiteral(
-                        literal.command, action.path, literal.text, literal.append, action.existed
-                    ),
-                )
-            else:
-                targets = ApprovedTargets(files=(action.target,), existed=action.existed)
+            targets = ApprovedTargets(files=(action.target,), existed=action.existed)
         return PreparedReuse(
             targets, candidate, observation=observation, baseline_ids=tuple(rule.id for rule in matches)
         )
 
     def action(self, context: FunctionInvocationContext, *, arguments: dict | None = None) -> FileAction | None:
-        if not self.supports(context) or not isinstance(context.arguments, dict):
+        args = context.arguments if arguments is None else arguments
+        if not self.supports(context) or not isinstance(context.function.bound_instance, FilesystemTools):
             return None
-        owner = context.function.bound_instance
-        shell = owner.shell.name if isinstance(owner, ShellTools) else ""
-        return parse_action(
-            context.function.name, context.arguments if arguments is None else arguments, self.runtime.cwd, shell=shell
-        )
+        if not isinstance(args, dict):
+            return None
+        return parse_action(context.function.name, args, self.runtime.cwd)
 
     def observation(self, action: FileAction) -> dict[str, str | int]:
         return {
             "version": PARSE_VERSION,
             "operation": action.operation,
             "path": action.path,
+            "requested_path": action.requested_path,
             "root": action.root,
             "workspace": self.workspace_id or "",
         }

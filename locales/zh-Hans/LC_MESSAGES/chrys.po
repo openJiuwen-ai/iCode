@@ -1495,11 +1495,12 @@ msgstr "允许直接修改 Git 仓库内的文件"
 msgid "settings.approval.auto_review.label"
 msgstr "自动审查策略"
 
-#. English: Learn approval baselines every N replies (0 = off)
-#. chrys-meta={"fingerprint":"c277586caf1d6a0677447bb69a351d23df01b0297a40bd1b8ba4635615ebb153","multiline":false,"placeholders":[]}
+#. English: Suggest rules every N saved main replies (0 = off, activate
+#. manually)
+#. chrys-meta={"fingerprint":"43ddc06ee0646ed1741eecb7a84ce99dcb89f23317c066cb3dffef83ab658c1a","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
-msgid "settings.approval.baseline_learn_every.label"
-msgstr "每隔多少次回复学习审批基线（0 表示关闭）"
+msgid "settings.approval.baseline_learning_interval_replies.label"
+msgstr "每 N 次成功保存主智能体回复后建议规则（0 关闭，须手动激活）"
 
 #. English: Default approval mode
 #. chrys-meta={"fingerprint":"c8e65280cb85901d51d8d710a52c18865fd88c7247b342d14df96d915ed2b0fa","multiline":false,"placeholders":[]}

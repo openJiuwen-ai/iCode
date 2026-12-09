@@ -194,11 +194,13 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
                     raise RuntimeError("A POSIX atomic write requires a target file mode.")
                 os.fchmod(f.fileno(), target_mode)
             os.fsync(f.fileno())
+        destination = approved_write_path(path)
         if approved_create_only():
-            os.link(tmp_path, path)
+            # A concurrent creator must never turn a create approval into an overwrite.
+            os.link(tmp_path, destination)
             os.unlink(tmp_path)
         else:
-            replace_with_retry(tmp_path, approved_write_path(path))
+            replace_with_retry(tmp_path, destination)
     except BaseException:
         # Clean up the temp file on any failure
         if fd is not None:

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import deque
 from contextvars import Context
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +16,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from chrys.service.approval.baseline_learning import Example
     from chrys.service.profiles.models.schema import ModelProfile
 
 
@@ -48,33 +46,32 @@ async def save_counted_reply(
 
 
 class AutoBaselineLearner:
-    """Allow one model extraction per engine, with a snapshot per trigger."""
+    """Run one extraction per engine. Coalesce triggers by session before reading history."""
 
     def __init__(self) -> None:
         self._closed = False
         self._task: asyncio.Task[None] | None = None
-        self._pending: deque[tuple[Path, str, ModelProfile, list[Example]]] = deque()
+        self._pending: dict[tuple[Path, str], tuple[Path, ModelProfile]] = {}
 
-    async def submit(self, config_dir: Path, folder: Path, session_id: str, profile: ModelProfile) -> None:
-        from chrys.service.approval.session_learning import saved_examples
-
+    def submit(self, config_dir: Path, folder: Path, session_id: str, profile: ModelProfile) -> None:
         if self._closed:
             return
-        examples = await asyncio.to_thread(saved_examples, config_dir, folder, session_id_key(session_id))
-        if self._closed or not examples:
-            return
-        self._pending.append((config_dir, session_id, profile, examples))
+        self._pending[folder, session_id_key(session_id)] = config_dir, profile
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._extract_pending(), name="chrys.approval.learn", context=Context())
 
     async def _extract_pending(self) -> None:
         from chrys.service.approval.baselines import BaselineStore
-        from chrys.service.approval.session_learning import learn_examples
+        from chrys.service.approval.session_learning import learn_examples, saved_examples
 
         while self._pending:
-            config_dir, session_id, profile, examples = self._pending.popleft()
+            folder, session_id = next(iter(self._pending))
+            config_dir, profile = self._pending.pop((folder, session_id))
             try:
-                result = await learn_examples(examples, BaselineStore(config_dir), profile, "both")
+                examples = await asyncio.to_thread(saved_examples, config_dir, folder, session_id)
+                result = await learn_examples(
+                    examples, BaselineStore(config_dir), profile, "both", checkpoint=folder / "approval-learning.json"
+                )
                 logger.info("Baseline learning for %s validated %d suggestion(s)", session_id, result.suggestions)
             except Exception:
                 logger.exception("Automatic baseline learning failed for session %s", session_id)

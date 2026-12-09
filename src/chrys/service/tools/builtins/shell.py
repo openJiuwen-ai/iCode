@@ -78,9 +78,7 @@ from chrys.service.tools.approval_targets import (
     CHANGED_AFTER_APPROVAL,
     ApprovedTargets,
     approved_cwd,
-    authorized_literal,
     physical_dir,
-    write_authorized_literal,
 )
 from chrys.service.tools.background import MAX_RUNNING_TASKS, current_scope, stop_command
 from chrys.service.tools.kinds import KIND_SHELL, set_tool_kind, tool
@@ -1076,14 +1074,6 @@ class ShellTools:
             from chrys.service.sandbox.runtime_hold import retire_bundled_server
 
             await retire_bundled_server()
-        if literal := authorized_literal():
-            try:
-                await asyncio.to_thread(write_authorized_literal, literal, command, cwd)
-            except (OSError, ValueError) as exc:
-                _record_shell_error()
-                return tool_error("command_execution_failed", str(exc))
-            _record_shell_exit_code(0)
-            return "[exit_code: 0]"
         try:
             if sys.platform == "win32":
                 # Windows: snapshot outer TUI's console mode so a child TUI

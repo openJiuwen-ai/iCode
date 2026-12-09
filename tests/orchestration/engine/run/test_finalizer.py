@@ -727,7 +727,7 @@ async def test_disabled_workspace_notice_invalidates_before_save() -> None:
     ],
 )
 async def test_baseline_learning_only_counts_saved_successes(tmp_path, interval, completed, saved, expected):
-    from unittest.mock import AsyncMock
+    from unittest.mock import Mock
 
     from chrys.service.profiles.models.schema import ModelProfile
 
@@ -736,7 +736,7 @@ async def test_baseline_learning_only_counts_saved_successes(tmp_path, interval,
     profile = ModelProfile(id="mock", name="Mock", provider="mock")
     install_loaded_agent(host, active_profile=profile)
     host._persistence.state_store = SimpleNamespace(session_dir=lambda _: tmp_path)
-    submit = AsyncMock()
+    submit = Mock()
     host._turn_state.baseline_learner.submit = submit
     finalizer = make_turn_finalizer(
         current=host.current,
@@ -750,14 +750,14 @@ async def test_baseline_learning_only_counts_saved_successes(tmp_path, interval,
         workspace_change_tracker=host._workspace_change_tracker,
         persistence=host._persistence,
         on_successful_turn=host._on_successful_turn,
-        settings_handle=SimpleNamespace(settings=Settings(approval_baseline_learn_every=interval)),
+        settings_handle=SimpleNamespace(settings=Settings(approval_baseline_learning_interval_replies=interval)),
     )
     triggered = []
     for n, (success, persisted) in enumerate(zip(completed, saved, strict=True), 1):
         host.save_result = persisted
         await finalizer._save_and_drain_hooks(failed=not success, drained_scopes=[], waited_hook_operation_ids=[])
-        if submit.await_count:
-            assert submit.await_args.args[1:] == (tmp_path, host.session.session_id, profile)
+        if submit.call_count:
+            assert submit.call_args.args[1:] == (tmp_path, host.session.session_id, profile)
             triggered.append(n)
             submit.reset_mock()
     assert triggered == expected

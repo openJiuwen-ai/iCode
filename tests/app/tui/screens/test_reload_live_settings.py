@@ -150,9 +150,9 @@ LIVE_KEYS = (
     ),
     LiveKey("ui.editor.keymap", choose_keymap, lambda session: session.main._editor_mode.value, "vim", "emacs"),
     LiveKey(
-        "approval.baseline_learn_every",
-        choose_in_panel("approval.baseline_learn_every"),
-        lambda session: session.app.settings_handle.settings.approval_baseline_learn_every,
+        "approval.baseline_learning_interval_replies",
+        choose_in_panel("approval.baseline_learning_interval_replies"),
+        lambda session: session.app.settings_handle.settings.approval_baseline_learning_interval_replies,
         1,
         3,
     ),

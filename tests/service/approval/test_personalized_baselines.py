@@ -29,9 +29,12 @@ from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.agent_middleware.events.hook_dispatch import apply_before_tool_hooks
-from chrys.service.approval.actions import parse_action, parse_literal
-from chrys.service.approval.baseline_learning import Example, learn, read_examples
-from chrys.service.approval.baselines import BaselineStore, Rule, path_pattern
+from chrys.service.approval.actions import parse_action
+from chrys.service.approval.baseline_evidence import Example, decision_source
+from chrys.service.approval.baseline_history import read_examples
+from chrys.service.approval.baseline_learning import learn
+from chrys.service.approval.baseline_rules import Counterexample, Rule, path_pattern
+from chrys.service.approval.baselines import BaselineStore
 from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
@@ -48,7 +51,8 @@ from chrys.service.workspaces.registry import WorkspaceRegistry
 def test_matching_scope_corruption_and_revocation(tmp_path):
     store = BaselineStore(tmp_path)
     rule = Rule(str(tmp_path), "workspace", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "active", ("event",))
-    store.update([rule])
+    store.propose([replace(rule, state="candidate")])
+    store.activate(rule.id)
 
     def match(path, workspace="workspace", op="file.edit"):
         return store.matching(str(tmp_path), workspace, op, path)
@@ -57,33 +61,16 @@ def test_matching_scope_corruption_and_revocation(tmp_path):
     assert not match("docs/sub/guide.md")
     assert not match("docs/guide.md", workspace="other")
     assert not match("docs/guide.md", op="file.append")
-    store.update([], revoke=rule.id)
-    store.update([rule])
+    store.revoke(rule.id)
+    store.propose([replace(rule, state="candidate")])
     assert not match("docs/guide.md")
-    store.update([], activate=rule.id)
+    store.activate(rule.id)
     assert match("docs/guide.md")
     store.path.write_text("bad")
     assert not match("docs/guide.md")
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "cd docs && cat <<'END' > out.md\nhello\nEND",
-        "cat <<END > out.md\nhello\nEND",
-        "cat <<'END' > out.md\nx\nEND\nls\nEND",
-        "cat <<'END' > out.md\na\nEND\npwd",
-        "cat notes.md > out.md",
-        "ls | cat",
-        "cat <<'END' > out.md/\nhello\nEND",
-    ],
-)
-def test_opaque_shell_commands(command):
-    assert parse_literal(command) is None
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX literal Bash redirection")
-async def test_one_rule_approves_both_real_tools_and_delegates_compound(tmp_path):
+async def test_baselines_cover_file_tools_and_leave_bash_to_native_approval(tmp_path):
     (tmp_path / "docs").mkdir()
     target = tmp_path / "docs" / "guide.md"
     target.write_text("before\n")
@@ -107,7 +94,10 @@ async def test_one_rule_approves_both_real_tools_and_delegates_compound(tmp_path
 
     await bus.subscribe(ApprovalRequest, reject)
     rule = Rule(str(tmp_path), "", "file.overwrite", "docs/*.md", path_pattern("docs/*.md"), "active", ("s:1",))
-    binding.baselines.update([rule])
+    edit_rule = replace(rule, operation="file.edit")
+    binding.baselines.propose([replace(r, state="candidate") for r in (rule, edit_rule)])
+    binding.baselines.activate(rule.id)
+    binding.baselines.activate(edit_rule.id)
 
     async def invoke(name, args):
         tool = next(tool for tool in tools if tool.name == name)
@@ -122,20 +112,26 @@ async def test_one_rule_approves_both_real_tools_and_delegates_compound(tmp_path
     try:
         await invoke("write_file", {"path": "docs/guide.md", "content": "native", "overwrite": True})
         assert target.read_text() == "native"
-        await invoke("bash", {"command": "cat <<'END' > docs/guide.md\nliteral text\nEND", "reason": "update"})
-        assert target.read_text() == "literal text\n"
+        await invoke("edit_file", {"path": "docs/guide.md", "old_string": "native", "new_string": "edited"})
+        assert target.read_text() == "edited"
         assert not requests
         decisions = middleware.drain_decisions()
-        assert [d["status"] for d in decisions] == ["baseline_approved"] * 2
-        assert all(json.loads(d["baseline_ids"]) == [rule.id] for d in decisions)
-        await invoke("bash", {"command": "cd docs && cat <<'END' > guide.md\nother\nEND", "reason": "update"})
-        assert len(requests) == 1
-        assert target.read_text() == "literal text\n"
+        assert [json.loads(d["baseline_action"])["requested_path"] for d in decisions] == ["docs/guide.md"] * 2
+        assert [d["status"] for d in decisions] == ["baseline_approved", "baseline_approved"]
+        assert [json.loads(d["baseline_ids"]) for d in decisions] == [[rule.id], [edit_rule.id]]
 
-        binding.baselines.update([], revoke=rule.id, session_id=runtime.session_id)
-        await invoke("write_file", {"path": "docs/guide.md", "content": "blocked", "overwrite": True})
+        for command in ("cat <<'END' > docs/guide.md\ntext\nEND", "cd docs && cat <<'END' > guide.md\ntext\nEND"):
+            await invoke("bash", {"command": command, "reason": "update"})
+            (decision,) = middleware.drain_decisions()
+            assert decision["status"] == "user_rejected"
+            assert not {"baseline_ids", "baseline_action", "authorization"}.intersection(decision)
         assert len(requests) == 2
-        assert target.read_text() == "literal text\n"
+        assert target.read_text() == "edited"
+
+        binding.baselines.revoke(rule.id, session_id=runtime.session_id)
+        await invoke("write_file", {"path": "docs/guide.md", "content": "blocked", "overwrite": True})
+        assert len(requests) == 3
+        assert target.read_text() == "edited"
         denied = middleware.drain_decisions()[-1]
         assert denied["status"] == "user_rejected"
         assert json.loads(denied["baseline_action"])["baseline_scope"] == "session"
@@ -164,7 +160,8 @@ def test_baseline_checks_classified_physical_target(tmp_path, monkeypatch):
     physical = str(tmp_path / "report.md")
     monkeypatch.setattr("chrys.service.approval.reuse_binding.target_may_access_sensitive_data", physical.__eq__)
     rule = Rule(str(tmp_path), "", "file.create", "*.md", path_pattern("*.md"), "active", ("user",))
-    binding.baselines.update([rule])
+    binding.baselines.propose([replace(rule, state="candidate")])
+    binding.baselines.activate(rule.id)
     prepared = binding.prepare(context, reusable=True)
     assert not prepared.baseline_ids
     assert not prepared.grant_ids
@@ -176,7 +173,9 @@ def test_session_veto_uses_volume_identity_for_case_variants(tmp_path, monkeypat
     shared = Rule(str(tmp_path), "", "file.edit", "*.md", path_pattern("*.md"), "active", ("user",))
     local = replace(shared, selector="guide.md", pattern=path_pattern("guide.md"), state="revoked", session_id=session)
     store = BaselineStore(tmp_path)
-    store.update([shared, local])
+    store.propose([replace(r, state="candidate") for r in (shared, local)])
+    store.activate(shared.id)
+    store.revoke(local.id)
     monkeypatch.setattr(os.path, "samefile", lambda a, b: same_entry)
     assert store.matching(shared.root, "", "file.edit", "Guide.md", session) == (() if same_entry else (shared.id,))
     assert store.matching(shared.root, "", "file.edit", "Guide.md", "223344556677") == (shared.id,)
@@ -190,12 +189,12 @@ async def test_learn_one_slice_and_replay(tmp_path, anchors):
     rules = await learn([item], anchors, llm)
     assert len(rules) == 1 and rules[0].state == "candidate"
     llm.assert_awaited_once()
-    rejected = replace(item, id="s:2", source="negative", path="docs/private.md")
+    rejected = replace(item, id="s:2", kind="negative", path="docs/private.md")
     assert not await learn([item, rejected], anchors, llm)
     inferred = replace(item, query="Please update the guide")
     llm.return_value = json.dumps([{**answer[0], "quote": inferred.query, "duration": "inferred"}])
     assert (await learn([inferred], "call", llm))[0].state == "candidate"
-    assert not await learn([replace(item, source="baseline")], "both", llm)
+    assert not await learn([replace(item, kind="baseline")], "both", llm)
 
 
 def test_session_joins_actual_decider_and_ignores_automatic_reuse(tmp_path):
@@ -206,6 +205,7 @@ def test_session_joins_actual_decider_and_ignores_automatic_reuse(tmp_path):
     def call(oid, status):
         return {
             "type": "function_call",
+            "name": "write_file",
             "additional_properties": {
                 "_chrys_operation_id": oid,
                 "_approval": {"status": status, "baseline_action": action},
@@ -234,32 +234,18 @@ def test_session_joins_actual_decider_and_ignores_automatic_reuse(tmp_path):
         )
         + "\n"
     )
-    assert [e.source for e in read_examples(tmp_path)] == ["judge", "baseline"]
+    assert [(e.kind, e.decision_source) for e in read_examples(tmp_path)] == [
+        ("approval", "judge"),
+        ("baseline", "unknown"),
+    ]
 
 
 def test_conflict_survives_later_learning_session(tmp_path):
     store = BaselineStore(tmp_path)
     rule = Rule(str(tmp_path), "", "file.overwrite", "docs/*.md", path_pattern("docs/*.md"), "active", ("s:1",))
-    store.update([], conflicts=((str(tmp_path), "", "file.overwrite", "docs/private.md"),))
-    store.update([rule])
+    store.withdraw((Counterexample(str(tmp_path), "", "file.overwrite", "docs/private.md"),), ())
+    store.propose([replace(rule, state="candidate")])
     assert not store.matching(str(tmp_path), "", "file.overwrite", "docs/public.md")
-
-
-@pytest.mark.skipif(os.name != "posix", reason="Descriptor-relative POSIX redirection")
-def test_opened_literal_target_cannot_follow_changed_parent(tmp_path):
-    from chrys.service.tools.approval_targets import AuthorizedLiteral, write_authorized_literal
-
-    real = tmp_path / "real"
-    real.mkdir()
-    docs = tmp_path / "docs"
-    docs.mkdir()
-    command = "cat <<'TEXT' > docs/a.md\nhello\nTEXT"
-    plan = AuthorizedLiteral(command, "docs/a.md", "hello\n", False, False)
-    docs.rmdir()
-    docs.symlink_to(real, target_is_directory=True)
-    with pytest.raises(OSError):
-        write_authorized_literal(plan, command, str(tmp_path))
-    assert not (real / "a.md").exists()
 
 
 def test_atomic_create_cannot_replace_a_concurrent_file(tmp_path, monkeypatch):
@@ -284,7 +270,7 @@ def test_atomic_create_cannot_replace_a_concurrent_file(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("source", ["user", "judge", "auto", "approved"])
 async def test_approval_alone_proposes_inert_candidate(tmp_path, source):
-    item = Example("s:1", 1, "", str(tmp_path), "named", "file.edit", "guide.md", source)
+    item = Example("s:1", 1, "", str(tmp_path), "named", "file.edit", "guide.md", decision_source(source))
     second = replace(item, id="s:2", turn=2)
 
     async def extract(payload):
@@ -295,12 +281,12 @@ async def test_approval_alone_proposes_inert_candidate(tmp_path, source):
     rules = await learn([item, second], "call", extract)
     assert len(rules) == 1 and rules[0].evidence == ("s:1", "s:2")
     store = BaselineStore(tmp_path)
-    store.update(rules)
+    store.propose(rules)
     assert not store.matching(item.root, item.workspace, item.operation, item.path)
-    store.update([], activate=rules[0].id)
+    store.activate(rules[0].id)
     assert store.matching(item.root, item.workspace, item.operation, item.path) == (rules[0].id,)
-    store.update([], revoke=rules[0].id)
-    store.update(rules)
+    store.revoke(rules[0].id)
+    store.propose(rules)
     assert store.load()[0].state == "revoked"
 
 
@@ -365,12 +351,12 @@ async def test_legacy_session_membership_learns_and_matches_named_workspace(tmp_
     archive = tmp_path / "session.json"
     archive.write_text(json.dumps(session))
     items = read_examples(tmp_path, selected=session_id, registry=registry.snapshot())
-    assert [(i.path, i.workspace, i.source) for i in items] == [("guide.md", workspace.id, "approved")]
+    assert [(i.path, i.workspace, i.kind) for i in items] == [("guide.md", workspace.id, "approval")]
     llm = AsyncMock(return_value=json.dumps([{"call": items[0].id, "duration": "inferred", "selector": "guide.md"}]))
     (rule,) = await learn(items, "both", llm)
     store = BaselineStore(tmp_path)
-    store.update([rule])
-    store.update([], activate=rule.id)
+    store.propose([rule])
+    store.activate(rule.id)
     assert store.matching(rule.root, workspace.id, "file.edit", "guide.md") == (rule.id,)
     assert not store.matching(rule.root, other.id, "file.edit", "guide.md")
     assert not store.matching(rule.root, "", "file.edit", "guide.md")
@@ -393,12 +379,13 @@ def test_cli_rebind_existing_legacy_active_rule(tmp_path, capsys, monkeypatch, t
     registry.create("Unrelated", str(other_root))
     store = BaselineStore(get_platform().config_dir)
     legacy = Rule(str(tmp_path), "", "file.edit", "guide.md", path_pattern("guide.md"), "active", ("history",))
-    store.update([legacy])
+    store.propose([replace(legacy, state="candidate")])
+    store.activate(legacy.id)
     assert approval_baselines.main(["activate", legacy.id, "--workspace", "Unrelated"]) == 1
     assert "primary directory" in capsys.readouterr().err
     assert store.load()[0].state == "active"
     scoped = replace(legacy, workspace=docs.id, state="candidate", evidence=("new-session",))
-    store.update([scoped])
+    store.propose([scoped])
     assert approval_baselines.main(["activate", legacy.id, "--workspace", "Docs"]) == 0
     assert store.matching(legacy.root, docs.id, legacy.operation, legacy.selector) == (scoped.id,)
     assert not store.matching(legacy.root, another.id, legacy.operation, legacy.selector)
@@ -422,7 +409,7 @@ def test_scoped_cli_decisions_persist_and_preserve_legacy_identity(tmp_path, mon
     folder.mkdir()
     atomic_write_owner_only_text(folder / "session.json", json.dumps({"meta": {"session_id": parent}}))
     rule = Rule(str(tmp_path), "ws", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "candidate", ("evt",))
-    store.update([rule])
+    store.propose([rule])
     assert json.loads(store.path.read_text())["version"] == 1
     assert approval_baselines.main(["activate", rule.id, "--session", ""]) == 1
     assert approval_baselines.main(["activate", rule.id, "--session", other]) == 1
@@ -440,7 +427,7 @@ def test_scoped_cli_decisions_persist_and_preserve_legacy_identity(tmp_path, mon
     assert approval_baselines.main(["activate", rule.id]) == 0
     assert matching(other) == (rule.id,)
     assert approval_baselines.main(["revoke", rule.id, "--session", parent]) == 0
-    store.update([scoped])
+    store.propose([scoped])
     assert not matching(parent)
     assert matching(other) == (rule.id,)
     assert approval_baselines.main(["activate", scoped.id]) == 0
@@ -460,15 +447,17 @@ def test_scoped_cli_decisions_persist_and_preserve_legacy_identity(tmp_path, mon
 
 @pytest.mark.parametrize("source", ["user", "judge", "auto", "approved"])
 async def test_one_decision_is_exact_even_if_model_suggests_wildcard(tmp_path, source):
-    item = Example("original", 1, "update the guide", str(tmp_path), "docs", "file.edit", "docs/a.md", source)
+    item = Example(
+        "original", 1, "update the guide", str(tmp_path), "docs", "file.edit", "docs/a.md", decision_source(source)
+    )
     model = AsyncMock(return_value=json.dumps({"call": item.id, "selector": "docs/*.md", "duration": "inferred"}))
     (rule,) = await learn([item], "both", model)
     assert rule.selector == item.path
     assert rule.details[0].decision_source == ("unknown" if source == "approved" else source)
     assert rule.inference_types == ["inferred"]
     store = BaselineStore(tmp_path)
-    store.update([rule])
-    store.update([], activate=rule.id, selector="docs/*.md")
+    store.propose([rule])
+    store.activate(rule.id, selector="docs/*.md")
     assert store.matching(item.root, "docs", "file.edit", "docs/new.md")
     assert next(r for r in store.load() if r.user_selected_scope).state == "active"
 
@@ -501,9 +490,9 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
     tool = next(t for t in tools if t.name == "write_file")
     binding = ApprovalReuseBinding(runtime, tools, workspace_id="docs")
     if decider == "baseline":
-        binding.baselines.update(
-            [Rule(str(tmp_path), "docs", "file.create", "*.md", path_pattern("*.md"), "active", ("old",))]
-        )
+        rule = Rule(str(tmp_path), "docs", "file.create", "*.md", path_pattern("*.md"), "candidate", ("old",))
+        binding.baselines.propose([rule])
+        binding.baselines.activate(rule.id)
     bus = EventBus()
     judge = create_autospec(ApprovalJudge, instance=True)
     judge.evaluate.return_value = JudgeVerdict(approved=True, reason="fits task")
@@ -538,7 +527,7 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
             ApprovalResponse(
                 request_id=request.request_id,
                 approved=True,
-                modified_args={"path": "b.md"} if decider == "edited" else None,
+                modified_args={"content": "updated"} if decider == "edited" else None,
             )
         )
 
@@ -571,7 +560,7 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
         await middleware.close()
     history.persist_approval_decisions(decisions)
     record = json.loads(content.additional_properties["_approval"]["authorization"])
-    assert record["approved_action"]["path"] == ("b.md" if decider == "edited" else "a.md")
+    assert record["approved_action"]["path"] == "a.md"
     assert record["decision_source"] == ("user" if decider == "edited" else decider)
     assert record["decision"] == "approved"
     assert record["proposed_action"]["path"] == "a.md"
@@ -585,7 +574,8 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
     assert len(rows) == 1
     example = rows[0]
     assert (example.id, example.turn, example.query, example.context) == (op, turn, "仅本次修改 a.md\n继续", "recorded")
-    assert example.source == ("negative" if decider == "edited" else decider)
+    assert example.kind == {"edited": "negative", "baseline": "baseline"}.get(decider, "approval")
+    assert example.decision_source == ("user" if decider == "edited" else decision_source(decider))
     assert example.session_id == parent
     model = AsyncMock(side_effect=AssertionError("one-off context must stay out of extraction"))
     assert await learn(rows, "both", model) == []
@@ -635,7 +625,8 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
         inherited, independent, *corrections = read_examples(sessions.session_dir(child))
         assert inherited == example
         assert (independent.id, independent.turn, independent.path) == (child_op, child_turn, "next.md")
-        assert independent.source == decider
+        assert independent.kind == ("baseline" if decider == "baseline" else "approval")
+        assert independent.decision_source == decision_source(decider)
         if decider == "baseline":
             (correction,) = corrections
             withdrawal = correction.session_withdrawal()
@@ -665,17 +656,17 @@ async def test_distinct_human_approvals_across_learns_and_mixed_sources(tmp_path
         context="recorded",
     )
     store = BaselineStore(tmp_path)
-    store.update(await learn([first], "call", wildcard))
+    store.propose(await learn([first], "call", wildcard))
     for item in (
         first,
         replace(first, id=new_analytics_id()),
-        replace(first, id=new_analytics_id(), source="judge", path="docs/b.md"),
+        replace(first, id=new_analytics_id(), decision_source="judge", path="docs/b.md"),
     ):
         assert "*" not in (await learn([item], "both", wildcard, previous=store.load()))[0].selector
     second = replace(first, id=new_analytics_id(), path="docs/b.md")
-    also = replace(first, id=new_analytics_id(), path="docs/c.md", source="auto")
+    also = replace(first, id=new_analytics_id(), path="docs/c.md", decision_source="auto")
     for _ in range(2):
-        store.update(await learn([second, also], "both", wildcard, previous=store.load()))
+        store.propose(await learn([second, also], "both", wildcard, previous=store.load()))
     (wide,) = (r for r in store.load() if "*" in r.selector)
     assert wide.state == "candidate"
     assert len(wide.evidence) == 3
@@ -686,7 +677,8 @@ async def test_distinct_human_approvals_across_learns_and_mixed_sources(tmp_path
 def test_review_old_rule_and_replay_guidance_for_retry(tmp_path):
     legacy = Rule(str(tmp_path), "ws", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "active", ("old",))
     store = BaselineStore(tmp_path)
-    store.update([legacy])
+    store.propose([replace(legacy, state="candidate")])
+    store.activate(legacy.id)
     (stored,) = store.load()
     assert stored.id == legacy.id
     assert stored.generalization == stored.inference_types == ["unknown"]
@@ -714,7 +706,8 @@ async def test_baseline_lookup_respects_sensitive_and_expired_calls(tmp_path, mo
     tool = next(t for t in tools if t.name == "write_file")
     binding = ApprovalReuseBinding(runtime, tools)
     rule = Rule(str(tmp_path), "", "file.create", "a.md", path_pattern("a.md"), "active", ("reviewed",))
-    binding.baselines.update([rule])
+    binding.baselines.propose([replace(rule, state="candidate")])
+    binding.baselines.activate(rule.id)
     context = FunctionInvocationContext(tool, {"path": "a.md", "content": "text"})
     assert not binding.prepare(context, reusable=False).baseline_ids
 
@@ -752,7 +745,7 @@ def test_cli_widening_a_revoked_session_rule_requires_exact_reactivation(tmp_pat
     atomic_write_owner_only_text(folder / "session.json", json.dumps({"meta": {"session_id": session}}))
     rule = Rule(str(tmp_path), "docs", "file.edit", "docs/a.md", path_pattern("docs/a.md"), "candidate", ("a",))
     other = replace(rule, selector="docs/b.md", pattern=path_pattern("docs/b.md"), evidence=("b",))
-    store.update([rule, other])
+    store.propose([rule, other])
     for exact in (rule, other):
         assert approval_baselines.main(["revoke", exact.id, "--session", session]) == 0
     selected = replace(rule, session_id=session)
@@ -766,3 +759,501 @@ def test_cli_widening_a_revoked_session_rule_requires_exact_reactivation(tmp_pat
     for path in ("docs/a.md", "docs/c.md"):
         assert store.matching(rule.root, "docs", "file.edit", path, session)
     assert not store.matching(rule.root, "docs", "file.edit", "docs/b.md", session)
+
+
+@pytest.mark.parametrize("selector", ["docs/guide.md", "docs/*.md"])
+@pytest.mark.parametrize("same_entry", [True, False])
+async def test_shared_withdrawal_uses_file_identity_for_runtime_and_suggestions(
+    tmp_path, monkeypatch, selector, same_entry
+):
+    root = str(tmp_path)
+    store = BaselineStore(tmp_path)
+    rule = Rule(root, "", "file.edit", selector, path_pattern(selector), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    positive = Example("one", 1, "Always allow editing " + selector, root, "", "file.edit", "docs/guide.md", "user")
+    rejected = replace(positive, id="two", path="Docs/Guide.MD", kind="negative")
+
+    def samefile(left, right):
+        assert str(left).casefold() == str(right).casefold() == str(tmp_path / "docs/guide.md").casefold()
+        return same_entry
+
+    monkeypatch.setattr(os.path, "samefile", samefile)
+    store.withdraw((rejected.counterexample(),), ())
+    assert store.load()[0].state == ("revoked" if same_entry else "active")
+    model = AsyncMock(
+        return_value=json.dumps(
+            [{"call": positive.id, "selector": selector, "duration": "ongoing", "quote": positive.query}]
+        )
+    )
+    proposed = await learn([positive, rejected], "both", model)
+    assert [r.selector for r in proposed] == ([] if same_entry else [selector])
+    store.activate(rule.id)
+    store.withdraw((rejected.counterexample(),), ())
+    assert store.load()[0].state == "active"
+
+
+def test_learning_cannot_activate_a_rule(tmp_path):
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "", "file.edit", "*.md", path_pattern("*.md"), "active", ("event",))
+    with pytest.raises(ValueError, match="only propose candidates"):
+        store.propose([rule])
+    assert not store.load()
+
+
+def test_baseline_cannot_replace_the_target_checked_by_middleware(tmp_path):
+    runtime = SessionEnvironment.capture("001122334455", Workspace.from_cwd(str(tmp_path)))
+    tools = FilesystemTools(runtime).tools()
+    binding = ApprovalReuseBinding(runtime, tools)
+    tool = next(t for t in tools if t.name == "write_file")
+    rule = Rule(str(tmp_path), "", "file.create", "*.md", path_pattern("*.md"), "candidate", ("user",))
+    binding.baselines.propose([rule])
+    binding.baselines.activate(rule.id)
+    first = FunctionInvocationContext(tool, {"path": "first.md", "content": ""})
+    second = FunctionInvocationContext(tool, {"path": "second.md", "content": ""})
+    original = binding.targets(first)
+    assert binding.prepare(second, reusable=True).baseline_ids == (rule.id,)
+    prepared = binding.prepare(second, reusable=True, targets=original)
+    assert prepared.targets == original
+    assert not prepared.baseline_ids
+    assert prepared.observation is None
+
+
+async def test_external_write_still_requires_a_human_even_if_a_baseline_matches(tmp_path):
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    runtime = SessionEnvironment.capture("001122334455", Workspace.from_cwd(str(tmp_path)))
+    tools = FilesystemTools(runtime).tools()
+    binding = ApprovalReuseBinding(runtime, tools)
+    tool = next(t for t in tools if t.name == "write_file")
+    rule = Rule(str(tmp_path), "", "file.create", "*.md", path_pattern("*.md"), "candidate", ("user",))
+    binding.baselines.propose([rule])
+    binding.baselines.activate(rule.id)
+    context = FunctionInvocationContext(tool, {"path": "outside.md", "content": ""})
+    assert binding.prepare(context, reusable=True).baseline_ids == (rule.id,)
+    bus = EventBus()
+    requests = []
+
+    async def deny(request):
+        requests.append(request)
+        await bus.publish(ApprovalResponse(request_id=request.request_id, approved=False))
+
+    await bus.subscribe(ApprovalRequest, deny)
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="require")),
+        bus,
+        workspace_roots=[str(allowed)],
+        workspace_cwd=str(allowed),
+        approval_mode=ApprovalMode.AUTO,
+        reuse=binding,
+    )
+    execute = AsyncMock()
+    try:
+        await middleware.process(context, execute)
+        execute.assert_not_awaited()
+        assert len(requests) == 1 and requests[0].human_only
+        assert middleware.drain_decisions()[0]["status"] == "user_rejected"
+    finally:
+        await middleware.close()
+
+
+def test_retired_append_rule_does_not_disable_file_rules(tmp_path):
+    store = BaselineStore(tmp_path)
+    root = str(tmp_path)
+    rule = Rule(root, "", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("user",))
+    store.propose([rule])
+    store.activate(rule.id)
+    saved = json.loads(store.path.read_text())
+    saved["rules"].append(dict(saved["rules"][0], operation="file.append"))
+    store.path.write_text(json.dumps(saved))
+    assert store.matching(root, "", "file.edit", "guide.md") == (rule.id,)
+    assert not store.matching(root, "", "file.append", "guide.md")
+    with pytest.raises(ValueError, match="no longer supported"):
+        store.activate(replace(rule, operation="file.append").id)
+
+
+@pytest.mark.parametrize("selector", ["docs/guide.md", "docs/*.md"])
+@pytest.mark.parametrize("operation", ["file.edit", "file.overwrite"])
+def test_unresolved_alias_cannot_consume_a_withdrawal_and_leave_a_grant_active(
+    tmp_path, monkeypatch, selector, operation
+):
+    root = str(tmp_path)
+    store = BaselineStore(tmp_path)
+    rule = Rule(root, "", operation, selector, path_pattern(selector), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    denial = Counterexample(root, "", operation, "Docs/Guide.MD", "denied")
+    # The target disappeared before the first learning run.
+    store.withdraw((denial,), ())
+    assert store.load()[0].state == "revoked"
+    monkeypatch.setattr(os.path, "samefile", lambda left, right: True)
+    store.withdraw((denial,), ())
+    assert not store.matching(root, "", operation, "docs/guide.md")
+    # A later explicit activation takes precedence over the already applied denial.
+    store.activate(rule.id)
+    store.withdraw((denial,), ())
+    assert store.matching(root, "", operation, "docs/guide.md") == (rule.id,)
+
+
+@pytest.mark.parametrize("count", [64, 65, 130])
+def test_session_replay_outlives_the_review_window(tmp_path, count):
+    session = "0123456789ab"
+    sample = Example(
+        "first",
+        1,
+        "ask me",
+        str(tmp_path),
+        "docs",
+        "file.edit",
+        "guide.md",
+        "user",
+        session,
+        True,
+        context="recorded",
+        kind="negative",
+    )
+    events = tuple(replace(sample, id=f"event-{i}").session_withdrawal() for i in range(count))
+    store = BaselineStore(tmp_path)
+    store.withdraw((), events)
+    (rule,) = store.load()
+    assert len(rule.evidence) == 64
+    assert rule.state == "revoked"
+    store.activate(rule.id)
+    reopened = BaselineStore(tmp_path)
+    reopened.withdraw((), events)
+    assert reopened.matching(rule.root, "docs", rule.operation, rule.selector, session) == (rule.id,)
+    reopened.withdraw((), (replace(sample, id="later").session_withdrawal(),))
+    assert not reopened.matching(rule.root, "docs", rule.operation, rule.selector, session)
+
+
+def test_upgrade_preserves_known_session_withdrawals_and_rejects_invalid_history(tmp_path):
+    session = "0123456789ab"
+    sample = Example("old", 1, "ask me", str(tmp_path), "", "file.edit", "a.md", "user", session, True, kind="negative")
+    event = sample.session_withdrawal()
+    store = BaselineStore(tmp_path)
+    store.withdraw((), (event,))
+    store.activate(event.id)
+    legacy = json.loads(store.path.read_text())
+    assert legacy.pop("session_withdrawals") == {event.id: ["old:negative"]}
+    legacy["version"] = 4
+    atomic_write_owner_only_text(store.path, json.dumps(legacy))
+    store.withdraw((), (event,))
+    assert store.matching(event.root, "", event.operation, event.selector, session) == (event.id,)
+    store.withdraw((), (replace(sample, id="new").session_withdrawal(),))
+    store.activate(event.id)
+    saved = json.loads(store.path.read_text())
+    assert saved["version"] == 5
+    assert set(saved["session_withdrawals"][event.id]) == {"old:negative", "new:negative"}
+    del saved["session_withdrawals"]
+    atomic_write_owner_only_text(store.path, json.dumps(saved))
+    assert not store.matching(event.root, "", event.operation, event.selector, session)
+
+
+def _active_edit_rule(tmp_path):
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "", "file.edit", "*.md", path_pattern("*.md"), "candidate", ("prior",))
+    store.propose([rule])
+    return store, store.activate(rule.id)
+
+
+def test_withdrawals_survive_a_full_counterexample_history(tmp_path):
+    from chrys.service.approval.baselines import MAX_RULES
+
+    store, rule = _active_edit_rule(tmp_path)
+    old = tuple(Counterexample(rule.root, "", rule.operation, f"{i}.txt", str(i)) for i in range(MAX_RULES))
+    store.withdraw(old, ())
+    denial = Counterexample(rule.root, "", rule.operation, "guide.md", "latest")
+    store.withdraw((denial,), ())
+    reopened = BaselineStore(tmp_path)
+    assert not reopened.matching(rule.root, "", rule.operation, "guide.md")
+    assert len(json.loads(store.path.read_text())["counterexamples"]) == MAX_RULES + 1
+    reopened.activate(rule.id)
+    reopened.withdraw((*old, denial), ())
+    assert reopened.matching(rule.root, "", rule.operation, "guide.md") == (rule.id,)
+
+
+def test_session_revoke_has_room_when_grant_count_is_full(tmp_path, monkeypatch):
+    monkeypatch.setattr("chrys.service.approval.baselines.MAX_RULES", 1)
+    store, rule = _active_edit_rule(tmp_path)
+    session = "001122334455"
+    store.revoke(rule.id, session_id=session)
+    reopened = BaselineStore(tmp_path)
+    assert not reopened.matching(rule.root, "", rule.operation, "guide.md", session)
+    assert reopened.matching(rule.root, "", rule.operation, "guide.md", "112233445566") == (rule.id,)
+    with pytest.raises(ValueError, match="Too many"):
+        reopened.propose([replace(rule, operation="file.create", state="candidate")])
+
+
+def test_withdrawal_uses_reserved_bytes_when_normal_writes_are_full(tmp_path, monkeypatch):
+    store, rule = _active_edit_rule(tmp_path)
+    monkeypatch.setattr("chrys.service.approval.baselines._MAX_BYTES", store.path.stat().st_size)
+    with pytest.raises(ValueError, match="storage is full"):
+        store.propose([replace(rule, operation="file.create", state="candidate")])
+    assert store.pause_reason() is None
+    store.withdraw((Counterexample(rule.root, "", rule.operation, "guide.md", "denied"),), ())
+    reopened = BaselineStore(tmp_path)
+    assert reopened.load()[0].state == "revoked"
+    assert reopened.pause_reason() is None
+
+
+@pytest.mark.parametrize("failure", ["hard_limit", "write_error"])
+def test_failed_withdrawal_pauses_across_restart_and_warns_cli(tmp_path, monkeypatch, capsys, failure):
+    from chrys.service.approval import baselines
+
+    store, rule = _active_edit_rule(tmp_path)
+    original = store.path.read_bytes()
+    with monkeypatch.context() as patch:
+        if failure == "hard_limit":
+            patch.setattr(baselines, "_MAX_STORE_BYTES", len(original))
+        else:
+            write = baselines.atomic_write_owner_only_bytes
+
+            def fail_store(path, data):
+                if path == store.path:
+                    raise OSError("simulated write failure")
+                write(path, data)
+
+            patch.setattr(baselines, "atomic_write_owner_only_bytes", fail_store)
+        with pytest.raises(ValueError, match="paused"):
+            store.withdraw((Counterexample(rule.root, "", rule.operation, "guide.md", "denied"),), ())
+    assert store.path.read_bytes() == original
+    reopened = BaselineStore(tmp_path)
+    assert not reopened.matching(rule.root, "", rule.operation, "guide.md")
+    with pytest.raises(ValueError, match="paused"):
+        reopened.activate(rule.id)
+    reopened.revoke(rule.id, session_id="001122334455")
+    assert not reopened.matching(rule.root, "", rule.operation, "guide.md", "112233445566")
+    monkeypatch.setattr(approval_baselines, "bootstrap_runtime", lambda **kwargs: None)
+    monkeypatch.setattr(approval_baselines, "get_platform", lambda: type("Platform", (), {"config_dir": tmp_path}))
+    assert approval_baselines.main(["list"]) == 0
+    assert "Personalized approvals are paused" in capsys.readouterr().err
+
+
+def test_unwritable_pause_file_disables_other_bindings_in_this_process(tmp_path, monkeypatch):
+    from chrys.service.approval import baselines
+
+    store, rule = _active_edit_rule(tmp_path)
+    denial = Counterexample(rule.root, "", rule.operation, "guide.md", "denied")
+
+    def unwritable(path, data):
+        raise OSError("read-only filesystem")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(baselines, "atomic_write_owner_only_bytes", unwritable)
+        with pytest.raises(ValueError, match="this process only"):
+            store.withdraw((denial,), ())
+    reopened = BaselineStore(tmp_path)
+    assert not reopened.matching(rule.root, "", rule.operation, "guide.md")
+    reopened.withdraw((denial,), ())
+    assert reopened.load()[0].state == "revoked"
+    assert "Pause file" in reopened.pause_reason()
+
+
+def test_concurrent_reader_falls_back_while_withdrawal_is_being_saved(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from chrys.service.approval import baselines
+
+    store, rule = _active_edit_rule(tmp_path)
+    reader = BaselineStore(tmp_path)
+    entered, release = Event(), Event()
+    write = baselines.atomic_write_owner_only_bytes
+
+    def hold_replace(path, data):
+        if path == store.path:
+            entered.set()
+            assert release.wait(10)
+        write(path, data)
+
+    monkeypatch.setattr(baselines, "atomic_write_owner_only_bytes", hold_replace)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(store.revoke, rule.id)
+        try:
+            assert entered.wait(10)
+            assert reader.load()[0].state == "active"
+            assert not reader.matching(rule.root, "", rule.operation, "guide.md")
+        finally:
+            release.set()
+        pending.result()
+    assert reader.pause_reason() is None
+    assert reader.load()[0].state == "revoked"
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_lock_failure_pauses_even_if_a_later_writer_succeeds(tmp_path, monkeypatch, writable):
+    from chrys.service.approval import baselines
+
+    store, rule = _active_edit_rule(tmp_path)
+    other = BaselineStore(tmp_path)
+
+    def unavailable(*args, **kwargs):
+        raise PermissionError("cannot open lock or write marker")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(baselines, "FileLock", unavailable)
+        if not writable:
+            patch.setattr(baselines, "atomic_write_owner_only_bytes", unavailable)
+        with pytest.raises(ValueError, match="Pause file" if writable else "this process only"):
+            store.revoke(rule.id)
+    assert not other.matching(rule.root, "", rule.operation, "guide.md")
+    if writable:
+        assert store.path.with_suffix(".blocked").is_file()
+    other.revoke(rule.id, session_id="001122334455")
+    assert "Pause file" in other.pause_reason()
+    assert not other.matching(rule.root, "", rule.operation, "guide.md", "112233445566")
+
+
+def test_lock_timeout_survives_removal_of_an_inflight_writers_marker(tmp_path, monkeypatch):
+    from chrys.service.approval import baselines
+
+    store, rule = _active_edit_rule(tmp_path)
+    write = baselines.atomic_write_owner_only_bytes
+
+    def busy(*args, **kwargs):
+        raise TimeoutError("lock held by first writer")
+
+    def interleave(path, data):
+        if path == store.path:
+            with monkeypatch.context() as patch:
+                patch.setattr(baselines, "FileLock", busy)
+                with pytest.raises(ValueError, match="paused"):
+                    BaselineStore(tmp_path).revoke(rule.id)
+        write(path, data)
+
+    monkeypatch.setattr(baselines, "atomic_write_owner_only_bytes", interleave)
+    store.revoke(rule.id, session_id="001122334455")
+    assert not store.path.with_suffix(".paused").exists()
+    assert store.path.with_suffix(".blocked").is_file()
+    assert not store.matching(rule.root, "", rule.operation, "guide.md", "112233445566")
+
+
+@pytest.mark.parametrize("selector", ["docs/guide.md", "docs/*.md"])
+@pytest.mark.parametrize("denial_first", [True, False])
+def test_shared_denial_leaves_no_matching_candidate_in_either_order(tmp_path, selector, denial_first):
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "ws", "file.edit", selector, path_pattern(selector), "candidate", ("yes",))
+    denial = Counterexample(rule.root, "ws", rule.operation, "docs/guide.md", "no")
+    if not denial_first:
+        store.propose([rule])
+    store.withdraw((denial,), ())
+    store.propose([rule])
+    reopened = BaselineStore(tmp_path)
+    assert not reopened.matching(rule.root, "ws", rule.operation, denial.path)
+    if denial_first:
+        assert reopened.load() == []
+    else:
+        (saved,) = reopened.load()
+        assert saved.state == "revoked"
+        assert saved.candidate_withdrawal == denial
+        assert tuple(saved.evidence) == ("yes",)
+        reopened.activate(rule.id)
+        reopened.withdraw((denial,), ())
+        assert reopened.matching(rule.root, "ws", rule.operation, denial.path) == (rule.id,)
+        reopened.withdraw((denial._replace(evidence_id="new"),), ())
+        assert reopened.load()[0].state == "revoked"
+
+
+def test_candidate_review_shows_counterexamples_separately_and_preserves_scope(tmp_path, monkeypatch, capsys):
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "ws", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "candidate", ("yes",))
+    unrelated = [replace(rule, workspace="other"), replace(rule, operation="file.overwrite")]
+    store.propose([rule, *unrelated])
+    first = Counterexample(rule.root, "ws", rule.operation, "docs/a.md", "denial-a")
+    second = first._replace(path="docs/b.md", evidence_id="denial-b")
+    store.withdraw((second, first, first._replace(path="docs/nested/a.md")), ())
+    monkeypatch.setattr(approval_baselines, "bootstrap_runtime", lambda **kwargs: None)
+    monkeypatch.setattr(approval_baselines, "get_platform", lambda: type("Platform", (), {"config_dir": tmp_path}))
+    assert approval_baselines.main(["list"]) == 0
+    rows = {row["id"]: row for row in json.loads(capsys.readouterr().out)}
+    assert rows[rule.id]["state"] == "revoked"
+    assert rows[rule.id]["candidate_withdrawal"]["evidence_id"] == "denial-a"
+    assert [item["id"] for item in rows[rule.id]["details"]] == ["yes"]
+    assert [(item["path"], item["evidence_id"]) for item in rows[rule.id]["shared_counterexamples"]] == [
+        ("docs/a.md", "denial-a"),
+        ("docs/b.md", "denial-b"),
+    ]
+    for other in unrelated:
+        assert rows[other.id]["state"] == "candidate"
+        assert rows[other.id]["shared_counterexamples"] == []
+    assert approval_baselines.main(["activate", rule.id]) == 0
+    capsys.readouterr()
+    assert approval_baselines.main(["list"]) == 0
+    active = next(row for row in json.loads(capsys.readouterr().out) if row["id"] == rule.id)
+    assert active["state"] == "active"
+    assert active["candidate_withdrawal"] is None
+    assert active["shared_counterexamples"] == rows[rule.id]["shared_counterexamples"]
+
+
+def test_invalidated_session_candidate_is_not_an_explicit_session_veto(tmp_path):
+    store = BaselineStore(tmp_path)
+    session = "001122334455"
+    shared = Rule(str(tmp_path), "", "file.edit", "*.md", path_pattern("*.md"), "candidate", ("yes",))
+    local = replace(shared, session_id=session)
+    store.propose([shared, local])
+    denial = Counterexample(shared.root, "", shared.operation, "private.md", "no")
+    store.withdraw((denial,), ())
+    assert {rule.state for rule in store.load()} == {"revoked"}
+    store.activate(shared.id)
+    assert store.matching(shared.root, "", shared.operation, "other.md", session) == (shared.id,)
+    store.revoke(local.id)
+    assert not store.matching(shared.root, "", shared.operation, "other.md", session)
+    assert store.matching(shared.root, "", shared.operation, "other.md", "112233445566") == (shared.id,)
+
+
+def test_replaying_shared_denial_repairs_an_older_stale_candidate_only(tmp_path):
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "", "file.edit", "a.md", path_pattern("a.md"), "candidate", ("yes",))
+    store.propose([rule])
+    denial = Counterexample(rule.root, "", rule.operation, "a.md", "old")
+    doc = json.loads(store.path.read_text())
+    doc.update(version=4, counterexamples=[list(denial)])
+    doc["rules"][0]["session_id"] = None
+    atomic_write_owner_only_text(store.path, json.dumps(doc))
+    store.withdraw((denial,), ())
+    assert store.load()[0].state == "revoked"
+    store.activate(rule.id)
+    store.withdraw((denial,), ())
+    assert store.load()[0].state == "active"
+
+
+def test_candidate_withdrawal_remembers_the_alias_even_if_identity_changes(tmp_path, monkeypatch):
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("yes",))
+    store.propose([rule])
+    denial = Counterexample(rule.root, "", rule.operation, "Guide.md", "no")
+    monkeypatch.setattr(os.path, "samefile", lambda *_: True)
+    store.withdraw((denial,), ())
+    monkeypatch.setattr(os.path, "samefile", lambda *_: False)
+    store.propose([rule])
+    (saved,) = store.load()
+    assert saved.state == "revoked"
+    assert saved.candidate_withdrawal == denial
+
+
+def test_candidate_review_is_bounded_without_losing_withdrawals(tmp_path):
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "", "file.edit", "*.md", path_pattern("*.md"), "candidate", ("yes",))
+    store.propose([rule])
+    negatives = tuple(Counterexample(rule.root, "", rule.operation, f"{i}.md", str(i)) for i in range(70))
+    store.withdraw(negatives, ())
+    ((saved, shown, count),) = store.review()
+    assert saved.state == "revoked"
+    assert len(shown) == 64
+    assert count == 70
+    store.activate(rule.id)
+    store.withdraw(negatives, ())
+    assert store.load()[0].state == "active"
+
+
+def test_missing_candidate_withdrawal_evidence_fails_closed(tmp_path):
+    store, shared = _active_edit_rule(tmp_path)
+    rule = Rule(shared.root, "", "file.create", "*.md", path_pattern("*.md"), "candidate", ("yes",))
+    store.propose([rule])
+    store.withdraw((Counterexample(rule.root, "", rule.operation, "new.md", "no"),), ())
+    doc = json.loads(store.path.read_text())
+    doc["counterexamples"] = []
+    atomic_write_owner_only_text(store.path, json.dumps(doc))
+    with pytest.raises(ValueError, match="Missing candidate withdrawal evidence"):
+        store.load()
+    assert not store.matching(shared.root, "", shared.operation, "guide.md")

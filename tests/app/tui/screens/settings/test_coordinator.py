@@ -226,10 +226,10 @@ async def test_the_approval_deferral_choice_applies_at_once_and_saves_without_a_
 async def test_baseline_interval_updates_the_running_handle_and_persists(monkeypatch: pytest.MonkeyPatch) -> None:
     h = _Harness(monkeypatch)
     await h.install_engine()
-    h.coordinator.apply_live("approval.baseline_learn_every", 3)
-    assert h.handle.settings.approval_baseline_learn_every == 3
+    h.coordinator.apply_live("approval.baseline_learning_interval_replies", 3)
+    assert h.handle.settings.approval_baseline_learning_interval_replies == 3
     await h.close_and_settle()
-    assert h.recorder.calls == [({"approval.baseline_learn_every": 3}, ())]
+    assert h.recorder.calls == [({"approval.baseline_learning_interval_replies": 3}, ())]
     assert h.reloads == 0
 
 
