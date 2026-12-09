@@ -559,6 +559,7 @@ def _windows_file_api() -> _WindowsFileAPI:
         {
             "GetCurrentProcess": (wintypes.HANDLE, []),
             "LocalFree": (wintypes.HLOCAL, [wintypes.HLOCAL]),
+            "CreateDirectoryW": (wintypes.BOOL, [wintypes.LPCWSTR, ctypes.POINTER(_SecurityAttributes)]),
             "CreateFileW": (
                 wintypes.HANDLE,
                 [
@@ -621,8 +622,8 @@ def _windows_current_user_sid(api: _WindowsFileAPI) -> tuple[object, object, obj
     return token, buffer, sid
 
 
-def _windows_owner_only_descriptor(api: _WindowsFileAPI) -> object:
-    """Allocate a protected owner-only descriptor for secure file creation."""
+def _windows_owner_only_descriptor(api: _WindowsFileAPI, *, directory: bool = False) -> object:
+    """Allocate a protected descriptor with an explicit user owner and allow ACE."""
     token, _token_buffer, sid = _windows_current_user_sid(api)
     sid_text = wintypes.LPWSTR()
     descriptor = wintypes.LPVOID()
@@ -632,7 +633,8 @@ def _windows_owner_only_descriptor(api: _WindowsFileAPI) -> object:
         # The explicit O: owner is required: tokens whose default owner is a
         # group (for example Administrators) would otherwise create files that
         # our own owner==TokenUser verification immediately rejects.
-        sddl = f"O:{sid_text.value}D:P(A;;FA;;;{sid_text.value})"
+        inheritance = "OICI" if directory else ""
+        sddl = f"O:{sid_text.value}D:P(A;{inheritance};FA;;;{sid_text.value})"
         if not api.advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl,
             1,
@@ -645,6 +647,38 @@ def _windows_owner_only_descriptor(api: _WindowsFileAPI) -> object:
         api.kernel32.CloseHandle(token)
         if sid_text:
             api.kernel32.LocalFree(sid_text)
+
+
+def create_owner_only_directory(path: Path, *, parents: bool = False, exist_ok: bool = False) -> None:
+    """Create a private leaf directory without changing existing Windows ACLs.
+
+    Windows needs an explicit TokenUser owner and inheritable user ACE: the
+    OWNER RIGHTS ACE used by mkdir(0700) can name Administrators under UAC,
+    locking out the same user's unelevated processes. Missing parents retain
+    normal inherited permissions, as with Path.mkdir(parents=True). Callers
+    retain responsibility for checking or tightening existing directories.
+    """
+    if not _is_windows():
+        path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
+        return
+    if parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    api = _windows_file_api()
+    descriptor = _windows_owner_only_descriptor(api, directory=True)
+    attributes = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor, False)
+    error = 0
+    try:
+        if not api.kernel32.CreateDirectoryW(str(path), ctypes.byref(attributes)):
+            error = cast(Any, ctypes).get_last_error()
+    finally:
+        api.kernel32.LocalFree(descriptor)
+    if not error:
+        return
+    if error == 183 and exist_ok:  # ERROR_ALREADY_EXISTS
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode) and not _windows_stat_file_attributes(info) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return
+    raise _windows_os_error(error, path)
 
 
 def _verify_windows_owner_only(fd: int) -> None:
