@@ -42,6 +42,7 @@ from chrys.service.hooks.schema import (
 )
 from chrys.service.trajectory.hooks import HookOutcome
 from tests.service.trajectory._fakes import FakeSink, make_context
+from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 _SESSION = "s1"
@@ -71,13 +72,14 @@ def _nested_override(depth: int) -> str:
 
 def _deep(depth: int) -> dict[str, object]:
     """Objects nested *depth* deep, deeper than any stack lets JSON write or Python compare them."""
-    top: dict[str, object] = {}
-    node = top
-    for _ in range(depth):
-        child: dict[str, object] = {}
-        node["a"] = child
-        node = child
-    return top
+    with earlier_tests_heap_frozen():
+        top: dict[str, object] = {}
+        node = top
+        for _ in range(depth):
+            child: dict[str, object] = {}
+            node["a"] = child
+            node = child
+        return top
 
 
 def _held(release: Path) -> str:
@@ -338,12 +340,13 @@ async def test_overrides_too_deep_to_compare_still_report_every_end(hooks_dir: P
 @pytest.mark.parametrize("mode", ["blocking", "async"])
 async def test_only_a_string_names_an_action(hooks_dir: Path, mode: str) -> None:
     """Any other value names none, though one nested too deep to write as text."""
+    odd_action = _deep(100_000)
     logged = _logged(hooks_dir, _hook("odd", HookEvent.AFTER_TURN, mode=mode))
 
     async def run_and_wait(
         hook: HookConfig, _payload: dict[str, Any], *, payload_text: str | None = None, result: HookResult | None = None
     ) -> HookResult:
-        return HookResult(hook_id=hook.id, exit_code=0, decision={"action": _deep(100_000)}, result_file="ok")
+        return HookResult(hook_id=hook.id, exit_code=0, decision={"action": odd_action}, result_file="ok")
 
     logged.manager._runner.run_and_wait = run_and_wait  # type: ignore[method-assign]
     decision = await logged.manager.fire(HookEvent.AFTER_TURN, {"turn": 1})
