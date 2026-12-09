@@ -214,6 +214,8 @@ class SubAgentToolCall(BaseToolCard):
     in the existing modal, reusing the main-agent transcript renderers.
     """
 
+    REQUIRES_EAGER_MOUNT = True
+
     DEFAULT_CSS = """
     SubAgentToolCall {
         padding: 0 0 0 2;

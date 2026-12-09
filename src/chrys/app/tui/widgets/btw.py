@@ -196,17 +196,20 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         # Sync the expected baseline to the current scroll position so a viewport growth clamp
         # (e.g. hiding #btw-queued or clearing a multi-line composer) does not trip watch_scroll_y
         # into mistaking the clamp for a user scroll and aborting this reveal.
+        self._pull_target = None
         self._reveal_scroll_y = self.scroll_y
         self._reveal_target = target
         self._reveal_row = row or target
         self.call_later(self._reveal_output)
 
     def clear_pending_pull(self) -> None:
-        """Retire any prior round's unconsumed bottom pull when a new round begins."""
+        """Retire the prior round's bottom alignment when a new round begins."""
         self._pull_target = None
 
     def on_resize(self) -> None:
         self.call_later(self._reveal_output)
+        if self._pull_target is not None:
+            self.call_later(self._pull_to_bottom)
 
     def watch_virtual_size(self, _old: Size, _new: Size) -> None:
         self.call_later(self._reveal_output)
@@ -236,19 +239,20 @@ class BtwPage(VerticalScroll, can_focus_children=False):
     def pull_to_bottom(self, target: Widget) -> None:
         """Land the page on *target*'s end: terminal content shows its last row at the window's bottom.
 
-        One-shot, unlike ``reveal``: a reader who scrolls up afterwards keeps their place, and the
-        reveal's following is dropped so no later reflow drags the page back. The distance is read
-        once *target* has laid out, the way reveal reads its rows.
+        Keep the end aligned through layout changes until the reader scrolls away or a newer
+        positioning request takes over. The card's initial responsive sizing may change its
+        viewport after the first landing; that adjustment must not consume the request early.
         """
         self._reveal_target = self._reveal_row = None
+        self._reveal_scroll_y = self.scroll_y
         self._pull_target = target
         self.call_later(self._pull_to_bottom)
 
     def _pull_to_bottom(self) -> None:
         target = self._pull_target
         if target is None:
-            # Unarmed between the arming and this callback: the pull already landed, or a newer
-            # record retired it (replace_content). Nothing to bring in.
+            # The reader or a newer positioning request retired this landing
+            # between arming it and this callback. Nothing to bring in.
             return
         if not composed_live(self) or not composed_live(target) or not target.display:
             self._pull_target = None
@@ -260,7 +264,6 @@ class BtwPage(VerticalScroll, can_focus_children=False):
             if self.region.width:
                 self.call_after_refresh(self._pull_to_bottom)
             return
-        self._pull_target = None
         # The target's last row fills the window's bottom, never overshooting into the blank rows a
         # trailing margin leaves below it: a cramped card keeps the newest text in view.
         height = self.scrollable_content_region.height
@@ -388,6 +391,7 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         super().watch_scroll_y(old_value, new_value)
         if new_value != min(self._reveal_scroll_y, self.max_scroll_y):
             self._reveal_target = self._reveal_row = None
+            self._pull_target = None
         self.post_message(BtwPanel.Scrolled(self))
 
 

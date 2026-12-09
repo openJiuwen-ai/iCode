@@ -924,6 +924,7 @@ async def test_disk_backed_snapshot_mounts_when_group_is_expanded(
         group = panel.query_one(ToolGroup)
         open_process_for(group)
         group.collapsed = False
+        await group._restore_completed_tool_widgets()
         assert not group.collapsed
         tool = group.query_one(tool_cls)
         if mode == "collapsed":
@@ -973,6 +974,7 @@ async def test_inline_diff_wait_does_not_finish_while_visible_child_is_still_mou
         group = panel.query_one(ToolGroup)
         open_process_for(group)
         group.collapsed = False
+        await group._restore_completed_tool_widgets()
         tool = group.query_one(EditFileToolCall)
         group.collapsed = True
         group.complete_tool("file1", "Edited src/app.py", 25, file_snapshot=("old\n", "new\n"))
