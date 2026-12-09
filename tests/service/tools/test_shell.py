@@ -225,15 +225,16 @@ async def test_pty_execute_does_not_leak_slave_fd(shell: ShellTools) -> None:
     release it on every run — verify repeated runs do not leak file descriptors."""
     import gc
 
-    await shell.execute("echo warmup", reason="test", timeout=5)
-    gc.collect()
-    before = len(os.listdir("/dev/fd"))
-    for _ in range(25):
-        result = await shell.execute("echo out && echo err >&2", reason="test", timeout=5)
-        assert "out" in result and "err" in result
-    gc.collect()
-    after = len(os.listdir("/dev/fd"))
-    assert after - before <= 2, f"slave fd leak across runs: {before} -> {after}"
+    with earlier_tests_heap_frozen():
+        await shell.execute("echo warmup", reason="test", timeout=5)
+        gc.collect()
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(25):
+            result = await shell.execute("echo out && echo err >&2", reason="test", timeout=5)
+            assert "out" in result and "err" in result
+        gc.collect()
+        after = len(os.listdir("/dev/fd"))
+        assert after - before <= 2, f"slave fd leak across runs: {before} -> {after}"
 
 
 @pytest.mark.skipif(not IS_UNIX, reason="PTY path is Unix-only")

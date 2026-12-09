@@ -166,9 +166,10 @@ _POSIX_PREFIX_WORD_PART = (
     rf"""\\[^\n]|{_POSIX_VARIABLE}|[^\s'"\\$`<>()|;&])"""
 )
 _LEADING_REDIRECTIONS_RE = re.compile(
+    r"(?:[ \t]*!(?=[ \t<>]|&>))?"
     rf"(?:(?:[ \t]*{_NAME}={_POSIX_PREFIX_WORD_PART}*+(?=[ \t<>]))*"
-    r"""[ \t]*(?:&>>?|[0-9]*(?:<>|>>|[<>]&|[<>](?![<>])))[ \t]*"""
-    rf"{_POSIX_PREFIX_WORD_PART}++(?=[ \t<>]|$))+"
+    r"[ \t]*(?:&>>?|[0-9]*(?:<<<|<>|>>|[<>]&|[<>](?![<>])))[ \t]*"
+    rf"{_POSIX_PREFIX_WORD_PART}++(?=[ \t<>]|&>|$))+"
 )
 _CARRIER_OPTIONS = {
     "builtin": (set(), set()),

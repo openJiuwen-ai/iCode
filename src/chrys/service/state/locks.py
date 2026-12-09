@@ -170,8 +170,11 @@ class ActiveSessionGuard:
         import psutil
 
         with contextlib.suppress(psutil.Error, OSError):
-            if (parent := psutil.Process().parent()) is not None:
-                owner["parent_name"] = sanitize_legacy_scalar(parent.name())[:128]
+            # Only a display label is needed. Process.parent() initializes
+            # psutil's lowest PID by scanning every process on its first use,
+            # which can block session startup on a busy host.
+            if (parent_pid := os.getppid()) > 0:
+                owner["parent_name"] = sanitize_legacy_scalar(psutil.Process(parent_pid).name())[:128]
         if self.takeover_port is not None:
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 generation = secrets.token_hex(32)
