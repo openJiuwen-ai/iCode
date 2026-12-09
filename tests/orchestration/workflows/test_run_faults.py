@@ -482,10 +482,10 @@ async def test_the_session_is_frozen_while_a_run_is_active(tmp_path: Path, monke
 
             await bus.publish(UserMessage(text="hello", session_id=session_id))
             await bus.publish(UserRetry(session_id=session_id))
-            await bus.publish(UserRollback(target_turn=0, session_id=session_id))
-            await bus.publish(SessionNew(session_id=session_id))
+            await bus.publish(rollback_command := UserRollback(target_turn=0, session_id=session_id))
+            await bus.publish(new_command := SessionNew(session_id=session_id))
             await bus.publish(SessionFork(session_id=session_id))
-            await bus.publish(SessionClear(session_id=session_id))
+            await bus.publish(clear_command := SessionClear(session_id=session_id))
             await bus.publish(SessionDelete(session_id=session_id))
             await bus.publish(SessionDelete(session_id=session_short_id(session_id)))  # as the TUI names it
             await bus.publish(SettingsReload(session_id=session_id))
@@ -493,23 +493,17 @@ async def test_the_session_is_frozen_while_a_run_is_active(tmp_path: Path, monke
                 WorkflowRunRequest(target=host.workflow_target("chain", new_session=True), request_id="r2")
             )
 
-            assert_display_message(of_type(events, Error)[2], "engine.rollback.workflow_active")
+            assert_display_message(rollback_command.result.error, "engine.rollback.workflow_active")
+            for command in (rollback_command, new_command, clear_command):
+                assert command.result is not None and command.result.error.code == "workflow_active"
+                assert not command.result.committed and command.result.runtime_session_id == session_id
             errors = [(e.code, e.message) for e in of_type(events, Error)]
             assert errors == [
                 ("workflow_active", "A workflow run is active. Cancel the workflow run first."),
                 ("workflow_active", "A workflow run is active. Cancel the workflow run first."),
-                ("workflow_active", "Cannot roll back while a workflow run is active. Cancel the workflow run first."),
-                (
-                    "workflow_active",
-                    "Cannot start a new session while a workflow run is active. Cancel the workflow run first.",
-                ),
                 (
                     "workflow_active",
                     "Cannot fork the session while a workflow run is active. Cancel the workflow run first.",
-                ),
-                (
-                    "workflow_active",
-                    "Cannot clear the session while a workflow run is active. Cancel the workflow run first.",
                 ),
                 (
                     "workflow_active",

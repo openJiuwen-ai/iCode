@@ -420,6 +420,34 @@ def _approval_safe_env() -> dict[str, str]:
     return env
 
 
+_APPROVAL_SAFE_SANDBOX_ENV_KEYS = frozenset(
+    {
+        "GIT_CONFIG_COUNT",
+        "GIT_PAGER",
+        "PAGER",
+        "PIP_DISABLE_PIP_VERSION_CHECK",
+        "PIP_NO_INDEX",
+    }
+)
+_APPROVAL_SAFE_SANDBOX_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+"""The sanitized variables also sent to the sandbox.
+
+The sandbox keeps its own ``PATH`` and base environment (host paths may not be
+mounted there), but the Git config pins and pager/package-index pins must be
+the same as on the host, or a repository-configured helper could run during an
+auto-approved command.
+"""
+
+
+def _approval_safe_sandbox_env() -> dict[str, str]:
+    """The approval-safe environment overrides for a sandbox exec."""
+    return {
+        name: value
+        for name, value in _approval_safe_env().items()
+        if name in _APPROVAL_SAFE_SANDBOX_ENV_KEYS or name.startswith(_APPROVAL_SAFE_SANDBOX_ENV_PREFIXES)
+    }
+
+
 def _permission_error_is_working_dir(exc: PermissionError, cwd: str) -> bool:
     """Return whether *exc* came from entering *cwd*, not from starting a program."""
     filename = exc.filename
@@ -1185,7 +1213,7 @@ class ShellTools:
     ) -> str:
         shell = self._shell
         if self._settings is not None and self._settings.sandbox_enabled:
-            return await self._run_sandboxed(command, shell, cwd, timeout, budget)
+            return await self._run_sandboxed(command, shell, cwd, timeout, budget, argv=argv, sanitized=sanitized)
         # A rejected sandbox.enabled is sealed to False, which is the host path below.
         if self._settings is not None and self._settings.sandbox_enabled_was_rejected():
             _record_shell_error()
@@ -1287,16 +1315,30 @@ class ShellTools:
                 "command_execution_failed", f"failed to execute command — {e}", details={"command": command}
             )
 
-    async def _run_sandboxed(self, command: str, shell: ShellInfo, cwd: str, timeout: int, budget: int) -> str:
+    async def _run_sandboxed(
+        self,
+        command: str,
+        shell: ShellInfo,
+        cwd: str,
+        timeout: int,
+        budget: int,
+        *,
+        argv: Sequence[str] | None = None,
+        sanitized: bool = False,
+    ) -> str:
         """Run *command* in the sandbox and return it in the pipe path's result shape.
 
         Compromises versus the host shell: there is no PTY, no streamed output, and
         no Ctrl+T move to the background. *timeout* is the remote exec timeout; when
         it fires, the remote exec ends and the command does not become an iCode
-        background task. The argv is the pipe path's bare shell argv (a Linux shell
-        argv, not a Windows PowerShell launch): shell path, pipefail args, shell
-        args, and the command, with no fsatrace prefix. Non-Linux does not execute
-        the command.
+        background task.
+
+        A validated direct-exec *argv* is sent as-is, exactly as the host path
+        would exec it, so the sandbox cannot reparse shell syntax. Otherwise the
+        argv is the pipe path's bare shell argv (a Linux shell argv, not a Windows
+        PowerShell launch): shell path, pipefail args, shell args, and the command,
+        with no fsatrace prefix. When *sanitized* is set, the approval-safe Git and
+        pager pins travel with the exec. Non-Linux does not execute the command.
         """
         # Imported here so a disabled shell never loads the sandbox package.
         from chrys.service.sandbox.backend import SandboxError, run_shell
@@ -1304,11 +1346,14 @@ class ShellTools:
         settings = self._settings
         if settings is None:
             raise RuntimeError("sandbox shell path requires settings")
-        prepared = _prepare_pipe_command(command, shell)
-        # The host may try an fsatrace prefix and fall back to the bare argv.
-        # That prefix is not in the sandbox image, so sending it fails the
-        # command and adds an error line to stderr.
-        argv = _bare_shell_argv(shell, prepared)
+        if argv is not None:
+            launch_argv = tuple(argv)
+        else:
+            prepared = _prepare_pipe_command(command, shell)
+            # The host may try an fsatrace prefix and fall back to the bare argv.
+            # That prefix is not in the sandbox image, so sending it fails the
+            # command and adds an error line to stderr.
+            launch_argv = _bare_shell_argv(shell, prepared)
         # The writable mount is the session workspace. ``cwd`` stays the command's
         # exec directory, including when that directory is outside the workspace.
         workspace_dirs = tuple(
@@ -1319,12 +1364,13 @@ class ShellTools:
         try:
             completed = await run_shell(
                 settings,
-                argv=argv,
+                argv=launch_argv,
                 cwd=cwd,
                 timeout_seconds=timeout,
                 linux=sys.platform == "linux",
                 workspace_root=self._runtime.cwd,
                 workspace_dirs=workspace_dirs,
+                env=_approval_safe_sandbox_env() if sanitized else None,
             )
         except SandboxError as exc:
             _record_shell_error()

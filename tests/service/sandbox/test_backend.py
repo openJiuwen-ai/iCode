@@ -612,10 +612,34 @@ async def test_create_then_exec_and_second_call_reuses_the_sandbox_id(monkeypatc
     assert [event[2]["command"] for event in execs] == [["bash", "-c", "echo"], ["pwd"]]
     assert execs[0][2]["workdir"] == "/work"
     assert execs[0][2]["timeout_seconds"] == 12
+    assert "env" not in execs[0][2]
     assert _paths(script).count(("POST", "/api/v1/sandboxes/sb-1/start")) == 0
     assert ("GET", "/api/v1/sandboxes/sb-1") in _paths(script)
     assert timeouts[0].read == 12 + _HTTP_TIMEOUT_SLACK_SECONDS
     assert _SPAWN_CALLS == []
+
+
+async def test_exec_carries_the_requested_environment_overrides(monkeypatch: pytest.MonkeyPatch):
+    script = _Script()
+    _install(monkeypatch, script)
+    settings = _Settings(sandbox_token="")
+    pins = {
+        "GIT_CONFIG_COUNT": "7",
+        "GIT_CONFIG_KEY_0": "core.pager",
+        "GIT_CONFIG_VALUE_0": "cat",
+    }
+
+    await run_shell(
+        settings,
+        argv=("git", "branch", "--list"),
+        cwd="/work",
+        timeout_seconds=12,
+        linux=True,
+        env=pins,
+    )
+
+    execs = [event for event in script.events if event[1].endswith("/exec")]
+    assert execs[0][2]["env"] == pins
 
 
 async def test_create_starts_when_the_new_sandbox_is_not_ready(monkeypatch: pytest.MonkeyPatch):

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock, create_autospec
 
@@ -43,6 +44,39 @@ def shell_binding(runtime, *, shell=None):
     tools = ShellTools(runtime, shell=shell).tools()
     tool = tools[0]
     return tool, ApprovalReuseBinding(runtime, tools)
+
+
+async def test_unresolved_readonly_shell_keeps_review_without_reusing_a_grant(runtime, monkeypatch):
+    tool, binding = shell_binding(runtime)
+    context = FunctionInvocationContext(tool, {"command": "ls *.py"})
+    candidate = reuse_candidate(binding, context)
+    assert candidate is not None
+    assert await asyncio.to_thread(binding.service.remember, candidate, "EXACT_SESSION")
+    trace = create_autospec(ApprovalTrace, instance=True)
+    monkeypatch.setattr(ApprovalTrace, "open", create_autospec(ApprovalTrace.open, return_value=trace))
+    bus = EventBus()
+    seen = []
+
+    async def decline(event: ApprovalRequest) -> None:
+        seen.append(event)
+        await bus.publish(ApprovalResponse(request_id=event.request_id, approved=False))
+
+    await bus.subscribe(ApprovalRequest, decline)
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="auto")), bus, session_id=runtime.session_id, reuse=binding
+    )
+    called = AsyncMock(spec=lambda: None)
+    try:
+        await middleware.process(context, called)
+        (request,) = seen
+        assert request.reuse_offer is None
+        called.assert_not_awaited()
+        trace.requested.assert_awaited_once_with(
+            tool_name="bash", approval_mode="manual", approval_level="unresolved_shell_syntax"
+        )
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, decline)
 
 
 @pytest.mark.parametrize("choice", ["EXACT_SESSION", "EXACT_WORKSPACE", "PREFIX_SESSION", "PREFIX_WORKSPACE"])

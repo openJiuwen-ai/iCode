@@ -127,7 +127,7 @@ async def test_workspace_skill_folders_refresh_on_rebuild_and_leave_with_the_wor
     assert "<name>added-later</name>" in _catalog(client)
 
     request = WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY)
-    await engine.event_bus.publish(request, raise_handler_errors=True)
+    await engine.event_bus.publish((request), raise_handler_errors=True)
     assert engine.session.workspace_id is None
     await ask(engine, "after leaving the workspace")
     assert engine.workspace.primary_cwd == str(primary)

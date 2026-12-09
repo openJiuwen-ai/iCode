@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from acp import RequestError
@@ -33,7 +34,10 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.ask_user import AskUserQuestion
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.orchestration.invoker.acp_protocol import AcpPermissionBroker
 from chrys.orchestration.session_host import Cancelled, EndTurn
+from chrys.service.approval.policy import ApprovalMode
+from chrys.service.approval.turn_context import TurnContextHolder
 from tests.app.acp._server_fakes import _FakeClient, _FakeHost, _FakeManager, _FakeSession
 from tests.support.async_tasks import running_task, wait_for_completion, wait_for_started
 from tests.support.waiting import DEFAULT_WAIT_TIMEOUT
@@ -134,6 +138,90 @@ async def test_manual_approval_request_bridges_to_acp_permission() -> None:
     assert responses[0].approved is True
     assert responses[0].reason == ""
     assert responses[0].session_id == "s1"
+
+
+@pytest.mark.parametrize(
+    ("parent_mode", "interactive", "client_name", "advertises_support", "expected"),
+    [
+        (ApprovalMode.AUTO, True, "chrys", True, True),
+        (ApprovalMode.BYPASS, True, "chrys", True, True),
+        (ApprovalMode.BYPASS, False, "chrys", True, False),
+        (ApprovalMode.AUTO, True, "chrys", False, False),
+        (ApprovalMode.AUTO, True, "other-editor", False, True),
+    ],
+)
+async def test_human_only_permission_survives_the_acp_bridge(
+    parent_mode, interactive, client_name, advertises_support, expected
+):
+    child = _FakeHost(event_bus=EventBus())
+    parent_bus = EventBus()
+    judge = AsyncMock()
+    parent = AcpPermissionBroker(
+        event_bus=parent_bus,
+        session_id="parent",
+        caller_name="child",
+        mode_getter=lambda: parent_mode,
+        turn_context=TurnContextHolder(),
+        workspace_roots=[],
+        workspace_cwd="",
+        approval_judge=judge,
+        ask_user_timeout_seconds=None,
+        allow_user_interaction=interactive,
+    )
+    options = (
+        acp_schema.PermissionOption(optionId="allow", name="Allow", kind="allow_once"),
+        acp_schema.PermissionOption(optionId="reject", name="Reject", kind="reject_once"),
+    )
+
+    async def forward(_session_id, tool_call):
+        decision = await parent.on_permission_request(tool_call, options)
+        assert decision.option_id is not None
+        return acp_schema.RequestPermissionResponse(
+            outcome=acp_schema.AllowedOutcome(outcome="selected", option_id=decision.option_id)
+        )
+
+    server = ChrysAcpServer(_FakeManager(child), initial_vision=False)  # type: ignore[arg-type]
+    client = _FakeClient(permission_responder=forward)
+    server.on_connect(client)
+    await server.initialize(
+        1,
+        client_info=acp_schema.Implementation(name=client_name, version="0"),
+        client_capabilities=acp_schema.ClientCapabilities(
+            field_meta={"chrys": {"humanOnlyPermission": True}} if advertises_support else None,
+        ),
+    )
+    shown: list[ApprovalRequest] = []
+    responses: list[ApprovalResponse] = []
+
+    async def confirm(event: ApprovalRequest) -> None:
+        shown.append(event)
+        await parent_bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+    async def collect(event: ApprovalResponse) -> None:
+        responses.append(event)
+
+    await parent_bus.subscribe(ApprovalRequest, confirm)
+    await child.event_bus.subscribe(ApprovalResponse, collect)
+    try:
+        await server._handle_event(
+            "s1",
+            ApprovalRequest(request_id="r1", tool_name="review_note", human_only=True, session_id="s1"),
+            AcpEventBridge(),
+            {},
+        )
+        assert [event.approved for event in responses] == [expected]
+        assert len(shown) == int(expected)
+        if client_name == "chrys" and not advertises_support:
+            assert not client.permission_requests
+        else:
+            (request,) = client.permission_requests
+            assert request.tool_call.field_meta["chrys"]["humanOnly"] is True
+        if expected:
+            assert shown[0].human_only is True
+            assert shown[0].judging is False
+        judge.evaluate.assert_not_awaited()
+    finally:
+        await parent.close()
 
 
 @pytest.mark.anyio
@@ -561,8 +649,8 @@ async def test_session_teardown_cancelled_during_wait_release_still_clears_cance
 
     assert server._permission_cancel_tombstones == set()
     assert server._input_cancel_tombstones == set()
-    assert manager.closed_sessions == []
-    assert manager.deleted_sessions == []
+    assert manager.closed_sessions == (["s1"] if lifecycle == "close" else [])
+    assert manager.deleted_sessions == ([(None, "s1")] if lifecycle == "delete" else [])
 
 
 @pytest.mark.anyio

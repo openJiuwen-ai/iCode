@@ -247,6 +247,10 @@ def _tokens_are_safe_readonly(tokens: list[_ShellToken]) -> bool:
         if parsed is None:
             return False
         cmd, args = parsed
+        # A runtime word can become an action or option, including in a
+        # command dispatched by xargs. Only validate those against literal argv.
+        if (cmd in {"find", "xargs"}) and any(token.dynamic or token.home_prefix for token in segment):
+            return False
         if cmd in _SAFE_READONLY_COMMANDS:
             continue
         if not _is_safe_special_command(cmd, args):

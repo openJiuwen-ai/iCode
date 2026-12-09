@@ -401,6 +401,7 @@ async def run_shell(
     linux: bool,
     workspace_root: str | None = None,
     workspace_dirs: Sequence[str] = (),
+    env: dict[str, str] | None = None,
 ) -> SandboxExec:
     """Run ``argv`` in the sandbox and return its exit code and output.
 
@@ -419,6 +420,8 @@ async def run_shell(
     When ``workspace_root`` is provided, the read-write mount is that
     session workspace (plus ``workspace_dirs`` outside it), not ``cwd``.
     When it is omitted, the first command cwd remains the writable root.
+    ``env`` overrides only the listed variables for this exec; the sandbox
+    keeps its own base environment for everything else.
     """
     if not linux:
         raise SandboxError("Sandbox execution is supported only on Linux.")
@@ -437,6 +440,7 @@ async def run_shell(
         timeout_seconds=timeout_seconds,
         workspace_root=workspace_root,
         workspace_dirs=workspace_dirs,
+        env=env,
     )
     if settings.sandbox_url:
         _external_servers[settings.sandbox_url] = settings.sandbox_token
@@ -460,6 +464,7 @@ async def _run_on_server(
     timeout_seconds: int,
     workspace_root: str | None,
     workspace_dirs: Sequence[str],
+    env: dict[str, str] | None,
 ) -> SandboxExec:
     from chrys.service.sandbox.client import connect
 
@@ -483,7 +488,7 @@ async def _run_on_server(
         # with no await before the release.
         try:
             try:
-                return await _exec(client, sandbox_id, argv, workdir, timeout_seconds, remaining)
+                return await _exec(client, sandbox_id, argv, workdir, timeout_seconds, remaining, env=env)
             except asyncio.CancelledError:
                 await _stop_on_cancel(sandbox_id)
                 raise
@@ -839,17 +844,22 @@ async def _exec(
     workdir: str,
     timeout_seconds: int,
     remaining: float,
+    *,
+    env: dict[str, str] | None = None,
 ) -> SandboxExec:
     command_timeout = _exec_timeout_seconds(timeout_seconds, remaining)
+    body: dict[str, object] = {
+        "command": list(argv),
+        "workdir": workdir,
+        "timeout_seconds": command_timeout,
+    }
+    if env:
+        body["env"] = dict(env)
     payload = _json_object(
         await _post_json(
             client,
             f"{_sandbox_path(sandbox_id)}/exec",
-            {
-                "command": list(argv),
-                "workdir": workdir,
-                "timeout_seconds": command_timeout,
-            },
+            body,
             timeout=remaining + _HTTP_TIMEOUT_SLACK_SECONDS,
         )
     )

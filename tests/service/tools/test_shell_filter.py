@@ -761,21 +761,17 @@ def test_safe_readonly_allows_file_type_summary_example() -> None:
     )
 
 
-def test_safe_readonly_allows_simple_posix_for_line_count_examples() -> None:
-    assert is_safe_readonly_command(
-        "for d in src/chrys/*/; do "
-        'printf "%-30s " "$d"; '
-        "find \"$d\" -name '*.py' | xargs wc -l 2>/dev/null | tail -1 | awk '{print $1}'; "
-        "done | sort -k2 -n -r",
+def test_safe_readonly_rejects_runtime_find_arguments() -> None:
+    assert not is_safe_readonly_command('find . "$predicate"', shell_name="bash")
+    assert not is_safe_readonly_command("find . $" + "'-print'", shell_name="bash")
+    assert not is_safe_readonly_command(
+        'for d in tests/*/; do find "$d" -name "*.py"; done',
         shell_name="zsh",
     )
-    assert is_safe_readonly_command(
-        "for d in tests/*/; do "
-        'printf "%-30s " "$d"; '
-        "find \"$d\" -name '*.py' | xargs wc -l 2>/dev/null | tail -1 | awk '{print $1}'; "
-        "done | sort -k2 -n -r",
-        shell_name="zsh",
-    )
+
+
+def test_safe_readonly_allows_posix_loop_with_static_body() -> None:
+    assert is_safe_readonly_command("for d in tests/*/; do printf '%s' tests; done", shell_name="zsh")
 
 
 def test_safe_readonly_rejects_broad_or_unsafe_for_loops() -> None:

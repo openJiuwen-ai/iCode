@@ -97,12 +97,33 @@ validators in ``readonly.commands`` (git, sed, awk, find, env, xargs, sort,
 uniq, python/node/curl version probes, ...).
 """
 
+_GIT_AUTO_APPROVED_SUBCOMMANDS = frozenset(
+    {
+        "branch",
+        "check-ignore",
+        "ls-files",
+        "remote",
+        "tag",
+        "worktree",
+    }
+)
+"""The only Git subcommands the approval layer may auto-approve.
+
+Everything else requires approval. Object-reading queries can make a partial
+clone fetch missing objects and write the object store; a new Git subcommand
+must opt in here instead of inheriting auto-approval from a name that merely
+looks read-only. Each entry still passes the per-subcommand validator in
+``readonly.git`` (for example, ``branch --verbose`` and ``ls-files --with-tree``
+are rejected there or by the checks below).
+"""
+
 _GIT_OBJECT_READ_SUBCOMMANDS = frozenset(
     {
         "cat-file",
         "describe",
         "diff",
         "for-each-ref",
+        "grep",
         "log",
         "ls-tree",
         "merge-base",
@@ -115,10 +136,12 @@ _GIT_OBJECT_READ_SUBCOMMANDS = frozenset(
         "stash",
     }
 )
-"""Git subcommands that can read objects; a partial clone may fetch missing ones.
+"""Object-reading Git subcommands, used only to name the approval audit reason.
 
-Their auto-approval would let a repository start a Git fetch and write the
-object store, so they go through the normal approval path.
+The auto-approval decision comes from the allowlist above; this set never
+grants auto-approval, it only distinguishes an object read from another
+unlisted subcommand. A partial clone may fetch missing objects for any of
+these and write the object store, so all of them go through normal approval.
 """
 
 _POSIX_SHELL_BUILTINS = frozenset({"echo", "printf", "pwd", "test", "true", "false", "which"})
@@ -175,9 +198,27 @@ def simple_command_argv(command: str, *, shell_name: str = "") -> tuple[str, ...
     return argv
 
 
+def _git_option_present(args: list[str], names: frozenset[str], prefixes: tuple[str, ...] = ()) -> bool:
+    """Return whether one of *names* (or a *prefixes* form) is before ``--``."""
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg in names or (prefixes and arg.startswith(prefixes)):
+            return True
+    return False
+
+
 def _git_ref_list_reads_objects(args: list[str]) -> bool:
     """Whether a branch/tag list form may read commits or tag objects."""
-    object_options = ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format")
+    object_options = (
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+        "--format",
+        "--sort",
+    )
     for arg in args:
         if arg == "--":
             return False
@@ -216,8 +257,11 @@ def classify_shell_for_approval(command: str, *, shell_name: str = "") -> Approv
         # global/system config; letting it auto-approve would silently show an
         # empty view, so read it under approval instead.
         stripped = _strip_git_global_options(args)
-        if stripped is not None:
-            subcommand = stripped[0] if stripped else ""
+        if stripped is None or not stripped:
+            return ApprovalShellDecision(reason="not_approval_safe:git")
+        subcommand = stripped[0]
+        subcommand_args = stripped[1:]
+        if subcommand not in _GIT_AUTO_APPROVED_SUBCOMMANDS:
             if subcommand == "config":
                 return ApprovalShellDecision(reason="not_approval_safe:git-config")
             if subcommand == "status":
@@ -228,9 +272,15 @@ def classify_shell_for_approval(command: str, *, shell_name: str = "") -> Approv
                 # A partial clone may fetch missing objects and write the object
                 # store; keep these behind approval.
                 return ApprovalShellDecision(reason="not_approval_safe:git-object")
-            if subcommand in {"branch", "tag"} and _git_ref_list_reads_objects(stripped[1:]):
-                # Verbose/format/contains forms read commits or tag objects.
-                return ApprovalShellDecision(reason="not_approval_safe:git-object")
+            return ApprovalShellDecision(reason="not_approval_safe:git-subcommand")
+        if subcommand in {"branch", "tag"} and _git_ref_list_reads_objects(subcommand_args):
+            # Verbose/format/contains forms read commits or tag objects.
+            return ApprovalShellDecision(reason="not_approval_safe:git-object")
+        if subcommand == "ls-files" and _git_option_present(
+            subcommand_args, frozenset({"--with-tree"}), ("--with-tree=",)
+        ):
+            # --with-tree reads a tree object, which a partial clone may fetch.
+            return ApprovalShellDecision(reason="not_approval_safe:git-object")
     if name == "env":
         # ``env`` with no child prints the environment, and ``env NAME=`` still
         # dumps it. The read-only filter keeps its best-effort ``env`` rule, but

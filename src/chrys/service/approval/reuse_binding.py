@@ -73,6 +73,8 @@ class ApprovalReuseBinding:
     def supports(self, context: FunctionInvocationContext) -> bool:
         """Only this agent's built-in shell, write and edit tools take part."""
         tool = context.function
+        if not isinstance(tool, FunctionTool):
+            return False
         owner = tool.bound_instance
         return (
             self._tools.get(tool.name) is tool
@@ -93,9 +95,12 @@ class ApprovalReuseBinding:
             return ApprovedTargets()
         return owner.approval_targets(context.arguments)
 
-    def prepare(self, context: FunctionInvocationContext, *, reusable: bool) -> PreparedReuse:
+    def prepare(
+        self, context: FunctionInvocationContext, *, reusable: bool, targets: ApprovedTargets | None = None
+    ) -> PreparedReuse:
         """Resolve a supported call's targets and, when *reusable*, its covering grants."""
-        targets = self.targets(context)
+        if targets is None:
+            targets = self.targets(context)
         candidate = self._candidate(context, targets) if reusable else None
         if candidate is None:
             return PreparedReuse(targets)

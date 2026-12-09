@@ -241,6 +241,8 @@ async def test_permissive_policy_still_requires_approval_for_normalized_sensitiv
         "git status --short",
         "git log --oneline",
         "git cat-file -p HEAD",
+        "git grep -n TODO",
+        "git ls-files --with-tree HEAD",
         "tree -o out .",
         "date -s 2020-01-01",
         "hostname evil",

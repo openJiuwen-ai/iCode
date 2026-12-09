@@ -101,6 +101,7 @@ def test_session_ready_during_restore_refreshes_memory_file_status() -> None:
 
     services = MainScreenServices(bus=EventBus(), active_model_profile_id="old-model")
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(session=SessionViewState(restoring_session=True)),
         _services=services,
         query_one=_query_one,
@@ -208,6 +209,7 @@ def _run_existing_session_ready(
         raise AssertionError(f"unexpected query_one({cls.__name__})")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(usage=UsageViewState(last_usage_tokens=19635, last_total_session_tokens=253535)),
         _gc_messages=[],
         context_usage_state=initial_context_usage,
@@ -310,7 +312,9 @@ def test_agent_runtime_updated_refreshes_resource_counts_without_model_trail() -
         raise AssertionError(f"unexpected query_one({cls.__name__})")
 
     screen = SimpleNamespace(
-        query_one=_query_one, current=SimpleNamespace(loaded=None, manifest=SimpleNamespace(runtime_details=None))
+        is_mounted=True,
+        query_one=_query_one,
+        current=SimpleNamespace(loaded=None, manifest=SimpleNamespace(runtime_details=None)),
     )
     handler = make_backend_handler(screen)
 
@@ -429,6 +433,7 @@ def test_session_ready_for_new_session_resets_terminal_title_to_cwd(tmp_path: Pa
     state.workspace_marker.current_cwd = str(tmp_path.parent)
     creating: list[bool] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _set_creating_new_session=creating.append,
         _services=MainScreenServices(bus=EventBus(), state_store=_FakeStateStore()),
@@ -485,6 +490,7 @@ def test_usage_update_uses_source_id_for_session_window() -> None:
         usage=UsageViewState(last_usage_tokens=13_614, last_total_session_tokens=13_614),
     )
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=screen_state,
         context_usage_state=ContextUsageState.with_window(
             used_tokens=13_614,
@@ -632,6 +638,7 @@ def test_session_ready_for_new_session_clears_todo_state() -> None:
     state = MainScreenState(session=SessionViewState(creating_new_session=True))
     creating: list[bool] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _set_creating_new_session=creating.append,
         _services=MainScreenServices(bus=EventBus(), state_store=_FakeStateStore()),

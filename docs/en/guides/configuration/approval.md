@@ -20,6 +20,8 @@ The three approval modes behave as follows:
 >
 > **Manual mode does not mean every tool call opens a dialog.** It means that calls requiring approval are decided by the user. Calls that do not require approval or qualify for automatic approval run directly. See [Understand automatic approval and safety protections](#understand-automatic-approval-and-safety-protections).
 
+In MANUAL and AUTO, iCode asks you before a built-in file write or edit can touch a location outside the session's working directories. The dialog shows the resolved destination. When a write replaces a file symlink, the preview reads from the resolved link target shown in the dialog. Each confirmation covers one call. If the destination changes, the agent must ask again. BYPASS skips this approval. iCode preserves this requirement when it forwards the request to another iCode instance over ACP. A third-party ACP client is responsible for presenting the request to a person before returning approval.
+
 ## Switch approval modes in the TUI
 
 Use either of these methods to switch the current approval mode in the TUI:
@@ -41,7 +43,7 @@ Automatic mode uses **Direct review** by default.
 
 | Strategy | What you can expect |
 | --- | --- |
-| Direct review (default) | The approval model considers your request and the proposed action together. It runs actions it judges safe and asks you about the others. |
+| Direct review (default) | The approval model considers your request and the proposed action together. It runs actions it judges safe and asks you about the others. Direct review sends tool arguments as JSON data and accepts only a complete, standalone JSON verdict with the two fields it requests. If format retries fail, iCode asks you to decide. |
 | Individual risk checks | The model checks each risk in turn. When an action requires human confirmation, an approval dialog explains why and lets you approve or decline. |
 
 Individual risk checks use the conversation available to the agent when it proposed the pending call. The judge sees user messages, assistant text, earlier tool calls, and available compaction summaries. Tool results are omitted apart from verified answers to questions iCode showed the user. Hook or extension text is shown separately from the answer. A summary provides background and cannot authorize an action or lift a user boundary.
@@ -81,8 +83,9 @@ You can let iCode remember a Shell command or a file change you approve, so the 
 The next time the agent makes the same request, it runs without a dialog. Only that command, or those files, are remembered; other operations still ask. Approving without checking the box approves this one call only. A few cases are never remembered:
 
 - A call that the approval judge model approves in automatic mode. A call that Auto-Review flags still offers the box, and you can remember it when you approve it.
-- A request you edit in the dialog: the edited call runs once.
+- A request you edit in the dialog. If a file destination changes, the agent needs a fresh approval.
 - A command for which the agent names the folder to run in, and requests that touch sensitive files such as credentials or SSH keys.
+- Writes or edits outside the session's working directories.
 - Sub-agents, workflows, MCP tools and other tools.
 
 If a folder or file link changes between your approval and the run, so that the call would act on a different place, the call stops with an error instead of running there.
@@ -106,7 +109,7 @@ icode approval clear --workspace NAME       # remove all shared approvals for on
 icode approval clear --all                   # remove everything
 ```
 
-Pass `--workdir` with `--session` to limit the selection to that session’s grants for the directory. A removed directory can still be used as a filter.
+Pass `--workdir` with `--session` to limit the selection to that session's grants for the directory. A removed directory can still be used as a filter.
 
 Both filters require a non-empty value. Use `clear --all` on its own to remove every grant.
 
@@ -116,12 +119,12 @@ Approvals for a session are deleted with that session and are not copied to a br
 
 The following operations usually run without an approval dialog:
 
-- Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`.
+- Safe, read-only Shell commands that do not access sensitive targets, such as `ls`, `cat`, and `grep`. If iCode cannot determine a command's targets or actions before the shell expands globs or variables, it sends the call through approval and does not reuse a remembered approval for it. PowerShell and cmd can interpret wildcards in quoted path arguments too.
 - File writes inside a Git repository in the session's folders that do not access sensitive targets. Turn off **Allow file edits in Git repositories** in **Settings → Safety → Approval** to use the current approval mode for these writes; `auto` and `skip` rules and remembered approvals still run them directly.
 
 In the TUI, when an edit or write cannot be applied to the file, for example because the text to replace is not in it, there is no diff to ask about: the error goes back to the model without asking, and nothing is written. If the agent may not read that file without asking, the call goes through approval as usual.
 
-Automatic approval is intentionally narrow. The command must contain no pipe, redirection, glob, variable or command substitution, brace or tilde expansion, or other shell syntax that can change the words passed to the program; quoted literal text is allowed. A command with any of those constructs requires approval. PowerShell and `cmd` shell commands currently always require approval. Commands that can start another program, read secrets, or change system state are not auto-approved even when their name looks read-only — for example `rg --pre`, `less`, `more`, `tree -o`, `date -s`, `hostname`, `jq`, `find`, `xargs`, `pip`, `go version` (the Go toolchain may download a module-selected version), and `cargo --version` (a rustup proxy may install a toolchain). `ps` is limited to plain process listings, `pytest` always requires approval because a version query can load project code in older versions, and `git status` requires approval because Git may run a configured clean or process filter. Git commands that read objects — such as `git log`, `git show`, `git cat-file`, `git rev-list`, `git diff`, `git describe`, and `git stash show` — also require approval because a partial clone may fetch missing objects and write the object store. Auto-approved Git commands keep your global and system Git configuration, including `GIT_CONFIG_GLOBAL`, but execution-capable Git settings are pinned. The `read_only` shell filter is a separate, best-effort filter and is not an approval boundary; see [Agent profile reference](../../reference/agent-profile.md#tools).
+Automatic approval is intentionally narrow. The command must contain no pipe, redirection, glob, variable or command substitution, brace or tilde expansion, or other shell syntax that can change the words passed to the program; quoted literal text is allowed. A command with any of those constructs requires approval. PowerShell and `cmd` shell commands currently always require approval. Commands that can start another program, read secrets, or change system state are not auto-approved even when their name looks read-only — for example `rg --pre`, `less`, `more`, `tree -o`, `date -s`, `hostname`, `jq`, `find`, `xargs`, `pip`, `go version` (the Go toolchain may download a module-selected version), and `cargo --version` (a rustup proxy may install a toolchain). `ps` is limited to plain process listings, `pytest` always requires approval because a version query can load project code in older versions, and `git status` requires approval because Git may run a configured clean or process filter. Git auto-approval is an explicit allowlist: plain `git branch` and `git tag` lists, index-only `git ls-files`, `git check-ignore`, `git remote -v`, and `git worktree list`. Everything else requires approval. That includes every object read — such as `git log`, `git show`, `git cat-file`, `git rev-list`, `git grep`, `git ls-files --with-tree`, `git diff`, `git describe`, and `git stash show` — because a partial clone may fetch missing objects and write the object store. Auto-approved Git commands keep your global and system Git configuration, including `GIT_CONFIG_GLOBAL`, but execution-capable Git settings are pinned. The `read_only` shell filter is a separate, best-effort filter and is not an approval boundary; see [Agent profile reference](../../reference/agent-profile.md#tools).
 
 Shell commands and file reads or writes that access sensitive targets such as `.env` files, credentials, and private keys still go through approval, even for read-only operations or writes within a Git working directory. This protection applies in manual and automatic modes. Bypass mode skips these approval protections.
 
