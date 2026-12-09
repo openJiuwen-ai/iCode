@@ -676,6 +676,7 @@ def load_settings(
         and file_origin is not None
         and file_origin.layer in {Source.CLI, Source.ENV}
         and "sandbox_enabled" not in pins
+        and "sandbox.enabled" not in sealed
     ):
         values["sandbox_enabled"] = values["sandbox_files_enabled"]
         provenance["sandbox.enabled"] = file_origin

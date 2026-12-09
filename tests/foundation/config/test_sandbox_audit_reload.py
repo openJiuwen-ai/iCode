@@ -163,3 +163,16 @@ def test_explicit_process_switch_matches_loaded_selection(
     loaded = load_settings()
     selection = guard.runtime_selection(loaded.settings.sandbox_selection())
     assert (selection.backend, selection.enabled, selection.problem) == ("process", enabled, "")
+
+
+def test_legacy_override_cannot_reattribute_a_rejected_common_enable() -> None:
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.config.spec import Source
+
+    loaded = load_settings(
+        env={"CHRYS_SANDBOX_BACKEND": "process", "CHRYS_SANDBOX_ENABLED": "typo", "CHRYS_FILE_SANDBOX": "1"}
+    )
+    assert loaded.settings.sandbox_selection().problem
+    assert loaded.settings.sandbox_enabled is False
+    assert loaded.source_for("sandbox.enabled").layer is Source.DEFAULT
+    assert loaded.sealed_keys == frozenset({"sandbox.enabled"})
