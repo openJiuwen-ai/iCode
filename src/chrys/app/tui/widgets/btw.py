@@ -366,6 +366,7 @@ class BtwInputRow(Vertical):
         self._sending = False
         self._queued = False
         self._submitting = False
+        self._enabled = True
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="btw-input-box"):
@@ -386,6 +387,8 @@ class BtwInputRow(Vertical):
         button = self.query_one("#btw-follow-up-send", BtwButton)
         button.label = render_str(localizer, (_STOP if self._sending else _SEND_FOLLOW_UP).bind())
         button.set_class(self._sending, "-stop")
+        # Keep the button enabled while it acts as Stop for a running side question.
+        button.disabled = not self._enabled and not self._sending
 
     def _resize_button(self) -> None:
         """One width per locale, at the wider of the two state labels plus the main bar's
@@ -488,8 +491,9 @@ class BtwInputRow(Vertical):
         note.display = queued
 
     def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
         self.query_one(BtwFollowUpInput).disabled = not enabled
-        self.query_one("#btw-follow-up-send", BtwButton).disabled = not enabled
+        self._refresh_button()
 
     def refresh_localization(self) -> None:
         self.query_one(BtwFollowUpInput).placeholder = render_str(widget_localizer(self), _FOLLOW_UP_PLACEHOLDER.bind())

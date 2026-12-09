@@ -382,7 +382,8 @@ async def test_a_visible_preview_shares_the_open_process_guide() -> None:
         assert preview.styles.border_left != base
         await _click_cell(pilot, *cell)
         await wait_for(lambda: process.collapsed, pilot=pilot, description="the preview's outer rail folds the process")
-        assert preview.display and preview.is_provisional
+        assert not preview.display and preview.is_provisional
+        assert process.render().plain.startswith("▸ Replying...")
 
 
 @pytest.mark.parametrize("container", ["live", "block"])

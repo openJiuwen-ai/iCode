@@ -716,8 +716,13 @@ async def test_second_continue_adopts_steps_left_by_the_first_before_replay_load
         assert isinstance(first, ToolGroup) and first in row.members and not first.display
         assert row.tally.total == calls + 2 and all(group in row.members for group in panel.query(ToolGroup))
         if not title_mounts_first:
+            await _settled(pilot)
             preview = next(message for message in panel.query(AgentMessage) if message.is_provisional)
-            assert preview.display and preview not in row.members
+            assert not preview.display and preview not in row.members
+            assert row._render_title().plain.startswith("▸ Replying...")
+            await click_when_settled(pilot, row)
+            await _settled(pilot)
+            assert preview.display and preview in row.guide_members()
 
 
 async def test_the_replayed_title_joins_an_answer_that_started_before_it_mounted(
@@ -734,7 +739,42 @@ async def test_the_replayed_title_joins_an_answer_that_started_before_it_mounted
             preview = next(message for message in panel.query(AgentMessage) if message.is_provisional)
 
         row = _row(panel)
-        assert row.tally.total == 180 and preview in row.guide_members() and preview.display
+        await _settled(pilot)
+        assert row.tally.total == 180 and preview in row.guide_members() and not preview.display
+        assert row._render_title().plain.startswith("▸ Replying...")
+        await click_when_settled(pilot, row)
+        await _settled(pilot)
+        assert preview.display
+
+
+@pytest.mark.parametrize("boundary", ["injection", "compaction"])
+async def test_a_replayed_title_does_not_hide_a_preview_in_a_sealed_segment(
+    monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    async with ChatPanelApp(thinking_expanded=_on).run_test() as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        async with _hold_replay_before_prompt(panel, monkeypatch, calls=180):
+            panel.capture_settled_status()
+            panel.agent_running = True
+            await panel.clear_settled_status()
+            await _read(panel, "first", "/tmp/first.py")
+            await panel.add_answer_delta("a1", "Reading while replay catches up.")
+            panel.finish_answer_segment("a1", completed=True)
+            await _think(panel, "r1", "A later thought.")
+            answer = next(message for message in panel.query(AgentMessage) if message.is_provisional)
+            if boundary == "injection":
+                await panel.add_user_message("More guidance", is_injection=True)
+            else:
+                await panel.add_compaction_start("compact")
+                panel.complete_compaction("compact", outcome="ok", duration_ms=1000)
+
+        row = _row(panel)
+        assert row.settled and row.answering is None and row.tally.total == 181
+        assert answer.display and not answer.process_hidden
+        await panel.add_interrupted()
+        panel.agent_running = False
+        await _settled(pilot)
+        assert answer.display and not answer.process_hidden and not answer.is_provisional
 
 
 @pytest.mark.parametrize("boundary", ["injection", "compaction"])

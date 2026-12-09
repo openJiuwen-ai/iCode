@@ -20,6 +20,7 @@ from chrys.foundation.events.types import (
     ModelProfileSwitched,
     ProfileSwitched,
     RollbackResult,
+    SessionTransitionResult,
     SetApprovalMode,
     SetModelProfile,
     SettingsReload,
@@ -29,7 +30,6 @@ from chrys.foundation.events.types import (
     UserRollback,
     Warning,
     WorkspaceChange,
-    WorkspaceChangeFinished,
 )
 from chrys.service.profiles.models.schema import ModelProfile
 from tests.app.acp._session_manager_fakes import (
@@ -208,7 +208,13 @@ async def test_rollback_ignores_non_fatal_restore_warnings(tmp_path) -> None:
         # mistaken for a rollback refusal.
         await bus.publish(Warning(code="service_session_incompatible", message="local only", session_id="s1"))
         await bus.publish(Warning(code="sub_agents_reload_discarded", message="discarded", session_id="s1"))
-        await bus.publish(RollbackResult(session_id="s1", target_turn=event.target_turn))
+        event.result = SessionTransitionResult(
+            request_id=event.event_id,
+            session_id="s1",
+            committed=True,
+            runtime_session_id="s1",
+            rollback=RollbackResult(session_id="s1", target_turn=event.target_turn, reached_target=True),
+        )
 
     await bus.subscribe(UserRollback, _on_rollback)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
@@ -228,10 +234,15 @@ async def test_rollback_refusal_warning_fails_request(tmp_path) -> None:
     manager = _manager(str(tmp_path), _StaticListStore([]))
     bus = EventBus()
 
-    async def _on_rollback(_event: UserRollback) -> None:
+    async def _on_rollback(event: UserRollback) -> None:
         # A genuine refusal (rollback_* code) emits no RollbackResult and must
         # surface as an error rather than hanging until the timeout.
-        await bus.publish(Warning(code="rollback_refused", message="cannot roll back", session_id="s1"))
+        event.result = SessionTransitionResult(
+            request_id=event.event_id,
+            session_id="s1",
+            runtime_session_id="s1",
+            error=Warning(code="rollback_refused", message="cannot roll back", session_id="s1"),
+        )
 
     await bus.subscribe(UserRollback, _on_rollback)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
@@ -327,8 +338,8 @@ async def test_set_workspace_surfaces_rebuild_failure(tmp_path) -> None:
 
     async def _fail(event: WorkspaceChange) -> None:
         await bus.publish(AgentLoadFailed(session_id="s1", message="unrelated workspace load failure"))
-        await bus.publish(
-            WorkspaceChangeFinished(session_id="s1", request_id=event.event_id, error=Error(message="workspace boom"))
+        event.result = SessionTransitionResult(
+            session_id="s1", request_id=event.event_id, error=Error(message="workspace boom")
         )
 
     await bus.subscribe(WorkspaceChange, _fail)
@@ -339,7 +350,7 @@ async def test_set_workspace_surfaces_rebuild_failure(tmp_path) -> None:
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
-    with pytest.raises(AcpSessionError, match="unrelated workspace load failure"):
+    with pytest.raises(AcpSessionError, match="workspace boom"):
         await manager.set_workspace("s1", str(tmp_path))
 
 
@@ -453,3 +464,49 @@ async def test_concurrent_model_switches_resolve_independently(tmp_path) -> None
     # Each call resolved from its own echo, not whichever fired first.
     assert {r.model_profile_id for r in results} == {"a", "b"}
     assert sorted(seen) == ["a", "b"]
+
+
+@pytest.mark.parametrize("reached", [False, True])
+async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_target(tmp_path, reached):
+    from chrys.service.mutations.types import RestoreOutcome, RestoreResult
+
+    manager = _manager(str(tmp_path), _StaticListStore([]))
+    bus = EventBus()
+    session = ManagedSession(
+        session_id="s1", cwd=str(tmp_path), profile_name="Code", host=_InjectHost(bus, is_turn_active=False)
+    )
+    manager._sessions["s1"] = session
+    synchronized = []
+
+    async def on_rollback(command):
+        command.result = SessionTransitionResult(
+            request_id=command.event_id,
+            committed=True,
+            runtime_session_id="s1",
+            error=Error(code="session_restore_failed", message="late failure"),
+            rollback=RollbackResult(
+                target_turn=1,
+                reached_target=reached,
+                restore_results=[
+                    RestoreResult("/file.txt", RestoreOutcome.FAILED, "blob missing"),
+                    RestoreResult("/matched.txt", RestoreOutcome.NOOP),
+                ],
+                exclusions=[("/peer.txt", "peer_modified_since")],
+                untouched_paths=["/kept.txt"],
+            ),
+        )
+
+    async def synchronize(original, result):
+        assert original is session
+        synchronized.append(result)
+
+    await bus.subscribe(UserRollback, on_rollback)
+    with pytest.raises(AcpSessionError) as caught:
+        await manager.rollback("s1", target_turn=1, revert_changes=True, selected_paths=None, synchronize=synchronize)
+    detail = str(caught.value)
+    assert detail.startswith("Rolled back to turn 1, but") is reached
+    assert "/file.txt: failed — blob missing" in detail
+    assert "/matched.txt: already matched" in detail
+    assert "/kept.txt: left unchanged" in detail
+    assert "/peer.txt: excluded —" in detail and "peer_modified_since" not in detail
+    assert len(synchronized) == int(reached)

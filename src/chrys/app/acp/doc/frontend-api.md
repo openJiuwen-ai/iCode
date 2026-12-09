@@ -154,6 +154,13 @@ workspace and the directory stays the same, it keeps the workspace and skips
 the soft restart. For an Unspecified session, the agent soft-restarts on every
 call. The returned `primaryCwd` uses the installed path spelling.
 The returned `workingDirs` lists the session's installed reference folders.
+Stop, close and delete can abandon the initial directory precheck without waiting
+for it to finish. A cancelled precheck cannot later change the workspace.
+If installation succeeded but later cleanup failed, the installed workspace
+and runtime information are synchronized before reporting the error.
+The runtime update for an installed change completes before another change or
+host shutdown can pass it, so the notification and RPC response describe the
+same installed workspace.
 
 ### Workspace slash commands (standard)
 
@@ -169,6 +176,8 @@ with an `agent_message_chunk` and returns `end_turn`. The reply explains errors.
 These requests carry no turn usage or turn metadata. History replay omits the
 command and its reply. During a turn, the command replies immediately that the
 agent is busy.
+Configuration failures retain their repair hint; when no display message exists,
+the reply includes the original diagnostic.
 
 | Command | Effect |
 | --- | --- |
@@ -302,6 +311,35 @@ tool call, a change of channel or the next response starts a new one.
 
 ### Rollback and turn identity
 
+Rollback refuses an active or already reserved turn immediately with `invalid_params`.
+A queued request revalidates the captured host, turn number, conversation revision,
+workspace directory and build generation. Rollback and its client synchronization
+hold `mutation_lock → prompt_lock` together, so a new prompt cannot interleave
+with replay. Close, delete and retirement join one close task and wait for this
+synchronization before shutting down the captured host.
+An active session is physically deleted only after its host shuts down
+successfully. Cancelling a delete RPC does not release the same-ID load/delete
+barrier until the storage operation finishes, including deletion of an unloaded
+archive. A failed shutdown is reported and leaves the archive undeleted.
+
+Only a rollback that actually reached the target emits `chrys/rollback_result`.
+Turn 0 clears answer message IDs and sends an empty plan without reading history.
+Positive targets replay history, refresh runtime, replace answer message IDs and
+refresh the plan. If file restoration as a batch or the final save then failed,
+these updates still happen before the RPC returns an error: `data.details` says
+`Rolled back to turn N, but …` and includes readable English per-file results.
+Individual failed/no-op/excluded file results remain successful rollback results
+with advisory details. If client synchronization raises a non-disconnect error
+after the rollback reached its target while the connection can still reply (for
+example, history replay fails to read the checkpoint with `PermissionError`),
+stale answer message IDs are cleared and the RPC returns `internal_error`
+(`-32603`) whose `data.details` reports the target turn, any rollback error
+details, and the synchronization failure; if no checkpoint is found or the
+client disconnects (`ConnectionError`), stale answer message IDs are still
+cleared without failing the RPC. A failed reset that recovered the original
+conversation sends no rollback notification or replay and keeps the existing
+answer IDs.
+
 `session/rollback` (and `chrys/rollback_result`) carry `supersededTurnIds`: the
 identities of the turns this rollback discarded, in the order they ran. The ids
 are never reused, so a client that labelled its transcript by `turnId` can join
@@ -331,7 +369,7 @@ All routed through `ext_method`.
 |---|---|---|
 | `session/delete` | `sessionId`, `cwd?` | Delete a saved session scoped to cwd. |
 | `session/inject` | `sessionId`, `text` | Inject a prompt into the active turn. Rejected when no turn is running (use `session/prompt` to start one). |
-| `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). |
+| `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). |
 | `session/switch_agent` | `sessionId`, `agentProfile` | Switch active agent profile in-session. Unknown profile → immediate error; switching to the active profile is a no-op (no 60s wait) whose response still carries the live runtime (model/tools/skills), so it won't blank client state. |
 | `session/set_workspace` | `sessionId`, `primaryCwd` | Change primary workspace cwd. `primaryCwd` is validated strictly (must exist + be a directory, resolved absolutely) like `new`/`load`. Soft-restarts the agent and pushes `chrys/runtime_update` (skills/MCP/memory/context may change). A session in a workspace skips the restart when the directory is physically the same. |
 | `session/skip_sleep` | `sessionId`, `callId` | Finish an active `sleep` tool call early. |
@@ -596,6 +634,15 @@ permission forwarded from an ACP sub-agent names no local tool call and carries
 an id of its own. The client answers by the request's JSON-RPC `id`;
 `toolCallId` is not an approval handle.
 
+A request may carry `toolCall._meta.chrys.humanOnly: true`. An approval host
+must preserve this requirement when forwarding the request and may only select
+`allow_once` after a person confirms it. If no person can answer, decline the
+request. Chrys approval hosts advertise support with
+`clientCapabilities._meta.chrys.humanOnlyPermission: true` at initialization.
+The server declines these requests when it recognizes an older Chrys client
+without this capability. Third-party clients still receive the standard
+permission request and are responsible for obtaining the person's decision.
+
 A hook's `action: ask` (a blocking `before_tool_call` or `user_prompt_submit`
 hook leaving the decision to the user) is also a standard
 `session/request_permission`, with its own `toolCallId`
@@ -687,6 +734,20 @@ Late permission replies are ignored, and unrelated sessions remain
 independently promptable while one client callback is pending.
 
 ## Failures
+
+A cold `session/load` that cannot read or build the requested session returns
+`-32602` (`invalid_params`), with English diagnostic text in `data.details`.
+Session transitions return their terminal failures to their own RPC; they do not
+broadcast terminal `chrys/error` or `chrys/warning` into another active prompt.
+Turn failures and nonterminal workspace/configuration notices retain their usual
+notifications. `session/set_workspace` also returns its own result for Unspecified
+directory changes, without a separate timeout waiting for a workspace event.
+
+Close, delete and runtime-loss retirement share one close task per host. It stops
+admission, releases client input/permission/hook waits, takes the mutation lock
+then the prompt lock, shuts down once and finishes storage deletion and cancellation
+cleanup independently of cancellation of an RPC waiter. Deletion failures are
+reported to the delete RPC; closing the same host does not repeat deletion.
 
 Every JSON-RPC error's `message` is the cause, one line of at most 500
 characters (the first line of the text, cut with `…`), so a client that shows

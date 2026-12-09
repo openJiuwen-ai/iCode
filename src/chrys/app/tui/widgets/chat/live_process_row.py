@@ -7,11 +7,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
-from rich.text import Text
+from rich.text import Span, Text
 from textual.events import Click
 from textual.message import Message
 from textual.widgets import Static
 
+from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.widgets.chat.fold_gap import FOLD_GAP_ROWS, FoldGap
 from chrys.app.tui.widgets.chat.fold_rows import FOLDED_ARROW, ToolTally
 from chrys.app.tui.widgets.chat.guide_fold import ProcessGuideMixin
@@ -28,7 +29,7 @@ type LiveProcessMember = AgentMessage | ThinkingMessage | ToolGroup
 
 
 class LiveProcessRow(ProcessGuideMixin, RunningTitle, FoldGap, Static, can_focus=False):
-    """Show the latest member while closed and a tally above the members while open."""
+    """Show the latest activity or pending reply progress while closed, and a tally above the members while open."""
 
     @dataclass
     class ToggleRequested(Message):
@@ -40,6 +41,7 @@ class LiveProcessRow(ProcessGuideMixin, RunningTitle, FoldGap, Static, can_focus
         "processblock--failed",
         "processblock--interrupted",
         "liveprocessrow--thought",
+        "liveprocessrow--reply",
         "liveprocessrow--text",
         "toolgrouptitle--detail",
         "toolgrouptitle--running",
@@ -57,6 +59,7 @@ class LiveProcessRow(ProcessGuideMixin, RunningTitle, FoldGap, Static, can_focus
     LiveProcessRow > .processblock--failed { color: $text-error; }
     LiveProcessRow > .processblock--interrupted { color: $text-warning; }
     LiveProcessRow > .liveprocessrow--thought { color: $text-primary; }
+    LiveProcessRow > .liveprocessrow--reply { color: $text-success; }
     LiveProcessRow > .liveprocessrow--text { color: $text; }
     LiveProcessRow > .toolgrouptitle--detail { color: $text-warning; }
     LiveProcessRow > .toolgrouptitle--running { color: $text-muted; }
@@ -76,9 +79,9 @@ class LiveProcessRow(ProcessGuideMixin, RunningTitle, FoldGap, Static, can_focus
         """Members carried over from the stopped title, until removed from this row."""
         self.answering: AgentMessage | None = None
         """The pending preview alongside this segment's members."""
-        self.summarize_answer_preview = True
         self.running_members: set[LiveProcessMember] = set()
         self._status: LiveStatus | None = None
+        self._last_painted_title: tuple[str, tuple[Span, ...]] | None = None
 
     @property
     def resumed(self) -> bool:
@@ -125,23 +128,45 @@ class LiveProcessRow(ProcessGuideMixin, RunningTitle, FoldGap, Static, can_focus
         if self.summarized or not self.collapsed:
             self.refresh(layout=False)
 
+    @property
+    def title_occupied_by_running(self) -> bool:
+        return self.latest in self.running_members
+
+    def status_member(self) -> LiveProcessMember | None:
+        if self.title_occupied_by_running:
+            return self.latest
+        if self.answering is not None and self.answering.is_provisional and self.answering.process_hidden:
+            return self.answering
+        return self.latest
+
     def update_status(self, *, resample: bool = False) -> None:
-        latest = self.latest
+        member = self.status_member()
         if not self.settled or resample:
-            self._status = latest.live_status() if latest is not None else None
-        self.set_running(self.collapsed and not self.settled and not self.summarized and latest in self.running_members)
+            self._status = member.live_status() if member is not None else None
+        animating = member in self.running_members or (
+            member is self.answering and member is not None and member.live_status_animates
+        )
+        self.set_running(self.collapsed and not self.settled and not self.summarized and animating)
         self.refresh(layout=False)
 
     def settle(self) -> None:
-        """Freeze the preview when the turn goes on below a segment boundary."""
-        self.answering = None
+        """Freeze the preview when the turn goes on below a segment boundary (caller detaches answering first)."""
         self.summarized = self.resumed
         self.running_members.clear()
         self.settled = True
         self.update_status(resample=True)
 
+    def automatic_refresh(self) -> None:
+        if is_widget_shown_on_active_screen(self):
+            line = self._render_title()
+            if (line.plain, tuple(line.spans)) != self._last_painted_title:
+                self.refresh(layout=False)
+        if not (self._animating and self._composited):
+            self._sync_timer()
+
     def render(self) -> Text:
         line = self._render_title()
+        self._last_painted_title = (line.plain, tuple(line.spans))
         return Text.assemble(self.gap_text(), "\n", line) if self.gap_above else line
 
     def _render_title(self) -> Text:

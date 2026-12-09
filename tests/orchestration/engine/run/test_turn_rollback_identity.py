@@ -216,9 +216,10 @@ class TestRollbackOfLegacyDrift:
         (snap_dir / "turn_2.json").write_text("{ not json", encoding="utf-8")
 
         async with capture_event_sequence(engine.event_bus, Error, RollbackResult) as events:
-            await engine._on_user_rollback(UserRollback(target_turn=1, revert_changes=False))
+            await engine._on_user_rollback(transition_command := UserRollback(target_turn=1, revert_changes=False))
 
-        (error,) = events
+        assert events == []
+        error = transition_command.result.error
         assert isinstance(error, Error)
         assert error.code == "rollback_swap_failed"
         assert engine.turn_records() == turns

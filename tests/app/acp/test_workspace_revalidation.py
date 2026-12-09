@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 from acp import RequestError
 
+from chrys.app.acp.session_manager import AcpSessionError
 from chrys.foundation.util.lock import FileLock
-from chrys.orchestration.session_host import HeadlessRunError
 from tests.app.acp._workspace_fixtures import connected_acp as connected_acp
 from tests.app.acp._workspace_fixtures import save_acp_chat as save_acp_chat
 from tests.app.acp._workspace_fixtures import workspace_acp as workspace_acp
@@ -44,8 +44,8 @@ async def test_cold_load_refuses_membership_changed_under_lock(
         async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
             with pytest.raises(RequestError) as failed:
                 await server.load_session("target", cwd=str(first))
-    assert isinstance(failed.value.__cause__, HeadlessRunError)
-    assert failed.value.__cause__.event.code == "session_workspace_changed"
+    assert failed.value.code == -32602
+    assert isinstance(failed.value.__cause__, AcpSessionError)
     assert "Open the session again." in failed.value.data["details"]
     assert workspace_acp.get(opened.session_id) is current
     assert registry.snapshot().workspace_id_for_session("target") == b.id
@@ -82,24 +82,16 @@ async def test_cold_open_revalidates_selected_directory(
     server, _ = connected_acp
     with pytest.raises(RequestError) as failed:
         await server.load_session("target", cwd=str(first))
-    cause = failed.value.__cause__
-    assert isinstance(cause, HeadlessRunError)
-    assert (
-        cause.event.code
-        == {
-            "archive-cwd": "session_workspace_changed",
-            "removed-primary": "session_cwd_missing",
-            "removed-unspecified": "session_cwd_missing",
-            "held-lock": "session_in_use",
-        }[change]
-    )
-    if change == "archive-cwd":
-        details = failed.value.data["details"]
-        assert "saved working directory of this session changed" in details
-        assert "workspace of this session changed" not in details
-    if change.startswith("removed"):
-        expected = "primary folder of workspace" if change == "removed-primary" else "Working directory of session"
-        assert expected in cause.event.message
+    assert failed.value.code == -32602
+    assert isinstance(failed.value.__cause__, AcpSessionError)
+    details = failed.value.data["details"]
+    expected = {
+        "archive-cwd": "changed while it was opening",
+        "removed-primary": "does not exist",
+        "removed-unspecified": "no longer exists",
+        "held-lock": "already open",
+    }[change]
+    assert expected in details
 
 
 async def test_cold_open_accepts_a_case_alias_of_the_saved_directory(

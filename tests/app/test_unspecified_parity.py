@@ -20,7 +20,6 @@ from chrys.foundation.events.types import SessionReady, SessionRestored
 from chrys.foundation.i18n import Localizer
 from chrys.kernel import Message
 from chrys.orchestration.engine import session_lifecycle
-from chrys.orchestration.session_host import HeadlessRunError
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.state.locks import ActiveSessionGuard
@@ -197,8 +196,7 @@ async def test_unspecified_acp_reports_wrong_cwd_before_active_lock(acp_manager,
     try:
         with pytest.raises(AcpSessionError, match="belongs to a different workspace"):
             await acp_manager.load_session(cwd=str(other), session_id=SAVED, mcp_servers=None)
-        with pytest.raises(HeadlessRunError) as failure:
+        with pytest.raises(AcpSessionError, match="already open"):
             await acp_manager.load_session(cwd=str(cwd), session_id=SAVED, mcp_servers=None)
-        assert failure.value.event.code == "session_in_use"
     finally:
         holder.release()

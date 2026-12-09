@@ -1213,7 +1213,6 @@ class AgentMessage(StreamedMarkdownMessage):
     AgentMessage .fold-row-header > .fold-row-header--preview {
         color: $text;
     }
-    AgentMessage.--provisional .fold-row-header > .fold-row-header--label,
     AgentMessage.--provisional .fold-row-header > .fold-row-header--preview {
         color: $text-muted;
     }
@@ -1325,6 +1324,11 @@ class AgentMessage(StreamedMarkdownMessage):
 
     def can_toggle_from_guide(self) -> bool:
         return self._provisional or super().can_toggle_from_guide()
+
+    def watch_collapsed(self, collapsed: bool) -> None:
+        super().watch_collapsed(collapsed)
+        if self._provisional:
+            self._notify_live_status()
 
     @property
     def profile_name(self) -> str:
@@ -1510,9 +1514,23 @@ class AgentMessage(StreamedMarkdownMessage):
 
     @property
     def live_status_animates(self) -> bool:
-        return False
+        return self._provisional and self._reply_progress is not None
 
     def live_status(self) -> LiveStatus:
+        if self._provisional:
+            progress = self._reply_progress
+
+            def render_reply(title: RunningTitle, _width: int, _animated: bool) -> Text:
+                localizer = widget_localizer(title)
+                label = render_str(localizer, _REPLYING_LABEL.bind())
+                style = title.text_style_of("liveprocessrow--reply")
+                detail = _stream_progress_detail(progress)
+                if detail is not None:
+                    return Text.assemble((label, style), render_str(localizer, detail))
+                return Text(label, style=style)
+
+            return render_reply
+
         preview = text_preview(self._source_text)
 
         def render(title: RunningTitle, _width: int, _animated: bool) -> Text:

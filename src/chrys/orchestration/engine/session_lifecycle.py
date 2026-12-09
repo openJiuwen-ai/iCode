@@ -61,6 +61,14 @@ from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.state import lifecycle_permits
 from chrys.orchestration.engine.state.active_session import ActiveSession, session_pin_overrides
 from chrys.orchestration.engine.state.machine import Trigger
+from chrys.orchestration.engine.transitions import (
+    TransitionRejected,
+    current_transition,
+    transition_committed,
+    transition_complete,
+    transition_exception,
+    transition_missing_cwd,
+)
 from chrys.orchestration.engine.workspaces import (
     FORK_MEMBERSHIP_WRITE_FAILED,
     LEAVE_MEMBERSHIP_WRITE_FAILED,
@@ -138,6 +146,19 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_CLEAR_DELETED_OPEN_FAILED = msg(
+    "session.clear_deleted_open_failed",
+    fallback="The old chat was deleted, but starting a new session failed: {detail}",
+)
+_CLEAR_PARTIAL_FAILED = msg(
+    "session.clear_partial_failed",
+    fallback="Deletion did not finish and some session files may have been deleted: {detail}",
+)
+_SESSION_CLOSING_CANCELLED = msg(
+    "session.transition_closing",
+    fallback="Session transition stopped because the session is closing.",
+)
+
 _SHUTDOWN_POST_RUN_TIMEOUT_SECONDS = 2.0
 _SESSION_FORK_AGENT_LOAD_TIMEOUT_SECONDS = 5.0
 
@@ -264,7 +285,9 @@ _NEW_SESSION_CHOOSE_WORKSPACE = msg(
     "engine.new_session_choose_workspace",
     fallback="Choose a workspace or Unspecified. With Unspecified, you can choose a working directory.",
 )
-_CLEAR_SESSION_FAILED = msg("engine.clear_session_failed", fallback="Could not clear the session: {detail}")
+_CLEAR_SESSION_FAILED = msg(
+    "engine.clear_session_failed", fallback="Could not clear the session. The original session has been kept: {detail}"
+)
 
 
 def _restore_profile_override_switch(
@@ -605,7 +628,7 @@ class SessionLifecycle:
             if isinstance(permit, lifecycle_permits.RebuildPermitDenied):
                 raise RuntimeError(permit.message)
         try:
-            await self._start_locked(
+            error = await self._start_locked(
                 profile,
                 operation=operation,
                 staged_loaded=staged_loaded,
@@ -616,6 +639,10 @@ class SessionLifecycle:
                 workspace_snapshot=workspace_snapshot,
                 commit_workspace=commit_workspace,
             )
+            if error is not None:
+                if current_transition.get() is None:
+                    await self._bus.publish(error)
+                raise TransitionRejected(error)
         finally:
             if permit is not None:
                 self._permits.release_rebuild_permit(permit)
@@ -632,7 +659,7 @@ class SessionLifecycle:
         workspace_id: str | None = None,
         workspace_snapshot: RegistrySnapshot | None = None,
         commit_workspace: MembershipWrite | None = None,
-    ) -> None:
+    ) -> Error | None:
         """Start the engine while the caller owns the rebuild boundary."""
         # Every session (fresh, restored, reset) starts here: re-arm the
         # once-per-session ``session_end`` hook fired by shutdown/delete.
@@ -671,9 +698,10 @@ class SessionLifecycle:
         staged_workspace = workspace_plan.workspace
 
         if not self._session.guard.ensure(session_id):
-            message = self._session.guard.conflict_message(session_id)
-            await self._bus.publish(Error(code="session_in_use", message=message, session_id=self._session.session_id))
-            raise RuntimeError(message)
+            message, generation = self._session.guard.conflict_details(session_id)
+            return Error(
+                code="session_in_use", message=message, session_owner_generation=generation, session_id=session_id
+            )
 
         reloaded_settings = None
         if staged_loaded is None:
@@ -739,6 +767,7 @@ class SessionLifecycle:
         if operation in {"startup", "new_session"}:
             await self.workspaces.warn_missing_references(session_id, workspace_plan)
         await self._publish_settings_warnings(reloaded_settings)
+        return None
 
     def _prepare_background_tasks(self, session: ActiveSession, session_id: str) -> None:
         session_dir = session.session_dir if self._persistence.state_store is not None else None
@@ -1474,14 +1503,30 @@ class SessionLifecycle:
         *,
         resume_at: _RestoreResume | None,
         fallback_display: MessageDef,
+        code: str = "session_restore_failed",
         failure_hint: Callable[[], MessageRef | None] | None = None,
+        after_clear: bool = False,
     ) -> None:
         """Close the failed build and report it against the session the request named."""
         await self._discard_incomplete_session(resume_at)
+        if isinstance(exc, TransitionRejected) and not after_clear:
+            if current_transition.get() is not None:
+                transition_complete(exc.error)
+            else:
+                await self._bus.publish(exc.error)
+            return
         detail = str(exc)
-        display_message = workspace_error_display(exc) or fallback_display.bind(
-            detail=DisplayBlock(detail) if fallback_display.multiline else detail
+        original_display = (
+            exc.error.display_message if isinstance(exc, TransitionRejected) else workspace_error_display(exc)
         )
+        display_message = (
+            _CLEAR_DELETED_OPEN_FAILED.bind(detail=original_display or detail)
+            if after_clear
+            else original_display
+            or fallback_display.bind(detail=DisplayBlock(detail) if fallback_display.multiline else detail)
+        )
+        if after_clear:
+            detail = format_message(_CLEAR_DELETED_OPEN_FAILED.bind(detail=detail))
         display_hint = None
         if failure_hint is not None:
             try:
@@ -1490,15 +1535,14 @@ class SessionLifecycle:
                     display_hint = hint
             except Exception:
                 logger.warning("Failed to build the restart failure hint for %s", session_id, exc_info=True)
-        await self._bus.publish(
-            Error(
-                code="session_restore_failed",
-                message=detail,
-                display_message=display_message,
-                display_hint=display_hint,
-                session_id=session_id,
-            )
-        )
+        error = transition_exception(exc, code=code, session_id=session_id)
+        error.message = detail
+        error.display_message = display_message
+        error.display_hint = display_hint or error.display_hint
+        if current_transition.get() is not None:
+            transition_complete(error)
+        else:
+            await self._bus.publish(error)
 
     async def reset_after_failed_startup_restore(
         self, *, reload_settings: bool = True, resume_at: _RestoreResume | None = None
@@ -1767,6 +1811,7 @@ class SessionLifecycle:
         try:
             if profile is None:
                 if not explicit:
+                    transition_complete()
                     return
                 raise ConfigError(_NEW_SESSION_NO_AGENT.bind())
             if explicit:
@@ -1776,6 +1821,14 @@ class SessionLifecycle:
                 staged_loaded = None
             resume_at = await self._restore_resume()
             if self._process_closing:
+                transition_complete(
+                    Error(
+                        code="session_transition_cancelled",
+                        message="Session transition stopped because the session is closing.",
+                        display_message=_SESSION_CLOSING_CANCELLED.bind(),
+                        session_id=outgoing_id,
+                    )
+                )
                 return
             self._permits.commit_session_transition(owner)
             committed = True
@@ -1792,15 +1845,17 @@ class SessionLifecycle:
             else:
                 self._permits.abort_prepared_session_transition(owner)
         if error is None:
+            transition_complete()
             return
         if committed and self._session.session_id is None:
             # A failed restart has already reported its terminal error.
             raise error
-        await self._bus.publish(
+        transition_complete(
             Error(
                 code="session_new_failed",
                 message=str(error),
                 display_message=workspace_error_display(error) or _NEW_SESSION_FAILED.bind(detail=str(error)),
+                display_hint=transition_exception(error, code="session_new_failed").display_hint,
                 session_id=self._session.session_id if committed else outgoing_id,
             )
         )
@@ -1920,6 +1975,7 @@ class SessionLifecycle:
         outgoing_id: str | None,
         profile: AgentProfile,
         resume_at: _RestoreResume | None,
+        after_clear: bool = False,
     ) -> None:
         """Close the previous conversation after the transition has committed."""
         if self._process_closing:
@@ -1957,7 +2013,12 @@ class SessionLifecycle:
                 raise
             if isinstance(exc, Exception):
                 await self._report_failed_session_restart(
-                    outgoing_id, exc, resume_at=resume_at, fallback_display=_NEW_SESSION_FAILED
+                    outgoing_id,
+                    exc,
+                    resume_at=resume_at,
+                    fallback_display=_CLEAR_DELETED_OPEN_FAILED if after_clear else _NEW_SESSION_FAILED,
+                    code="session_clear_failed" if after_clear else "session_new_failed",
+                    after_clear=after_clear,
                 )
             else:
                 await self._discard_incomplete_session(resume_at)
@@ -1980,16 +2041,17 @@ class SessionLifecycle:
                 _FRESH_RESTART.reset(token)
         if not self._process_closing:
             await self._publish_settings_warnings(staged_loaded)
+            transition_complete()
 
     async def on_session_clear(self, event: SessionClear) -> None:
         """Delete the ACTIVE session and start a fresh one as one fenced transition.
 
         Prompt admission is closed before the deletion starts and stays closed
         until the fresh session is ready, so no prompt can be admitted against the
-        detached session in between.  The transition is committed only after the
-        delete succeeded: a failed delete leaves the current session and its turn
-        state intact (admission simply reopens), reports
-        ``Error(code="session_clear_failed")``, and never starts a new session.
+        detached session in between. Failure is returned through ``result.error``
+        without a terminal broadcast and never starts a fresh session. A failure
+        before deletion preserves the archive; once deletion starts, irreversible
+        partial deletion is possible and ``committed`` records that uncertainty.
         """
         if event.session_id is None:
             raise ValueError("This session event requires a session ID.")
@@ -1998,6 +2060,7 @@ class SessionLifecycle:
             raise RuntimeError("Session transition acquisition unexpectedly failed")
         failure_message: str | None = None
         failure_display: MessageRef | None = None
+        failure_hint: MessageRef | None = None
         try:
             # Sample under the fence: a queued restore/new/switch cannot move the
             # active session while we hold the gate.
@@ -2013,33 +2076,52 @@ class SessionLifecycle:
                 except Exception as exc:
                     failure_message = str(exc)
                     failure_display = workspace_error_display(exc) or _CLEAR_SESSION_FAILED.bind(detail=failure_message)
+                    failure_hint = transition_exception(exc, code="session_clear_failed").display_hint
                 else:
                     resume_at = await self._restore_resume()
                     if self._process_closing:
+                        transition_complete(
+                            Error(
+                                code="session_transition_cancelled",
+                                message="Session transition stopped because the session is closing.",
+                                display_message=_SESSION_CLOSING_CANCELLED.bind(),
+                                session_id=event.session_id,
+                            )
+                        )
                         return
                     failure = await self._delete_session_reporting(event.session_id)
                     if failure is not None:
-                        failure_message = failure.message
+                        if failure.code != "session_delete_failed":
+                            failure_message = failure.message
+                            failure_display = _CLEAR_SESSION_FAILED.bind(detail=failure_message)
                     else:
                         self._permits.commit_session_transition(transition_owner)
                         await self._permits.finish_committed_session_step(
                             lambda: self._start_fresh_session(
-                                plan, None, profile=profile, outgoing_id=event.session_id, resume_at=resume_at
+                                plan,
+                                None,
+                                profile=profile,
+                                outgoing_id=event.session_id,
+                                resume_at=resume_at,
+                                after_clear=True,
                             )
                         )
         finally:
             self._permits.finish_session_transition(transition_owner)
-        # Published after the fence is released — an Error handler must not find
-        # the gate still held by the failed clear.
+        # The outer handler settles this failure after the fence is released.
         if failure_message is not None:
-            await self._bus.publish(
+            transition_complete(
                 Error(
                     code="session_clear_failed",
                     message=failure_message,
-                    display_message=failure_display,
+                    display_message=failure_display or _CLEAR_SESSION_FAILED.bind(detail=failure_message),
+                    display_hint=failure_hint,
                     session_id=event.session_id,
                 ),
             )
+
+        else:
+            transition_complete()
 
     async def on_session_restore(self, event: SessionRestore, *, for_rollback: bool = False) -> None:
         """Handle session restore by loading saved state and rebuilding the agent."""
@@ -2056,6 +2138,7 @@ class SessionLifecycle:
         restore_incomplete = False
         resume_at = None
         commit_workspace = None
+        original_build_hint: MessageRef | None = None
 
         def release_restore_boundaries() -> None:
             nonlocal target_lock, transition_owner
@@ -2075,7 +2158,7 @@ class SessionLifecycle:
                 raise RuntimeError(error.message)
             # EventBus handlers may request another transition inline.
             release_restore_boundaries()
-            await self._bus.publish(error)
+            transition_complete(error)
 
         try:
             if state_store is None:
@@ -2164,6 +2247,7 @@ class SessionLifecycle:
                 return False
 
             async def refuse_missing_cwd(path: str, *, primary_error: MissingWorkspacePrimary | None = None) -> None:
+                transition_missing_cwd(path)
                 await reject_restore(
                     Error(
                         code="session_cwd_missing",
@@ -2560,6 +2644,7 @@ class SessionLifecycle:
                     prepared_restore=prepared,
                 )
                 restore_incomplete = False
+                transition_complete()
 
             try:
                 try:
@@ -2595,10 +2680,7 @@ class SessionLifecycle:
                             await commit_workspace.save_async(validate_restore_membership)
                     if transition_owner is not None:
                         self._permits.commit_session_transition(transition_owner)
-                    if prepared is None:
-                        await open_restored_session()
-                    else:
-                        await self._permits.finish_committed_session_step(open_restored_session)
+                    await self._permits.finish_committed_session_step(open_restored_session)
                 finally:
                     if (
                         prepared is not None
@@ -2618,6 +2700,7 @@ class SessionLifecycle:
                         if not restore_incomplete and not restoring_current and self._current.loaded is not None
                         else None
                     )
+                    original_build_hint = transition_exception(exc, code="session_restore_failed").display_hint
                     raise commit_workspace.open_failure(current, exc) from exc
                 raise
             finally:
@@ -2643,37 +2726,34 @@ class SessionLifecycle:
                 await self._bus.publish(
                     workspace_selected_warning(event.session_id, early_workspace, workspace_plan.workspace)
                 )
+            transition_complete()
         except BaseException as exc:
             if for_rollback:
                 # The rollback owns failure cleanup from the moment it swaps the checkpoint.
                 raise
-            retire_runtime = restore_incomplete or (
-                commit_workspace is not None
-                and commit_workspace.saved
-                and self._session.guard.owns(requested_session_id)
-            )
+            retire_runtime = restore_incomplete
             if retire_runtime:
                 await self._discard_incomplete_session(resume_at)
             release_restore_boundaries()
-            if isinstance(exc, Exception):
-                # The interactive callers publish this event with the bus's
-                # default swallow-and-log delivery: without a terminal event the
-                # restore loading UI has nothing to clear it. Published after the
-                # fence is released — an Error handler must not find the gate
-                # still held by the failed restore.
-                await self._bus.publish(
+            if isinstance(exc, TransitionRejected):
+                transition_complete(exc.error)
+            elif isinstance(exc, Exception):
+                # Preserve the specific refusal and original build hint for the
+                # request owner; observer events do not carry terminal outcomes.
+                transition_complete(
                     Error(
                         code=(
                             "workspace_leave_confirmation_required"
                             if isinstance(exc, LeaveConfirmationRequired)
                             else exc.code
                             if isinstance(exc, WorkspaceRegistryError)
-                            and exc.code == "workspace_membership_saved_open_failed"
                             else "session_restore_failed"
                         ),
                         message=str(exc),
                         display_message=workspace_error_display(exc)
                         or (SESSION_RESTART_FAILED.bind(detail=DisplayBlock(str(exc))) if retire_runtime else None),
+                        display_hint=original_build_hint
+                        or transition_exception(exc, code="session_restore_failed").display_hint,
                         session_id=event.session_id,
                     )
                 )
@@ -3122,9 +3202,10 @@ class SessionLifecycle:
         """Delete *session_id* from disk, detaching the engine first when it is the active session.
 
         Publishes ``SessionDeleted`` on success and returns ``None``; on failure
-        returns the reason with the engine's session ownership restored, leaving
-        the caller to report it (``on_session_delete`` publishes the raw code,
-        ``on_session_clear`` folds it into ``session_clear_failed``).
+        returns the reason after attempting to restore session ownership.
+        Deletion may already have partially changed the archive. For clear, the
+        helper records ``session_clear_failed`` on the active transition;
+        ``on_session_delete`` instead publishes the returned failure code.
         """
         if self._persistence.state_store is None:
             return _SessionDeleteFailure(code="no_state_store", message="State store not configured")
@@ -3173,6 +3254,7 @@ class SessionLifecycle:
         try:
             await self._persistence.delete_session(session_id, allow_active=release_current_lock)
             delete_succeeded = True
+            transition_committed()
         except TimeoutError as exc:
             if release_current_lock:
                 self._session.reattach_after_failed_delete(detached_session_id)
@@ -3185,7 +3267,17 @@ class SessionLifecycle:
                 message=self._session.guard.conflict_message(session_id),
             )
         except Exception as exc:
+            transition_committed()
             logger.exception("Failed to delete session %s", session_id)
+            transition_complete(
+                Error(
+                    code="session_clear_failed",
+                    message=f"Failed to delete session: {exc}",
+                    display_message=_CLEAR_PARTIAL_FAILED.bind(detail=str(exc)),
+                    display_hint=transition_exception(exc, code="session_clear_failed").display_hint,
+                    session_id=session_id,
+                )
+            )
             if release_current_lock:
                 self._session.reattach_after_failed_delete(detached_session_id)
             return _SessionDeleteFailure(code="session_delete_failed", message=f"Failed to delete session: {exc}")

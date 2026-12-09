@@ -83,6 +83,8 @@ iCode opens the session in the workspace's primary folder, and the agent can als
 
 `/new`, `/clear` and forking keep the session in its workspace. Before `/chdir` or **Change Directory** moves you away from the primary folder, iCode asks you to confirm. It tells you if the current session can already use the target folder without changing its working directory. Moving the session makes it Unspecified. If it has messages or saved `/btw` answers, you can also start a new Unspecified session in the destination and keep the original session in its workspace.
 
+Switching chats before confirming a directory change prevents the earlier request from affecting the new chat; once a directory change is running or settling, wait for it to finish before switching sessions.
+
 If the primary folder no longer exists when you resume a workspace session, iCode asks you to choose a replacement working directory. The session opens in that directory as Unspecified. If you started iCode with `--workspace`, it reports the missing folder and exits.
 
 When you reopen a session in the TUI or with `--workspace`, iCode asks you to reopen it if the session's workspace, or the primary folder of the workspace you chose, changes after you select it but before iCode starts loading it. The TUI sidebar refreshes its groups so you can select the session again under its updated workspace. In an editor, the check covers changes after iCode receives the open request, because the editor's session list does not identify the workspace. If the selected folder disappeared, iCode reports the missing folder. An editor also asks you to reopen an Unspecified session if its saved working directory changed. Once loading starts, later workspace changes apply on the next open, and the sidebar marks a deleted workspace.
@@ -137,3 +139,5 @@ If the agent fails to load after iCode has closed the previous session, change d
 If you resume the current session in a replacement folder, its running background commands stay in the task list and stop when you close the session or exit iCode.
 
 If you start iCode from a directory that no longer exists, iCode shows an error and exits. Enter an existing directory, or pass `-C` with the full path of the working directory, such as `icode -C ~/projects/my-app`.
+
+Failed workspace changes report the outcome once, including any configuration repair hint and—if workspace membership was saved before opening failed or was stopped—what was saved and which workspace remains active. In ACP editors, stopping or closing the session cancels the initial directory check, and a committed workspace update is still synced before reporting any late teardown error.
