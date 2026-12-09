@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, BinaryIO, Final, cast
 
+from ..policy import scrub_child_env
 from ..protocol import ComputerError
 from ._win32 import (
     terminate_windows as _terminate_windows,
@@ -484,6 +485,7 @@ def _spawn_windows(argv: list[str], log_file: BinaryIO) -> ChildProcess:
         stderr=log_file,
         bufsize=0,
         close_fds=True,
+        env=scrub_child_env(),
         creationflags=creationflags,
         startupinfo=startupinfo,
     )
@@ -526,6 +528,7 @@ def _spawn_posix(argv: list[str], log_file: BinaryIO) -> ChildProcess:
         stderr=log_file,
         bufsize=0,
         close_fds=True,
+        env=scrub_child_env(),
         start_new_session=True,
         preexec_fn=preexec,  # noqa: PLW1509
     )

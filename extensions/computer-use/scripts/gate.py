@@ -206,6 +206,7 @@ async def _run_tier1_async() -> int:
             if chk_ref:
                 steps.append({"op": "click", "ref": chk_ref})
             steps.append({"op": "click", "ref": sub_ref})
+            steps.append({"op": "wait_text", "text": "Submitted RCPT-", "timeout_ms": 4000})
 
             act_out = await computer_act(ctx, steps=steps)  # type: ignore[arg-type]
             print(

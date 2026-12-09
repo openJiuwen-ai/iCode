@@ -62,6 +62,9 @@ def test_blocked_apps_and_allowlist() -> None:
         "CredentialUIBroker",
         r"C:\Windows\System32\cmd.exe",
         "powershell",
+        "WindowsTerminal.exe",
+        "alacritty",
+        "wezterm-gui",
     ):
         with pytest.raises(ComputerError) as exc:
             check_app_allowed(blocked, cfg)
@@ -84,10 +87,12 @@ def test_config_from_env_fails_closed_on_malformed_booleans() -> None:
         {
             "ICODE_CUA_BLOCK_SYSTEM_INPUT": "treu",
             "ICODE_CUA_ALLOW_ELEVATED": "yess",
+            "ICODE_CUA_ALLOW_AGENT_HOST": "yess",
         }
     )
     assert cfg.block_system_input is True
     assert cfg.allow_elevated is False
+    assert cfg.allow_agent_host is False
 
     explicit = ComputerConfig.from_env(
         {
@@ -149,9 +154,44 @@ def test_honest_block_system_input_never_exempts_scroll_or_raw_coords() -> None:
             {"op": "type", "ref": "e1", "text": "hello"},
             {"op": "click", "ref": "e2"},
             {"op": "wait", "timeout_ms": 100},
+            {"op": "wait_text", "text": "Submitted", "timeout_ms": 1000},
         ]
     )
     check_steps_policy(ok_steps, cfg)
+
+
+def test_scrub_child_env_strips_secrets_and_chrys_vars() -> None:
+    from icode_computer_use.policy import scrub_child_env
+
+    raw = {
+        "PATH": r"C:\Windows\System32",
+        "SystemRoot": r"C:\Windows",
+        "DEEPSEEK_API_KEY": "sk-secret",
+        "OPENAI_API_KEY": "sk-other",
+        "GITHUB_TOKEN": "ghp_123456",
+        "AWS_SECRET_ACCESS_KEY": "secret",
+        "DB_PASSWORD": "pw",
+        "AUTH_COOKIE": "session=1",
+        "CHRYS_HOME": "/tmp/chrys",
+        "ICODE_CUA_OP_TIMEOUT": "60",
+    }
+    helper_env = scrub_child_env(raw, keep_cua=True)
+    assert helper_env["PATH"] == r"C:\Windows\System32"
+    assert helper_env["SystemRoot"] == r"C:\Windows"
+    assert helper_env["ICODE_CUA_OP_TIMEOUT"] == "60"
+    for secret_key in (
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "DB_PASSWORD",
+        "AUTH_COOKIE",
+        "CHRYS_HOME",
+    ):
+        assert secret_key not in helper_env
+
+    app_env = scrub_child_env(raw, keep_cua=False)
+    assert "ICODE_CUA_OP_TIMEOUT" not in app_env
 
 
 def test_tool_specs_cover_exact_seven_tools() -> None:

@@ -34,6 +34,7 @@ from .helper.process import (
     windows_hidden_kwargs,
     windows_system_exe,
 )
+from .policy import scrub_child_env
 
 _MAX_BINARY_BYTES = 64 * 1024 * 1024  # 64 MiB ceiling for helper binaries
 
@@ -109,6 +110,7 @@ def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=scrub_child_env(),
         start_new_session=sys.platform != "win32",
         creationflags=int(hidden.get("creationflags", 0)) if sys.platform == "win32" else 0,
         startupinfo=hidden.get("startupinfo") if sys.platform == "win32" else None,

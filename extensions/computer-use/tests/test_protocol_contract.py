@@ -164,3 +164,18 @@ def test_observe_egress_states_screen_coords_and_view_image_guidance() -> None:
     rendered = render_observe_outcome(outcome, 2000, screenshot_path=Path("C:/tmp/shot.png"))
     assert "screen coords" in rendered
     assert "never read_file" in rendered
+
+
+def test_wait_text_step_validation_and_default_timeout() -> None:
+    steps = validate_steps([{"op": "wait_text", "text": "Submitted"}])
+    assert steps[0].op == "wait_text"
+    assert steps[0].text == "Submitted"
+    assert steps[0].timeout_ms == 5000
+
+    with pytest.raises(ComputerError) as empty_exc:
+        validate_steps([{"op": "wait_text", "text": "   "}])
+    assert empty_exc.value.code == "bad_request"
+
+    with pytest.raises(ComputerError) as ref_exc:
+        validate_steps([{"op": "wait_text", "text": "Done", "ref": "e1"}])
+    assert ref_exc.value.code == "bad_request"

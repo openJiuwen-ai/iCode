@@ -174,6 +174,8 @@ pub struct HelloParams {
     #[serde(default)]
     pub allow_elevated: bool,
     #[serde(default)]
+    pub allow_agent_host: bool,
+    #[serde(default)]
     pub blocked_apps: Vec<String>,
     #[serde(default)]
     pub allowed_apps: Vec<String>,

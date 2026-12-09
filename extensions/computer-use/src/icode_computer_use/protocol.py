@@ -39,6 +39,7 @@ StepOp = Literal[
     "press",
     "hotkey",
     "wait",
+    "wait_text",
     "focus",
 ]
 ScrollDirection = Literal["up", "down", "left", "right"]
@@ -400,6 +401,7 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
                 | "press"
                 | "hotkey"
                 | "wait"
+                | "wait_text"
                 | "focus"
             ) as op:
                 pass
@@ -419,7 +421,10 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
         key_raw = str(raw.get("key") or "").strip()
         key = normalize_hotkey(key_raw) if key_raw else ""
         amount = _int_field(raw.get("amount"), "amount", idx, default=3, lo=1, hi=50)
-        timeout_ms = _int_field(raw.get("timeout_ms"), "timeout_ms", idx, default=500, lo=50, hi=MAX_WAIT_TIMEOUT_MS)
+        default_wait = DEFAULT_WAIT_TIMEOUT_MS if op == "wait_text" else 500
+        timeout_ms = _int_field(
+            raw.get("timeout_ms"), "timeout_ms", idx, default=default_wait, lo=50, hi=MAX_WAIT_TIMEOUT_MS
+        )
         clear = bool(raw.get("clear", False))
         app_id = str(raw.get("app_id") or "").strip()
         window_id = str(raw.get("window_id") or "").strip()
@@ -454,6 +459,14 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
             )
         if op in {"key", "press", "hotkey"} and not key:
             raise ComputerError("bad_request", f"step[{idx}] ({op}) requires a non-empty key.")
+        if op == "wait_text":
+            if not text.strip():
+                raise ComputerError("bad_request", f"step[{idx}] (wait_text) requires non-empty text.")
+            if ref:
+                raise ComputerError(
+                    "bad_request",
+                    f"step[{idx}] (wait_text) matches text across the window and does not accept ref.",
+                )
         if op == "focus" and not (ref or app_id or window_id):
             raise ComputerError("bad_request", f"step[{idx}] (focus) requires ref, app_id, or window_id.")
         out.append(

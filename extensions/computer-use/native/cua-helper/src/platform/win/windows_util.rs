@@ -1,10 +1,13 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, FILETIME, GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM,
@@ -13,11 +16,14 @@ use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
@@ -450,7 +456,7 @@ pub fn foreground_root_matches(hwnd: HWND) -> bool {
     }
 }
 
-/// Focus *hwnd* and strictly verify that its root window actually became the active foreground window.
+/// Focus *hwnd* (auto-restoring if minimized) and strictly verify that its root window actually became foreground.
 pub fn focus_hwnd_strict(hwnd: HWND) -> Result<(), HelperError> {
     unsafe {
         if !IsWindow(hwnd).as_bool() {
@@ -459,17 +465,25 @@ pub fn focus_hwnd_strict(hwnd: HWND) -> Result<(), HelperError> {
                 "Target window no longer exists.",
             ));
         }
-        if IsIconic(hwnd).as_bool() {
+        let was_iconic = IsIconic(hwnd).as_bool();
+        if was_iconic {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+            thread::sleep(Duration::from_millis(60));
         }
-        let _ = SetForegroundWindow(hwnd);
-        if !foreground_root_matches(hwnd) {
-            return Err(HelperError::new(
-                "occluded",
-                "Target window did not become the active foreground window (SetForegroundWindow denied or preempted).",
-            ));
+        for attempt in 0..3 {
+            let _ = SetForegroundWindow(hwnd);
+            if foreground_root_matches(hwnd) {
+                return Ok(());
+            }
+            if !was_iconic || attempt == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
         }
-        Ok(())
+        Err(HelperError::new(
+            "occluded",
+            "Target window did not become the active foreground window (SetForegroundWindow denied or preempted).",
+        ))
     }
 }
 
@@ -612,7 +626,108 @@ pub fn resolve_trusted_windows_exe(target: &str) -> Result<PathBuf, HelperError>
     ))
 }
 
-/// Spawn a detached GUI app strictly outside the helper's KILL_ON_JOB_CLOSE JobObject.
+const SENSITIVE_ENV_FRAGMENTS: &[&str] = &[
+    "KEY",
+    "PASSWORD",
+    "PASSWD",
+    "SECRET",
+    "TOKEN",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "PRIVATE",
+    "BEARER",
+];
+
+const HOST_CHAIN_BOUNDARY_EXES: &[&str] = &[
+    "explorer.exe",
+    "services.exe",
+    "svchost.exe",
+    "wininit.exe",
+    "csrss.exe",
+    "smss.exe",
+    "winlogon.exe",
+    "userinit.exe",
+    "system",
+];
+
+/// Pure ancestor-PID collector: walks up parent links from *start_pid* (excluding OS shell/service boundaries)
+/// so the helper refuses to control the terminal/IDE window hosting the agent itself (anti-self-approval).
+pub fn collect_host_ancestor_pids(
+    start_pid: u32,
+    table: &HashMap<u32, (u32, String)>,
+) -> HashSet<u32> {
+    let mut ancestors = HashSet::new();
+    let mut seen = HashSet::new();
+    seen.insert(start_pid);
+    let mut cur = start_pid;
+    for _ in 0..64 {
+        let Some(&(ppid, _)) = table.get(&cur) else {
+            break;
+        };
+        if ppid == 0 || ppid == 4 || !seen.insert(ppid) {
+            break;
+        }
+        let exe_lower = table
+            .get(&ppid)
+            .map(|(_, name)| name.to_ascii_lowercase())
+            .unwrap_or_default();
+        if HOST_CHAIN_BOUNDARY_EXES.contains(&exe_lower.as_str()) {
+            break;
+        }
+        ancestors.insert(ppid);
+        cur = ppid;
+    }
+    ancestors
+}
+
+/// Snapshot the live Windows process table once at startup and return ancestor PIDs hosting this agent.
+pub fn detect_host_ancestor_pids() -> HashSet<u32> {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return HashSet::new();
+        };
+        let mut table: HashMap<u32, (u32, String)> = HashMap::new();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let nul_pos = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, exe));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        collect_host_ancestor_pids(GetCurrentProcessId(), &table)
+    }
+}
+
+/// Strip host secrets and internal ``CHRYS_*`` / ``ICODE_CUA_*`` variables before launching external GUI apps.
+pub fn scrubbed_child_env_pairs(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    vars.filter(|(k, _)| {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("CHRYS_") || upper.starts_with("ICODE_CUA_") {
+            return false;
+        }
+        !SENSITIVE_ENV_FRAGMENTS
+            .iter()
+            .any(|frag| upper.contains(frag))
+    })
+    .collect()
+}
+
+/// Spawn a detached GUI app strictly outside the helper's KILL_ON_JOB_CLOSE JobObject with scrubbed env.
 /// Never falls back into the kill-on-close Job and never relies on CreateProcess CWD search.
 pub fn launch_app(resolved_exe: &Path) -> Result<(), HelperError> {
     if !resolved_exe.is_absolute() || !resolved_exe.is_file() {
@@ -621,7 +736,10 @@ pub fn launch_app(resolved_exe: &Path) -> Result<(), HelperError> {
             format!("launch_app requires an existing absolute .exe path, got {resolved_exe:?}."),
         ));
     }
+    let clean_env = scrubbed_child_env_pairs(std::env::vars_os());
     Command::new(resolved_exe)
+        .env_clear()
+        .envs(clean_env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -844,6 +962,94 @@ mod tests {
             assert!(
                 !res.incomplete,
                 "a live 0x0 visible Windows helper window must not mark enumeration incomplete"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_host_ancestor_pids_stops_at_explorer_and_handles_cycles() {
+        let mut table = HashMap::new();
+        table.insert(500, (400, "icode-cua-helper.exe".to_string()));
+        table.insert(400, (300, "python.exe".to_string()));
+        table.insert(300, (200, "pwsh.exe".to_string()));
+        table.insert(200, (100, "WindowsTerminal.exe".to_string()));
+        table.insert(100, (50, "explorer.exe".to_string()));
+        table.insert(50, (4, "winlogon.exe".to_string()));
+        // Sibling app launched by explorer must NOT appear.
+        table.insert(600, (100, "feishu.exe".to_string()));
+
+        let ancestors = collect_host_ancestor_pids(500, &table);
+        assert!(ancestors.contains(&400));
+        assert!(ancestors.contains(&300));
+        assert!(ancestors.contains(&200));
+        assert!(
+            !ancestors.contains(&100),
+            "explorer.exe shell boundary must not be included"
+        );
+        assert!(!ancestors.contains(&50));
+        assert!(!ancestors.contains(&600));
+        assert!(!ancestors.contains(&500));
+
+        // Cycle safety: must terminate cleanly.
+        let mut cyclic = HashMap::new();
+        cyclic.insert(10, (20, "a.exe".to_string()));
+        cyclic.insert(20, (10, "b.exe".to_string()));
+        let cyc_anc = collect_host_ancestor_pids(10, &cyclic);
+        assert_eq!(cyc_anc, HashSet::from([20]));
+    }
+
+    #[test]
+    fn scrubbed_child_env_pairs_removes_secrets_and_internal_vars() {
+        let raw = vec![
+            (
+                OsString::from("PATH"),
+                OsString::from(r"C:\Windows\System32"),
+            ),
+            (OsString::from("SystemRoot"), OsString::from(r"C:\Windows")),
+            (
+                OsString::from("DEEPSEEK_API_KEY"),
+                OsString::from("sk-secret"),
+            ),
+            (OsString::from("GITHUB_TOKEN"), OsString::from("ghp_123456")),
+            (OsString::from("MY_DB_PASSWORD"), OsString::from("hunter2")),
+            (OsString::from("CHRYS_HOME"), OsString::from(r"C:\chrys")),
+            (
+                OsString::from("ICODE_CUA_ALLOWED_APPS"),
+                OsString::from("feishu"),
+            ),
+            (
+                OsString::from("CUSTOM_AUTH_HEADER"),
+                OsString::from("Bearer abc"),
+            ),
+        ];
+        let scrubbed: HashMap<String, String> = scrubbed_child_env_pairs(raw.into_iter())
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            scrubbed.get("PATH").map(String::as_str),
+            Some(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            scrubbed.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        for removed in [
+            "DEEPSEEK_API_KEY",
+            "GITHUB_TOKEN",
+            "MY_DB_PASSWORD",
+            "CHRYS_HOME",
+            "ICODE_CUA_ALLOWED_APPS",
+            "CUSTOM_AUTH_HEADER",
+        ] {
+            assert!(
+                !scrubbed.contains_key(removed),
+                "sensitive/internal var {removed} must be scrubbed from launched app env"
             );
         }
     }

@@ -204,6 +204,7 @@ class HelperDriver:
                 "hello",
                 {
                     "allow_elevated": self._config.allow_elevated,
+                    "allow_agent_host": self._config.allow_agent_host,
                     "blocked_apps": sorted(self._config.blocked_apps),
                     "allowed_apps": sorted(self._config.allowed_apps),
                     "blocked_hotkeys": sorted(self._config.blocked_hotkeys),

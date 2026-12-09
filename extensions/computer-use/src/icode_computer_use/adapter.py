@@ -155,7 +155,8 @@ async def computer_act(
     steps: Annotated[
         list[p.ActionStep],
         "1-8 ordered desktop steps. Prefer UI refs from [VIEW] (e.g. ref='e12') over raw (x, y) coordinates. "
-        "Supported op: click, double_click, right_click, move, drag, scroll, type, key, press, hotkey, wait, focus. "
+        "Supported op: click, double_click, right_click, move, drag, scroll, type, key, press, hotkey, wait, wait_text, focus. "
+        "'focus' automatically restores minimized windows; 'wait_text' polls the window UI tree for substring text (up to timeout_ms). "
         "Stops immediately on human_takeover, elevated_target, occluded, dialog_opened, or step_failed without losing earlier progress.",
     ],
 ) -> str:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -51,8 +52,46 @@ DEFAULT_BLOCKED_APPS: frozenset[str] = frozenset(
         "mshta",
         "bash",
         "sh",
+        "windowsterminal",
+        "wt",
+        "conhost",
+        "wezterm-gui",
+        "alacritty",
+        "kitty",
+        "warp",
+        "mintty",
+        "hyper",
+        "tabby",
+        "rio",
+        "ghostty",
     }
 )
+
+_SENSITIVE_ENV_RE = re.compile(
+    r"(?:KEY|PASSWORD|PASSWD|SECRET|TOKEN|CREDENTIAL|AUTH|COOKIE|PRIVATE|BEARER)",
+    re.IGNORECASE,
+)
+
+
+def scrub_child_env(source: Mapping[str, str] | None = None, *, keep_cua: bool = True) -> dict[str, str]:
+    """Return a copy of *source* (default ``os.environ``) stripped of host secrets and ``CHRYS_*`` internals.
+
+    Prevents LLM API keys, tokens, and host config variables from leaking into the native helper
+    or third-party desktop applications launched via ``computer_app(action='open')``.
+    """
+    env = os.environ if source is None else source
+    out: dict[str, str] = {}
+    for key, value in env.items():
+        upper = key.upper()
+        if upper.startswith("CHRYS_"):
+            continue
+        if not keep_cua and upper.startswith(_ENV_PREFIX):
+            continue
+        if _SENSITIVE_ENV_RE.search(key):
+            continue
+        out[key] = value
+    return out
+
 
 # Canonicalized lowercase modifier+key combinations always refused for safety.
 # Windows/macOS/Linux OS-key aliases (win/super/meta/cmd/command) all canonicalize to ``meta``.
@@ -134,6 +173,7 @@ class ComputerConfig:
     helper_path: str = ""
     block_system_input: bool = False
     allow_elevated: bool = False
+    allow_agent_host: bool = False
     allowed_apps: frozenset[str] = frozenset()
     blocked_apps: frozenset[str] = DEFAULT_BLOCKED_APPS
     blocked_hotkeys: frozenset[str] = DEFAULT_BLOCKED_HOTKEYS
@@ -190,6 +230,7 @@ class ComputerConfig:
             helper_path=source.get(_ENV_PREFIX + "HELPER", "").strip(),
             block_system_input=flag("BLOCK_SYSTEM_INPUT", defaults.block_system_input, fail_closed=True),
             allow_elevated=flag("ALLOW_ELEVATED", defaults.allow_elevated, fail_closed=False),
+            allow_agent_host=flag("ALLOW_AGENT_HOST", defaults.allow_agent_host, fail_closed=False),
             allowed_apps=allowed_apps,
             blocked_apps=(defaults.blocked_apps | extra_blocked) - allowed_apps,
             blocked_hotkeys=defaults.blocked_hotkeys | extra_hotkeys,

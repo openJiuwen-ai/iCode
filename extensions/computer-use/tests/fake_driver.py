@@ -180,6 +180,22 @@ class FakeDriver:
                 break
             if step.op == "wait":
                 await self._track(asyncio.sleep(step.timeout_ms / 1000.0))
+            if step.op == "wait_text":
+                needle = step.text.lower()
+                found = any(needle in e.name.lower() or needle in e.value.lower() for e in self._elements)
+                if not found:
+                    reports.append(
+                        StepReport(
+                            idx,
+                            step.op,
+                            "error",
+                            target=step.text,
+                            detail=f"Text {step.text!r} not found within {step.timeout_ms}ms",
+                            error_code="timeout",
+                        )
+                    )
+                    stop_reason = "step_failed"
+                    break
             if step.ref and step.ref not in {e.ref for e in self._elements}:
                 reports.append(
                     StepReport(idx, step.op, "error", target=step.ref, detail="Unknown ref", error_code="stale_ref")

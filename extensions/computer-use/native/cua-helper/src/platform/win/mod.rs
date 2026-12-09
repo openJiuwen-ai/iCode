@@ -28,10 +28,10 @@ use self::uia::{
     try_uia_set_value,
 };
 use self::windows_util::{
-    enable_dpi_awareness, enumerate_windows, enumerate_windows_checked, focus_hwnd_strict,
-    foreground_hwnd, foreground_root_matches, foreground_window_info, get_display_info,
-    is_point_occluded, launch_app, manage_hwnd, parse_window_token, read_clipboard_text,
-    resolve_trusted_windows_exe, verify_window_identity, window_info_at_point,
+    detect_host_ancestor_pids, enable_dpi_awareness, enumerate_windows, enumerate_windows_checked,
+    focus_hwnd_strict, foreground_hwnd, foreground_root_matches, foreground_window_info,
+    get_display_info, is_point_occluded, launch_app, manage_hwnd, parse_window_token,
+    read_clipboard_text, resolve_trusted_windows_exe, verify_window_identity, window_info_at_point,
     window_info_for_hwnd, write_clipboard_text,
 };
 
@@ -73,9 +73,11 @@ fn parse_hotkey_sets(raw: &str) -> (HashSet<String>, HashSet<String>) {
     (mods, keys)
 }
 
-/// OS-side mirror of ``policy.py`` app/elevation/hotkey rules enforced fail-closed at every resolved HWND & point.
+/// OS-side mirror of ``policy.py`` app/elevation/hotkey/host-guard rules enforced fail-closed at every resolved HWND & point.
 struct PolicyGuard {
     allow_elevated: bool,
+    allow_agent_host: bool,
+    host_ancestor_pids: HashSet<u32>,
     blocked_apps: HashSet<String>,
     allowed_apps: HashSet<String>,
     blocked_hotkeys: Vec<(HashSet<String>, HashSet<String>)>,
@@ -85,6 +87,8 @@ impl Default for PolicyGuard {
     fn default() -> Self {
         Self {
             allow_elevated: false,
+            allow_agent_host: false,
+            host_ancestor_pids: HashSet::new(),
             blocked_apps: HashSet::new(),
             allowed_apps: HashSet::new(),
             blocked_hotkeys: DEFAULT_BLOCKED_HOTKEYS
@@ -96,8 +100,16 @@ impl Default for PolicyGuard {
 }
 
 impl PolicyGuard {
+    fn with_host_ancestors(host_ancestor_pids: HashSet<u32>) -> Self {
+        Self {
+            host_ancestor_pids,
+            ..Self::default()
+        }
+    }
+
     fn update(&mut self, params: &HelloParams) {
         self.allow_elevated = params.allow_elevated;
+        self.allow_agent_host = params.allow_agent_host;
         self.blocked_apps = params
             .blocked_apps
             .iter()
@@ -191,6 +203,43 @@ impl PolicyGuard {
         Ok(())
     }
 
+    /// True if *pid* belongs to the ancestor chain hosting this agent (terminal/IDE) and self-guard is active.
+    fn is_host_pid(&self, pid: u32) -> bool {
+        !self.allow_agent_host && pid != 0 && self.host_ancestor_pids.contains(&pid)
+    }
+
+    /// Single source of truth for whether a window is disallowed (host-ancestor self-guard, empty token,
+    /// blocklisted, or outside non-empty allowlist).
+    fn is_window_disallowed(&self, info: &WindowInfo) -> bool {
+        if self.is_host_pid(info.pid) {
+            return true;
+        }
+        let candidate = if info.app_id.is_empty() {
+            info.process_name.as_str()
+        } else {
+            info.app_id.as_str()
+        };
+        self.is_app_disallowed(candidate)
+    }
+
+    fn check_window_allowed(&self, info: &WindowInfo) -> Result<(), HelperError> {
+        if self.is_host_pid(info.pid) {
+            return Err(HelperError::new(
+                "blocked",
+                format!(
+                    "Refusing to control host application window hosting this agent (pid={}); prevents self-approval.",
+                    info.pid
+                ),
+            ));
+        }
+        let candidate = if info.app_id.is_empty() {
+            info.process_name.as_str()
+        } else {
+            info.app_id.as_str()
+        };
+        self.check_app_token(candidate)
+    }
+
     fn enforce_window(
         &self,
         info: &WindowInfo,
@@ -202,12 +251,7 @@ impl PolicyGuard {
                 "Cannot verify target window PID/process creation time (fail-closed).",
             ));
         }
-        let candidate = if info.app_id.is_empty() {
-            info.process_name.as_str()
-        } else {
-            info.app_id.as_str()
-        };
-        self.check_app_token(candidate)?;
+        self.check_window_allowed(info)?;
         if info.is_elevated && !(self.allow_elevated || allow_elevated_override) {
             return Err(HelperError::new(
                 "elevated_target",
@@ -353,7 +397,7 @@ impl PlatformBackend {
             refs: HashMap::new(),
             input: InputController::new(),
             last_target_window: None,
-            policy: PolicyGuard::default(),
+            policy: PolicyGuard::with_host_ancestors(detect_host_ancestor_pids()),
             uia,
         })
     }
@@ -361,13 +405,7 @@ impl PlatformBackend {
     fn visible_windows(&self) -> Vec<WindowInfo> {
         enumerate_windows()
             .into_iter()
-            .filter(|w| {
-                !self.policy.is_app_disallowed(if w.app_id.is_empty() {
-                    &w.process_name
-                } else {
-                    &w.app_id
-                })
-            })
+            .filter(|w| !self.policy.is_window_disallowed(w))
             .collect()
     }
 
@@ -382,14 +420,7 @@ impl PlatformBackend {
         let mut rects: Vec<Bounds> = res
             .windows
             .into_iter()
-            .filter(|w| {
-                !w.is_minimized
-                    && self.policy.is_app_disallowed(if w.app_id.is_empty() {
-                        &w.process_name
-                    } else {
-                        &w.app_id
-                    })
-            })
+            .filter(|w| !w.is_minimized && self.policy.is_window_disallowed(w))
             .filter_map(|w| w.bounds)
             .collect();
         rects.extend(res.unknown_rects);
@@ -397,15 +428,10 @@ impl PlatformBackend {
     }
 
     fn base_state(&self, windows: Vec<WindowInfo>) -> DesktopState {
-        let active_window = windows.iter().find(|w| w.is_active).cloned().or_else(|| {
-            foreground_window_info().filter(|w| {
-                !self.policy.is_app_disallowed(if w.app_id.is_empty() {
-                    &w.process_name
-                } else {
-                    &w.app_id
-                })
-            })
-        });
+        let active_window =
+            windows.iter().find(|w| w.is_active).cloned().or_else(|| {
+                foreground_window_info().filter(|w| !self.policy.is_window_disallowed(w))
+            });
         DesktopState {
             platform: "windows".to_string(),
             display: get_display_info(),
@@ -496,12 +522,7 @@ impl PlatformBackend {
             return Ok((state, None));
         };
 
-        let candidate = if win_info.app_id.is_empty() {
-            win_info.process_name.as_str()
-        } else {
-            win_info.app_id.as_str()
-        };
-        if let Err(err) = self.policy.check_app_token(candidate) {
+        if let Err(err) = self.policy.check_window_allowed(&win_info) {
             self.refs.clear();
             if strict_target {
                 return Err(err);
@@ -546,6 +567,8 @@ impl PlatformBackend {
             step.app_id.clone()
         } else if let (Some(x), Some(y)) = (step.x, step.y) {
             format!("({},{})", x.round() as i32, y.round() as i32)
+        } else if step.op == "wait_text" && !step.text.is_empty() {
+            step.text.clone()
         } else {
             step.key.clone()
         };
@@ -638,6 +661,58 @@ impl PlatformBackend {
                     return Err(make_err("unavailable", "Wait cancelled in flight."));
                 }
             }
+            "wait_text" => {
+                let needle = step.text.trim().to_lowercase();
+                if needle.is_empty() {
+                    return Err(make_err(
+                        "bad_request",
+                        "wait_text step requires non-empty text.",
+                    ));
+                }
+                let (target_app, target_win) =
+                    if !step.app_id.is_empty() || !step.window_id.is_empty() {
+                        (step.app_id.clone(), step.window_id.clone())
+                    } else {
+                        self.last_target_window
+                            .as_ref()
+                            .map(|w| (w.app_id.clone(), w.window_id.clone()))
+                            .unwrap_or_default()
+                    };
+                let timeout_ms = step.timeout_ms.clamp(50, 15000);
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let mut matched = false;
+                while Instant::now() < deadline {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(make_err("unavailable", "wait_text cancelled in flight."));
+                    }
+                    if let Ok((state, _)) = self.observe_state(
+                        &target_app,
+                        &target_win,
+                        DEFAULT_UIA_DEPTH,
+                        150,
+                        false,
+                        cancel,
+                    ) && state.elements.iter().any(|e| {
+                        e.name.to_lowercase().contains(&needle)
+                            || e.value.to_lowercase().contains(&needle)
+                    }) {
+                        matched = true;
+                        break;
+                    }
+                    if sleep_cancellable(120, cancel) {
+                        return Err(make_err("unavailable", "wait_text cancelled in flight."));
+                    }
+                }
+                if !matched {
+                    return Err(make_err(
+                        "timeout",
+                        &format!(
+                            "wait_text did not find {:?} within {timeout_ms}ms.",
+                            step.text
+                        ),
+                    ));
+                }
+            }
             "focus" => {
                 if !step.ref_id.is_empty() {
                     let stored = self.refs.get(&step.ref_id).cloned().ok_or_else(|| {
@@ -660,6 +735,7 @@ impl PlatformBackend {
                         .enforce_window(&info, allow_elevated)
                         .map_err(map_err)?;
                     focus_hwnd_strict(hwnd).map_err(map_err)?;
+                    self.last_target_window = Some(info);
                     focused_target_hwnd = Some(hwnd);
                 }
             }
@@ -913,19 +989,11 @@ impl DesktopPlatform for PlatformBackend {
                         "Target window was not found for screenshot.",
                     ));
                 };
-                self.policy.check_app_token(if info.app_id.is_empty() {
-                    &info.process_name
-                } else {
-                    &info.app_id
-                })?;
+                self.policy.check_window_allowed(&info)?;
                 (self.base_state(visible), Some(hwnd))
             } else {
                 if let Some(fg) = foreground_window_info() {
-                    self.policy.check_app_token(if fg.app_id.is_empty() {
-                        &fg.process_name
-                    } else {
-                        &fg.app_id
-                    })?;
+                    self.policy.check_window_allowed(&fg)?;
                 }
                 (self.base_state(visible), None)
             }
@@ -1007,7 +1075,7 @@ impl DesktopPlatform for PlatformBackend {
                     .get(&step.ref_id)
                     .is_some_and(|s| foreground_root_matches(s.hwnd))
             } else {
-                !matches!(step.op.as_str(), "wait")
+                !matches!(step.op.as_str(), "wait" | "wait_text")
             };
             let pre_win_ids: HashSet<String> = if has_more {
                 let pre_enum = enumerate_windows_checked(false);
@@ -1045,7 +1113,8 @@ impl DesktopPlatform for PlatformBackend {
             ) {
                 Ok((rep, focused)) => {
                     reports.push(rep);
-                    if step_targets_foreground && !matches!(step.op.as_str(), "wait") {
+                    if step_targets_foreground && !matches!(step.op.as_str(), "wait" | "wait_text")
+                    {
                         foreground_mutated = true;
                     }
                     focused
@@ -1102,8 +1171,9 @@ impl DesktopPlatform for PlatformBackend {
                     }
                 } else {
                     let next_step = &params.steps[i + 1];
-                    let requires_fg_proof =
-                        self.input.is_hid_engaged() || next_step.ref_id.is_empty();
+                    let requires_fg_proof = self.input.is_hid_engaged()
+                        || (next_step.ref_id.is_empty()
+                            && !matches!(next_step.op.as_str(), "wait" | "wait_text"));
                     let after_fg = foreground_window_info();
                     if let Some(msg) = evaluate_foreground_gate(
                         idx,
@@ -1344,6 +1414,7 @@ mod tests {
         let mut guard = PolicyGuard::default();
         guard.update(&HelloParams {
             allow_elevated: false,
+            allow_agent_host: false,
             blocked_apps: vec!["1password".into(), "sh".into(), "cmd".into()],
             allowed_apps: vec!["notepad".into()],
             blocked_hotkeys: vec![],
@@ -1382,6 +1453,7 @@ mod tests {
         let mut block_only = PolicyGuard::default();
         block_only.update(&HelloParams {
             allow_elevated: false,
+            allow_agent_host: false,
             blocked_apps: vec!["sh".into()],
             allowed_apps: vec![],
             blocked_hotkeys: vec![],
@@ -1472,5 +1544,57 @@ mod tests {
         assert!(evaluate_foreground_gate(1, "click", false, Some("w:10:100:999"), None).is_some());
         assert!(evaluate_foreground_gate(1, "click", false, None, Some(&win_b)).is_some());
         assert!(evaluate_foreground_gate(1, "focus", true, None, None).is_none());
+    }
+
+    #[test]
+    fn host_ancestor_self_guard_refuses_even_when_app_is_allowlisted() {
+        let mut ancestors = HashSet::new();
+        ancestors.insert(7777);
+        let mut guard = PolicyGuard::with_host_ancestors(ancestors);
+        guard.update(&HelloParams {
+            allow_elevated: false,
+            allow_agent_host: false,
+            blocked_apps: vec![],
+            allowed_apps: vec!["code".into()],
+            blocked_hotkeys: vec![],
+        });
+
+        let host_ide = WindowInfo {
+            window_id: "w:99:1e61:12345".to_string(),
+            app_id: "code".to_string(),
+            pid: 7777,
+            process_create_time: 12345,
+            ..Default::default()
+        };
+        let sibling_ide = WindowInfo {
+            window_id: "w:aa:2222:12345".to_string(),
+            app_id: "code".to_string(),
+            pid: 8738,
+            process_create_time: 12345,
+            ..Default::default()
+        };
+
+        // Host ancestor PID MUST be blocked, hidden, and masked even when its app name is allowlisted!
+        assert!(guard.is_window_disallowed(&host_ide));
+        let err = guard
+            .enforce_window(&host_ide, false)
+            .expect_err("host ancestor window must be refused to prevent self-approval");
+        assert_eq!(err.code, "blocked");
+        assert!(err.message.contains("self-approval"));
+
+        // Non-ancestor sibling instance of allowlisted IDE remains permitted.
+        assert!(!guard.is_window_disallowed(&sibling_ide));
+        assert!(guard.enforce_window(&sibling_ide, false).is_ok());
+
+        // Explicit test override allow_agent_host=true unlocks host window.
+        guard.update(&HelloParams {
+            allow_elevated: false,
+            allow_agent_host: true,
+            blocked_apps: vec![],
+            allowed_apps: vec!["code".into()],
+            blocked_hotkeys: vec![],
+        });
+        assert!(!guard.is_window_disallowed(&host_ide));
+        assert!(guard.enforce_window(&host_ide, false).is_ok());
     }
 }

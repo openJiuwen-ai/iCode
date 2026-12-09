@@ -262,7 +262,8 @@ def render_turn_context(state: p.DesktopState | None) -> str | None:
         return None
     return (
         f"{render_state_header(state)}\n"
-        "Reuse [VIEW] returned by computer_app/computer_act (bounds are screen coords); batch 1-8 steps into computer_act.\n"
+        "Reuse [VIEW] returned by computer_app/computer_act (bounds are screen coords; each new snapshot invalidates older refs); batch 1-8 steps into computer_act (focus auto-restores minimized windows; wait_text waits for UI text).\n"
         "Only request mode='screenshot'/'both' when view_image is available (never read_file on PNG); otherwise use mode='ui_tree'.\n"
+        "After a timeout or cancellation, observe current state before retrying because earlier desktop input is not rolled back.\n"
         "For web pages inside a browser, prefer browser_* tools instead of desktop coordinates."
     )
