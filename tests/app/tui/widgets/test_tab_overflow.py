@@ -1822,7 +1822,9 @@ async def test_a_label_ends_where_the_layout_ends_it() -> None:
         )
         overflow = row._overflow
         assert overflow is not None
-        span = overflow._edges[0]
+        edges_pair = overflow._edges
+        assert edges_pair is not None
+        span = edges_pair[0]
         edges = span.graphemes()
 
         assert edges, "the label laid out with no grapheme edge"
@@ -1851,7 +1853,9 @@ async def test_a_label_joined_by_a_zwj_ends_where_the_layout_says() -> None:
         )
         overflow = row._overflow
         assert overflow is not None
-        span = overflow._edges[0]
+        edges_pair = overflow._edges
+        assert edges_pair is not None
+        span = edges_pair[0]
         edges = span.graphemes()
         layout_width = Text(label).cell_len
 

@@ -535,20 +535,6 @@ def layout_grapheme_edges(value: str) -> list[tuple[int, int]]:
     return edges
 
 
-def iter_layout_graphemes(value: str) -> Iterator[tuple[str, int]]:
-    """Split *value* at the boundaries the cuts use, charging each cluster the layout's cells.
-
-    The width here is the one ``rich`` used to place the widget, not the wider of
-    the two measures :func:`iter_cell_graphemes` charges: a conservative charge
-    would push a page edge past the end of the label.  Clusters add up to the
-    string's own width, so this and :func:`layout_grapheme_edges` agree; a caller
-    that needs cell coordinates wants the edges.
-    """
-    clusters = _display_clusters(value)
-    for (start, end, _width), (left, right) in zip(clusters, layout_grapheme_edges(value), strict=True):
-        yield value[start:end], right - left
-
-
 def _side_text(text: str, clusters: list[tuple[int, int, int]], indices: list[int], *, keep_left: bool) -> str:
     """Join *indices* into one end, stripping only the edge that meets the ellipsis.
 

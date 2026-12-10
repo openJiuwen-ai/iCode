@@ -20,7 +20,6 @@ from chrys.app.tui.util.formatting import (
     format_token_count,
     format_typed_count,
     iter_cell_graphemes,
-    iter_layout_graphemes,
     layout_grapheme_edges,
     take_cells,
     with_count_hint,
@@ -296,16 +295,15 @@ def test_layout_graphemes_charge_what_the_layout_charged() -> None:
     terminal does; ``rich`` skips it, so the label is laid out two cells wide.
     Charging three would put a page edge past the end of the label.
     """
-    assert sum(cells for _, cells in iter_layout_graphemes(LAYOUT_MEASURE_TEXT)) == 2
+    assert layout_grapheme_edges(LAYOUT_MEASURE_TEXT)[-1][1] == 2
     assert _cell_width(LAYOUT_MEASURE_TEXT) == 3, "the budget measure stopped being the wider one"
 
 
 def test_layout_graphemes_keep_a_flag_whole() -> None:
     """Boundaries come from the same split the cuts use, so a page edge cannot split a flag."""
-    clusters = [cluster for cluster, _ in iter_layout_graphemes("\U0001f1e8\U0001f1f3" * 3)]
+    edges = layout_grapheme_edges("\U0001f1e8\U0001f1f3" * 3)
 
-    assert clusters == ["\U0001f1e8\U0001f1f3"] * 3, f"the flags came out as {clusters!r}"
-    assert sum(cells for _, cells in iter_layout_graphemes("\U0001f1e8\U0001f1f3" * 3)) == 6
+    assert edges == [(0, 2), (2, 4), (4, 6)], f"the flags came out as {edges!r}"
 
 
 def test_layout_edges_measure_each_prefix_as_the_layout_measured_it() -> None:
@@ -324,7 +322,7 @@ def test_layout_edges_measure_each_prefix_as_the_layout_measured_it() -> None:
     assert all(left <= right for left, right in edges), f"an edge runs backwards: {edges}"
     assert all(earlier[1] <= later[0] for earlier, later in pairwise(edges)), edges
     assert all(right <= Text(LAYOUT_SPLIT_TEXT).cell_len for _left, right in edges), edges
-    assert sum(cells for _, cells in iter_layout_graphemes(LAYOUT_SPLIT_TEXT)) == 4
+    assert sum(right - left for left, right in edges) == 4, f"the edges do not span the label: {edges}"
 
 
 def test_a_flag_whose_second_half_carries_a_selector_is_kept_whole() -> None:
