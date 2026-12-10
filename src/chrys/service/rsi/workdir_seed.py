@@ -426,8 +426,10 @@ def _run_git(
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", *args]
-    if timeout is None:
-        timeout = _git_timeout_from_env()
+    # Resolve once so the type is a plain float for both subprocess.run and the
+    # timeout message, avoiding ``float | None`` narrowing warnings from static
+    # type checkers.
+    effective_timeout = _git_timeout_from_env() if timeout is None else timeout
     try:
         result = subprocess.run(  # noqa: S603
             command,
@@ -439,14 +441,14 @@ def _run_git(
             encoding="utf-8",
             errors="replace",
             check=False,
-            timeout=timeout,
+            timeout=effective_timeout,
             **windows_hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
         # TimeoutExpired is a SubprocessError, not an OSError, so the handlers
         # below would miss it. Surface the timeout as RsiBadRequest to keep the
         # caller's error handling uniform and avoid aborting the whole case.
-        raise RsiBadRequest(f"git {' '.join(args)} timed out after {timeout:g}s") from exc
+        raise RsiBadRequest(f"git {' '.join(args)} timed out after {effective_timeout:g}s") from exc
     except FileNotFoundError as exc:
         raise RsiBadRequest("git is required for workdir seeds that hold git repositories") from exc
     except OSError as exc:
