@@ -171,6 +171,11 @@ _LEADING_REDIRECTIONS_RE = re.compile(
     r"[ \t]*(?:&>>?|[0-9]*(?:<<<|<<-?|<>|>>|[<>]&|[<>](?![<>])))[ \t]*"
     rf"{_POSIX_PREFIX_WORD_PART}++(?=[ \t<>]|&>|$))+"
 )
+_LITERAL_HEREDOC_HEADER_RE = re.compile(
+    r"[ \t]*(?:[\w./:=+%-]+[ \t]+)*"
+    rf"""<<(?P<tabs>-?)[ \t]*(?P<quote>['"])(?P<delimiter>{_NAME})(?P=quote)"""
+    r"(?:[ \t]+[\w./:=+%-]+)*[ \t]*"
+)
 _CARRIER_OPTIONS = {
     "builtin": (set(), set()),
     "command": ({"-p", "-v", "-V"}, set()),
@@ -979,6 +984,17 @@ def _certified_child_source_may_access_sensitive_data(command: str, *, shell_nam
     return None if unresolved else False
 
 
+def _without_literal_heredoc_body(command: str) -> str:
+    """Skip only a closed, quoted here-document on a simple first line."""
+    header, newline, body = command.partition("\n")
+    match = _LITERAL_HEREDOC_HEADER_RE.fullmatch(header)
+    if not newline or match is None:
+        return command
+    tabs = r"\t*" if match["tabs"] else ""
+    end = re.search(rf"^{tabs}{match['delimiter']}(?:\n|$)", body, re.MULTILINE)
+    return header + newline + body[end.end() :] if end is not None else command
+
+
 def _posix_command_indirection_may_access_sensitive_data(
     command: str, *, shell_name: str, depth: int, decoded_carriers: bool, missing_ast: bool
 ) -> bool | None:
@@ -987,7 +1003,10 @@ def _posix_command_indirection_may_access_sensitive_data(
         return None if decoded_carriers else False
     if len(command) > _MAX_SHELL_INDIRECTION_ANALYSIS_CHARS:
         return True
-    source_segments, substitutions = _posix_source_parts(command, decoded_carriers=decoded_carriers)
+    scan_command = (
+        _without_literal_heredoc_body(command) if decoded_carriers and missing_ast and "<<" in command else command
+    )
+    source_segments, substitutions = _posix_source_parts(scan_command, decoded_carriers=decoded_carriers)
     if decoded_carriers:
         segments: list[list[str]] = []
         for segment in source_segments:
