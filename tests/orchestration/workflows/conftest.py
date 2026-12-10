@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +19,17 @@ from chrys.service.workflows.environment import (
     parse_environment_request,
 )
 from chrys.service.workflows.sdk_artifact import SdkArtifact, materialize_sdk_artifact
+from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.workflow_workers import INTERPRETER_IDS, resolve_interpreter, share_worker_bytecode_cache
 
 FAKE_WORKER = Path(__file__).with_name("fake_worker.py")
+
+
+@pytest.fixture
+def frozen_earlier_heap() -> Iterator[None]:
+    """Keep earlier tests' heap out of timed workflow handshakes; current objects still collect."""
+    with earlier_tests_heap_frozen(collect_first=True):
+        yield
 
 
 @pytest.fixture(params=INTERPRETER_IDS)

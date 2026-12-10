@@ -662,6 +662,7 @@ def _held_agent(clients: int) -> list[MockChatClient]:
     ]
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 async def test_cancelling_a_run_aborts_the_live_agent_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     patch_runtime(monkeypatch, _held_agent(1))
     workers = _track_workers(monkeypatch)
