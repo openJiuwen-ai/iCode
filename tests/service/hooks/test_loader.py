@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from chrys.service.hooks import loader as loader_module
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.loader import (
     HooksConfigError,
@@ -496,6 +497,182 @@ def test_negative_timeout_rejected() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "field_path",
+    [
+        "settings.shutdown_grace_seconds",
+        "settings.outbox_retry_age_seconds",
+        "execution.timeout_seconds",
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param(float("-inf"), id="neg_inf"),
+        pytest.param(10**400, id="overflow_int"),
+        pytest.param(10**5000, id="over_digit_limit_int"),
+    ],
+)
+def test_non_finite_float_fields_rejected(field_path: str, value: float | int) -> None:
+    if field_path.startswith("settings."):
+        setting_key = field_path.removeprefix("settings.")
+        raw: dict[str, object] = {
+            "version": 1,
+            "settings": {setting_key: value},
+            "hooks": [],
+        }
+    else:
+        raw = {
+            "version": 1,
+            "hooks": [
+                {
+                    "id": "x",
+                    "event": "session_start",
+                    "run": {"type": "command", "argv": ["/bin/true"]},
+                    "execution": {"timeout_seconds": value},
+                }
+            ],
+        }
+    with pytest.raises(HooksConfigError, match=re.escape(f"{field_path} must be a finite number")):
+        parse_hooks_dict(raw)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "literal"),
+    [
+        pytest.param("yaml", ".nan", id="yaml-nan"),
+        pytest.param("yaml", ".inf", id="yaml-inf"),
+        pytest.param("yaml", "-.inf", id="yaml-neg-inf"),
+        pytest.param("yaml", "1.0e+400", id="yaml-exp-inf"),
+        pytest.param("yaml", "-1.0e+400", id="yaml-exp-neg-inf"),
+        pytest.param("json", "NaN", id="json-nan"),
+        pytest.param("json", "Infinity", id="json-inf"),
+        pytest.param("json", "-Infinity", id="json-neg-inf"),
+        pytest.param("json", "1e400", id="json-exp-inf"),
+        pytest.param("json", "-1e400", id="json-exp-neg-inf"),
+    ],
+)
+@pytest.mark.parametrize(
+    "field_path",
+    [
+        "settings.shutdown_grace_seconds",
+        "settings.outbox_retry_age_seconds",
+        "execution.timeout_seconds",
+    ],
+)
+def test_load_hooks_file_rejects_non_finite_literals(
+    tmp_path: Path, suffix: str, literal: str, field_path: str
+) -> None:
+    path = tmp_path / f"hooks.{suffix}"
+    if suffix == "yaml":
+        if field_path.startswith("settings."):
+            key = field_path.removeprefix("settings.")
+            text = f"version: 1\nsettings:\n  {key}: {literal}\nhooks: []\n"
+        else:
+            text = (
+                "version: 1\nhooks:\n  - id: x\n    event: session_start\n"
+                f"    run: {{type: command, argv: [/bin/true]}}\n    execution: {{timeout_seconds: {literal}}}\n"
+            )
+    else:
+        if field_path.startswith("settings."):
+            key = field_path.removeprefix("settings.")
+            text = f'{{"version": 1, "settings": {{"{key}": {literal}}}, "hooks": []}}'
+        else:
+            text = (
+                '{"version": 1, "hooks": [{"id": "x", "event": "session_start", '
+                '"run": {"type": "command", "argv": ["/bin/true"]}, '
+                f'"execution": {{"timeout_seconds": {literal}}}}}]}}'
+            )
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(HooksConfigError, match=re.escape(f"{field_path} must be a finite number")):
+        load_hooks_file(path)
+
+
+def test_finite_float_boundary_values_load(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.yaml"
+    path.write_text(
+        "version: 1\n"
+        "settings:\n"
+        "  shutdown_grace_seconds: -0.0\n"
+        "  outbox_retry_age_seconds: -0.0\n"
+        "hooks:\n"
+        "  - id: x\n"
+        "    event: session_start\n"
+        "    run: {type: command, argv: [/bin/true]}\n"
+        "    execution:\n"
+        "      timeout_seconds: 1.0e+308\n",
+        encoding="utf-8",
+    )
+    loaded = load_hooks_file(path)
+    assert loaded.settings.shutdown_grace_seconds == 0.0
+    assert loaded.settings.outbox_retry_age_seconds == 0.0
+    assert loaded.hooks[0].execution.timeout_seconds == 1e308
+
+
+def test_negative_zero_rejected_for_execution_timeout() -> None:
+    with pytest.raises(HooksConfigError, match=r"execution\.timeout_seconds must be > 0"):
+        parse_hooks_dict(
+            {
+                "version": 1,
+                "hooks": [
+                    {
+                        "id": "x",
+                        "event": "session_start",
+                        "run": {"type": "command", "argv": ["/bin/true"]},
+                        "execution": {"timeout_seconds": -0.0},
+                    }
+                ],
+            }
+        )
+
+
+def test_oversized_json_and_yaml_integers_rejected_without_value_error(tmp_path: Path) -> None:
+    json_path = tmp_path / "hooks.json"
+    json_path.write_text(
+        f'{{"version": 1, "settings": {{"shutdown_grace_seconds": {"9" * 5000}}}, "hooks": []}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(HooksConfigError, match="Failed to parse"):
+        load_hooks_file(json_path)
+
+    yaml_hex_path = tmp_path / "hooks.yaml"
+    yaml_hex_path.write_text(
+        f"version: 1\nhooks:\n  - id: x\n    event: session_start\n"
+        f"    run: {{type: command, argv: [/bin/true]}}\n"
+        f"    execution: {{timeout_seconds: 0x{'f' * 4000}}}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(HooksConfigError, match=r"execution\.timeout_seconds must be a finite number"):
+        load_hooks_file(yaml_hex_path)
+
+    neg_hex_path = tmp_path / "neg_int.yaml"
+    neg_hex_path.write_text(
+        f"version: 1\nsettings:\n  max_parallel_hooks: -0x{'f' * 4000}\nhooks: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(HooksConfigError, match=r"settings\.max_parallel_hooks must be > 0"):
+        load_hooks_file(neg_hex_path)
+
+
+@pytest.mark.parametrize("bad_version", [True, 1.0, "SECRET_VERSION"])
+def test_version_requires_exact_integer_one_without_echoing_value(bad_version: object) -> None:
+    with pytest.raises(HooksConfigError, match="Unsupported hooks config version") as exc_info:
+        parse_hooks_dict({"version": bad_version, "hooks": []})
+    assert "SECRET_VERSION" not in str(exc_info.value)
+
+
+def test_numeric_type_errors_do_not_echo_secret_strings() -> None:
+    with pytest.raises(HooksConfigError, match=r"settings\.shutdown_grace_seconds must be a number") as exc_info:
+        parse_hooks_dict({"version": 1, "settings": {"shutdown_grace_seconds": "SECRET_TOKEN"}, "hooks": []})
+    assert "SECRET_TOKEN" not in str(exc_info.value)
+
+    with pytest.raises(HooksConfigError, match=r"settings\.max_parallel_hooks must be an integer") as exc_info:
+        parse_hooks_dict({"version": 1, "settings": {"max_parallel_hooks": "SECRET_TOKEN"}, "hooks": []})
+    assert "SECRET_TOKEN" not in str(exc_info.value)
+
+
 def test_invalid_enabled_type_rejected() -> None:
     with pytest.raises(HooksConfigError, match="'enabled' must be a boolean"):
         parse_hooks_dict(
@@ -782,3 +959,16 @@ def test_merge_settings_default_fallback() -> None:
     )
     assert merged.settings.shutdown_grace_seconds == 5.0
     assert merged.settings.max_parallel_hooks == 4
+
+
+def test_deeply_nested_json_raises_hooks_config_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "hooks.json"
+    path.write_text("{}", encoding="utf-8")
+
+    def _raise_recursion(_text: str) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(loader_module.json, "loads", _raise_recursion)
+
+    with pytest.raises(HooksConfigError, match="nested too deeply"):
+        load_hooks_file(path)

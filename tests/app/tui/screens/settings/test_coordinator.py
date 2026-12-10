@@ -695,13 +695,46 @@ async def test_cleanup_edit_that_needs_confirmation_reports_unsaved_on_close(
     assert persist({"storage.session_root_dir": str(tmp_path / "sessions-root")}).ok
     original = settings.read_bytes()
     receipts: list[PersistResult | None] = []
-    h.coordinator.schedule_cleanup_edit(
-        {"mutations.snapshot.max_idle_days": 7}, receipts.append, allow_confirm=submitted_before_close
-    )
-    await h.close_and_settle()
+    # The eager write may return a receipt before schedule_cleanup_edit returns.
+    # Hold its transaction until the close epoch has advanced: this case owns
+    # the receipt-after-close ordering, independent of disk-thread scheduling.
+    async with h.queue._write_lock:
+        h.coordinator.schedule_cleanup_edit(
+            {"mutations.snapshot.max_idle_days": 7}, receipts.append, allow_confirm=submitted_before_close
+        )
+        assert receipts == []
+        h.coordinator.on_dialog_closed()
+        closing = h.coordinator._finalize_task
+        assert closing is not None
+    await closing
 
     [rejected] = h.rejected
     assert rejected.cleanup_confirmation_message() is not None
     assert receipts == [None]
     assert not h.view.pushed
+    assert settings.read_bytes() == original
+
+
+async def test_cleanup_receipt_before_close_remains_available_for_confirmation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from chrys.foundation.config.settings_store import persist
+    from chrys.foundation.config.user_settings import user_settings_path
+
+    h = _Harness(monkeypatch)
+    monkeypatch.setattr(settings_persistence, "persist", persist)
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    settings = user_settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    assert persist({"storage.session_root_dir": str(tmp_path / "sessions-root")}).ok
+    original = settings.read_bytes()
+    receipts: list[PersistResult | None] = []
+    h.coordinator.schedule_cleanup_edit({"mutations.snapshot.max_idle_days": 7}, receipts.append)
+    assert await h.queue.flush()
+
+    [receipt] = receipts
+    assert receipt is not None and receipt.cleanup_confirmation
+    await h.close_and_settle()
+    assert receipts == [receipt]
+    assert h.rejected == [] and h.failures == []
     assert settings.read_bytes() == original
