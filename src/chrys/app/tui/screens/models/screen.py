@@ -590,7 +590,20 @@ def _validate_chat_option_float(
 ) -> list[str]:
     min_value, max_value = _FLOAT_CHAT_OPTION_RULES[key]
     clause = _json_number_description(min_value, max_value, render_message=render_message)
-    if isinstance(parsed, bool) or not isinstance(parsed, int | float) or not math.isfinite(float(parsed)):
+    if isinstance(parsed, bool) or not isinstance(parsed, int | float):
+        return [
+            render_message(
+                _CHAT_OPTION_MUST_BE.bind(
+                    row=index,
+                    key=DisplayBlock(key),
+                    clause=clause,
+                )
+            )
+        ]
+    # Only a float can be non-finite, and ``float(value)`` raises OverflowError
+    # for an int past the float range, before the range diagnostic below. An int
+    # compares with the float bounds exactly, so it needs no conversion at all.
+    if isinstance(parsed, float) and not math.isfinite(parsed):
         return [
             render_message(
                 _CHAT_OPTION_MUST_BE.bind(
@@ -601,10 +614,9 @@ def _validate_chat_option_float(
             )
         ]
 
-    value = float(parsed)
-    if min_value is not None and value < min_value:
+    if min_value is not None and parsed < min_value:
         return [render_message(_CHAT_OPTION_MUST_BE.bind(row=index, key=DisplayBlock(key), clause=clause))]
-    if max_value is not None and value > max_value:
+    if max_value is not None and parsed > max_value:
         return [render_message(_CHAT_OPTION_MUST_BE.bind(row=index, key=DisplayBlock(key), clause=clause))]
     return []
 
@@ -702,7 +714,7 @@ def _validate_chat_option_logit_bias(
         return _validate_chat_option_object(index, "logit_bias", parsed, render_message=render_message)
 
     for token_id, bias in parsed.items():
-        if isinstance(bias, bool) or not isinstance(bias, int | float) or not math.isfinite(float(bias)):
+        if isinstance(bias, bool) or not isinstance(bias, int | float):
             return [
                 render_message(
                     _CHAT_OPTION_LOGIT_BIAS.bind(
@@ -711,7 +723,19 @@ def _validate_chat_option_logit_bias(
                     )
                 )
             ]
-        if not -100 <= float(bias) <= 100:
+        # Same rule as the float chat options: a non-finite float is rejected
+        # here, and an int is compared directly so a value past the float range
+        # reports the range error instead of raising OverflowError.
+        if isinstance(bias, float) and not math.isfinite(bias):
+            return [
+                render_message(
+                    _CHAT_OPTION_LOGIT_BIAS.bind(
+                        row=index,
+                        token=DisplayBlock(repr(token_id)),
+                    )
+                )
+            ]
+        if not -100 <= bias <= 100:
             return [
                 render_message(
                     _CHAT_OPTION_LOGIT_BIAS.bind(
