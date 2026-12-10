@@ -701,10 +701,11 @@ class AcpSessionManager:
                 # make the caller re-enter the secrets instead of guessing.
                 ambiguous_identity = True
         acp_restoration = _AcpMaskRestoration(args_were_masked=ambiguous_identity)
+        restored_mcp: frozenset[tuple[int, str, str]] = frozenset()
         if existing is not None:
-            _restore_masked_mcp_secrets(profile_data, existing)
+            restored_mcp = _restore_masked_mcp_secrets(profile_data, existing)
             acp_restoration = _restore_masked_acp_secrets(profile_data, existing)
-        _reject_unresolved_masked_mcp_secrets(profile_data)
+        _reject_unresolved_masked_mcp_secrets(profile_data, restored=restored_mcp)
         _reject_unresolved_masked_acp_secrets(profile_data, restoration=acp_restoration)
         profile = _agent_profile_from_data(profile_data)
         profile.name = _safe_profile_file_stem(profile.name, field_name="agent profile name")
@@ -840,7 +841,12 @@ class AcpSessionManager:
             raise AcpSessionError(msg)
         self.load_registries()
         profile_data = dict(data)
-        profile_id = str(profile_data.get("id") or "")
+        raw_id = profile_data.get("id")
+        if raw_id is not None and raw_id != "":
+            profile_id = _safe_profile_file_stem(raw_id, field_name="model profile id")
+            profile_data["id"] = profile_id
+        else:
+            profile_id = ""
         existing = self._model_registry.get(profile_id) if profile_id else None
         if existing is not None:
             merged = jsonable_dataclass(existing)
@@ -2923,24 +2929,31 @@ def _redact_agent_profile_secrets(data: dict[str, object]) -> dict[str, object]:
     return data
 
 
-def _restore_masked_mcp_secrets(data: dict[str, object], existing: AgentProfile) -> None:
+def _restore_masked_mcp_secrets(data: dict[str, object], existing: AgentProfile) -> frozenset[tuple[int, str, str]]:
     """Replace masked ("***") MCP header/env values with the stored originals."""
     prior_by_name = {server.name: server for server in existing.tools.mcp}
-    for server in _iter_profile_mcp_servers(data):
+    restored: set[tuple[int, str, str]] = set()
+    for index, server in enumerate(_iter_profile_mcp_servers(data)):
         prior = prior_by_name.get(server.get("name"))
         if prior is None:
             continue
-        _restore_masked_values(server.get("headers"), prior.headers)
-        _restore_masked_values(server.get("env"), prior.env)
+        for key in _restore_masked_values(server.get("headers"), prior.headers):
+            restored.add((index, "headers", key))
+        for key in _restore_masked_values(server.get("env"), prior.env):
+            restored.add((index, "env", key))
+    return frozenset(restored)
 
 
-def _restore_masked_values(incoming: object, prior: dict[str, str]) -> None:
+def _restore_masked_values(incoming: object, prior: dict[str, str]) -> set[str]:
     if not _is_string_object_dict(incoming):
-        return
+        return set()
     incoming_values = incoming
+    restored: set[str] = set()
     for key, value in incoming_values.items():
         if value == _MASK and key in prior:
             incoming_values[key] = prior[key]
+            restored.add(key)
+    return restored
 
 
 @dataclass(frozen=True)
@@ -2992,15 +3005,19 @@ def _restore_masked_acp_secrets(data: dict[str, object], existing: AgentProfile)
     return _AcpMaskRestoration(args_restored, bool(prior.args), frozenset(env_keys), frozenset(option_keys))
 
 
-def _reject_unresolved_masked_mcp_secrets(data: dict[str, object]) -> None:
-    for server in _iter_profile_mcp_servers(data):
+def _reject_unresolved_masked_mcp_secrets(
+    data: dict[str, object],
+    *,
+    restored: frozenset[tuple[int, str, str]] = frozenset(),
+) -> None:
+    for index, server in enumerate(_iter_profile_mcp_servers(data)):
         name = server.get("name") or "<unnamed>"
         for field_name in ("headers", "env"):
             mapping = server.get(field_name)
             if not isinstance(mapping, dict):
                 continue
             for key, value in mapping.items():
-                if value == _MASK:
+                if value == _MASK and (index, field_name, key) not in restored:
                     msg = (
                         f"MCP server {name!r} {field_name}.{key} is still masked; "
                         "re-enter the secret after renaming or adding the server."

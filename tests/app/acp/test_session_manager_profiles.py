@@ -23,6 +23,7 @@ from chrys.service.profiles.agents.schema import (
     MCPServerConfig,
     SubAgentRef,
     SubAgentsConfig,
+    ToolsConfig,
 )
 from chrys.service.profiles.agents.serializer import save_profile as save_agent_profile
 from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -1116,3 +1117,91 @@ async def test_set_model_message_folds_a_line_break_in_a_profile_name(tmp_path: 
     assert "LineOne LineTwo (wrapped)" in details
     assert "\n" not in message
     assert "Invalid YAML" in message
+
+
+@pytest.mark.parametrize("padded_id", ["00 ", " 00", " 00 "])
+@pytest.mark.parametrize("update_key", ["", "***", None])
+def test_write_model_profile_padded_id_preserves_secret_and_stream(
+    monkeypatch: pytest.MonkeyPatch, padded_id: str, update_key: str | None
+) -> None:
+    agent_registry = AgentProfileRegistry()
+    agent_registry.register(AgentProfile(name="Code"))
+    model_registry = ModelProfileRegistry()
+    model_registry.register(ModelProfile(id="00", name="Mock", api_key="sk-secret-value-123456", stream=False))
+    manager = _profile_manager("Code", agent_registry, model_registry)
+    saved = _capture_model_profile_saves(monkeypatch)
+
+    payload: dict[str, object] = {"id": padded_id, "name": "Mock"}
+    if update_key is not None:
+        payload["api_key"] = update_key
+    manager.write_model_profile(payload)
+
+    assert len(saved) == 1
+    assert saved[0].id == "00"
+    assert saved[0].api_key == "sk-secret-value-123456"
+    assert saved[0].stream is False
+
+
+def test_write_model_profile_rejects_whitespace_only_id() -> None:
+    manager = _manager(None, _StaticListStore([]))
+
+    with pytest.raises(AcpSessionError, match="required"):
+        manager.write_model_profile({"id": "   ", "name": "Bad"})
+
+
+def test_write_agent_profile_mcp_mask_roundtrip_preserves_literal_mask_secret(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_platform = platform_with_config_dir(tmp_path)
+    monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: fake_platform)
+
+    agent_registry = AgentProfileRegistry()
+    agent_registry.register(
+        AgentProfile(
+            name="WithLiteralMcp",
+            tools=ToolsConfig(
+                mcp=[
+                    MCPServerConfig(
+                        name="srv1",
+                        transport="http",
+                        url="https://example.test/1",
+                        headers={"X-API-Key": "secret-token"},
+                    ),
+                    MCPServerConfig(
+                        name="srv2",
+                        transport="stdio",
+                        command="npx",
+                        env={"API_TOKEN": "***"},
+                    ),
+                    MCPServerConfig(
+                        name="srv3",
+                        transport="http",
+                        url="https://example.test/3",
+                        headers={"X-Literal": "***"},
+                    ),
+                ]
+            ),
+        )
+    )
+    manager = _profile_manager("WithLiteralMcp", agent_registry)
+
+    data = manager.read_agent_profile("WithLiteralMcp")
+    data["description"] = "Updated description"
+    manager.write_agent_profile(data)
+
+    updated = agent_registry.get("WithLiteralMcp")
+    assert updated is not None
+    assert updated.description == "Updated description"
+    assert updated.tools.mcp[0].headers["X-API-Key"] == "secret-token"
+    assert updated.tools.mcp[1].env["API_TOKEN"] == "***"
+    assert updated.tools.mcp[2].headers["X-Literal"] == "***"
+
+    with_new_mask = manager.read_agent_profile("WithLiteralMcp")
+    with_new_mask["tools"]["mcp"][1]["env"]["NEW_TOKEN"] = "***"
+    with pytest.raises(AcpSessionError, match="still masked"):
+        manager.write_agent_profile(with_new_mask)
+
+    with_renamed_server = manager.read_agent_profile("WithLiteralMcp")
+    with_renamed_server["tools"]["mcp"][1]["name"] = "srv2-renamed"
+    with pytest.raises(AcpSessionError, match="still masked"):
+        manager.write_agent_profile(with_renamed_server)
