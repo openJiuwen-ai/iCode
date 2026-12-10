@@ -396,9 +396,10 @@ def fork_flags() -> list[str]:
     decision = _launch_decision
     if decision is None:
         return startup_flags(True) if status().requested else []
-    if decision.source in {"env", "cli"} and (decision.backend == SandboxBackend.JIUWENBOX or not decision.enabled):
+    if decision.source in {"env", "cli"}:
         state = "on" if decision.selected_enabled else "off"
-        return [f"{FORK_SELECTION_OPTION}{decision.backend}:{state}", *startup_flags(False)]
+        policy = decision.on_unavailable if decision.enabled else None
+        return [f"{FORK_SELECTION_OPTION}{decision.backend}:{state}", *startup_flags(decision.enabled, policy)]
     if not decision.enabled:
         return startup_flags(False) if decision.source != "default" else []
     policy = "warn" if decision.source == "workdir" else decision.on_unavailable

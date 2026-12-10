@@ -123,3 +123,116 @@ def test_new_window_preserves_disabled_process_over_user_jiuwenbox(tmp_path, mon
         False,
         "",
     )
+
+
+@pytest.mark.parametrize(
+    "user_yaml",
+    [
+        b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\n",
+        b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n",
+        b"sandbox.enabled: true\n",
+    ],
+)
+@pytest.mark.parametrize("on_unavailable", ["refuse", "warn"])
+def test_fork_flags_carry_enabled_process_over_user_jiuwenbox(
+    user_yaml: bytes, on_unavailable: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plant_owner_only_bytes(tmp_path / "settings.yaml", user_yaml)
+    _, parent = guard.decide(
+        [],
+        tmp_path,
+        env={
+            "CHRYS_SANDBOX_BACKEND": "process",
+            "CHRYS_SANDBOX_ENABLED": "1",
+            "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE": on_unavailable,
+        },
+    )
+    assert (parent.backend, parent.enabled, parent.selected_enabled, parent.on_unavailable) == (
+        "process",
+        True,
+        True,
+        on_unavailable,
+    )
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    flags = guard.fork_flags()
+    assert flags == ["--__sandbox-selection=process:on", "--sandbox", f"--sandbox-on-unavailable={on_unavailable}"]
+    for key in (
+        "CHRYS_SANDBOX_BACKEND",
+        "CHRYS_SANDBOX_ENABLED",
+        "CHRYS_FILE_SANDBOX",
+        "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE",
+    ):
+        monkeypatch.setenv(key, "")
+        os.environ.pop(key, None)
+    child_argv = guard.restore_fork_selection(flags)
+    _, child = guard.decide(child_argv, tmp_path, env=dict(os.environ))
+    assert (child.backend, child.enabled, child.selected_enabled, child.on_unavailable) == (
+        "process",
+        True,
+        True,
+        on_unavailable,
+    )
+
+
+@pytest.mark.parametrize(
+    "user_yaml",
+    [
+        b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\n",
+        b"sandbox.enabled: true\n",
+    ],
+)
+def test_new_window_preserves_enabled_process_over_user_jiuwenbox(
+    user_yaml: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    config = home / ("chrys" if sys.platform == "win32" else ".chrys")
+    config.mkdir(parents=True)
+    plant_owner_only_bytes(config / "settings.yaml", user_yaml)
+    _, decision = guard.decide(
+        [],
+        config,
+        env={
+            "CHRYS_SANDBOX_BACKEND": "process",
+            "CHRYS_SANDBOX_ENABLED": "1",
+            "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE": "warn",
+        },
+    )
+    monkeypatch.setattr(guard, "_launch_decision", decision)
+    monkeypatch.setattr(launcher, "_entrypoint_argv", lambda: [sys.executable, "-c", _CHILD])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    done = subprocess.run(
+        launcher.build_chrys_tui_argv("inherited-process-on"),
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    next_flags = result.pop("fork_flags")
+    assert (result["rest"], result["backend"], result["enabled"], result["problem"]) == (
+        ["__tui_subprocess__", "--session", "inherited-process-on"],
+        "process",
+        True,
+        "",
+    )
+    again = subprocess.run(
+        [sys.executable, "-c", _CHILD, "__tui_subprocess__", "--session", "inherited-process-on", *next_flags],
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert again.returncode == 0, again.stdout + again.stderr
+    following = json.loads(again.stdout.strip().splitlines()[-1])
+    assert (following["rest"], following["backend"], following["enabled"], following["problem"]) == (
+        ["__tui_subprocess__", "--session", "inherited-process-on"],
+        "process",
+        True,
+        "",
+    )
