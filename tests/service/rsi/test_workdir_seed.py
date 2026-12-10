@@ -477,3 +477,74 @@ def test_git_clone_removes_origin(tmp_path: Path, git_repo_factory) -> None:
     )
     assert remotes.stdout.strip() == ""
     assert (dest / ".git").is_dir()
+
+
+def test_git_timeout_defaults_to_120(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CHRS_WORKDIR_GIT_TIMEOUT", raising=False)
+    assert workdir_seed_module._git_timeout_from_env() == 120.0
+
+
+@pytest.mark.parametrize("raw", ["120", "7.5", " 30 ", "0.001"])
+def test_git_timeout_accepts_fractional_values(raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CHRS_WORKDIR_GIT_TIMEOUT", raw)
+    assert workdir_seed_module._git_timeout_from_env() == float(raw.strip())
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["120s", "2m", "abc", "", "  ", "0", "-5", "nan", "inf", "-inf"],
+)
+def test_git_timeout_rejects_unusable_values(raw: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``int(os.environ.get(...))`` used to raise a bare ``ValueError`` here.
+
+    The empty string matters on its own: ``export CHRS_WORKDIR_GIT_TIMEOUT=``
+    makes ``os.environ.get`` return ``""``, not the default, so a naive
+    ``int()`` fails at import-free runtime with no hint about which variable is
+    at fault.
+    """
+    monkeypatch.setenv("CHRS_WORKDIR_GIT_TIMEOUT", raw)
+    with pytest.raises(RsiBadRequest) as excinfo:
+        workdir_seed_module._git_timeout_from_env()
+    assert "CHRS_WORKDIR_GIT_TIMEOUT" in str(excinfo.value)
+
+
+def test_git_timeout_is_validated_before_any_git_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+    monkeypatch.setenv("CHRS_WORKDIR_GIT_TIMEOUT", "abc")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
+    with pytest.raises(RsiBadRequest):
+        workdir_seed_module._run_git(["status"], cwd=None, check=True)
+    assert calls == []
+
+
+def test_run_git_converts_timeout_expired(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``TimeoutExpired`` derives from ``SubprocessError``, not ``OSError``.
+
+    Without the dedicated handler it slips past ``except FileNotFoundError``
+    and ``except OSError`` and escapes ``_run_git`` as an unhandled exception,
+    so a hung clone aborts the whole evaluation instead of recording a single
+    failed case.
+    """
+
+    def raises_timeout(command: list[str], **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", raises_timeout)
+    with pytest.raises(RsiBadRequest) as excinfo:
+        workdir_seed_module._run_git(["clone", "--no-local", "src", "dst"], cwd=None, check=True)
+    message = str(excinfo.value)
+    assert "git clone --no-local src dst" in message
+    assert "timed out after 120s" in message
+
+
+def test_run_git_passes_configured_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[object] = []
+
+    def capture(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setenv("CHRS_WORKDIR_GIT_TIMEOUT", "7.5")
+    monkeypatch.setattr(subprocess, "run", capture)
+    workdir_seed_module._run_git(["status"], cwd=None, check=True)
+    assert seen == [7.5]
