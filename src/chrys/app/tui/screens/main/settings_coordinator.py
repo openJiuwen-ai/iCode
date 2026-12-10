@@ -15,6 +15,7 @@ import asyncio
 import dataclasses
 import logging
 import weakref
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +41,12 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.ports import RuntimeConfigView
     from chrys.app.tui.screens.main.settings_persistence import SettingsPersistenceQueue
     from chrys.app.tui.screens.main.state import MainScreenServices
-    from chrys.foundation.config.settings_store import LoadedSettings, PersistResult, SettingsHandle
+    from chrys.foundation.config.settings_store import (
+        ConfirmedIdleCleanup,
+        LoadedSettings,
+        PersistResult,
+        SettingsHandle,
+    )
     from chrys.foundation.i18n import MessageRef
     from chrys.service.state.session_migration import MigrationPlan, MigrationReport
 
@@ -161,6 +167,8 @@ class SettingsCoordinator:
         self.finalize_failures = 0
         self._last_finalize_error: str | MessageRef | None = None
         self._dialog: weakref.ReferenceType[Any] | None = None
+        self._cleanup_confirmations: deque[tuple[MessageRef, Callable[[bool], None], Callable[[], bool]]] = deque()
+        self._cleanup_confirming = False
         self._dialog_open = False
         self._notifications = _NotificationPortsImpl(callbacks)
         self._session_storage = _SessionStoragePortsImpl()
@@ -210,6 +218,56 @@ class SettingsCoordinator:
     def schedule_persist(self, values: Mapping[str, Any]) -> None:
         self._queue.schedule(values)
 
+    def schedule_cleanup_edit(
+        self,
+        values: Mapping[str, Any],
+        on_receipt: Callable[[PersistResult | None], None],
+        *,
+        confirmed: ConfirmedIdleCleanup | None = None,
+        allow_confirm: bool = True,
+    ) -> None:
+        close_epoch = self._close_epoch
+
+        def settle(result: PersistResult | None) -> None:
+            if (
+                result is not None
+                and result.cleanup_confirmation
+                and (not allow_confirm or self._close_epoch != close_epoch)
+            ):
+                self._queue.report_rejection(result)
+                on_receipt(None)
+                return
+            on_receipt(result)
+
+        self._queue.schedule_cleanup_edit(values, settle, confirmed=confirmed)
+
+    def confirm_cleanup(
+        self, message: MessageRef, on_result: Callable[[bool], None], is_current: Callable[[], bool]
+    ) -> None:
+        self._cleanup_confirmations.append((message, on_result, is_current))
+        self._show_cleanup_confirmation()
+
+    def _show_cleanup_confirmation(self) -> None:
+        if self._cleanup_confirming:
+            return
+        while self._cleanup_confirmations:
+            message, on_result, is_current = self._cleanup_confirmations.popleft()
+            if self._dialog_open and is_current():
+                self._cleanup_confirming = True
+
+                def finished(
+                    confirmed: bool,
+                    on_result: Callable[[bool], None] = on_result,
+                    is_current: Callable[[], bool] = is_current,
+                ) -> None:
+                    self._cleanup_confirming = False
+                    on_result(confirmed and self._dialog_open and is_current())
+                    self._show_cleanup_confirmation()
+
+                self.confirm(message, finished, default_cancel=True)
+                return
+            on_result(False)
+
     def apply_live(self, key: str, value: Any) -> None:
         if key == "ui.theme":
             self._callbacks.apply_theme(str(value))
@@ -240,7 +298,7 @@ class SettingsCoordinator:
             return current
         if key in self._desired and self._desired[key] == current:
             del self._desired[key]
-        return self._desired.get(key, current)
+        return self._queue.projected_value(key, self._desired.get(key, current))
 
     def restart_pending_keys(self) -> frozenset[str]:
         return frozenset(
@@ -271,7 +329,7 @@ class SettingsCoordinator:
     def session_storage(self) -> SessionStoragePorts:
         return self._session_storage
 
-    def confirm(self, message: MessageRef, on_result: Callable[[bool], None]) -> None:
+    def confirm(self, message: MessageRef, on_result: Callable[[bool], None], *, default_cancel: bool = False) -> None:
         from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
 
         dialog = ConfirmDialog(
@@ -279,6 +337,7 @@ class SettingsCoordinator:
             message=message,
             confirm_label=_CONFIRM_BUTTON.bind(),
             locale_controller=self._locale_controller,
+            default_cancel=default_cancel,
         )
         self._view.push_screen(dialog, lambda confirmed: on_result(bool(confirmed)))
 

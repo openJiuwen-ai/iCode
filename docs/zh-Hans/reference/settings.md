@@ -96,6 +96,11 @@ llm:
 | `rollback.snapshots_keep` | `CHRYS_ROLLBACK_SNAPSHOTS_KEEP` | `20` | 整数；每个会话保留的回滚快照数，最小 `1`；超出后删除较早快照 |
 | `mutations.snapshot.max_file_mb` | `CHRYS_MUTATION_SNAPSHOT_MAX_FILE_MB` | `50` | 整数；单个文件备份的大小上限，单位 MiB。`0` 或负数取消大小限制；超限文件仍记录为有改动，但不备份内容，无法据此显示差异或恢复文件 |
 | `mutations.snapshot.skip_binary` | `CHRYS_MUTATION_SNAPSHOT_SKIP_BINARY` | `true` | 布尔值；是否跳过二进制文件内容备份。设为 `false` 时仍受单文件大小上限约束 |
+| `mutations.snapshot.max_idle_days` | `CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS` | `0` | 整数；默认 `0` 关闭按闲置天数清理。设为正整数天数后，会话超过这么多天没有使用，iCode 会在 TUI（含 `icode serve`）或 `icode run` 启动时、ACP 首次成功打开会话后、或 `icode workflow run` 首次运行准入成功后删掉该会话 `mutations/` 下的文件变更备份。对话内容和逐轮 `/rollback` 快照不受影响，只是这些旧会话不再支持文件还原和差异正文预览。在 YAML 中省略或留空等于默认。`storage.session_root_dir` 为相对路径或其 `sessions` 目录为符号链接/联接点时不执行清理。关闭开关无法恢复已删除的备份；开启清理后的会话不要使用不支持闲置清理的旧版 iCode 执行文件回滚。重启后生效 |
+
+如果会话中仍有近期写入的文件备份，本次清理会跳过整个会话。若 `settings.yaml` 中重复填写了清理天数或存储根目录，即使界面显示了正数，清理也会暂停。修正重复项后才能重新启用清理。如果 `settings.yaml` 是指向不存在目标的符号链接，请恢复目标或替换链接后再保存设置。
+
+当环境变量覆盖清理天数或会话存储根目录时，设置页的确认也会考虑 `settings.yaml` 中保存的清理策略。移除环境变量后，文件中的策略可能生效。
 
 改变会话存储根目录不会自动迁移旧会话；指定目录不可用时会提示并回退到默认位置。迁移步骤见[迁移会话存储位置](../guides/daily-use/sessions.md#迁移会话存储位置)。
 

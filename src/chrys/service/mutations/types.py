@@ -53,6 +53,10 @@ _EXCLUSION_MOVE_POISONED = msg(
     "rollback.exclusion.move_poisoned",
     fallback="move source unrecoverable",
 )
+_EXCLUSION_BACKUP_REMOVED = msg(
+    "rollback.exclusion.backup_removed",
+    fallback="backup missing or unreadable",
+)
 _EXCLUSION_FOREIGN = msg(
     "rollback.exclusion.foreign",
     fallback="changed by another session",
@@ -275,6 +279,9 @@ class FileMutationTextSnapshot:
     # file was absent/empty).
     before_skip: SnapshotSkipReason | None = None
     after_skip: SnapshotSkipReason | None = None
+    # True when a non-None hash on that side failed to read from disk.
+    before_missing: bool = False
+    after_missing: bool = False
     # MutationProvenance value of the underlying mutation(s); "assumed"
     # sticky across collapsed multi-mutations (any assumed row → assumed).
     provenance: str = ""
@@ -322,6 +329,7 @@ class RollbackExclusionReason(Enum):
 
     UNRESTORABLE = "unrestorable"  # snapshot content withheld by policy
     MOVE_POISONED = "move_poisoned"  # move-atomicity conservation
+    BACKUP_REMOVED = "backup_removed"  # a backup in the rollback window is missing or unreadable
     FOREIGN = "foreign"  # change attributed to a peer session
     CONTESTED = "contested"  # local + peer writes on the same path
     PEER_MODIFIED_SINCE = "peer_modified_since"  # peer claim newer than our last mutation
@@ -330,6 +338,7 @@ class RollbackExclusionReason(Enum):
 _EXCLUSION_LABELS: dict[RollbackExclusionReason, MessageDef] = {
     RollbackExclusionReason.UNRESTORABLE: _EXCLUSION_UNRESTORABLE,
     RollbackExclusionReason.MOVE_POISONED: _EXCLUSION_MOVE_POISONED,
+    RollbackExclusionReason.BACKUP_REMOVED: _EXCLUSION_BACKUP_REMOVED,
     RollbackExclusionReason.FOREIGN: _EXCLUSION_FOREIGN,
     RollbackExclusionReason.CONTESTED: _EXCLUSION_CONTESTED,
     RollbackExclusionReason.PEER_MODIFIED_SINCE: _EXCLUSION_PEER_MODIFIED_SINCE,
@@ -460,6 +469,8 @@ class RollbackPlan:
     entries: list[tuple[str, FileSnapshot]]
     exclusions: list[tuple[str, RollbackExclusionReason]] = field(default_factory=list)
     warnings: list[RollbackWarning] = field(default_factory=list)
+    blocked_by_missing_backup: bool = False
+    required_blobs: tuple[str, ...] = ()
 
     @property
     def paths(self) -> set[str]:

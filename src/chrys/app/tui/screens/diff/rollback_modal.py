@@ -25,7 +25,7 @@ from chrys.app.tui.binding_display import CLOSE_BINDING, TOGGLE_VIEW_BINDING, lo
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.screens.diff.screen import DiffPeriodPane
-from chrys.app.tui.util.diff_entries import DiffFileEntry
+from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFileEntry
 from chrys.app.tui.util.diff_labels import filter_and_dedupe_entries
 from chrys.app.tui.util.mutation_sources import merge_mutation_source as _merge_source
 from chrys.app.tui.util.removal import remove_children_shielded, remove_shielded
@@ -78,6 +78,11 @@ _REVERT_FILE_CHANGES = msg(
 _ROLLBACK_TO = msg("tui.rollback.picker.prompt", fallback="Discard starting from")
 _ROLLBACK_CLOSE = msg("tui.rollback.button.close", fallback="Cancel")
 _NO_FILE_CHANGES = msg("tui.rollback.no_file_changes", fallback="No files to restore.")
+_DISCARD_CONVERSATION_ONLY = msg("tui.rollback.button.conversation_only", fallback="Discard conversation only")
+_BACKUP_REMOVED_NOTE = msg(
+    "tui.rollback.backup_removed_note",
+    fallback=("Backups unavailable. Discarding keeps files unchanged; these turns can no longer restore files."),
+)
 _DISCARD_ALL = msg("tui.rollback.button.discard_all", fallback="Discard all turns")
 _DISCARD_AFTER_TURN = msg("tui.rollback.button.discard_after_turn", fallback="Discard turns {first}–{last}")  # noqa: RUF001
 _DISCARD_TURN = msg("tui.rollback.button.discard_turn", fallback="Discard turn {turn}")
@@ -274,11 +279,19 @@ def _build_cumulative_entries(
     # duplicating them.  On top of that, drop net-zero churn from the
     # display (``is_net_zero`` is skip-aware: a skipped create is
     # absent → exists, not net-zero).
-    plan_paths = tracker.get_rollback_plan_for_turns({t.turn_id for t in turns}).paths
+    plan = tracker.get_rollback_plan_for_turns({t.turn_id for t in turns})
+    plan_snaps = dict(plan.entries)
     filtered: dict[str, FileHashDiff] = {}
     for path, diff in result.items():
-        if path not in plan_paths:
+        snap = plan_snaps.get(path)
+        if snap is None:
             continue
+        diff = FileHashDiff(
+            before=snap.content_hash if snap.existed else None,
+            after=diff.after,
+            before_skip=snap.skip_reason,
+            after_skip=diff.after_skip,
+        )
         if diff.is_net_zero:
             continue
         filtered[path] = diff
@@ -291,6 +304,9 @@ def _build_cumulative_entries(
     for file_path, diff in filtered.items():
         before_bytes = store.read_blob(diff.before) if diff.before else None
         after_bytes = store.read_blob(diff.after) if diff.after else None
+        missing_blob = (diff.before is not None and before_bytes is None) or (
+            diff.after is not None and after_bytes is None
+        )
 
         binary = bool(
             (before_bytes and EncodingDetector.looks_binary(before_bytes))
@@ -334,7 +350,9 @@ def _build_cumulative_entries(
                 # Only the after side can be skip-marked here — a
                 # before-side skip makes the earliest snapshot
                 # non-restorable, which the filter above already drops.
-                content_omitted=diff.after_skip.value if diff.after_skip else "",
+                content_omitted=diff.after_skip.value
+                if diff.after_skip
+                else (CONTENT_OMITTED_BACKUP_REMOVED if missing_blob else ""),
                 inferred=file_path in inferred_paths,
             ),
         )
@@ -716,6 +734,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         """
         super().__init__()
         self._tracker = tracker
+        self._blocked_by_missing_backup = False
         self._available_turns = sorted(available_turns)
         self._cwd = cwd
         self._plan_augment = plan_augment
@@ -755,9 +774,16 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
     def on_mount(self) -> None:
         if not self._composed_live:
             return
+        self._fit_small_window()
         if self._load_state is None:
             self._refresh_button_labels()
         self.call_after_refresh(self._start_initial_load)
+
+    def on_resize(self, _event: events.Resize) -> None:
+        self._fit_small_window()
+
+    def _fit_small_window(self) -> None:
+        self.set_class(self.size.width < 80 or self.size.height < 20, "compact")
 
     def _start_initial_load(self) -> None:
         self.run_worker(self._load_and_mount_content(), exclusive=True, group="rollback-modal-content")
@@ -1014,9 +1040,11 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
     async def _show_preview_error(self, exc: Exception) -> None:
         """Replace any prior projection with a non-destructive error state."""
         self._pane = None
+        self._blocked_by_missing_backup = False
         self._set_revert_checkbox_visible(False)
         self._set_empty_layout(True)
         try:
+            self._refresh_button_labels()
             wrapper = self.query_one("#rollback-diff-wrapper", VerticalGroup)
             await remove_children_shielded(wrapper)
             await wrapper.mount(
@@ -1037,7 +1065,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         # can never act on a preview that is being replaced.
         self._pane = None
         await remove_children_shielded(wrapper)
-        has_changes = bool(entries)
+        self._blocked_by_missing_backup = plan is not None and plan.blocked_by_missing_backup
+        self._refresh_button_labels()
+        has_changes = bool(entries) and not self._blocked_by_missing_backup
         exclusions = plan.exclusions if plan is not None else []
         warnings = plan.warnings if plan is not None else []
         # The revert checkbox has nothing to gate when there are no
@@ -1053,7 +1083,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         self._set_empty_layout(not has_changes)
         if not has_changes:
             widgets: list[Static] = [
-                Static(Text(self._render_message(_NO_FILE_CHANGES.bind())), id="rollback-diff-placeholder")
+                Static(Text(self._render_message(_BACKUP_REMOVED_NOTE.bind())), id="rollback-backup-removed-note")
+                if self._blocked_by_missing_backup
+                else Static(Text(self._render_message(_NO_FILE_CHANGES.bind())), id="rollback-diff-placeholder")
             ]
             if warnings:
                 widgets.append(
@@ -1168,7 +1200,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
     def _refresh_button_labels(self) -> None:
         first, last = self._undo_range()
         reference = (
-            _DISCARD_ALL.bind()
+            _DISCARD_CONVERSATION_ONLY.bind()
+            if self._blocked_by_missing_backup
+            else _DISCARD_ALL.bind()
             if self._selected_turn == 0
             else _DISCARD_TURN.bind(turn=first)
             if first == last
@@ -1218,7 +1252,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             want_revert = bool(cb.value)
         except Exception:
             want_revert = False
-        if want_revert and paths:
+        if want_revert and paths and not self._blocked_by_missing_backup:
             self.dismiss((self._selected_turn, True, paths))
         else:
             # No revert — selected_paths is moot, pass ``None`` so the

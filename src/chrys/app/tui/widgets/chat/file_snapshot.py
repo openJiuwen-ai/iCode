@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -30,37 +31,56 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 class FileSnapshotRef:
     """Reference to before/after snapshot blobs stored under a session's mutations directory."""
 
-    mutations_dir: Path
+    mutations_dir: Path | None
     before_hash: str | None
     after_hash: str | None
+    missing: bool = False
 
-    def _read_blob(self, content_hash: str | None) -> str:
-        if not content_hash or not _SHA256_RE.fullmatch(content_hash):
-            return ""
-        blob_path = self.mutations_dir / content_hash
+    def _available_blob_size(self, content_hash: str | None) -> int | None:
+        if content_hash is None:
+            return 0
+        if self.missing or self.mutations_dir is None or not _SHA256_RE.fullmatch(content_hash):
+            return None
         try:
-            data = blob_path.read_bytes()
+            info = (self.mutations_dir / content_hash).stat()
         except OSError:
-            return ""
-        return decode_bytes(data)
+            return None
+        return info.st_size if stat.S_ISREG(info.st_mode) else None
 
     def blob_size(self, content_hash: str | None) -> int:
         """Return the blob size in bytes, or 0 when the blob is absent."""
-        if not content_hash or not _SHA256_RE.fullmatch(content_hash):
-            return 0
-        try:
-            return (self.mutations_dir / content_hash).stat().st_size
-        except OSError:
-            return 0
+        return self._available_blob_size(content_hash) or 0
 
     @property
     def total_blob_size(self) -> int:
         """Combined before/after blob size in bytes."""
         return self.blob_size(self.before_hash) + self.blob_size(self.after_hash)
 
-    def resolve(self) -> tuple[str, str]:
-        """Read and decode the before/after snapshot text from disk."""
-        return (self._read_blob(self.before_hash), self._read_blob(self.after_hash))
+    def _read_blob_optional(self, content_hash: str | None) -> str | None:
+        if content_hash is None:
+            return ""
+        if self.missing or self.mutations_dir is None or not _SHA256_RE.fullmatch(content_hash):
+            return None
+        blob_path = self.mutations_dir / content_hash
+        try:
+            data = blob_path.read_bytes()
+        except OSError:
+            return None
+        return decode_bytes(data)
+
+    def resolve(self) -> tuple[str, str] | None:
+        """Read and decode the before/after snapshot text from disk.
+
+        Returns ``None`` if either referenced blob is missing or unreadable
+        so a one-sided read failure is never rendered as a full-file deletion.
+        """
+        if self.missing or self.mutations_dir is None:
+            return None
+        before = self._read_blob_optional(self.before_hash)
+        after = self._read_blob_optional(self.after_hash)
+        if before is None or after is None:
+            return None
+        return (before, after)
 
 
 FileSnapshotPayload = tuple[str, str] | FileSnapshotRef
@@ -81,11 +101,18 @@ def snapshot_payload_from_hashes(
     *,
     inline_char_limit: int | None = None,
 ) -> FileSnapshotPayload:
-    """Return an inline snapshot only when it fits the configured memory cap."""
+    """Return an inline snapshot when it fits the cap, or a missing-marked ref when a backup blob is absent."""
     cap = file_snapshot_inline_char_limit() if inline_char_limit is None else inline_char_limit
     ref = FileSnapshotRef(mutations_dir=mutations_dir, before_hash=before_hash, after_hash=after_hash)
-    if ref.total_blob_size <= cap:
-        return ref.resolve()
+    before_size = ref._available_blob_size(before_hash)
+    after_size = ref._available_blob_size(after_hash)
+    if before_size is None or after_size is None:
+        return FileSnapshotRef(mutations_dir, before_hash, after_hash, missing=True)
+    if before_size + after_size <= cap:
+        resolved = ref.resolve()
+        if resolved is not None:
+            return resolved
+        return FileSnapshotRef(mutations_dir, before_hash, after_hash, missing=True)
     return ref
 
 

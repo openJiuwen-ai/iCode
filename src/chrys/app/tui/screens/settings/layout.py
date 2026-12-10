@@ -39,6 +39,7 @@ _SECTION_DIAGNOSTICS = msg("tui.settings.section.diagnostics", fallback="Diagnos
 _SECTION_TELEMETRY = msg("tui.settings.section.telemetry", fallback="Telemetry")
 _SECTION_LOCATION = msg("tui.settings.section.location", fallback="Location")
 _SECTION_ROLLBACK = msg("tui.settings.section.rollback", fallback="Rollback")
+_SECTION_FILE_BACKUPS = msg("tui.settings.section.file_backups", fallback="File backups")
 _SECTION_DISPLAY = msg("tui.settings.section.display", fallback="Display preferences")
 _SECTION_WORKSPACE_NOTICE = msg("tui.settings.section.workspace_notice", fallback="File changes")
 _SECTION_NOTIFICATIONS = msg("tui.settings.section.notifications", fallback="Notifications")
@@ -185,6 +186,15 @@ _HINT_STORAGE_SESSION_ROOT_DIR = msg(
 _HINT_ROLLBACK_SNAPSHOTS_KEEP = msg(
     "tui.settings.hint.rollback.snapshots_keep",
     fallback="Per-turn snapshots kept for /rollback; default {default}.",
+)
+_HINT_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS = msg(
+    "tui.settings.hint.mutations.snapshot.max_idle_days",
+    fallback=(
+        "Delete file backups of idle sessions at startup. "
+        "Conversations and turn /rollback stay intact, only file restore and diff previews are removed. "
+        "Cleanup requires an absolute session storage path and a sessions folder without a symlink or junction. "
+        "Default {default} disables."
+    ),
 )
 _HINT_SEARCH_RESPECT_GITIGNORE = msg(
     "tui.settings.hint.tools.search.respect_gitignore",
@@ -479,6 +489,16 @@ TABS: tuple[SettingsTab, ...] = (
                     SettingRowSpec(
                         "rollback.snapshots_keep",
                         hint=_HINT_ROLLBACK_SNAPSHOTS_KEEP,
+                        hint_args=HintArgs.FIELD_DEFAULT,
+                    ),
+                ),
+            ),
+            SettingsSection(
+                _SECTION_FILE_BACKUPS,
+                (
+                    SettingRowSpec(
+                        "mutations.snapshot.max_idle_days",
+                        hint=_HINT_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS,
                         hint_args=HintArgs.FIELD_DEFAULT,
                     ),
                 ),

@@ -182,6 +182,14 @@ For telemetry data types, storage locations, endpoint precedence, and collector 
 | --- | --- | --- |
 | Rollback snapshots to keep | Sets the maximum number of rollback snapshots kept per session. iCode creates a snapshot before it starts processing each newly submitted prompt; older snapshots are deleted automatically when the limit is exceeded. Snapshots are stored in the session folder's `snapshots` subdirectory. Keeping more snapshots lets `/rollback` return to more earlier session states, but uses more disk space. | On close |
 
+#### File backups
+
+| Setting | Effect and notes | Takes effect |
+| --- | --- | --- |
+| Cleanup after (days) | When set to a positive number of days and a session has not been used for that long (last saved or closed cleanly), iCode deletes the session's `mutations/` file backups on startup of the TUI (including `icode serve`), `icode run`, or `icode acp` (after the first successful session open), and `icode workflow run` (after the first accepted run). Sessions, conversation history, and per-turn `/rollback` snapshots are never deleted; only file restoration and diff content previews for those old sessions are removed. Deleted backups cannot be restored. Default `0` disables idle cleanup. | After restart |
+
+Enabling cleanup, shortening its retention, or changing its directory while enabled asks for confirmation showing the session directory and number of inactive days. Ambiguous duplicate YAML cleanup or storage keys disable trusted cleanup; saving an unrelated setting is allowed if normalization leaves cleanup disabled.
+
 ### Tools
 
 #### File search

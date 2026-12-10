@@ -51,10 +51,8 @@ _URL_SCHEME_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 
 def _persist_pointer(profile_id: str) -> None:
     """Store the durable pointer value; an empty selection removes the key."""
-    if profile_id:
-        persist({MODEL_POINTER_KEY: profile_id})
-    else:
-        persist({}, remove=(MODEL_POINTER_KEY,))
+    result = persist({MODEL_POINTER_KEY: profile_id}) if profile_id else persist({}, remove=(MODEL_POINTER_KEY,))
+    result.require_saved()
 
 
 def activate_model_profile(profile_id: str) -> None:

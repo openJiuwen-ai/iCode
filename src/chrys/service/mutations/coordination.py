@@ -879,6 +879,8 @@ class MutationCoordinator:
             entries=kept,
             exclusions=sorted([*plan.exclusions, *added_exclusions], key=lambda item: item[0]),
             warnings=warnings,
+            blocked_by_missing_backup=plan.blocked_by_missing_backup,
+            required_blobs=plan.required_blobs,
         )
 
     @staticmethod

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import math
 import sys
 import time
@@ -40,6 +41,7 @@ from chrys.orchestration.session_host import (
     WorkflowRunRejectedError,
     WorkflowRunTimeoutError,
 )
+from chrys.orchestration.startup import start_idle_mutation_cleanup
 from chrys.orchestration.workflows.catalog import WorkflowCatalog, WorkflowNotFoundError
 from chrys.orchestration.workflows.coordinator import REJECT_NOT_CONFIRMED
 from chrys.orchestration.workflows.preview import WorkflowPreviewError
@@ -53,6 +55,8 @@ from chrys.service.workflows.discovery import (
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED, RunOutcome
 from chrys.service.workflows.store import read_run_output
+
+logger = logging.getLogger(__name__)
 
 EXIT_TIMEOUT: Final = 124
 
@@ -381,6 +385,19 @@ async def _run_command(args: argparse.Namespace) -> int:
         approval_mode=ApprovalMode.BYPASS,
         surface=SessionSurface.CLI,
     )
+    cleanup_scheduled = False
+
+    async def on_accepted(event: WorkflowRunAccepted) -> None:
+        nonlocal cleanup_scheduled
+        if cleanup_scheduled:
+            return
+        cleanup_scheduled = True
+        try:
+            start_idle_mutation_cleanup(loaded, host.sessions_root, opened_identity=host.sessions_root_identity)
+        except Exception:
+            logger.warning("Could not schedule idle mutation cleanup", exc_info=True)
+
+    await host.event_bus.subscribe(WorkflowRunAccepted, on_accepted)
     started = time.monotonic()
     try:
         if session_id:

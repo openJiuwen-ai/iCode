@@ -147,6 +147,13 @@ _ROLLBACK_SESSION_CHANGED = msg(
     "rollback.session_changed",
     fallback="Discard cancelled because the active session changed.",
 )
+_ROLLBACK_BACKUP_REMOVED = msg(
+    "rollback.backup_removed",
+    fallback=(
+        "The rollback range includes missing or unreadable backups, so files cannot be restored automatically. "
+        "First roll back newer turns with intact backups, or discard only the conversation."
+    ),
+)
 _ROLLBACK_REFUSED = msg(
     "rollback.refused",
     fallback="Cannot discard turns in state {state}.",
@@ -629,7 +636,7 @@ class RollbackController:
                     # it rolls back, so exclusions/warnings cannot be
                     # reconstructed afterwards — execute from the pre-built
                     # plan and thread its report into the result event.
-                    plan = tracker.get_rollback_plan_for_turns(rollback_turn_ids)
+                    plan = await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)
                     if coordinator is not None:
                         try:
                             plan = await loop.run_in_executor(
@@ -643,7 +650,27 @@ class RollbackController:
                             )
                         except Exception:
                             logger.debug("Rollback plan peer augmentation failed", exc_info=True)
+                    # An empty selection still reports untouched paths and discards
+                    # the ledger entries, but it does not need any backup contents.
+                    blob_contents = (
+                        await loop.run_in_executor(None, tracker.prepare_rollback, plan, only_paths)
+                        if only_paths != set()
+                        else {}
+                    )
                     result.exclusions = [(path, reason.value) for path, reason in plan.exclusions]
+                    if blob_contents is None:
+                        transition_complete(
+                            Warning(
+                                code="rollback_backup_removed",
+                                message=(
+                                    "The rollback range includes missing or unreadable backups. File rollback was refused. "
+                                    "First roll back newer turns with intact backups, or discard only the conversation."
+                                ),
+                                display_message=_ROLLBACK_BACKUP_REMOVED.bind(),
+                                session_id=sid,
+                            )
+                        )
+                        return
                     result.warnings.extend(w.message for w in plan.warnings)
                     paths = plan.paths
                     selected = paths if only_paths is None else paths & only_paths
@@ -666,6 +693,7 @@ class RollbackController:
                                     rollback_turn_ids,
                                     only_paths=only_paths,
                                     plan=plan,
+                                    blob_contents=blob_contents,
                                 )
                                 if selected.difference(row.path for row in result.restore_results):
                                     result.warnings.append(RollbackFileWarning.RESTORE_UNKNOWN)
@@ -878,7 +906,7 @@ class RollbackController:
             result.reached_target = True
             result.superseded_turn_ids = superseded_turn_ids
             transition_complete()
-            if event.revert_changes:
+            if event.revert_changes and event.selected_paths != []:
                 self._workspace_change_tracker.invalidate()
                 # After the invalidate: the stale baseline can never rediscover
                 # files the revert retained, so they must be reported directly.

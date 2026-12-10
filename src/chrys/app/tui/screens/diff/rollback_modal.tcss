@@ -105,9 +105,12 @@ RollbackProgressModal {
    turns — the 90% overlay is visually empty otherwise. */
 #rollback-container.empty {
     height: auto;
+    max-height: 90%;
 }
 #rollback-container.empty > .rollback-content {
     height: auto;
+    max-height: 1fr;
+    overflow-y: auto;
 }
 #rollback-container.empty #rollback-diff-wrapper {
     height: auto;
@@ -115,6 +118,10 @@ RollbackProgressModal {
 #rollback-container.empty #rollback-diff-placeholder {
     height: auto;
     padding: 2 0;
+}
+#rollback-container.empty #rollback-backup-removed-note {
+    height: auto;
+    padding: 1 1;
 }
 #rollback-container.empty #rollback-load-error,
 #rollback-container.empty #rollback-preview-error {
@@ -247,6 +254,11 @@ RollbackProgressModal {
     margin: 0 1;
 }
 
+#rollback-container.empty #rollback-buttons > Button {
+    min-width: 0;
+    padding: 0 1;
+}
+
 /* Indented past the Select's tall border and one cell of its padding (1 + 1
    cells), so the "└─" starts one column before the selected turn's text. A
    note too long for one line shows only the turns it discards. */
@@ -266,4 +278,57 @@ RollbackProgressModal {
     height: 1;
     color: $text-muted;
     text-style: dim;
+}
+
+/* Keep the consequences and both actions reachable in small terminals.
+   The preview scrolls independently; actions use one row each. */
+RollbackModal.compact #rollback-container {
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+}
+
+RollbackModal.compact #rollback-container > .rollback-content {
+    height: 1fr;
+    overflow-y: hidden;
+}
+
+RollbackModal.compact #rollback-turn-select {
+    margin: 0;
+}
+
+RollbackModal.compact #rollback-range-line {
+    margin: 0 1;
+}
+
+RollbackModal.compact #rollback-container #rollback-diff-wrapper {
+    height: 1fr;
+    margin: 0;
+    overflow-y: auto;
+}
+
+RollbackModal.compact #rollback-container #rollback-backup-removed-note {
+    padding: 0 1;
+}
+
+RollbackModal.compact #rollback-buttons {
+    layout: vertical;
+    height: auto;
+}
+
+RollbackModal.compact #rollback-buttons-spacer {
+    display: none;
+}
+
+RollbackModal.compact #rollback-buttons > Button {
+    width: 100%;
+    height: 1;
+    min-height: 1;
+    margin: 0;
+    padding: 0;
+    border: none;
+}
+
+RollbackModal.compact #rollback-buttons Checkbox {
+    margin: 0;
 }

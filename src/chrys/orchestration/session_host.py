@@ -459,6 +459,16 @@ class ChrysSessionHost:
         return self._bus
 
     @property
+    def sessions_root(self) -> Path:
+        """Directory of the store this host opened."""
+        return self._state_store.sessions_root
+
+    @property
+    def sessions_root_identity(self) -> tuple[int, int] | None:
+        """Physical ``(st_dev, st_ino)`` identity of the store root this host opened."""
+        return self._state_store.sessions_root_identity
+
+    @property
     def engine(self) -> AgentEngine:
         """Engine owned by this host."""
         return self._engine

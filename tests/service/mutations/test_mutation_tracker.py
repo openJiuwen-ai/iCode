@@ -997,11 +997,11 @@ class TestMutationTrackerRollback:
                 super().__init__(base)
                 self.calls = 0
 
-            def restore(self, snapshot):  # type: ignore[override]
+            def restore(self, snapshot, *, content: bytes | None = None):
                 self.calls += 1
                 if self.calls == 1:
                     raise RuntimeError("simulated unexpected failure")
-                return super().restore(snapshot)
+                return super().restore(snapshot, content=content)
 
         store = _FlakyStore(tmp_path)
         tracker = MutationTracker(store)

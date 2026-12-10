@@ -990,7 +990,9 @@
     "chrys.orchestration.engine.rollback": {
       "RollbackController._execute_user_rollback_after_resource_preflight": [
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.reclassify(tracker, force=True, fallback_root=workspace_cwd))", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.augment_rollback_plan(tracker, plan, scope_paths=[workspace_cwd], fallback_root=workspace_cwd))", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, tracker.prepare_rollback, plan, only_paths)", "unresolved"],
         ["awaitable", "await self._refuse_missing_workspace_primary(sid)", "unresolved"],
         ["awaitable", "await self._permits.finish_committed_session_step(finish_welcome_rollback)", "session-transition-work"],
         ["awaitable", "await self._bus.publish(result)", "unresolved"],
@@ -5352,7 +5354,7 @@
       ],
       "finalize_mutation_tracking": [
         ["thread_pool", "await loop.run_in_executor(None, partial(tracker.record_after, ctx.file_mutation, settled=True))", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _read_file_snapshot, tracker, ctx.file_mutation)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, _read_file_snapshot_with_status, tracker, ctx.file_mutation)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, _track_shell_scan_after, ctx.shell_scan_before, tracker)", "unresolved"],
         ["wrapper", "await _track_git_calibrate_after(ctx.git_calibrator, same_call_paths)", "unresolved", "chrys.service.mutations.pipeline._track_git_calibrate_after"],
         ["thread_pool", "await loop.run_in_executor(None, _record_shell_observations, tracker, observations, call_id, ctx.tool_operation_id)", "unresolved"],

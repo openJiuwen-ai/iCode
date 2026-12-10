@@ -582,9 +582,10 @@ async def test_file_outcome_survives_restart(
     if file_outcome == "interrupted-batch":
         _record_file_edit(tracker, selected)
 
-        def interrupted(turns, *, only_paths, plan):
+        def interrupted(turns, *, only_paths, plan, blob_contents=None):
             snapshot = dict(plan.entries)[str(selected)]
-            assert tracker.store.restore(snapshot).changed
+            content = blob_contents.get(snapshot.content_hash) if blob_contents and snapshot.content_hash else None
+            assert tracker.store.restore(snapshot, content=content).changed
             raise OSError("lost the batch result")
 
         monkeypatch.setattr(tracker, "rollback_turns", interrupted)
