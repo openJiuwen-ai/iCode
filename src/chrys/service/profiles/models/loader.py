@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import TYPE_CHECKING, Any, cast
 
 import yaml
@@ -42,38 +43,59 @@ class ModelProfileLoadError(ProfileLoadError):
     """Raised when a model profile YAML file cannot be loaded or validated."""
 
 
-def _coerce_int(data: dict[str, object], field: str, default: int, path: Path) -> int:
+def _coerce_int(
+    data: dict[str, object],
+    field: str,
+    default: int,
+    path: Path,
+    *,
+    minimum: int | None = None,
+) -> int:
     """Coerce an integer field and report profile-local validation errors.
 
     Bools are rejected explicitly: YAML ``true`` would otherwise coerce to
     ``1`` and silently become a nonsense numeric setting (e.g. a 1-token
-    output cap).
+    output cap).  *minimum* states the field's own floor; it is opted into per
+    field, so a field whose floor is handled elsewhere (``max_context_tokens``
+    warns and falls back) keeps that behaviour.
     """
     value: Any = data.get(field, default)
     if isinstance(value, bool):
         msg = f"Model profile field '{field}' must be an integer in {path}, got {value!r}"
         raise ModelProfileLoadError(msg, field=field)
     try:
-        return int(value)
+        result = int(value)
     except (TypeError, ValueError, OverflowError) as e:
         msg = f"Model profile field '{field}' must be an integer in {path}, got {value!r}"
         raise ModelProfileLoadError(msg, field=field) from e
+    if minimum is not None and result < minimum:
+        msg = f"Model profile field '{field}' must be an integer >= {minimum} in {path}, got {value!r}"
+        raise ModelProfileLoadError(msg, field=field)
+    return result
 
 
 def _coerce_float(data: dict[str, object], field: str, default: float, path: Path) -> float:
     """Coerce a float field and report profile-local validation errors.
 
-    Bools are rejected explicitly, same as :func:`_coerce_int`.
+    Bools are rejected explicitly, same as :func:`_coerce_int`.  Every float
+    profile field is a duration, so the result must be finite and strictly
+    positive: YAML ``.nan`` passes a ``<= 0`` test and the SDK then fails the
+    request with an opaque conversion error, and no caller can honour a zero
+    or infinite timeout.
     """
     value: Any = data.get(field, default)
     if isinstance(value, bool):
         msg = f"Model profile field '{field}' must be a number in {path}, got {value!r}"
         raise ModelProfileLoadError(msg, field=field)
     try:
-        return float(value)
+        result = float(value)
     except (TypeError, ValueError, OverflowError) as e:
         msg = f"Model profile field '{field}' must be a number in {path}, got {value!r}"
         raise ModelProfileLoadError(msg, field=field) from e
+    if not math.isfinite(result) or result <= 0:
+        msg = f"Model profile field '{field}' must be a finite positive number in {path}, got {value!r}"
+        raise ModelProfileLoadError(msg, field=field)
+    return result
 
 
 def _coerce_api_style(data: dict[str, object], path: Path) -> ApiStyle:
@@ -271,7 +293,7 @@ def _parse_profile(path: Path, text: str) -> ModelProfile:
             api_key=data.get("api_key", ""),
             http_connect_timeout=_coerce_float(data, "http_connect_timeout", 10.0, path),
             http_read_timeout=_coerce_float(data, "http_read_timeout", 300.0, path),
-            http_max_retries=_coerce_int(data, "http_max_retries", 2, path),
+            http_max_retries=_coerce_int(data, "http_max_retries", 2, path, minimum=0),
             verify_ssl=coerce_bool(data.get("verify_ssl"), default=True),
             bypass_proxy=coerce_bool(data.get("bypass_proxy"), default=False),
             http_headers=data.get("http_headers", ""),

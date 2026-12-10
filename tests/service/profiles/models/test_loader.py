@@ -272,6 +272,46 @@ def test_invalid_numeric_field_raises_load_error(tmp_path: Path) -> None:
         load_profile_from_yaml(p)
 
 
+@pytest.mark.parametrize("field", ["http_connect_timeout", "http_read_timeout"])
+@pytest.mark.parametrize("value", [".nan", ".inf", "-.inf", "0", "-1", "-0.5"])
+def test_timeouts_must_be_finite_and_positive(tmp_path: Path, field: str, value: str) -> None:
+    """YAML ``.nan``/``.inf`` and non-positive timeouts fail the load with the field named.
+
+    ``.nan`` compares false against every bound, so an unbounded coercion let it
+    reach the SDK, which then failed the first request with an opaque error.
+    """
+
+    p = _write(tmp_path / "bad.yaml", f"name: Bad\n{field}: {value}\n")
+
+    with pytest.raises(ModelProfileLoadError, match=f"'{field}' must be a finite positive number"):
+        load_profile_from_yaml(p)
+
+
+@pytest.mark.parametrize("value", ["0.5", "10", "300.0"])
+def test_positive_finite_timeouts_load_verbatim(tmp_path: Path, value: str) -> None:
+    p = _write(tmp_path / "ok.yaml", f"name: Ok\nhttp_read_timeout: {value}\n")
+
+    assert load_profile_from_yaml(p).http_read_timeout == float(value)
+
+
+@pytest.mark.parametrize("value", [-1, -2, -100])
+def test_negative_retry_count_fails_the_load(tmp_path: Path, value: int) -> None:
+    """A negative SDK retry budget is refused here, not by the SDK's own resolution."""
+
+    p = _write(tmp_path / "bad.yaml", f"name: Bad\nhttp_max_retries: {value}\n")
+
+    with pytest.raises(ModelProfileLoadError, match="'http_max_retries' must be an integer >= 0"):
+        load_profile_from_yaml(p)
+
+
+def test_zero_retry_count_loads(tmp_path: Path) -> None:
+    """Zero retries is the documented way to disable them; only negatives are refused."""
+
+    p = _write(tmp_path / "ok.yaml", "name: Ok\nhttp_max_retries: 0\n")
+
+    assert load_profile_from_yaml(p).http_max_retries == 0
+
+
 def test_load_profiles_from_dir_skips_invalid_numeric_fields(tmp_path: Path) -> None:
     _write(tmp_path / "good.yaml", "name: Good\n")
     _write(tmp_path / "bad.yaml", "name: Bad\nhttp_max_retries: nope\n")
