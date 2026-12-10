@@ -131,7 +131,7 @@ class BtwController:
         )
 
     def open_history(self, session_id: str) -> None:
-        if self.busy:
+        if self.busy or (self.panel.display and self.panel.thread_id):
             return
         self._session_id = session_id
         unadmitted = self._unadmitted_thread_id

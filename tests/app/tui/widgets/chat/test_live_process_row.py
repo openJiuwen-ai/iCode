@@ -1184,7 +1184,7 @@ async def test_dozens_of_calls_stay_one_row_and_open_row_by_row() -> None:
         assert all(member.collapsed for member in members)
 
 
-async def test_hidden_sequential_calls_build_only_the_new_cards(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_hidden_sequential_calls_build_no_cards_until_shown(monkeypatch: pytest.MonkeyPatch) -> None:
     factory = create_autospec(tool_renderers.create_tool_widget, side_effect=tool_renderers.create_tool_widget)
     monkeypatch.setattr(tool_renderers, "create_tool_widget", factory)
     async with ChatPanelApp().run_test() as pilot:
@@ -1195,10 +1195,12 @@ async def test_hidden_sequential_calls_build_only_the_new_cards(monkeypatch: pyt
             call_id = f"c{index}"
             await _read(panel, call_id, f"/tmp/{index}.py", done=False)
             group = panel.query_one(ToolGroup)
-            assert set(group._tools) == {call_id}
+            assert group._tools == {}
+            assert group.is_tool_running(call_id)
+            assert factory.call_count == 0
             await panel.add_tool_result(call_id, "read_file", f"result {index}")
             await wait_for(lambda group=group: not group._tools, pilot=pilot, description="completed cards pruned")
-        assert factory.call_count <= 2 * count
+        assert factory.call_count == 0
         group = panel.query_one(ToolGroup)
         assert group.process_hidden and group.all_complete
         assert not group._activity_header_finalized
@@ -1211,23 +1213,26 @@ async def test_hidden_sequential_calls_build_only_the_new_cards(monkeypatch: pyt
         assert group.all_complete and not group._tools
         assert factory.call_count == built
         await _read(panel, "live", "/tmp/live.py", done=False)
-        live = group.get_tool("live")
-        assert live is not None
+        assert group.get_tool("live") is None
         await _read(panel, "live", "/tmp/updated.py", done=False)
-        assert group.get_tool("live") is live
+        assert group.is_tool_running("live")
+        assert group._tool_records["live"].args == {"path": "/tmp/updated.py"}
 
         group.collapsed = False
         await _settled(pilot)
-        assert set(group._tools) == {"live"}, "expanding a still-hidden group does not restore its cards"
+        assert not group._tools, "expanding a still-hidden group does not restore its cards"
+        assert factory.call_count == 0
         await click_when_settled(pilot, _row(panel))
         await wait_for(lambda: group._content_mounted, pilot=pilot, description="missing cards restored")
         restored = list(group.query(tool_call.BaseToolCard))
-        assert restored[-1] is live
+        assert restored[-1].call_id == "live"
+        assert restored[-1].args == {"path": "/tmp/updated.py"}
+        assert restored[-1].status == "running"
         assert [card.call_id for card in restored[:-1]] == [f"c{index}" for index in range(count)]
         assert [card.result_text for card in restored[:-1]] == [f"result {index}" for index in range(count)]
         assert restored[0].args == {"path": "/tmp/0.py"}
         assert restored[0].status == "complete"
-        assert factory.call_count <= 3 * count
+        assert factory.call_count == count + 1
 
 
 @pytest.mark.parametrize("kind", [KIND_ASK_USER, KIND_SUB_AGENT], ids=["question", "sub-agent"])
@@ -1930,6 +1935,7 @@ async def test_output_of_a_closed_tool_group_grows_without_layout_and_shows_its_
         await _settled(pilot)
         group = panel.query_one(ToolGroup)
         group.collapsed = False
+        await wait_for(lambda: bool(panel.query("#exec-panel")), pilot=pilot, description="shell card restored")
         output = panel.query_one("#exec-panel", Static)
         assert not group.collapsed
         await wait_for(lambda: output.outer_size.height == 3, pilot=pilot, description="one line of output shows")

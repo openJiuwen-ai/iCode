@@ -521,6 +521,11 @@ async def test_a_view_opened_during_a_sleep_counts_down_from_when_it_started(mon
     surface = AgentTranscriptSurface(journal, profile_name="Explore")
 
     async with LocalizedWidgetApp(lambda: surface).run_test(size=(100, 30)) as pilot:
+        await wait_for(lambda: bool(surface.query(ToolGroup)), pilot=pilot, description="the sleep's group")
+        group = surface.query_one(ToolGroup)
+        assert title_text(group.query_one(ToolGroupTitle)) == "Sleeping: CI · 20s left"
+        assert group.get_tool("s1") is None
+        group.collapsed = False
         await wait_for(lambda: bool(surface.query(SleepToolCall)), pilot=pilot, description="the sleep's card")
         assert title_text(surface.query_one(ToolGroupTitle)) == "Sleeping: CI · 20s left"
         assert surface.query_one(SleepToolCall)._start_time == 1000.0
