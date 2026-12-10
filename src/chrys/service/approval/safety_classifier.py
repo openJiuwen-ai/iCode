@@ -336,8 +336,8 @@ def _read_posix_backtick_payload(
     return None
 
 
-def _literal_heredoc_bounds(command: str, start: int, operator: int) -> tuple[int, int] | None:
-    """Return header and body ends for a simple, closed, quoted here-document."""
+def _literal_heredoc_bounds(command: str, start: int, operator: int) -> tuple[int, int, int] | None:
+    """Return header, delimiter (including its closing quote), and body ends."""
     if start != command.rfind("\n", 0, operator) + 1:
         return None
     header_end = command.find("\n", operator + 2)
@@ -348,7 +348,7 @@ def _literal_heredoc_bounds(command: str, start: int, operator: int) -> tuple[in
         return None
     tabs = r"\t*" if match["tabs"] else ""
     end = re.compile(rf"^{tabs}{match['delimiter']}(?:\n|$)", re.MULTILINE).search(command, header_end + 1)
-    return (header_end, end.end()) if end is not None else None
+    return (header_end, match.end("delimiter") + 1, end.end()) if end is not None else None
 
 
 def _posix_source_parts(
@@ -439,9 +439,14 @@ def _posix_source_parts(
             ):
                 bounds = _literal_heredoc_bounds(command, start, index)
                 if bounds is not None:
-                    header_end, index = bounds
-                    segments.append(command[start:header_end])
-                    start = index
+                    header_end, delimiter_end, body_end = bounds
+                    header = command[start:header_end]
+                    # Leading redirects already use the conservative prefix path.
+                    # Else separate the recognized redirect before decoding argv.
+                    if _LEADING_REDIRECTIONS_RE.match(header) is None:
+                        header = command[start:index] + " " + command[delimiter_end:header_end]
+                    segments.append(header)
+                    index = start = body_end
                     at_word_start = True
                     continue
                 # Do not guess where an unrecognized body ends. Preserve review

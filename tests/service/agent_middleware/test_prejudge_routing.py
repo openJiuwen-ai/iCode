@@ -813,6 +813,46 @@ async def test_review_p2_heredoc_boundary_approval(monkeypatch, caplog, mode, ma
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
+@pytest.mark.parametrize(
+    ("command", "head", "detected"),
+    [
+        pytest.param(
+            "bash -o <<'FIXTURE' posix\nprintf café\nFIXTURE\n",
+            "bash",
+            "unresolved",
+            id="option-interleaved",
+        ),
+        pytest.param("bash -o posix <<'FIXTURE'\nprintf café\nFIXTURE\n", "bash", "unresolved", id="option-trailing"),
+        pytest.param(
+            "time bash -O <<-'FIXTURE' extglob\n\tprintf café\n\tFIXTURE\n",
+            "time",
+            "unresolved",
+            id="wrapped-option-interleaved",
+        ),
+        pytest.param(
+            "time bash -O extglob <<-'FIXTURE'\n\tprintf café\n\tFIXTURE\n",
+            "time",
+            "unresolved",
+            id="wrapped-option-trailing",
+        ),
+        pytest.param(
+            "bash -o <<'FIXTURE' posix ./fixture.sh\nprintf café\nFIXTURE\n",
+            "bash",
+            "clear",
+            id="explicit-script",
+        ),
+        pytest.param("printf <<'bash' café time\nfixture\nbash\n", "printf", "clear", id="non-carrier"),
+    ],
+)
+async def test_review_p2_heredoc_header_approval(monkeypatch, caplog, mode, matches, command, head, detected):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, matches, command, head, detected, clear_reason="unsupported_input"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True])
 async def test_plain_arithmetic_follows_ordinary_syntax_review(monkeypatch, caplog, mode, matches):
     command = 'echo "$((1 + 2))"'

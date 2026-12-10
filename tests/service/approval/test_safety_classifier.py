@@ -525,6 +525,26 @@ def test_review_p2_dec07_decoded_prefix_is_checked_before_uncertainty():
         pytest.param("cat <<FIXTURE\nfixture café\nFIXTURE\nprintf café", None, id="uncertified-unquoted"),
         pytest.param("cat <<'ONE' <<'TWO'\nfirst café\nONE\nsecond\nTWO\nprintf café", None, id="uncertified-multiple"),
         pytest.param("cat <<'FIXTURE'\nfixture café\n", None, id="uncertified-unterminated"),
+        pytest.param("bash -o <<'FIXTURE' posix\nprintf café\nFIXTURE\n", None, id="header-option-interleaved"),
+        pytest.param("bash -o posix <<'FIXTURE'\nprintf café\nFIXTURE\n", None, id="header-option-trailing"),
+        pytest.param(
+            "time bash -O <<-'FIXTURE' extglob\n\tprintf café\n\tFIXTURE\n",
+            None,
+            id="header-wrapped-option-interleaved",
+        ),
+        pytest.param(
+            "time bash -O extglob <<-'FIXTURE'\n\tprintf café\n\tFIXTURE\n",
+            None,
+            id="header-wrapped-option-trailing",
+        ),
+        pytest.param(
+            "bash -o <<'FIXTURE' posix ./fixture.sh\nprintf café\nFIXTURE\n",
+            False,
+            id="header-explicit-script",
+        ),
+        pytest.param("printf <<'bash' café time\nfixture\nbash\n", False, id="header-non-carrier"),
+        pytest.param("<<'FIXTURE' time printf café\nfixture\nFIXTURE\n", None, id="header-leading-prefix-preserved"),
+        pytest.param("bash -o <<FIXTURE posix\nprintf café\nFIXTURE\n", None, id="header-unsupported-header"),
     ],
 )
 def test_review_p2_leading_redirection_source(command, expected):
