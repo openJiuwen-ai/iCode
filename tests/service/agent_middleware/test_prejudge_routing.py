@@ -752,6 +752,14 @@ async def test_review_p2_dec07_approval(monkeypatch, caplog, mode, matches, comm
         pytest.param('<<<"time" time printf café', None, id="here-string"),
         pytest.param("! <fixture.txt time printf café", None, id="negated"),
         pytest.param("<fixture.txt&>fixture-output.txt time printf café", None, id="adjacent-output"),
+        pytest.param("<<'FIXTURE' time bash\nprintf café\nFIXTURE\n", None, id="heredoc-leading"),
+        pytest.param("time bash <<'FIXTURE'\nprintf café\nFIXTURE\n", None, id="heredoc-trailing"),
+        pytest.param("<<-'FIXTURE' time bash\n\tprintf café\n\tFIXTURE\n", None, id="heredoc-tabs-leading"),
+        pytest.param("time bash <<-'FIXTURE'\n\tprintf café\n\tFIXTURE\n", None, id="heredoc-tabs-trailing"),
+        pytest.param("FIXTURE_MODE=1&>fixture-output.txt time printf café", None, id="assignment-adjacent-output"),
+        pytest.param("FIXTURE_MODE=1 &>fixture-output.txt time printf café", None, id="assignment-spaced-output"),
+        pytest.param("FIXTURE_MODE=1&>>fixture-output.txt time printf café", None, id="assignment-adjacent-append"),
+        pytest.param("FIXTURE_MODE=1 &>>fixture-output.txt time printf café", None, id="assignment-spaced-append"),
     ],
 )
 async def test_review_p2_leading_redirection_approval(monkeypatch, caplog, mode, matches, command, ordinary_review):
