@@ -152,14 +152,20 @@ def iter_cell_graphemes(value: str) -> Iterator[tuple[str, int]]:
     charge below either measure overruns the budget the caller prints against, so the
     larger of the two is the only safe one.  The flag merge below only decides where
     a cluster ends; what it spans is measured as everywhere else in this module.
+
+    A flag is two regional indicators, and the second may carry a VS16: rich splits
+    ``🇨🇳\\ufe0f`` into a one-code-point ``🇨`` and a two-code-point ``🇳\\ufe0f``,
+    so pairing on "one code point each" left the two halves apart and a budget could
+    be cut between them.  Halves are recognised by :func:`_is_lone_regional_indicator`
+    instead, which ignores whatever trails the indicator.
     """
     spans, _ = split_graphemes(value)
     index = 0
     while index < len(spans):
         start, end, cells = spans[index]
-        if end == start + 1 and 0x1F1E6 <= ord(value[start]) <= 0x1F1FF and index + 1 < len(spans):
+        if _is_lone_regional_indicator(value, start, end) and index + 1 < len(spans):
             next_start, next_end, next_cells = spans[index + 1]
-            if next_end == next_start + 1 and 0x1F1E6 <= ord(value[next_start]) <= 0x1F1FF:
+            if _is_lone_regional_indicator(value, next_start, next_end):
                 end, cells = next_end, cells + next_cells
                 index += 1
         cluster = value[start:end]
@@ -502,19 +508,45 @@ def _display_clusters(text: str) -> list[tuple[int, int, int]]:
     return clusters
 
 
-def iter_layout_graphemes(value: str) -> Iterator[tuple[str, int]]:
-    """Split *value* at the boundaries the cuts use, charging each cluster Rich's width.
+def layout_grapheme_edges(value: str) -> list[tuple[int, int]]:
+    """Where each cluster of *value* starts and ends, in the cells the layout gave it.
 
-    Scroll coordinates have to land on the cells the layout actually assigned, so
-    the width here is the one ``rich`` used to place the widget, not the wider of
-    the two measures :func:`iter_cell_graphemes` charges: a conservative charge
-    would push a page edge past the end of the label.  Boundaries still come from
-    :func:`_display_clusters`, so a page edge cannot land inside a flag or an
-    emoji sequence.
+    Adding up the clusters' own widths is not the width of the string: ``rich``
+    measures a whole string and skips the code point behind a ZWJ there, while a
+    cluster of its own is measured with the glyph it holds.  ``"🇨🇳\\u200d🇯🇵x"``
+    therefore adds up to five cells although the label takes four, and a page edge
+    derived from the running sum drifts one cell past every such joiner.
+
+    These edges are measured instead: each boundary is the width ``rich`` gives the
+    prefix up to it, and that is the width the label was placed with.  Boundaries
+    come from :func:`_display_clusters`, so an edge can never fall inside a flag or
+    an emoji sequence.  Measuring every prefix is quadratic in the label length, so
+    this is for a clicked page over a label of a few dozen characters -- never for
+    the rendering path.  The last edge ends on the whole string's width, and no edge
+    is narrower than the one before it.
     """
+    edges: list[tuple[int, int]] = []
+    previous = 0
     for start, end, _width in _display_clusters(value):
-        cluster = value[start:end]
-        yield cluster, cell_len(cluster)
+        left = max(Text(value[:start]).cell_len, previous)
+        right = max(Text(value[:end]).cell_len, left)
+        edges.append((left, right))
+        previous = right
+    return edges
+
+
+def iter_layout_graphemes(value: str) -> Iterator[tuple[str, int]]:
+    """Split *value* at the boundaries the cuts use, charging each cluster the layout's cells.
+
+    The width here is the one ``rich`` used to place the widget, not the wider of
+    the two measures :func:`iter_cell_graphemes` charges: a conservative charge
+    would push a page edge past the end of the label.  Clusters add up to the
+    string's own width, so this and :func:`layout_grapheme_edges` agree; a caller
+    that needs cell coordinates wants the edges.
+    """
+    clusters = _display_clusters(value)
+    for (start, end, _width), (left, right) in zip(clusters, layout_grapheme_edges(value), strict=True):
+        yield value[start:end], right - left
 
 
 def _side_text(text: str, clusters: list[tuple[int, int, int]], indices: list[int], *, keep_left: bool) -> str:

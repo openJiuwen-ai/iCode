@@ -6,11 +6,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import Mock, create_autospec
 
 import pytest
 from rich.cells import cell_len
+from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal, VerticalScroll
@@ -27,7 +29,7 @@ from textual.widgets._tabs import Underline
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.i18n import LocaleController, LocaleSwitchStatus
 from chrys.app.tui.theme import CHRYS_ANSI_THEME, CHRYS_THEME
-from chrys.app.tui.util.formatting import _cell_width, iter_layout_graphemes
+from chrys.app.tui.util.formatting import _cell_width, layout_grapheme_edges
 from chrys.app.tui.util.visibility import is_widget_shown
 from chrys.app.tui.widgets.chat.messages import UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
@@ -624,12 +626,10 @@ class _SwapStripApp(App):
 
 def _grapheme_starts(tab: Tab) -> list[int]:
     """Where each grapheme of *tab*'s label starts, in the tab strip's content cells."""
-    x = tab.styles.padding.left
-    starts: list[int] = []
-    for _, cells in iter_layout_graphemes(tab.label.plain):
-        starts.append(x)
-        x += cells
-    starts.append(x)
+    padding = tab.styles.padding.left
+    edges = layout_grapheme_edges(tab.label.plain)
+    starts = [padding + start for start, _ in edges]
+    starts.append(padding + edges[-1][1] if edges else padding)
     return starts
 
 
@@ -728,10 +728,9 @@ def _shown_graphemes(tabs: Tabs, strip: Widget) -> set[tuple[int, int]]:
         if not tab.display:
             continue
         x = tab.content_region.x
-        for grapheme_index, (_text, cells) in enumerate(iter_layout_graphemes(tab.label.plain)):
-            if view.x <= x and x + cells <= view.right:
+        for grapheme_index, (start, end) in enumerate(layout_grapheme_edges(tab.label.plain)):
+            if view.x <= x + start and x + end <= view.right:
                 shown.add((tab_index, grapheme_index))
-            x += cells
     return shown
 
 
@@ -740,7 +739,7 @@ def _every_grapheme(tabs: Tabs) -> set[tuple[int, int]]:
         (tab_index, grapheme_index)
         for tab_index, tab in enumerate(tabs.query(Tab).results(Tab))
         if tab.display
-        for grapheme_index in range(len(list(iter_layout_graphemes(tab.label.plain))))
+        for grapheme_index in range(len(layout_grapheme_edges(tab.label.plain)))
     }
 
 
@@ -752,11 +751,7 @@ def _left_edge_cuts_a_grapheme(tabs: Tabs, strip: Widget, page: int) -> bool:
         if not tab.display or not region.x <= view_x < region.right or region.width <= page:
             continue
         offset = view_x - region.x
-        edges: list[int] = []
-        x = 0
-        for _, cells in iter_layout_graphemes(tab.label.plain):
-            edges.append(x)
-            x += cells
+        edges = [start for start, _ in layout_grapheme_edges(tab.label.plain)]
         return offset not in edges
     return False
 
@@ -1834,3 +1829,36 @@ async def test_a_label_ends_where_the_layout_ends_it() -> None:
         assert span.label_end - span.label_start == 2, "the layout no longer places the label two cells wide"
         assert _cell_width(span.tab.label.plain) == 3, "the budget measure stopped being the wider one"
         assert edges[-1][1] == span.label_end, f"the last edge ends at {edges[-1][1]}, label_end is {span.label_end}"
+
+
+async def test_a_label_joined_by_a_zwj_ends_where_the_layout_says() -> None:
+    """A label's edges stop on the layout's width, not on a running sum that drifts.
+
+    ``🇨🇳\u200d🇯🇵x`` adds up to five cells cluster by cluster -- ``rich`` skips
+    the code point behind the joiner in the string it measures -- while the label is
+    laid out four wide.  A sum-derived edge would sit one cell past the end of the
+    label, so a page could land outside it.
+    """
+    label = "\U0001f1e8\U0001f1f3\u200d\U0001f1ef\U0001f1f5x"
+    async with _MixedStripApp((label, "y" * 40)).run_test(size=(13, 8)) as pilot:
+        app = pilot.app
+        row = app.query_one("#row", OverflowTabs)
+        strip = row.query_one("#tabs-scroll")
+        await wait_for(
+            lambda: strip.max_scroll_x > 0 and screen_is_settled(app, app.screen),
+            pilot=pilot,
+            description="the row overflows",
+        )
+        overflow = row._overflow
+        assert overflow is not None
+        span = overflow._edges[0]
+        edges = span.graphemes()
+        layout_width = Text(label).cell_len
+
+        assert span.label_end - span.label_start == layout_width, (
+            "the layout no longer places the label four cells wide"
+        )
+        assert edges[-1][1] == span.label_end, f"the last edge ends at {edges[-1][1]}, label_end is {span.label_end}"
+        assert all(start <= end for start, end in edges), edges
+        assert all(earlier[1] <= later[0] for earlier, later in pairwise(edges)), edges
+        assert all(end <= span.label_end for _start, end in edges), edges

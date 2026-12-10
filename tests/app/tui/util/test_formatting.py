@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import pytest
 from rich.cells import cell_len
 from rich.text import Text
@@ -17,7 +19,9 @@ from chrys.app.tui.util.formatting import (
     format_elapsed,
     format_token_count,
     format_typed_count,
+    iter_cell_graphemes,
     iter_layout_graphemes,
+    layout_grapheme_edges,
     take_cells,
     with_count_hint,
 )
@@ -278,6 +282,12 @@ def test_a_leading_zwj_run_is_charged_the_cells_it_renders() -> None:
 LAYOUT_MEASURE_TEXT = "\u0d28\u0d4d\u200d x"
 """A Chillu N, then a space and a letter: one cell wider by the budget's measure than by the layout's."""
 
+FLAG_WITH_SELECTOR = "\U0001f1e8\U0001f1f3\ufe0f"
+"""A flag whose second indicator carries a VS16: rich splits it into one code point and two."""
+
+LAYOUT_SPLIT_TEXT = "\U0001f1e8\U0001f1f3\u200d\U0001f1ef\U0001f1f5x"
+"""Two flags joined by a ZWJ, then a letter: clusters add up to five cells, the layout takes four."""
+
 
 def test_layout_graphemes_charge_what_the_layout_charged() -> None:
     """Scroll coordinates use the width the label was placed with, not the conservative one.
@@ -296,3 +306,49 @@ def test_layout_graphemes_keep_a_flag_whole() -> None:
 
     assert clusters == ["\U0001f1e8\U0001f1f3"] * 3, f"the flags came out as {clusters!r}"
     assert sum(cells for _, cells in iter_layout_graphemes("\U0001f1e8\U0001f1f3" * 3)) == 6
+
+
+def test_layout_edges_measure_each_prefix_as_the_layout_measured_it() -> None:
+    """Adding up cluster widths drifts a cell; the layout width is the whole string's.
+
+    ``rich`` skips the code point behind a ZWJ in the string it measures, so the two
+    flags joined by a joiner add up to five cells while the label takes four.  Every
+    edge is therefore the width of the prefix up to it, and the last one is the
+    width of the whole label -- the number the page arithmetic compares against.
+    """
+    edges = layout_grapheme_edges(LAYOUT_SPLIT_TEXT)
+
+    assert Text(LAYOUT_SPLIT_TEXT).cell_len == 4
+    assert edges[-1][1] == Text(LAYOUT_SPLIT_TEXT).cell_len, "the last edge is not the label's own end"
+    assert edges[0][0] == 0
+    assert all(left <= right for left, right in edges), f"an edge runs backwards: {edges}"
+    assert all(earlier[1] <= later[0] for earlier, later in pairwise(edges)), edges
+    assert all(right <= Text(LAYOUT_SPLIT_TEXT).cell_len for _left, right in edges), edges
+    assert sum(cells for _, cells in iter_layout_graphemes(LAYOUT_SPLIT_TEXT)) == 4
+
+
+def test_a_flag_whose_second_half_carries_a_selector_is_kept_whole() -> None:
+    """``🇨🇳\\ufe0f`` is one flag; rich reports its halves as one code point and two."""
+    clusters = list(iter_cell_graphemes(FLAG_WITH_SELECTOR))
+
+    assert [cluster for cluster, _ in clusters] == [FLAG_WITH_SELECTOR], clusters
+    assert clusters[0][1] == 2, "the flag is two cells"
+    assert elide_end(FLAG_WITH_SELECTOR * 9, 16) == FLAG_WITH_SELECTOR * 7 + "…"
+
+
+@pytest.mark.parametrize("text", [FLAG_WITH_SELECTOR, "\U0001f1e8", "\U0001f1e8\ufe0f"])
+def test_a_half_flag_is_a_cluster_of_its_own(text: str) -> None:
+    """A lone indicator, with or without a selector, has no partner to merge with."""
+    clusters = list(iter_cell_graphemes(text))
+
+    assert [cluster for cluster, _ in clusters] == [text], clusters
+
+
+def test_a_tail_budget_never_opens_on_half_a_flag() -> None:
+    """Taking from the end keeps the flag pairs whole, whichever end the cut lands on."""
+    text = ("a" + FLAG_WITH_SELECTOR) * 8
+
+    assert [cluster for cluster, _ in iter_cell_graphemes(text)] == ["a", FLAG_WITH_SELECTOR] * 8
+    assert take_cells(text, 11) == "a" + (FLAG_WITH_SELECTOR + "a") * 3
+    assert take_cells(text, 11, tail=True) == (FLAG_WITH_SELECTOR + "a") * 3 + FLAG_WITH_SELECTOR
+    assert take_cells(FLAG_WITH_SELECTOR * 5, 5, tail=True) == FLAG_WITH_SELECTOR * 2
