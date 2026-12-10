@@ -69,9 +69,9 @@ Configure `settings` when you need to adjust concurrency, shutdown wait time, or
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `shutdown_grace_seconds` | Number (>= `0`) | `5.0` | Maximum time to wait for async hooks when the current session ends (see `session_end` in [Session events](#session-events)). Hooks still running after this time are canceled. |
+| `shutdown_grace_seconds` | Finite number (>= `0`) | `5.0` | Maximum time to wait for async hooks when the current session ends (see `session_end` in [Session events](#session-events)). Hooks still running after this time are canceled. |
 | `max_parallel_hooks` | Integer (>= `1`) | `4` | Maximum number of hooks running concurrently. When the limit is reached, newly triggered hooks wait for running hooks to finish. Detached hooks are exempt from this limit. |
-| `outbox_retry_age_seconds` | Number (>= `0`) | `60.0` | Used only for durable delivery hooks. After starting, iCode retries hook tasks that were not recorded as complete because of a previous exit or crash. This setting specifies the minimum delay in seconds before a retry, measured from the task's last execution start, or from its creation if it has never run. |
+| `outbox_retry_age_seconds` | Finite number (>= `0`) | `60.0` | Used only for durable delivery hooks. After starting, iCode retries hook tasks that were not recorded as complete because of a previous exit or crash. This setting specifies the minimum delay in seconds before a retry, measured from the task's last execution start, or from its creation if it has never run. |
 | `outbox_max_retries` | Integer (>= `0`) | `3` | Used only for durable delivery hooks. Maximum number of times a hook task may be started, including its first run. With the default `3`, an interrupted task is retried at most twice; `1` disables retries; `0` also marks tasks that never started as failed. |
 
 When both working directory and global configuration exist, `settings` are merged field by field: values in the working directory file take precedence, followed by values in the global file, with defaults used for fields set in neither file.
@@ -420,7 +420,7 @@ Choose `mode` based on whether the hook must finish before the current operation
 
 | Field | Type or available values | Default | Description |
 | --- | --- | --- | --- |
-| `timeout_seconds` | Number greater than `0` | `30.0` | Maximum hook runtime in seconds; ignored when `detach` is enabled. |
+| `timeout_seconds` | Finite number greater than `0` | `30.0` | Maximum hook runtime in seconds; ignored when `detach` is enabled. |
 | `on_error` | `block`, `warn`, or `ignore` | `warn` | How to handle hook failures; see the table below. |
 
 `on_error` determines how iCode continues when a hook cannot start, times out, returns a nonzero exit code, or — on a gating event — leaves a result file iCode cannot act on:

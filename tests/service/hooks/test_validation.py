@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from chrys.foundation.platform import script_commands
+from chrys.service.hooks import loader as loader_module
 from chrys.service.hooks import validation
 from chrys.service.hooks.loader import HookEntryError, HooksConfigError, load_hooks_file, parse_hooks_dict
 from chrys.service.hooks.validation import (
@@ -583,3 +584,106 @@ def test_no_hooks_file_anywhere_fails(tmp_path: Path) -> None:
 
     assert _codes(report) == [("error", "no_config")]
     assert report.files == ()
+
+
+@pytest.mark.parametrize("field_name", ["shutdown_grace_seconds", "outbox_retry_age_seconds"])
+@pytest.mark.parametrize("literal", [".nan", ".inf", "-.inf"])
+def test_non_finite_settings_floats_fail_validation(tmp_path: Path, field_name: str, literal: str) -> None:
+    report = _check(
+        tmp_path,
+        f"""
+        version: 1
+        settings:
+          {field_name}: {literal}
+        hooks: []
+        """,
+    )
+
+    assert not report.passed
+    assert report.files[0].hooks_file is None
+    assert _codes(report) == [("error", "schema")]
+    assert f"settings.{field_name} must be a finite number" in report.diagnostics[0].message
+
+
+def test_non_finite_hook_timeout_fails_validation_with_entry_context(tmp_path: Path) -> None:
+    report = _check(
+        tmp_path,
+        """
+        version: 1
+        hooks:
+          - id: fine
+            event: after_turn
+            run: {type: shell, shell: s}
+          - id: bad-timeout
+            event: after_turn
+            run: {type: shell, shell: s}
+            execution: {timeout_seconds: .nan}
+        """,
+    )
+
+    assert not report.passed
+    assert report.files[0].hooks_file is None
+    schema = [diagnostic for diagnostic in report.diagnostics if diagnostic.code == "schema"]
+    assert len(schema) == 1
+    assert schema[0].entry == 1
+    assert schema[0].hook_id == "bad-timeout"
+    assert schema[0].line == 6
+    assert "execution.timeout_seconds must be a finite number" in schema[0].message
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity"])
+def test_non_finite_json_settings_fails_validation(tmp_path: Path, literal: str) -> None:
+    path = _write(
+        tmp_path / "hooks" / "hooks.json",
+        f'{{"version": 1, "settings": {{"shutdown_grace_seconds": {literal}}}, "hooks": []}}',
+    )
+    report = check_path(path, config_dir=tmp_path / "config")
+
+    assert not report.passed
+    assert report.files[0].hooks_file is None
+    assert _codes(report) == [("error", "schema")]
+    assert "settings.shutdown_grace_seconds must be a finite number" in report.diagnostics[0].message
+
+
+def test_oversized_json_and_yaml_hex_integers_fail_validation_cleanly(tmp_path: Path) -> None:
+    json_path = _write(
+        tmp_path / "json_case" / "hooks.json",
+        f'{{"version": 1, "settings": {{"shutdown_grace_seconds": {"9" * 5000}}}, "hooks": []}}',
+    )
+    json_report = check_path(json_path, config_dir=tmp_path / "config")
+
+    assert not json_report.passed
+    assert json_report.files[0].hooks_file is None
+    assert _codes(json_report) == [("error", "syntax")]
+    assert json_report.diagnostics[0].line is None
+    assert json_report.diagnostics[0].column is None
+
+    yaml_path = _write(
+        tmp_path / "yaml_case" / "hooks.yaml",
+        f"version: 1\nhooks:\n  - id: hex-timeout\n    event: after_turn\n"
+        f"    run: {{type: shell, shell: s}}\n    execution: {{timeout_seconds: 0x{'f' * 4000}}}\n",
+    )
+    yaml_report = check_path(yaml_path, config_dir=tmp_path / "config")
+
+    assert not yaml_report.passed
+    assert yaml_report.files[0].hooks_file is None
+    assert _codes(yaml_report) == [("error", "schema")]
+    assert "execution.timeout_seconds must be a finite number" in yaml_report.diagnostics[0].message
+
+
+def test_deeply_nested_json_reports_syntax_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _write(tmp_path / "hooks" / "hooks.json", "{}")
+
+    def _raise_recursion(_text: str) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(loader_module.json, "loads", _raise_recursion)
+
+    report = check_path(path, config_dir=tmp_path / "config")
+
+    assert not report.passed
+    assert report.files[0].hooks_file is None
+    assert _codes(report) == [("error", "syntax")]
+    assert "nested too deeply" in report.diagnostics[0].message
+    assert report.diagnostics[0].line is None
+    assert report.diagnostics[0].column is None

@@ -2684,8 +2684,8 @@
     },
     "chrys.orchestration.session_hooks": {
       "SessionHookFactory.__call__": [
-        ["awaitable", "await self._bus.publish(Warning(code='hooks_config_invalid', message=f'Global hooks config could not be loaded: {exc}.  Global hooks disabled.', display_message=_CONSTRUCTION_GLOBAL_HOOKS_INVALID.bind(detail=DisplayBlock(str(exc))), session_id=session_id, request_id=request_id))", "unresolved"],
-        ["awaitable", "await self._bus.publish(Warning(code='workdir_hooks_config_invalid', message=f'Working directory hooks config could not be loaded: {exc}. Working directory hooks disabled; global hooks unaffected.', display_message=_CONSTRUCTION_WORKDIR_HOOKS_INVALID.bind(detail=DisplayBlock(str(exc))), session_id=session_id, request_id=request_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(Warning(code='hooks_config_invalid', message=f'Global hooks config could not be loaded: {detail}.  Global hooks disabled.', display_message=_CONSTRUCTION_GLOBAL_HOOKS_INVALID.bind(detail=DisplayBlock(detail)), session_id=session_id, request_id=request_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(Warning(code='workdir_hooks_config_invalid', message=f'Working directory hooks config could not be loaded: {detail}. Working directory hooks disabled; global hooks unaffected.', display_message=_CONSTRUCTION_WORKDIR_HOOKS_INVALID.bind(detail=DisplayBlock(detail)), session_id=session_id, request_id=request_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(Warning(code='hook_skipped', message=f\"Hook '{skipped.id}' in {loaded.source} was skipped: {skipped.reason}. The other hooks in this file still run.\", display_message=_CONSTRUCTION_HOOK_SKIPPED.bind(hook_id=skipped.id, path=DisplayPath(loaded.source), detail=DisplayBlock(skipped.reason)), session_id=session_id, request_id=request_id))", "unresolved"]
       ]
     },

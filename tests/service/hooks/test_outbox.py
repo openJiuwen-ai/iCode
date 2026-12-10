@@ -226,3 +226,49 @@ def test_force_fail(tmp_path: Path) -> None:
     assert failed_path.exists()
     data = json.loads(failed_path.read_text())
     assert data["error"] == "exceeded retries"
+
+
+def test_list_stale_pending_isolates_corrupt_records(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    outbox = Outbox(tmp_path / "outbox")
+    good = outbox.write_pending(hook_id="good", event="after_turn", payload={})
+
+    nan_job = outbox.write_pending(hook_id="bad-nan", event="after_turn", payload={})
+    (outbox.root / PENDING / f"{nan_job.job_id}.json").write_text(
+        json.dumps(
+            {
+                "job_id": nan_job.job_id,
+                "hook_id": "bad-nan",
+                "event": "after_turn",
+                "payload": {},
+                "created_at": "",
+                "retries": float("nan"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bad_ts_job = outbox.write_pending(hook_id="bad-ts", event="after_turn", payload={})
+    (outbox.root / PENDING / f"{bad_ts_job.job_id}.json").write_text(
+        json.dumps(
+            {
+                "job_id": bad_ts_job.job_id,
+                "hook_id": "bad-ts",
+                "event": "after_turn",
+                "payload": {},
+                "created_at": 123,
+                "retries": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    huge_int_job = outbox.write_pending(hook_id="bad-int", event="after_turn", payload={})
+    (outbox.root / PENDING / f"{huge_int_job.job_id}.json").write_text(
+        f'{{"job_id": "{huge_int_job.job_id}", "hook_id": "bad-int", "event": "after_turn", '
+        f'"payload": {{"x": {"9" * 5000}}}, "created_at": "", "retries": 0}}',
+        encoding="utf-8",
+    )
+
+    stale = outbox.list_stale_pending(retry_age_seconds=0.0)
+    assert [job.job_id for job in stale] == [good.job_id]
+    assert "ignoring" in caplog.text.lower() or "failed to read" in caplog.text.lower()
