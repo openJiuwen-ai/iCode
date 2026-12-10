@@ -217,3 +217,46 @@ async def test_settings_queue_an_empty_schedule_is_inert(monkeypatch: pytest.Mon
 
     assert queue.save_task is None
     assert recorder.calls == []
+
+
+@pytest.mark.parametrize(
+    "key,value", [("mutations.snapshot.max_idle_days", 30), ("storage.session_root_dir", "/new-root")]
+)
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_cleanup_confirmation_batch_reaches_store_guard(
+    monkeypatch: pytest.MonkeyPatch, key: str, value: Any, confirmed: bool
+) -> None:
+    calls: list[tuple[tuple[int, str] | None, bool]] = []
+    receipts: list[PersistResult | None] = []
+
+    def record(values, *, remove=(), lock_timeout=None, confirmed_idle_cleanup=None, review_unavailable_cleanup=False):
+        calls.append((confirmed_idle_cleanup, review_unavailable_cleanup))
+        return PersistResult(written=dict(values), rejected={})
+
+    queue = _queue(monkeypatch, _Recorder())
+    monkeypatch.setattr(settings_persistence, "persist", record)
+    policy = (30, "/new-root") if confirmed else None
+    queue.schedule_cleanup_edit({key: value}, receipts.append, confirmed=policy)
+    assert await queue.flush()
+    assert calls == [(policy, True)]
+    assert receipts == [PersistResult(written={key: value}, rejected={})]
+
+
+async def test_pending_cleanup_policy_cannot_authorize_another_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[dict[str, Any], object]] = []
+
+    def record(values, *, remove=(), lock_timeout=None, confirmed_idle_cleanup=None, review_unavailable_cleanup=False):
+        calls.append((dict(values), confirmed_idle_cleanup))
+        return PersistResult(written=dict(values), rejected={})
+
+    queue = _queue(monkeypatch, _Recorder())
+    monkeypatch.setattr(settings_persistence, "persist", record)
+    queue.schedule_cleanup_edit({"mutations.snapshot.max_idle_days": 7}, lambda _receipt: None, confirmed=(7, "/A"))
+    queue.schedule_cleanup_edit({"storage.session_root_dir": "/B"}, lambda _receipt: None)
+    queue.schedule({"ui.theme": "nord"})
+    assert await queue.flush()
+    assert calls == [
+        ({"mutations.snapshot.max_idle_days": 7}, (7, "/A")),
+        ({"storage.session_root_dir": "/B"}, None),
+        ({"ui.theme": "nord"}, None),
+    ]

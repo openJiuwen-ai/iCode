@@ -846,7 +846,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._report_settings_save_failure(config_error_display(exc))
 
     def _notify_settings_rejected(self, result: PersistResult) -> None:
-        self._report_settings_save_failure(_SETTINGS_REJECTED.bind(keys=DisplaySequence(tuple(result.rejected))))
+        self._report_settings_save_failure(
+            result.cleanup_confirmation_message()
+            or _SETTINGS_REJECTED.bind(keys=DisplaySequence(tuple(result.rejected)))
+        )
 
     def _report_settings_save_failure(self, reason: str | MessageRef) -> None:
         seconds = _SETTINGS_FAILURE_SECONDS

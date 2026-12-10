@@ -230,7 +230,8 @@ async def test_rollback_ignores_non_fatal_restore_warnings(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_rollback_refusal_warning_fails_request(tmp_path) -> None:
+@pytest.mark.parametrize("code", ["rollback_refused", "rollback_backup_removed"])
+async def test_rollback_refusal_warning_fails_request(tmp_path, code: str) -> None:
     manager = _manager(str(tmp_path), _StaticListStore([]))
     bus = EventBus()
 
@@ -241,7 +242,7 @@ async def test_rollback_refusal_warning_fails_request(tmp_path) -> None:
             request_id=event.event_id,
             session_id="s1",
             runtime_session_id="s1",
-            error=Warning(code="rollback_refused", message="cannot roll back", session_id="s1"),
+            error=Warning(code=code, message="cannot roll back", session_id="s1"),
         )
 
     await bus.subscribe(UserRollback, _on_rollback)

@@ -79,6 +79,7 @@ class ConfirmDialog(BaseDialog[bool]):
         tasks: tuple[TaskSummaryData, ...] = (),
         impact: tuple[ConfirmLabel, ...] = (),
         message_align: Literal["center", "left"] = "center",
+        default_cancel: bool = False,
     ) -> None:
         self._locale_controller = locale_controller
         self._title_message = title
@@ -95,6 +96,8 @@ class ConfirmDialog(BaseDialog[bool]):
         self._confirm_label = self._render_message(confirm_label)
         self._cancel_label = self._render_message(cancel_label) if cancel_label is not None else None
         self._confirm_variant = confirm_variant
+        if default_cancel and cancel_label is not None:
+            self._initial_button = "#confirm-no"
         # A message with structured details (arguments, quoted text) reads as a left-aligned block.
         super().__init__(classes="-left-message" if message_align == "left" else None)
 

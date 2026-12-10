@@ -18,7 +18,12 @@ from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.config.process_settings import install_process_settings, settle_session_root
 from chrys.foundation.config.runtime_pointer import MODEL_POINTER_KEY, remember_file_model, set_model_pointer
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.config.settings_store import DEFAULT_EVAL_CONTEXT, LoadedSettings, load_settings
+from chrys.foundation.config.settings_store import (
+    DEFAULT_EVAL_CONTEXT,
+    LoadedSettings,
+    load_settings,
+    trusted_idle_cleanup_days,
+)
 from chrys.foundation.events.types import Warning
 from chrys.foundation.i18n import CatalogLoadWarning, CatalogWarningCode, msg
 from chrys.foundation.i18n.formatting import format_message
@@ -274,3 +279,58 @@ def bootstrap_runtime(
         setup_otel(loaded.settings)
 
     return RuntimeBootstrap(loaded=loaded, warnings=warnings)
+
+
+def start_idle_mutation_cleanup(
+    loaded: LoadedSettings,
+    sessions_dir: Path,
+    *,
+    opened_identity: tuple[int, int] | None = None,
+) -> None:
+    """Delete ``mutations/`` file backups of inactive sessions in a daemon thread.
+
+    *sessions_dir* and *opened_identity* come from the session store that opened
+    the root, so no synchronous filesystem I/O runs on the startup thread.
+    """
+    import threading
+
+    from chrys.foundation.config.process_settings import process_settings
+
+    days = trusted_idle_cleanup_days(loaded)
+    if days <= 0 or opened_identity is None:
+        return
+    # Read here: by the time the thread runs, another load may have replaced it.
+    session_root = process_settings().session_root_dir
+
+    def work() -> None:
+        try:
+            _clean_up_idle_mutations(days, session_root, sessions_dir, opened_identity)
+        except Exception:
+            logger.debug("Failed to clean idle mutation backups", exc_info=True)
+
+    try:
+        threading.Thread(target=work, name="icode-mutation-cleanup", daemon=True).start()
+    except RuntimeError:
+        logger.debug("Failed to start idle mutation cleanup thread", exc_info=True)
+
+
+def _clean_up_idle_mutations(
+    days: int, session_root: str, sessions_dir: Path, opened_identity: tuple[int, int]
+) -> None:
+    """Run idle cleanup only while *sessions_dir* remains the opened configured root."""
+    from chrys.foundation.config.settings import configured_sessions_dir
+    from chrys.foundation.platform.paths import dir_identity, real_path
+    from chrys.service.mutations.idle_cleanup import delete_idle_mutation_blobs
+
+    def verify_root() -> bool:
+        configured = configured_sessions_dir(session_root)
+        return (
+            configured is not None
+            and configured == real_path(sessions_dir)
+            and dir_identity(sessions_dir) == opened_identity
+        )
+
+    if not verify_root():
+        logger.warning("Idle backup cleanup skipped because the configured sessions directory is unavailable.")
+        return
+    delete_idle_mutation_blobs(sessions_dir, days, verify_root=verify_root)

@@ -30,7 +30,7 @@ from chrys.foundation.events.types import Warning
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.platform.signals import hangup_as_interrupt
 from chrys.foundation.util.once_close import finish_close
-from chrys.orchestration.startup import bootstrap_runtime
+from chrys.orchestration.startup import bootstrap_runtime, start_idle_mutation_cleanup
 from chrys.orchestration.workdir_migration import MIGRATION_CODES
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
@@ -161,6 +161,11 @@ async def run_command(args: argparse.Namespace) -> int:
         initial_vision=initial_vision,
         permission_timeout_seconds=settings.approval_timeout_seconds,
         startup_warnings=startup_warnings,
+        on_session_opened=lambda: start_idle_mutation_cleanup(
+            loaded,
+            manager.state_store.sessions_root,
+            opened_identity=manager.state_store.sessions_root_identity,
+        ),
     )
     # A client that ends this process kills it outright, so its background commands outlive it until now.
     left_behind = asyncio.create_task(asyncio.to_thread(_stop_left_behind))

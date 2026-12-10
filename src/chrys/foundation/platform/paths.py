@@ -7,6 +7,7 @@ from __future__ import annotations
 import ntpath
 import os
 import posixpath
+import stat
 import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
@@ -15,6 +16,17 @@ from pathlib import Path
 # model-controlled malformed paths with thousands of spaces from generating
 # quadratic numbers of candidate strings and exhausting memory.
 _MAX_WHITESPACE_SUBSTITUTION_POSITIONS = 100
+
+
+def dir_identity(path: Path) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` for an existing directory, or None."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino)
 
 
 def real_path(path: str | Path) -> Path:

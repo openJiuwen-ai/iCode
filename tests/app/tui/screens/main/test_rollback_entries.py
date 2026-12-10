@@ -25,7 +25,7 @@ from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
-from chrys.service.mutations.types import MutationOp, MutationSource
+from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.waiting import wait_for
 
@@ -282,6 +282,56 @@ async def test_last_turn_with_only_unrestorable_changes_opens_the_dialog(
     assert view.progress == []
     assert [initial for initial, _load, _dismiss in view.pickers] == [2]
     assert published == []
+
+
+@pytest.mark.parametrize("clicked_turn", [2, None], ids=["message_header", "interrupt_card"])
+async def test_last_turn_with_only_creation_and_missing_backup_opens_the_dialog(
+    tmp_path: Path, clicked_turn: int | None
+) -> None:
+    store = SnapshotStore(tmp_path / "snapshots")
+    tracker = MutationTracker(store)
+    tracker.start_turn(3)
+    path = tmp_path / "created.txt"
+    mutation = tracker.record(str(path), MutationOp.CREATE, MutationSource.WRITE_FILE, "create")
+    assert mutation is not None
+    path.write_text("created in the latest turn", encoding="utf-8")
+    tracker.record_after(mutation, settled=True)
+    store.remove_all()
+    plan = tracker.get_rollback_plan()
+    assert plan.blocked_by_missing_backup and not plan.entries
+    assert plan.exclusions == [(str(path), RollbackExclusionReason.BACKUP_REMOVED)]
+
+    engine = _EntryEngine(tracker, str(tmp_path))
+    view = _EntryView()
+    bus = EventBus()
+    published: list[UserRollback] = []
+    completed: list[bool] = []
+
+    async def record(event: UserRollback) -> None:
+        published.append(event)
+
+    await bus.subscribe(UserRollback, record)
+    controller = _controller(engine, view, bus)
+
+    await controller.rollback_from_message(clicked_turn, on_complete=lambda: completed.append(True))
+    assert not view.confirms
+    [(target, load, dismiss)] = view.pickers
+    assert target == 2
+    assert await load() is not None
+    dismiss(None)
+    assert completed == [True]
+    assert not view.progress and not published
+
+    await controller.rollback_from_message(clicked_turn, on_complete=lambda: completed.append(True))
+    _, load, dismiss = view.pickers[-1]
+    assert await load() is not None
+    dismiss((2, False, None))
+    [dispatch] = view.progress
+    await dispatch()
+    [event] = published
+    assert event.target_turn == 2
+    assert not event.revert_changes and event.selected_paths is None
+    assert completed == [True, True]
 
 
 @pytest.mark.parametrize("entry", ["message", "relative", "absolute", "picker"])

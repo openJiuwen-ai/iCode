@@ -235,3 +235,57 @@ async def test_rollback_probe_uses_effective_snapshot_policy(tmp_path: Path, mon
         assert target.read_text() == "before"
     finally:
         await host.shutdown()
+
+
+@pytest.mark.parametrize("token", ["", "previous-preview"])
+@pytest.mark.parametrize("backup_failure", ["missing", "read_eio"])
+@pytest.mark.parametrize("move", [False, True])
+async def test_missing_backups_refuse_preview_and_commit(
+    tmp_path: Path, token: str, monkeypatch: pytest.MonkeyPatch, backup_failure: str, move: bool
+) -> None:
+    store = JsonFileStateStore(tmp_path / "sessions")
+    session_id = str(uuid4())
+    tracker = MutationTracker(SnapshotStore(store.session_dir(session_id)))
+    target = tmp_path / "target"
+    target.write_text("before", encoding="utf-8")
+    tracker.start_workflow_run("run")
+    destination = tmp_path / "moved" if move else target
+    mutation = tracker.record(
+        str(destination),
+        MutationOp.MOVE if move else MutationOp.MODIFY,
+        MutationSource.WRITE_FILE,
+        "write",
+        old_path=str(target) if move else None,
+    )
+    assert mutation is not None
+    if move:
+        target.rename(destination)
+    destination.write_text("after", encoding="utf-8")
+    tracker.record_after(mutation)
+    state = WorkflowSessionState.decode(workflow_state(tmp_path, run_count=1, latest_run_id="run"))
+    state.mutations = tracker.serialize()
+    await store.save_workflow_session(session_id, state)
+    if backup_failure == "missing":
+        for blob in tracker.store.mutations_dir.iterdir():
+            blob.unlink()
+    else:
+        from tests.support.mutation_blobs import fail_blob_reads
+
+        fail_blob_reads(monkeypatch, set(tracker.store.mutations_dir.iterdir()))
+    checkpoint = store.session_dir(session_id) / "session.json"
+    before = checkpoint.read_bytes()
+    host = make_host(tmp_path, project=tmp_path)
+    try:
+        async with capture_event_sequence(host.event_bus, WorkflowRollbackResult) as replies:
+            await host.engine.workflows.on_rollback(
+                WorkflowRollbackRequest(session_id=session_id, run_id="run", request_id="blocked", token=token)
+            )
+        assert len(replies) == 1
+        assert not replies[0].token and not replies[0].applied
+        assert "missing or unreadable backups" in replies[0].error
+        assert checkpoint.read_bytes() == before
+        assert destination.read_text(encoding="utf-8") == "after"
+        if move:
+            assert not target.exists()
+    finally:
+        await host.shutdown()

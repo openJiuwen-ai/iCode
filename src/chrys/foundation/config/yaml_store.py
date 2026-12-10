@@ -26,13 +26,14 @@ import contextlib
 import logging
 import os
 import stat
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Hashable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
+from yaml.constructor import ConstructorError
 
 from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.i18n import DisplayPath, MessageRef, msg
@@ -145,13 +146,114 @@ class ConfigDocumentError(ConfigError, OSError):
     """The primary cannot safely participate in a settings operation."""
 
 
+class YamlMapping(dict[str, Any]):
+    """A mapping retaining duplicate local keys for trust-sensitive consumers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.duplicate_keys: dict[str, list[Any]] = {}
+
+
+class _DuplicateKeyLoader(yaml.SafeLoader):
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._duplicates: dict[int, set[str]] = {}
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        if id(node) in self._duplicates:
+            return
+        duplicates: set[str] = set()
+        self._duplicates[id(node)] = duplicates
+        seen: set[Hashable] = set()
+        merge_keys: set[Hashable] = set()
+        for key_node, value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                merged = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+                source_keys: set[Hashable] = set()
+                for child in merged:
+                    if isinstance(child, yaml.MappingNode):
+                        self.flatten_mapping(child)
+                        duplicates.update(self._duplicates[id(child)])
+                        source_keys.update(
+                            key
+                            for key_node, _ in child.value
+                            if isinstance(key := self.construct_object(key_node), Hashable)
+                        )
+                # Precedence within one merge sequence is legal; separate
+                # merge keys must not silently erase conflicting trust data.
+                duplicates.update(str(key) for key in merge_keys & source_keys)
+                merge_keys.update(source_keys)
+                continue
+            if key_node.tag == "tag:yaml.org,2002:value":
+                key_node.tag = "tag:yaml.org,2002:str"
+            key = self.construct_object(key_node)
+            if not isinstance(key, Hashable):
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                )
+            if key in seen:
+                duplicates.add(str(key))
+            seen.add(key)
+        super().flatten_mapping(node)
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> YamlMapping:
+        self.flatten_mapping(node)
+        result = YamlMapping()
+        result.update(super().construct_mapping(node, deep=deep))
+        duplicate_keys = self._duplicates[id(node)]
+        if duplicate_keys:
+            values_by_key: dict[str, list[Any]] = {}
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if isinstance(key, str) and key in duplicate_keys:
+                    values_by_key.setdefault(key, []).append(self.construct_object(value_node, deep=deep))
+            result.duplicate_keys.update((key, values[:-1]) for key, values in values_by_key.items() if len(values) > 1)
+        return result
+
+
+def _construct_yaml_mapping(loader: _DuplicateKeyLoader, node: yaml.MappingNode) -> Iterator[YamlMapping]:
+    mapping = YamlMapping()
+    yield mapping
+    built = loader.construct_mapping(node)
+    mapping.update(built)
+    mapping.duplicate_keys.update(built.duplicate_keys)
+
+
+_DuplicateKeyLoader.add_constructor("tag:yaml.org,2002:map", _construct_yaml_mapping)
+
+
+def _represent_yaml_mapping(dumper: yaml.SafeDumper, mapping: YamlMapping) -> yaml.MappingNode:
+    if not mapping.duplicate_keys:
+        return dumper.represent_dict(mapping)
+    # Automatic rewrites must retain ambiguity for the next trust read.
+    # Explicit settings saves audit normalization and return a plain mapping.
+    pairs = [
+        (key, value) for key, current in mapping.items() for value in (*mapping.duplicate_keys.get(key, ()), current)
+    ]
+    return dumper.represent_mapping("tag:yaml.org,2002:map", pairs)
+
+
+class _SettingsDumper(yaml.SafeDumper):
+    """Preserve settings ambiguity without changing the shared safe dumper."""
+
+
+_SettingsDumper.add_representer(YamlMapping, _represent_yaml_mapping)
+
+
 def _parse(raw: bytes | None, *, required_at: Path | None = None) -> dict[str, Any] | None:
     """Parse without including document excerpts in errors: they can contain secrets."""
     if raw is None:
         return None
 
     try:
-        data = yaml.safe_load(decode_bytes(raw, errors="strict"))
+        loader = _DuplicateKeyLoader(decode_bytes(raw, errors="strict"))
+        try:
+            data = loader.get_single_data()
+        finally:
+            loader.dispose()
         if data is None:
             return {}
         if isinstance(data, dict) and _container_tree_within_bounds(data):
@@ -222,6 +324,8 @@ def _container_children(node: Any) -> Iterator[Any]:
     if isinstance(node, dict):
         for key, value in node.items():
             yield key
+            if isinstance(node, YamlMapping):
+                yield from node.duplicate_keys.get(key, ())
             yield value
     else:
         yield from node
@@ -297,10 +401,26 @@ def _container_tree_within_bounds(doc: dict[str, Any]) -> bool:
 _last_valid: dict[Path, dict[str, Any]] = {}
 
 
+def _has_dangling_symlink(path: Path) -> bool:
+    """Return True when *path* or any ancestor component is a dangling symlink or junction."""
+    current = path
+    while True:
+        if (current.is_symlink() or current.is_junction()) and not current.exists():
+            return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
 def _primary(path: Path, *, remember: bool = True) -> tuple[dict[str, Any] | None, bytes | None]:
     try:
         raw = path.read_bytes()
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if _has_dangling_symlink(path):
+            raise ConfigDocumentError(
+                _UNREADABLE.bind(path=DisplayPath(path), detail=exc.strerror or str(exc))
+            ) from exc
         if remember:
             _last_valid.pop(path, None)
         return None, None
@@ -314,8 +434,17 @@ def _primary(path: Path, *, remember: bool = True) -> tuple[dict[str, Any] | Non
     return doc, raw
 
 
-def _dump(doc: dict[str, Any]) -> str:
-    return yaml.safe_dump(doc, sort_keys=True, allow_unicode=True)
+def _dump(doc: dict[str, Any], *, sort_keys: bool = True) -> str:
+    return yaml.dump(doc, Dumper=_SettingsDumper, sort_keys=sort_keys, allow_unicode=True)
+
+
+def project_yaml_write(doc: dict[str, Any], *, preserve_duplicates: bool = False) -> dict[str, Any]:
+    """Read back the settings serialization, optionally retaining duplicate-key evidence."""
+    payload = _dump(doc)
+    parsed = _parse(payload.encode("utf-8")) if preserve_duplicates else yaml.safe_load(payload)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected a YAML settings mapping after serialization")
+    return parsed
 
 
 def _commit(path: Path, target: Path, payload: str) -> None:
@@ -347,13 +476,18 @@ def read_yaml_document(
     """Read without repairing. Ordinary readers recover in memory, strict readers reject."""
     try:
         # A missing directory must not be created just to lock a missing file.
-        path.stat()
+        try:
+            path.stat()
+        except FileNotFoundError as exc:
+            if not _has_dangling_symlink(path):
+                _last_valid.pop(path, None)
+                return YamlRead(None, None)
+            raise ConfigDocumentError(
+                _UNREADABLE.bind(path=DisplayPath(path), detail=exc.strerror or str(exc))
+            ) from exc
         with _read_guard(path, lock_timeout):
             doc, raw = _primary(path)
             return YamlRead(doc, digest_bytes(raw))
-    except FileNotFoundError:
-        _last_valid.pop(path, None)
-        return YamlRead(None, None)
     except OSError as exc:
         if isinstance(exc, ConfigDocumentError):
             fault = exc
@@ -500,7 +634,12 @@ def update_yaml_doc(
     Returns the committed document.
     """
     return _update_yaml_doc(
-        path, mutator, _dump, lock_timeout=lock_timeout, before_write=before_write, committed=committed
+        path,
+        mutator,
+        _dump,
+        lock_timeout=lock_timeout,
+        before_write=before_write,
+        committed=committed,
     )
 
 
@@ -526,7 +665,7 @@ def migrate_yaml_doc(
     return _update_yaml_doc(
         path,
         mutator,
-        lambda doc: yaml.safe_dump(doc, sort_keys=False, allow_unicode=True),
+        lambda doc: _dump(doc, sort_keys=False),
         resolve_target=Path.resolve,
         before_write=before_write,
         committed=committed,
@@ -543,11 +682,15 @@ def _update_yaml_doc(
     resolve_target: Callable[[Path], Path] | None = None,
     before_write: Callable[[Path, bytes | None], None] | None = None,
 ) -> dict[str, Any]:
+    if _has_dangling_symlink(path):
+        raise ConfigDocumentError(_UNREADABLE.bind(path=DisplayPath(path), detail="dangling symlink"))
     path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(lock_path_for(path), timeout=lock_timeout):
+        if _has_dangling_symlink(path):
+            raise ConfigDocumentError(_UNREADABLE.bind(path=DisplayPath(path), detail="dangling symlink"))
         target = resolve_target(path) if resolve_target is not None else path
         current, raw = _primary(target)
-        updated = mutator(dict(current) if current is not None else {})
+        updated = mutator(deepcopy(current) if current is not None else {})
         if updated is None:
             return current if current is not None else {}
         payload = serialize(updated)

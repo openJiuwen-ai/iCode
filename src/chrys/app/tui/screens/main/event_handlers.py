@@ -290,6 +290,8 @@ def _chat_file_snapshot_payload(
     hashes: FileHashDiff,
     state_store: StateStore | None,
     session_id: str,
+    *,
+    missing: object = None,
 ) -> FileSnapshotPayload | None:
     """Return the snapshot payload retained by chat widgets for a file tool."""
     if not isinstance(snapshot, tuple) or len(snapshot) != 2:
@@ -297,6 +299,8 @@ def _chat_file_snapshot_payload(
     before, after = snapshot
     if not isinstance(before, str) or not isinstance(after, str):
         return None
+    if isinstance(missing, tuple) and len(missing) == 2 and (bool(missing[0]) or bool(missing[1])):
+        return FileSnapshotRef(mutations_dir=None, before_hash=hashes.before, after_hash=hashes.after, missing=True)
     text_snapshot = (before, after)
     if not should_externalize_snapshot(text_snapshot):
         return text_snapshot
@@ -1378,7 +1382,13 @@ class BackendEventHandler:
         ui = self._ui()
         file_snapshot = event.metadata.get("file_snapshot")
         hashes = _metadata_hashes(event.metadata.get("file_mutation_hashes"))
-        chat_file_snapshot = _chat_file_snapshot_payload(file_snapshot, hashes, s.state_store, ui.chat_session_id())
+        chat_file_snapshot = _chat_file_snapshot_payload(
+            file_snapshot,
+            hashes,
+            s.state_store,
+            ui.chat_session_id(),
+            missing=event.metadata.get("file_snapshot_missing"),
+        )
         approval = event.metadata.get("approval")
         canonical_status = canonical_tool_result_status(event.provider_status, event.metadata)
         await ui.add_tool_result(
@@ -2180,6 +2190,7 @@ class BackendEventHandler:
             )
         )
         persistent_error = lost_runtime or error.code in {
+            "rollback_backup_removed",
             "rollback_files_failed",
             "rollback_swap_failed",
             "rollback_swap_locked",

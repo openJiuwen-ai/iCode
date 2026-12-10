@@ -566,3 +566,41 @@ def test_save_waits_while_migration_probe_is_reading(tmp_path, monkeypatch):
             release_probe.set()
         assert probe.result(timeout=5) == {"value": "old"}
         assert saved.result(timeout=5) == {"value": "new"}
+
+
+def test_dangling_symlink_is_unreadable_and_not_replaced_by_update(tmp_path: Path) -> None:
+    from tests.support.symlinks import symlink_or_skip
+
+    link = tmp_path / "settings.yaml"
+    missing_target = tmp_path / "offline-drive" / "settings.yaml"
+    symlink_or_skip(link, missing_target)
+
+    read = yaml_store.read_yaml_document(link)
+    assert read.doc is None
+    assert read.error is not None
+    assert link.is_symlink()
+
+    with pytest.raises(yaml_store.ConfigDocumentError):
+        update_yaml_doc(link, lambda doc: {**doc, "value": "written"})
+    assert link.is_symlink()
+    assert not link.exists()
+
+
+def test_dangling_ancestor_dir_symlink_is_unreadable(tmp_path: Path) -> None:
+    from tests.support.symlinks import symlink_or_skip
+
+    config_link = tmp_path / "config"
+    symlink_or_skip(config_link, tmp_path / "offline-config", target_is_directory=True)
+    path = config_link / "settings.yaml"
+    read = yaml_store.read_yaml_document(path)
+    assert read.doc is None
+    assert read.error is not None
+    with pytest.raises(yaml_store.ConfigDocumentError):
+        update_yaml_doc(path, lambda doc: {**doc, "value": 1})
+    assert config_link.is_symlink()
+
+
+def test_unhashable_yaml_mapping_key_reports_invalid_document(tmp_path: Path) -> None:
+    path = tmp_path / "settings.yaml"
+    path.write_text("? [a, b]\n: value\n", encoding="utf-8")
+    assert read_yaml_doc(path) is None

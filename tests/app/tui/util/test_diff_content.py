@@ -203,7 +203,19 @@ def test_missing_backup_does_not_turn_unavailable_text_into_a_deletion(tmp_path:
     store.remove_blobs({entry.after_hash})
 
     assert not read_diff_content(store, entry.before_hash, entry.after_hash).available
-    assert counted_entries(PreviewCountCache(), [entry], directory)[0].line_counts is None
+    cache = PreviewCountCache()
+    counted = counted_entries(cache, [entry], directory)[0]
+    assert counted.line_counts is None
+    assert counted.content_omitted == "backup_removed"
+
+    # An unavailable read is published for this refresh but must not be cached.
+    store.save_data_as_blob(b"after\n")
+    recovered = counted_entries(cache, [entry], directory)[0]
+    assert recovered.line_counts == (1, 1)
+    assert recovered.content_omitted == ""
+    from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview
+
+    assert DiffPreview()._row(counted).note.plain == " (no backup)"
 
 
 def test_live_text_counts_need_neither_a_repository_nor_a_snapshot_store(tmp_path: Path) -> None:
@@ -282,7 +294,7 @@ def test_live_endpoint_text_is_part_of_cache_identity(tmp_path: Path) -> None:
     assert counted_entries(cache, [changed], None)[0].line_counts == (2, 0)
 
 
-def test_unavailable_results_are_cached_but_removed_entries_are_forgotten(tmp_path: Path) -> None:
+def test_unavailable_results_are_retried_on_next_refresh(tmp_path: Path) -> None:
     entry = snapshot_entry(SnapshotStore(tmp_path), tmp_path / "missing.txt", "before", "after")
     store = SnapshotStore(tmp_path)
     assert entry.after_hash is not None
@@ -291,7 +303,9 @@ def test_unavailable_results_are_cached_but_removed_entries_are_forgotten(tmp_pa
     result = counted_entries(cache, [entry], tmp_path)[0]
     assert result.line_counts is None
     assert result.line_count_result == "unavailable"
-    assert cache.fill([entry], tmp_path)[0].line_count_result == "unavailable"
+    cached = cache.fill([entry], tmp_path)[0]
+    assert cached.line_count_result == "pending"
+    assert not cached.content_omitted
     cache.fill([], tmp_path)
     assert cache.fill([entry], tmp_path)[0].line_count_result == "pending"
 
@@ -303,3 +317,15 @@ def test_same_hash_pair_in_a_different_snapshot_directory_needs_a_new_count(tmp_
     cache = PreviewCountCache()
     counted_entries(cache, [a], first)
     assert cache.fill([b], second)[0].line_count_result == "pending"
+
+
+def test_preview_counts_recover_after_missing_blobs_are_recreated(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path / "session")
+    entry = snapshot_entry(store, tmp_path / "a", "old\n", "new\n")
+    for blob in store.mutations_dir.iterdir():
+        blob.unlink()
+    cache = PreviewCountCache()
+    assert counted_entries(cache, [entry], (tmp_path / "session"))[0].line_count_result == "unavailable"
+    store.save_data_as_blob(b"old\n")
+    store.save_data_as_blob(b"new\n")
+    assert counted_entries(cache, [entry], (tmp_path / "session"))[0].line_count_result == (1, 1)
