@@ -634,7 +634,16 @@ async def test_record_original_decision_and_replay_after_fork_and_compression(tm
             assert withdrawal.selector == "next.md"
 
 
-async def test_distinct_human_approvals_across_learns_and_mixed_sources(tmp_path):
+@pytest.mark.parametrize("existing_files", [False, True], ids=["missing", "existing-subdirectory-files"])
+async def test_distinct_human_approvals_across_learns_and_mixed_sources(tmp_path, existing_files):
+    tmp_path = tmp_path.resolve()
+    if existing_files:
+        # Existing files exercise the Windows spelling check on stored POSIX paths.
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        for name in ("a.md", "b.md", "c.md"):
+            (docs / name).touch()
+
     async def wildcard(payload):
         return json.dumps(
             [

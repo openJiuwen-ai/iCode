@@ -5,11 +5,11 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from functools import cache
+from pathlib import Path
 
 from chrys.service.approval.baseline_evidence import SESSION_SCOPE, Example
 from chrys.service.approval.baseline_model import extract_batch
@@ -75,7 +75,9 @@ def _recommended_selector(
             continue
         # Multiple names of one file cannot justify a wider grant. A missing
         # name is normal for create evidence and still needs the alias check.
-        if file_exists(os.path.join(exact.root, e.path)) is None:
+        # Normalize the selector's POSIX separators for the native spelling check.
+        # Keep a string cache key so Windows paths differing in case stay distinct.
+        if file_exists(str(Path(exact.root, e.path))) is None:
             continue
         if not any(same_target(exact.root, path, e.path) is not False for path in witnesses):
             witnesses.setdefault(e.path, e)
