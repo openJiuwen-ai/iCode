@@ -10802,11 +10802,11 @@ msgstr "正 JSON 整数"
 msgid "tui.model_config.validation.field_positive_integer"
 msgstr "{label}必须是正整数。"
 
-#. English: {label} must be a positive number.
-#. chrys-meta={"fingerprint":"e4747cff229cce65b179e1e299f89d3dba008a53c675ff384fa666905f6a2b85","multiline":false,"placeholders":["label"]}
+#. English: {label} must be a finite positive number.
+#. chrys-meta={"fingerprint":"0357a78938c48220d8991bf01395de3733525c9bb1ff6fa1900aa23c46386497","multiline":false,"placeholders":["label"]}
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.validation.field_positive_number"
-msgstr "{label}必须是正数。"
+msgstr "{label}必须是有限正数。"
 
 #. English: {label} is required (e.g. {example}).
 #. chrys-meta={"fingerprint":"0530cb2898acdf7e2791beb3c7f769df143439912c3270c447a8b761b9122fef","multiline":false,"placeholders":["example","label"]}
