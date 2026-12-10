@@ -188,6 +188,42 @@ def same_or_nested(a: str, b: str) -> bool:
     return (b_id is not None and b_id in _ids(a)) or (a_id is not None and a_id in _ids(b))
 
 
+class PathRelations:
+    """Filesystem observations for one permission decision, never a long-lived cache.
+
+    Batch checks compare one candidate against many protected roots. Resolve
+    each spelling and inspect each ancestor chain once in that decision; a new
+    decision must construct a new instance so changed aliases are rechecked.
+    """
+
+    def __init__(self) -> None:
+        self._resolved: dict[str, str] = {}
+        self._identities: dict[str, tuple[int, int] | None] = {}
+        self._chains: dict[str, set[tuple[int, int]]] = {}
+
+    def _real(self, path: str) -> str:
+        if path not in self._resolved:
+            self._resolved[path] = real(path)
+        return self._resolved[path]
+
+    def _identity(self, path: str) -> tuple[int, int] | None:
+        if path not in self._identities:
+            self._identities[path] = _identity(path)
+        return self._identities[path]
+
+    def _ids(self, path: str) -> set[tuple[int, int]]:
+        if path not in self._chains:
+            self._chains[path] = _ids(path)
+        return self._chains[path]
+
+    def same_or_nested(self, a: str, b: str) -> bool:
+        a, b = self._real(a), self._real(b)
+        if overlaps(a, b) or (PLATFORM == "macos" and overlaps(a.casefold(), b.casefold())):
+            return True
+        a_id, b_id = self._identity(a), self._identity(b)
+        return (b_id is not None and b_id in self._ids(a)) or (a_id is not None and a_id in self._ids(b))
+
+
 MINIMUM_LANDLOCK_ABI = 2
 """Below it, a confined process can't move a file into another folder (no ``REFER`` right)."""
 

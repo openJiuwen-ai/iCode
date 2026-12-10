@@ -339,7 +339,8 @@ def floor_ancestors(extra: list[str] | tuple[str, ...] = ()) -> list[str]:
 
 def is_protected(path: str, extra: list[str] | tuple[str, ...] = ()) -> bool:
     """True when *path* overlaps a floor path (so it can never be granted)."""
-    return any(confine.same_or_nested(path, f) for f in floor(extra))
+    checks = confine.PathRelations()
+    return any(checks.same_or_nested(path, f) for f in floor(extra))
 
 
 def _existing(paths: list[str]) -> list[str]:
@@ -594,7 +595,17 @@ def child_allow(
         *(confine.real(os.path.join(base, p)) for p in WRITABLE_CACHES),
     }
     kept = [*_existing(list(candidates)), *toolchain]
-    return sorted({p for p in kept if is_private(p) and not is_protected(p) and not contains_private_root(p)})
+    checks = confine.PathRelations()
+    protected = floor()
+    return sorted(
+        {
+            p
+            for p in kept
+            if is_private(p)
+            and not any(checks.same_or_nested(p, f) for f in protected)
+            and not contains_private_root(p)
+        }
+    )
 
 
 @dataclass(frozen=True)
