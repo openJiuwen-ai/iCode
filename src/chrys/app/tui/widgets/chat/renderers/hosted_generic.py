@@ -158,6 +158,12 @@ class HostedToolCall(ToolCall):
 
     DEFAULT_CSS = _hosted_card_css("HostedToolCall")
 
+    def __init__(
+        self, call_id: str, tool_name: str, args_summary: str = "", args: dict[str, Any] | None = None
+    ) -> None:
+        super().__init__(call_id, tool_name, args_summary, args=args)
+        self._progress_display_state: dict[str, Any] | None = None
+
     def _render_message(self, reference: MessageRef) -> str:
         return render_str(widget_localizer(self), reference)
 
@@ -219,8 +225,21 @@ class HostedToolCall(ToolCall):
             self.query_one("#tc-label", Static).update(self._label_text())
         self._refresh_status_subtitle()
 
+    @classmethod
+    def merge_progress_display_state(cls, state: dict[str, Any] | None, lines: list[str]) -> dict[str, Any]:
+        # Hosted updates replace a snapshot, unlike shell's append-only tail.
+        return {"progress_lines": [_bounded_text("\n".join(lines))]}
+
+    def compact_display_state(self) -> dict[str, Any] | None:
+        return self._progress_display_state if self.status == "running" else None
+
+    def restore_compact_display_state(self, state: dict[str, Any]) -> None:
+        if self.status == "running" and self.canonical_status in {"pending", "running"}:
+            self.update_progress(state.get("progress_lines", []))
+
     def update_progress(self, lines: list[str]) -> None:
         """Show a bounded progress snapshot without terminalizing the card."""
+        self._progress_display_state = self.merge_progress_display_state(None, lines)
         preview = sanitize_legacy_block(_bounded_text("\n".join(lines)))
         self._body_pinned = bool(preview)
         with suppress(Exception):

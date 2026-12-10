@@ -184,11 +184,12 @@ async def test_hidden_shell_terminal_result_measures_in_its_first_visible_frame(
         await panel.add_tool_start("parallel", "shell", KIND_SHELL, args={"command": "parallel"})
         row = panel.query_one(LiveProcessRow)
         group = panel.query_one(ToolGroup)
+        await click_when_settled(pilot, row)
+        group.collapsed = False
+        await group.wait_for_replay_content()
         first = group.get_tool("first")
         assert first is not None
         tail = first.query_one("#exec-panel", Static)
-        await click_when_settled(pilot, row)
-        group.collapsed = False
         await _settle(app)
         initial_height = tail.outer_size.height
         assert initial_height > 0

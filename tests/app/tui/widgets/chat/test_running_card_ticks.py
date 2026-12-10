@@ -26,6 +26,7 @@ from textual.widgets import Static
 
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.widgets.chat import compaction_card as compaction_card_module
+from chrys.app.tui.widgets.chat import tool_call as tool_call_module
 from chrys.app.tui.widgets.chat.compaction_card import CompactionCard
 from chrys.app.tui.widgets.chat.live_process_row import LiveProcessRow
 from chrys.app.tui.widgets.chat.panel import ChatPanel
@@ -55,7 +56,7 @@ class _Clock:
 
 def _freeze_card_clocks(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     clock = _Clock()
-    for module in (execute_module, sub_agent_module, compaction_card_module):
+    for module in (execute_module, sub_agent_module, compaction_card_module, tool_call_module):
         shadow = ModuleType("time")
         shadow.__dict__.update(vars(time))
         shadow.monotonic = clock.monotonic
@@ -83,6 +84,11 @@ async def _start_live_cards(
     await panel.add_tool_start("shell", "shell", KIND_SHELL, args={"command": "make test"})
     panel.update_tool_progress("shell", tail)
     group = panel.query(ToolGroup).last()
+    # These tests exercise already-created cards, then hide them before arming spies.
+    _toggle_live_process(panel)
+    group.collapsed = False
+    await group._restore_completed_tool_widgets()
+    _toggle_live_process(panel)
     agent, shell = group.get_tool("agent"), group.get_tool("shell")
     assert isinstance(agent, SubAgentToolCall) and isinstance(shell, ExecuteToolCall)
     return agent, shell, group

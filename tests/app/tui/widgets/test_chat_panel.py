@@ -1175,6 +1175,7 @@ async def test_a_start_reusing_a_finished_call_id_leaves_that_card_showing_the_c
         if row is not None and not pruned:
             await click_when_settled(pilot, row)
             group.collapsed = False
+            await wait_for(lambda: bool(group.query(ToolCall)), pilot=pilot, description="running card mounted")
         await cp.add_tool_result("c1", "alpha", "alpha result")
         if pruned:
             assert row is not None
