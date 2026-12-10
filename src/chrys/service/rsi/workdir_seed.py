@@ -417,6 +417,13 @@ def _git_timeout_from_env() -> float:
     return value
 
 
+def _resolve_git_timeout(timeout: float | None) -> float:
+    """Return an explicit timeout, reading the environment default when omitted."""
+    if timeout is None:
+        return _git_timeout_from_env()
+    return timeout
+
+
 def _run_git(
     args: list[str],
     *,
@@ -426,10 +433,7 @@ def _run_git(
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", *args]
-    # Resolve once so the type is a plain float for both subprocess.run and the
-    # timeout message, avoiding ``float | None`` narrowing warnings from static
-    # type checkers.
-    effective_timeout = _git_timeout_from_env() if timeout is None else timeout
+    effective_timeout = _resolve_git_timeout(timeout)
     try:
         result = subprocess.run(  # noqa: S603
             command,
