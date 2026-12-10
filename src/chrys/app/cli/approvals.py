@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import stat
 import sys
 from pathlib import Path
 
@@ -17,18 +18,159 @@ from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.config.warnings import trust_conflict_warning
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.platform import get_platform
+from chrys.foundation.platform.files import secure_open_owner_verified_binary
+from chrys.foundation.util.session_ids import (
+    SESSION_SHORT_ID_LEN,
+    normalized_session_id,
+    same_session_id,
+    session_id_key,
+    session_short_id,
+)
 from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.approval.grant_store import GRANTS_FILE, ApprovalGrantStore, grant_matches_scope, session_grants_path
 from chrys.service.approval.reuse import ApprovalGrant, CommandKey, workdir_path
+from chrys.service.state._session_files import (
+    SESSION_BACKUP_FILE_NAME,
+    SESSION_FILE_NAME,
+    SESSION_RECOVERY_FILE_NAME,
+    validated_checkpoint,
+)
 from chrys.service.workspaces.registry import WorkspaceRegistryError, is_workspace_id
+
+_SESSION_META_FILES = (SESSION_FILE_NAME, SESSION_BACKUP_FILE_NAME, SESSION_RECOVERY_FILE_NAME)
+
+
+def _candidate_session_dirs(sessions_dir: Path, selector: str) -> list[Path]:
+    short_raw = session_short_id(selector)
+    if short_raw in {"", ".", ".."}:
+        raise ValueError("A session ID is required")
+    if not sessions_dir.is_dir():
+        return []
+    normalized = normalized_session_id(selector)
+    short_lower = short_raw.lower()
+    raw_candidates: list[Path] = []
+    try:
+        entries = sorted((entry for entry in sessions_dir.iterdir() if entry.is_dir()), key=lambda entry: entry.name)
+    except OSError:
+        entries = []
+    if normalized is not None:
+        raw_candidates.extend(entry for entry in entries if entry.name.lower() == short_lower)
+        probe_names = (short_lower, short_raw) if short_raw != short_lower else (short_lower,)
+    else:
+        raw_candidates.extend(entry for entry in entries if entry.name == short_raw)
+        probe_names = (short_raw,)
+    raw_candidates.extend(sessions_dir / name for name in probe_names if name)
+    discovered: list[Path] = []
+    seen_inodes: set[tuple[int, int]] = set()
+    seen_resolved: set[Path] = set()
+    for candidate in raw_candidates:
+        try:
+            info = candidate.stat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        if info.st_ino:
+            location = (info.st_dev, info.st_ino)
+            if location in seen_inodes:
+                continue
+            seen_inodes.add(location)
+        else:
+            resolved = candidate.resolve()
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+        discovered.append(candidate)
+    return discovered
+
+
+def _valid_grants(store: ApprovalGrantStore) -> list[ApprovalGrant]:
+    grants: list[ApprovalGrant] = []
+    for record in store.load():
+        try:
+            grants.append(ApprovalGrant.model_validate(record))
+        except ValueError, TypeError, RecursionError:
+            continue
+    return grants
+
+
+def _is_full_session_selector(selector: str, normalized: str | None) -> bool:
+    if normalized is not None:
+        return len(normalized) > SESSION_SHORT_ID_LEN
+    return len(selector) > SESSION_SHORT_ID_LEN or selector != session_short_id(selector)
+
+
+def _matches_short_selector(selector: str, normalized: str | None, identity: str) -> bool:
+    if normalized is not None:
+        return session_short_id(identity).lower() == normalized
+    return session_short_id(identity) == session_short_id(selector)
+
+
+def _folder_session_identities(folder: Path) -> set[str]:
+    identities: set[str] = set()
+    for filename in _SESSION_META_FILES:
+        path = folder / filename
+        if not path.is_file():
+            continue
+        try:
+            with secure_open_owner_verified_binary(path) as handle:
+                payload = json.loads(handle.read().decode("utf-8"))
+        except OSError, ValueError, RecursionError:
+            continue
+        envelope = validated_checkpoint(payload)
+        if envelope is None:
+            continue
+        sid = envelope["meta"].get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            identities.add(sid.strip())
+    grants_path = folder / GRANTS_FILE
+    if grants_path.is_file():
+        for grant in _valid_grants(ApprovalGrantStore(grants_path)):
+            if grant.scope == "SESSION":
+                scope_id = grant.scope_id.strip()
+                if scope_id:
+                    identities.add(scope_id)
+    return identities
 
 
 def _stores(config_dir: Path, session: str | None, *, shared_only: bool) -> list[ApprovalGrantStore]:
     if session is not None:
-        path = session_grants_path(config_dir, session)
-        if not path.parent.is_dir():
+        selector = session.strip()
+        if not selector:
+            raise ValueError("Session ID must not be empty")
+        session_grants_path(config_dir, selector)
+        sessions_dir = resolve_sessions_dir(config_dir, create=False)
+        candidates = _candidate_session_dirs(sessions_dir, selector)
+        if not candidates:
             raise ValueError("Session directory does not exist")
-        return [ApprovalGrantStore(path)]
+        normalized = normalized_session_id(selector)
+        folder_ids = [(folder, _folder_session_identities(folder)) for folder in candidates]
+        is_full_id = _is_full_session_selector(selector, normalized)
+        if is_full_id:
+            for _, identities in folder_ids:
+                if len({session_id_key(ident) for ident in identities}) > 1 and any(
+                    same_session_id(ident, selector) for ident in identities
+                ):
+                    raise ValueError("Session directory has conflicting session identities")
+            explicit = [
+                folder
+                for folder, identities in folder_ids
+                if any(same_session_id(ident, selector) for ident in identities)
+            ]
+            if len(explicit) == 1:
+                return [ApprovalGrantStore(explicit[0] / GRANTS_FILE)]
+            if len(explicit) > 1:
+                raise ValueError(f"Multiple session directories match {selector!r}")
+            if len(candidates) == 1 and not folder_ids[0][1]:
+                return [ApprovalGrantStore(candidates[0] / GRANTS_FILE)]
+            raise ValueError("Session directory does not match requested session ID")
+        distinct_ids = {session_id_key(ident) for _, identities in folder_ids for ident in identities}
+        if len(candidates) > 1 or len(distinct_ids) > 1:
+            raise ValueError(f"Ambiguous session ID {selector!r}; pass the full session UUID")
+        identities = folder_ids[0][1]
+        if identities and not all(_matches_short_selector(selector, normalized, ident) for ident in identities):
+            raise ValueError("Session directory does not match requested session ID")
+        return [ApprovalGrantStore(candidates[0] / GRANTS_FILE)]
     if shared_only:
         return [ApprovalGrantStore(config_dir / GRANTS_FILE)]
     sessions = resolve_sessions_dir(config_dir, create=False)
@@ -66,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("revoke requires a grant ID; other commands do not accept one")
     if args.workdir == "":
         parser.error("--workdir requires a non-empty directory")
-    if args.session == "":
+    if args.session is not None and not args.session.strip():
         parser.error("--session requires a non-empty session ID")
     workspace = args.workspace
     if workspace is not None:
@@ -112,13 +254,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     rows: list[tuple[ApprovalGrantStore, ApprovalGrant]] = []
     for store in stores:
-        for record in store.load():
-            try:
-                grant = ApprovalGrant.model_validate(record)
-            except ValueError, TypeError, RecursionError:
-                continue
-            if scope_key is None or grant_matches_scope(grant.scope, grant.scope_id, grant.workdir, scope_key):
-                rows.append((store, grant))
+        rows.extend(
+            (store, grant)
+            for grant in _valid_grants(store)
+            if scope_key is None or grant_matches_scope(grant.scope, grant.scope_id, grant.workdir, scope_key)
+        )
     if args.action == "revoke":
         for store, grant in rows:
             if grant.id == args.id:
