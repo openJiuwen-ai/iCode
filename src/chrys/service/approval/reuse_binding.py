@@ -25,7 +25,7 @@ from chrys.service.approval.reuse import (
     workdir_path,
 )
 from chrys.service.approval.safety_classifier import target_may_access_sensitive_data
-from chrys.service.tools.approval_targets import ApprovedTargets
+from chrys.service.tools.approval_targets import ApprovedTargets, baseline_file_exists
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
 
@@ -114,7 +114,12 @@ class ApprovalReuseBinding:
         if action is None or targets.files != (action.target,):
             return PreparedReuse(targets, candidate)
         observation = self.observation(action)
-        if not reusable or target_may_access_sensitive_data(action.target.path):
+        # Keep the observation for later corrections even when this call needs native approval.
+        if (
+            not reusable
+            or target_may_access_sensitive_data(action.target.path)
+            or baseline_file_exists(action.target.path) is not action.existed
+        ):
             return PreparedReuse(targets, candidate, observation=observation)
         matches = self.baselines.applicable_rules(
             action.root, self.workspace_id or "", action.operation, action.path, self.session_id

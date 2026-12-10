@@ -11,6 +11,7 @@ approval (or a remembered grant) never covers a different place.
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -100,6 +101,27 @@ def approved_targets(targets: ApprovedTargets | None) -> Generator[None]:
         _approved.reset(token)
 
 
+def baseline_file_exists(path: str | os.PathLike[str]) -> bool | None:
+    """True for a single-link regular file, False for a missing name, None if unsafe or unknown."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    # On Windows an alternate short name can bypass a spelling-based veto.
+    # Only reuse an existing entry under the spelling returned by the OS.
+    if os.name == "nt":
+        try:
+            if os.path.realpath(path, strict=True) != os.fspath(path):
+                return None
+        except OSError:
+            return None
+    return True
+
+
 def approved_write_path(path: str, *, base_cwd: str | None = None) -> str:
     """Check a write against its approval and pin the path the whole operation uses."""
     approved = _approved.get()
@@ -107,7 +129,7 @@ def approved_write_path(path: str, *, base_cwd: str | None = None) -> str:
         return path
     target = file_write_target(path, base_cwd=base_cwd)
     if approved.existed is not None and (
-        os.path.isfile(target.path) != approved.existed or not os.path.isdir(os.path.dirname(target.path))
+        baseline_file_exists(target.path) is not approved.existed or not os.path.isdir(os.path.dirname(target.path))
     ):
         raise ValueError(CHANGED_AFTER_APPROVAL.format(target="File destination"))
     if target not in approved.files:

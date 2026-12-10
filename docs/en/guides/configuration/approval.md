@@ -181,7 +181,9 @@ For older records the learner uses the recorded workspace ID when available. Oth
 
 Personalized baselines cover creates and overwrites through the built-in `write_file` tool and edits through `edit_file`. Each operation needs its own rule. Shell commands, including writes to the same file, follow the existing Shell approval and execution settings. The learner uses only calls to the two file tools.
 
-When two paths differ only in case or Unicode normalization, iCode checks whether they refer to the same file. Repeated calls to that file for the same operation can share one correction. If the file is unavailable and iCode cannot distinguish the paths, a withdrawal conservatively covers both spellings. This can require another approval. It never expands a grant. A reference such as “that file” still needs a unique target.
+Personalized rules use the operation and the path relative to the physical workspace root. iCode resolves parent directory links before checking scope and sensitive destinations. A final symlink or a file with multiple hard links is ineligible for personalized approval. Other approval mechanisms still apply. iCode checks the target again before writing. Rules do not follow files across renames or track past hard links.
+
+Grants require the recorded spelling or a matching selector. Withdrawals also check case and Unicode variants against the filesystem. On a case-sensitive volume, rejecting an overwrite of `docs/README.MD` leaves `docs/*.md` and its candidates intact when the rejected file has one link and the spelling `docs/README.md` inferred from the wildcard is confirmed absent. A create normally targets a missing name. If a recorded edit or overwrite target disappears, or identity cannot be checked, withdrawals remain conservative. A missing recorded spelling cannot establish that two case variants were independent approvals. A reference such as “that file” still needs a unique target.
 
 ### Withdrawing permission for a particular operation
 

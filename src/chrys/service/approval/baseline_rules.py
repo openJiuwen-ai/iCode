@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from chrys.foundation.models.workspace import same_directory
 from chrys.foundation.util.session_ids import normalized_session_id
 from chrys.service.approval.actions import OPERATIONS
+from chrys.service.tools.approval_targets import baseline_file_exists
 
 if TYPE_CHECKING:
     from chrys.foundation.models.workspace import Workspace
@@ -25,14 +26,33 @@ def _fold(path: str) -> str:
     return unicodedata.normalize("NFD", path).casefold()
 
 
-def same_target(root: str, left: str, right: str) -> bool | None:
-    """Return None when a possible spelling alias cannot currently be verified."""
+def same_target(root: str, left: str, right: str, *, wildcard_operation: str | None = None) -> bool | None:
+    """Compare spellings. For a wildcard, left is generated and right is the observed target.
+
+    Return None when identity is uncertain. Callers keep withdrawals conservative
+    and require independent evidence before suggesting a wider grant.
+    """
     if left == right:
         return True
     if _fold(left) != _fold(right):
         return False
+    a, b = Path(root, left), Path(root, right)
     try:
-        return os.path.samefile(Path(root, left), Path(root, right))
+        return os.path.samefile(a, b)
+    except FileNotFoundError:
+        # Only a wildcard invents a spelling (left) that may never have existed.
+        # A missing recorded edit/overwrite may have lost its name before learning.
+        # A create, by contrast, normally targets an absent name.
+        if wildcard_operation is None:
+            return None
+        observed = baseline_file_exists(b)
+        if observed is None or (observed is False and wildcard_operation != "file.create"):
+            return None
+        alternate = baseline_file_exists(a)
+        if alternate is None or alternate == observed:
+            return None
+        # Do not infer distinct names if the observed entry changed during the checks.
+        return False if baseline_file_exists(b) is observed else None
     except OSError:
         return None
 
@@ -175,9 +195,8 @@ class Rule:
         alternate = self.selector.replace("*", Path(path).stem)
         if not re.fullmatch(self.pattern, alternate):
             return False
-        # A temporarily missing file must not consume a withdrawal without applying it.
-        # Only a confirmed distinct path can keep the grant in this case.
-        return same_target(root, alternate, path) is not False
+        operation_for_wildcard = self.operation if "*" in self.selector else None
+        return same_target(root, alternate, path, wildcard_operation=operation_for_wildcard) is not False
 
     def __post_init__(self) -> None:
         if (

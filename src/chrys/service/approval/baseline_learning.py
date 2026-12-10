@@ -5,13 +5,16 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
+from functools import cache
 
 from chrys.service.approval.baseline_evidence import SESSION_SCOPE, Example
 from chrys.service.approval.baseline_model import extract_batch
 from chrys.service.approval.baseline_rules import Evidence, Rule, path_pattern, same_target
+from chrys.service.tools.approval_targets import baseline_file_exists
 
 _PREFERENCE = re.compile(
     r"以后|今后|每次|总是|只限|这次|允许|不要|免审|无需|不用|直接|always|never|only|allow|without asking|from now on|this time",
@@ -58,7 +61,9 @@ def _standing_grant(item: Example, selector: str, quote: str) -> bool:
     return re.fullmatch(rf"(?:{zh_grant}|{en_grant})[。.!\uff01]?", quote.strip(), re.IGNORECASE) is not None
 
 
-def _recommended_selector(exact: Rule, selector: str, manual: Iterable[Evidence]) -> Rule:
+def _recommended_selector(
+    exact: Rule, selector: str, manual: Iterable[Evidence], file_exists: Callable[[str], bool | None]
+) -> Rule:
     if "*" not in selector:
         return exact
     wide = replace(exact, selector=selector, pattern=path_pattern(selector))
@@ -66,9 +71,13 @@ def _recommended_selector(exact: Rule, selector: str, manual: Iterable[Evidence]
         return wide
     witnesses: dict[str, Evidence] = {}
     for e in manual:
-        if wide.covers(exact.root, exact.workspace, exact.operation, e.path, withdrawal=False) and not any(
-            same_target(exact.root, path, e.path) is not False for path in witnesses
-        ):
+        if not wide.covers(exact.root, exact.workspace, exact.operation, e.path, withdrawal=False):
+            continue
+        # Multiple names of one file cannot justify a wider grant. A missing
+        # name is normal for create evidence and still needs the alias check.
+        if file_exists(os.path.join(exact.root, e.path)) is None:
+            continue
+        if not any(same_target(exact.root, path, e.path) is not False for path in witnesses):
             witnesses.setdefault(e.path, e)
         if len(witnesses) == 2:
             details = {e.id: e for e in exact.details}
@@ -175,10 +184,12 @@ def _validate_scope(
             ):
                 manual.setdefault(scope, {})[e.id] = e
 
+    # A witness can support several suggestions. Reuse its check only within this validation pass.
+    file_exists = cache(baseline_file_exists)
     rules: dict[str, Rule] = {}
     for exact, selector in suggestions:
         scope = exact.root, exact.workspace, exact.operation, exact.session_id
-        rule = _recommended_selector(exact, selector, manual.get(scope, {}).values())
+        rule = _recommended_selector(exact, selector, manual.get(scope, {}).values(), file_exists)
         if any(item.blocks(rule) for item in negatives):
             continue
         rules[rule.id] = rule.merge(rules[rule.id]) if rule.id in rules else rule

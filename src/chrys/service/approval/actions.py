@@ -39,6 +39,9 @@ def parse_action(name: str, args: dict, root: str) -> FileAction | None:
         target = file_write_target(path, base_cwd=root)
         resolved = Path(target.path)
         relative = resolved.relative_to(base).as_posix()
+        # Windows relative_to can ignore case even in a case-sensitive directory.
+        if str(base / relative) != str(resolved):
+            return None
         if target.link_target is not None or not relative or not resolved.parent.is_dir():
             return None
         try:

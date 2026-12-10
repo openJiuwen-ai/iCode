@@ -761,6 +761,70 @@ def test_cli_widening_a_revoked_session_rule_requires_exact_reactivation(tmp_pat
     assert not store.matching(rule.root, "docs", "file.edit", "docs/b.md", session)
 
 
+@pytest.mark.parametrize("initial", ["active", "candidate", "absent"])
+async def test_shared_denial_respects_one_missing_case_variant(tmp_path, initial):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "notes.md").touch()
+    (docs / "README.MD").touch()
+    if (docs / "README.md").exists():
+        pytest.skip("requires a case-sensitive filesystem")
+
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "", "file.overwrite", "docs/*.md", path_pattern("docs/*.md"), "candidate", ("yes",))
+    if initial != "absent":
+        store.propose([rule])
+    if initial == "active":
+        store.activate(rule.id)
+
+    positive = Example(
+        "yes", 1, "Always allow overwriting docs/*.md", rule.root, "", rule.operation, "docs/notes.md", "user"
+    )
+    denial = replace(positive, id="no", path="docs/README.MD", kind="negative")
+    store.withdraw((denial.counterexample(),), ())
+    if initial == "absent":
+        store.propose([rule])
+
+    reopened = BaselineStore(tmp_path)
+    ((saved, conflicts, count),) = reopened.review()
+    assert saved.state == ("active" if initial == "active" else "candidate")
+    assert conflicts == [] and count == 0
+    if initial == "active":
+        assert reopened.matching(rule.root, "", rule.operation, positive.path) == (rule.id,)
+        assert not reopened.matching(rule.root, "", rule.operation, denial.path)
+
+    model = AsyncMock(
+        return_value=json.dumps(
+            [{"call": positive.id, "selector": rule.selector, "duration": "ongoing", "quote": positive.query}]
+        )
+    )
+    assert [r.selector for r in await learn([positive, denial], "both", model)] == [rule.selector]
+    # The denial still applies to the spelling the user actually rejected.
+    exact = replace(rule, selector=denial.path, pattern=path_pattern(denial.path))
+    reopened.propose([exact])
+    assert [r.id for r in reopened.load()] == [rule.id]
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+@pytest.mark.parametrize("peer_exists", [True, False])
+def test_unreadable_case_variant_is_not_a_confirmed_miss(tmp_path, monkeypatch, error, peer_exists):
+    store, rule = _active_edit_rule(tmp_path)
+    if peer_exists:
+        (tmp_path / "README.md").touch()
+    unreadable = str(tmp_path / "README.MD")
+    original = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path) == unreadable:
+            raise error("cannot verify this spelling")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    denial = Counterexample(rule.root, "", rule.operation, "README.MD", "denied")
+    store.withdraw((denial,), ())
+    assert store.load()[0].state == "revoked"
+
+
 @pytest.mark.parametrize("selector", ["docs/guide.md", "docs/*.md"])
 @pytest.mark.parametrize("same_entry", [True, False])
 async def test_shared_withdrawal_uses_file_identity_for_runtime_and_suggestions(
@@ -1257,3 +1321,193 @@ def test_missing_candidate_withdrawal_evidence_fails_closed(tmp_path):
     with pytest.raises(ValueError, match="Missing candidate withdrawal evidence"):
         store.load()
     assert not store.matching(shared.root, "", shared.operation, "guide.md")
+
+
+def _link_or_skip(existing, alias):
+    if alias.exists():
+        pytest.skip("requires two distinct directory entries")
+    try:
+        os.link(existing, alias)
+    except OSError as error:
+        pytest.skip(f"hard links unavailable: {error}")
+
+
+@pytest.mark.parametrize("alias", ["README.md", "readme.md"])
+def test_disappearing_rejected_name_does_not_consume_shared_withdrawal(tmp_path, alias):
+    original = tmp_path / "README.MD"
+    original.touch()
+    _link_or_skip(original, tmp_path / alias)
+    store, rule = _active_edit_rule(tmp_path)
+    denial = Counterexample(rule.root, "", rule.operation, original.name, "no")
+    original.unlink()
+    store.withdraw((denial,), ())
+    assert not store.matching(rule.root, "", rule.operation, alias)
+    store.activate(rule.id)
+    store.withdraw((denial,), ())
+    assert store.matching(rule.root, "", rule.operation, alias) == (rule.id,)
+
+
+def test_missing_explicit_session_veto_still_protects_surviving_alias(tmp_path):
+    original, peer = tmp_path / "guide.md", tmp_path / "Guide.md"
+    original.touch()
+    _link_or_skip(original, peer)
+    session = "001122334455"
+    store, shared = _active_edit_rule(tmp_path)
+    local = replace(shared, selector=original.name, pattern=path_pattern(original.name), state="candidate")
+    store.propose([local])
+    store.revoke(local.id, session_id=session)
+    original.unlink()
+    assert not store.matching(shared.root, "", shared.operation, peer.name, session)
+    assert store.matching(shared.root, "", shared.operation, peer.name, "223344556677") == (shared.id,)
+
+
+@pytest.mark.parametrize("name", ["write_file", "edit_file"])
+def test_baseline_requires_one_link_at_match_and_write(tmp_path, name):
+    from chrys.service.tools.approval_targets import approved_targets
+    from chrys.service.tools.builtins.filesystem import _atomic_write
+
+    runtime = SessionEnvironment.capture("001122334455", Workspace.from_cwd(str(tmp_path)))
+    runtime = replace(runtime, platform=replace(runtime.platform, config_dir=tmp_path / "config"))
+    tools = FilesystemTools(runtime).tools()
+    binding = ApprovalReuseBinding(runtime, tools)
+    tool = next(t for t in tools if t.name == name)
+    target = tmp_path / "guide.md"
+    target.write_text("before")
+    operation = "file.overwrite" if name == "write_file" else "file.edit"
+    rule = Rule(str(tmp_path), "", operation, "*.md", path_pattern("*.md"), "candidate", ("yes",))
+    binding.baselines.propose([rule])
+    binding.baselines.activate(rule.id)
+    args = (
+        {"overwrite": True, "content": "after"}
+        if name == "write_file"
+        else {"old_string": "before", "new_string": "after"}
+    )
+    context = FunctionInvocationContext(tool, {"path": target.name, **args})
+    prepared = binding.prepare(context, reusable=True)
+    assert prepared.baseline_ids == (rule.id,)
+    _link_or_skip(target, tmp_path / "unrelated.txt")
+    blocked = binding.prepare(context, reusable=True)
+    assert not blocked.baseline_ids
+    assert blocked.observation is not None
+    with approved_targets(prepared.targets), pytest.raises(ValueError, match="changed after approval"):
+        _atomic_write(str(target), "after")
+    assert target.read_text() == "before"
+    # A normal, independently approved write still uses its native target checks.
+    with approved_targets(blocked.targets):
+        _atomic_write(str(target), "after")
+    assert target.read_text() == "after"
+
+
+@pytest.mark.parametrize("alias,remove", [("Guide.md", True), ("other.md", False)])
+async def test_aliases_do_not_supply_two_independent_approvals(tmp_path, alias, remove):
+    first, second = tmp_path / "guide.md", tmp_path / alias
+    first.touch()
+    _link_or_skip(first, second)
+    a = Example("a", 1, "edit", str(tmp_path), "", "file.edit", first.name, "user", context="recorded")
+    b = replace(a, id="b", turn=2, path=second.name)
+    if remove:
+        second.unlink()
+    model = AsyncMock(
+        side_effect=[json.dumps([{"call": e.id, "selector": "*.md", "duration": "inferred"}]) for e in (a, b)]
+    )
+    assert {r.selector for r in await learn([a, b], "both", model)} == {first.name, second.name}
+
+
+def test_baseline_matches_physical_parent_and_checks_sensitive_destination(tmp_path):
+    from tests.support.symlinks import symlink_or_skip
+
+    root = tmp_path.resolve()
+    docs = root / "docs"
+    docs.mkdir()
+    (docs / "guide.md").touch()
+    git_dir = root / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").touch()
+    symlink_or_skip(root / "alias", docs, target_is_directory=True)
+    symlink_or_skip(root / "settings", git_dir, target_is_directory=True)
+    symlink_or_skip(root / "shortcut.md", docs / "guide.md")
+    runtime = SessionEnvironment.capture("001122334455", Workspace.from_cwd(str(root)))
+    runtime = replace(runtime, platform=replace(runtime.platform, config_dir=root / "config"))
+    tools = FilesystemTools(runtime).tools()
+    binding = ApprovalReuseBinding(runtime, tools)
+    tool = next(t for t in tools if t.name == "edit_file")
+    rules = [
+        Rule(str(root), "", "file.edit", path, path_pattern(path), "candidate", ("yes",))
+        for path in ("docs/*.md", ".git/config", "shortcut.md")
+    ]
+    binding.baselines.propose(rules)
+    for rule in rules:
+        binding.baselines.activate(rule.id)
+
+    def prepare(path):
+        context = FunctionInvocationContext(tool, {"path": path, "old_string": "a", "new_string": "b"})
+        return binding.prepare(context, reusable=True)
+
+    for spelling in ("docs/guide.md", "alias/guide.md", str(docs / "guide.md")):
+        prepared = prepare(spelling)
+        assert prepared.baseline_ids == (rules[0].id,)
+        assert prepared.observation["path"] == "docs/guide.md"
+    assert not prepare("settings/config").baseline_ids
+    assert not prepare("shortcut.md").baseline_ids
+
+
+def test_wildcard_does_not_assume_an_unreadable_spelling_is_missing(tmp_path, monkeypatch):
+    (tmp_path / "README.MD").touch()
+    if (tmp_path / "README.md").exists():
+        pytest.skip("requires a case-sensitive filesystem")
+    store, rule = _active_edit_rule(tmp_path)
+    original = os.lstat
+
+    def unavailable(path, *args, **kwargs):
+        if str(path) == str(tmp_path / "README.md"):
+            raise PermissionError("cannot verify absence")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", unavailable)
+    denial = Counterexample(rule.root, "", rule.operation, "README.MD", "rejected")
+    store.withdraw((denial,), ())
+    assert store.load()[0].state == "revoked"
+
+
+def test_disappearance_during_wildcard_check_keeps_withdrawal(tmp_path, monkeypatch):
+    observed = tmp_path / "README.MD"
+    observed.touch()
+    alternate = tmp_path / "README.md"
+    if alternate.exists():
+        pytest.skip("requires a case-sensitive filesystem")
+    store, rule = _active_edit_rule(tmp_path)
+    original = os.lstat
+
+    def remove_during_lookup(path, *args, **kwargs):
+        if str(path) == str(alternate):
+            observed.unlink(missing_ok=True)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", remove_during_lookup)
+    denial = Counterexample(rule.root, "", rule.operation, observed.name, "rejected")
+    store.withdraw((denial,), ())
+    assert not observed.exists()
+    assert store.load()[0].state == "revoked"
+
+
+def test_rejected_create_does_not_cover_a_distinct_existing_wildcard_spelling(tmp_path):
+    (tmp_path / "README.md").touch()
+    if (tmp_path / "README.MD").exists():
+        pytest.skip("requires a case-sensitive filesystem")
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "", "file.create", "*.md", path_pattern("*.md"), "candidate", ("yes",))
+    store.propose([rule])
+    store.activate(rule.id)
+    store.withdraw((Counterexample(rule.root, "", rule.operation, "README.MD", "no"),), ())
+    assert store.matching(rule.root, "", rule.operation, "notes.md") == (rule.id,)
+
+
+def test_shared_withdrawal_follows_actual_volume_case_behavior(tmp_path):
+    original, peer = tmp_path / "README.MD", tmp_path / "README.md"
+    original.touch()
+    if not peer.exists():
+        peer.touch()
+    same_file = original.samefile(peer)
+    store, rule = _active_edit_rule(tmp_path)
+    store.withdraw((Counterexample(rule.root, "", rule.operation, original.name, "no"),), ())
+    assert store.load()[0].state == ("revoked" if same_file else "active")
