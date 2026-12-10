@@ -496,6 +496,115 @@ def test_negative_timeout_rejected() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "field_path",
+    [
+        "settings.shutdown_grace_seconds",
+        "settings.outbox_retry_age_seconds",
+        "execution.timeout_seconds",
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param(float("-inf"), id="neg_inf"),
+        pytest.param(10**400, id="overflow_int"),
+    ],
+)
+def test_non_finite_float_fields_rejected(field_path: str, value: float | int) -> None:
+    if field_path.startswith("settings."):
+        setting_key = field_path.removeprefix("settings.")
+        raw: dict[str, object] = {
+            "version": 1,
+            "settings": {setting_key: value},
+            "hooks": [],
+        }
+    else:
+        raw = {
+            "version": 1,
+            "hooks": [
+                {
+                    "id": "x",
+                    "event": "session_start",
+                    "run": {"type": "command", "argv": ["/bin/true"]},
+                    "execution": {"timeout_seconds": value},
+                }
+            ],
+        }
+    with pytest.raises(HooksConfigError, match=re.escape(f"{field_path} must be a finite number")):
+        parse_hooks_dict(raw)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "literal"),
+    [
+        pytest.param("yaml", ".nan", id="yaml-nan"),
+        pytest.param("yaml", ".inf", id="yaml-inf"),
+        pytest.param("yaml", "-.inf", id="yaml-neg-inf"),
+        pytest.param("json", "NaN", id="json-nan"),
+        pytest.param("json", "Infinity", id="json-inf"),
+        pytest.param("json", "-Infinity", id="json-neg-inf"),
+    ],
+)
+@pytest.mark.parametrize(
+    "field_path",
+    [
+        "settings.shutdown_grace_seconds",
+        "settings.outbox_retry_age_seconds",
+        "execution.timeout_seconds",
+    ],
+)
+def test_load_hooks_file_rejects_non_finite_literals(
+    tmp_path: Path, suffix: str, literal: str, field_path: str
+) -> None:
+    path = tmp_path / f"hooks.{suffix}"
+    if suffix == "yaml":
+        if field_path.startswith("settings."):
+            key = field_path.removeprefix("settings.")
+            text = f"version: 1\nsettings:\n  {key}: {literal}\nhooks: []\n"
+        else:
+            text = (
+                "version: 1\nhooks:\n  - id: x\n    event: session_start\n"
+                f"    run: {{type: command, argv: [/bin/true]}}\n    execution: {{timeout_seconds: {literal}}}\n"
+            )
+    else:
+        if field_path.startswith("settings."):
+            key = field_path.removeprefix("settings.")
+            text = f'{{"version": 1, "settings": {{"{key}": {literal}}}, "hooks": []}}'
+        else:
+            text = (
+                '{"version": 1, "hooks": [{"id": "x", "event": "session_start", '
+                '"run": {"type": "command", "argv": ["/bin/true"]}, '
+                f'"execution": {{"timeout_seconds": {literal}}}}}]}}'
+            )
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(HooksConfigError, match=re.escape(f"{field_path} must be a finite number")):
+        load_hooks_file(path)
+
+
+def test_finite_float_boundary_values_load(tmp_path: Path) -> None:
+    path = tmp_path / "hooks.yaml"
+    path.write_text(
+        "version: 1\n"
+        "settings:\n"
+        "  shutdown_grace_seconds: 0\n"
+        "  outbox_retry_age_seconds: 0\n"
+        "hooks:\n"
+        "  - id: x\n"
+        "    event: session_start\n"
+        "    run: {type: command, argv: [/bin/true]}\n"
+        "    execution:\n"
+        "      timeout_seconds: 0.5\n",
+        encoding="utf-8",
+    )
+    loaded = load_hooks_file(path)
+    assert loaded.settings.shutdown_grace_seconds == 0.0
+    assert loaded.settings.outbox_retry_age_seconds == 0.0
+    assert loaded.hooks[0].execution.timeout_seconds == 0.5
+
+
 def test_invalid_enabled_type_rejected() -> None:
     with pytest.raises(HooksConfigError, match="'enabled' must be a boolean"):
         parse_hooks_dict(

@@ -583,3 +583,62 @@ def test_no_hooks_file_anywhere_fails(tmp_path: Path) -> None:
 
     assert _codes(report) == [("error", "no_config")]
     assert report.files == ()
+
+
+@pytest.mark.parametrize("field_name", ["shutdown_grace_seconds", "outbox_retry_age_seconds"])
+@pytest.mark.parametrize("literal", [".nan", ".inf", "-.inf"])
+def test_non_finite_settings_floats_fail_validation(tmp_path: Path, field_name: str, literal: str) -> None:
+    report = _check(
+        tmp_path,
+        f"""
+        version: 1
+        settings:
+          {field_name}: {literal}
+        hooks: []
+        """,
+    )
+
+    assert not report.passed
+    assert report.files[0].hooks_file is None
+    assert _codes(report) == [("error", "schema")]
+    assert f"settings.{field_name} must be a finite number" in report.diagnostics[0].message
+
+
+def test_non_finite_hook_timeout_fails_validation_with_entry_context(tmp_path: Path) -> None:
+    report = _check(
+        tmp_path,
+        """
+        version: 1
+        hooks:
+          - id: fine
+            event: after_turn
+            run: {type: shell, shell: s}
+          - id: bad-timeout
+            event: after_turn
+            run: {type: shell, shell: s}
+            execution: {timeout_seconds: .nan}
+        """,
+    )
+
+    assert not report.passed
+    assert report.files[0].hooks_file is None
+    schema = [diagnostic for diagnostic in report.diagnostics if diagnostic.code == "schema"]
+    assert len(schema) == 1
+    assert schema[0].entry == 1
+    assert schema[0].hook_id == "bad-timeout"
+    assert schema[0].line == 6
+    assert "execution.timeout_seconds must be a finite number" in schema[0].message
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity"])
+def test_non_finite_json_settings_fails_validation(tmp_path: Path, literal: str) -> None:
+    path = _write(
+        tmp_path / "hooks" / "hooks.json",
+        f'{{"version": 1, "settings": {{"shutdown_grace_seconds": {literal}}}, "hooks": []}}',
+    )
+    report = check_path(path, config_dir=tmp_path / "config")
+
+    assert not report.passed
+    assert report.files[0].hooks_file is None
+    assert _codes(report) == [("error", "schema")]
+    assert "settings.shutdown_grace_seconds must be a finite number" in report.diagnostics[0].message

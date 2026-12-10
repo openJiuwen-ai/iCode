@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields, replace
@@ -735,7 +736,15 @@ def _float_field(value: Any, path: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         msg = f"{path} must be a number, got {value!r}"
         raise HooksConfigError(msg)
-    return float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        msg = f"{path} must be a finite number, got {value!r}"
+        raise HooksConfigError(msg) from exc
+    if not math.isfinite(result):
+        msg = f"{path} must be a finite number, got {value!r}"
+        raise HooksConfigError(msg)
+    return result
 
 
 def _int_field(value: Any, path: str) -> int:
