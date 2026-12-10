@@ -23,7 +23,7 @@ import copy
 import itertools
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -205,10 +205,12 @@ class HookManager:
         *,
         file: HooksFile | MergedHooksFile,
         hooks_dir: Path,
+        failed_sources: Iterable[tuple[str, str]] = (),
     ) -> None:
         if isinstance(file, HooksFile):
             file = MergedHooksFile.from_single(file)
         self._file = file
+        self._failed_sources: frozenset[tuple[str, str]] = frozenset(failed_sources)
         self._hook_sources = _hook_sources(file)
         self._hook_source_paths = _hook_source_paths(file)
         self._hooks_by_id = _hooks_by_id(file.hooks)
@@ -261,6 +263,10 @@ class HookManager:
     @property
     def hooks_dir(self) -> Path:
         return self._hooks_dir
+
+    @property
+    def failed_sources(self) -> frozenset[tuple[str, str]]:
+        return self._failed_sources
 
     @property
     def file(self) -> MergedHooksFile:
@@ -1059,16 +1065,18 @@ class HookManager:
         return queued
 
     def _is_deferred_recovery_job(self, job: OutboxJob) -> bool:
-        if not self._file.failed_sources:
+        if not self._failed_sources:
             return False
         if not job.hook_source:
             return True
-        for failed_scope, failed_path in self._file.failed_sources:
+        for failed_scope, failed_path in self._failed_sources:
             if job.hook_source != failed_scope:
                 continue
+            if failed_scope == "global":
+                return True
             if not failed_path or not job.hook_source_path:
                 return True
-            if job.hook_source_path == failed_path or same_hooks_file(Path(job.hook_source_path), Path(failed_path)):
+            if _matches_failed_source_path(Path(job.hook_source_path), Path(failed_path)):
                 return True
         return False
 
@@ -1461,6 +1469,31 @@ def _hooks_by_recovery_key(
             continue
         keyed[(hook.id, source, source_path)] = hook
     return keyed
+
+
+def _matches_failed_source_path(job_path: Path, failed_path: Path) -> bool:
+    if str(job_path) == str(failed_path) or job_path == failed_path or failed_path in job_path.parents:
+        return True
+    try:
+        if same_hooks_file(job_path, failed_path):
+            return True
+    except RuntimeError:
+        pass
+    try:
+        resolved_failed = failed_path.resolve()
+        resolved_job = job_path.resolve()
+    except OSError, RuntimeError:
+        return False
+    if resolved_job == resolved_failed or resolved_failed in resolved_job.parents:
+        return True
+    if failed_path.exists():
+        for parent in job_path.parents:
+            try:
+                if same_hooks_file(parent, failed_path):
+                    return True
+            except RuntimeError:
+                continue
+    return False
 
 
 def _hooks_by_id(hooks: list[HookConfig]) -> dict[str, list[HookConfig]]:

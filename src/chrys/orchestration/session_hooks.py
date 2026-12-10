@@ -12,6 +12,7 @@ from chrys.foundation.i18n import DisplayBlock, DisplayPath, msg
 from chrys.foundation.platform import conventional_config_dir, get_platform
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
     from chrys.foundation.events.bus import EventBus
@@ -57,6 +58,7 @@ class StrictHooks:
 
     merged: MergedHooksFile
     problems: tuple[HookFileProblem, ...]
+    failed_sources: frozenset[tuple[str, str]] = frozenset()
 
 
 def _read_hooks_folder(hooks_dir: Path, *named: Path) -> tuple[HooksFile | None, tuple[HookFileProblem, ...]]:
@@ -105,7 +107,7 @@ def read_hooks_strict(*, workdir: str, workdir_hooks_enabled: bool) -> StrictHoo
             failed_sources.add(("workdir", workdir_problems[0].path))
         problems = (*workdir_problems, *problems)
     return StrictHooks(
-        merge_hooks_files(workdir=workdir_hooks, global_=global_hooks, failed_sources=failed_sources), problems
+        merge_hooks_files(workdir=workdir_hooks, global_=global_hooks), problems, frozenset(failed_sources)
     )
 
 
@@ -146,13 +148,16 @@ class SessionHookFactory:
         failed_sources: set[tuple[str, str]] = set()
 
         global_hooks: HooksFile | None = None
+        global_candidate = ""
         try:
+            candidates = hooks_file_candidates(config_dir / "hooks")
+            if candidates:
+                global_candidate = str(candidates[0])
             global_hooks = load_hooks_dir(config_dir)
             if not global_hooks.source:
                 global_hooks = None
         except (HooksConfigError, OSError) as exc:
-            candidates = hooks_file_candidates(config_dir / "hooks")
-            failed_sources.add(("global", str(candidates[0]) if candidates else ""))
+            failed_sources.add(("global", global_candidate))
             detail = hooks_config_problem(exc) if isinstance(exc, HooksConfigError) else str(exc)
             await self._bus.publish(
                 Warning(
@@ -166,12 +171,15 @@ class SessionHookFactory:
             global_hooks = None
 
         workdir_hooks: HooksFile | None = None
+        workdir_candidate = ""
         try:
             if workdir_hooks_enabled:
+                candidates = hooks_file_candidates(workdir_hooks_dir(root))
+                if candidates:
+                    workdir_candidate = str(candidates[0])
                 workdir_hooks = load_workdir_hooks(root)
         except (HooksConfigError, OSError) as exc:
-            candidates = hooks_file_candidates(workdir_hooks_dir(root))
-            failed_sources.add(("workdir", str(candidates[0]) if candidates else ""))
+            failed_sources.add(("workdir", workdir_candidate))
             detail = hooks_config_problem(exc) if isinstance(exc, HooksConfigError) else str(exc)
             await self._bus.publish(
                 Warning(
@@ -186,10 +194,7 @@ class SessionHookFactory:
             )
             workdir_hooks = None
 
-        if failed_sources:
-            merged = merge_hooks_files(workdir=workdir_hooks, global_=global_hooks, failed_sources=failed_sources)
-        else:
-            merged = merge_hooks_files(workdir=workdir_hooks, global_=global_hooks)
+        merged = merge_hooks_files(workdir=workdir_hooks, global_=global_hooks)
         for loaded in (merged.workdir, merged.global_):
             if loaded is None:
                 continue
@@ -208,14 +213,20 @@ class SessionHookFactory:
                         request_id=request_id,
                     )
                 )
-        return self.manager_for(merged)
+        return self.manager_for(merged, failed_sources=failed_sources)
 
-    def manager_for(self, merged: MergedHooksFile) -> HookManager | None:
+    def manager_for(
+        self, merged: MergedHooksFile, *, failed_sources: Iterable[tuple[str, str]] = ()
+    ) -> HookManager | None:
         """The manager running *merged*: None when no hooks file exists, so hooks stay a true no-op."""
         from chrys.service.hooks.manager import HookManager
 
         if not merged.sources:
             return None
-        manager = HookManager(file=merged, hooks_dir=get_platform().config_dir / "hooks")
+        manager = HookManager(
+            file=merged,
+            hooks_dir=get_platform().config_dir / "hooks",
+            failed_sources=failed_sources,
+        )
         manager.confirmations = self._confirmations
         return manager

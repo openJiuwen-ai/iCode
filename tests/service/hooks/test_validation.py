@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from chrys.foundation.platform import script_commands
+from chrys.service.hooks import loader as loader_module
 from chrys.service.hooks import validation
 from chrys.service.hooks.loader import HookEntryError, HooksConfigError, load_hooks_file, parse_hooks_dict
 from chrys.service.hooks.validation import (
@@ -668,3 +669,21 @@ def test_oversized_json_and_yaml_hex_integers_fail_validation_cleanly(tmp_path: 
     assert yaml_report.files[0].hooks_file is None
     assert _codes(yaml_report) == [("error", "schema")]
     assert "execution.timeout_seconds must be a finite number" in yaml_report.diagnostics[0].message
+
+
+def test_deeply_nested_json_reports_syntax_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _write(tmp_path / "hooks" / "hooks.json", "{}")
+
+    def _raise_recursion(_text: str) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(loader_module.json, "loads", _raise_recursion)
+
+    report = check_path(path, config_dir=tmp_path / "config")
+
+    assert not report.passed
+    assert report.files[0].hooks_file is None
+    assert _codes(report) == [("error", "syntax")]
+    assert "nested too deeply" in report.diagnostics[0].message
+    assert report.diagnostics[0].line is None
+    assert report.diagnostics[0].column is None

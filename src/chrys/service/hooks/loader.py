@@ -124,6 +124,9 @@ def parse_hooks_text(text: str, path: Path) -> Any:
             return json.loads(text)
         except json.JSONDecodeError:
             raise
+        except RecursionError as exc:
+            msg = "a JSON value is nested too deeply"
+            raise HooksSyntaxError(msg) from exc
         except ValueError as exc:
             msg = "a JSON number exceeds the supported digit limit"
             raise HooksSyntaxError(msg) from exc
@@ -185,8 +188,6 @@ def workdir_hooks_dir(workdir: Path) -> Path:
 def merge_hooks_files(
     workdir: HooksFile | None,
     global_: HooksFile | None,
-    *,
-    failed_sources: Iterable[tuple[str, str]] = (),
 ) -> MergedHooksFile:
     """Combine a working-directory and a global-level :class:`HooksFile`.
 
@@ -227,7 +228,6 @@ def merge_hooks_files(
         settings=settings,
         hooks=hooks,
         sources=sources,
-        failed_sources=frozenset(failed_sources),
     )
 
 

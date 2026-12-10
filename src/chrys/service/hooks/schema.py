@@ -398,8 +398,6 @@ class MergedHooksFile:
     source was found. Used for log lines and the TUI screen; not used
     for any decision logic."""
 
-    failed_sources: frozenset[tuple[str, str]] = field(default_factory=frozenset)
-
     @classmethod
     def from_single(cls, file: HooksFile, *, as_workdir: bool = False) -> MergedHooksFile:
         """Wrap a single :class:`HooksFile` as a :class:`MergedHooksFile`.

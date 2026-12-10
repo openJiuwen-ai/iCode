@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from chrys.service.hooks import loader as loader_module
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.loader import (
     HooksConfigError,
@@ -958,3 +959,16 @@ def test_merge_settings_default_fallback() -> None:
     )
     assert merged.settings.shutdown_grace_seconds == 5.0
     assert merged.settings.max_parallel_hooks == 4
+
+
+def test_deeply_nested_json_raises_hooks_config_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "hooks.json"
+    path.write_text("{}", encoding="utf-8")
+
+    def _raise_recursion(_text: str) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(loader_module.json, "loads", _raise_recursion)
+
+    with pytest.raises(HooksConfigError, match="nested too deeply"):
+        load_hooks_file(path)

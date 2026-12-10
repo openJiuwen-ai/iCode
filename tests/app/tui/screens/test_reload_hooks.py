@@ -277,6 +277,67 @@ def test_the_same_workdir_and_global_files_read_as_unchanged(tmp_path):
     assert not hooks_unchanged(running, read_hooks_strict(workdir=str(workdir), workdir_hooks_enabled=False).merged)
 
 
+async def test_deleting_a_failed_workdir_file_reads_as_unchanged(tmp_path):
+    workdir = tmp_path / "workdir"
+    workdir_file = workdir / ".chrys" / "hooks" / "hooks.json"
+    write_hooks(global_hooks(), blocks_reading("global-rule"))
+    workdir_file.parent.mkdir(parents=True, exist_ok=True)
+    workdir_file.write_text("{not json", encoding="utf-8")
+
+    running = await SessionHookFactory(EventBus())(
+        workdir=str(workdir),
+        workdir_hooks_enabled=True,
+        session_id="s1",
+    )
+
+    assert running is not None
+    assert ("workdir", str(workdir_file)) in running.failed_sources
+
+    workdir_file.unlink()
+    after = read_hooks_strict(workdir=str(workdir), workdir_hooks_enabled=True)
+
+    assert not after.problems
+    assert not after.failed_sources
+    assert hooks_unchanged(running, after.merged)
+
+
+async def test_deleting_a_failed_workdir_file_on_reload_keeps_manager_and_running_async_hook(
+    agent_engine, tmp_path, monkeypatch
+):
+    entered, release, finished = tmp_path / "entered", tmp_path / "release", tmp_path / "finished"
+    body = waits_for(entered, release)
+    body[-1] += f"\npathlib.Path({str(finished)!r}).write_text('x')\n"
+    write_hooks(
+        global_hooks(),
+        {
+            "id": "slow",
+            "event": "session_start",
+            "run": {"type": "command", "argv": body},
+            "execution": {"mode": "async", "timeout_seconds": 30},
+        },
+        settings={"shutdown_grace_seconds": 0.1},
+    )
+    workdir_hooks().parent.mkdir(parents=True, exist_ok=True)
+    workdir_hooks().write_text("{not json", encoding="utf-8")
+
+    async with hook_session(agent_engine, tmp_path, monkeypatch, trusted=True) as session:
+        running = manager(session)
+        assert running is not None
+        drains = count_drains(monkeypatch, running)
+        await wait_for(
+            entered.exists, pilot=session.pilot, timeout=ENGINE_TURN_TIMEOUT, description="async hook running"
+        )
+        workdir_hooks().unlink()
+
+        await reloaded(session)
+
+        assert manager(session) is running and not drains
+        release.write_text("x", encoding="utf-8")
+        await wait_for(
+            finished.exists, pilot=session.pilot, timeout=ENGINE_TURN_TIMEOUT, description="async hook finished"
+        )
+
+
 async def test_the_same_content_keeps_the_manager_and_a_running_async_hook(agent_engine, tmp_path, monkeypatch):
     entered, release, finished = tmp_path / "entered", tmp_path / "release", tmp_path / "finished"
     body = waits_for(entered, release)
