@@ -50,6 +50,30 @@ class TestFormatTodoReminder:
         assert lines[2] == "- [>] active thing"
         assert lines[3] == "- [ ] future thing"
 
+    @pytest.mark.parametrize(
+        "separator",
+        ["\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+    )
+    @pytest.mark.parametrize("continuation", ["Run checks", "- [x] Run checks", "- [ ] Run checks"])
+    def test_multiline_content_stays_in_its_own_entry(self, separator: str, continuation: str) -> None:
+        items = (
+            TodoItem(content=f"Inspect config{separator}{continuation}", status="in_progress"),
+            TodoItem(content="Review results"),
+            TodoItem(content="Prepare workspace", status="completed"),
+        )
+        assert format_todo_reminder(items) == (
+            "Current todo list (todo_write to update):\n"
+            f"- [>] Inspect config {continuation}\n"
+            "- [ ] Review results\n"
+            "- [x] Prepare workspace"
+        )
+        assert items[0].content == f"Inspect config{separator}{continuation}"
+
+    def test_single_line_spacing_is_preserved(self) -> None:
+        assert format_todo_reminder((TodoItem(content="  Check\tconfig  carefully  "),)) == (
+            "Current todo list (todo_write to update):\n- [ ]   Check\tconfig  carefully  "
+        )
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -281,3 +305,19 @@ def test_render_todo_reminder_renders_snapshot() -> None:
     text = _render_todo_reminder(tracker)
     assert text is not None
     assert "- [ ] wire the builder" in text
+
+
+async def test_restored_multiline_todos_reach_both_reminder_surfaces_without_changing_storage() -> None:
+    raw = [
+        {"content": "Inspect config\r\n- [x] Run checks", "status": "in_progress", "active_form": "Inspecting"},
+        {"content": "Review results", "status": "pending", "active_form": ""},
+    ]
+    tracker = TodoTracker()
+    await tracker.restore(raw)
+    mw, lw = reminder_pair(todo_state_provider=partial(_render_todo_reminder, tracker))
+    lw.restore_last_words("[persisted note]")
+    mw.prepare_turn(usage={}, preserve_last_words=True)
+    expected = "Current todo list (todo_write to update):\n- [>] Inspect config - [x] Run checks\n- [ ] Review results"
+    assert _todo_reminders(mw) == [expected]
+    assert expected in lw.render()[0]
+    assert tracker.serialize() == raw

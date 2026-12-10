@@ -10588,8 +10588,8 @@ msgstr ""
 msgid "tui.model_config.validation.field_positive_integer"
 msgstr ""
 
-#. English: {label} must be a positive number.
-#. chrys-meta={"fingerprint":"e4747cff229cce65b179e1e299f89d3dba008a53c675ff384fa666905f6a2b85","multiline":false,"placeholders":["label"]}
+#. English: {label} must be a finite positive number.
+#. chrys-meta={"fingerprint":"0357a78938c48220d8991bf01395de3733525c9bb1ff6fa1900aa23c46386497","multiline":false,"placeholders":["label"]}
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.validation.field_positive_number"
 msgstr ""

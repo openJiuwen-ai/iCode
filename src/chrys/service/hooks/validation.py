@@ -32,6 +32,7 @@ from chrys.service.hooks.events import GATED_EVENTS, TOOL_EVENTS
 from chrys.service.hooks.loader import (
     HookEntryError,
     HooksConfigError,
+    HooksSyntaxError,
     attach_source,
     blocking_durable_warning,
     broad_before_tool_call_warning,
@@ -245,6 +246,9 @@ def _check_file(source: HooksSource, profiles: frozenset[str]) -> _FileCheck:
         return check
     except json.JSONDecodeError as exc:
         check.report("error", "syntax", exc.msg, line=exc.lineno, column=exc.colno)
+        return check
+    except HooksSyntaxError as exc:
+        check.report("error", "syntax", str(exc))
         return check
 
     entries = raw.get("hooks") if isinstance(raw, dict) else None

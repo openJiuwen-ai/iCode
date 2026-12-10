@@ -402,7 +402,7 @@ class AgentLoader:
         if (hooks.problems and old is not None) or hooks_unchanged(old, hooks.merged):
             return old
         factory = SessionHookFactory(self._bus, confirmations=self._hook_confirmations)
-        manager = factory.manager_for(hooks.merged)
+        manager = factory.manager_for(hooks.merged, failed_sources=hooks.failed_sources)
         if manager is not None:
             manager.trajectory_context_provider = self._trajectory_recorder.context
             wire_hook_reporting(manager, self._bus, session_id=self._session.session_id or "", run_log=self._hook_runs)

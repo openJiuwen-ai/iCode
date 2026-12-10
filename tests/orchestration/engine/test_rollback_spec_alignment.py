@@ -31,6 +31,10 @@ from tests.support.rollback_spec import SpecClient, answer, ask, drain, start_en
 from tests.support.tool_packs import install_tools
 from tests.support.waiting import wait_for
 
+# Full collections during a turn must not spend its wait budget walking
+# earlier tests' retained heaps. This test's own allocations remain collectible.
+pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
+
 
 def texts(engine, role):
     return [message.text for message in engine.history_messages if message.role == role and message.text]

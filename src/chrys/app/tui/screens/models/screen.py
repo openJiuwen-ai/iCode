@@ -366,7 +366,7 @@ _HTTP_READ_TIMEOUT_LABEL = msg(
 )
 _FIELD_POSITIVE_NUMBER = msg(
     "tui.model_config.validation.field_positive_number",
-    fallback="{label} must be a positive number.",
+    fallback="{label} must be a finite positive number.",
 )
 _FIELD_VALID_NUMBER = msg(
     "tui.model_config.validation.field_valid_number",
@@ -2368,7 +2368,9 @@ class ModelConfigScreen(BaseDialog[str]):
             if val:
                 try:
                     f = float(val)
-                    if f <= 0:
+                    # ``nan`` and ``inf`` compare false against every bound, so
+                    # they need an explicit finiteness test before the range one.
+                    if not math.isfinite(f) or f <= 0:
                         errors.append(self._render_toast(_FIELD_POSITIVE_NUMBER.bind(label=label)))
                 except ValueError:
                     errors.append(self._render_toast(_FIELD_VALID_NUMBER.bind(label=label)))
