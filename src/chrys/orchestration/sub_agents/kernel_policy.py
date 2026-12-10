@@ -11,7 +11,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, cast
 
-from chrys.foundation.errors import clean_error_message, failure_facts
+from chrys.foundation.errors import (
+    clean_error_message,
+    failure_facts,
+    format_exception_log_summary,
+    redact_single_line_log_text,
+)
 from chrys.foundation.errors.display import display_fields
 from chrys.foundation.events.types import (
     InvocationPaused,
@@ -406,7 +411,7 @@ class KernelSubAgentPolicy:
                 "Sub-agent '%s' (inv=%s) stalled — pausing: %s",
                 self._tool_name,
                 self._invocation_id,
-                self._last_error,
+                format_exception_log_summary(exc),
             )
 
         else:
@@ -421,7 +426,7 @@ class KernelSubAgentPolicy:
                 self._tool_name,
                 self._invocation_id,
                 self._failure_reason.value,
-                self._last_error,
+                format_exception_log_summary(e),
             )
 
     @property
@@ -603,7 +608,6 @@ class KernelSubAgentPolicy:
         status: str,
         result: str = "",
         failure_reason: str = "",
-        last_error: str = "",
         ended: bool = False,
     ) -> bool:
         """Best-effort audit-log update for this invocation.
@@ -626,7 +630,6 @@ class KernelSubAgentPolicy:
                     state=self._history.state(),
                     result=result,
                     failure_reason=failure_reason,
-                    last_error=last_error,
                     ended=ended,
                 ):
                     if ended:
@@ -634,8 +637,13 @@ class KernelSubAgentPolicy:
                         if self._terminal_audit_callback is not None:
                             self._terminal_audit_callback()
                     return True
-            except Exception:
-                logger.debug("sub-agent audit log update failed for invocation %s", self._invocation_id, exc_info=True)
+            except Exception as exc:
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "sub-agent audit log update failed for invocation %s: %s",
+                        self._invocation_id,
+                        format_exception_log_summary(exc),
+                    )
             if not ended:
                 return False
         logger.warning(
@@ -711,7 +719,7 @@ class KernelSubAgentPolicy:
             "created_at": now,
             "paused_at": now,
             "failure_reason": (self._failure_reason.value if self._failure_reason else ""),
-            "last_error": self._last_error,
+            "last_error": redact_single_line_log_text(self._last_error),
             "retry_attempts_total": self._retry_attempts_total,
         }
 
@@ -725,8 +733,10 @@ class KernelSubAgentPolicy:
                 path,
                 json.dumps(self._serialize_state(), indent=2, allow_nan=False),
             )
-        except OSError as e:
-            logger.warning("Failed to persist paused sub-agent %s: %s", self._invocation_id, e)
+        except OSError as exc:
+            logger.warning(
+                "Failed to persist paused sub-agent %s: %s", self._invocation_id, format_exception_log_summary(exc)
+            )
 
     def _queue_persisted_cleanup_if_terminal(self) -> None:
         """Queue the pause record for deletion once parent session save succeeds."""
@@ -799,7 +809,6 @@ class KernelSubAgentPolicy:
                         status="completed",
                         result=error_text,
                         failure_reason="empty_output",
-                        last_error=error_text,
                         ended=True,
                     )
                     return error_text
@@ -824,7 +833,6 @@ class KernelSubAgentPolicy:
         await self._write_log(
             status="paused",
             failure_reason=self._failure_reason.value if self._failure_reason else "",
-            last_error=self._last_error,
         )
 
     def pause_event(self) -> InvocationPaused:
@@ -869,9 +877,7 @@ class KernelSubAgentPolicy:
             text = tool_error(
                 "sub_agent_failed", f"sub-agent '{self._tool_name}' failed — {self._last_error}", details=details
             )
-        await self._write_log(
-            status=status, result=text, failure_reason=reason, last_error=self._last_error, ended=True
-        )
+        await self._write_log(status=status, result=text, failure_reason=reason, ended=True)
         return text
 
     def latch_abort(self, cause: AbortCause) -> None:
@@ -897,14 +903,13 @@ class KernelSubAgentPolicy:
             await self._shell.publish_cascade_event()
         else:
             self._shell.set_status(SubAgentStatus.ABORTED)
-            await self._write_log(status="cancelled", result="cancelled", last_error="cancelled", ended=True)
+            await self._write_log(status="cancelled", ended=True)
 
     async def before_cascade_event(self) -> None:
         await self._write_log(
             status="cascade_aborted",
             result="cancelled by parent interrupt",
             failure_reason="cascade_aborted",
-            last_error="cancelled by parent interrupt",
             ended=True,
         )
 

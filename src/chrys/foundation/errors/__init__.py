@@ -4,9 +4,10 @@
 
 Provider and network failures are classified here, once: retry policy
 (:func:`is_retryable`), semantic predicates and user-facing descriptions all
-read :func:`classify_error`.  Don't add another chain walk or phrase table
-elsewhere.  :func:`clean_error_message` stays the raw English text for the
-model, logs, ACP and headless output.
+read :func:`classify_error`.  Don't add another classification walk or phrase
+table elsewhere.  :func:`clean_error_message` stays the raw English text for
+the model, ACP and headless output; log sinks use
+:func:`format_exception_log_summary` / :func:`format_exception_traceback_for_log`.
 """
 
 from __future__ import annotations
@@ -36,11 +37,26 @@ from .provider import (
     ProviderSignal,
     in_band_failure_retryable,
 )
+from .redaction import (
+    REDACTED,
+    format_exception_diagnostic,
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+    redact_http_header_value,
+    redact_http_headers,
+    redact_sensitive_text,
+    redact_single_line_log_text,
+    redact_structured_log_data,
+    redact_url_for_http_log,
+    redact_url_for_log,
+    safe_exception_text,
+)
 from .route import ROUTE_EXTENSION_KEY, Origin, RouteFacts, origin_of, route_of
 
 __all__ = [
     "EMPTY_EXCEPTION_MESSAGES",
     "NON_RETRYABLE_PROVIDER_ERROR_CODES",
+    "REDACTED",
     "RETRYABLE_PHRASES",
     "RETRYABLE_STATUS_CODES",
     "RETRYABLE_TYPE_NAMES",
@@ -57,6 +73,9 @@ __all__ = [
     "clean_error_message",
     "context_overflow_limit",
     "failure_facts",
+    "format_exception_diagnostic",
+    "format_exception_log_summary",
+    "format_exception_traceback_for_log",
     "in_band_failure_retryable",
     "invalidates_continuation_token",
     "is_blank_response",
@@ -68,5 +87,13 @@ __all__ = [
     "iter_explicit_graph",
     "may_be_context_overflow",
     "origin_of",
+    "redact_http_header_value",
+    "redact_http_headers",
+    "redact_sensitive_text",
+    "redact_single_line_log_text",
+    "redact_structured_log_data",
+    "redact_url_for_http_log",
+    "redact_url_for_log",
     "route_of",
+    "safe_exception_text",
 ]

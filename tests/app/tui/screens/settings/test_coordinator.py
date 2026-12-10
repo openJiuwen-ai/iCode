@@ -516,17 +516,12 @@ async def test_reopening_during_the_final_flush_defers_the_reload_too(monkeypatc
 
 async def test_confirm_pushes_a_warning_confirm_dialog_and_relays_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
     from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
+    from chrys.app.tui.screens.settings.rows import confirm_message_for
 
     h = _Harness(monkeypatch)
     answers: list[bool] = []
 
-    message = msg(
-        "tui.settings.confirm.raw_http_capture",
-        fallback=(
-            "This writes raw model HTTP requests and responses in plain text to <session>/llm_raw_http.jsonl,"
-            " including sensitive data in the requests such as API keys. Continue?"
-        ),
-    ).bind()
+    message = confirm_message_for("log.raw_http_capture")
     h.coordinator.confirm(message, answers.append)
 
     assert len(h.view.pushed) == 1
@@ -534,7 +529,7 @@ async def test_confirm_pushes_a_warning_confirm_dialog_and_relays_the_answer(mon
     assert isinstance(dialog, ConfirmDialog)
     assert dialog._title == "确认设置"
     assert dialog._message == (
-        "这会将模型的原始 HTTP 请求和响应以明文写入 <session>/llm_raw_http.jsonl，包括请求中的 API 密钥等敏感信息。是否继续？"  # noqa: RUF001
+        "将以明文把提示词、输出及 URL/请求头/请求体凭据写入 <session>/llm_raw_http.jsonl。是否继续？"  # noqa: RUF001
     )
     assert dialog._confirm_label == "继续"
     assert dialog._cancel_label == "取消"
@@ -624,3 +619,89 @@ async def test_an_external_reload_prunes_desired_but_keeps_the_dirty_flag(monkey
     assert h.coordinator._desired == {}
     assert h.coordinator.reload_dirty() is True
     assert h.dialog.reprojections == 2
+
+
+async def test_projection_includes_debounced_cleanup_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _Harness(monkeypatch)
+    harness.coordinator.schedule_persist({"mutations.snapshot.max_idle_days": 7})
+    assert harness.coordinator.projected_value("mutations.snapshot.max_idle_days") == 7
+    await harness.queue.flush()
+
+
+async def test_cleanup_edit_uses_write_receipt_and_rechecks_after_confirmation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from chrys.foundation.config.settings_store import persist
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.config.yaml_store import lock_path_for
+    from chrys.foundation.util.lock import FileLock
+
+    h = _Harness(monkeypatch)
+    monkeypatch.setattr(settings_persistence, "persist", persist)
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    settings = user_settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    original = tmp_path / "old"
+    replacement = tmp_path / "new"
+    assert persist({"storage.session_root_dir": str(original)}).ok
+
+    update = {"mutations.snapshot.max_idle_days": 7}
+    receipts: list[PersistResult | None] = []
+    with FileLock(lock_path_for(settings), timeout=0.1):
+        h.coordinator.schedule_cleanup_edit(update, receipts.append)
+        await asyncio.sleep(0)
+        assert receipts == []
+        assert h.failures == []
+
+    assert await h.queue.flush()
+    first = receipts[-1]
+    assert first is not None
+    expected = (7, str(original.resolve() / "sessions"))
+    assert first.cleanup_confirmation == (expected,)
+    assert "max_idle_days" not in settings.read_text(encoding="utf-8")
+
+    # A different writer changes the target while the confirmation is visible.
+    assert (await asyncio.to_thread(persist, {"storage.session_root_dir": str(replacement)})).ok
+    h.coordinator.schedule_persist({"ui.theme": "textual-dark"})
+    h.coordinator.schedule_cleanup_edit(update, receipts.append, confirmed=first.cleanup_confirmation)
+    assert await h.queue.flush()
+    second = receipts[-1]
+    assert second is not None
+    assert second.cleanup_confirmation == ((7, str(replacement.resolve() / "sessions")),)
+    content = settings.read_text(encoding="utf-8")
+    assert "textual-dark" in content
+    assert "max_idle_days" not in content
+
+    h.coordinator.schedule_cleanup_edit(update, receipts.append, confirmed=second.cleanup_confirmation)
+    assert await h.queue.flush()
+    saved = receipts[-1]
+    assert saved is not None and saved.ok
+    assert saved.written == update
+    assert h.failures == [] and h.rejected == []
+
+
+@pytest.mark.parametrize("submitted_before_close", [False, True])
+async def test_cleanup_edit_that_needs_confirmation_reports_unsaved_on_close(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, submitted_before_close: bool
+) -> None:
+    from chrys.foundation.config.settings_store import persist
+    from chrys.foundation.config.user_settings import user_settings_path
+
+    h = _Harness(monkeypatch)
+    monkeypatch.setattr(settings_persistence, "persist", persist)
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    settings = user_settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    assert persist({"storage.session_root_dir": str(tmp_path / "sessions-root")}).ok
+    original = settings.read_bytes()
+    receipts: list[PersistResult | None] = []
+    h.coordinator.schedule_cleanup_edit(
+        {"mutations.snapshot.max_idle_days": 7}, receipts.append, allow_confirm=submitted_before_close
+    )
+    await h.close_and_settle()
+
+    [rejected] = h.rejected
+    assert rejected.cleanup_confirmation_message() is not None
+    assert receipts == [None]
+    assert not h.view.pushed
+    assert settings.read_bytes() == original

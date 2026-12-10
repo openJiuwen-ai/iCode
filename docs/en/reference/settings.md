@@ -96,6 +96,11 @@ Working directory settings, working directory hooks, and working directory skill
 | `rollback.snapshots_keep` | `CHRYS_ROLLBACK_SNAPSHOTS_KEEP` | `20` | Integer; number of rollback snapshots to retain per session, with a minimum of `1`. Older snapshots are deleted when the limit is exceeded |
 | `mutations.snapshot.max_file_mb` | `CHRYS_MUTATION_SNAPSHOT_MAX_FILE_MB` | `50` | Integer; maximum size of an individual file backup, in MiB. `0` or a negative value removes the size limit. Files above the limit are still recorded as changed, but their content is not backed up, so that record cannot be used to display a diff or restore the file |
 | `mutations.snapshot.skip_binary` | `CHRYS_MUTATION_SNAPSHOT_SKIP_BINARY` | `true` | Boolean; whether to skip backing up binary file content. When set to `false`, the per-file size limit still applies |
+| `mutations.snapshot.max_idle_days` | `CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS` | `0` | Integer; default `0` disables idle cleanup. When set to a positive number of days, iCode deletes `mutations/` file backups on startup of the TUI (including `icode serve`) or `icode run`, after the first successfully opened ACP session, or after the first accepted `icode workflow run` for sessions unused for that many days. Conversation history and per-turn `/rollback` snapshots are unaffected; only file restoration and diff content previews for those sessions become unavailable. Omitting or leaving it blank in YAML uses the default. Cleanup does not run when `storage.session_root_dir` is a relative path or its `sessions` directory is a symlink or junction. Disabling cleanup cannot restore deleted backups. Do not use an older iCode version without idle cleanup support to roll back files in sessions used with cleanup enabled. Takes effect after a restart |
+
+If a session's file backups show recent activity, iCode skips the entire session for that cleanup pass. Repeating either cleanup or storage root settings in `settings.yaml` suspends cleanup even when a positive number of days is displayed. Correct the repeated keys to turn cleanup back on. If `settings.yaml` is a symbolic link whose target is missing, restore its target or replace the link before saving settings.
+
+If an environment variable overrides the retention or the session root, the Settings confirmation also covers the cleanup policy saved in `settings.yaml`. That policy may take effect when the override is removed.
 
 Changing the session storage root does not automatically move existing sessions. If the specified directory is unavailable, iCode reports it and falls back to the default location. For migration steps, see [Move session storage](../guides/daily-use/sessions.md#migrate-session-storage).
 
@@ -171,7 +176,7 @@ To send a notification, the master switch, the corresponding event switch, and a
 
 ### Diagnostics and telemetry
 
-**Raw HTTP logs may contain plaintext API keys, full prompts, and model responses.** Enable this only after confirming where the data will go and who can access it. After troubleshooting, turn off diagnostic options you no longer need and restart iCode.
+**Raw HTTP logs may contain full conversations and plaintext credentials.** Enable this only while troubleshooting. See [Diagnostics settings](../guides/configuration/settings.md#diagnostics).
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |

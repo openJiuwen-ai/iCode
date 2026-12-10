@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from chrys.app.tui.util.diff_entries import MAX_COUNTED_LINES, DiffFileEntry
+from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, MAX_COUNTED_LINES, DiffFileEntry
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.service.mutations.store import SnapshotStore
@@ -25,13 +25,16 @@ class DiffContent:
     is_binary: bool = False
     encoding: str = "utf-8"
     available: bool = True
+    before_available: bool = True
 
 
 def read_diff_content(store: SnapshotStore, before_hash: str | None, after_hash: str | None) -> DiffContent:
     """Decode exactly the same endpoints on every file-change surface."""
     before = store.read_blob(before_hash) if before_hash else None
     after = store.read_blob(after_hash) if after_hash else None
-    available = (before_hash is None or before is not None) and (after_hash is None or after is not None)
+    before_available = before_hash is None or before is not None
+    after_available = after_hash is None or after is not None
+    available = before_available and after_available
     binary = bool(
         (before and EncodingDetector.looks_binary(before)) or (after and EncodingDetector.looks_binary(after))
     )
@@ -45,6 +48,7 @@ def read_diff_content(store: SnapshotStore, before_hash: str | None, after_hash:
         is_binary=binary,
         encoding=encoding,
         available=available,
+        before_available=before_available and not binary,
     )
 
 
@@ -84,7 +88,9 @@ def compute_preview_counts(entry: DiffFileEntry, directory: Path | None) -> Diff
         if directory is None:
             return result
         content = read_diff_content(SnapshotStore(directory), entry.before_hash, entry.after_hash)
-        if not content.available or content.is_binary:
+        if not content.available:
+            return replace(result, content_omitted=CONTENT_OMITTED_BACKUP_REMOVED)
+        if content.is_binary:
             return result
         before = content.before_text if entry.before_hash is not None else entry.before_text
         after = content.after_text if entry.after_hash is not None else entry.after_text
@@ -121,7 +127,9 @@ class PreviewCountCache:
                 result.append(replace(entry, line_count_result="unavailable"))
             elif cached is not None:
                 retained[key] = cached
-                result.append(replace(entry, line_count_result=cached.line_count_result))
+                result.append(
+                    replace(entry, line_count_result=cached.line_count_result, content_omitted=cached.content_omitted)
+                )
             else:
                 result.append(replace(entry, line_count_result="pending"))
         self._counts = retained
@@ -142,11 +150,13 @@ class PreviewCountCache:
         updated: list[DiffFileEntry] = []
         for entry in self.entries:
             if entry.line_count_result == "pending" and _count_key(entry, directory) == key:
-                entry = replace(entry, line_count_result=result.line_count_result)
+                entry = replace(
+                    entry, line_count_result=result.line_count_result, content_omitted=result.content_omitted
+                )
                 changed = True
             updated.append(entry)
         if changed:
-            if remember:
+            if remember and result.line_count_result != "unavailable":
                 self._counts[key] = result
             self.entries = tuple(updated)
         return changed

@@ -78,34 +78,34 @@ class SessionRootRow(InputRow):
             return render_str(widget_localizer(self), _WRITTEN.bind())
         return super().hint_text()
 
-    def commit_pending(self) -> None:
+    def commit_pending(self, *, allow_confirm: bool = True) -> None:
         field = self.query_one(Input)
         if field.disabled:
             return
         raw = field.value
-        current = "" if self._last_value is None else str(self._last_value)
+        submitted = self._submitted_value()
+        current = "" if submitted is None else str(submitted)
         if raw.strip() == current.strip():
             if raw != current:
                 self._paint(field, current)
             return
-        self._commit(raw)
+        self._commit(raw, allow_confirm=allow_confirm)
 
-    def _commit(self, raw: str) -> None:
+    def _commit(self, raw: str, *, allow_confirm: bool = True) -> None:
         if self._ports.session_storage().probe_root(raw) is None:
             self.show_error(_INVALID_ROOT.bind())
             return
         value = "" if not raw.strip() else raw.strip()
         self._paint(self.query_one(Input), value)
-        self._edited(value)
+        self._edited(value, allow_confirm=allow_confirm)
 
     def _projected_sessions_dir(self) -> Path | None:
         """``<projected root>/sessions`` when it differs from the in-force one.
 
-        Reads the row's own value rather than asking the ports again: a root
-        typed a moment ago is committed but still in the debounced write queue,
-        and the migration dialog should already point at it.
+        A just-submitted edit can still be waiting for a write receipt.
+        Offer that location as the destination of the separate migration dialog.
         """
-        raw = self._last_value
+        raw = self._submitted_value()
         storage = self._ports.session_storage()
         candidate = storage.probe_root("" if raw is None else str(raw))
         if candidate is None or candidate == storage.in_force_sessions_dir():

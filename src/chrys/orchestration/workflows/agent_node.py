@@ -33,7 +33,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from chrys.foundation.errors import ErrorKind, classify_error, clean_error_message, is_retryable
+from chrys.foundation.errors import (
+    ErrorKind,
+    classify_error,
+    clean_error_message,
+    format_exception_diagnostic,
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+    is_retryable,
+    redact_single_line_log_text,
+)
 from chrys.foundation.errors.display import display_fields
 from chrys.foundation.events.types import (
     InvocationAnswerWithdrawn,
@@ -240,10 +249,17 @@ class WorkflowAgentShell:
         except WorkflowStorageFailed:
             raise
         except Exception as exc:
-            logger.warning("workflow node %s: agent could not reopen", self._node_id, exc_info=True)
+            summary = format_exception_log_summary(exc)
+            logger.warning("workflow node %s: agent could not reopen: %s", self._node_id, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "workflow node %s: agent reopen traceback:\n%s",
+                    self._node_id,
+                    format_exception_traceback_for_log(exc, summary=summary),
+                )
             # A partial open may have left parts over a rolled-back conversation; the next attempt reopens.
             await self._retire_backend()
-            return FailureReport(ErrorClass.AGENT_NON_TRANSIENT, f"{type(exc).__name__}: {exc}")
+            return FailureReport(ErrorClass.AGENT_NON_TRANSIENT, format_exception_diagnostic(exc))
         return None
 
     async def _retire_backend(self) -> None:
@@ -259,8 +275,15 @@ class WorkflowAgentShell:
             unbind()
         try:
             await self._prepared.aclose()
-        except Exception:
-            logger.warning("workflow node %s: retired agent did not close cleanly", self._node_id, exc_info=True)
+        except Exception as exc:
+            summary = format_exception_log_summary(exc)
+            logger.warning("workflow node %s: retired agent did not close cleanly: %s", self._node_id, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "workflow node %s: retired agent close traceback:\n%s",
+                    self._node_id,
+                    format_exception_traceback_for_log(exc, summary=summary),
+                )
         finally:
             self._prepared = PreparedAgent()
             self._parts = None
@@ -300,8 +323,10 @@ class WorkflowAgentShell:
         if isinstance(self._parts, KernelNodeParts):
             try:
                 await self._parts.events.flush_progress()
-            except Exception:
-                logger.debug("workflow node %s: progress flush failed", self._node_id, exc_info=True)
+            except Exception as exc:
+                logger.debug(
+                    "workflow node %s: progress flush failed: %s", self._node_id, format_exception_log_summary(exc)
+                )
 
     async def run(
         self,
@@ -327,7 +352,7 @@ class WorkflowAgentShell:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
+            error = format_exception_diagnostic(exc)
             raise
         finally:
             await finish_close(asyncio.create_task(self._finish_attempt(result, error)))
@@ -425,7 +450,7 @@ class WorkflowAgentShell:
         except (StaleContinuation, UnsupportedRequest, OverlappingRun, PreparedClosed) as exc:
             self._ticket = None
             return AgentAttemptResult(
-                "failed", failure=FailureReport(ErrorClass.AGENT_NON_TRANSIENT, f"{type(exc).__name__}: {exc}")
+                "failed", failure=FailureReport(ErrorClass.AGENT_NON_TRANSIENT, format_exception_diagnostic(exc))
             )
         finally:
             if timed_out and self._abort_cause is AbortCause.CALLER_TIMEOUT:
@@ -727,7 +752,10 @@ class WorkflowAgentShell:
             approved = transient and not self._repeats_hosted_work(outcome)
             error_class = ErrorClass.AGENT_TRANSIENT if transient else ErrorClass.AGENT_NON_TRANSIENT
             return AgentAttemptResult(
-                "failed", failure=FailureReport(error_class, outcome.error, backend_approved=approved)
+                "failed",
+                failure=FailureReport(
+                    error_class, redact_single_line_log_text(outcome.error), backend_approved=approved
+                ),
             )
         if not isinstance(outcome, Aborted):
             raise TypeError("Expected an aborted agent outcome after handling success and failure.")

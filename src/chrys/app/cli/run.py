@@ -44,6 +44,7 @@ from chrys.orchestration.session_host import (
     SessionNotFoundError,
     collect_workspace_warnings,
 )
+from chrys.orchestration.startup import start_idle_mutation_cleanup
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -355,6 +356,12 @@ async def run_command(args: argparse.Namespace, holder: PreparedRuntimeHolder) -
             else:
                 progress.warnings(delta)
                 progress.restored(host.session_id or "")
+        # A fresh run has no session backups yet. A restored run has already taken its active lock.
+        start_idle_mutation_cleanup(
+            prepared.loaded,
+            host.sessions_root,
+            opened_identity=host.sessions_root_identity,
+        )
         try:
 
             def workspace_warning(event: Event) -> None:

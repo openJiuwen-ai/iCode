@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import re
 import uuid
 import weakref
@@ -264,6 +265,8 @@ def _shell_snapshot_summary(path: str, snapshot: FileMutationTextSnapshot) -> di
             "after_hash": snapshot.after_hash,
             "before_skip": snapshot.before_skip,
             "after_skip": snapshot.after_skip,
+            "before_missing": snapshot.before_missing,
+            "after_missing": snapshot.after_missing,
             "provenance": snapshot.provenance,
             "contested": snapshot.contested,
             "last_changed_at": snapshot.last_changed_at,
@@ -333,6 +336,9 @@ class _TurnInFlight(Exception):
         self.data = data
 
 
+logger = logging.getLogger(__name__)
+
+
 class ChrysAcpServer:
     """ACP request handlers backed by ``ChrysSessionHost``."""
 
@@ -343,12 +349,14 @@ class ChrysAcpServer:
         initial_vision: bool,
         permission_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         startup_warnings: tuple[Warning, ...] = (),
+        on_session_opened: Callable[[], None] | None = None,
     ) -> None:
         if not isfinite(permission_timeout_seconds) or permission_timeout_seconds < 0:
             raise ValueError("permission_timeout_seconds must be finite and non-negative.")
         self._manager = manager
         manager.release_waits = self._release_session_waits
         manager.clear_cancellation_state = self._clear_cancellation_state
+        self._on_session_opened = on_session_opened
         self._startup_warnings = startup_warnings
         self._initial_vision = initial_vision
         self._permission_timeout_seconds = permission_timeout_seconds
@@ -365,6 +373,17 @@ class ChrysAcpServer:
         # Identity, not text: distinct failures may read identically. Entries
         # vanish with the event itself, so a live warning is never forgotten.
         self._sent_warnings: dict[int, weakref.ref[Warning]] = {}
+
+    def _session_opened(self, session: ManagedSession) -> None:
+        """Schedule cleanup once, only after a response and an active session exist."""
+        if self._manager.get(session.session_id) is not session:
+            raise AcpSessionError(f"ACP session is not active: {session.session_id}")
+        callback, self._on_session_opened = self._on_session_opened, None
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.warning("Could not schedule idle mutation cleanup", exc_info=True)
 
     def on_connect(self, conn: Client) -> None:
         """Capture the ACP client connection used for server-to-client requests."""
@@ -512,15 +531,17 @@ class ChrysAcpServer:
             await self._send_runtime_update(session.session_id)
             await self._send_plan_update(session.session_id)
             await self._send_workspace_commands(session.session_id)
+            response = acp_schema.NewSessionResponse(
+                sessionId=session.session_id,
+                modes=self._session_mode_state(session.session_id),
+                models=self._session_model_state(session.session_id),
+            )
+            self._session_opened(session)
+            return response
         except BaseException:
             with contextlib.suppress(Exception):
                 await self._manager.close(session.session_id)
             raise
-        return acp_schema.NewSessionResponse(
-            sessionId=session.session_id,
-            modes=self._session_mode_state(session.session_id),
-            models=self._session_model_state(session.session_id),
-        )
 
     async def load_session(
         self,
@@ -584,10 +605,12 @@ class ChrysAcpServer:
                 check_active()
                 await self._send_workspace_commands(session.session_id)
             check_active()
-            return acp_schema.LoadSessionResponse(
+            response = acp_schema.LoadSessionResponse(
                 modes=self._session_mode_state(session.session_id),
                 models=self._session_model_state(session.session_id),
             )
+            self._session_opened(session)
+            return response
         except BaseException as exc:
             if not result.reused_existing:
                 with contextlib.suppress(Exception):
@@ -2577,13 +2600,16 @@ def _mutation_payload(mutation: Any) -> dict[str, Any]:
 def _diff_entry_payload(tracker: Any, path: str, diff: FileHashDiff) -> dict[str, Any]:
     before_bytes = tracker.store.read_blob(diff.before) if diff.before else None
     after_bytes = tracker.store.read_blob(diff.after) if diff.after else None
+    missing_blob = (diff.before is not None and before_bytes is None) or (
+        diff.after is not None and after_bytes is None
+    )
     is_binary = bool(
         (before_bytes and EncodingDetector.looks_binary(before_bytes))
         or (after_bytes and EncodingDetector.looks_binary(after_bytes))
     )
-    before_text = "" if before_bytes is None or is_binary else decode_bytes(before_bytes)
-    after_text = "" if after_bytes is None or is_binary else decode_bytes(after_bytes)
-    return {
+    before_text = "" if missing_blob or before_bytes is None or is_binary else decode_bytes(before_bytes)
+    after_text = "" if missing_blob or after_bytes is None or is_binary else decode_bytes(after_bytes)
+    payload: dict[str, Any] = {
         "path": path,
         "operation": _operation_from_hashes(diff.before, diff.after),
         "beforeHash": diff.before,
@@ -2598,6 +2624,9 @@ def _diff_entry_payload(tracker: Any, path: str, diff: FileHashDiff) -> dict[str
         "contested": diff.contested,
         "inferred": diff.inferred,
     }
+    if missing_blob:
+        payload["contentUnavailable"] = True
+    return payload
 
 
 def _operation_from_hashes(before_hash: str | None, after_hash: str | None) -> str:

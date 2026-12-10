@@ -105,7 +105,9 @@ async def test_run_terminal_waits_for_session_checkpoint(
             checkpoint_entered.set()
             await release_checkpoint.wait()
             if save_fails:
-                raise OSError(errno.ENOSPC, "No space left on device")
+                raise OSError(
+                    errno.ENOSPC, "No space left on device at https://example.test/save?token=private-fixture"
+                )
         await real_save(owner)
 
     async def close(worker: WorkflowWorkerClient, *, grace: float = LIMITS.shutdown_grace) -> None:
@@ -150,6 +152,7 @@ async def test_run_terminal_waits_for_session_checkpoint(
         assert save_calls == 2
         if save_fails:
             assert "Session checkpoint" in result.error and "No space left on device" in result.error
+            assert "private-fixture" not in result.error
         if terminal == "failed":
             assert "node failed" in result.error
         assert host.engine.execution() == ExecutionSnapshot("idle")
@@ -161,6 +164,7 @@ async def test_run_terminal_waits_for_session_checkpoint(
         journal = read_trajectory(directory / "events.jsonl")
         (record,) = [event for event in journal.events if event.event_type == RunRecord.RUN_FINISHED]
         assert record.payload["outcome"] == expected and record.sequence == finished.seq
+        assert record.payload.get("error", "") == result.error
         trace = read_trajectory(trajectory_events_path(session_dir))
         (run_finish,) = [event for event in trace.events if event.event_type == EventType.WORKFLOW_RUN_FINISHED]
         assert run_finish.payload["outcome"] == expected

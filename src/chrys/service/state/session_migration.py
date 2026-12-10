@@ -18,18 +18,24 @@ import shutil
 import stat
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from chrys.foundation.errors import format_exception_log_summary, redact_single_line_log_text
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import (
+    SecureFileError,
+    secure_open_owner_only_append,
     secure_open_regular_binary,
     strip_inherited_acl,
     strip_inherited_directory_acl,
+    verify_owner_only_fd,
 )
 from chrys.foundation.util.lock import FileLock
 from chrys.service.state.store import (
+    RAW_HTTP_LOG_FILE_NAME,
     legacy_session_files,
     make_junction_dropping_ignore,
     session_active_lock_path,
@@ -200,6 +206,17 @@ def plan_session_migration(source_dir: Path, destination_dir: Path) -> Migration
     )
 
 
+def _raw_log_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_mode,
+    )
+
+
 def _copy_session_dir(item: MigrationItem) -> None:
     """Copy a session folder via an exclusively created partial dir, then rename into place.
 
@@ -214,17 +231,142 @@ def _copy_session_dir(item: MigrationItem) -> None:
     partial = Path(tempfile.mkdtemp(prefix=f".partial-{item.session_id}-", dir=item.destination.parent))
     try:
         strip_inherited_directory_acl(partial)
+        # Stream raw HTTP logs directly into the writable 0700 partial directory BEFORE
+        # copytree runs copystat (which may restore a 0500 mode on the directory), and
+        # exclude every root-level case variant of the reserved raw-log filename from
+        # copytree so symlinks or post-scan entries never bypass owner-only creation.
+        partial_resolved = partial.resolve()
+        staged_raw_identities: dict[str, tuple[int, int, int, int, int, int]] = {}
+        for entry in item.source.iterdir():
+            if entry.name.casefold() != RAW_HTTP_LOG_FILE_NAME.casefold():
+                continue
+            if staged_raw_identities:
+                first = next(iter(staged_raw_identities))
+                raise SecureFileError(
+                    f"Conflicting raw HTTP log filenames in source session {item.session_id!r} "
+                    f"({first!r} and {entry.name!r}); remove or rename the duplicate file before migrating."
+                )
+            if entry.is_symlink() or not entry.is_file():
+                raise SecureFileError(
+                    f"Refusing to migrate non-regular raw HTTP log {entry.name!r}; "
+                    "remove or replace the link before migrating."
+                )
+            # Capture always appends to the canonical spelling on the destination.
+            migrated_raw_log = partial_resolved / RAW_HTTP_LOG_FILE_NAME
+            with secure_open_regular_binary(entry) as src_fh:
+                src_stat = os.fstat(src_fh.fileno())
+                try:
+                    handle = secure_open_owner_only_append(migrated_raw_log)
+                except OSError as exc:
+                    raise SecureFileError(
+                        f"Could not create an owner-only raw HTTP log {entry.name!r} at the destination: "
+                        f"{str(exc).rstrip('.')}. "
+                        "Resolve the reported error or choose a destination that supports owner-only file permissions."
+                    ) from exc
+                fd = handle.fd
+                try:
+                    if not handle.created:
+                        raise SecureFileError(
+                            f"Conflicting raw HTTP log filename {entry.name!r} at the destination for "
+                            f"session {item.session_id!r}; remove or rename the duplicate file before migrating."
+                        )
+                    with os.fdopen(fd, "ab") as dst_fh:
+                        fd = -1
+                        shutil.copyfileobj(src_fh, dst_fh)
+                        dst_fh.flush()
+                        if sys.platform != "win32":
+                            with contextlib.suppress(OSError):
+                                os.utime(dst_fh.fileno(), ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+                            # Keep the old owner's mode without restoring group or other access.
+                            owner_mode = stat.S_IMODE(src_stat.st_mode) & 0o700
+                            dst_fd = dst_fh.fileno()
+                            if owner_mode != stat.S_IMODE(os.fstat(dst_fd).st_mode):
+                                os.fchmod(dst_fd, owner_mode)
+                                # Some filesystems report a fixed owner-only mode. The log's
+                                # owner read/write permissions must still match the source.
+                                if (owner_mode ^ os.fstat(dst_fd).st_mode) & 0o600:
+                                    raise SecureFileError("The destination could not preserve the raw HTTP log's mode.")
+                            verify_owner_only_fd(dst_fd)
+                    if sys.platform == "win32":
+                        with contextlib.suppress(OSError):
+                            os.utime(migrated_raw_log, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+                        # Windows chmod only updates the read-only attribute and leaves the verified DACL in place.
+                        if not src_stat.st_mode & stat.S_IWRITE:
+                            os.chmod(migrated_raw_log, stat.S_IREAD, follow_symlinks=False)
+                    elif sys.platform == "darwin":
+                        keep_flags = src_stat.st_flags & (_LOCK_FLAGS | stat.UF_HIDDEN | stat.UF_NODUMP)
+                        if keep_flags:
+                            try:
+                                os.chflags(migrated_raw_log, keep_flags, follow_symlinks=False)
+                            except OSError as exc:
+                                if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                                    raise
+                                # Some volumes cannot store display flags. A source lock
+                                # still has to be preserved or the migration must fail.
+                                lock_flags = keep_flags & _LOCK_FLAGS
+                                if lock_flags:
+                                    os.chflags(migrated_raw_log, lock_flags, follow_symlinks=False)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            staged_raw_identities[entry.name] = _raw_log_identity(src_stat)
+
+        source_root_key = os.path.normcase(os.path.abspath(item.source))
+        drop_junctions = make_junction_dropping_ignore()
+
+        def _migration_ignore(path: str, names: list[str]) -> set[str]:
+            excluded = drop_junctions(path, names)
+            if os.path.normcase(os.path.abspath(path)) == source_root_key:
+                for name in names:
+                    if name.casefold() == RAW_HTTP_LOG_FILE_NAME.casefold():
+                        if name not in staged_raw_identities:
+                            raise SecureFileError(
+                                f"Raw HTTP log {name!r} appeared during migration of session {item.session_id!r}; retry."
+                            )
+                        excluded.add(name)
+            return excluded
+
         shutil.copytree(
             item.source,
             partial,
             symlinks=True,
-            ignore=make_junction_dropping_ignore(),
+            ignore=_migration_ignore,
             copy_function=_copy_file_privately,
             dirs_exist_ok=True,
         )
         # The owner-only writers compare each file's final path with the one
         # they were given, so hand them the partial's real spelling.
-        reharden_document_image_artifacts(item.source, partial.resolve(), legacy_import=True)
+        reharden_document_image_artifacts(item.source, partial_resolved, legacy_import=True)
+        # Revalidate the complete root raw-log inventory and identities right before publication
+        # so late additions or same-name replacements during copytree/rehardening never publish stale data.
+        current_raw_names: set[str] = set()
+        for entry in item.source.iterdir():
+            if entry.name.casefold() != RAW_HTTP_LOG_FILE_NAME.casefold():
+                continue
+            current_raw_names.add(entry.name)
+            expected_identity = staged_raw_identities.get(entry.name)
+            if expected_identity is None:
+                raise SecureFileError(
+                    f"Raw HTTP log {entry.name!r} appeared during migration of session {item.session_id!r}; retry."
+                )
+            try:
+                # Compare two no-follow opens using fstat. On Windows, lstat's
+                # ctime is creation time for compatibility, whereas fstat's
+                # ctime is the metadata change time.
+                with secure_open_regular_binary(entry) as current:
+                    current_identity = _raw_log_identity(os.fstat(current.fileno()))
+            except OSError as exc:
+                raise SecureFileError(
+                    f"Raw HTTP log {entry.name!r} changed during migration of session {item.session_id!r}; retry."
+                ) from exc
+            if current_identity != expected_identity:
+                raise SecureFileError(
+                    f"Raw HTTP log {entry.name!r} changed during migration of session {item.session_id!r}; retry."
+                )
+        if current_raw_names != set(staged_raw_identities):
+            raise SecureFileError(
+                f"Raw HTTP log inventory changed during migration of session {item.session_id!r}; retry."
+            )
         os.replace(partial, item.destination)
     finally:
         if os.path.lexists(partial):
@@ -277,14 +419,55 @@ def _remove_partial_dir(partial: Path) -> None:
 
     One undeletable entry (a handle held open on Windows) must not stop the
     removal of every other copied file, so errors are collected, not raised.
+    Read-only modes restored by ``copytree`` (such as ``0o500`` on archived
+    sessions) are temporarily relaxed on the owned staging tree before retrying.
     """
     failures: list[BaseException] = []
-    shutil.rmtree(partial, onexc=lambda _function, _path, exc: failures.append(exc))
-    if failures:
+    partial_root = os.path.abspath(partial)
+
+    def _make_owner_writable(target: str) -> None:
+        try:
+            st = os.lstat(target)
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode) or os.path.isjunction(target):
+            return
+        if sys.platform == "darwin":
+            locks = st.st_flags & _LOCK_FLAGS
+            if locks:
+                with contextlib.suppress(OSError):
+                    os.chflags(target, st.st_flags & ~locks)
+        new_mode = (
+            (stat.S_IMODE(st.st_mode) | 0o700) if stat.S_ISDIR(st.st_mode) else (stat.S_IMODE(st.st_mode) | 0o600)
+        )
+        with contextlib.suppress(OSError):
+            os.chmod(target, new_mode)
+
+    def _record_and_relax(_function: Callable[..., object], path: str | None, exc: BaseException) -> None:
+        failures.append(exc)
+        # The path-based rmtree implementation may forward an absent OSError filename.
+        if isinstance(exc, PermissionError) and path is not None:
+            _make_owner_writable(path)
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent == partial_root or parent.startswith(partial_root + os.sep):
+                _make_owner_writable(parent)
+
+    _make_owner_writable(partial_root)
+    for root, dirs, _files in os.walk(partial_root, topdown=True, followlinks=False):
+        # os.walk's symlink check does not prune Windows junctions.
+        dirs[:] = [dirname for dirname in dirs if not os.path.isjunction(os.path.join(root, dirname))]
+        for dirname in dirs:
+            _make_owner_writable(os.path.join(root, dirname))
+    shutil.rmtree(partial, onexc=_record_and_relax)
+    if any(isinstance(exc, PermissionError) for exc in failures) and os.path.lexists(partial):
+        # rmtree owns its traversal and descriptors. Retry the remaining tree once.
+        failures.clear()
+        shutil.rmtree(partial, onexc=lambda _function, _path, exc: failures.append(exc))
+    if failures and os.path.lexists(partial):
         logger.warning(
-            "Unable to remove partial session directory %s; it may contain session data",
-            partial,
-            exc_info=failures[0],
+            "Unable to remove partial session directory %s; it may contain session data: %s",
+            redact_single_line_log_text(str(partial)),
+            format_exception_log_summary(failures[0]),
         )
 
 
@@ -350,11 +533,13 @@ def _copy_legacy_file(item: MigrationItem) -> None:
             partial.unlink()
         except FileNotFoundError:
             pass  # Successful replacement already consumed the partial.
-        except OSError:
+        except OSError as exc:
             # Preserve the original copy failure while making sensitive
             # leftovers visible; never sweep other migrations' partials.
             logger.warning(
-                "Unable to remove partial session file %s; it may contain session data", partial, exc_info=True
+                "Unable to remove partial session file %s; it may contain session data: %s",
+                redact_single_line_log_text(str(partial)),
+                format_exception_log_summary(exc),
             )
 
 

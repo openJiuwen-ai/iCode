@@ -1042,6 +1042,14 @@ msgstr ""
 msgid "retry.sub_agent_paused"
 msgstr ""
 
+#. English: The rollback range includes missing or unreadable backups, so files
+#. cannot be restored automatically. First roll back newer turns with intact
+#. backups, or discard only the conversation.
+#. chrys-meta={"fingerprint":"66565402e414b20cabd1f1fe52a72bbcc9c5fa6c1a1a7b634bf27a92801b75e9","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/rollback.py
+msgid "rollback.backup_removed"
+msgstr ""
+
 #. English: Discard cancelled because the conversation advanced from turn
 #. {expected_turn} to turn {current_turn}.
 #. chrys-meta={"fingerprint":"89acd6451e6a38058e8a9c6484a8b33756051f94136c64cfe7fc54f779034e0e","multiline":false,"placeholders":["current_turn","expected_turn"]}
@@ -1060,6 +1068,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"d90329dff1b642be0c6fca82372cf076d83f83c8f88f29302ccd22b30bd7c451","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
 msgid "rollback.detection_incomplete"
+msgstr ""
+
+#. English: backup missing or unreadable
+#. chrys-meta={"fingerprint":"8ef6089c079c092e2dab5e7efe19c8f62384f03a0d16fb17dddce8bb7d4c802e","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.exclusion.backup_removed"
 msgstr ""
 
 #. English: modified internally and externally
@@ -1617,6 +1631,12 @@ msgstr ""
 msgid "settings.mutations.snapshot.max_file_mb.label"
 msgstr ""
 
+#. English: Cleanup after (days)
+#. chrys-meta={"fingerprint":"8fcdcca48d620b77f0c8e62c284b7dae053a7ddad93fdbd5b42d7f90be36a87a","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.mutations.snapshot.max_idle_days.label"
+msgstr ""
+
 #. English: Skip binary files in snapshots
 #. chrys-meta={"fingerprint":"dba97bc24ab2e506584ee1a9977a7f752ab06933136b99e061b214d40c7157cc","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -1719,6 +1739,13 @@ msgstr ""
 msgid "settings.rejected.directory"
 msgstr ""
 
+#. English: {source} is specified more than once. Resolve the duplicate before
+#. enabling idle backup cleanup.
+#. chrys-meta={"fingerprint":"244d6e48ce913171baeafff85f16942e85399a36114113a27f52b646939649aa","multiline":false,"placeholders":["source"]}
+#: src/chrys/foundation/config/warnings.py
+msgid "settings.rejected.duplicate_yaml_key"
+msgstr ""
+
 #. English: Ignoring {source}={raw}: each entry needs a distinct http(s) url
 #. and may list credential_env_names.
 #. chrys-meta={"fingerprint":"e18817c6cf0231f05598323c3e4295818f94af072a1c7e150900cd1ffd6581ab","multiline":false,"placeholders":["raw","source"]}
@@ -1730,6 +1757,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"847c94ac035d2c51e80a6b58353a57511464a8aced12e4c6f1f0521a09c184bb","multiline":false,"placeholders":["raw","source"]}
 #: src/chrys/foundation/config/warnings.py
 msgid "settings.rejected.finite_number"
+msgstr ""
+
+#. English: Ignoring {source}={raw}: confirm idle backup cleanup before
+#. applying this change.
+#. chrys-meta={"fingerprint":"6a7654ed113f85eb9abe91b63d816adf82e51598e09f0a5058d96e5da62defcf","multiline":false,"placeholders":["raw","source"]}
+#: src/chrys/foundation/config/warnings.py
+msgid "settings.rejected.idle_cleanup_confirmation_required"
 msgstr ""
 
 #. English: Ignoring {source}={raw}: expected an integer.
@@ -1794,6 +1828,12 @@ msgstr ""
 msgid "settings.sandbox.enabled.label"
 msgstr ""
 
+#. English: Sandbox network
+#. chrys-meta={"fingerprint":"1e8683a7a0b48c600e821be0b086e79289fc50cbaabb94d13e2ce9e24c6b112e","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.network.label"
+msgstr ""
+
 #. English: Sandbox token
 #. chrys-meta={"fingerprint":"fb01cf744e7cbf30227f8366288b899adfcb9468b30eb2e6259a75818ba90ff3","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -1806,10 +1846,12 @@ msgstr ""
 msgid "settings.sandbox.url.label"
 msgstr ""
 
-#. English: Sandbox network
-#. chrys-meta={"fingerprint":"1e8683a7a0b48c600e821be0b086e79289fc50cbaabb94d13e2ce9e24c6b112e","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.sandbox.network.label"
+#. English: Saving these settings requires confirmation for idle backup
+#. cleanup. Review {keys} in settings.yaml or confirm the change in the
+#. settings panel.
+#. chrys-meta={"fingerprint":"7936539b5925165c06f967b53e99be43362c81352386aedd4428e826236f36c3","multiline":false,"placeholders":["keys"]}
+#: src/chrys/foundation/config/errors.py
+msgid "settings.save_idle_cleanup_confirmation_required"
 msgstr ""
 
 #. English: Auto-generate session titles
@@ -2090,10 +2132,10 @@ msgstr ""
 msgid "startup.notifications_migration_retry"
 msgstr ""
 
-#. English: Raw HTTP capture is on ({source}): request and response logs record
-#. API keys, prompts and model output unredacted. Turn it off when you are
-#. done.
-#. chrys-meta={"fingerprint":"fd6133b7df24206d743a991be3061a706ec40ca1a0fa33881b1abdafb7ea36dd","multiline":false,"placeholders":["source"]}
+#. English: Raw HTTP capture is on ({source}): logs record prompts, model
+#. output, and any credentials in URLs, custom headers, or request bodies in
+#. plain text. Turn it off when you are done.
+#. chrys-meta={"fingerprint":"a2791eb9e1a75154a33eb2ee542e6e578cac70595cef60c89d6257c4c2130bac","multiline":false,"placeholders":["source"]}
 #: src/chrys/orchestration/startup.py
 msgid "startup.raw_http_capture_on"
 msgstr ""
@@ -6929,6 +6971,12 @@ msgstr ""
 msgid "tui.diff.session_title"
 msgstr ""
 
+#. English: file backup missing or unreadable
+#. chrys-meta={"fingerprint":"10065f406b685908fb3da2074e31e8a409ba897f3373982dcd004625addf4b0b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/util/diff_entries.py
+msgid "tui.diff.skip_reason.backup_removed"
+msgstr ""
+
 #. English: binary file
 #. chrys-meta={"fingerprint":"d66299581abcdf616fb8e01edf04486fe2a7d9136409e92accc1232dd8c76a0e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/screen.py
@@ -11157,10 +11205,23 @@ msgstr ""
 msgid "tui.rollback.already_in_progress"
 msgstr ""
 
+#. English: Backups unavailable. Discarding keeps files unchanged; these turns
+#. can no longer restore files.
+#. chrys-meta={"fingerprint":"c92be628ee7f3306522b7b10d2ba20b73af934247bb6c48dc3884b04c87a0e52","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.backup_removed_note"
+msgstr ""
+
 #. English: Cancel
 #. chrys-meta={"fingerprint":"ee3eb6e02cd8772be8786b7d714f54bf90abe5d0f0523aebf9c292a1e48c7d3d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.button.close"
+msgstr ""
+
+#. English: Discard conversation only
+#. chrys-meta={"fingerprint":"c034a547c2004f8b4d73fae023e9ef740395451997d45f4da829e78e351e6aa8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.button.conversation_only"
 msgstr ""
 
 #. English: Discard turns {first}–{last}
@@ -12235,6 +12296,31 @@ msgstr ""
 msgid "tui.settings.confirm.dangerous"
 msgstr ""
 
+#. English: Idle backup cleanup requires a usable absolute session storage
+#. path. Save this setting?
+#. chrys-meta={"fingerprint":"4c8252c81d3aa1730b1c6f72ceba6c04d44689e5c90a4c5046456010d32f0546","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.confirm.idle_cleanup_no_target"
+msgstr ""
+
+#. English: Permanently delete file backups of sessions idle for more than
+#. {days} days in {path}. Turning cleanup off cannot restore deleted backups.
+#. Do not use older {app} versions without idle cleanup support to roll back
+#. files in these sessions. Continue?
+#. chrys-meta={"fingerprint":"37b77f87e6108a9c12d17d2f4dd9d97bf9ef89682af9f99a1a8c9138e6f817f3","multiline":false,"placeholders":["app","days","path"]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.confirm.mutations_idle_cleanup_duration"
+msgstr ""
+
+#. English: Permanently delete file backups after as few as {days} idle days in
+#. {path}. Turning cleanup off cannot restore deleted backups. Do not use older
+#. {app} versions without idle cleanup support to roll back files in these
+#. sessions. Continue?
+#. chrys-meta={"fingerprint":"16ed37ad1905d269a01333f7883a1432b47edd4fc1594713f6855edc8d1c6546","multiline":false,"placeholders":["app","days","path"]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.confirm.mutations_idle_cleanup_scope"
+msgstr ""
+
 #. English: This records prompts, model responses, tool arguments, and tool
 #. results in telemetry. Continue?
 #. chrys-meta={"fingerprint":"e334b050881f0e1048a67903f660bfb3b2a44745574a5548d681ed89e2959ce0","multiline":false,"placeholders":[]}
@@ -12242,10 +12328,9 @@ msgstr ""
 msgid "tui.settings.confirm.otel_sensitive_data"
 msgstr ""
 
-#. English: This writes raw model HTTP requests and responses in plain text to
-#. <session>/llm_raw_http.jsonl, including sensitive data in the requests such
-#. as API keys. Continue?
-#. chrys-meta={"fingerprint":"97650a2c2d2671cbf3471ba7382c7f75e2de705fa03535f487550822e41b930f","multiline":false,"placeholders":[]}
+#. English: Logs prompts, output, and credentials in URLs/headers/bodies in
+#. plain text to <session>/llm_raw_http.jsonl. Continue?
+#. chrys-meta={"fingerprint":"93d138c1dbd30a6d89a0d2e7d76eeacacf1453d442a54816c7b5b1d195f109a2","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/rows.py
 msgid "tui.settings.confirm.raw_http_capture"
 msgstr ""
@@ -12414,9 +12499,9 @@ msgid "tui.settings.hint.llm.retry.max_transient"
 msgstr ""
 
 #. English: Writes raw model HTTP requests and responses in plain text to
-#. <session>/llm_raw_http.jsonl, including sensitive data in the requests such
-#. as API keys.
-#. chrys-meta={"fingerprint":"b3e9fc33b4307b95187312f0d2ab2949ef7918e07a2f6697938628b6dc20c29f","multiline":false,"placeholders":[]}
+#. <session>/llm_raw_http.jsonl, including prompts, model output, and any
+#. credentials in URLs, custom headers, or request bodies.
+#. chrys-meta={"fingerprint":"bc4fbe602ec87f5ed9c9e656b38ad43b726fbcb3d4255c49b1623930ffb94ac3","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.log.raw_http_capture"
 msgstr ""
@@ -12437,6 +12522,15 @@ msgstr ""
 #. chrys-meta={"fingerprint":"918eebb492a2a447b8bb84b51356f82ef25239e1c92bd6c52582f4375e705bb3","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.model.role.session_title"
+msgstr ""
+
+#. English: Delete file backups of idle sessions at startup. Conversations and
+#. turn /rollback stay intact, only file restore and diff previews are removed.
+#. Cleanup requires an absolute session storage path and a sessions folder
+#. without a symlink or junction. Default {default} disables.
+#. chrys-meta={"fingerprint":"6eaad32f559dcf743d5b78b049a56ab26f76c3a435d5f46024c2ec2eada21e38","multiline":false,"placeholders":["default"]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.mutations.snapshot.max_idle_days"
 msgstr ""
 
 #. English: Record traces and logs of what the agent does.
@@ -12816,6 +12910,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"cc17193d9634850b0ae42904d52f02871c73db6f3c56892e38e10218158bee1b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.display"
+msgstr ""
+
+#. English: File backups
+#. chrys-meta={"fingerprint":"0616abdbfd5f46525656a2067bccee5ed16c82e2cf86512b6af79178d319d3a9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.section.file_backups"
 msgstr ""
 
 #. English: File search

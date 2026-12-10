@@ -341,6 +341,40 @@ async def test_fork_leaves_out_the_logs_and_stop_files_of_the_parents_background
     assert (background / "bg1.log").read_text(encoding="utf-8") == "serving\n"
 
 
+async def test_fork_excludes_root_raw_http_log_and_keeps_parents_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    store = JsonFileStateStore(tmp_path)
+    await store.save_session("parent", {"messages": [Message("user", ["hi"])], "compressed_msgs": []})
+    raw_log = store.session_dir("parent") / RAW_HTTP_LOG_FILE_NAME
+    raw_log.write_text('{"event":"request"}\n', encoding="utf-8")
+
+    copied_names: list[str] = []
+    real_copy2 = shutil.copy2
+    real_copytree = shutil.copytree
+
+    def _recording_copy2(src: str | Path, dst: str | Path, **kwargs: object) -> object:
+        copied_names.append(Path(src).name)
+        return real_copy2(src, dst, **kwargs)  # type: ignore[arg-type]
+
+    def _recording_copytree(src, dst, **kwargs):
+        kwargs.setdefault("copy_function", _recording_copy2)
+        return real_copytree(src, dst, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", _recording_copytree)
+
+    fork_id = store.fork_session("parent")
+
+    assert not (store.session_dir(fork_id) / RAW_HTTP_LOG_FILE_NAME).exists()
+    assert "session.json" in copied_names
+    assert RAW_HTTP_LOG_FILE_NAME not in copied_names
+    assert raw_log.read_text(encoding="utf-8") == '{"event":"request"}\n'
+
+
 async def test_refused_thinking_stays_marked_through_save_load_and_fork(tmp_path: Path) -> None:
     """Thinking the service refused is never replayed, also after a restart or in a fork."""
 

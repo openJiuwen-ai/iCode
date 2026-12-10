@@ -30,7 +30,7 @@ from chrys.foundation.config.coercion import (
     text_coercer,
 )
 from chrys.foundation.config.context import EvalContext
-from chrys.foundation.config.errors import INVALID_SETTING, ConfigValueError
+from chrys.foundation.config.errors import ConfigValueError
 from chrys.foundation.config.spec import (
     Apply,
     ChoiceProvider,
@@ -534,6 +534,9 @@ def _session_root_dir_is_valid(path: Path, *, create: bool) -> bool:
 DEFAULT_ROLLBACK_SNAPSHOTS_KEEP = 20
 """Per-turn ``session.json`` snapshots retained for ``/rollback``."""
 
+DEFAULT_MUTATION_SNAPSHOT_MAX_IDLE_DAYS = 0
+"""Days unused before a session's ``mutations/`` file-backup blobs are pruned; 0 disables."""
+
 DEFAULT_FILE_SNAPSHOT_INLINE_CHARS = 128 * 1024
 """Combined before/after snapshot bytes chat tool records keep inline."""
 
@@ -668,6 +671,36 @@ def probe_session_root(raw: str) -> Path | None:
     return real_path(sessions) if _session_storage_dir_is_valid(sessions, create=True) else None
 
 
+def absolute_session_root(raw: str) -> Path | None:
+    """Parse an explicit session root without probing the filesystem."""
+    candidate = _session_root_candidate(raw.strip())
+    return candidate if candidate is not None and candidate.is_absolute() else None
+
+
+def configured_sessions_dir(raw: str) -> Path | None:
+    """Return the existing sessions directory *raw* resolves to without creating or writing anything."""
+    raw = raw.strip()
+    if not raw:
+        from chrys.foundation.platform import get_platform
+
+        platform_info = get_platform()
+        logical = platform_info.logical_config_dir or platform_info.config_dir
+        sessions = logical / "sessions"
+    else:
+        if session_root_is_ruled_out(raw):
+            return None
+        candidate = absolute_session_root(raw)
+        if candidate is None:
+            return None
+        sessions = candidate / "sessions"
+    try:
+        if sessions.is_symlink() or sessions.is_junction() or not sessions.is_dir():
+            return None
+        return real_path(sessions)
+    except OSError, ValueError:
+        return None
+
+
 # ── Panel labels ─────────────────────────────────────────────────────
 # One per persisted field, keyed ``settings.<dotted key>.label``. Declared at
 # module level so extraction sees them; ``SettingSpec`` refuses a persisted
@@ -733,6 +766,9 @@ _LABEL_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES = msg(
     "settings.workspace.change_notice.max_entries.label", fallback="File change notice entries"
 )
 _LABEL_ROLLBACK_SNAPSHOTS_KEEP = msg("settings.rollback.snapshots_keep.label", fallback="Rollback snapshots to keep")
+_LABEL_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS = msg(
+    "settings.mutations.snapshot.max_idle_days.label", fallback="Cleanup after (days)"
+)
 _LABEL_OTEL_ENABLED = msg("settings.otel.enabled.label", fallback="OpenTelemetry export")
 _LABEL_OTEL_ENDPOINT = msg("settings.otel.endpoint.label", fallback="Telemetry endpoint")
 _LABEL_OTEL_SENSITIVE_DATA = msg("settings.otel.sensitive_data.label", fallback="Include sensitive data in telemetry")
@@ -1398,6 +1434,23 @@ class Settings:
         ),
     )
 
+    # How many days a session may go unused before the next startup deletes its
+    # ``mutations/`` file-backup blobs; ``0`` never deletes.
+    mutation_snapshot_max_idle_days: int = field(
+        default=DEFAULT_MUTATION_SNAPSHOT_MAX_IDLE_DAYS,
+        metadata=spec(
+            key="mutations.snapshot.max_idle_days",
+            label=_LABEL_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS,
+            env="CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS",
+            coerce=int_coercer(non_positive=0),
+            apply=Apply.RESTART,
+            group="mutations",
+            kind=Kind.INT,
+            # Permanently deletes file backups of idle sessions at startup.
+            invalid_policy=InvalidPolicy.SAFE_DEFAULT,
+        ),
+    )
+
     # ── Observability ─────────────────────────────────────────────
     # When True, :func:`chrys.foundation.observability.setup.setup_otel` builds the OTel
     # providers/exporters and opens TELEMETRY_GATE. Kernel chat, agent and
@@ -1601,7 +1654,7 @@ class Settings:
             apply=Apply.RESTART,
             group="log",
             kind=Kind.BOOL,
-            # Captured exchanges contain API keys and full message content.
+            # Captured exchanges contain full message content and may still carry custom credentials.
             risk=Risk.DANGEROUS,
             invalid_policy=InvalidPolicy.SAFE_DEFAULT,
         ),
@@ -2190,7 +2243,10 @@ def _persist_one(key: str, value: Any, *, log_value: bool = True) -> Exception |
             logger.warning("Refusing to persist %s: %r", key, value)
         else:
             logger.warning("Refusing to persist %s: value rejected", key)
-        return ConfigValueError(INVALID_SETTING.bind(key=key))
+        try:
+            result.require_saved()
+        except ConfigValueError as exc:
+            return exc
     return None
 
 

@@ -313,12 +313,9 @@ class SnapshotStore:
         """
         if not snapshot.existed or snapshot.content_hash is None:
             return None
-        blob_path = self._dir / snapshot.content_hash
-        if not blob_path.exists():
-            return None
-        return blob_path.read_bytes()
+        return self.read_blob(snapshot.content_hash)
 
-    def restore(self, snapshot: FileSnapshot) -> RestoreResult:
+    def restore(self, snapshot: FileSnapshot, *, content: bytes | None = None) -> RestoreResult:
         """Restore a file to its snapshotted pre-turn state.
 
         CONTRACT (agreed design, keep this intact unless you're renegotiating it):
@@ -406,7 +403,8 @@ class SnapshotStore:
                 return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=str(exc))
 
         # -- Write branch: target state is the snapshotted blob content.
-        content = self.read_content(snapshot)
+        if content is None:
+            content = self.read_content(snapshot)
         if content is None:
             # Rollback plans exclude non-restorable snapshots, so a
             # policy-skipped snapshot reaching here is defense-in-depth.
@@ -591,15 +589,52 @@ class SnapshotStore:
             blob_path.write_bytes(data)
         return BlobSaveResult(content_hash=h)
 
+    def blob_exists(self, content_hash: str) -> bool:
+        """Return whether the backup blob for *content_hash* exists and is readable on disk."""
+        blob_path = self._dir / content_hash
+        try:
+            if not blob_path.is_file():
+                return False
+            with blob_path.open("rb"):
+                return True
+        except OSError:
+            return False
+
+    def verify_blob_readable(self, content_hash: str, *, retain_limit: int = 0) -> tuple[bool, bytes | None]:
+        """Stream-read *content_hash* to EOF in bounded chunks.
+
+        When *retain_limit* is positive and the blob fits within it, returns
+        ``(True, data)`` so callers can consume the verified bytes directly
+        without a second fallible read. Larger blobs return ``(True, None)``.
+        """
+        blob_path = self._dir / content_hash
+        try:
+            if not blob_path.is_file():
+                return False, None
+            chunks: list[bytes] | None = [] if retain_limit > 0 else None
+            total = 0
+            with blob_path.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    if chunks is not None:
+                        total += len(chunk)
+                        if total <= retain_limit:
+                            chunks.append(chunk)
+                        else:
+                            chunks = None
+            return True, (b"".join(chunks) if chunks is not None else None)
+        except OSError:
+            return False, None
+
     def read_blob(self, content_hash: str) -> bytes | None:
         """Read blob content by its SHA-256 hash.
 
-        Returns ``None`` if the blob is not found on disk.
+        Returns ``None`` if the blob is not found or unreadable on disk.
         """
         blob_path = self._dir / content_hash
-        if not blob_path.exists():
+        try:
+            return blob_path.read_bytes()
+        except OSError:
             return None
-        return blob_path.read_bytes()
 
     # -- Cleanup --
 

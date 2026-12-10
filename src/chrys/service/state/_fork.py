@@ -224,8 +224,6 @@ class SessionForkMixin:
         """
         with contextlib.suppress(FileNotFoundError):
             (tmp_dir / SESSION_RECOVERY_FILE_NAME).unlink()
-        with contextlib.suppress(FileNotFoundError):
-            (tmp_dir / RAW_HTTP_LOG_FILE_NAME).unlink()
         self._prepare_fork_sub_agent_artifacts(tmp_dir)
         try:
             side_questions = load_side_questions(self._session_dir(parent_session_id), parent_session_id)
@@ -330,6 +328,8 @@ class SessionForkMixin:
                 )
                 # Background command logs and stop files belong to commands the original session runs.
                 excluded.update(name for name in names if name.casefold() == BACKGROUND_DIR_NAME)
+                # Raw HTTP capture logs belong only to the original session.
+                excluded.update(name for name in names if name.casefold() == RAW_HTTP_LOG_FILE_NAME.casefold())
             return excluded
 
         return _ignore

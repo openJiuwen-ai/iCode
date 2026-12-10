@@ -8,6 +8,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import Error
 from chrys.foundation.i18n import msg
 from chrys.foundation.models.hook_confirmations import RefusedInput
@@ -137,8 +138,8 @@ class TurnHookDispatcher:
             task.result()
         except asyncio.CancelledError:
             pass
-        except Exception:
-            logger.exception("user_interrupt hook dispatch failed")
+        except Exception as exc:
+            logger.error("user_interrupt hook dispatch failed: %s", format_exception_log_summary(exc))
 
     async def fire_pre_compact(self, info: PreCompactInfo) -> None:
         """Callback from UnifiedContextStrategy — fire pre_compact hooks."""

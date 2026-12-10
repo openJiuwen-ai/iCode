@@ -75,9 +75,10 @@ async def test_main_screen_paints_before_engine_construction(
                 assert frames[0].id == "_default"
             return super()._build_main_screen()
 
-        async def _start_engine(self, profile, screen) -> None:
+        async def _start_engine(self, profile, screen) -> bool:
             assert screen in frames
             started.set()
+            return True
 
     registry = AgentProfileRegistry()
     registry.register(AgentProfile(name="Code"))
@@ -128,8 +129,9 @@ async def test_cancelled_startup_ignores_late_refresh_callback() -> None:
             callback_ready.set_result(callback)
             return True
 
-        async def _start_engine(self, profile: object, screen: object) -> None:
+        async def _start_engine(self, profile: object, screen: object) -> bool:
             starts.append(profile)
+            return True
 
     task = asyncio.create_task(
         ChrysApp._start_engine_after_refresh(RefreshGate(), object(), object())  # type: ignore[arg-type]
@@ -777,7 +779,7 @@ async def test_start_engine_surfaces_early_startup_failure() -> None:
     app._deferred_settings_warnings = []
     screen = _attach_startup_facade(_Screen())
 
-    await app._start_engine(object(), screen)  # type: ignore[arg-type]
+    assert await app._start_engine(object(), screen) is False  # type: ignore[arg-type]
 
     assert loading_states == [False]
     assert flashes == [("Agent startup failed: startup exploded", True)]
@@ -1063,7 +1065,8 @@ async def test_startup_sidebar_waits_for_reset_and_choice_without_changing_loadi
     )
     app._choose_new_startup_session = choose
     async with WidgetApp(lambda: panel).run_test():
-        await app._start_engine(object(), main)
+        # Starting a new session instead leaves the one the launch asked for unopened.
+        assert await app._start_engine(object(), main) is not start_new
         assert calls.index("cancel") < calls.index("reset") < calls.index("choice")
         assert loading is not start_fails
         assert str(panel.query_one(".workspace-empty").render()) == (
@@ -1392,7 +1395,7 @@ async def test_workspace_startup_error_is_localized(tmp_path, locale, outcome, r
         screen.restore_startup_session.side_effect = MissingWorkspacePrimary(str(tmp_path / "missing"))
 
     profile = object()
-    await app._start_engine(profile, screen)
+    assert await app._start_engine(profile, screen) is False
 
     app.exit.assert_called_once()
     assert app.exit.call_args.kwargs["return_code"] == 1

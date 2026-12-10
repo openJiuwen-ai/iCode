@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from chrys.foundation.config.settings import DEFAULT_ASK_USER_TIMEOUT_SECONDS
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import (
     InvocationCompactionCommitted,
     InvocationCompactionFinished,
@@ -75,7 +76,7 @@ from chrys.kernel import (
 from chrys.orchestration.initialization import AgentInitialization, initialize_dependencies
 from chrys.orchestration.invoker.attempts import AgentRunKwargs, WireRecipe
 from chrys.orchestration.invoker.child_history import service_storage_side
-from chrys.orchestration.invoker.contracts import SubAgentFailureReason, SubAgentStatus, Unbind
+from chrys.orchestration.invoker.contracts import Ok, SubAgentFailureReason, SubAgentStatus, Unbind
 from chrys.orchestration.invoker.origin import BoundEmitter, current_invocation_origin, invocation_routing_key
 from chrys.orchestration.invoker.resources import Conversation, OperationLifetime, PreparedAgent, rollback_resources
 from chrys.orchestration.invoker.runtime import (
@@ -1452,7 +1453,6 @@ class SubAgentTools:
                     await log_writer.write(
                         status="paused",
                         failure_reason=SubAgentFailureReason.ACP_TRANSPORT.value,
-                        last_error=ctrl.backend.last_error if ctrl is not None else "",
                         acp_state={
                             "agent_info": last_agent_info,
                             "attempts": attempts,
@@ -1479,8 +1479,7 @@ class SubAgentTools:
                     if not log_finalized:
                         terminal_written = await log_writer.write(
                             status="cancelled",
-                            result="cancelled",
-                            last_error="cancelled",
+                            failure_reason="cascade_aborted" if controller.cascade_requested else "",
                             ended=True,
                             acp_state={
                                 "agent_info": last_agent_info,
@@ -1540,14 +1539,18 @@ class SubAgentTools:
                             policy.backend.last_spec.command,
                             list(policy.backend.last_spec.args),
                         )
+                    # An answer that starts with "Error:" can still be a successful ACP result.
+                    succeeded = isinstance(controller.outcome, Ok)
+                    user_aborted = controller.status is SubAgentStatus.ABORTED and self._human_failure_decisions
                     terminal_written = await log_writer.write(
-                        status="completed" if hook_status == "ok" else "failed",
+                        status="completed" if succeeded else "failed",
                         result=result,
+                        failure_reason="sub_agent_aborted" if user_aborted else "",
                         ended=True,
                         acp_state={
                             "agent_info": last_agent_info,
                             "attempts": attempts,
-                            "successful_attempt": policy.backend.transport_ordinal if hook_status == "ok" else None,
+                            "successful_attempt": policy.backend.transport_ordinal if succeeded else None,
                             "stop_reason": policy.backend.stop_reason,
                             "translated_updates": _audit_update_trail(),
                             "stderr_log_path": str(stderr_path),
@@ -1559,6 +1562,8 @@ class SubAgentTools:
             except asyncio.CancelledError as exc:
                 hook_status = "cancelled"
                 hook_summary = "cancelled"
+                if controller.cascade_requested:
+                    sub_agent_failure_code = "cascade_aborted"
                 _commit_interrupted_parent_result(parent_metadata)
                 if policy is not None:
                     if controller is None:
@@ -1606,7 +1611,7 @@ class SubAgentTools:
                             )
                         terminal_written = await log_writer.write(
                             status="cancelled" if hook_status == "cancelled" else "failed",
-                            result=hook_summary,
+                            failure_reason=sub_agent_failure_code or "",
                             ended=True,
                             acp_state={
                                 "agent_info": last_agent_info,
@@ -1643,8 +1648,8 @@ class SubAgentTools:
                         )
                     except asyncio.CancelledError:
                         cleanup_cancelled = True
-                    except Exception:
-                        logger.exception("Failed to fire ACP sub-agent end hook")
+                    except Exception as exc:
+                        logger.error("Failed to fire ACP sub-agent end hook: %s", format_exception_log_summary(exc))
                 self._controllers.pop(invocation_id, None)
                 self._invocation_emitters.pop(invocation_id, None)
                 self._total_active -= 1
@@ -2217,9 +2222,7 @@ class SubAgentTools:
                     await _finish_cancellation_cleanup(controller.finalize_cancellation())
                 elif log_writer is not None:
                     with contextlib.suppress(Exception):
-                        terminal_written = await log_writer.write(
-                            status="cancelled", result="cancelled", last_error="cancelled", ended=True
-                        )
+                        terminal_written = await log_writer.write(status="cancelled", ended=True)
                         if terminal_written and parent_result_metadata is not None:
                             parent_result_metadata.sub_agent_log_file = log_writer.log_file_name
                             parent_result_metadata.sub_agent_audit_complete = True
@@ -2235,7 +2238,6 @@ class SubAgentTools:
                             status="setup_failed",
                             result=hook_result_summary,
                             failure_reason="setup_failed",
-                            last_error=hook_result_summary,
                             ended=True,
                         )
                         if terminal_written and parent_result_metadata is not None:

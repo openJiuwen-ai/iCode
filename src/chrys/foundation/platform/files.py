@@ -52,6 +52,16 @@ class _FileAttributeTagInfo(ctypes.Structure):
     _fields_ = struct_fields((wintypes.DWORD, "file_attributes reparse_tag"))
 
 
+class _FileStandardInfo(ctypes.Structure):
+    """``FILE_STANDARD_INFO``, read by ``GetFileInformationByHandleEx`` (class 1)."""
+
+    _fields_ = struct_fields(
+        (ctypes.c_longlong, "allocation_size end_of_file"),
+        (wintypes.DWORD, "number_of_links"),
+        (wintypes.BOOLEAN, "delete_pending directory"),
+    )
+
+
 class _FileDispositionInfo(ctypes.Structure):
     """``FILE_DISPOSITION_INFO``, written by ``SetFileInformationByHandle``."""
 
@@ -369,6 +379,11 @@ def _validate_link_free_parent(path: Path) -> None:
             raise SecureFileError(msg)
 
 
+def validate_link_free_parent(path: Path) -> None:
+    """Reject symlink/reparse-point components in *path*'s existing parent chain."""
+    _validate_link_free_parent(path)
+
+
 def _darwin_acl_api() -> _DarwinAclAPI:
     """Load the small libSystem ACL surface used by owner-only verification."""
     libc = ctypes.CDLL(None, use_errno=True)
@@ -551,6 +566,27 @@ def _windows_file_api() -> _WindowsFileAPI:
             "GetSecurityDescriptorControl": (
                 wintypes.BOOL,
                 [wintypes.LPVOID, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)],
+            ),
+            "GetSecurityDescriptorDacl": (
+                wintypes.BOOL,
+                [
+                    wintypes.LPVOID,
+                    ctypes.POINTER(wintypes.BOOL),
+                    ctypes.POINTER(wintypes.LPVOID),
+                    ctypes.POINTER(wintypes.BOOL),
+                ],
+            ),
+            "SetSecurityInfo": (
+                wintypes.DWORD,
+                [
+                    wintypes.HANDLE,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    wintypes.LPVOID,
+                    wintypes.LPVOID,
+                    wintypes.LPVOID,
+                    wintypes.LPVOID,
+                ],
             ),
         },
     )
@@ -830,6 +866,15 @@ def verify_owner_identity_fd(fd: int) -> None:
         _verify_posix_owner_identity(fd)
 
 
+def _strip_windows_extended_prefix(text: str) -> str:
+    """Normalize Win32 extended-length path prefixes (``\\\\?\\`` / ``\\\\?\\UNC\\``)."""
+    if text.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + text[8:]
+    if text.startswith("\\\\?\\"):
+        return text[4:]
+    return text
+
+
 def _windows_final_path(api: _WindowsFileAPI, handle: int) -> str:
     """Resolve the opened handle's final DOS path for identity verification."""
     size = 32768
@@ -837,12 +882,7 @@ def _windows_final_path(api: _WindowsFileAPI, handle: int) -> str:
     length = api.kernel32.GetFinalPathNameByHandleW(handle, buffer, size, 0)
     if not length or length >= size:
         raise _windows_error(api, "Unable to resolve the secure Windows file path.")
-    text = buffer.value
-    if text.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + text[8:]
-    if text.startswith("\\\\?\\"):
-        return text[4:]
-    return text
+    return _strip_windows_extended_prefix(buffer.value)
 
 
 def _windows_os_error(code: int, path: Path) -> OSError:
@@ -876,6 +916,62 @@ why logical deletion falls back to a recorded intent (see
 """
 
 
+def _verify_windows_single_link(fd: int) -> None:
+    """Reject a hard-linked Windows file handle before writing or tightening permissions."""
+    api = _windows_file_api()
+    handle = wintypes.HANDLE(_windows_osfhandle(fd))
+    std_info = _FileStandardInfo()
+    if not api.kernel32.GetFileInformationByHandleEx(
+        handle,
+        1,
+        ctypes.byref(std_info),
+        ctypes.sizeof(std_info),
+    ):
+        raise _windows_error(api, "Unable to inspect the Windows file link count.")
+    if std_info.number_of_links != 1:
+        raise SecureFileError("Refusing to open a hard-linked Windows file for owner-only append.")
+
+
+def _tighten_windows_owner_only_dacl(fd: int) -> None:
+    """Replace a legacy user-owned Windows file's DACL with a protected owner-only DACL."""
+    _verify_windows_owner_identity(fd)
+    _verify_windows_single_link(fd)
+    api = _windows_file_api()
+    handle = wintypes.HANDLE(_windows_osfhandle(fd))
+    descriptor = _windows_owner_only_descriptor(api)
+    try:
+        dacl_present = wintypes.BOOL()
+        dacl = wintypes.LPVOID()
+        dacl_defaulted = wintypes.BOOL()
+        if (
+            not api.advapi32.GetSecurityDescriptorDacl(
+                descriptor,
+                ctypes.byref(dacl_present),
+                ctypes.byref(dacl),
+                ctypes.byref(dacl_defaulted),
+            )
+            or not dacl_present.value
+            or not dacl.value
+        ):
+            raise _windows_error(api, "Unable to read the owner-only Windows DACL.")
+        SE_FILE_OBJECT = 1
+        DACL_SECURITY_INFORMATION = 0x00000004
+        PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+        result = api.advapi32.SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        if result:
+            raise SecureFileError(result, "Unable to tighten the Windows file DACL.")
+    finally:
+        api.kernel32.LocalFree(descriptor)
+
+
 def _windows_secure_open(
     path: Path,
     *,
@@ -887,6 +983,7 @@ def _windows_secure_open(
     append: bool = False,
     verify_identity_only: bool = False,
     legacy_import: bool = False,
+    tighten_legacy_permissions: bool = False,
 ) -> int:
     """Open a Windows file handle without traversing a final reparse point.
 
@@ -897,7 +994,11 @@ def _windows_secure_open(
     and WOF-compressed files keep their data behind one.
     """
     api = _windows_file_api()
-    access = (0x80000000 if read else 0) | (0x40000000 if write else 0) | (0x00010000 if delete else 0)
+    write_dac = 0x00040000 if (tighten_legacy_permissions and not create and not legacy_import) else 0
+    # FileAttributeTagInfo needs metadata access even on a write-only handle.
+    file_read_attributes = 0x00000080
+    access = file_read_attributes | (0x80000000 if read else 0) | (0x40000000 if write else 0)
+    access |= (0x00010000 if delete else 0) | write_dac
     share = WINDOWS_SECURE_OPEN_SHARE_MODE
     disposition = 1 if create else 3
     flags = 0x00000080 | 0x00200000
@@ -948,7 +1049,8 @@ def _windows_secure_open(
         # The pathname-based parent walk is racy against junction swaps;
         # re-verify by handle that traversal landed on the validated path.
         final_path = _windows_final_path(api, handle)
-        if ntpath.normcase(final_path) != ntpath.normcase(ntpath.abspath(str(path))):
+        expected_path = _strip_windows_extended_prefix(ntpath.abspath(str(path)))
+        if ntpath.normcase(final_path) != ntpath.normcase(expected_path):
             raise SecureFileError("Secure Windows file resolved outside its validated parents.")
         fd_flags = os.O_RDONLY if read and not write else os.O_WRONLY
         if read and write:
@@ -973,7 +1075,15 @@ def _windows_secure_open(
         elif verify_identity_only:
             verify_owner_identity_fd(fd)
         else:
-            verify_owner_only_fd(fd)
+            if tighten_legacy_permissions and not create:
+                _verify_windows_single_link(fd)
+            try:
+                verify_owner_only_fd(fd)
+            except SecureFileError:
+                if not (tighten_legacy_permissions and not create):
+                    raise
+                _tighten_windows_owner_only_dacl(fd)
+                verify_owner_only_fd(fd)
         if truncate:
             os.ftruncate(fd, 0)
     except BaseException:
@@ -1024,22 +1134,38 @@ def _windows_secure_unlink(path: Path, identity: os.stat_result | None) -> None:
         os.close(fd)
 
 
-def secure_unlink_owner_verified(path: Path) -> bool:
-    """Best-effort deletion of an owner-verified artifact, never by bare name.
+def secure_unlink_owner_verified(
+    path: Path,
+    *,
+    expected_signature: tuple[int, ...] | None = None,
+    verify_owner: bool = True,
+) -> bool:
+    """Best-effort deletion of a verified regular file, never by bare name.
 
     A bare ``path.unlink()`` re-traverses every parent component by name; a
     directory swapped for a symlink/junction between an artifact's verified
     read and its deletion would redirect the unlink onto an unrelated
     same-named file. Reach the parent through the no-follow component walk
     and delete via ``dir_fd`` (POSIX) or a verified handle (Windows), after
-    re-checking the target is a regular file owned by the current user.
+    re-checking the target is a regular file (and owned by the current user
+    when *verify_owner* is True; pass ``verify_owner=False`` for regular files
+    written without an explicit owner-only DACL, which on Windows inherit
+    ``BUILTIN\\Administrators`` as owner under elevated tokens).
+    When *expected_signature* is given, the already-opened handle (Windows) or
+    resolved entry (POSIX) must also match ``(st_dev, st_ino, st_size,
+    st_mtime_ns)`` (plus ``st_ctime_ns`` on POSIX) before unlinking, or the file is left untouched.
     Owner-*verified* (not owner-only) on purpose: this deletes the same
     legacy artifacts ``secure_open_owner_verified_binary`` reads. If any
     gate fails the artifact is left in place and ``False`` is returned —
     leftover debris is re-verified by every consumer while a wrong deletion
     is unrecoverable.
     """
-    return _owner_verified_unlink(path, unlink=True)
+    return _owner_verified_unlink(
+        path,
+        unlink=True,
+        expected_signature=expected_signature,
+        verify_owner=verify_owner,
+    )
 
 
 def can_unlink_owner_verified(path: Path) -> bool:
@@ -1053,9 +1179,20 @@ def can_unlink_owner_verified(path: Path) -> bool:
     return _owner_verified_unlink(path, unlink=False)
 
 
-def _owner_verified_unlink(path: Path, *, unlink: bool) -> bool:
+def _owner_verified_unlink(
+    path: Path,
+    *,
+    unlink: bool,
+    expected_signature: tuple[int, ...] | None = None,
+    verify_owner: bool = True,
+) -> bool:
     if _is_windows():
-        return _windows_secure_unlink_owner_verified(path, unlink=unlink)
+        return _windows_secure_unlink_owner_verified(
+            path,
+            unlink=unlink,
+            expected_signature=expected_signature,
+            verify_owner=verify_owner,
+        )
     try:
         directory_fd, filename = _open_posix_parent(path)
     except SecureFileError, OSError:
@@ -1065,7 +1202,12 @@ def _owner_verified_unlink(path: Path, *, unlink: bool) -> bool:
             entry = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
         except OSError:
             return False
-        if not stat.S_ISREG(entry.st_mode) or entry.st_uid != _posix_effective_uid():
+        if not stat.S_ISREG(entry.st_mode) or (verify_owner and entry.st_uid != _posix_effective_uid()):
+            return False
+        if (
+            expected_signature is not None
+            and (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns) != expected_signature
+        ):
             return False
         if not unlink:
             return os.access(".", os.W_OK | os.X_OK, dir_fd=directory_fd, effective_ids=True)
@@ -1078,7 +1220,13 @@ def _owner_verified_unlink(path: Path, *, unlink: bool) -> bool:
         os.close(directory_fd)
 
 
-def _windows_secure_unlink_owner_verified(path: Path, *, unlink: bool) -> bool:
+def _windows_secure_unlink_owner_verified(
+    path: Path,
+    *,
+    unlink: bool,
+    expected_signature: tuple[int, ...] | None = None,
+    verify_owner: bool = True,
+) -> bool:
     try:
         _validate_link_free_parent(path)
         fd = _windows_secure_open(
@@ -1088,7 +1236,8 @@ def _windows_secure_unlink_owner_verified(path: Path, *, unlink: bool) -> bool:
             create=False,
             truncate=False,
             delete=True,
-            verify_identity_only=True,
+            verify_identity_only=verify_owner,
+            legacy_import=not verify_owner,
         )
     except SecureFileError, OSError:
         return False
@@ -1104,6 +1253,24 @@ def _windows_secure_unlink_owner_verified(path: Path, *, unlink: bool) -> bool:
     FILE_DISPOSITION_INFO_CLASS = 4
     handle = wintypes.HANDLE(_windows_osfhandle(fd))
     try:
+        if expected_signature is not None:
+            entry = os.fstat(fd)
+            exp_dev, exp_ino, exp_size, exp_mtime_ns = expected_signature
+            # On Windows, os.lstat() (name-based) can report a 64-bit or 0 st_dev
+            # while os.fstat() (GetFileInformationByHandle) reports a 32-bit
+            # dwVolumeSerialNumber; _windows_secure_open already verified the
+            # handle's final path matches *path*.
+            dev_matches = (
+                exp_dev == 0 or entry.st_dev == 0 or entry.st_dev == exp_dev or entry.st_dev == (exp_dev & 0xFFFFFFFF)
+            )
+            ino_matches = (
+                exp_ino == 0
+                or entry.st_ino == 0
+                or entry.st_ino == exp_ino
+                or entry.st_ino == (exp_ino & 0xFFFFFFFFFFFFFFFF)
+            )
+            if not (dev_matches and ino_matches and entry.st_size == exp_size and entry.st_mtime_ns == exp_mtime_ns):
+                return False
         return bool(
             api.kernel32.SetFileInformationByHandle(
                 handle,
@@ -1173,7 +1340,12 @@ class OwnerOnlyAppendHandle:
     """True when this call created the file (it was absent before)."""
 
 
-def secure_open_owner_only_append(path: Path) -> OwnerOnlyAppendHandle:
+def secure_open_owner_only_append(
+    path: Path,
+    *,
+    tighten_legacy_permissions: bool = False,
+    write_only: bool = False,
+) -> OwnerOnlyAppendHandle:
     """Create-or-open *path* as an owner-only regular file in append mode.
 
     The single sanctioned way to hold an owner-only append-only log: callers
@@ -1183,16 +1355,20 @@ def secure_open_owner_only_append(path: Path) -> OwnerOnlyAppendHandle:
     * **create-or-open** — an absent file is created exclusively with
       owner-only mode (and inherited ACLs stripped); an existing file is
       opened and verified owner-only (mode, ownership, regular file, no
-      link in the parent chain, no final-symlink follow).
+      link in the parent chain, no final-symlink follow). When
+      *tighten_legacy_permissions* is True, an existing regular file owned by
+      the current user has its permissions tightened on the verified handle
+      (0600 + ACL strip on POSIX; protected owner-only DACL on Windows) before
+      owner-only verification.
     * **append** — ``O_APPEND`` on POSIX; ``_O_APPEND`` on the adopted CRT fd
       on Windows, where the handle is also opened with ``FILE_SHARE_DELETE``
       so the log can still be deleted while a writer holds it.
     * **binary** — the fd is raw; callers write bytes, so ``\n`` is never
       translated on Windows.
-    * **readable** — the descriptor also reads, so a writer that must inspect
-      what it is about to append to (recovering a tail, say) reads the file it
-      actually holds instead of reopening a pathname that may by then name a
-      different file. Writes still go to the end regardless of any read.
+    * **readable by default** — a writer recovering a tail can read the held
+      descriptor without reopening its pathname. Pass *write_only* to allow
+      appending an existing file whose owner can write but cannot read. In
+      this mode callers must not depend on the descriptor being readable.
 
     The create-vs-open race (file vanishing between an ``EEXIST`` and the
     follow-up open, or appearing between a failed open and the create) is
@@ -1204,7 +1380,11 @@ def secure_open_owner_only_append(path: Path) -> OwnerOnlyAppendHandle:
             fd = _open_owner_only_append_create(path)
         except FileExistsError:
             try:
-                fd = _open_owner_only_append_existing(path)
+                fd = _open_owner_only_append_existing(
+                    path,
+                    tighten_legacy_permissions=tighten_legacy_permissions,
+                    write_only=write_only,
+                )
             except FileNotFoundError:
                 continue
             return OwnerOnlyAppendHandle(fd=fd, created=False)
@@ -1244,16 +1424,29 @@ def _open_owner_only_append_create(path: Path) -> int:
     return fd
 
 
-def _open_owner_only_append_existing(path: Path) -> int:
+def _open_owner_only_append_existing(
+    path: Path,
+    *,
+    tighten_legacy_permissions: bool = False,
+    write_only: bool = False,
+) -> int:
     """Open an existing owner-only *path* in append mode; ``FileNotFoundError`` if absent."""
     if _is_windows():
         try:
-            return _windows_secure_open(path, read=True, write=True, create=False, truncate=False, append=True)
+            return _windows_secure_open(
+                path,
+                read=not write_only,
+                write=True,
+                create=False,
+                truncate=False,
+                append=True,
+                tighten_legacy_permissions=tighten_legacy_permissions,
+            )
         except SecureFileError as exc:
             if exc.errno in {2, 3}:  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
                 raise FileNotFoundError(str(path)) from exc
             raise
-    flags = os.O_RDWR | os.O_APPEND
+    flags = (os.O_WRONLY if write_only else os.O_RDWR) | os.O_APPEND
     flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     directory_fd, filename = _open_posix_parent(path)
     try:
@@ -1266,7 +1459,17 @@ def _open_owner_only_append_existing(path: Path) -> int:
     finally:
         os.close(directory_fd)
     try:
-        verify_owner_only_fd(fd)
+        if tighten_legacy_permissions and os.fstat(fd).st_nlink != 1:
+            raise SecureFileError("Refusing to open a hard-linked file for owner-only append.")
+        try:
+            verify_owner_only_fd(fd)
+        except SecureFileError:
+            if not tighten_legacy_permissions:
+                raise
+            _verify_posix_owner_identity(fd)
+            os.fchmod(fd, _OWNER_ONLY_MODE)
+            _strip_created_posix_acl(fd)
+            verify_owner_only_fd(fd)
         _clear_posix_nonblock(fd)
     except BaseException:
         os.close(fd)

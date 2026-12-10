@@ -985,7 +985,9 @@
     "chrys.orchestration.engine.rollback": {
       "RollbackController._execute_user_rollback_after_resource_preflight": [
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.reclassify(tracker, force=True, fallback_root=workspace_cwd))", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.augment_rollback_plan(tracker, plan, scope_paths=[workspace_cwd], fallback_root=workspace_cwd))", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, tracker.prepare_rollback, plan, only_paths)", "unresolved"],
         ["awaitable", "await self._refuse_missing_workspace_primary(sid)", "unresolved"],
         ["awaitable", "await self._permits.finish_committed_session_step(finish_welcome_rollback)", "session-transition-work"],
         ["awaitable", "await self._bus.publish(result)", "unresolved"],
@@ -2839,13 +2841,13 @@
         ["awaitable", "await trace.started()", "unresolved"]
       ],
       "KernelSubAgentPolicy._write_log": [
-        ["awaitable", "await self._log_writer.write(status=status, state=self._history.state(), result=result, failure_reason=failure_reason, last_error=last_error, ended=ended)", "unresolved"]
+        ["awaitable", "await self._log_writer.write(status=status, state=self._history.state(), result=result, failure_reason=failure_reason, ended=ended)", "unresolved"]
       ],
       "KernelSubAgentPolicy.abort_result": [
-        ["wrapper", "await self._write_log(status=status, result=text, failure_reason=reason, last_error=self._last_error, ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
+        ["wrapper", "await self._write_log(status=status, result=text, failure_reason=reason, ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
       ],
       "KernelSubAgentPolicy.before_cascade_event": [
-        ["wrapper", "await self._write_log(status='cascade_aborted', result='cancelled by parent interrupt', failure_reason='cascade_aborted', last_error='cancelled by parent interrupt', ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
+        ["wrapper", "await self._write_log(status='cascade_aborted', result='cancelled by parent interrupt', failure_reason='cascade_aborted', ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
       ],
       "KernelSubAgentPolicy.begin": [
         ["wrapper", "await self._write_log(status='running')", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
@@ -2858,7 +2860,7 @@
       "KernelSubAgentPolicy.finalize_cancellation": [
         ["awaitable", "await self._tool_event_middleware.reject_hosted_attempt('Sub-agent execution interrupted')", "unresolved"],
         ["awaitable", "await self._shell.publish_cascade_event()", "unresolved"],
-        ["wrapper", "await self._write_log(status='cancelled', result='cancelled', last_error='cancelled', ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
+        ["wrapper", "await self._write_log(status='cancelled', ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
       ],
       "KernelSubAgentPolicy.finished": [
         ["awaitable", "await self._projector.finish(self._pass_status)", "unresolved"]
@@ -2870,14 +2872,14 @@
         ["wrapper", "await self._reject_hosted_attempt(self._last_error or 'Sub-agent execution paused')", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._reject_hosted_attempt"]
       ],
       "KernelSubAgentPolicy.project_result": [
-        ["wrapper", "await self._write_log(status='completed', result=error_text, failure_reason='empty_output', last_error=error_text, ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"],
+        ["wrapper", "await self._write_log(status='completed', result=error_text, failure_reason='empty_output', ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"],
         ["wrapper", "await self._write_log(status='completed', result=text, ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
       ],
       "KernelSubAgentPolicy.publish_wire_retry_attempt": [
         ["wrapper", "await self._publish_retry_attempt(message, attempt, max_attempts, delay_seconds, exc, scope='wire')", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._publish_retry_attempt"]
       ],
       "KernelSubAgentPolicy.record_pause": [
-        ["wrapper", "await self._write_log(status='paused', failure_reason=self._failure_reason.value if self._failure_reason else '', last_error=self._last_error)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
+        ["wrapper", "await self._write_log(status='paused', failure_reason=self._failure_reason.value if self._failure_reason else '')", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
       ],
       "KernelSubAgentPolicy.response_ready": [
         ["awaitable", "await self._projector.response_ready(response, shown=shown)", "unresolved"]
@@ -2952,24 +2954,24 @@
         ["awaitable", "await emitter.publish(InvocationStarted(origin=emitter.origin, agent_name=self._display_names[tool_name], tool_name=tool_name, parent_call_id=parent_event_call_id, sub_agent_log_file=log_writer.log_file_name if log_writer is not None else '', session_id=self._session_id))", "unresolved"],
         ["wrapper", "await self._fire_sub_agent_hook(HookEvent.SUB_AGENT_START, tool_name=tool_name, invocation_id=invocation_id, parent_call_id=parent_event_call_id, parent_provider_call_id=parent_provider_call_id, target_operation_id=sub_agent_trace.operation_id if sub_agent_trace is not None else None)", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._fire_sub_agent_hook"],
         ["awaitable", "await controller.run()", "unresolved"],
-        ["awaitable", "await log_writer.write(status='completed' if hook_status == 'ok' else 'failed', result=result, ended=True, acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'successful_attempt': policy.backend.transport_ordinal if hook_status == 'ok' else None, 'stop_reason': policy.backend.stop_reason, 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path), 'usage_unreported_attempts': log_stats.usage_unreported_attempts})", "unresolved"],
+        ["awaitable", "await log_writer.write(status='completed' if succeeded else 'failed', result=result, failure_reason='sub_agent_aborted' if user_aborted else '', ended=True, acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'successful_attempt': policy.backend.transport_ordinal if succeeded else None, 'stop_reason': policy.backend.stop_reason, 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path), 'usage_unreported_attempts': log_stats.usage_unreported_attempts})", "unresolved"],
         ["wrapper", "await _finish_cancellation_cleanup(controller.finalize_cancellation())", "unresolved", "chrys.orchestration.sub_agents.tools._finish_cancellation_cleanup"],
         ["awaitable", "await policy.backend.aclose()", "unresolved"],
         ["awaitable", "await broker.close()", "unresolved"],
-        ["awaitable", "await log_writer.write(status='cancelled' if hook_status == 'cancelled' else 'failed', result=hook_summary, ended=True, acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'stop_reason': policy.backend.stop_reason if policy is not None else '', 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path) if stderr_path is not None else '', 'usage_unreported_attempts': log_stats.usage_unreported_attempts})", "unresolved"],
+        ["awaitable", "await log_writer.write(status='cancelled' if hook_status == 'cancelled' else 'failed', failure_reason=sub_agent_failure_code or '', ended=True, acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'stop_reason': policy.backend.stop_reason if policy is not None else '', 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path) if stderr_path is not None else '', 'usage_unreported_attempts': log_stats.usage_unreported_attempts})", "unresolved"],
         ["awaitable", "await self._drain_parent_usage_publishes()", "unresolved"],
         ["wrapper", "await self._fire_sub_agent_hook(HookEvent.SUB_AGENT_END, tool_name=tool_name, invocation_id=invocation_id, parent_call_id=parent_event_call_id, parent_provider_call_id=parent_provider_call_id, status=hook_status, result_summary=hook_summary, target_operation_id=sub_agent_trace.operation_id if sub_agent_trace is not None else None)", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._fire_sub_agent_hook"],
         ["awaitable", "await conversation.aclose()", "unresolved"]
       ],
       "SubAgentTools._make_acp_tool._invoke_acp._finalize_cancellation": [
-        ["awaitable", "await log_writer.write(status='cancelled', result='cancelled', last_error='cancelled', ended=True, acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'stop_reason': ctrl.backend.stop_reason if ctrl is not None else '', 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path), 'usage_unreported_attempts': log_stats.usage_unreported_attempts})", "unresolved"]
+        ["awaitable", "await log_writer.write(status='cancelled', failure_reason='cascade_aborted' if controller.cascade_requested else '', ended=True, acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'stop_reason': ctrl.backend.stop_reason if ctrl is not None else '', 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path), 'usage_unreported_attempts': log_stats.usage_unreported_attempts})", "unresolved"]
       ],
       "SubAgentTools._make_acp_tool._invoke_acp._record_attempt": [
         ["awaitable", "await _adopt_translator(translator)", "unresolved"],
         ["awaitable", "await log_writer.write(status='running', acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'stop_reason': '', 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path)})", "unresolved"]
       ],
       "SubAgentTools._make_acp_tool._invoke_acp._record_pause": [
-        ["awaitable", "await log_writer.write(status='paused', failure_reason=SubAgentFailureReason.ACP_TRANSPORT.value, last_error=ctrl.backend.last_error if ctrl is not None else '', acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'stop_reason': ctrl.backend.stop_reason if ctrl is not None else '', 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path), 'usage_unreported_attempts': log_stats.usage_unreported_attempts})", "unresolved"]
+        ["awaitable", "await log_writer.write(status='paused', failure_reason=SubAgentFailureReason.ACP_TRANSPORT.value, acp_state={'agent_info': last_agent_info, 'attempts': attempts, 'stop_reason': ctrl.backend.stop_reason if ctrl is not None else '', 'translated_updates': _audit_update_trail(), 'stderr_log_path': str(stderr_path), 'usage_unreported_attempts': log_stats.usage_unreported_attempts})", "unresolved"]
       ],
       "SubAgentTools._make_tool._invoke": [
         ["awaitable", "await prepared.open(_open_operation)", "unresolved"],
@@ -2983,8 +2985,8 @@
         ["wrapper", "await create_approval(conversation, ApprovalInputs(approval_policy=approval_policy, event_bus=self._bus, session_id=self._session_id, tool_kinds=self._tool_kinds.get(tool_name), caller_name=self._display_names.get(tool_name, tool_name), workspace_roots=self._workspace_roots, approval_mode=self._approval_mode, allow_git_writes=self._allow_git_writes, approval_judge=self._approval_judge, approval_log_dir=self._approval_log_dir, workspace_cwd=self._workspace_cwd, dev_mode=False, hook_manager=self._hook_manager, profile_name=self._hook_profile_names.get(tool_name, tool_name), session_archive_read_roots=[self._session_dir / COMPACTIONS_DIR_NAME] if self._session_dir else None, turn_context=self._turn_context, extension_hooks=self._extension_hooks.get(tool_name), inherited_context=child_inherited_context, ask_user_registry=sub_session.ask_user_evidence))", "unresolved", "chrys.orchestration.invoker.runtime.create_approval"],
         ["awaitable", "await controller.run()", "unresolved"],
         ["wrapper", "await _finish_cancellation_cleanup(controller.finalize_cancellation())", "unresolved", "chrys.orchestration.sub_agents.tools._finish_cancellation_cleanup"],
-        ["awaitable", "await log_writer.write(status='cancelled', result='cancelled', last_error='cancelled', ended=True)", "unresolved"],
-        ["awaitable", "await log_writer.write(status='setup_failed', result=hook_result_summary, failure_reason='setup_failed', last_error=hook_result_summary, ended=True)", "unresolved"],
+        ["awaitable", "await log_writer.write(status='cancelled', ended=True)", "unresolved"],
+        ["awaitable", "await log_writer.write(status='setup_failed', result=hook_result_summary, failure_reason='setup_failed', ended=True)", "unresolved"],
         ["awaitable", "await sub_event_mw.flush_progress()", "unresolved"],
         ["awaitable", "await self._drain_parent_usage_publishes()", "unresolved"],
         ["wrapper", "await self._fire_sub_agent_hook(HookEvent.SUB_AGENT_END, tool_name=tool_name, invocation_id=invocation_id, parent_call_id=parent_call_id, parent_provider_call_id=parent_provider_call_id, status=hook_status, result_summary=hook_result_summary, target_operation_id=sub_agent_trace.operation_id if sub_agent_trace is not None else None)", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._fire_sub_agent_hook"],
@@ -3281,7 +3283,7 @@
         ["wrapper", "await self._admit(event, active)", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._admit"],
         ["wrapper", "await self._reply(WorkflowRunRejected(session_id=event.session_id, request_id=event.request_id, error=exc.code, message=exc.message))", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._reply"],
         ["wrapper", "await self._reply(WorkflowRunRejected(session_id=event.session_id, request_id=event.request_id, error=REJECT_CANCELLED if cancelled else REJECT_SHUTTING_DOWN, message='The run was cancelled before it was admitted.' if cancelled else 'The run was given up before it was admitted.'))", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._reply"],
-        ["wrapper", "await self._reply(WorkflowRunRejected(session_id=event.session_id, request_id=event.request_id, error=REJECT_INTERNAL_ERROR, message=f'{type(exc).__name__}: {exc}'))", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._reply"],
+        ["wrapper", "await self._reply(WorkflowRunRejected(session_id=event.session_id, request_id=event.request_id, error=REJECT_INTERNAL_ERROR, message=format_exception_diagnostic(exc)))", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._reply"],
         ["awaitable", "await cancelled", "unresolved"],
         ["wrapper", "await self._reply(WorkflowRunAccepted(request_id=event.request_id, run_id=execution.run_id, selection=active.owner.selection))", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._reply"],
         ["awaitable", "await runner.run(event.input_text, startup=(attach_session, start_hooks), record_end=end_hooks)", "workflow-blocking"],
@@ -3504,7 +3506,7 @@
         ["wrapper", "await self._record(self._journal.run_notice(ref.node_id, ref.activation_id, WORKFLOW_NOTICE_DATA_DROPPED, f'Node {ref.node_id!r} received structured data; an agent node consumes only the text.'))", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._record"],
         ["awaitable", "await shell.open(value.text, attempt=ref.attempt)", "unresolved"],
         ["awaitable", "await shell.close()", "unresolved"],
-        ["wrapper", "await self._fail(ref, FailureReport(ErrorClass.AGENT_NON_TRANSIENT, f'{type(exc).__name__}: {exc}'))", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._fail"],
+        ["wrapper", "await self._fail(ref, failure)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._fail"],
         ["awaitable", "await shell.run(value.text, timeout=self._graph.nodes[ref.node_id].timeout, trajectory_context=self._trace.node_context(ref.activation_id, ref.attempt) if self._trace else None, attempt=ref.attempt)", "unresolved"],
         ["wrapper", "await self._complete(ref, WorkflowValue(text=result.text))", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._complete"],
         ["wrapper", "await self._fail(ref, result.failure)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._fail"],
@@ -3515,7 +3517,7 @@
         ["wrapper", "await self._complete(ref, value)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._complete"],
         ["awaitable", "await self._worker.combine(ref, sources, timeout=timeout)", "workflow-blocking"],
         ["wrapper", "await self._write_diagnostics(ref, 'combine', exc.stdout, exc.traceback)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._write_diagnostics"],
-        ["wrapper", "await self._fail(ref, FailureReport(error_class, f'combine failed: {exc.message}'))", "workflow-blocking", "chrys.orchestration.workflows.runner.WorkflowRunner._fail"],
+        ["wrapper", "await self._fail(ref, FailureReport(error_class, message))", "workflow-blocking", "chrys.orchestration.workflows.runner.WorkflowRunner._fail"],
         ["wrapper", "await self._write_diagnostics(ref, 'combine', exc.stdout, exc.traceback)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._write_diagnostics"],
         ["wrapper", "await self._fail(ref, FailureReport(ErrorClass.EVALUATION_ERROR, 'combine did not finish in time.'))", "workflow-blocking", "chrys.orchestration.workflows.runner.WorkflowRunner._fail"],
         ["wrapper", "await self._write_diagnostics(ref, 'combine', combined.stdout)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._write_diagnostics"],
@@ -4487,7 +4489,7 @@
       ],
       "LastWordsGenerator._generate_via_completer": [
         ["awaitable", "await completer.complete_last_words(base_messages, instruction, max_output_tokens=wire_max_tokens, on_usage=self._report_side_call_usage)", "unresolved"],
-        ["wrapper", "await self._publish_retry_attempt(clean_error_message(exc), attempt + 1, _COMPLETER_MAX_RETRIES, delay, facts=failure_facts(exc))", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
+        ["wrapper", "await self._publish_retry_attempt(reason, attempt + 1, _COMPLETER_MAX_RETRIES, delay, facts=failure_facts(exc))", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
         ["wrapper", "await self._sleep_for_retry(delay, reason_code=RetryReason.TRANSIENT_ERROR)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._sleep_for_retry"],
         ["wrapper", "await self._publish_retry_attempt(format_violation, attempt + 1, _COMPLETER_MAX_RETRIES, delay)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
         ["wrapper", "await self._sleep_for_retry(delay, reason_code=RetryReason.VALIDATION_REJECTED)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._sleep_for_retry"],
@@ -4499,7 +4501,7 @@
       ],
       "LastWordsGenerator._generate_via_fallback": [
         ["wrapper", "await self._generate_once(list(candidate.messages), max_tokens=send_max_tokens)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_once"],
-        ["wrapper", "await self._publish_retry_attempt(clean_error_message(exc), transient_attempt + 1, max_transient_retries, delay, facts=failure_facts(exc))", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
+        ["wrapper", "await self._publish_retry_attempt(reason, transient_attempt + 1, max_transient_retries, delay, facts=failure_facts(exc))", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
         ["wrapper", "await self._sleep_for_retry(delay, reason_code=RetryReason.TRANSIENT_ERROR)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._sleep_for_retry"],
         ["wrapper", "await self._publish_retry_attempt(format_violation, corrective_attempt + 1, max_corrective_retries, delay)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
         ["wrapper", "await self._sleep_for_retry(delay, reason_code=RetryReason.VALIDATION_REJECTED)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._sleep_for_retry"],
@@ -4926,7 +4928,7 @@
     "chrys.service.llm.raw_http_log": {
       "_RawLogAsyncByteStream.__aiter__": [
         ["async_iteration", "async for chunk in self._stream", "unresolved"],
-        ["wrapper", "await self._log_once({'read_error': type(exc).__name__, 'message': str(exc)})", "unresolved", "chrys.service.llm.raw_http_log._RawLogAsyncByteStream._log_once"],
+        ["wrapper", "await self._log_once({'read_error': type(exc).__name__, 'message': format_exception_diagnostic(exc)})", "unresolved", "chrys.service.llm.raw_http_log._RawLogAsyncByteStream._log_once"],
         ["wrapper", "await self._log_once(_body_to_record(bytes(self._chunks)))", "unresolved", "chrys.service.llm.raw_http_log._RawLogAsyncByteStream._log_once"]
       ],
       "_RawLogAsyncByteStream._log_once": [
@@ -4944,7 +4946,7 @@
       ],
       "build_raw_http_event_hooks._request_hook": [
         ["awaitable", "await request.aread()", "unresolved"],
-        ["wrapper", "await _append_record_async(log_path, {'timestamp': _timestamp(), 'event': 'request', 'exchange_id': exchange_id, 'session_id': request_session_id, 'model_profile': _profile_record(profile), 'request': {'method': request.method, 'url': str(request.url), 'headers': _headers_to_record(request.headers), 'body': body_record}})", "unresolved", "chrys.service.llm.raw_http_log._append_record_async"]
+        ["wrapper", "await _append_record_async(log_path, {'timestamp': _timestamp(), 'event': 'request', 'exchange_id': exchange_id, 'session_id': request_session_id, 'model_profile': _profile_record(profile), 'request': {'method': request.method, 'url': redact_url_for_http_log(str(request.url)), 'headers': _headers_to_record(request.headers), 'body': body_record}})", "unresolved", "chrys.service.llm.raw_http_log._append_record_async"]
       ],
       "build_raw_http_event_hooks._response_hook": [
         ["wrapper", "await _append_response_record(log_path, profile, response_session_id, exchange_id, response_record)", "unresolved", "chrys.service.llm.raw_http_log._append_response_record"]
@@ -5057,7 +5059,7 @@
         ["awaitable", "await cleanup", "unresolved"]
       ],
       "MCPAdapter._publish_failure": [
-        ["awaitable", "await self._bus.publish(WarningEvent(code='mcp.connect_failed', message=str(err), session_id=self._session_id))", "unresolved"]
+        ["awaitable", "await self._bus.publish(WarningEvent(code='mcp.connect_failed', message=redact_single_line_log_text(err.log_summary_text()), session_id=self._session_id))", "unresolved"]
       ],
       "MCPAdapter._publish_warning": [
         ["awaitable", "await self._bus.publish(WarningEvent(code=code, message=message, session_id=self._session_id))", "unresolved"]
@@ -5338,7 +5340,7 @@
       ],
       "finalize_mutation_tracking": [
         ["thread_pool", "await loop.run_in_executor(None, partial(tracker.record_after, ctx.file_mutation, settled=True))", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _read_file_snapshot, tracker, ctx.file_mutation)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, _read_file_snapshot_with_status, tracker, ctx.file_mutation)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, _track_shell_scan_after, ctx.shell_scan_before, tracker)", "unresolved"],
         ["wrapper", "await _track_git_calibrate_after(ctx.git_calibrator, same_call_paths)", "unresolved", "chrys.service.mutations.pipeline._track_git_calibrate_after"],
         ["thread_pool", "await loop.run_in_executor(None, _record_shell_observations, tracker, observations, call_id, ctx.tool_operation_id)", "unresolved"],

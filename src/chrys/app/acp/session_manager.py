@@ -47,6 +47,7 @@ from chrys.app.workspace_commands import (
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.context import EvalContext
+from chrys.foundation.config.errors import ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
 from chrys.foundation.config.runtime_pointer import (
     MODEL_POINTER_ENV,
@@ -898,17 +899,15 @@ class AcpSessionManager:
         option = _config_option(key)
         text_value = "" if value is None else str(value)
         with self._global_settings_lock:
-            if text_value:
-                result = persist({option.setting_key: text_value})
-                if not result.ok:
-                    reason = result.rejected[option.setting_key].reason
-                    detail = reason.name.lower() if reason is not None else "rejected"
-                    msg = f"Invalid value for config option {key!r}: {text_value!r} ({detail})."
-                    raise AcpSessionError(msg)
-                stored = result.written[option.setting_key]
-            else:
-                persist({}, remove=(option.setting_key,))
-                stored = ""
+            result = (
+                persist({option.setting_key: text_value}) if text_value else persist({}, remove=(option.setting_key,))
+            )
+            try:
+                result.require_saved()
+            except ConfigValueError as exc:
+                msg = f"Could not save config option {key!r}. {exc}"
+                raise AcpSessionError(msg) from exc
+            stored = result.written[option.setting_key] if text_value else ""
             if option.env_alias == MODEL_POINTER_ENV:
                 pointer = str(stored) if stored else None
                 set_model_pointer(pointer, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))

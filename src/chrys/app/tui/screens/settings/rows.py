@@ -27,6 +27,7 @@ from chrys.app.tui.screens.settings.provenance import ProvenanceView, is_greyed_
 from chrys.app.tui.theme_loader import theme_is_read_only
 from chrys.app.tui.widgets import Checkbox, Select
 from chrys.app.tui.widgets import EnhancedInput as Input
+from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.coercion import CoerceReason, CoerceStatus
 from chrys.foundation.config.settings import (
     DEFAULT_MAX_TRANSIENT_RETRIES,
@@ -34,13 +35,22 @@ from chrys.foundation.config.settings import (
     Settings,
     default_session_root_dir,
 )
-from chrys.foundation.config.spec import Apply, ChoiceProvider, Kind, Risk, SettingSpec, field_names_by_key
+from chrys.foundation.config.settings_store import IDLE_CLEANUP_SETTING_KEYS
+from chrys.foundation.config.spec import (
+    Apply,
+    ChoiceProvider,
+    Kind,
+    Risk,
+    SettingSpec,
+    field_names_by_key,
+)
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageDef, MessageRef, msg
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
 
     from chrys.app.tui.screens.settings.ports import SettingsPanelPorts
+    from chrys.foundation.config.settings_store import IdleCleanupPolicy, PersistResult
 
 _BADGE_DANGEROUS = msg("tui.settings.badge.dangerous", fallback="⚠")
 
@@ -84,8 +94,8 @@ _CONFIRM_APPROVAL_AUTO = msg(
 _CONFIRM_RAW_HTTP_CAPTURE = msg(
     "tui.settings.confirm.raw_http_capture",
     fallback=(
-        "This writes raw model HTTP requests and responses in plain text to <session>/llm_raw_http.jsonl,"
-        " including sensitive data in the requests such as API keys. Continue?"
+        "Logs prompts, output, and credentials in URLs/headers/bodies in plain text to"
+        " <session>/llm_raw_http.jsonl. Continue?"
     ),
 )
 _CONFIRM_OTEL_SENSITIVE = msg(
@@ -93,6 +103,39 @@ _CONFIRM_OTEL_SENSITIVE = msg(
     fallback="This records prompts, model responses, tool arguments, and tool results in telemetry. Continue?",
 )
 _CONFIRM_DANGEROUS = msg("tui.settings.confirm.dangerous", fallback="This lowers a safety setting. Continue?")
+_CONFIRM_MUTATIONS_IDLE_CLEANUP_DURATION = msg(
+    "tui.settings.confirm.mutations_idle_cleanup_duration",
+    fallback=(
+        "Permanently delete file backups of sessions idle for more than {days} days in {path}. "
+        "Turning cleanup off cannot restore deleted backups. Do not use older {app} versions without idle cleanup support to roll back files in these sessions. Continue?"
+    ),
+)
+_CONFIRM_MUTATIONS_IDLE_CLEANUP = msg(
+    "tui.settings.confirm.mutations_idle_cleanup_scope",
+    fallback=(
+        "Permanently delete file backups after as few as {days} idle days in {path}. "
+        "Turning cleanup off cannot restore deleted backups. Do not use older {app} versions without idle cleanup support to roll back files in these sessions. Continue?"
+    ),
+)
+
+_CONFIRM_IDLE_CLEANUP_NO_TARGET = msg(
+    "tui.settings.confirm.idle_cleanup_no_target",
+    fallback="Idle backup cleanup requires a usable absolute session storage path. Save this setting?",
+)
+
+
+def _cleanup_confirmation_message(policies: tuple[IdleCleanupPolicy, ...]) -> MessageRef:
+    targets = tuple(dict.fromkeys(target for _, target in policies if target))
+    if not targets:
+        return _CONFIRM_IDLE_CLEANUP_NO_TARGET.bind()
+    durations = {days for days, target in policies if target}
+    message = _CONFIRM_MUTATIONS_IDLE_CLEANUP_DURATION if len(durations) == 1 else _CONFIRM_MUTATIONS_IDLE_CLEANUP
+    return message.bind(
+        app=APP_DISPLAY_NAME,
+        days=min(durations),
+        path=DisplayPath(targets[0]) if len(targets) == 1 else DisplaySequence(map(DisplayPath, targets)),
+    )
+
 
 _ERROR_REASONS: dict[CoerceReason, MessageDef] = {
     CoerceReason.EXPECTED_INT: _ERROR_EXPECTED_INT,
@@ -164,6 +207,8 @@ class SettingRow(Vertical):
         self._last_value: Any = None
         self._error: MessageRef | None = None
         self._provenance: ProvenanceView = ProvenanceView(editable=True)
+        self._cleanup_edit: object | None = None
+        self._cleanup_value: Any = None
         self._projected = False
         self.read_only_reason: MessageRef | None = None
 
@@ -203,19 +248,23 @@ class SettingRow(Vertical):
         loaded = self._ports.loaded
         provenance = provenance_view(loaded, self.spec.key)
         self._provenance = provenance
-        value = self._ports.projected_value(self.spec.key)
-        self._last_value = value
+        self._last_value = self._ports.projected_value(self.spec.key)
+        value = self._submitted_value()
         self._error = None
         self.write_control(value, editable=provenance.editable and self.read_only_reason is None)
         self.refresh_localization()
         self._projected = True
 
+    def _submitted_value(self) -> Any:
+        return self._cleanup_value if self._cleanup_edit is not None else self._last_value
+
     def write_control(self, value: Any, *, editable: bool) -> None:
         """Push *value* into the control without triggering a save."""
         raise NotImplementedError
 
-    def commit_pending(self) -> None:
+    def commit_pending(self, *, allow_confirm: bool = True) -> None:
         """Commit an edit the control has not reported yet (text inputs)."""
+        _ = allow_confirm
         return
 
     def refresh_localization(self) -> None:
@@ -274,30 +323,71 @@ class SettingRow(Vertical):
         return hint.bind()
 
     # ── editing ────────────────────────────────────────────────────
-    def _edited(self, value: Any) -> None:
+    def _edited(self, value: Any, *, allow_confirm: bool = True) -> None:
         """A user edit arrived from the control."""
         if self.read_only_reason is not None:
             if value != self._last_value:
                 self.project()
             return
-        if not self._projected or value == self._last_value:
+        if not self._projected or value == self._submitted_value():
             # Controls announce their initial state while mounting; nothing
             # counts as an edit until the row has painted the real value.
             return
         self._error = None
-        if is_dangerous_transition(self.spec.key, self._last_value, value):
-            previous = self._last_value
-
-            def _on_confirm(confirmed: bool) -> None:
-                if confirmed:
-                    self._dispatch(value)
-                else:
-                    self.write_control(previous, editable=self._provenance.editable)
-                    self.refresh_localization()
-
-            self._ports.confirm(confirm_message_for(self.spec.key), _on_confirm)
+        previous = self._last_value
+        if self.spec.key in IDLE_CLEANUP_SETTING_KEYS:
+            self._edit_cleanup(value, allow_confirm=allow_confirm)
             return
-        self._dispatch(value)
+        if not is_dangerous_transition(self.spec.key, previous, value):
+            self._dispatch(value)
+            return
+
+        def _on_confirm(confirmed: bool) -> None:
+            if confirmed:
+                self._dispatch(value)
+            else:
+                self.write_control(previous, editable=self._provenance.editable)
+                self.refresh_localization()
+
+        if allow_confirm:
+            self._ports.confirm(confirm_message_for(self.spec.key), _on_confirm)
+        else:
+            _on_confirm(False)
+
+    def _edit_cleanup(self, value: Any, *, allow_confirm: bool) -> None:
+        if self._cleanup_edit is not None and value == self._cleanup_value:
+            return
+        edit = self._cleanup_edit = object()
+        self._cleanup_value = value
+        updates = {self.spec.key: value}
+        approved: tuple[IdleCleanupPolicy, ...] = ()
+
+        def is_current() -> bool:
+            return self._cleanup_edit is edit and self.is_attached and self.app.is_running
+
+        def on_receipt(result: PersistResult | None) -> None:
+            if not is_current():
+                return
+            policies = result.cleanup_confirmation if result is not None else ()
+            if not policies or not allow_confirm:
+                self._cleanup_edit = None
+                self.project()
+                return
+
+            def answered(confirmed: bool) -> None:
+                nonlocal approved
+                if not is_current():
+                    return
+                if confirmed:
+                    approved = tuple(dict.fromkeys((*approved, *policies)))
+                    self._ports.schedule_cleanup_edit(updates, on_receipt, confirmed=approved)
+                else:
+                    self._cleanup_edit = None
+                    self.project()
+
+            self._ports.confirm_cleanup(_cleanup_confirmation_message(policies), answered, is_current)
+
+        self._ports.schedule_cleanup_edit(updates, on_receipt, allow_confirm=allow_confirm)
 
     def _dispatch(self, value: Any) -> None:
         self._last_value = value
@@ -472,15 +562,15 @@ class InputRow(SettingRow):
             field.value = text
         self._painted = text
 
-    def commit_pending(self) -> None:
+    def commit_pending(self, *, allow_confirm: bool = True) -> None:
         field = self.query_one(Input)
         if field.disabled:
             return
-        if field.value == self._text_for(self._last_value):
+        if field.value == self._text_for(self._submitted_value()):
             return
-        self._commit(field.value)
+        self._commit(field.value, allow_confirm=allow_confirm)
 
-    def _commit(self, raw: str) -> None:
+    def _commit(self, raw: str, *, allow_confirm: bool = True) -> None:
         outcome = self.spec.coerce(raw)
         if outcome.status is CoerceStatus.MISSING:
             if self.spec.kind is Kind.OPTIONAL_INT:
@@ -502,7 +592,7 @@ class InputRow(SettingRow):
         # follows — a failed write snapping back, a reload — may replace it
         # even while the field keeps focus.
         self._paint(self.query_one(Input), self._text_for(value))
-        self._edited(value)
+        self._edited(value, allow_confirm=allow_confirm)
 
     @on(Input.Submitted)
     def _on_submitted(self, event: Input.Submitted) -> None:
