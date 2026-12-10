@@ -538,7 +538,7 @@ async def _require_health(client: httpx.AsyncClient) -> frozenset[str]:
 
 
 async def _supports_env_remove(client: httpx.AsyncClient) -> bool:
-    """Whether the server implements both exec environment-removal fields.
+    """Whether the server's default runtime implements both removal fields.
 
     Older services answered 404 or 405 and ignored the fields in an exec
     request, which would run an approval-safe command without cleanup.
@@ -547,8 +547,12 @@ async def _supports_env_remove(client: httpx.AsyncClient) -> bool:
     if response.status_code in {404, 405}:
         return False
     payload = _json_object(response)
+    runtime = payload.get("default_runtime")
     capabilities = payload.get("exec_env_remove")
-    return isinstance(capabilities, list) and {"env_remove", "env_remove_prefixes"} <= set(capabilities)
+    if not isinstance(runtime, str) or not isinstance(capabilities, dict):
+        return False
+    fields = capabilities.get(runtime)
+    return isinstance(fields, list) and {"env_remove", "env_remove_prefixes"} <= set(fields)
 
 
 def _reject_unhidden_private_dirs(cwd: str, workspace_root: str | None, workspace_dirs: Sequence[str]) -> None:

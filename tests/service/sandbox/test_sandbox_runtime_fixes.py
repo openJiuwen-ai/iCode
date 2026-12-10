@@ -666,6 +666,46 @@ async def test_dropped_duplicate_create_keeps_the_existing_sandbox(
     assert runtime.cleaned == []
 
 
+def test_only_the_process_runtime_claims_env_remove(jiuwenbox_importable: None) -> None:
+    from jiuwenbox.server.sandbox_manager import (
+        RUNTIME_CONCH,
+        RUNTIME_ENV_REMOVE_FIELDS,
+        RUNTIME_PROCESS,
+    )
+
+    assert RUNTIME_ENV_REMOVE_FIELDS[RUNTIME_PROCESS] == ("env_remove", "env_remove_prefixes")
+    assert RUNTIME_ENV_REMOVE_FIELDS[RUNTIME_CONCH] == ()
+
+
+async def test_conch_exec_rejects_env_remove_before_dispatch(
+    jiuwenbox_importable: None,
+    tmp_path: Path,
+) -> None:
+    from jiuwenbox.models.sandbox import SandboxPhase, SandboxRef
+    from jiuwenbox.server.runtime.errors import SandboxStateError
+    from jiuwenbox.server.sandbox_manager import SandboxExecRequest
+
+    class _Conch:
+        def __init__(self) -> None:
+            self.calls: list[object] = []
+
+        async def exec(self, sandbox_id: str, request: object) -> object:
+            self.calls.append((sandbox_id, request))
+            raise AssertionError("conch exec must not run")
+
+    manager = _route_manager(tmp_path, _CreateRuntime())
+    conch = _Conch()
+    manager._conch_runtime = conch
+    manager._sandboxes["sb"] = SandboxRef(id="sb", phase=SandboxPhase.READY, runtime="conch")
+
+    with pytest.raises(SandboxStateError, match="does not support exec environment removal"):
+        await manager.exec_in_sandbox(
+            "sb",
+            SandboxExecRequest(command=["true"], env_remove=("BASH_ENV",)),
+        )
+    assert conch.calls == []
+
+
 async def test_the_server_health_lists_the_sandbox_features(
     jiuwenbox_importable: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -683,7 +723,11 @@ async def test_the_server_health_lists_the_sandbox_features(
         features = await backend._require_health(client)
         assert "hidden_host_paths" in features
         capabilities = (await client.get("/api/v1/capabilities")).json()
-        assert capabilities["exec_env_remove"] == ["env_remove", "env_remove_prefixes"]
+        assert capabilities["default_runtime"] == "process"
+        assert capabilities["exec_env_remove"] == {
+            "process": ["env_remove", "env_remove_prefixes"],
+            "conch": [],
+        }
     assert HealthResponse(version="0").features == []
 
 

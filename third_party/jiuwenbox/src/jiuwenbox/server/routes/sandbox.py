@@ -27,6 +27,8 @@ from jiuwenbox.models.sandbox import (
 )
 from jiuwenbox.server.runtime.errors import SandboxNotFoundError
 from jiuwenbox.server.sandbox_manager import (
+    RUNTIME_ENV_REMOVE_FIELDS,
+    RUNTIME_PROCESS,
     CreateDelivery,
     SandboxBackgroundExecRequest,
     SandboxExecRequest,
@@ -521,6 +523,11 @@ async def search_files(
 
 
 @router.get("/capabilities")
-async def capabilities() -> dict[str, list[str]]:
-    """Features a client can rely on beyond the original health answer."""
-    return {"exec_env_remove": ["env_remove", "env_remove_prefixes"]}
+async def capabilities() -> dict[str, object]:
+    """Features a client can rely on, split by the runtime that applies them."""
+    return {
+        "default_runtime": RUNTIME_PROCESS,
+        "exec_env_remove": {
+            runtime: list(fields) for runtime, fields in RUNTIME_ENV_REMOVE_FIELDS.items()
+        },
+    }

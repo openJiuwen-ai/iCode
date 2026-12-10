@@ -48,7 +48,13 @@ class _Script:
         self.events: list[tuple[str, str, object, str | None, str]] = []
         self.health_status = 200
         self.health: dict[str, object] = {"status": "ok", "features": ["hidden_host_paths"]}
-        self.capabilities: dict[str, object] | None = {"exec_env_remove": ["env_remove", "env_remove_prefixes"]}
+        self.capabilities: dict[str, object] | None = {
+            "default_runtime": "process",
+            "exec_env_remove": {
+                "process": ["env_remove", "env_remove_prefixes"],
+                "conch": [],
+            },
+        }
         self.create_phase = "ready"
         self.start_phase = "ready"
         self.start_status = 200
@@ -669,6 +675,32 @@ async def test_exec_env_remove_requires_a_supporting_server(monkeypatch: pytest.
             linux=True,
             env_remove=("BASH_ENV",),
             env_remove_prefixes=("BASH_FUNC_",),
+        )
+
+    assert _paths(script) == [("GET", "/health"), ("GET", "/api/v1/capabilities")]
+
+
+async def test_exec_env_remove_rejects_a_conch_default_runtime(monkeypatch: pytest.MonkeyPatch):
+    """The capability answer is per runtime, not a service-wide promise."""
+    script = _Script()
+    script.capabilities = {
+        "default_runtime": "conch",
+        "exec_env_remove": {
+            "process": ["env_remove", "env_remove_prefixes"],
+            "conch": [],
+        },
+    }
+    _install(monkeypatch, script)
+    settings = _Settings(sandbox_token="")
+
+    with pytest.raises(SandboxError, match="approval-safe environment cleanup"):
+        await run_shell(
+            settings,
+            argv=("ls",),
+            cwd="/work",
+            timeout_seconds=12,
+            linux=True,
+            env_remove=("BASH_ENV",),
         )
 
     assert _paths(script) == [("GET", "/health"), ("GET", "/api/v1/capabilities")]
