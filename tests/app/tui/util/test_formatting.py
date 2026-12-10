@@ -12,8 +12,10 @@ from rich.text import Text
 
 from chrys.app.tui.util.formatting import (
     _cell_width,
+    _display_clusters,
     elapsed_parts,
     elide_end,
+    elide_middle,
     format_byte_size,
     format_compact_count,
     format_elapsed,
@@ -350,3 +352,161 @@ def test_a_tail_budget_never_opens_on_half_a_flag() -> None:
     assert take_cells(text, 11) == "a" + (FLAG_WITH_SELECTOR + "a") * 3
     assert take_cells(text, 11, tail=True) == (FLAG_WITH_SELECTOR + "a") * 3 + FLAG_WITH_SELECTOR
     assert take_cells(FLAG_WITH_SELECTOR * 5, 5, tail=True) == FLAG_WITH_SELECTOR * 2
+
+
+ELIDE_MIDDLE_FLOOR_CASES = [
+    ("中文天地玄黄", 5, "中…黄"),
+    ("中文天地玄黄", 11, "中文…玄黄"),
+]
+"""A middle cut that spends far less than its budget is as wrong as one that overruns it.
+
+Every other budget assertion in this file is an upper bound, and a width that
+silently collapses to zero -- a cache keyed on the wrong thing, a predicate that
+stopped answering -- only ever *under*-spends, so all of them stay green while
+``elide_middle`` hands back a bare ellipsis.  These two pin the cells a cut is
+expected to keep on each side of the ellipsis.
+"""
+
+ELIDE_MIDDLE_FLOOR_CORPUS = [
+    "中文天地玄黄",
+    "会话工作区与目录",
+    "👩\u200d👩 会话",
+    "\u0915\u094d\u0937\u0915\u094d\u0937",
+    "🇨🇳🇯🇵🇰🇷",
+    "e\u0301" * 6,
+    "a" * 20,
+    "👩\u200d👩",
+    "👨\u200d👩\u200d👧",
+    "🇨🇳" * 3,
+    "a\u200d中",
+    "\u200d\u200d中",
+    "🏌🏽\u200d♀️",
+    "\u0d28\u0d4d\u200d" * 2 + "x",
+    "\u0915\u094d\u0937" * 3,
+]
+"""Text a middle cut is measured against, one shape per way a cluster can be miscounted."""
+
+
+@pytest.mark.parametrize(("text", "width", "expected"), ELIDE_MIDDLE_FLOOR_CASES)
+def test_elide_middle_keeps_cells_on_both_sides_of_the_ellipsis(text: str, width: int, expected: str) -> None:
+    """The cut spends the budget it was given instead of throwing the text away."""
+    elided = elide_middle(text, width)
+
+    assert elided == expected, f"{text!r} at {width} cells came out as {elided!r}"
+    # Within one two-cell glyph of the budget: an odd budget leaves a cell that no
+    # whole CJK glyph can use, so the cut may spend one cell less than it was given.
+    spent = _cell_width(elided)
+    assert width - 2 <= spent <= width, f"{elided!r} spends {spent} of {width} cells"
+
+
+@pytest.mark.parametrize("text", ELIDE_MIDDLE_FLOOR_CORPUS)
+def test_elide_middle_never_spends_far_less_than_it_was_given(text: str) -> None:
+    """A cut of a string wider than its budget still keeps all but a few cells.
+
+    Four cells of slack covers what a single cluster that does not fit its share
+    can cost, and nothing else: a width measure that answers zero would blow
+    straight through it.  A budget that already fits the whole string must return
+    it untouched, so the floor is a real floor and not a second cap.
+    """
+    whole = _cell_width(text)
+
+    for width in range(1, whole + 2):
+        elided = elide_middle(text, width)
+        assert _cell_width(elided) >= min(whole, width) - 4, (
+            f"{text!r} at {width} cells came out as {elided!r}, {_cell_width(elided)} cells"
+        )
+        if _fits(text, width) and Text(text).cell_len <= width:
+            assert elided == text, f"{text!r} fits {width} cells but was cut to {elided!r}"
+
+
+JOINED_EMOJI_CASES = [
+    ("👩\u200d👩", 2),
+    ("👨\u200d👩\u200d👧", 2),
+]
+"""Sequences a joiner holds together: one glyph, two cells, however many people are in it."""
+
+
+@pytest.mark.parametrize(("text", "width"), JOINED_EMOJI_CASES)
+def test_a_joined_emoji_sequence_is_one_glyph_of_two_cells(text: str, width: int) -> None:
+    """The joiner joins: the glyph after it spends no cell of its own.
+
+    ``rich`` measures these right, so the budget measure has to agree with it --
+    a joiner-aware walk that stops recognising the glyph behind a joiner charges
+    the sequence two cells per person and cuts a name that fits.
+    """
+    assert _cell_width(text) == width, f"{text!r} is {_cell_width(text)} cells, not {width}"
+    assert cell_len(text) == width, "the layout stopped agreeing with the budget measure"
+    assert _display_clusters(text) == [(0, len(text), width)], _display_clusters(text)
+
+
+def test_a_joined_emoji_sequence_is_cut_whole() -> None:
+    """A sequence is one cluster, so it is kept whole or dropped whole, never halved."""
+    text = "👩\u200d👩x"
+
+    assert _cell_width(text) == 3
+    assert elide_middle(text, 3) == text, "a three-cell budget no longer fits a two-cell sequence plus a letter"
+    assert elide_middle(text, 2) == "…", "the sequence was split to make room"
+
+
+CONJUNCT = "\u0915\u094d\u0937"
+"""A Devanagari conjunct: KA, VIRAMA, SSA.  UAX #29 GB9c keeps it one grapheme."""
+
+
+def test_a_conjunct_is_one_cluster_of_two_cells() -> None:
+    """``split_graphemes`` leaves the consonant after a virama loose; the cut must not.
+
+    Cutting between the virama and the consonant it links to would print half a
+    conjunct, so the cluster boundary is the one GB9c draws, not the one ``rich``
+    draws, and its width is the whole conjunct's.
+    """
+    assert _display_clusters(CONJUNCT) == [(0, 3, 2)], _display_clusters(CONJUNCT)
+    assert _cell_width(CONJUNCT) == 2
+
+
+def test_a_conjunct_is_elided_whole() -> None:
+    """A budget that holds one conjunct keeps one conjunct, not a fragment of one."""
+    text = CONJUNCT * 3
+
+    assert _display_clusters(text) == [(0, 3, 2), (3, 6, 2), (6, 9, 2)], _display_clusters(text)
+    assert elide_middle(text, 4) == CONJUNCT + "…"
+    assert elide_middle(text, 5) == CONJUNCT + "…" + CONJUNCT
+
+
+CLUSTER_SUM_CORPUS = [
+    "中文天地玄黄",
+    "会话工作区与目录",
+    "👩\u200d👩 会话",
+    "\u0915\u094d\u0937\u0915\u094d\u0937",
+    "🇨🇳🇯🇵🇰🇷",
+    "e\u0301" * 6,
+    "a" * 20,
+    "👩\u200d👩",
+    "👨\u200d👩\u200d👧",
+    "🇨🇳" * 3,
+    "a\u200d中",
+    "\u200d\u200d中",
+    "🏌🏽\u200d♀️",
+    "\u0d28\u0d4d\u200d" * 2 + "x",
+    "\u0915\u094d\u0937" * 3,
+]
+"""Text whose clusters are expected to tile it exactly, one cell charge each."""
+
+
+@pytest.mark.parametrize("text", CLUSTER_SUM_CORPUS)
+def test_cluster_widths_are_positive_and_add_up_to_the_whole(text: str) -> None:
+    """The clusters tile the string and their charges sum to the string's own width.
+
+    A cluster width of zero is the shape a broken width cache takes: it still
+    tiles, it still totals, but every budget arithmetic that walks the clusters
+    then thinks the text is free.  Summing to :func:`_cell_width` is what rules
+    that out -- the per-cluster charges and the whole-string measure are computed
+    by different paths, so they can only agree if both were measured.
+    """
+    clusters = _display_clusters(text)
+
+    assert clusters, f"{text!r} split into no clusters at all"
+    assert all(width > 0 for _start, _end, width in clusters), clusters
+    assert clusters[0][0] == 0, f"{text!r} does not start at its first cluster: {clusters}"
+    assert clusters[-1][1] == len(text), f"{text!r} does not end at its last cluster: {clusters}"
+    assert all(earlier[1] == later[0] for earlier, later in pairwise(clusters)), f"the clusters leave a gap: {clusters}"
+    assert sum(width for _start, _end, width in clusters) == _cell_width(text), clusters
