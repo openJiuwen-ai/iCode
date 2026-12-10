@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.config.settings_store import SettingsHandle
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import UserInjectResult
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import EXECUTION_FAILED_MESSAGE, HistoryMarkerKind
@@ -259,9 +260,9 @@ class TurnFinalizer:
             tracker.capture_timed_out(self._session.turn_number)
             logger.debug("Workspace baseline capture exceeded its deadline")
             return False, True
-        except Exception:
+        except Exception as exc:
             tracker.invalidate()
-            logger.debug("Workspace baseline capture failed", exc_info=True)
+            logger.debug("Workspace baseline capture failed: %s", format_exception_log_summary(exc))
             return False, True
         return False, False
 
@@ -364,8 +365,8 @@ class TurnFinalizer:
             return True
         try:
             self._on_successful_turn()
-        except Exception:
-            logger.debug("Failed to run successful turn callback", exc_info=True)
+        except Exception as exc:
+            logger.debug("Failed to run successful turn callback: %s", format_exception_log_summary(exc))
             return False
         return True
 
@@ -424,8 +425,12 @@ class TurnFinalizer:
         if tracker is not None:
             try:
                 summary = tracker.get_turn_file_summary(self._session.turn_number)
-            except Exception:
-                logger.debug("Mutation summary unavailable for turn %d", self._session.turn_number, exc_info=True)
+            except Exception as exc:
+                logger.debug(
+                    "Mutation summary unavailable for turn %d: %s",
+                    self._session.turn_number,
+                    format_exception_log_summary(exc),
+                )
                 summary = {}
             await recorder.mutation_summary(
                 summary, checkpoint=self._persistence.checkpoint_for(self._session.session_id)

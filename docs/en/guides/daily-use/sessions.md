@@ -160,6 +160,8 @@ Before starting, finish the current task and close other iCode instances, then f
 4. After handling sessions marked "active", "busy", or "failed", click "Close", then click "Migrate sessions" to migrate again (the "Migrate" button is disabled after each migration). Repeat until all sessions you want to keep have been copied.
 5. Close all iCode instances and restart, then press **F1** to open the "Chat Sessions" window and confirm that important sessions appear and can be resumed.
 
+To migrate a session with a raw HTTP log, choose a destination that supports files only your account can access. Read-only and locked logs keep those settings. If migration fails, check the error or choose another destination. A forked session writes its own raw HTTP log. Earlier logs stay in the parent session.
+
 Migration keeps the original data in the source directory; it is not deleted automatically. After confirming that migration is complete, if you need to free up space, close iCode and archive or delete the old `sessions` directory shown under "From" in the migration window. Manual deletion cannot be undone.
 
 ## Check token usage and speed

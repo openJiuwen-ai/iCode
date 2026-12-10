@@ -2125,10 +2125,10 @@ msgstr ""
 msgid "startup.notifications_migration_retry"
 msgstr ""
 
-#. English: Raw HTTP capture is on ({source}): request and response logs record
-#. API keys, prompts and model output unredacted. Turn it off when you are
-#. done.
-#. chrys-meta={"fingerprint":"fd6133b7df24206d743a991be3061a706ec40ca1a0fa33881b1abdafb7ea36dd","multiline":false,"placeholders":["source"]}
+#. English: Raw HTTP capture is on ({source}): logs record prompts, model
+#. output, and any credentials in URLs, custom headers, or request bodies in
+#. plain text. Turn it off when you are done.
+#. chrys-meta={"fingerprint":"a2791eb9e1a75154a33eb2ee542e6e578cac70595cef60c89d6257c4c2130bac","multiline":false,"placeholders":["source"]}
 #: src/chrys/orchestration/startup.py
 msgid "startup.raw_http_capture_on"
 msgstr ""
@@ -12321,10 +12321,9 @@ msgstr ""
 msgid "tui.settings.confirm.otel_sensitive_data"
 msgstr ""
 
-#. English: This writes raw model HTTP requests and responses in plain text to
-#. <session>/llm_raw_http.jsonl, including sensitive data in the requests such
-#. as API keys. Continue?
-#. chrys-meta={"fingerprint":"97650a2c2d2671cbf3471ba7382c7f75e2de705fa03535f487550822e41b930f","multiline":false,"placeholders":[]}
+#. English: Logs prompts, output, and credentials in URLs/headers/bodies in
+#. plain text to <session>/llm_raw_http.jsonl. Continue?
+#. chrys-meta={"fingerprint":"93d138c1dbd30a6d89a0d2e7d76eeacacf1453d442a54816c7b5b1d195f109a2","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/rows.py
 msgid "tui.settings.confirm.raw_http_capture"
 msgstr ""
@@ -12493,9 +12492,9 @@ msgid "tui.settings.hint.llm.retry.max_transient"
 msgstr ""
 
 #. English: Writes raw model HTTP requests and responses in plain text to
-#. <session>/llm_raw_http.jsonl, including sensitive data in the requests such
-#. as API keys.
-#. chrys-meta={"fingerprint":"b3e9fc33b4307b95187312f0d2ab2949ef7918e07a2f6697938628b6dc20c29f","multiline":false,"placeholders":[]}
+#. <session>/llm_raw_http.jsonl, including prompts, model output, and any
+#. credentials in URLs, custom headers, or request bodies.
+#. chrys-meta={"fingerprint":"bc4fbe602ec87f5ed9c9e656b38ad43b726fbcb3d4255c49b1623930ffb94ac3","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.log.raw_http_capture"
 msgstr ""

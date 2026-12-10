@@ -30,7 +30,8 @@ def same(text):
     print('body output')
     return text
 def broken(value):
-    raise ValueError('evaluation broke')
+    header = 'X-Api-Key: ' + 'sample-' + 'workflow-key'
+    raise ValueError('evaluation broke\\n' + header + '\\n' + 'context ' * 1200)
 wf = WorkflowBuilder('diagnostics')
 """
 
@@ -40,7 +41,7 @@ async def test_worker_diagnostics_reach_attempt_records(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     if kind in {"success", "body"}:
-        end = "return text" if kind == "success" else "raise ValueError('body broke')"
+        end = "return text" if kind == "success" else r"raise ValueError('body \x1b[31mbroke\x1b[0m')"
         source = python_workflow(f"def fn(text):\n    print('body output')\n    {end}\n", "fn")
         node = "fn"
     elif kind == "loop":
@@ -102,6 +103,50 @@ workflow = wf.build()
             assert "Traceback (most recent call last)" in phases[-1]["traceback"]
             assert "ValueError:" in phases[-1]["traceback"]
             assert "Traceback" not in result.error
+            if kind == "body":
+                assert "ValueError: body broke" in phases[-1]["traceback"]
+                assert "\x1b" not in phases[-1]["traceback"]
+                assert "body broke" in result.error
+            else:
+                assert "evaluation broke X-Api-Key: <redacted>" in result.error
+                assert "sample-workflow-key" not in phases[-1]["traceback"]
+                assert len(result.error) <= 1200
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.parametrize("context_repeats", [1200, 9000])
+async def test_long_worker_failure_redacts_or_omits_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_repeats: int
+) -> None:
+    patch_runtime(monkeypatch, [MockChatClient(responses=[])])
+    project = make_workdir(tmp_path)
+    source = python_workflow(
+        "def fn(text):\n"
+        "    header = 'X-Api-Key: ' + 'sample-' + 'workflow-key'\n"
+        f"    raise ValueError('request refused\\n' + header + '\\n' + 'context ' * {context_repeats})\n",
+        "fn",
+    )
+    write_workflow(project, "diag", source)
+    host = make_host(tmp_path, project=project)
+    try:
+        await confirm(host, "diag")
+        result, _events = await run(host, "diag")
+        assert result.outcome.value == "node_failed"
+        assert len(result.error) <= 1200
+        assert host.workflow_session_dir is not None
+        directory = session_runs(host.workflow_session_dir)[0].directory
+        record = read_node_diagnostics(directory, "fn@iter#1", 1)
+        assert record is not None
+        traceback = record["phases"][0]["traceback"]
+        if context_repeats == 9000:
+            assert result.error.startswith("<omitted ")
+            assert traceback.startswith("<omitted ")
+        else:
+            assert result.error.startswith("ValueError: request refused X-Api-Key: <redacted>")
+            assert "request refused" in traceback
+            assert "X-Api-Key: <redacted>" in traceback
+        assert "sample-workflow-key" not in traceback
     finally:
         await host.shutdown()
 

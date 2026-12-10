@@ -19,7 +19,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from chrys.foundation.errors import is_context_overflow
+from chrys.foundation.errors import format_exception_log_summary, is_context_overflow
 from chrys.foundation.models.history_markers import HistoryMarkerKind, read_last_words_record
 from chrys.foundation.tool_kinds import KIND_CONTEXT, set_tool_kind
 from chrys.foundation.trajectory.context import side_call_scope
@@ -57,8 +57,7 @@ logger = logging.getLogger(__name__)
 
 _HISTORY_SOURCE_ID = CompressibleHistoryProvider.DEFAULT_SOURCE_ID
 
-# The exception itself goes only to the log: its text can carry local
-# paths, URLs or credentials.
+# The model receives a fixed error. Diagnostics contain only a redacted summary.
 _RECALL_OVERFLOW_TEXT = (
     "recall failed — the compressed block is too large for this model's context window. "
     "Read its full summary instead: list_compressed_contexts with its compressed_context_id."
@@ -478,7 +477,7 @@ class ContextManagementProvider(ContextProvider):
                     )
             return response.text or "No answer could be generated from the compressed context."
         except Exception as e:
-            logger.warning("recall_context failed: %s", e, exc_info=True)
+            logger.warning("recall_context failed: %s", format_exception_log_summary(e))
             return tool_error(
                 "context_recall_failed",
                 _RECALL_OVERFLOW_TEXT if is_context_overflow(e) else _RECALL_FAILED_TEXT,

@@ -299,16 +299,26 @@ async def test_a_python_exception_fails_the_run_with_its_message(
 ) -> None:
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
     project = make_workdir(tmp_path)
-    write_workflow(project, "raises", RAISES)
+    draft = RAISES.replace(b"'boom'", b"'boom https://example.test/callback?token=fixture-value'")
+    write_workflow(project, "raises", draft)
     host = make_host(tmp_path, project=project)
     try:
         await confirm(host, "raises")
         result, events = await run(host, "raises", input_text="x")
-        assert (result.outcome.value, result.node_id, result.error) == ("node_failed", "fn", "ValueError: boom")
+        error = "ValueError: boom https://example.test/callback?<redacted>"
+        assert (result.outcome.value, result.node_id, result.error) == ("node_failed", "fn", error)
         states = [(e.state, e.error_class) for e in of_type(events, WorkflowNodeStateChanged)]
         assert states == [("running", ""), ("failed", "python_exception")]
         finished = of_type(events, WorkflowRunFinished)[0]
-        assert (finished.outcome, finished.node_id, finished.error) == ("node_failed", "fn", "ValueError: boom")
+        assert (finished.outcome, finished.node_id, finished.error) == ("node_failed", "fn", error)
+        failed = of_type(events, WorkflowNodeStateChanged)[-1]
+        assert failed.error == error
+        assert host.workflow_session_dir is not None
+        directory = run_dir(host.workflow_session_dir, result.run_id)
+        diagnostics = store_module.read_node_diagnostics(directory, failed.activation_id, 1)
+        assert diagnostics is not None and "Traceback" in str(diagnostics)
+        assert "fixture-value" not in str(diagnostics)
+        assert "fixture-value" not in (directory / "events.jsonl").read_text(encoding="utf-8")
     finally:
         await host.shutdown()
 

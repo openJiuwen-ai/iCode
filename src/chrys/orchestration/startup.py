@@ -48,8 +48,8 @@ _CATALOG_LOAD_FAILED = msg(
 _RAW_HTTP_CAPTURE_ON = msg(
     "startup.raw_http_capture_on",
     fallback=(
-        "Raw HTTP capture is on ({source}): request and response logs record API keys, "
-        "prompts and model output unredacted. Turn it off when you are done."
+        "Raw HTTP capture is on ({source}): logs record prompts, model output, and any credentials"
+        " in URLs, custom headers, or request bodies in plain text. Turn it off when you are done."
     ),
 )
 _NOTIFICATIONS_MIGRATION_RETRY = msg(
@@ -83,9 +83,10 @@ def _dangerous_setting_warnings(loaded: LoadedSettings) -> list[Warning]:
 
     Not a rejected value, so it never appears in ``LoadedSettings.warnings``:
     the setting is valid, took effect, and that is the problem. Raw HTTP capture
-    writes API keys, prompts and model output to disk unredacted, and it
-    persists across restarts by design — someone who turned it on to chase one
-    bug should not find out months later that it never stopped.
+    writes full prompts, model output, and any unredacted URL, custom header, or body
+    credentials to disk, and it persists across restarts by design — someone who
+    turned it on to chase one bug should not find out months later that it never
+    stopped.
 
     Composed from the installed process values rather than the candidate
     settings, because this field is ``Apply.RESTART``: a reload that changed it

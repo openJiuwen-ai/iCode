@@ -52,6 +52,16 @@ class _FileAttributeTagInfo(ctypes.Structure):
     _fields_ = struct_fields((wintypes.DWORD, "file_attributes reparse_tag"))
 
 
+class _FileStandardInfo(ctypes.Structure):
+    """``FILE_STANDARD_INFO``, read by ``GetFileInformationByHandleEx`` (class 1)."""
+
+    _fields_ = struct_fields(
+        (ctypes.c_longlong, "allocation_size end_of_file"),
+        (wintypes.DWORD, "number_of_links"),
+        (wintypes.BOOLEAN, "delete_pending directory"),
+    )
+
+
 class _FileDispositionInfo(ctypes.Structure):
     """``FILE_DISPOSITION_INFO``, written by ``SetFileInformationByHandle``."""
 
@@ -369,6 +379,11 @@ def _validate_link_free_parent(path: Path) -> None:
             raise SecureFileError(msg)
 
 
+def validate_link_free_parent(path: Path) -> None:
+    """Reject symlink/reparse-point components in *path*'s existing parent chain."""
+    _validate_link_free_parent(path)
+
+
 def _darwin_acl_api() -> _DarwinAclAPI:
     """Load the small libSystem ACL surface used by owner-only verification."""
     libc = ctypes.CDLL(None, use_errno=True)
@@ -551,6 +566,27 @@ def _windows_file_api() -> _WindowsFileAPI:
             "GetSecurityDescriptorControl": (
                 wintypes.BOOL,
                 [wintypes.LPVOID, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)],
+            ),
+            "GetSecurityDescriptorDacl": (
+                wintypes.BOOL,
+                [
+                    wintypes.LPVOID,
+                    ctypes.POINTER(wintypes.BOOL),
+                    ctypes.POINTER(wintypes.LPVOID),
+                    ctypes.POINTER(wintypes.BOOL),
+                ],
+            ),
+            "SetSecurityInfo": (
+                wintypes.DWORD,
+                [
+                    wintypes.HANDLE,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    wintypes.LPVOID,
+                    wintypes.LPVOID,
+                    wintypes.LPVOID,
+                    wintypes.LPVOID,
+                ],
             ),
         },
     )
@@ -880,6 +916,62 @@ why logical deletion falls back to a recorded intent (see
 """
 
 
+def _verify_windows_single_link(fd: int) -> None:
+    """Reject a hard-linked Windows file handle before writing or tightening permissions."""
+    api = _windows_file_api()
+    handle = wintypes.HANDLE(_windows_osfhandle(fd))
+    std_info = _FileStandardInfo()
+    if not api.kernel32.GetFileInformationByHandleEx(
+        handle,
+        1,
+        ctypes.byref(std_info),
+        ctypes.sizeof(std_info),
+    ):
+        raise _windows_error(api, "Unable to inspect the Windows file link count.")
+    if std_info.number_of_links != 1:
+        raise SecureFileError("Refusing to open a hard-linked Windows file for owner-only append.")
+
+
+def _tighten_windows_owner_only_dacl(fd: int) -> None:
+    """Replace a legacy user-owned Windows file's DACL with a protected owner-only DACL."""
+    _verify_windows_owner_identity(fd)
+    _verify_windows_single_link(fd)
+    api = _windows_file_api()
+    handle = wintypes.HANDLE(_windows_osfhandle(fd))
+    descriptor = _windows_owner_only_descriptor(api)
+    try:
+        dacl_present = wintypes.BOOL()
+        dacl = wintypes.LPVOID()
+        dacl_defaulted = wintypes.BOOL()
+        if (
+            not api.advapi32.GetSecurityDescriptorDacl(
+                descriptor,
+                ctypes.byref(dacl_present),
+                ctypes.byref(dacl),
+                ctypes.byref(dacl_defaulted),
+            )
+            or not dacl_present.value
+            or not dacl.value
+        ):
+            raise _windows_error(api, "Unable to read the owner-only Windows DACL.")
+        SE_FILE_OBJECT = 1
+        DACL_SECURITY_INFORMATION = 0x00000004
+        PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+        result = api.advapi32.SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        if result:
+            raise SecureFileError(result, "Unable to tighten the Windows file DACL.")
+    finally:
+        api.kernel32.LocalFree(descriptor)
+
+
 def _windows_secure_open(
     path: Path,
     *,
@@ -891,6 +983,7 @@ def _windows_secure_open(
     append: bool = False,
     verify_identity_only: bool = False,
     legacy_import: bool = False,
+    tighten_legacy_permissions: bool = False,
 ) -> int:
     """Open a Windows file handle without traversing a final reparse point.
 
@@ -901,7 +994,11 @@ def _windows_secure_open(
     and WOF-compressed files keep their data behind one.
     """
     api = _windows_file_api()
-    access = (0x80000000 if read else 0) | (0x40000000 if write else 0) | (0x00010000 if delete else 0)
+    write_dac = 0x00040000 if (tighten_legacy_permissions and not create and not legacy_import) else 0
+    # FileAttributeTagInfo needs metadata access even on a write-only handle.
+    file_read_attributes = 0x00000080
+    access = file_read_attributes | (0x80000000 if read else 0) | (0x40000000 if write else 0)
+    access |= (0x00010000 if delete else 0) | write_dac
     share = WINDOWS_SECURE_OPEN_SHARE_MODE
     disposition = 1 if create else 3
     flags = 0x00000080 | 0x00200000
@@ -978,7 +1075,15 @@ def _windows_secure_open(
         elif verify_identity_only:
             verify_owner_identity_fd(fd)
         else:
-            verify_owner_only_fd(fd)
+            if tighten_legacy_permissions and not create:
+                _verify_windows_single_link(fd)
+            try:
+                verify_owner_only_fd(fd)
+            except SecureFileError:
+                if not (tighten_legacy_permissions and not create):
+                    raise
+                _tighten_windows_owner_only_dacl(fd)
+                verify_owner_only_fd(fd)
         if truncate:
             os.ftruncate(fd, 0)
     except BaseException:
@@ -1235,7 +1340,12 @@ class OwnerOnlyAppendHandle:
     """True when this call created the file (it was absent before)."""
 
 
-def secure_open_owner_only_append(path: Path) -> OwnerOnlyAppendHandle:
+def secure_open_owner_only_append(
+    path: Path,
+    *,
+    tighten_legacy_permissions: bool = False,
+    write_only: bool = False,
+) -> OwnerOnlyAppendHandle:
     """Create-or-open *path* as an owner-only regular file in append mode.
 
     The single sanctioned way to hold an owner-only append-only log: callers
@@ -1245,16 +1355,20 @@ def secure_open_owner_only_append(path: Path) -> OwnerOnlyAppendHandle:
     * **create-or-open** — an absent file is created exclusively with
       owner-only mode (and inherited ACLs stripped); an existing file is
       opened and verified owner-only (mode, ownership, regular file, no
-      link in the parent chain, no final-symlink follow).
+      link in the parent chain, no final-symlink follow). When
+      *tighten_legacy_permissions* is True, an existing regular file owned by
+      the current user has its permissions tightened on the verified handle
+      (0600 + ACL strip on POSIX; protected owner-only DACL on Windows) before
+      owner-only verification.
     * **append** — ``O_APPEND`` on POSIX; ``_O_APPEND`` on the adopted CRT fd
       on Windows, where the handle is also opened with ``FILE_SHARE_DELETE``
       so the log can still be deleted while a writer holds it.
     * **binary** — the fd is raw; callers write bytes, so ``\n`` is never
       translated on Windows.
-    * **readable** — the descriptor also reads, so a writer that must inspect
-      what it is about to append to (recovering a tail, say) reads the file it
-      actually holds instead of reopening a pathname that may by then name a
-      different file. Writes still go to the end regardless of any read.
+    * **readable by default** — a writer recovering a tail can read the held
+      descriptor without reopening its pathname. Pass *write_only* to allow
+      appending an existing file whose owner can write but cannot read. In
+      this mode callers must not depend on the descriptor being readable.
 
     The create-vs-open race (file vanishing between an ``EEXIST`` and the
     follow-up open, or appearing between a failed open and the create) is
@@ -1266,7 +1380,11 @@ def secure_open_owner_only_append(path: Path) -> OwnerOnlyAppendHandle:
             fd = _open_owner_only_append_create(path)
         except FileExistsError:
             try:
-                fd = _open_owner_only_append_existing(path)
+                fd = _open_owner_only_append_existing(
+                    path,
+                    tighten_legacy_permissions=tighten_legacy_permissions,
+                    write_only=write_only,
+                )
             except FileNotFoundError:
                 continue
             return OwnerOnlyAppendHandle(fd=fd, created=False)
@@ -1306,16 +1424,29 @@ def _open_owner_only_append_create(path: Path) -> int:
     return fd
 
 
-def _open_owner_only_append_existing(path: Path) -> int:
+def _open_owner_only_append_existing(
+    path: Path,
+    *,
+    tighten_legacy_permissions: bool = False,
+    write_only: bool = False,
+) -> int:
     """Open an existing owner-only *path* in append mode; ``FileNotFoundError`` if absent."""
     if _is_windows():
         try:
-            return _windows_secure_open(path, read=True, write=True, create=False, truncate=False, append=True)
+            return _windows_secure_open(
+                path,
+                read=not write_only,
+                write=True,
+                create=False,
+                truncate=False,
+                append=True,
+                tighten_legacy_permissions=tighten_legacy_permissions,
+            )
         except SecureFileError as exc:
             if exc.errno in {2, 3}:  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
                 raise FileNotFoundError(str(path)) from exc
             raise
-    flags = os.O_RDWR | os.O_APPEND
+    flags = (os.O_WRONLY if write_only else os.O_RDWR) | os.O_APPEND
     flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     directory_fd, filename = _open_posix_parent(path)
     try:
@@ -1328,7 +1459,17 @@ def _open_owner_only_append_existing(path: Path) -> int:
     finally:
         os.close(directory_fd)
     try:
-        verify_owner_only_fd(fd)
+        if tighten_legacy_permissions and os.fstat(fd).st_nlink != 1:
+            raise SecureFileError("Refusing to open a hard-linked file for owner-only append.")
+        try:
+            verify_owner_only_fd(fd)
+        except SecureFileError:
+            if not tighten_legacy_permissions:
+                raise
+            _verify_posix_owner_identity(fd)
+            os.fchmod(fd, _OWNER_ONLY_MODE)
+            _strip_created_posix_acl(fd)
+            verify_owner_only_fd(fd)
         _clear_posix_nonblock(fd)
     except BaseException:
         os.close(fd)
