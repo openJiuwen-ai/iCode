@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import unicodedata
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from rich.cells import cell_len, get_character_cell_size, load_cell_table, split_graphemes
@@ -256,7 +257,7 @@ def _trailing_virama(text: str, start: int, end: int) -> str | None:
     """
     for index in range(end - 1, start - 1, -1):
         character = text[index]
-        combining = unicodedata.combining(character)
+        combining = _combining_class(character)
         if combining == 9:
             return character
         if combining == 0:
@@ -286,7 +287,7 @@ def _same_indic_script(virama_char: str, letter_char: str) -> bool:
 
 def _starts_with_letter(text: str, start: int, end: int) -> bool:
     """Whether ``text[start:end]`` begins with a letter."""
-    return end > start and unicodedata.category(text[start]).startswith("L")
+    return end > start and _character_category(text[start]).startswith("L")
 
 
 _NARROW_TO_WIDE = load_cell_table().narrow_to_wide
@@ -296,11 +297,30 @@ _SKIN_TONE_MODIFIERS = frozenset(chr(code_point) for code_point in range(0x1F3FB
 """Skin tone modifiers: a narrow emoji base carrying one renders two cells, as with VS16."""
 
 
+@lru_cache(maxsize=4096)
+def _character_category(character: str) -> str:
+    """The Unicode general category of one character.
+
+    ``unicodedata.category`` is a table lookup, and the width walk asks it for the
+    same few hundred characters on every string.  Keyed by the character alone, so
+    the answer cannot depend on anything but that character.
+    """
+    return unicodedata.category(character)
+
+
+@lru_cache(maxsize=4096)
+def _combining_class(character: str) -> int:
+    """The canonical combining class of one character, remembered for the same reason."""
+    return unicodedata.combining(character)
+
+
+@lru_cache(maxsize=4096)
 def _is_emoji_part(character: str) -> bool:
     """Whether *character* is a wide emoji glyph a ZWJ can join to the previous one."""
-    return get_character_cell_size(character) == 2 and unicodedata.category(character) == "So"
+    return get_character_cell_size(character) == 2 and _character_category(character) == "So"
 
 
+@lru_cache(maxsize=4096)
 def _is_emoji_base(character: str) -> bool:
     """Whether a joiner after *character* joins the next glyph to it.
 
@@ -309,8 +329,11 @@ def _is_emoji_base(character: str) -> bool:
     terminal spends two cells on.  A joiner after it therefore joins the next
     glyph just as it would after ``👩``, and :func:`_cell_width` charges the
     pair the two cells the sequence renders.
+
+    Only the character decides, so it is remembered: :func:`_cell_width` walks
+    every code point of the text and asks this for each one.
     """
-    return _is_emoji_part(character) or (character in _NARROW_TO_WIDE and unicodedata.category(character) == "So")
+    return _is_emoji_part(character) or (character in _NARROW_TO_WIDE and _character_category(character) == "So")
 
 
 def _joined_glyph_length(text: str, index: int) -> int:
@@ -427,10 +450,21 @@ def _regional_indicator_units(text: str) -> list[tuple[int, int]]:
             continue
         start = index
         index += 1
-        while index < length and (text[index] in "\ufe0e\ufe0f" or unicodedata.combining(text[index]) != 0):
+        while index < length and (text[index] in "\ufe0e\ufe0f" or _combining_class(text[index]) != 0):
             index += 1
         units.append((start, index))
     return units
+
+
+@lru_cache(maxsize=8192)
+def _cluster_cell_width(cluster: str) -> int:
+    """The width of one cluster, remembered: a pure function of that cluster's text.
+
+    A table of session rows re-measures the same few hundred CJK glyphs for every
+    name, and :func:`_cell_width` is the width walk itself.  Nothing in it depends
+    on anything but the string it is handed, so the cluster is a safe key.
+    """
+    return _cell_width(cluster)
 
 
 def _cluster_gap(text: str, offset: int) -> list[tuple[int, int, int]]:
@@ -460,7 +494,7 @@ def _cluster_gap(text: str, offset: int) -> list[tuple[int, int, int]]:
                 break
             index += 1
             end = next_end
-        clusters.append((offset + start, offset + end, _cell_width(text[start:end])))
+        clusters.append((offset + start, offset + end, _cluster_cell_width(text[start:end])))
     return clusters
 
 
@@ -559,7 +593,7 @@ def _side_text(text: str, clusters: list[tuple[int, int, int]], indices: list[in
         while end and side[end - 1] in _ZERO_WIDTH_FORMAT_CHARS:
             # A ZWJ right after a virama shapes the letter before it (Malayalam
             # Chillu N), so it is not dangling at the cut: keep it.
-            if side[end - 1] == "\u200d" and end >= 2 and unicodedata.combining(side[end - 2]) == 9:
+            if side[end - 1] == "\u200d" and end >= 2 and _combining_class(side[end - 2]) == 9:
                 break
             end -= 1
         return side[:end]
