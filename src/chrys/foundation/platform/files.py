@@ -17,9 +17,10 @@ import time
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
+from enum import StrEnum, auto
 from functools import cache
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, NamedTuple, cast
 
 from chrys.foundation.platform.c_api import declare_functions, struct_fields
 
@@ -29,6 +30,65 @@ _ATOMIC_NAME_TOKEN_BYTES = 8
 
 class SecureFileError(OSError):
     """Raised when an owner-only file cannot be opened or verified securely."""
+
+
+class BlockerKind(StrEnum):
+    """What the entry a replace blocker names actually is.
+
+    Decided where the entry was observed, because a caller that re-probes it can get a
+    different answer: ``is_dir`` is False for a directory the process may not search,
+    and True for a Windows junction whose reparse point no permission change can clear.
+    """
+
+    CONTAINER = auto()
+    """A directory that holds the entry and possibly more; never advise removing it."""
+
+    LINK = auto()
+    """A symbolic link in the parent chain; replace or remove the link itself."""
+
+    REPARSE = auto()
+    """A Windows reparse point, a junction included; permissions cannot clear it."""
+
+    ENTRY = auto()
+    """The store or its lock: the entry the repair replaces or deletes."""
+
+    UNKNOWN = auto()
+    """The check could not tell; say so instead of guessing either way."""
+
+
+class Blocker(NamedTuple):
+    """A replace blocker: why, which entry, and what that entry was seen to be."""
+
+    reason: str
+    entry: Path
+    kind: BlockerKind
+
+
+class _ParentChainError(SecureFileError):
+    """A parent-chain check failed; ``entry`` is the component the message names.
+
+    ``errno`` is carried over from the underlying ``OSError``: callers downstream branch
+    on it -- a missing parent or one that is really a file means "no record yet", not
+    "unreadable" -- and wrapping must not turn that into a different answer.
+    """
+
+    def __init__(self, message: str, entry: Path, kind: BlockerKind, *, errno_: int | None = None) -> None:
+        super().__init__(message)
+        self.entry = entry
+        self.kind = kind
+        self.errno = errno_
+
+
+class _LinkedParentError(_ParentChainError):
+    """The parent chain holds a link, or a component that cannot be inspected."""
+
+
+class _UnopenableParentError(_ParentChainError):
+    """A parent component could not be opened the way the write path opens it."""
+
+
+_LINK_PHRASES = {BlockerKind.LINK: "symbolic link", BlockerKind.REPARSE: "reparse point"}
+"""How each linked component is named in the reason text."""
 
 
 @dataclass(frozen=True)
@@ -351,8 +411,14 @@ def digest_bytes(raw: bytes | None) -> str | None:
     return None if raw is None else hashlib.sha256(raw).hexdigest()
 
 
-def _validate_link_free_parent(path: Path) -> None:
-    """Reject symlink/reparse-point components in the existing parent chain."""
+def _linked_parent(path: Path) -> tuple[Path, BlockerKind] | None:
+    """The first ancestor of *path* that is a link, and which kind of link it is.
+
+    Raises :class:`_LinkedParentError` when an existing ancestor cannot be inspected
+    at all, naming that ancestor and carrying the ``OSError``'s errno: a caller that
+    only learned "something failed" could not tell the user which component to look
+    at, and one that lost the errno would stop recognising a parent that is a file.
+    """
     resolved = path.absolute()
     current = Path(resolved.anchor)
     for part in resolved.parts[1:-1]:
@@ -361,12 +427,31 @@ def _validate_link_free_parent(path: Path) -> None:
             info = current.lstat()
         except FileNotFoundError:
             continue
+        except OSError as error:
+            # A directory above the store that cannot be searched raises a plain
+            # PermissionError here. Letting it out would replace the diagnostic with a
+            # traceback from a function that promises a reason string, and the user
+            # would never learn which component was unreachable.
+            raise _LinkedParentError(
+                f"Secure file parent cannot be inspected: {current} ({error})",
+                current,
+                BlockerKind.UNKNOWN,
+                errno_=error.errno,
+            ) from error
         if stat.S_ISLNK(info.st_mode):
-            msg = f"Secure file parent is a symbolic link: {current}"
-            raise SecureFileError(msg)
+            return current, BlockerKind.LINK
         if _is_windows() and _windows_stat_file_attributes(info) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            msg = f"Secure file parent is a reparse point: {current}"
-            raise SecureFileError(msg)
+            return current, BlockerKind.REPARSE
+    return None
+
+
+def _validate_link_free_parent(path: Path) -> None:
+    """Reject symlink/reparse-point components in the existing parent chain."""
+    linked = _linked_parent(path)
+    if linked is None:
+        return
+    current, kind = linked
+    raise _LinkedParentError(f"Secure file parent is a {_LINK_PHRASES[kind]}: {current}", current, kind)
 
 
 def _darwin_acl_api() -> _DarwinAclAPI:
@@ -505,18 +590,42 @@ def _clear_posix_nonblock(fd: int) -> None:
 
 
 def _open_posix_parent(path: Path) -> tuple[int, str]:
-    """Open each existing parent component with no-follow directory handles."""
+    """Open each existing parent component with no-follow directory handles.
+
+    An ``os.open`` that fails names the component it failed on, not the leaf's parent:
+    when a session directory is searchable but the ``sessions`` directory above it is
+    not readable, the repair is at ``sessions``, and a hint that sent the user to the
+    session folder would describe a layer that is already reachable.
+    """
     absolute = path.absolute()
     if not absolute.name:
         raise SecureFileError("Secure file path has no filename.")
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
-    directory_fd = os.open(absolute.anchor, flags)
+    try:
+        directory_fd = os.open(absolute.anchor, flags)
+    except OSError as error:
+        raise _UnopenableParentError(
+            f"Parent directory cannot be opened: {absolute.anchor} ({error})",
+            Path(absolute.anchor),
+            BlockerKind.CONTAINER,
+            errno_=error.errno,
+        ) from error
+    current = Path(absolute.anchor)
     try:
         for component in absolute.parts[1:-1]:
-            next_fd = os.open(component, flags, dir_fd=directory_fd)
+            try:
+                next_fd = os.open(component, flags, dir_fd=directory_fd)
+            except OSError as error:
+                raise _UnopenableParentError(
+                    f"Parent directory cannot be opened: {current / component} ({error})",
+                    current / component,
+                    BlockerKind.CONTAINER,
+                    errno_=error.errno,
+                ) from error
             os.close(directory_fd)
             directory_fd = next_fd
+            current /= component
     except BaseException:
         os.close(directory_fd)
         raise
@@ -777,7 +886,11 @@ def verify_owner_only_fd(fd: int) -> None:
 
 def _verify_windows_owner_identity(fd: int) -> None:
     """Verify only file kind and owner identity, tolerating any DACL."""
-    api = _windows_file_api()
+    _windows_verify_owner_sid(_windows_file_api(), fd)
+
+
+def _windows_verify_owner_sid(api: _WindowsFileAPI, fd: int) -> None:
+    """Refuse a directory/reparse point reachable from *fd* and verify the owner SID."""
     token, _token_buffer, current_sid = _windows_current_user_sid(api)
     security_descriptor = wintypes.LPVOID()
     try:
@@ -891,6 +1004,7 @@ def _windows_secure_open(
     append: bool = False,
     verify_identity_only: bool = False,
     legacy_import: bool = False,
+    access: int | None = None,
 ) -> int:
     """Open a Windows file handle without traversing a final reparse point.
 
@@ -898,10 +1012,13 @@ def _windows_secure_open(
     ``secure_open_regular_binary``: open failures are raised as Windows
     reports them, and a reparse point is refused only when it names another
     file (a symbolic link, a junction), since cloud placeholders, deduplicated
-    and WOF-compressed files keep their data behind one.
+    and WOF-compressed files keep their data behind one.  *access* overrides the
+    access mask derived from *read*/*write*/*delete*, for a caller that only
+    needs the attributes and the security descriptor.
     """
     api = _windows_file_api()
-    access = (0x80000000 if read else 0) | (0x40000000 if write else 0) | (0x00010000 if delete else 0)
+    if access is None:
+        access = (0x80000000 if read else 0) | (0x40000000 if write else 0) | (0x00010000 if delete else 0)
     share = WINDOWS_SECURE_OPEN_SHARE_MODE
     disposition = 1 if create else 3
     flags = 0x00000080 | 0x00200000
@@ -1391,6 +1508,155 @@ def secure_open_owner_verified_binary(path: Path) -> BinaryIO:
         os.close(fd)
         raise
     return os.fdopen(fd, "rb")
+
+
+_WINDOWS_VERIFY_IDENTITY_ACCESS = 0x00000080 | 0x00020000  # FILE_READ_ATTRIBUTES | READ_CONTROL
+_WINDOWS_FILE_ADD_FILE = 0x0002
+_WINDOWS_FILE_TRAVERSE = 0x0020
+_WINDOWS_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+
+
+def verify_owner_identity_path(path: Path) -> None:
+    """Raise unless *path* is a regular file owned by the current user.
+
+    Asks only for the attributes and the security descriptor: a file the user owns but
+    whose DACL denies reads is still repairable, which is the case a store repair exists
+    for.  ``GENERIC_READ``, as :func:`secure_open_owner_verified_binary` asks for, would
+    fail there and leave the store unrepairable.  Nothing is read, so a FIFO cannot
+    block and a huge file costs nothing.
+    """
+    if _is_windows():
+        fd = _windows_secure_open(
+            path,
+            read=True,
+            write=False,
+            create=False,
+            truncate=False,
+            verify_identity_only=True,
+            access=_WINDOWS_VERIFY_IDENTITY_ACCESS,
+        )
+        os.close(fd)
+        return
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise SecureFileError(errno.ENOENT, "Unable to open owner-verified file.") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise SecureFileError("Secure file is not a regular file.")
+    if info.st_uid != _posix_effective_uid():
+        raise SecureFileError("Secure file is not owned by the current user.")
+
+
+def _windows_parent_accepts_new_entry(path: Path) -> bool:
+    """Whether Windows would let the caller reach *path*'s parent as a place to add an entry.
+
+    Only the directory handle is opened, so a missing parent, a parent that is not a
+    directory, or one whose traversal is denied is caught.  A DACL that grants traversal
+    but denies creating entries is *not* observable this way: measured on Windows 11, an
+    ``icacls /deny <user>:(WD,AD)`` directory still opens with ``FILE_ADD_FILE`` while
+    creating a child in it fails with an access denial.  Callers treat a ``False`` as
+    blocking and a ``True`` as merely "no blocker found here".
+    """
+    api = _windows_file_api()
+    OPEN_EXISTING = 3
+    handle = api.kernel32.CreateFileW(
+        str(path.parent),
+        _WINDOWS_FILE_ADD_FILE | _WINDOWS_FILE_TRAVERSE,
+        _WINDOWS_SHARE_READ | _WINDOWS_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        _WINDOWS_FILE_FLAG_BACKUP_SEMANTICS,
+        None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        return False
+    api.kernel32.CloseHandle(handle)
+    return True
+
+
+def replace_blocker(path: Path) -> str | None:
+    """Why *path* could not be replaced atomically right now, or None when it could.
+
+    A no-side-effect mirror of the write path's preconditions: the parent chain must be
+    link-free, the ancestors must be openable the way
+    :func:`atomic_write_owner_only_bytes` opens them, and the parent directory must
+    accept a new entry.  Callers use it to decide whether the repair command they are
+    about to suggest can possibly work.  The leaf's content is not checked, because a
+    malformed or too-permissive store is exactly what such a repair exists to fix; a
+    special leaf is left to the caller, which knows which file kinds it may replace.
+
+    Only a platform that really blocks the replacement reports a blocker.  On POSIX the
+    leaf's mode cannot block it: :func:`atomic_write_owner_only_bytes` publishes with
+    ``rename(2)``, which needs a writable and searchable *parent* and never opens the
+    target inode for writing, so a ``0400`` store is replaced just as easily as a
+    ``0600`` one.  Reporting it read-only would name a working repair as impossible.
+    (:func:`require_writable_file` does respect the read-only bit, but that is a
+    different write path *choosing* to, not a precondition of the replace.)  On Windows
+    the read-only attribute really does block the rename, so it is reported there.
+
+    The POSIX answer is exact.  On Windows it is a lower bound: entry creation is probed
+    through the parent's handle, which sees a missing or traversally denied directory but
+    not the fine-grained NTFS rights that deny adding entries to a reachable one.
+    """
+    blocker = replace_blocker_target(path)
+    return None if blocker is None else blocker.reason
+
+
+def replace_blocker_target(path: Path) -> Blocker | None:
+    """Why *path* could not be replaced atomically, the entry that blocks it, and its kind.
+
+    Same checks as :func:`replace_blocker`.  The entry is what a repair hint must name:
+    an ancestor when the parent chain or the parent's permission is the obstacle,
+    *path* itself when only its own mode is.  Naming the leaf for a parent blocker
+    sends the user to delete a file that is not in the way.
+
+    The kind is decided here, from what this check itself observed, because a caller
+    re-probing the entry can be told something else: ``is_dir`` is False for a
+    directory this process may not search, and True for a junction that no permission
+    change can make writable.
+    """
+    try:
+        _validate_link_free_parent(path)
+    except _ParentChainError as error:
+        # The entry the message names, from the same walk: a second walk could see a
+        # different chain and hand the hint a path the reason never mentions.
+        return Blocker(str(error), error.entry, error.kind)
+    except SecureFileError as error:
+        # No refusal from the validator takes this branch today: it has one reason, and
+        # that one names its entry. This is a guard, not a live path -- without it a
+        # second reason added later would escape as a traceback from a function that
+        # promises a reason string.
+        return Blocker(str(error), path.parent, BlockerKind.UNKNOWN)
+    if _is_windows():
+        if not _windows_parent_accepts_new_entry(path):
+            return Blocker(f"Parent directory is not writable: {path.parent}", path.parent, BlockerKind.CONTAINER)
+        if path.exists() and not os.access(path, os.W_OK):
+            # On Windows this reports the read-only attribute, the one mode the platform
+            # does honour for replacement; NTFS rights on the leaf are not observable.
+            return Blocker(f"File is read-only: {path}", path, BlockerKind.ENTRY)
+        return None
+    try:
+        directory_fd, _name = _open_posix_parent(path)
+    except _UnopenableParentError as error:
+        return Blocker(str(error), error.entry, error.kind)
+    except OSError as error:
+        return Blocker(
+            f"Parent directory cannot be opened: {path.parent} ({error})", path.parent, BlockerKind.CONTAINER
+        )
+    try:
+        if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory_fd, effective_ids=True):
+            return Blocker(f"Parent directory is not writable: {path.parent}", path.parent, BlockerKind.CONTAINER)
+    finally:
+        os.close(directory_fd)
+    try:
+        # Probe the leaf only: absent means it can be created, and a leaf whose parent
+        # just became unreachable is reported here. The reported mode is not a blocker.
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return Blocker(f"Approval store cannot be inspected: {path} ({error})", path, BlockerKind.ENTRY)
+    return None
 
 
 def secure_open_regular_binary(path: Path) -> BinaryIO:

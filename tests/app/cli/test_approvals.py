@@ -4,25 +4,37 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import subprocess
 import sys
+import textwrap
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import create_autospec
 
 import pytest
 
+import chrys.service.approval.grant_store as grant_store
 from chrys.app.cli import app, approvals
+from chrys.app.cli.display import escaped
+from chrys.foundation.branding import APP_COMMAND
+from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
-from chrys.foundation.platform.files import atomic_write_owner_only_text
+from chrys.foundation.platform.files import Blocker, BlockerKind, SecureFileError, atomic_write_owner_only_text
 from chrys.kernel.middleware import FunctionInvocationContext
-from chrys.service.approval.grant_store import session_grants_path
+from chrys.service.approval.grant_store import GRANTS_FILE, ApprovalGrantStore, session_grants_path
+from chrys.service.approval.reuse import ApprovalReuseService
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.workspaces.registry import WorkspaceRegistry
+from tests.support.paths import SRC_ROOT
+from tests.support.symlinks import symlink_or_skip
 
 
 @pytest.fixture
@@ -49,6 +61,41 @@ def grants(tmp_path, monkeypatch):
     assert binding.service.remember(candidate, "EXACT_SESSION")
     assert binding.service.remember(candidate, "EXACT_WORKSPACE")
     return binding, candidate
+
+
+def session_store(config_dir: Path, session_id: str) -> ApprovalGrantStore:
+    """A store for one session folder, created on demand and separate from the fixture's."""
+    path = session_grants_path(config_dir, session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return ApprovalGrantStore(path)
+
+
+def remember_session_grant(grants, session_id: str) -> ApprovalGrantStore:
+    """Remember one session grant for *session_id* and return the store holding it."""
+    binding, candidate = grants
+    store = session_store(binding.runtime.platform.config_dir, session_id)
+    scoped = replace(candidate, context=replace(candidate.context, session_id=session_id))
+    assert ApprovalReuseService(binding.service.store, store).remember(scoped, "EXACT_SESSION")
+    return store
+
+
+def stored_scopes(store: ApprovalGrantStore) -> list[str]:
+    """The scopes a store still holds; an unreadable store reads as empty, as the CLI does."""
+    return [row["scope"] for row in store.load()]
+
+
+def session_folder(binding, name: str) -> Path:
+    """The on-disk session folder called *name*, which need not be a session ID."""
+    return resolve_sessions_dir(binding.runtime.platform.config_dir, create=False) / name
+
+
+def no_session_clear_command(err: str) -> bool:
+    """True when *err* offers no runnable ``clear --session`` command.
+
+    The path-only branch names ``clear --session`` in prose, to say why it is not
+    offered, so only the runnable form — program name included — can be a hint.
+    """
+    return f"{APP_COMMAND} approval clear --session" not in err
 
 
 def test_cli_lists_and_revokes_grants(grants, capsys, monkeypatch):
@@ -287,3 +334,551 @@ def test_cli_reports_conflict_when_trust_settings_cannot_be_migrated(capsys, mon
     (conflict,) = [json.loads(line) for line in output.err.splitlines()]
     assert conflict["code"] == "workdir_trust_conflict"
     assert "workdir.hooks_enabled" in conflict["warning"]
+
+
+def test_cli_reports_an_unreadable_store_instead_of_an_empty_one(grants, capsys):
+    binding, _ = grants
+    atomic_write_owner_only_text(binding.service.store.path, "{")
+    assert approvals.main(["list"]) == 1
+    streams = capsys.readouterr()
+    assert "No remembered approvals." not in streams.out
+    assert "could not be read" in streams.err
+    assert "clear --all" in streams.err
+    assert approvals.main(["clear", "--all"]) == 0
+    capsys.readouterr()  # consume the clear output so it cannot satisfy the next assertion
+    assert approvals.main(["list"]) == 0
+    assert "No remembered approvals." in capsys.readouterr().out
+
+
+def test_cli_scopes_the_recovery_hint_for_a_broken_session_store(grants, capsys):
+    binding, _ = grants
+    healthy = remember_session_grant(grants, "abcdef012345")
+    # A folder named after a full ID plus a suffix: `--session` strips the dash and
+    # truncates to twelve characters, so the hint would address the healthy session
+    # and leave the broken folder untouched.
+    broken = session_folder(binding, "abcdef012345-backup")
+    broken.mkdir(parents=True)
+    atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
+
+    assert approvals.main(["list"]) == 1
+    streams = capsys.readouterr()
+    assert "No remembered approvals." not in streams.out
+    assert "could not be read" in streams.err
+    assert "clear --session abcdef012345" not in streams.err
+    assert escaped(str(broken / GRANTS_FILE)) in streams.err
+    assert stored_scopes(healthy) == ["SESSION"]
+
+
+def test_cli_hint_for_a_round_tripping_session_name_repairs_that_store(grants, capsys):
+    binding, _ = grants
+    config_dir = binding.runtime.platform.config_dir
+    # "sessiona" is the short folder of the fixture's "session-a", so the hint maps back.
+    broken = session_grants_path(config_dir, "session-a")
+    atomic_write_owner_only_text(broken, "{")
+    other = remember_session_grant(grants, "abcdef012345")
+
+    assert approvals.main(["list"]) == 1
+    assert "clear --session sessiona" in capsys.readouterr().err
+    assert approvals.main(["clear", "--session", "sessiona"]) == 0
+    assert capsys.readouterr().out == "Cleared selected grants.\n"
+    assert stored_scopes(ApprovalGrantStore(broken)) == []
+    assert stored_scopes(other) == ["SESSION"]
+    assert [rule.scope for rule in binding.service.rules()] == ["WORKDIR"]
+
+
+@pytest.mark.parametrize("action", ["list", "clear"])
+def test_cli_rejects_a_session_folder_that_maps_to_another_store(grants, capsys, action):
+    binding, _ = grants
+    healthy = remember_session_grant(grants, "abcdef012345")
+    session_folder(binding, "abcdef012345-backup").mkdir(parents=True)
+    with pytest.raises(SystemExit) as error:
+        approvals.main([action, "--session", "abcdef012345-backup"])
+    assert error.value.code == 2
+    assert "Session ID is ambiguous" in capsys.readouterr().err
+    assert stored_scopes(healthy) == ["SESSION"]
+
+
+def test_cli_keeps_session_grants_when_a_shared_store_holds_a_directory(grants, capsys):
+    binding, _ = grants
+    healthy = remember_session_grant(grants, "abcdef012345")
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    shared.unlink()
+    shared.mkdir()
+
+    assert approvals.main(["list"]) == 1
+    streams = capsys.readouterr()
+    assert escaped(str(shared)) in streams.err
+    assert "not a regular file" in streams.err
+    assert "clear --all" not in streams.err
+
+    assert approvals.main(["clear", "--all"]) == 1
+    streams = capsys.readouterr()
+    assert streams.out == ""
+    assert "could not be cleared" in streams.err
+    assert escaped(str(shared)) in streams.err
+    assert shared.is_dir()
+    assert stored_scopes(healthy) == ["SESSION"]
+
+
+def test_cli_does_not_suggest_a_clear_when_the_lock_leaf_is_a_directory(grants, capsys):
+    """The sidecar blocks every clear, so the hint must name the path instead."""
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    leftover = shared.with_name(shared.name + ".lock")
+    leftover.unlink(missing_ok=True)
+    leftover.mkdir()
+    try:
+        assert approvals.main(["list"]) == 1
+        err = capsys.readouterr().err
+        assert escaped(str(shared)) in err
+        assert "Fix or remove" in err
+        assert "clear --all" not in err
+        # The repair line names the sidecar, not the store: deleting the store here
+        # would be harmless but would leave every clear failing.
+        [fix] = [line for line in err.splitlines() if "Fix or remove" in line]
+        # The path is the last token, so the end of the line delimits it: a directory
+        # whose own name reads like prose cannot spill into the sentence before it.
+        assert fix.endswith(escaped(str(leftover)))
+
+        # And the command it declined to suggest really would have failed.
+        assert approvals.main(["clear", "--all"]) == 1
+        assert "could not be cleared" in capsys.readouterr().err
+    finally:
+        leftover.rmdir()
+
+
+def test_cli_names_a_read_only_lock_as_the_blocker(grants, capsys):
+    """The lock is opened ``O_RDWR``, so a read-only sidecar fails every clear.
+
+    ``chmod`` sets the read-only attribute on Windows and the mode bits elsewhere,
+    so the same call builds the blocker on every platform. A user who can write a
+    mode-0400 file of their own — root in a container — sees no blocker at all, and
+    the case is skipped rather than asserted against a permission that is not there.
+    """
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    store = ApprovalGrantStore(shared)
+    lock = store.lock_path
+    lock.write_bytes(b"")
+    lock.chmod(0o400)
+    if os.access(lock, os.W_OK):
+        pytest.skip("this user may write a mode-0400 file, so the lock is not read-only")
+    try:
+        blocker = store.target_blocker()
+        assert blocker is not None
+        assert blocker.entry == lock
+        assert "read-only" in blocker.reason
+        assert blocker.kind is BlockerKind.ENTRY
+        assert store.target_problem() == blocker.reason
+
+        assert approvals.main(["list"]) == 1
+        err = capsys.readouterr().err
+        [fix] = [line for line in err.splitlines() if "Fix or remove" in line]
+        assert fix.endswith(escaped(str(lock)))
+
+        # The predicted failure is real: clearing this store reports the lock error.
+        assert approvals.main(["clear", "--all"]) == 1
+        assert store.clear_or_reason() is not None
+    finally:
+        lock.chmod(0o600)
+        lock.unlink(missing_ok=True)
+
+
+def test_cli_json_diagnostics_stay_parseable_when_a_store_is_unreadable(grants, capsys):
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+
+    assert approvals.main(["list", "--json"]) == 1
+    streams = capsys.readouterr()
+    assert [row["scope"] for row in json.loads(streams.out)] == ["SESSION"]
+    diagnostics = [json.loads(line) for line in streams.err.splitlines() if line.strip()]
+    assert [record["code"] for record in diagnostics] == ["approval_store_unreadable"]
+    assert str(shared) in diagnostics[0]["error"]
+
+
+def test_cli_reports_an_incomplete_revoke_lookup_as_json(grants, capsys):
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+
+    assert approvals.main(["revoke", "0" * 32, "--json"]) == 1
+    diagnostics = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.strip()]
+    # "Not found" would be a guess while a store that may hold the id went unread.
+    assert [record["code"] for record in diagnostics] == [
+        "approval_store_unreadable",
+        "approval_grant_lookup_incomplete",
+    ]
+
+
+def test_cli_reports_an_unknown_revoke_id_as_json(grants, capsys):
+    assert approvals.main(["revoke", "0" * 32, "--json"]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    [record] = [json.loads(line) for line in out.err.splitlines() if line.strip()]
+    assert record["code"] == "approval_grant_not_found"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+def test_cli_does_not_suggest_a_clear_that_cannot_be_written(grants, capsys):
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    # A lock file already exists, so the failure below is the parent's permissions,
+    # not the inability to create the sidecar.
+    shared.with_name(shared.name + ".lock").write_bytes(b"")
+    directory = shared.parent
+    directory.chmod(0o500)
+    try:
+        assert approvals.main(["list"]) == 1
+        streams = capsys.readouterr()
+        assert "not writable" in streams.err or "cannot be opened" in streams.err
+        assert "clear --all" not in streams.err
+        # The obstacle is the parent, so the repair line must send the user there.
+        # Deleting the store would change nothing: the parent is what refuses the entry,
+        # and its other contents are not ours to suggest removing.
+        [fix] = [line for line in streams.err.splitlines() if line.startswith(("Fix or remove", "Restore access"))]
+        assert fix.startswith("Restore access")
+        assert "remove" not in fix
+        assert fix.endswith(escaped(str(directory)))
+        assert escaped(str(shared)) not in fix
+
+        assert approvals.main(["clear", "--all"]) == 1
+        streams = capsys.readouterr()
+        assert "could not be cleared:" in streams.err
+        assert str(shared) in streams.err
+        assert "Some approval stores could not be cleared." not in streams.err
+    finally:
+        directory.chmod(0o700)
+
+
+def test_escaped_spells_a_backslash_so_a_spelled_escape_cannot_pass_for_it():
+    damaged, healthy = "evil\nsession", "evil" + "\\" + "x0asession"
+
+    assert escaped(damaged) == "evil\\x0asession"
+    assert escaped(healthy) == "evil\\\\x0asession"
+    assert escaped(damaged) != escaped(healthy)
+
+
+def test_escaped_uses_eight_digits_above_the_bmp():
+    """Four digits only span the BMP: a supplementary character needs its own width."""
+    astral, bmp_then_digit = "\U000e0001", "\ue000" + "1"
+
+    assert escaped(astral) == "\\U000e0001"
+    assert escaped(bmp_then_digit) == "\\ue0001"
+    assert escaped(astral) != escaped(bmp_then_digit)
+
+
+def test_cli_reports_an_unsearchable_parent_instead_of_a_traceback(grants, capsys, monkeypatch):
+    """An ancestor the walk cannot inspect must become a diagnostic, not a stack trace."""
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    config_dir = shared.parent
+    real_lstat = Path.lstat
+
+    def unsearchable(self: Path):
+        if self == config_dir:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", unsearchable)
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot be inspected" in err
+    # The component exists but could not be stat'ed, so nothing tells us whether it is a
+    # container: the advice must neither suggest removing it nor claim a plain chmod.
+    [fix] = [line for line in err.splitlines() if line.startswith(("Fix or remove", "Restore access", "Check or"))]
+    assert fix.startswith("Check or restore")
+    assert "remove" not in fix
+    assert fix.endswith(escaped(str(config_dir)))
+
+
+def test_the_hint_never_probes_the_entry_the_preflight_already_classified(grants, monkeypatch):
+    """A permission-denied parent must not be re-inspected to choose the wording.
+
+    ``is_dir`` is False for a directory this process may not search, so a second probe
+    would silently downgrade the advice to "remove" and invite deleting the config
+    directory that holds the sessions.
+    """
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    config_dir = shared.parent
+    real_lstat = Path.lstat
+
+    def unsearchable(self: Path):
+        if self == config_dir:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", unsearchable)
+    blocker = ApprovalGrantStore(shared).target_blocker()
+    assert blocker is not None
+
+    def second_probe(*_args, **_kwargs):
+        raise AssertionError("second probe")
+
+    monkeypatch.setattr(Path, "is_dir", second_probe)
+    monkeypatch.setattr(Path, "is_symlink", second_probe)
+
+    hint = approvals._repair_hint(blocker)
+    assert hint.startswith("Check or restore")
+    assert "remove" not in hint
+    assert hint.endswith(str(blocker.entry))
+
+
+def test_repair_hint_follows_the_kind_the_preflight_observed():
+    """Each kind picks its own wording, and every form ends with the path."""
+    entry = Path("/somewhere/x")
+
+    container = approvals._repair_hint(Blocker("why", entry, BlockerKind.CONTAINER))
+    assert container.startswith("Restore access")
+    assert "remove" not in container
+
+    unknown = approvals._repair_hint(Blocker("why", entry, BlockerKind.UNKNOWN))
+    assert unknown.startswith("Check or restore")
+    assert "remove" not in unknown
+
+    # A link, a reparse point and a leftover entry are all replaced, not re-permissioned.
+    for kind in (BlockerKind.LINK, BlockerKind.REPARSE, BlockerKind.ENTRY):
+        assert approvals._repair_hint(Blocker("why", entry, kind)).startswith("Fix or remove")
+    for kind in BlockerKind:
+        assert approvals._repair_hint(Blocker("why", entry, kind)).endswith(str(entry))
+
+
+def test_json_diagnostics_survive_a_path_utf8_cannot_encode():
+    """stderr is reconfigured with ``errors="replace"``, which would eat a surrogate.
+
+    ``ensure_ascii=False`` hands the raw surrogate to that stream and each one becomes
+    ``?``: the record still parses but no longer names the file. The fallback keeps the
+    bytes ASCII so the original string comes back through ``json.loads``.
+    """
+    script = textwrap.dedent(
+        """
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        from chrys.app.cli.headless import write_error
+        path = "/tmp/sessions/evil\\udcff/approval-grants.json"
+        write_error(f"Approval store could not be read: {path}", as_json=True, code="approval_store_unreadable")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(SRC_ROOT)],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+
+    assert result.stderr.isascii(), result.stderr
+    [record] = [json.loads(line) for line in result.stderr.splitlines() if line.strip()]
+    assert record["error"].endswith("/tmp/sessions/evil\udcff/approval-grants.json")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
+def test_cli_keeps_a_real_newline_distinct_from_its_literal_spelling(grants, capsys):
+    """``evil\\nfolder`` and ``evil\\x0afolder`` are two directories, so two repair lines.
+
+    Both names are damaged stores, so the pair also proves the diagnostics stay one
+    per store: collapsing them would drop a repair and leave that store unfixable.
+    """
+    binding, _ = grants
+    newline_named = session_folder(binding, "evil\nfolder")
+    literal_named = session_folder(binding, "evil" + "\\" + "x0afolder")
+    for folder in (newline_named, literal_named):
+        folder.mkdir(parents=True)
+        atomic_write_owner_only_text(folder / GRANTS_FILE, "{")
+    literal_before = (literal_named / GRANTS_FILE).read_bytes()
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    repairs = [line for line in err.splitlines() if line.startswith("Repair ")]
+    assert len(repairs) == 2
+    # Spelling the backslash is what keeps the two apart; before that both said `\x0a`.
+    assert len(set(repairs)) == 2
+    assert escaped(str(newline_named / GRANTS_FILE)) in err
+    assert escaped(str(literal_named / GRANTS_FILE)) in err
+    assert (literal_named / GRANTS_FILE).read_bytes() == literal_before
+
+
+def test_target_blocker_names_the_linked_directory_not_the_store(grants, capsys):
+    """A link in the parent chain is repaired at the link, not at the file below it."""
+    binding, _ = grants
+    outside = Path(binding.runtime.platform.config_dir).parent / "linked-outside"
+    outside.mkdir()
+    atomic_write_owner_only_text(outside / GRANTS_FILE, "{")
+    link = session_folder(binding, "linked-session")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    symlink_or_skip(link, outside, target_is_directory=True)
+
+    store = ApprovalGrantStore(link / GRANTS_FILE)
+    blocker = store.target_blocker()
+    assert blocker is not None
+    assert "symbolic link" in blocker.reason
+    assert blocker.entry.samefile(link)
+    assert store.path != blocker.entry
+    # A link is replaced or removed; permissions on what it points at cannot help.
+    assert blocker.kind is BlockerKind.LINK
+
+    assert approvals.main(["list"]) == 1
+    # The link is the entry to remove even though it resolves to a directory: a hint
+    # that refused to name it would leave the store unreachable for every future list.
+    [fix] = [line for line in capsys.readouterr().err.splitlines() if "by hand" in line]
+    assert fix.startswith("Fix or remove")
+    assert fix.endswith(escaped(str(link)))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
+def test_cli_keeps_a_hostile_session_folder_name_on_one_line(grants, capsys):
+    from chrys.app.cli.display import one_line
+
+    assert "\n" not in one_line("evil\nfolder")
+    binding, _ = grants
+    broken = session_folder(binding, "evil\nfolder")
+    broken.mkdir(parents=True)
+    atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    # The log line the library writes itself is not part of the diagnostic block.
+    lines = [line for line in err.splitlines() if line.strip() and "no grants reused" not in line]
+    assert len(lines) == 3
+    assert all("evil" in line for line in lines[1:])
+    # Flattening the name changes it, so `--session` would address some other store.
+    assert no_session_clear_command(err)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot contain a newline")
+def test_cli_does_not_name_a_session_whose_flattened_name_is_another_store(grants, capsys):
+    """``evil\\nfolder`` prints as ``evil\\ufffdfolder``: that is a different session."""
+    from chrys.app.cli.display import escaped, one_line
+
+    binding, _ = grants
+    # A healthy session whose folder is exactly what the broken name flattens to.
+    healthy = remember_session_grant(grants, "evil\ufffdfolder")
+    broken = session_folder(binding, "evil\nfolder")
+    broken.mkdir(parents=True)
+    atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
+    before = healthy.path.read_bytes()
+    assert one_line("evil\nfolder") == healthy.path.parent.name
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    # The printed command would have repaired the healthy session and left the
+    # broken one alone, so it must not be offered at all.
+    assert no_session_clear_command(err)
+    assert "cannot be written on one line" in err
+    assert escaped(str(broken / GRANTS_FILE)) in err
+    assert healthy.path.read_bytes() == before
+    assert stored_scopes(healthy) == ["SESSION"]
+
+
+def test_cli_does_not_name_a_session_whose_name_flattens_on_this_platform(grants, capsys):
+    """``U+0085`` is legal in a Windows file name and still flattens onto another session.
+
+    The newline tests above only run on POSIX, so without this case the guard that
+    refuses a name ``one_line`` would change is never reached on Windows.
+    """
+    from chrys.app.cli.display import one_line
+
+    binding, _ = grants
+    broken_name = "evil\u0085folder"
+    healthy = remember_session_grant(grants, "evil\ufffdfolder")
+    broken = session_folder(binding, broken_name)
+    try:
+        broken.mkdir(parents=True)
+    except OSError as error:
+        pytest.skip(f"this platform rejects the control character in a file name: {error}")
+    atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
+    before = healthy.path.read_bytes()
+    # The premise: the printed name is the healthy session's folder.
+    assert one_line(broken_name) == healthy.path.parent.name
+    assert (
+        approvals._session_hint_refusal(binding.runtime.platform.config_dir, broken_name, broken / GRANTS_FILE)
+        == "the directory name cannot be written on one line"
+    )
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert no_session_clear_command(err)
+    assert "cannot be written on one line" in err
+    assert "not a session ID" not in err
+    # `one_line` would print the damaged folder exactly like the healthy one, which
+    # is readable and so has no diagnostic of its own. Spelling the character keeps
+    # the two apart: `U+FFFD` then stands for the healthy name and nothing else.
+    assert "evil\\x85folder" in err
+    assert "\ufffd" not in err
+    assert healthy.path.read_bytes() == before
+    assert stored_scopes(healthy) == ["SESSION"]
+
+
+def test_cli_refuses_a_session_name_that_needs_shell_quoting(grants, capsys):
+    """``shlex.quote`` follows POSIX, so ``'evil b'`` splits in two under ``cmd.exe``."""
+    binding, _ = grants
+    broken = session_folder(binding, "evil b")
+    broken.mkdir(parents=True)
+    atomic_write_owner_only_text(broken / GRANTS_FILE, "{")
+    config_dir = binding.runtime.platform.config_dir
+    assert (
+        approvals._session_hint_refusal(config_dir, "evil b", broken / GRANTS_FILE)
+        == "the directory name would need shell quoting"
+    )
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert no_session_clear_command(err)
+    assert "would need shell quoting" in err
+    assert "Repair" in err
+    assert escaped(str(broken / GRANTS_FILE)) in err
+
+    # The refusal is the only thing standing between the user and a broken command:
+    # the name does map back to this store, so every older check accepted it.
+    assert session_grants_path(config_dir, "evil b") == broken / GRANTS_FILE
+
+
+def test_windows_clear_target_verifies_the_owner_sid(grants, monkeypatch):
+    binding, _ = grants
+    store = binding.service.store
+    opened: list[Path] = []
+
+    def open_verified(path: Path) -> None:
+        opened.append(path)
+
+    monkeypatch.setattr(grant_store, "verify_owner_identity_path", open_verified)
+    store._verify_windows_target(0)
+    assert opened == [store.path]
+
+    def deny(path: Path) -> None:
+        raise SecureFileError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(grant_store, "verify_owner_identity_path", deny)
+    with pytest.raises(SecureFileError, match="owner could not be verified"):
+        store._verify_windows_target(0)
+
+    # A directory is rejected on its attributes alone: opening it would only fail later.
+    monkeypatch.setattr(grant_store, "verify_owner_identity_path", pytest.fail)
+    with pytest.raises(SecureFileError, match="not a regular file"):
+        store._verify_windows_target(0x10)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+@pytest.mark.parametrize(("data", "cleared"), [('{"version": 1, "rules": []}\n', True), ("{", False)])
+def test_clearing_respects_a_read_only_directory_with_an_existing_lock(grants, data, cleared):
+    binding, _ = grants
+    store = binding.service.store
+    atomic_write_owner_only_text(store.path, data)
+    store.lock_path.write_bytes(b"")
+    before = store.path.read_bytes()
+    directory = store.path.parent
+    directory.chmod(0o500)
+    try:
+        # An empty store needs no write, so a read-only parent and an existing lock
+        # cannot fail it; a broken one must still report the failure.
+        assert store.clear() is cleared
+        assert store.path.read_bytes() == before
+    finally:
+        directory.chmod(0o700)
