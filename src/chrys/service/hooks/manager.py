@@ -36,6 +36,7 @@ from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.service.hooks.confirmation import HookConfirmationResult
 from chrys.service.hooks.events import GATED_EVENTS, HookEvent
+from chrys.service.hooks.loader import same_hooks_file
 from chrys.service.hooks.matcher import matches
 from chrys.service.hooks.operation import args_key
 from chrys.service.hooks.outbox import Outbox, OutboxJob
@@ -1005,6 +1006,14 @@ class HookManager:
         for job in stale:
             if self._outbox.skip_pending(job.job_id):
                 continue
+            if self._is_deferred_recovery_job(job):
+                logger.debug(
+                    "Deferring outbox job %s (hook=%s, source=%s) while its hooks config failed to load",
+                    job.job_id,
+                    job.hook_id,
+                    job.hook_source or "legacy",
+                )
+                continue
             if job.retries >= max_retries:
                 logger.warning(
                     "Outbox job %s (hook=%s) exceeded max_retries=%d; moving to failed/",
@@ -1048,6 +1057,20 @@ class HookManager:
             )
             queued += 1
         return queued
+
+    def _is_deferred_recovery_job(self, job: OutboxJob) -> bool:
+        if not self._file.failed_sources:
+            return False
+        if not job.hook_source:
+            return True
+        for failed_scope, failed_path in self._file.failed_sources:
+            if job.hook_source != failed_scope:
+                continue
+            if not failed_path or not job.hook_source_path:
+                return True
+            if job.hook_source_path == failed_path or same_hooks_file(Path(job.hook_source_path), Path(failed_path)):
+                return True
+        return False
 
     def _resolve_recovery_hook(self, job: OutboxJob) -> tuple[HookConfig | None, str]:
         """Return the hook a pending outbox job should retry, plus a failure label."""

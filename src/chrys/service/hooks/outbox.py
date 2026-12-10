@@ -322,7 +322,7 @@ class Outbox:
     def _read(self, path: Path) -> OutboxJob | None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             logger.warning("Failed to read outbox job %s: %s", path, exc)
             return None
         if not isinstance(data, dict) or "job_id" not in data:
@@ -348,6 +348,18 @@ class Outbox:
         known.setdefault("event", "")
         known.setdefault("payload", {})
         known.setdefault("created_at", "")
+        known.setdefault("retries", 0)
+        known.setdefault("last_started_at", "")
+        known.setdefault("hook_source", "")
+        known.setdefault("hook_source_path", "")
+        retries = known["retries"]
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            logger.warning("Outbox job %s has invalid retries metadata; ignoring", path)
+            return None
+        for field_name in ("hook_id", "event", "created_at", "last_started_at", "hook_source", "hook_source_path"):
+            if not isinstance(known[field_name], str):
+                logger.warning("Outbox job %s has invalid %s metadata; ignoring", path, field_name)
+                return None
         try:
             return OutboxJob(**known, extra=extra)
         except TypeError as exc:

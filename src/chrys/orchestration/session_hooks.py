@@ -95,11 +95,18 @@ def read_hooks_strict(*, workdir: str, workdir_hooks_enabled: bool) -> StrictHoo
     from chrys.service.hooks.loader import merge_hooks_files, workdir_hooks_dir
 
     global_hooks, problems = _read_hooks_folder(get_platform().config_dir / "hooks", conventional_config_dir())
+    failed_sources: set[tuple[str, str]] = set()
+    if global_hooks is None and problems:
+        failed_sources.add(("global", problems[0].path))
     workdir_hooks: HooksFile | None = None
     if workdir_hooks_enabled:
         workdir_hooks, workdir_problems = _read_hooks_folder(workdir_hooks_dir(Path(workdir)))
+        if workdir_hooks is None and workdir_problems:
+            failed_sources.add(("workdir", workdir_problems[0].path))
         problems = (*workdir_problems, *problems)
-    return StrictHooks(merge_hooks_files(workdir=workdir_hooks, global_=global_hooks), problems)
+    return StrictHooks(
+        merge_hooks_files(workdir=workdir_hooks, global_=global_hooks, failed_sources=failed_sources), problems
+    )
 
 
 def hooks_unchanged(manager: HookManager | None, merged: MergedHooksFile) -> bool:
@@ -126,13 +133,17 @@ class SessionHookFactory:
 
         from chrys.service.hooks.loader import (
             HooksConfigError,
+            hooks_file_candidates,
             load_hooks_dir,
             load_workdir_hooks,
             merge_hooks_files,
+            workdir_hooks_dir,
         )
+        from chrys.service.hooks.validation import hooks_config_problem
 
         config_dir = get_platform().config_dir
         root = Path(workdir)
+        failed_sources: set[tuple[str, str]] = set()
 
         global_hooks: HooksFile | None = None
         try:
@@ -140,11 +151,14 @@ class SessionHookFactory:
             if not global_hooks.source:
                 global_hooks = None
         except (HooksConfigError, OSError) as exc:
+            candidates = hooks_file_candidates(config_dir / "hooks")
+            failed_sources.add(("global", str(candidates[0]) if candidates else ""))
+            detail = hooks_config_problem(exc) if isinstance(exc, HooksConfigError) else str(exc)
             await self._bus.publish(
                 Warning(
                     code="hooks_config_invalid",
-                    message=f"Global hooks config could not be loaded: {exc}.  Global hooks disabled.",
-                    display_message=_CONSTRUCTION_GLOBAL_HOOKS_INVALID.bind(detail=DisplayBlock(str(exc))),
+                    message=f"Global hooks config could not be loaded: {detail}.  Global hooks disabled.",
+                    display_message=_CONSTRUCTION_GLOBAL_HOOKS_INVALID.bind(detail=DisplayBlock(detail)),
                     session_id=session_id,
                     request_id=request_id,
                 )
@@ -156,20 +170,26 @@ class SessionHookFactory:
             if workdir_hooks_enabled:
                 workdir_hooks = load_workdir_hooks(root)
         except (HooksConfigError, OSError) as exc:
+            candidates = hooks_file_candidates(workdir_hooks_dir(root))
+            failed_sources.add(("workdir", str(candidates[0]) if candidates else ""))
+            detail = hooks_config_problem(exc) if isinstance(exc, HooksConfigError) else str(exc)
             await self._bus.publish(
                 Warning(
                     code="workdir_hooks_config_invalid",
                     message=(
-                        f"Working directory hooks config could not be loaded: {exc}. Working directory hooks disabled; global hooks unaffected."
+                        f"Working directory hooks config could not be loaded: {detail}. Working directory hooks disabled; global hooks unaffected."
                     ),
-                    display_message=_CONSTRUCTION_WORKDIR_HOOKS_INVALID.bind(detail=DisplayBlock(str(exc))),
+                    display_message=_CONSTRUCTION_WORKDIR_HOOKS_INVALID.bind(detail=DisplayBlock(detail)),
                     session_id=session_id,
                     request_id=request_id,
                 )
             )
             workdir_hooks = None
 
-        merged = merge_hooks_files(workdir=workdir_hooks, global_=global_hooks)
+        if failed_sources:
+            merged = merge_hooks_files(workdir=workdir_hooks, global_=global_hooks, failed_sources=failed_sources)
+        else:
+            merged = merge_hooks_files(workdir=workdir_hooks, global_=global_hooks)
         for loaded in (merged.workdir, merged.global_):
             if loaded is None:
                 continue

@@ -642,3 +642,29 @@ def test_non_finite_json_settings_fails_validation(tmp_path: Path, literal: str)
     assert report.files[0].hooks_file is None
     assert _codes(report) == [("error", "schema")]
     assert "settings.shutdown_grace_seconds must be a finite number" in report.diagnostics[0].message
+
+
+def test_oversized_json_and_yaml_hex_integers_fail_validation_cleanly(tmp_path: Path) -> None:
+    json_path = _write(
+        tmp_path / "json_case" / "hooks.json",
+        f'{{"version": 1, "settings": {{"shutdown_grace_seconds": {"9" * 5000}}}, "hooks": []}}',
+    )
+    json_report = check_path(json_path, config_dir=tmp_path / "config")
+
+    assert not json_report.passed
+    assert json_report.files[0].hooks_file is None
+    assert _codes(json_report) == [("error", "syntax")]
+    assert json_report.diagnostics[0].line is None
+    assert json_report.diagnostics[0].column is None
+
+    yaml_path = _write(
+        tmp_path / "yaml_case" / "hooks.yaml",
+        f"version: 1\nhooks:\n  - id: hex-timeout\n    event: after_turn\n"
+        f"    run: {{type: shell, shell: s}}\n    execution: {{timeout_seconds: 0x{'f' * 4000}}}\n",
+    )
+    yaml_report = check_path(yaml_path, config_dir=tmp_path / "config")
+
+    assert not yaml_report.passed
+    assert yaml_report.files[0].hooks_file is None
+    assert _codes(yaml_report) == [("error", "schema")]
+    assert "execution.timeout_seconds must be a finite number" in yaml_report.diagnostics[0].message
