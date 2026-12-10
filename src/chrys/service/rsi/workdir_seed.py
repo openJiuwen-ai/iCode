@@ -411,13 +411,9 @@ def _git_timeout_from_env() -> float:
     try:
         value = float(str(raw).strip())
     except (TypeError, ValueError) as exc:
-        raise RsiBadRequest(
-            f"CHRS_WORKDIR_GIT_TIMEOUT must be a number of seconds, got {raw!r}"
-        ) from exc
+        raise RsiBadRequest(f"CHRS_WORKDIR_GIT_TIMEOUT must be a number of seconds, got {raw!r}") from exc
     if not math.isfinite(value) or value <= 0:
-        raise RsiBadRequest(
-            f"CHRS_WORKDIR_GIT_TIMEOUT must be a positive number of seconds, got {raw!r}"
-        )
+        raise RsiBadRequest(f"CHRS_WORKDIR_GIT_TIMEOUT must be a positive number of seconds, got {raw!r}")
     return value
 
 
@@ -450,9 +446,7 @@ def _run_git(
         # TimeoutExpired is a SubprocessError, not an OSError, so the handlers
         # below would miss it. Surface the timeout as RsiBadRequest to keep the
         # caller's error handling uniform and avoid aborting the whole case.
-        raise RsiBadRequest(
-            f"git {' '.join(args)} timed out after {timeout:g}s"
-        ) from exc
+        raise RsiBadRequest(f"git {' '.join(args)} timed out after {timeout:g}s") from exc
     except FileNotFoundError as exc:
         raise RsiBadRequest("git is required for workdir seeds that hold git repositories") from exc
     except OSError as exc:
