@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from chrys.foundation.models.approval_evidence import ApprovalEvidence
-from chrys.foundation.text.model_json import model_json, model_path
+from chrys.foundation.text.model_json import model_json
 from chrys.kernel import ChatResponse, Message
 
 
@@ -74,11 +74,6 @@ def current_time_fields() -> dict[str, str]:
     }
 
 
-def current_time_context() -> str:
-    """Return current local and UTC times for the judge prompt."""
-    return "\n".join(f"{label}: {value}" for label, value in current_time_fields().items())
-
-
 def normalize_user_messages(user_message: str, user_messages: list[str] | None) -> list[str]:
     """Keep nonblank current-turn messages and the latest prompt."""
     messages = [message.strip() for message in (user_messages or []) if message.strip()]
@@ -88,32 +83,21 @@ def normalize_user_messages(user_message: str, user_messages: list[str] | None) 
     return messages
 
 
-def format_user_messages(messages: list[str]) -> tuple[str, str]:
-    """Return formatted current-turn messages and latest prompt text."""
-    if not messages:
-        return "(no user message available)", "(no user message available)"
-
-    formatted = "\n".join(
-        f"{index}. {message.replace('\n', '\n   ')}" for index, message in enumerate(messages, start=1)
-    )
-    return formatted, messages[-1]
-
-
 def build_user_prompt(request: ApprovalJudgeInput) -> str:
-    """Build the user-turn prompt for the judge LLM call."""
-    workspace = ", ".join(model_path(path) for path in request.workspace_roots) or "(not specified)"
-    user_ctx, latest_user_ctx = format_user_messages(request.user_messages)
-    formatted_args = model_json(request.args, default=str, indent=2)
-
-    return (
-        f"{current_time_context()}\n\n"
-        f"Workspace directories: {workspace}\n\n"
-        f"Current-turn user prompts:\n{user_ctx}\n\n"
-        f"Latest user prompt:\n{latest_user_ctx}\n\n"
-        f"Proposed action:\n"
-        f"Tool: {request.tool_name} (kind: {request.tool_kind})\n"
-        f"Arguments:\n{formatted_args}"
-    )
+    """Frame the proposed action as data and preserve its exact argument values."""
+    review = {
+        "current_time": current_time_fields(),
+        "workspace_directories": request.workspace_roots,
+        "current_turn_user_prompts": request.user_messages,
+        "latest_user_prompt": request.user_message,
+        "proposed_action": {
+            "tool_name": request.tool_name,
+            "tool_kind": request.tool_kind,
+            "arguments": request.args,
+        },
+    }
+    payload = model_json(review, default=str, indent=2).replace("<", "\\u003c").replace(">", "\\u003e")
+    return f"<review_data>\n{payload}\n</review_data>"
 
 
 @dataclass(slots=True)

@@ -91,6 +91,8 @@ class MutationResult:
     """Post-execution mutation snapshots produced by ``finalize_mutation_tracking``."""
 
     file_snapshot: tuple[str, str] | None = None
+    file_before_missing: bool = False
+    file_after_missing: bool = False
     # Set only when ``file_snapshot`` was captured; consumers use both
     # fields together to preserve create/modify/delete semantics.
     file_operation: str | None = None
@@ -373,19 +375,24 @@ def _record_shell_observations(
     return mutations
 
 
-def _read_file_snapshot(tracker: MutationTracker, mutation: FileMutation) -> tuple[str, str]:
-    """Read before/after blob content for a file mutation.
+def _read_file_snapshot_with_status(tracker: MutationTracker, mutation: FileMutation) -> tuple[str, str, bool, bool]:
+    """Read before/after blob content and report per-side missing status.
 
-    Returns ``(before_text, after_text)``.  Called in an executor thread.
+    Returns ``(before_text, after_text, before_missing, after_missing)``.
+    Each side is decoded independently so multi-edit merging can preserve
+    readable start/end endpoints even when an intermediate blob is missing.
+    Called in an executor thread.
     """
     from chrys.foundation.text.encoding import decode_bytes
 
     store = tracker.store
     before_bytes = store.read_blob(mutation.before_hash) if mutation.before_hash else None
     after_bytes = store.read_blob(mutation.after_hash) if mutation.after_hash else None
+    before_missing = mutation.before_hash is not None and before_bytes is None
+    after_missing = mutation.after_hash is not None and after_bytes is None
     before_text = decode_bytes(before_bytes) if before_bytes else ""
     after_text = decode_bytes(after_bytes) if after_bytes else ""
-    return (before_text, after_text)
+    return (before_text, after_text, before_missing, after_missing)
 
 
 def _content_changed(
@@ -435,7 +442,7 @@ def _read_shell_snapshots(
             continue
         provenance = m.provenance.value if m.provenance else ""
         contested = m.contested or m.path in foreign_touched
-        before_text, after_text = _read_file_snapshot(tracker, m)
+        before_text, after_text, before_missing, after_missing = _read_file_snapshot_with_status(tracker, m)
         # Preserve the first before_text per path (collapse multi-mutations)
         if m.path in result:
             original = result[m.path]
@@ -456,6 +463,8 @@ def _read_shell_snapshots(
                 after_hash=m.after_hash,
                 before_skip=original.before_skip,
                 after_skip=m.after_skip,
+                before_missing=original.before_missing,
+                after_missing=after_missing,
                 provenance=provenance,
                 contested=original.contested or contested,
                 last_changed_at=max(original.last_changed_at, m.changed_at or 0.0),
@@ -471,6 +480,8 @@ def _read_shell_snapshots(
                 after_hash=m.after_hash,
                 before_skip=m.before_skip,
                 after_skip=m.after_skip,
+                before_missing=before_missing,
+                after_missing=after_missing,
                 provenance=provenance,
                 contested=contested,
                 last_changed_at=m.changed_at or 0.0,
@@ -616,8 +627,12 @@ async def finalize_mutation_tracking(
         # during tool execution, strictly before this stamp.
         ctx.file_mutation.t_end = time.time()
         result.file_changed_at = ctx.file_mutation.changed_at
-        snapshot = await loop.run_in_executor(None, _read_file_snapshot, tracker, ctx.file_mutation)
-        result.file_snapshot = snapshot
+        before_text, after_text, before_missing, after_missing = await loop.run_in_executor(
+            None, _read_file_snapshot_with_status, tracker, ctx.file_mutation
+        )
+        result.file_snapshot = (before_text, after_text)
+        result.file_before_missing = before_missing
+        result.file_after_missing = after_missing
         result.file_operation = ctx.file_mutation.operation.value
         result.file_bytes_changed = _content_changed(
             ctx.file_mutation.before_hash,

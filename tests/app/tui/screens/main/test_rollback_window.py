@@ -201,7 +201,7 @@ async def test_seventh_turn_prunes_first_two_message_links_but_keeps_session_sta
         assert original is not None
         workspace = main.query_one(WorkspacePanel)
         assert workspace._saved_entry(original) is not None
-        await bus.publish(UserRollback(session_id=original, target_turn=0), raise_handler_errors=True)
+        await main._rollback_controller._publish(UserRollback(session_id=original, target_turn=0))
         assert not (store.session_dir(original) / "session.json").exists()
         await bus.publish(SessionNew(), raise_handler_errors=True)
         await wait_for(lambda: workspace._current_id not in {"", original}, pilot=pilot)

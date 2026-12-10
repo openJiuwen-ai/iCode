@@ -27,7 +27,7 @@ from chrys.foundation.platform.files import replace_with_retry, surrogate_safe_t
 from chrys.foundation.platform.paths import resolve_existing_path, resolve_workspace_path
 from chrys.foundation.text.images import MAX_IMAGE_BYTES, ImageProcessingError, load_image_file
 from chrys.foundation.text.lines import normalize_line_endings, split_lines
-from chrys.kernel import Content
+from chrys.kernel import Content, FunctionTool
 from chrys.service.tools.approval_targets import ApprovedTargets, approved_write_path, file_write_target
 from chrys.service.tools.kinds import KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE, tool
 from chrys.service.tools.result_metadata import tool_error
@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.models.session_env import SessionEnvironment
-    from chrys.kernel import FunctionTool
 
 _DEFAULT_MAX_TOKENS = 10000
 _DEFAULT_READ_OFFSET = 1
@@ -190,7 +189,7 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
                     raise RuntimeError("A POSIX atomic write requires a target file mode.")
                 os.fchmod(f.fileno(), target_mode)
             os.fsync(f.fileno())
-        replace_with_retry(tmp_path, path)
+        replace_with_retry(tmp_path, approved_write_path(path))
     except BaseException:
         # Clean up the temp file on any failure
         if fd is not None:
@@ -281,6 +280,7 @@ def plan_write_file(
     overwrite: bool = False,
     *,
     base_cwd: str | None = None,
+    read_referent: str | None = None,
 ) -> WriteFilePlan | FileToolPreviewError:
     """Prepare a ``write_file`` operation without touching the destination."""
     if is_document_artifact_handle(path):
@@ -294,7 +294,10 @@ def plan_write_file(
         )
     try:
         resolved = resolve_workspace_path(path, base_cwd=base_cwd)
-        if os.path.isdir(resolved):
+        # The entry is still what the write replaces. A pinned referent supplies
+        # the source data independently of what the final symlink points to now.
+        source = read_referent if read_referent is not None else resolved
+        if os.path.isdir(source):
             return FileToolPreviewError(
                 kind="directory",
                 message=tool_error(
@@ -304,7 +307,7 @@ def plan_write_file(
                 ),
                 resolved_path=resolved,
             )
-        if os.path.exists(resolved) and not overwrite:
+        if os.path.exists(source) and not overwrite:
             return FileToolPreviewError(
                 kind="exists",
                 message=tool_error(
@@ -317,10 +320,10 @@ def plan_write_file(
 
         before_display_content = ""
         content_only_reason = ""
-        overwrites_existing = overwrite and os.path.isfile(resolved)
+        overwrites_existing = overwrite and os.path.isfile(source)
         # Determine line ending: preserve existing file's style, or pick a smart default.
         if overwrites_existing:
-            with open(resolved, "rb") as f:
+            with open(source, "rb") as f:
                 raw = f.read()
             eol = _detect_line_ending(raw, resolved)
             before_display_content, content_only_reason = _decode_write_preview_before(raw)
@@ -656,20 +659,21 @@ def _write_file_impl(
     if missing_base is not None:
         return missing_base
     try:
-        path = approved_write_path(path, base_cwd=base_cwd)
         with contextlib.nullcontext() if dry_run else _fs_write_lock(path, base_cwd):
-            plan = plan_write_file(path, content, overwrite=overwrite, base_cwd=base_cwd)
+            checked_path = approved_write_path(path, base_cwd=base_cwd)
+            plan = plan_write_file(checked_path, content, overwrite=overwrite, base_cwd=base_cwd)
             if isinstance(plan, FileToolPreviewError):
                 return plan.message
             if dry_run:
                 return ""
 
             # Ensure parent directory exists
-            parent = os.path.dirname(plan.resolved_path)
+            destination = approved_write_path(plan.resolved_path)
+            parent = os.path.dirname(destination)
             if parent:
                 os.makedirs(parent, exist_ok=True)
 
-            _atomic_write(plan.resolved_path, plan.write_content)
+            _atomic_write(destination, plan.write_content)
         line_count = len(split_lines(normalize_line_endings(content)))
         return f"Written {len(content)} chars ({line_count} lines) to {surrogate_safe_text(plan.resolved_path)}."
     except Exception as e:
@@ -756,6 +760,7 @@ def plan_edit_file(
     replace_all: bool = False,
     *,
     base_cwd: str | None = None,
+    read_referent: str | None = None,
 ) -> EditFilePlan | FileToolPreviewError:
     """Prepare an ``edit_file`` operation in memory without writing the file."""
     from pathlib import Path
@@ -790,7 +795,10 @@ def plan_edit_file(
 
     try:
         resolved = resolve_workspace_path(path, base_cwd=base_cwd)
-        if not os.path.exists(resolved):
+        # The entry is still what the write replaces. A pinned referent supplies
+        # the source data independently of what the final symlink points to now.
+        source = read_referent if read_referent is not None else resolved
+        if not os.path.exists(source):
             return FileToolPreviewError(
                 kind="missing",
                 message=tool_error(
@@ -800,7 +808,7 @@ def plan_edit_file(
                 ),
                 resolved_path=resolved,
             )
-        if os.path.isdir(resolved):
+        if os.path.isdir(source):
             return FileToolPreviewError(
                 kind="directory",
                 message=tool_error(
@@ -811,7 +819,7 @@ def plan_edit_file(
                 resolved_path=resolved,
             )
 
-        detection = detector.detect_file(Path(resolved))
+        detection = detector.detect_file(Path(source))
         if detection.is_binary:
             return FileToolPreviewError(
                 kind="binary",
@@ -825,7 +833,7 @@ def plan_edit_file(
         encoding = detection.encoding or "utf-8"
 
         # Read once in binary — detect EOL from raw bytes, then decode.
-        with open(resolved, "rb") as f:
+        with open(source, "rb") as f:
             raw = f.read()
         original_eol = _detect_line_ending(raw, resolved)
         decode_errors = "replace" if encoding.startswith(("utf-16", "utf-32")) else "surrogateescape"
@@ -911,9 +919,9 @@ def _edit_file_impl(
     if missing_base is not None:
         return missing_base
     try:
-        path = approved_write_path(path, base_cwd=base_cwd)
         with contextlib.nullcontext() if dry_run else _fs_write_lock(path, base_cwd):
-            plan = plan_edit_file(path, old_string, new_string, replace_all=replace_all, base_cwd=base_cwd)
+            checked_path = approved_write_path(path, base_cwd=base_cwd)
+            plan = plan_edit_file(checked_path, old_string, new_string, replace_all=replace_all, base_cwd=base_cwd)
             if isinstance(plan, FileToolPreviewError):
                 return plan.message
             if dry_run:
@@ -986,8 +994,10 @@ class FilesystemTools:
         return [self.read_file, self.view_image, self.write_file, self.edit_file]
 
     @classmethod
-    def writer_of(cls, function: FunctionTool) -> FilesystemTools | None:
+    def writer_of(cls, function: object) -> FilesystemTools | None:
         """The instance *function* writes with, when it is a built-in write or edit tool."""
+        if not isinstance(function, FunctionTool):
+            return None
         owner = function.bound_instance
         own = isinstance(owner, cls) and function.func in (cls.write_file.func, cls.edit_file.func)
         return owner if own else None
@@ -1000,17 +1010,27 @@ class FilesystemTools:
         impl = _edit_file_impl if function.func is FilesystemTools.edit_file.func else _write_file_impl
         return impl(**arguments, base_cwd=self._runtime.cwd, dry_run=True)
 
-    def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
-        """The entries a write/edit replaces; an unresolved path authorizes no write."""
+    @property
+    def working_directory(self) -> str:
+        return self._runtime.cwd
+
+    def approval_targets(self, arguments: dict[str, object], *, require_resolved: bool = False) -> ApprovedTargets:
+        """Resolve what a write replaces. An unresolved path covers no files."""
         path = arguments.get("path")
         if isinstance(path, str) and is_document_artifact_handle(path):
             # The tool refuses to write a session document; nothing to pin.
             return ApprovedTargets()
-        if not isinstance(path, str) or not path or "\0" in path:
-            return ApprovedTargets(files=())
         try:
+            if not isinstance(path, str) or not path:
+                msg = "file path must be a non-empty string"
+                raise ValueError(msg)
+            if "\0" in path:
+                msg = "file path contains a NUL character"
+                raise ValueError(msg)
             return ApprovedTargets(files=(file_write_target(path, base_cwd=self._runtime.cwd),))
         except OSError, ValueError:
+            if require_resolved:
+                raise
             return ApprovedTargets(files=())
 
     @tool(kind=KIND_FILESYSTEM_READ)

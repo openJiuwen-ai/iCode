@@ -30,6 +30,11 @@ from html import escape as xml_escape
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.branding import APP_DISPLAY_NAME
+from chrys.foundation.errors import (
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+    redact_single_line_log_text,
+)
 from chrys.foundation.tool_call_context import get_tool_context
 from chrys.kernel.tools import FunctionTool
 from chrys.service.mcp import _connection
@@ -728,8 +733,15 @@ class MCPAdapter:
     async def _release_unregistered_lease(self, name: str, lease: MCPConnectionLease) -> None:
         try:
             await self._finish_cleanup_on_cancel(self._cache.release(lease))
-        except Exception:
-            logger.exception("Error releasing duplicate MCP lease for '%s'", name)
+        except Exception as exc:
+            summary = format_exception_log_summary(exc)
+            logger.error("Error releasing duplicate MCP lease for '%s': %s", name, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Duplicate MCP lease release traceback for '%s':\n%s",
+                    name,
+                    format_exception_traceback_for_log(exc, summary=summary),
+                )
             raise
 
     async def _finish_cleanup_on_cancel(self, awaitable: Awaitable[Any]) -> None:
@@ -934,6 +946,17 @@ class MCPAdapter:
         }
         return [tool for tools in results for tool in tools]
 
+    @staticmethod
+    def _log_disconnect_error(name: str, exc: BaseException) -> None:
+        summary = format_exception_log_summary(exc)
+        logger.error("Error disconnecting MCP server '%s': %s", name, summary)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "MCP server '%s' disconnect traceback:\n%s",
+                name,
+                format_exception_traceback_for_log(exc, summary=summary),
+            )
+
     async def disconnect(self, name: str) -> None:
         """Disconnect from an MCP server.
 
@@ -957,15 +980,15 @@ class MCPAdapter:
             if server is not None:
                 try:
                     await server.__aexit__(None, None, None)
-                except Exception:
-                    logger.exception("Error disconnecting MCP server '%s'", name)
+                except Exception as exc:
+                    self._log_disconnect_error(name, exc)
             return
         try:
             await self._cache.release(lease)
             if self._owns_cache:
                 await self._cache.prune_idle(max_idle_seconds=0)
-        except Exception:
-            logger.exception("Error disconnecting MCP server '%s'", name)
+        except Exception as exc:
+            self._log_disconnect_error(name, exc)
 
     async def disconnect_all(self) -> None:
         """Disconnect from all connected MCP servers in parallel.
@@ -998,8 +1021,8 @@ class MCPAdapter:
         async def _release_one(name: str, lease: MCPConnectionLease) -> None:
             try:
                 await self._cache.release(lease)
-            except Exception:
-                logger.exception("Error disconnecting MCP server '%s'", name)
+            except Exception as exc:
+                self._log_disconnect_error(name, exc)
 
         if items:
             await self._finish_cleanup_on_cancel(
@@ -1010,8 +1033,8 @@ class MCPAdapter:
             async def _exit_one(name: str, tool: MCPTool) -> None:
                 try:
                     await tool.__aexit__(None, None, None)
-                except Exception:
-                    logger.exception("Error disconnecting MCP server '%s'", name)
+                except Exception as exc:
+                    self._log_disconnect_error(name, exc)
 
             await self._finish_cleanup_on_cancel(
                 asyncio.gather(*(_exit_one(n, t) for n, t in fallback_items), return_exceptions=True)
@@ -1046,8 +1069,16 @@ class MCPAdapter:
         Consumers sharing one build's failure each keep it on ``failures`` and
         report their own progress; the log and the bus carry it once.
         """
+        summary = format_exception_log_summary(err)
         if acquisition_scope is None or acquisition_scope.log_failure_once(err):
-            logger.error("%s", err, exc_info=err.cause)
+            logger.error("MCP server %r connection failed: %s", err.server_name, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                tb_target = err.cause if err.__traceback__ is None and err.cause is not None else err
+                logger.debug(
+                    "MCP server '%s' failure traceback:\n%s",
+                    err.server_name,
+                    format_exception_traceback_for_log(tb_target, summary=summary),
+                )
         else:
             logger.debug("MCP server '%s' is unavailable; reusing this build's failure", err.server_name)
         # A refresh's own report names this failure, without the server's stderr.
@@ -1063,7 +1094,7 @@ class MCPAdapter:
             await self._bus.publish(
                 WarningEvent(
                     code="mcp.connect_failed",
-                    message=str(err),
+                    message=redact_single_line_log_text(err.log_summary_text()),
                     session_id=self._session_id,
                 )
             )

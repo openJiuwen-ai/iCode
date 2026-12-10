@@ -130,8 +130,8 @@ async def test_exhausted_repair_writes_terminal_failure(monkeypatch, tmp_path, r
 
 
 @pytest.mark.parametrize("strategy", ["direct", "unrecognized"])
-async def test_direct_strategy_uses_original_prompt_without_formal_audit(monkeypatch, strategy):
-    monkeypatch.setattr(review_types_module, "current_time_context", lambda: "Current time: fixed")
+async def test_direct_strategy_keeps_review_input_separate_from_formal_evidence(monkeypatch, strategy):
+    monkeypatch.setattr(review_types_module, "current_time_fields", lambda: {"Current time": "fixed"})
     async with _judge(monkeypatch, ['{"approved":true,"reason":"direct"}'], auto_review=strategy) as (judge, calls):
         evidence = _request("Earlier hidden-to-Direct message").evidence
         verdict = await judge.evaluate_request(_request(evidence=evidence))
@@ -139,11 +139,18 @@ async def test_direct_strategy_uses_original_prompt_without_formal_audit(monkeyp
         assert verdict.audit is None
         messages = json.loads(calls[0].content)["messages"]
         assert messages[0]["content"] == _SYSTEM_PROMPT
-        assert messages[1]["content"] == (
-            'Current time: fixed\n\nWorkspace directories: "/workspace"\n\n'
-            "Current-turn user prompts:\n1. Inspect source\n\nLatest user prompt:\nInspect source\n\n"
-            'Proposed action:\nTool: read_file (kind: filesystem.read)\nArguments:\n{\n  "path": "main.py"\n}'
-        )
+        prompt = messages[1]["content"]
+        assert json.loads(prompt.removeprefix("<review_data>\n").removesuffix("\n</review_data>")) == {
+            "current_time": {"Current time": "fixed"},
+            "workspace_directories": ["/workspace"],
+            "current_turn_user_prompts": ["Inspect source"],
+            "latest_user_prompt": "Inspect source",
+            "proposed_action": {
+                "tool_name": "read_file",
+                "tool_kind": "filesystem.read",
+                "arguments": {"path": "main.py"},
+            },
+        }
 
 
 @pytest.mark.parametrize("tool", ["", " "])

@@ -324,6 +324,11 @@ async def test_streaming_thinking_uses_same_progress_cadence_folded_and_open(
 
         await panel.add_answer_delta("a1", "Draft reply.")
         reply = panel.query_one(AgentMessage)
+        assert not reply.display
+        assert reply._reply_progress_timer is None
+        assert row.auto_refresh == FRAME_SECONDS
+
+        panel._process_controller.set_live_row_collapsed(row, False)
         await wait_for(lambda: reply._reply_progress_timer is not None, pilot=pilot, description="reply progress timer")
         assert reply._reply_progress_timer is not None
         assert reply._reply_progress_timer._interval == FRAME_SECONDS
@@ -548,7 +553,7 @@ async def test_steering_after_the_answer_starts_restores_the_latest_step() -> No
         await panel.add_user_message("prompt")
         await _read(panel, "original", "original.py")
         await panel.add_answer_delta("a1", "Partial answer.")
-        await _status_shows(pilot, panel, "1 tool call: 1 read")
+        await _status_shows(pilot, panel, "Replying...")
         row = _row(panel)
 
         preview = panel.query_one(AgentMessage)
@@ -569,7 +574,7 @@ async def test_a_boundary_without_withdrawal_also_freezes_the_latest_step() -> N
         await panel.add_user_message("prompt")
         await _read(panel, "original", "original.py")
         await panel.add_answer_delta("a1", "Partial answer.")
-        await _status_shows(pilot, panel, "1 tool call: 1 read")
+        await _status_shows(pilot, panel, "Replying...")
         await panel.add_user_message("Also check this", is_injection=True)
         await _settled(pilot)
         assert _painted(_row(panel)) == "▸ Reading original.py"
@@ -609,8 +614,12 @@ async def test_a_process_title_stays_above_the_thinking_and_answer_on_every_surf
             ]
 
         assert len(thoughts) == 2
-        assert visible_entries() == [user, title, answer]
-        assert _painted(title) == "▸ Activity"
+        if surface == "live":
+            assert visible_entries() == [user, title]
+            assert _painted(title).startswith("▸ Replying...")
+        else:
+            assert visible_entries() == [user, title, answer]
+            assert _painted(title) == "▸ Activity"
         await click_when_settled(pilot, title)
         await _settled(pilot)
         ordered = [answer, *thoughts] if surface == "live" else [*thoughts, answer]
@@ -620,8 +629,12 @@ async def test_a_process_title_stays_above_the_thinking_and_answer_on_every_surf
         assert panel.transcript_entry_after(ordered[-2]) is ordered[-1]
         assert panel.toggle_fold_all()
         await _settled(pilot)
-        assert visible_entries() == [user, title, answer]
-        assert _painted(title) == "▸ Activity"
+        if surface == "live":
+            assert visible_entries() == [user, title]
+            assert _painted(title).startswith("▸ Replying...")
+        else:
+            assert visible_entries() == [user, title, answer]
+            assert _painted(title) == "▸ Activity"
 
 
 async def test_preview_keeps_its_place_until_the_final_reply_moves_below_later_activity() -> None:
@@ -771,7 +784,7 @@ async def test_a_tool_call_keeps_the_title_in_place_when_the_answer_becomes_a_me
         row = _row(panel)
         thought = panel.query_one(ThinkingMessage)
         original_y = row.region.y
-        assert row.region.bottom <= answer.region.y
+        assert not answer.display
         assert answer.styles.border_left[1] == highlighted
 
         await _read(panel, "c1", "implementation.py")
@@ -829,15 +842,15 @@ async def test_new_reply_and_late_result_do_not_rescan_previous_steps(monkeypatc
         with monkeypatch.context() as patch:
             patch.setattr(row, "members", CountedMembers(row.members))
             await panel.add_answer_delta("final", "Here is the answer.")
-            assert not row.summarized
+            assert _painted(row).startswith("▸ Replying...")
             await panel.add_tool_result("first", "read_file", "Error: cannot read", canonical_status="failed")
             await _settled(pilot)
-            assert row.summarized and row.tally.total == 17 and row.tally.failed == 1
+            assert _painted(row).startswith("▸ Replying...") and row.tally.total == 17 and row.tally.failed == 1
         assert visits == 0
 
 
 @pytest.mark.parametrize("read_still_running", [False, True], ids=["tools-finished", "last-tool-finishes-under-answer"])
-async def test_the_row_summarizes_while_an_answer_streams_once_the_tools_finish(
+async def test_the_row_shows_replying_while_an_answer_streams_once_the_tools_finish(
     monkeypatch: pytest.MonkeyPatch,
     read_still_running: bool,
 ) -> None:
@@ -854,29 +867,48 @@ async def test_the_row_summarizes_while_an_answer_streams_once_the_tools_finish(
         if read_still_running:
             await panel.add_answer_delta("final", "Answering while the read runs.")
             await _settled(pilot)
-            assert not row.summarized
+            assert not _painted(row).startswith("▸ Replying...")
             await panel.add_tool_result("c1", "read_file", "ok")
             await panel.add_answer_delta("final", " Still answering.")
-            await wait_for(lambda: row.summarized, pilot=pilot, description="the idle row to summarize")
+            await wait_for(
+                lambda: _painted(row).startswith("▸ Replying..."),
+                pilot=pilot,
+                description="the idle row to show replying",
+            )
         else:
             await panel.add_answer_delta("final", " ")
-            assert not row.summarized
+            assert not _painted(row).startswith("▸ Replying...")
             await panel.add_answer_delta("final", "Both files agree.")
         await _settled(pilot)
-        expected = "▸ 1 tool call: 1 read" if read_still_running else "▸ 2 tool calls: 2 reads"
-        assert _painted(row) == expected
-        assert not row._work_running
+        assert _painted(row).startswith("▸ Replying...")
+        assert row._work_running
+        rendered = row.render()
+        reply_style = row.text_style_of("liveprocessrow--reply")
+        assert any(span.style == reply_style for span in rendered.spans)
         if read_still_running:
             return
 
-        assert row.region.height == 1
+        assert row.region.height == 2 and not row.gap_above and row._tail_padding
         answer = panel.query(AgentMessage).last()
-        assert answer.display and answer.text == "Both files agree."
+        assert not answer.display and answer.text == "Both files agree."
         children = chat_content_children(panel)
         assert children.index(row) < children.index(answer)
 
-        await panel.add_answer_delta("final", " Here is why.")
-        assert _painted(row) == expected
+        def _reply_token_count() -> int:
+            shown = _painted(row)
+            if not shown.startswith("▸ Replying... ("):
+                return 0
+            count_text = shown.split("(", 1)[1].split(" ", 1)[0]
+            return int(count_text) if count_text.isdigit() else 0
+
+        before_tokens = _reply_token_count()
+        assert before_tokens > 0
+        await panel.add_answer_delta("final", " Here is why it matters.")
+        await wait_for(
+            lambda: _reply_token_count() > before_tokens,
+            pilot=pilot,
+            description="the folded replying token count grows",
+        )
         panel.finish_answer_segment("final", completed=True)
         await _read(panel, "c3", "/tmp/c.py", done=False)
         await _status_shows(pilot, panel, "Reading /tmp/c.py")
@@ -896,12 +928,14 @@ async def test_a_streaming_answer_joins_the_process_only_when_a_tool_call_follow
         await _think(panel, "r1", "Plan the change.")
         await panel.add_answer_delta("a1", "First I will look at the file.")
         await _settled(pilot)
+        row = _row(panel)
         text = panel.query(AgentMessage).last()
-        assert text.display, "the streaming text may be the answer: it stays in view"
-        assert _painted(_row(panel)) == "▸ Activity"
+        assert not text.display and text not in row.members
+        assert _painted(row).startswith("▸ Replying...")
         panel.finish_answer_segment("a1", completed=True)
         await _read(panel, "c1", "/tmp/a.py", done=False)
         await _status_shows(pilot, panel, "Reading /tmp/a.py")
+        assert text in row.members
         assert not text.display
         assert text.collapsed
 
@@ -949,7 +983,7 @@ async def test_live_text_starts_muted_then_uses_the_intermediate_or_final_style(
         assert "green" in _label_style(answer)
 
 
-async def test_a_new_intermediate_member_returns_the_summary_to_its_latest_text() -> None:
+async def test_a_new_intermediate_member_keeps_replying_on_the_folded_row() -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.add_user_message("prompt")
@@ -957,21 +991,18 @@ async def test_a_new_intermediate_member_returns_the_summary_to_its_latest_text(
         await panel.add_answer_delta("a1", "Checking another case.")
         await _settled(pilot)
         row = _row(panel)
-        assert _painted(row) == "▸ 1 tool call: 1 read"
+        assert _painted(row).startswith("▸ Replying...")
 
         panel.finish_answer_segment("a1", completed=True)
         await panel.add_answer_delta("a2", "The next part.")
         await _settled(pilot)
-        assert _painted(row) == "▸ Checking another case."
+        assert _painted(row).startswith("▸ Replying...")
         assert row.latest is panel.query(AgentMessage).first()
-        assert not row.summarized and not row._work_running
-        await panel.add_answer_delta("a2", " More.")
-        await _settled(pilot)
-        assert _painted(row) == "▸ Checking another case."
+        assert not row.summarized and row._work_running
 
 
-@pytest.mark.parametrize("locale, expected", [("en", "▸ Activity"), ("zh-Hans", "▸ 执行过程")])
-async def test_thinking_only_summarizes_in_the_current_language_and_new_thinking_resumes_activity(
+@pytest.mark.parametrize("locale, expected", [("en", "▸ Replying..."), ("zh-Hans", "▸ 正在回复…")])
+async def test_thinking_only_shows_replying_in_the_current_language_and_new_thinking_resumes_activity(
     locale: str, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     controller = LocaleController(Settings(locale=locale))
@@ -992,14 +1023,14 @@ async def test_thinking_only_summarizes_in_the_current_language_and_new_thinking
         monkeypatch.setattr(row, "refresh", repaint)
         await panel.add_answer_delta("a1", "The answer.")
         await _settled(pilot)
-        assert _painted(row) == expected and not row._work_running
-        assert row.region.height == 1
+        assert _painted(row).startswith(expected) and row._work_running
+        assert row.region.height == 2 and not row.gap_above and row._tail_padding
 
         panel.finish_answer_segment("a1", completed=True)
         await _think(panel, "r2", "Another thought.", finish=False)
         await _settled(pilot)
         assert row.latest is panel.query(ThinkingMessage).last() and row._work_running
-        assert _painted(row) != expected
+        assert not _painted(row).startswith(expected)
         assert all(not call.kwargs.get("layout", False) for call in repaint.call_args_list)
 
 
@@ -1113,12 +1144,12 @@ async def test_text_then_a_tool_call_puts_the_row_before_the_text_and_opens_in_f
 
         await panel.add_tool_result("c1", "read_file", "ok")
         await panel.add_answer_delta("final", "Done.")
-        assert _painted(row) == "▸ 1 tool call: 1 read"
+        assert _painted(row).startswith("▸ Replying...")
 
         await click_when_settled(pilot, row)
         await wait_for(lambda: not row.collapsed, pilot=pilot, description="the row opens")
         await _settled(pilot)
-        assert text.display and group.display
+        assert text.display and group.display and panel.query(AgentMessage).last().display
         assert row.region.y < text.region.y < group.region.y
         assert "1 tool call" in _painted(row)
 
@@ -1153,7 +1184,7 @@ async def test_dozens_of_calls_stay_one_row_and_open_row_by_row() -> None:
         assert all(member.collapsed for member in members)
 
 
-async def test_hidden_sequential_calls_build_only_the_new_cards(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_hidden_sequential_calls_build_no_cards_until_shown(monkeypatch: pytest.MonkeyPatch) -> None:
     factory = create_autospec(tool_renderers.create_tool_widget, side_effect=tool_renderers.create_tool_widget)
     monkeypatch.setattr(tool_renderers, "create_tool_widget", factory)
     async with ChatPanelApp().run_test() as pilot:
@@ -1164,10 +1195,12 @@ async def test_hidden_sequential_calls_build_only_the_new_cards(monkeypatch: pyt
             call_id = f"c{index}"
             await _read(panel, call_id, f"/tmp/{index}.py", done=False)
             group = panel.query_one(ToolGroup)
-            assert set(group._tools) == {call_id}
+            assert group._tools == {}
+            assert group.is_tool_running(call_id)
+            assert factory.call_count == 0
             await panel.add_tool_result(call_id, "read_file", f"result {index}")
             await wait_for(lambda group=group: not group._tools, pilot=pilot, description="completed cards pruned")
-        assert factory.call_count <= 2 * count
+        assert factory.call_count == 0
         group = panel.query_one(ToolGroup)
         assert group.process_hidden and group.all_complete
         assert not group._activity_header_finalized
@@ -1180,23 +1213,26 @@ async def test_hidden_sequential_calls_build_only_the_new_cards(monkeypatch: pyt
         assert group.all_complete and not group._tools
         assert factory.call_count == built
         await _read(panel, "live", "/tmp/live.py", done=False)
-        live = group.get_tool("live")
-        assert live is not None
+        assert group.get_tool("live") is None
         await _read(panel, "live", "/tmp/updated.py", done=False)
-        assert group.get_tool("live") is live
+        assert group.is_tool_running("live")
+        assert group._tool_records["live"].args == {"path": "/tmp/updated.py"}
 
         group.collapsed = False
         await _settled(pilot)
-        assert set(group._tools) == {"live"}, "expanding a still-hidden group does not restore its cards"
+        assert not group._tools, "expanding a still-hidden group does not restore its cards"
+        assert factory.call_count == 0
         await click_when_settled(pilot, _row(panel))
         await wait_for(lambda: group._content_mounted, pilot=pilot, description="missing cards restored")
         restored = list(group.query(tool_call.BaseToolCard))
-        assert restored[-1] is live
+        assert restored[-1].call_id == "live"
+        assert restored[-1].args == {"path": "/tmp/updated.py"}
+        assert restored[-1].status == "running"
         assert [card.call_id for card in restored[:-1]] == [f"c{index}" for index in range(count)]
         assert [card.result_text for card in restored[:-1]] == [f"result {index}" for index in range(count)]
         assert restored[0].args == {"path": "/tmp/0.py"}
         assert restored[0].status == "complete"
-        assert factory.call_count <= 3 * count
+        assert factory.call_count == count + 1
 
 
 @pytest.mark.parametrize("kind", [KIND_ASK_USER, KIND_SUB_AGENT], ids=["question", "sub-agent"])
@@ -1899,6 +1935,7 @@ async def test_output_of_a_closed_tool_group_grows_without_layout_and_shows_its_
         await _settled(pilot)
         group = panel.query_one(ToolGroup)
         group.collapsed = False
+        await wait_for(lambda: bool(panel.query("#exec-panel")), pilot=pilot, description="shell card restored")
         output = panel.query_one("#exec-panel", Static)
         assert not group.collapsed
         await wait_for(lambda: output.outer_size.height == 3, pilot=pilot, description="one line of output shows")
@@ -1950,7 +1987,9 @@ async def test_summarized_activity_updates_when_authoritative_hosted_result_succ
         await panel.add_tool_start("c1", "web_search", "", provider_hosted=True, hosted_family="search")
         panel.update_tool_status("c1", "failed")
         await panel.add_answer_delta("a1", "The answer.")
+        row = _row(panel)
+        panel._process_controller.set_live_row_collapsed(row, False)
         await _status_shows(pilot, panel, "1 failed")
         await panel.add_tool_result("c1", "web_search", "Found it.")
         await _settled(pilot)
-        assert "1 failed" not in _status(_row(panel))
+        assert "1 failed" not in _status(row)

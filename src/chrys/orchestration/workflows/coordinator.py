@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.warnings import settings_warning_events
+from chrys.foundation.errors import format_exception_diagnostic, format_exception_log_summary
 from chrys.foundation.events.types import (
     SessionDeleted,
     WorkflowCancelRequest,
@@ -475,13 +476,14 @@ class WorkflowCoordinator:
                 raise
             except Exception as exc:
                 # Admission must answer even when it is the one that is broken, or the requester waits forever.
-                logger.exception("workflow run %s: admission failed", execution.run_id)
+                summary = format_exception_log_summary(exc)
+                logger.error("workflow run %s: admission failed: %s", execution.run_id, summary)
                 await self._reply(
                     WorkflowRunRejected(
                         session_id=event.session_id,
                         request_id=event.request_id,
                         error=REJECT_INTERNAL_ERROR,
-                        message=f"{type(exc).__name__}: {exc}",
+                        message=format_exception_diagnostic(exc),
                     )
                 )
                 return
@@ -537,8 +539,10 @@ class WorkflowCoordinator:
             _remember(self._results, result.run_id, result, MAX_REMEMBERED_RESULTS)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("workflow run %s failed outside the runner", execution.run_id)
+        except Exception as exc:
+            logger.error(
+                "workflow run %s failed outside the runner: %s", execution.run_id, format_exception_log_summary(exc)
+            )
         finally:
             try:
                 if active.owner is not None:

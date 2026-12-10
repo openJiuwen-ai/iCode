@@ -46,7 +46,8 @@ async def test_sequential_failure_is_shared_only_until_the_build_ends(caplog: py
                 # identical copies share one log line and one warning.
                 assert all("srv" in adapter.failures for adapter in adapters)
                 assert len(warnings) == 1
-                assert sum(record.exc_info is not None for record in caplog.records) == 1
+                assert sum(record.levelno == logging.ERROR for record in caplog.records) == 1
+                assert all(record.exc_info is None for record in caplog.records)
                 assert sum("MCP connection attempt for server" in record.message for record in caplog.records) == 1
                 assert sum("Reusing this build's MCP acquisition" in record.message for record in caplog.records) == 3
             async with cache.acquisition_scope() as scope:

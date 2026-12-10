@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 from chrys.app.tui.screens.diff import DiffFileEntry
 from chrys.app.tui.screens.main.live_diff import (
@@ -14,6 +15,8 @@ from chrys.app.tui.screens.main.live_diff import (
     merge_live_mutation,
     mutation_op_for_live_op,
 )
+from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED
+from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.types import MutationOp, MutationSource
 
 
@@ -302,3 +305,27 @@ def test_merge_live_entries_into_all_keeps_skipped_create_then_skipped_modify() 
     assert len(merged) == 1
     assert merged[0].operation is MutationOp.CREATE
     assert merged[0].content_omitted == "too_large"
+
+
+def test_omitted_live_diff_does_not_claim_it_retained_before_text() -> None:
+    live = replace(_live("before", "", "modify"), after_missing=True)
+    [entry] = build_live_diff_entries({"/repo/x": live}, "/repo")
+
+    assert entry.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED
+    assert entry.before_text == ""
+    assert not entry.before_available
+
+
+def test_merge_can_recover_an_unloaded_start_endpoint(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    saved = store.save_data_as_blob(b"initial")
+    assert saved.content_hash is not None
+    old = _entry("/repo/x", "", "", before_hash=saved.content_hash)
+    live = replace(_live("", "final", "modify", before_hash="missing"), before_missing=True)
+    live_entries = build_live_diff_entries({old.path: live}, "/repo")
+    [merged] = merge_live_entries_into_all([old], live_entries, live_mutations={old.path: live}, store=store)
+
+    assert merged.before_text == "initial"
+    assert merged.after_text == "final"
+    assert merged.before_available
+    assert merged.content_omitted == ""

@@ -26,6 +26,7 @@ from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentLoadFinished,
     AgentLoadStarted,
+    Error,
     SessionRestore,
     SessionRestored,
     Warning,
@@ -1420,3 +1421,96 @@ async def test_session_host_reports_ambiguous_restore_session(tmp_path, workspac
     assert isinstance(error.display_message, MessageRef)
     assert error.display_message.definition is SESSION_ID_AMBIGUOUS
     assert dict(error.display_message.args) == {"session_id": short_id}
+
+
+async def test_terminal_warning_uses_canonical_error_and_allows_another_start(monkeypatch, tmp_path):
+    from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
+    from chrys.orchestration.engine.transitions import transition_complete
+
+    settings, models = _make_settings_and_models()
+    store = JsonFileStateStore(tmp_path / "sessions")
+    sid = "12345678-abcd-4444-aaaa-112233445566"
+    await store.save_session(sid, {"messages": [Message("user", ["saved"])]})
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        session_id=session_short_id(sid),
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=store,
+    )
+    warning = Warning(
+        code="workspace_membership_saved_open_failed",
+        message="open failed",
+        display_message=SESSION_RESTART_FAILED.bind(detail="open failed"),
+        display_hint=SESSION_RESTART_FAILED.bind(detail="fix configuration"),
+    )
+    requests = []
+
+    async def reject(command):
+        requests.append(command)
+        transition_complete(warning)
+
+    monkeypatch.setattr(host.engine.lifecycle, "on_session_restore", reject)
+    try:
+        for _ in range(2):
+            with pytest.raises(HeadlessRunError) as caught:
+                await host.start()
+            error = caught.value.event
+            assert error.code == warning.code and error.session_id == sid
+            assert error.message == warning.message and error.display_message == warning.display_message
+            assert error.display_hint == warning.display_hint
+            assert host._started is False
+        assert len(requests) == 2 and requests[0] is not requests[1]
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.parametrize("entry", ["start", "run"])
+async def test_readable_archive_without_runtime_fails_host_startup(tmp_path, entry):
+    settings, models = _make_settings_and_models()
+    store = JsonFileStateStore(tmp_path / "sessions")
+    sid = "12345678-abcd-4444-aaaa-112233445566"
+    await store.save_session(sid, {"messages": [Message("user", ["saved without profile"])]})
+    host = ChrysSessionHost(
+        session_id=session_short_id(sid),
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=store,
+    )
+    requests: list[SessionRestore] = []
+    errors: list[Error] = []
+    warnings: list[Warning] = []
+
+    async def record_request(event: SessionRestore) -> None:
+        requests.append(event)
+
+    async def record_error(event: Error) -> None:
+        errors.append(event)
+
+    async def record_warning(event: Warning) -> None:
+        warnings.append(event)
+
+    await host.event_bus.subscribe(SessionRestore, record_request)
+    await host.event_bus.subscribe(Error, record_error)
+    await host.event_bus.subscribe(Warning, record_warning)
+    try:
+        with pytest.raises(HeadlessRunError) as caught:
+            if entry == "start":
+                await host.start()
+            else:
+                await host.run_until_final("must not submit", timeout=15)
+        assert caught.value.event.code == "session_restore_failed"
+        assert caught.value.event.session_id == sid
+        assert "no live runtime" in caught.value.event.message
+        assert len(requests) == 1
+        result = requests[0].result
+        assert result is not None and result.error is None
+        assert result.runtime_session_id is None
+        assert errors == []
+        assert warnings == []
+        assert host._started is False
+        assert host.engine.current.loaded is None
+    finally:
+        await host.shutdown()

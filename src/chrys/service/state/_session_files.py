@@ -106,9 +106,9 @@ def session_active_lock_path(sessions_dir: Path, session_id: str, *, follow_sess
     return _session_lock_path(sessions_dir, session_id, "active.lock", follow_session_links=follow_session_links)
 
 
-def session_active_owner_path(sessions_dir: Path, session_id: str) -> Path:
+def session_active_owner_path(sessions_dir: Path, session_id: str, *, follow_session_links: bool = True) -> Path:
     """Return the owner metadata path paired with the active-session lock."""
-    return _session_lock_path(sessions_dir, session_id, "active.json")
+    return _session_lock_path(sessions_dir, session_id, "active.json", follow_session_links=follow_session_links)
 
 
 def linked_recovery_active_lock(path: Path, target: Path) -> Path | None:

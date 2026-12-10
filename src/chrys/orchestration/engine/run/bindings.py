@@ -7,13 +7,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import traceback
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from chrys.foundation.errors import clean_error_message, failure_facts
+from chrys.foundation.errors import (
+    clean_error_message,
+    failure_facts,
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+)
 from chrys.foundation.errors.display import display_fields
 from chrys.foundation.events.types import (
     AgentThinking,
@@ -686,15 +690,19 @@ class TurnBindings:
         if self.backend.active_abort_cause is AbortCause.STEER:
             # An accepted steer gives the pass up however it ends (here while
             # sub-agents stopped first): the turn goes on, so nothing says it failed.
-            logger.warning("Steered pass failed before the steer stopped it: %s", clean_error_message(e))
+            logger.warning(
+                "Steered pass failed before the steer stopped it: %s",
+                format_exception_log_summary(e),
+            )
             return
         self.state.run_failed = True
         self.state.last_error = clean_error_message(e)
-        tb = traceback.format_exc()
+        summary = format_exception_log_summary(e)
+        tb = format_exception_traceback_for_log(e, summary=summary) if logger.isEnabledFor(logging.DEBUG) else None
         # What the failed pass showed stays; its open segment ends before the error.
         await self._finish_content("failed")
         err_msg = self.state.last_error
-        logger.error("Turn error: %s", err_msg)
+        logger.error("Turn error: %s", summary)
         if self._hosted_bridge is not None:
             await self._hosted_bridge.attempt_rejected(err_msg)
         strategy = self._compaction_strategy
@@ -712,7 +720,8 @@ class TurnBindings:
                 facts=failure_facts(e),
             )
         )
-        logger.debug("Turn traceback:\n%s", tb)
+        if tb is not None:
+            logger.debug("Turn traceback:\n%s", tb)
 
     async def finished(self) -> None:
         # The answer the pass showed, taken before a steer's boundary drops it

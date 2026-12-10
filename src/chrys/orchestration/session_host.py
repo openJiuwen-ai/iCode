@@ -457,6 +457,16 @@ class ChrysSessionHost:
         return self._bus
 
     @property
+    def sessions_root(self) -> Path:
+        """Directory of the store this host opened."""
+        return self._state_store.sessions_root
+
+    @property
+    def sessions_root_identity(self) -> tuple[int, int] | None:
+        """Physical ``(st_dev, st_ino)`` identity of the store root this host opened."""
+        return self._state_store.sessions_root_identity
+
+    @property
     def engine(self) -> AgentEngine:
         """Engine owned by this host."""
         return self._engine
@@ -546,17 +556,6 @@ class ChrysSessionHost:
         await self._engine.prepare()
         # Promote a requested short id to the canonical id used by restore events and future idempotent starts.
         self._restore_session_id = target_session_id
-        loop = asyncio.get_running_loop()
-        restored: asyncio.Future[SessionRestored] = loop.create_future()
-
-        async def _on_restored(event: SessionRestored) -> None:
-            if event.session_id == target_session_id and not restored.done():
-                restored.set_result(event)
-
-        async def _on_error(event: Error) -> None:
-            if event.session_id == target_session_id and not restored.done():
-                restored.set_exception(HeadlessRunError(event))
-
         request = SessionRestore(
             session_id=target_session_id,
             require_leave_confirmation=False,
@@ -572,24 +571,39 @@ class ChrysSessionHost:
             ),
         )
 
-        await self._bus.subscribe(SessionRestored, _on_restored)
-        await self._bus.subscribe(Error, _on_error)
         try:
-            await self._bus.publish(request, raise_handler_errors=True)
-            await restored
-        except BaseException:
-            if self._engine.session_id is None:
-                # The failed restore left no session; let start() try it again.
-                self._started = False
-            raise
+            await self._bus.publish(request)
         finally:
-            await self._bus.unsubscribe(SessionRestored, _on_restored)
-            await self._bus.unsubscribe(Error, _on_error)
-            if restored.done() and not restored.cancelled():
-                # A failing restore publishes its Error *and* re-raises out of
-                # the publish above, so the future's copy of the failure goes
-                # unawaited; retrieve it or asyncio logs it as never-retrieved.
-                restored.exception()
+            result = request.result
+            if result is None or result.runtime_session_id is None:
+                self._started = False
+        if result is None:
+            raise HeadlessRunError(
+                Error(
+                    code="session_restore_failed",
+                    message="Session restore returned no result.",
+                    session_id=target_session_id,
+                )
+            )
+        if result.error is not None:
+            error = result.error
+            raise HeadlessRunError(
+                Error(
+                    code=error.code,
+                    message=error.message,
+                    display_message=error.display_message,
+                    display_hint=error.display_hint,
+                    session_id=target_session_id,
+                )
+            )
+        if result.runtime_session_id is None:
+            raise HeadlessRunError(
+                Error(
+                    code="session_restore_failed",
+                    message="Session history was restored, but no live runtime is available.",
+                    session_id=target_session_id,
+                )
+            )
         self._finish_startup()
 
     def _finish_startup(self) -> None:

@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import re
 import uuid
 import weakref
@@ -48,6 +49,7 @@ from chrys.app.workspace_commands import (
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.settings import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentLoadFinished,
@@ -101,7 +103,6 @@ from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_sca
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
-from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
 from chrys.service.mutations.types import FileMutationTextSnapshot
 
@@ -264,6 +265,8 @@ def _shell_snapshot_summary(path: str, snapshot: FileMutationTextSnapshot) -> di
             "after_hash": snapshot.after_hash,
             "before_skip": snapshot.before_skip,
             "after_skip": snapshot.after_skip,
+            "before_missing": snapshot.before_missing,
+            "after_missing": snapshot.after_missing,
             "provenance": snapshot.provenance,
             "contested": snapshot.contested,
             "last_changed_at": snapshot.last_changed_at,
@@ -333,6 +336,9 @@ class _TurnInFlight(Exception):
         self.data = data
 
 
+logger = logging.getLogger(__name__)
+
+
 class ChrysAcpServer:
     """ACP request handlers backed by ``ChrysSessionHost``."""
 
@@ -343,10 +349,14 @@ class ChrysAcpServer:
         initial_vision: bool,
         permission_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         startup_warnings: tuple[Warning, ...] = (),
+        on_session_opened: Callable[[], None] | None = None,
     ) -> None:
         if not isfinite(permission_timeout_seconds) or permission_timeout_seconds < 0:
             raise ValueError("permission_timeout_seconds must be finite and non-negative.")
         self._manager = manager
+        manager.release_waits = self._release_session_waits
+        manager.clear_cancellation_state = self._clear_cancellation_state
+        self._on_session_opened = on_session_opened
         self._startup_warnings = startup_warnings
         self._initial_vision = initial_vision
         self._permission_timeout_seconds = permission_timeout_seconds
@@ -355,6 +365,7 @@ class ChrysAcpServer:
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
         self._session_pending_approvals: dict[str, dict[str, ApprovalRequest]] = {}
+        self._legacy_chrys_permission_client = False
         self._input_cancel_tombstones: set[tuple[str, str]] = set()
         self._permission_cancel_tombstones: set[tuple[str, str]] = set()
         # One ``Warning`` object can reach the client from two senders at once:
@@ -362,6 +373,17 @@ class ChrysAcpServer:
         # Identity, not text: distinct failures may read identically. Entries
         # vanish with the event itself, so a live warning is never forgotten.
         self._sent_warnings: dict[int, weakref.ref[Warning]] = {}
+
+    def _session_opened(self, session: ManagedSession) -> None:
+        """Schedule cleanup once, only after a response and an active session exist."""
+        if self._manager.get(session.session_id) is not session:
+            raise AcpSessionError(f"ACP session is not active: {session.session_id}")
+        callback, self._on_session_opened = self._on_session_opened, None
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.warning("Could not schedule idle mutation cleanup", exc_info=True)
 
     def on_connect(self, conn: Client) -> None:
         """Capture the ACP client connection used for server-to-client requests."""
@@ -375,7 +397,13 @@ class ChrysAcpServer:
         **kwargs: Any,
     ) -> acp_schema.InitializeResponse:
         """Return Chrys ACP capabilities."""
-        _ = client_info, kwargs
+        _ = kwargs
+        chrys_meta = (client_capabilities.field_meta or {}).get("chrys") if client_capabilities is not None else None
+        self._legacy_chrys_permission_client = (
+            client_info is not None
+            and client_info.name == "chrys"
+            and (not isinstance(chrys_meta, dict) or chrys_meta.get("humanOnlyPermission") is not True)
+        )
         # Only a client that answers a paused sub-agent's sub_agent/retry or
         # sub_agent/abort may be left waiting on one; any other would wait forever.
         self._manager.pause_failed_sub_agents = _declares_sub_agent_pause(client_capabilities)
@@ -503,15 +531,17 @@ class ChrysAcpServer:
             await self._send_runtime_update(session.session_id)
             await self._send_plan_update(session.session_id)
             await self._send_workspace_commands(session.session_id)
+            response = acp_schema.NewSessionResponse(
+                sessionId=session.session_id,
+                modes=self._session_mode_state(session.session_id),
+                models=self._session_model_state(session.session_id),
+            )
+            self._session_opened(session)
+            return response
         except BaseException:
             with contextlib.suppress(Exception):
                 await self._manager.close(session.session_id)
             raise
-        return acp_schema.NewSessionResponse(
-            sessionId=session.session_id,
-            modes=self._session_mode_state(session.session_id),
-            models=self._session_model_state(session.session_id),
-        )
 
     async def load_session(
         self,
@@ -575,10 +605,12 @@ class ChrysAcpServer:
                 check_active()
                 await self._send_workspace_commands(session.session_id)
             check_active()
-            return acp_schema.LoadSessionResponse(
+            response = acp_schema.LoadSessionResponse(
                 modes=self._session_mode_state(session.session_id),
                 models=self._session_model_state(session.session_id),
             )
+            self._session_opened(session)
+            return response
         except BaseException as exc:
             if not result.reused_existing:
                 with contextlib.suppress(Exception):
@@ -707,10 +739,9 @@ class ChrysAcpServer:
                     if result is None:
                         return acp_schema.PromptResponse(stopReason="cancelled")
                     reply, updated = result
-                    if updated is not None and not session.closing:
+                    if updated is not None:
                         await self._handle_chrys_extension_event(session_id, updated)
-                        if not session.closing:
-                            await self._send_runtime_update(session_id)
+                        await self._send_runtime_update(session)
                     return await self._send_workspace_reply(session_id, reply)
             finally:
                 session.release_turn()
@@ -720,6 +751,15 @@ class ChrysAcpServer:
     async def _send_workspace_reply(self, session_id: str, reply: WorkspaceCommandReply) -> acp_schema.PromptResponse:
         rendered = [_workspace_markdown(message) for message in reply.messages]
         paragraphs = rendered[reply.list_count :]
+        if reply.diagnostic is not None:
+            diagnostic = reply.diagnostic
+            message = (
+                format_message(diagnostic.display_message)
+                if diagnostic.display_message is not None
+                else diagnostic.message
+            )
+            hint = format_message(diagnostic.display_hint) if diagnostic.display_hint is not None else None
+            paragraphs.append(with_display_hint(message, hint))
         if reply.list_count:
             paragraphs.insert(0, "\n".join(f"- {row}" for row in rendered[: reply.list_count]))
         text = "\n\n".join(paragraphs)
@@ -944,20 +984,10 @@ class ChrysAcpServer:
     async def close_session(self, session_id: str, **kwargs: Any) -> acp_schema.CloseSessionResponse:
         """Close an active ACP session."""
         _ = kwargs
-        # Stop prompt admission before releasing waits: once the pending
-        # ask-user/permission callbacks resolve, a prompt queued on the
-        # session's prompt lock would otherwise pass its re-check and start a
-        # fresh turn that manager.close then wedges behind.
-        await self._manager.begin_close(session_id)
-        # The wait release is inside the try: cancelling this RPC mid-release
-        # must still drop the session's cancellation state in the finally.
         try:
-            await self._interrupt_and_cancel_pending_waits(session_id)
             await self._manager.close(session_id)
         except Exception as exc:
             raise _request_error(exc) from exc
-        finally:
-            self._clear_cancellation_state(session_id)
         return acp_schema.CloseSessionResponse()
 
     async def set_session_mode(self, mode_id: str, session_id: str, **kwargs: Any) -> acp_schema.SetSessionModeResponse:
@@ -1002,29 +1032,9 @@ class ChrysAcpServer:
         _ = kwargs
         self._reject_additional_directories(additional_directories)
         try:
-            canonical_id = await self._manager.begin_delete_session(cwd=cwd, session_id=session_id)
+            await self._manager.delete_session(cwd=cwd, session_id=session_id)
         except Exception as exc:
             raise _request_error(exc) from exc
-
-        # Deleting an active session tears it down like close: once the
-        # request validates, release pending client waits under the canonical
-        # id so the manager's prompt-lock-protected teardown cannot wedge
-        # behind an unresolved ask-user/permission callback. The raw id may be
-        # a short id that would miss the engine and the wait maps, and a
-        # request rejected for workspace scoping must not interrupt the turn.
-        # begin_delete_session also marks the session closing, so a prompt
-        # queued behind the released waits is rejected instead of being
-        # admitted into a fresh turn the teardown would wedge behind.
-        async def finish_deletion() -> None:
-            await self._interrupt_and_cancel_pending_waits(canonical_id)
-            await self._manager.finish_delete_session(canonical_id)
-
-        try:
-            await finish_close(asyncio.create_task(finish_deletion()))
-        except Exception as exc:
-            raise _request_error(exc) from exc
-        finally:
-            self._clear_cancellation_state(canonical_id)
         return {}
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -1086,25 +1096,11 @@ class ChrysAcpServer:
                     target_turn=target_turn,
                     revert_changes=revert_changes,
                     selected_paths=selected_paths,
+                    synchronize=self._synchronize_rollback,
                 )
             except Exception as exc:
                 raise _request_error(exc) from exc
-            payload = _rollback_result_payload(result)
-            await self._client_or_error().ext_notification("chrys/rollback_result", payload)
-            answer_message_ids: dict[str, tuple[str, ...]] = {}
-            if target_turn > 0:
-                answer_message_ids = await replay_session_history(
-                    self._client_or_error(),
-                    self._manager.state_store,
-                    session_id,
-                    tool_kind_resolver=self._manager.tool_kind_resolver(session_id),
-                )
-                await self._send_runtime_update(session_id)
-            self._manager.get(session_id).answer_message_ids = answer_message_ids
-            # Both branches: >0 re-seeds the rolled-back list, ==0 (reset
-            # to welcome) clears the client plan.
-            await self._send_plan_update(session_id)
-            return payload
+            return _rollback_result_payload(result)
         if method == "sub_agent/retry":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             invocation_id = _string_param(params, "invocationId") or _string_param(params, "invocation_id")
@@ -1201,17 +1197,15 @@ class ChrysAcpServer:
             warnings = []
 
             try:
-                result = await self._manager.set_workspace(session_id, primary_cwd, warnings=warnings)
+                result = await self._manager.set_workspace(
+                    session_id, primary_cwd, warnings=warnings, synchronize=self._synchronize_workspace
+                )
             except Exception as exc:
                 raise _request_error(exc) from exc
             finally:
                 for warning in warnings:
                     with contextlib.suppress(Exception):
                         await self._send_warning(session_id, warning)
-            # A workspace change soft-restarts the agent, which can alter skills,
-            # MCP/runtime details, memory, and workspace-loaded context — push the
-            # refreshed runtime so the client doesn't keep stale state.
-            await self._send_runtime_update(session_id)
             return {
                 "sessionId": result.session_id or session_id,
                 "primaryCwd": result.primary_cwd,
@@ -1873,12 +1867,44 @@ class ChrysAcpServer:
         payload = {"sessionId": session_id}
         await self._client_or_error().ext_notification("chrys/session_restored", payload)
 
-    async def _send_plan_update(self, session_id: str) -> None:
+    async def _synchronize_workspace(self, session: ManagedSession, updated: WorkspaceUpdated) -> None:
+        try:
+            await self._handle_chrys_extension_event(session.session_id, updated)
+            await self._send_runtime_update(session)
+        except ConnectionError:
+            return
+
+    async def _synchronize_rollback(self, session: ManagedSession, result: RollbackResult) -> None:
+        session.answer_message_ids = {}
+        try:
+            await self._client_or_error().ext_notification("chrys/rollback_result", _rollback_result_payload(result))
+            if result.target_turn > 0:
+                session.answer_message_ids = await replay_session_history(
+                    self._client_or_error(),
+                    self._manager.state_store,
+                    session.session_id,
+                    tool_kind_resolver=self._manager.tool_kind_resolver(session),
+                )
+                await self._send_runtime_update(session)
+            await self._send_plan_update(session)
+        except ConnectionError:
+            return
+
+    async def _release_session_waits(self, session: ManagedSession) -> None:
+        try:
+            await session.host.cancel_current_turn()
+        finally:
+            self._cancel_pending_waits(session.session_id)
+            await session.close_hook_confirmations()
+
+    async def _send_plan_update(self, session_id: str | ManagedSession) -> None:
         # Seed/refresh the client's plan at session-establishment points
         # (new_session, load_session, rollback) where no TodoListUpdated
         # event fires.  Sent unconditionally: empty entries clear a stale
         # plan left over from a previous session in the same client pane.
-        tracker = self._manager.get(session_id).host.engine.todo_tracker
+        session = session_id if isinstance(session_id, ManagedSession) else self._manager.get(session_id)
+        session_id = session.session_id
+        tracker = session.host.engine.todo_tracker
         items = tracker.snapshot() if tracker is not None else ()
         await self._client_or_error().session_update(
             session_id=session_id,
@@ -1930,17 +1956,19 @@ class ChrysAcpServer:
             payload["reason"] = warning.reason
         await self._client_or_error().ext_notification("chrys/warning", payload)
 
-    async def _send_runtime_update(self, session_id: str) -> None:
+    async def _send_runtime_update(self, session_id: str | ManagedSession) -> None:
         # Same envelope as the event-bridged senders (SessionReady /
         # AgentRuntimeUpdated): `chrys/runtime_update` is always
         # {sessionId, runtime: {...}} so a client handler reads one shape.
+        session = session_id if isinstance(session_id, ManagedSession) else self._manager.get(session_id)
         await self._client_or_error().ext_notification(
             "chrys/runtime_update",
-            {"sessionId": session_id, "runtime": self._runtime_payload(session_id)},
+            {"sessionId": session.session_id, "runtime": self._runtime_payload(session)},
         )
 
-    def _runtime_payload(self, session_id: str) -> dict[str, Any]:
-        session = self._manager.get(session_id)
+    def _runtime_payload(self, session_id: str | ManagedSession) -> dict[str, Any]:
+        session = session_id if isinstance(session_id, ManagedSession) else self._manager.get(session_id)
+        session_id = session.session_id
         engine = session.host.engine
         details = engine.runtime_details
         model = details.model
@@ -2168,6 +2196,19 @@ class ChrysAcpServer:
     async def _request_permission(self, session_id: str, event: ApprovalRequest, *, reason: str = "") -> None:
         client = self._client_or_error()
         event_bus = self._manager.get(session_id).host.event_bus
+        if event.human_only and self._legacy_chrys_permission_client:
+            await event_bus.publish(
+                ApprovalResponse(
+                    request_id=event.request_id,
+                    approved=False,
+                    reason="This ACP client must be updated to handle requests that require human approval.",
+                    session_id=event.session_id or session_id,
+                )
+            )
+            return
+        display_args = event.args
+        if event.file_referent is not None:
+            display_args = {**display_args, "symlink_referent": event.file_referent}
         tool_call = acp_schema.ToolCallUpdate(
             # Approval responses correlate by request_id; the permission card
             # identifies the invocation call that owns its progress updates.
@@ -2175,13 +2216,14 @@ class ChrysAcpServer:
             title=tool_call_title(event.tool_name, event.tool_kind, event.args, intent_summary=event.intent_summary),
             kind=acp_tool_kind(event.tool_kind),
             status="pending",
-            rawInput=to_json_object(event.args),
+            rawInput=to_json_object(display_args),
             rawOutput=reason or None,
             field_meta=with_chrys_metadata(
                 None,
                 {
                     "toolName": event.tool_name,
                     "toolKind": event.tool_kind,
+                    **({"humanOnly": True} if event.human_only else {}),
                 },
             ),
         )
@@ -2283,14 +2325,6 @@ class ChrysAcpServer:
         if self._client is None:
             raise internal_error({"details": "ACP client connection is not ready."})
         return self._client
-
-    async def _interrupt_and_cancel_pending_waits(self, session_id: str) -> None:
-        try:
-            await self._manager.cancel(session_id)
-        except AcpSessionError:
-            pass
-        finally:
-            self._cancel_pending_waits(session_id)
 
     def _cancel_pending_waits(self, session_id: str) -> None:
         self._resolve_pending_cancels(self._pending_input_cancels, session_id)
@@ -2563,13 +2597,16 @@ def _mutation_payload(mutation: Any) -> dict[str, Any]:
 def _diff_entry_payload(tracker: Any, path: str, diff: FileHashDiff) -> dict[str, Any]:
     before_bytes = tracker.store.read_blob(diff.before) if diff.before else None
     after_bytes = tracker.store.read_blob(diff.after) if diff.after else None
+    missing_blob = (diff.before is not None and before_bytes is None) or (
+        diff.after is not None and after_bytes is None
+    )
     is_binary = bool(
         (before_bytes and EncodingDetector.looks_binary(before_bytes))
         or (after_bytes and EncodingDetector.looks_binary(after_bytes))
     )
-    before_text = "" if before_bytes is None or is_binary else decode_bytes(before_bytes)
-    after_text = "" if after_bytes is None or is_binary else decode_bytes(after_bytes)
-    return {
+    before_text = "" if missing_blob or before_bytes is None or is_binary else decode_bytes(before_bytes)
+    after_text = "" if missing_blob or after_bytes is None or is_binary else decode_bytes(after_bytes)
+    payload: dict[str, Any] = {
         "path": path,
         "operation": _operation_from_hashes(diff.before, diff.after),
         "beforeHash": diff.before,
@@ -2584,6 +2621,9 @@ def _diff_entry_payload(tracker: Any, path: str, diff: FileHashDiff) -> dict[str
         "contested": diff.contested,
         "inferred": diff.inferred,
     }
+    if missing_blob:
+        payload["contentUnavailable"] = True
+    return payload
 
 
 def _operation_from_hashes(before_hash: str | None, after_hash: str | None) -> str:

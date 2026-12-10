@@ -299,9 +299,18 @@ class SuggestionHandler:
 
     def _disabled_commands(self) -> set[str]:
         """Return command names that should be disabled in the current state."""
+        if self._state.transition_busy:
+            return {cmd.name for cmd in self._slash_commands}
         if not self._state.run.agent_running:
             return set()
         return {cmd.name for cmd in self._slash_commands if not cmd.allow_while_running}
+
+    def refresh_command_availability(self) -> None:
+        """Re-sync an open suggestion popup when transition busyness changes."""
+        if self._suggestion_mode == "commands":
+            self.on_text_changed(self._view.input_value(), keep_selection=True)
+        elif self._suggestion_mode in {"agents", "models"} and self._state.transition_busy:
+            self.dismiss_suggestions()
 
     def _visible_slash_commands(self) -> list[SlashCommandDef]:
         """Return slash commands that should appear in the suggestion list."""
@@ -957,7 +966,7 @@ class SuggestionHandler:
 
     def on_agent_triggered(self) -> None:
         """Show agent profile suggestions."""
-        if self._state.run.agent_running or self._state.run.agent_loading or self._services.execution_busy():
+        if self._state.run.agent_running or self._state.transition_busy or self._services.execution_busy():
             return
         items, disabled = self._get_agent_items()
         self._show_suggestions("agents", items, disabled=disabled)
@@ -1014,7 +1023,7 @@ class SuggestionHandler:
         """Show selectable model-profile suggestions when model selection is unlocked."""
         if (
             self._state.run.agent_running
-            or self._state.run.agent_loading
+            or self._state.transition_busy
             or self._services.execution_busy()
             or self._model_selection_is_locked()
         ):
@@ -1534,6 +1543,8 @@ class SuggestionHandler:
             if kind == "skill":
                 self.dismiss_suggestions()
                 if execute:
+                    if self._state.transition_busy:
+                        return
                     self._view.set_input_value("")
                     self._callbacks.submit_user_text(f"/{text}")
                 else:
@@ -1607,11 +1618,15 @@ class SuggestionHandler:
 
         elif mode == "agents":
             self.dismiss_suggestions()
+            if self._state.transition_busy:
+                return
             self._view.set_input_value("")
             self._callbacks.start_agent_profile_switch(text)
 
         elif mode == "models":
             self.dismiss_suggestions()
+            if self._state.transition_busy:
+                return
             self._view.set_input_value("")
             self._callbacks.start_model_profile_switch(text)
 

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Raw English error text for the model, logs, ACP and headless output."""
+"""Raw English error text for the model, ACP and headless output."""
 
 from __future__ import annotations
 

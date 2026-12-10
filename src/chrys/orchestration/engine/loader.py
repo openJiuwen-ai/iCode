@@ -38,6 +38,7 @@ from chrys.orchestration.engine.build.loaded import AgentManifest, CompletedBuil
 from chrys.orchestration.engine.hook_reporting import wire_hook_reporting
 from chrys.orchestration.engine.state.machine import Trigger
 from chrys.orchestration.engine.trajectory import TrajectoryRecorder
+from chrys.orchestration.engine.transitions import transition_is_active, transition_workspace_update
 from chrys.orchestration.engine.workspaces import (
     WORKSPACE_CHANGED,
     MembershipWrite,
@@ -401,7 +402,7 @@ class AgentLoader:
         if (hooks.problems and old is not None) or hooks_unchanged(old, hooks.merged):
             return old
         factory = SessionHookFactory(self._bus, confirmations=self._hook_confirmations)
-        manager = factory.manager_for(hooks.merged)
+        manager = factory.manager_for(hooks.merged, failed_sources=hooks.failed_sources)
         if manager is not None:
             manager.trajectory_context_provider = self._trajectory_recorder.context
             wire_hook_reporting(manager, self._bus, session_id=self._session.session_id or "", run_log=self._hook_runs)
@@ -540,7 +541,7 @@ class AgentLoader:
             )
         except Exception as exc:
             await self._settle_failed_build(old=old_hook_manager, staged=hook_manager)
-            report_error = commit_workspace is None or commit_workspace.report_error
+            report_error = not transition_is_active() and (commit_workspace is None or commit_workspace.report_error)
             if not report_error or operation != "workspace_change" or not isinstance(exc, StaleWorkspacePlan):
                 await self.publish_load_failed(operation=operation, profile=profile, exc=exc, report_error=report_error)
             raise
@@ -692,6 +693,7 @@ class AgentLoader:
         report_error: bool = True,
     ) -> None:
         """Publish an agent load failure event."""
+        report_error = report_error and not transition_is_active()
         display_message, display_hint = (
             (exc.display, exc.display_hint) if isinstance(exc, ConfigError) else display_fields(exc)
         )
@@ -932,7 +934,7 @@ class AgentLoader:
                 staged=staged_hook_manager,
                 retire_staged_hooks=not hook_manager_replacement_committed,
             )
-            report_error = commit_workspace is None or commit_workspace.report_error
+            report_error = not transition_is_active() and (commit_workspace is None or commit_workspace.report_error)
             if not report_error or operation != "workspace_change" or not isinstance(exc, StaleWorkspacePlan):
                 await self.publish_load_failed(
                     operation=operation, profile=new_profile, exc=exc, report_error=report_error
@@ -1084,6 +1086,7 @@ class AgentLoader:
                 self._install_candidate_profiles(profiles, launch_agent)
             completed.loaded.set_approval_mode(self._session.approval_mode)
             replaced = self.install(completed)
+            transition_workspace_update(workspace_updated_event(self._session, session_id=self._session.session_id))
         except BaseException as exc:
             if restore_profiles is None and self._current.loaded is not completed.loaded:
                 if isinstance(exc, ConfigError) and profiles is not None:

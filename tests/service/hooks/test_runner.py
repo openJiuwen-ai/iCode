@@ -701,3 +701,14 @@ async def test_a_shell_script_hook_with_no_bash_fails_without_running(
 
     assert result.exit_code is None
     assert script_commands._NO_WINDOWS_BASH in result.stderr
+
+
+def test_read_result_file_isolates_oversized_json_integer(tmp_path: Path) -> None:
+    from chrys.service.hooks.runner import _read_result_file
+
+    path = tmp_path / "result.json"
+    path.write_text(f'{{"placeholder": {"9" * 5000}}}', encoding="utf-8")
+
+    parsed, status = _read_result_file(path)
+    assert parsed == {}
+    assert status == "invalid"

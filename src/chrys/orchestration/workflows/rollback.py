@@ -61,6 +61,14 @@ async def rollback_files(
         plan = coordinator.augment_rollback_plan(
             tracker, tracker.get_rollback_plan_for_periods(scopes), scope_paths=scope_paths, fallback_root=cwd
         )
+        blob_contents = tracker.prepare_rollback(plan)
+        if blob_contents is None:
+            return WorkflowRollbackResult(
+                session_id=request.session_id,
+                request_id=request.request_id,
+                run_id=request.run_id,
+                error="The rollback window includes missing or unreadable backups. File rollback was refused.",
+            ), None
         revisions = {path: _file_revision(path) for path, _ in plan.entries}
         token = hashlib.sha256(
             json.dumps(
@@ -95,7 +103,7 @@ async def rollback_files(
                     raise ValueError(
                         "Files changed while preparing rollback. Review the updated plan before confirming."
                     )
-                restored = tracker.restore_files(plan)
+                restored = tracker.restore_files(plan, blob_contents=blob_contents)
                 finished = time()
                 restored_paths = {item.path for item in restored if item.changed}
                 coordinator.publish_claims(

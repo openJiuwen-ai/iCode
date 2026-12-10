@@ -16,6 +16,7 @@ from pathlib import Path
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
+    create_owner_only_directory,
     secure_open_owner_only_binary,
     secure_unlink_owner_verified,
 )
@@ -96,7 +97,7 @@ def canonical_document_artifact_root(artifact_root: Path) -> Path:
 def prepare_document_artifact_root(artifact_root: Path) -> Path:
     """Create and verify a link-free document artifact root."""
     canonical_root = canonical_document_artifact_root(artifact_root)
-    canonical_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    create_owner_only_directory(canonical_root, parents=True, exist_ok=True)
     absolute = os.path.abspath(os.fspath(canonical_root))
     if os.path.normcase(os.path.realpath(absolute)) != os.path.normcase(absolute):
         raise OSError("session document directory must not be redirected")

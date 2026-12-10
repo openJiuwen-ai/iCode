@@ -48,7 +48,14 @@ from chrys.app.tui.binding_display import BACK_BINDING, localized_binding
 from chrys.app.tui.i18n import LocaleController, render_str, widget_localizer
 from chrys.app.tui.util.diff_comments import CONTEXT_OMITTED, DiffComment, DiffDraft, LineIdentity, line_hash
 from chrys.app.tui.util.diff_content import DiffContent, read_diff_content
-from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffFocus, DiffLoadResult, entry_has_visible_change
+from chrys.app.tui.util.diff_entries import (
+    CONTENT_OMITTED_BACKUP_REMOVED,
+    SKIP_BACKUP_REMOVED,
+    DiffFileEntry,
+    DiffFocus,
+    DiffLoadResult,
+    entry_has_visible_change,
+)
 from chrys.app.tui.util.diff_labels import (
     entry_badge_text,
     entry_display_key,
@@ -165,6 +172,7 @@ def _entry_is_metadata_only_change(entry: DiffFileEntry) -> bool:
     """Return whether bytes changed but decoded line content did not."""
     return (
         not entry.is_binary
+        and not entry.content_omitted
         and entry.operation is MutationOp.MODIFY
         and entry.bytes_changed
         and entry.before_text == entry.after_text
@@ -225,7 +233,8 @@ def _entry_content_subtitle(
         legend.append(marker, style)
         legend.append(f": {render_message(_BADGE_LEGENDS[marker].bind())}")
         parts.append(legend)
-    parts.append(Text(tail))
+    if entry.content_omitted != CONTENT_OMITTED_BACKUP_REMOVED:
+        parts.append(Text(tail))
     return Text(" - ").join(parts)
 
 
@@ -235,6 +244,7 @@ _SKIP_REASON_LABELS: dict[str, MessageDef] = {
     SnapshotSkipReason.TOO_LARGE.value: _SKIP_FILE_TOO_LARGE,
     SnapshotSkipReason.BINARY.value: _SKIP_BINARY_FILE,
     SnapshotSkipReason.UNREADABLE.value: _SKIP_UNREADABLE,
+    CONTENT_OMITTED_BACKUP_REMOVED: SKIP_BACKUP_REMOVED,
 }
 
 
@@ -375,7 +385,18 @@ def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = Tr
             skip = diff.after_skip or diff.before_skip
             content_omitted = skip.value if skip else ""
 
-        content = read_diff_content(store, diff.before, diff.after) if include_content else DiffContent(available=False)
+        content = (
+            read_diff_content(store, diff.before, diff.after)
+            if include_content
+            else DiffContent(available=False, before_available=False)
+        )
+        if (
+            include_content
+            and not content.available
+            and not content_omitted
+            and last_op.get(file_path) is not MutationOp.MOVE
+        ):
+            content_omitted = CONTENT_OMITTED_BACKUP_REMOVED
 
         op = last_op.get(file_path, MutationOp.MODIFY)
         rel = display_relpath(file_path, cwd)
@@ -394,6 +415,7 @@ def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = Tr
             after_hash=diff.after,
             source=sources.get(file_path, ""),
             content_omitted=content_omitted,
+            before_available=content.before_available,
             contested=diff.contested,
             inferred=diff.inferred,
             last_changed_at=changed_at.get(file_path, 0.0),
@@ -450,7 +472,13 @@ def _build_session_entries(tracker, cwd: str, *, include_content: bool = True) -
             skip = diff.after_skip or diff.before_skip
             content_omitted = skip.value if skip else ""
 
-        content = read_diff_content(store, diff.before, diff.after) if include_content else DiffContent(available=False)
+        content = (
+            read_diff_content(store, diff.before, diff.after)
+            if include_content
+            else DiffContent(available=False, before_available=False)
+        )
+        if include_content and not content.available and not content_omitted:
+            content_omitted = CONTENT_OMITTED_BACKUP_REMOVED
 
         # Derive net op from skip-aware existence (a side with a
         # withheld backup still exists on disk).  Net-zero
@@ -482,6 +510,7 @@ def _build_session_entries(tracker, cwd: str, *, include_content: bool = True) -
             after_hash=diff.after,
             source=sources.get(file_path, ""),
             content_omitted=content_omitted,
+            before_available=content.before_available,
             contested=diff.contested,
             inferred=diff.inferred,
             last_changed_at=changed_at.get(file_path, 0.0),

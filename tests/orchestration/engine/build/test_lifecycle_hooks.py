@@ -921,3 +921,97 @@ async def test_workspace_soft_restart_keeps_reloaded_hook_manager_after_post_bui
     assert new_manager.recovered is True
     assert engine.session.hook_manager is new_manager
     assert engine.workspace is new_workspace
+
+
+@pytest.mark.asyncio
+async def test_session_hook_factory_defers_outbox_recovery_when_one_layer_fails_to_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import sys
+
+    from chrys.service.hooks.outbox import DONE, FAILED, PENDING, Outbox
+
+    config_dir = tmp_path / "config"
+    workdir = tmp_path / "workdir"
+    global_hooks_path = config_dir / "hooks" / "hooks.yaml"
+    workdir_hooks_path = workdir / ".chrys" / "hooks" / "hooks.yaml"
+    global_hooks_path.parent.mkdir(parents=True)
+    workdir_hooks_path.parent.mkdir(parents=True)
+    global_hooks_path.write_text(
+        "version: 1\nsettings:\n  outbox_retry_age_seconds: 0\n  outbox_max_retries: 3\n"
+        "hooks:\n  - id: global-ok\n    event: after_turn\n"
+        "    run: {type: command, argv: [python3, -c, pass]}\n"
+        "    execution: {mode: async, delivery: durable}\n",
+        encoding="utf-8",
+    )
+    workdir_hooks_path.write_text(
+        "version: 1\nhooks:\n  - id: workdir-job\n    event: after_turn\n"
+        "    run: {type: command, argv: [python3, -c, pass]}\n"
+        "    execution: {mode: async, delivery: durable, timeout_seconds: .nan}\n",
+        encoding="utf-8",
+    )
+
+    outbox = Outbox(config_dir / "hooks" / "outbox")
+    job = outbox.write_pending(
+        hook_id="workdir-job",
+        event="after_turn",
+        payload={"event": "after_turn"},
+        hook_source="workdir",
+        hook_source_path=str(workdir_hooks_path),
+    )
+    job.retries = 5
+    outbox._write(job)
+
+    monkeypatch.setattr(session_hooks, "get_platform", lambda: SimpleNamespace(config_dir=config_dir))
+    factory = session_hooks.SessionHookFactory(EventBus())
+    manager = await factory(workdir=str(workdir), workdir_hooks_enabled=True, session_id="s1")
+    assert manager is not None
+    assert await manager.recover_outbox() == 0
+    assert (outbox.root / PENDING / f"{job.job_id}.json").exists()
+    assert not list((outbox.root / FAILED).glob("*.json"))
+
+    job.retries = 0
+    outbox._write(job)
+    workdir_hooks_path.write_text(
+        "version: 1\nhooks:\n  - id: workdir-job\n    event: after_turn\n"
+        f"    run: {{type: command, argv: [{json.dumps(sys.executable)}, -c, pass]}}\n"
+        "    execution: {mode: async, delivery: durable, timeout_seconds: 5}\n",
+        encoding="utf-8",
+    )
+    recovered_manager = await factory(workdir=str(workdir), workdir_hooks_enabled=True, session_id="s2")
+    assert recovered_manager is not None
+    assert await recovered_manager.recover_outbox() == 1
+    await recovered_manager.drain_session()
+    assert (outbox.root / DONE / f"{job.job_id}.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_session_hook_factory_sanitizes_yaml_syntax_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_dir = tmp_path / "config"
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    hooks_path = config_dir / "hooks" / "hooks.yaml"
+    hooks_path.parent.mkdir(parents=True)
+    hooks_path.write_text(
+        "hooks:\n  - id: a\n    event: after_turn\n    run:\n      type: shell\n      shell: s\n      env:\n        TOKEN: *SECRET_TOKEN\n",
+        encoding="utf-8",
+    )
+    bus = EventBus()
+    warnings: list[Warning] = []
+
+    async def _capture(event: Warning) -> None:
+        warnings.append(event)
+
+    await bus.subscribe(Warning, _capture)
+    monkeypatch.setattr(session_hooks, "get_platform", lambda: SimpleNamespace(config_dir=config_dir))
+    factory = session_hooks.SessionHookFactory(bus)
+    assert await factory(workdir=str(workdir), workdir_hooks_enabled=False, session_id="s1") is None
+    assert len(warnings) == 1
+    assert "SECRET_TOKEN" not in warnings[0].message
+    assert warnings[0].display_message is not None
+    assert "SECRET_TOKEN" not in str(warnings[0].display_message.args)

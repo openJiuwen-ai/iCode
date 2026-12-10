@@ -489,7 +489,7 @@ def _quiet_bootstrap(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 
 
 def test_bootstrap_warns_while_raw_http_capture_is_on(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """A valid setting, in force, that writes API keys to disk until turned off.
+    """A valid setting, in force, that writes prompts, model output, and custom credentials to disk until turned off.
 
     Never a coercion warning — nothing was rejected — so it has to be composed
     from what the process actually installed, or the one dangerous switch that
@@ -503,7 +503,9 @@ def test_bootstrap_warns_while_raw_http_capture_is_on(monkeypatch: pytest.Monkey
     assert bootstrap.loaded.warnings == ()
     codes = [warning.code for warning in bootstrap.warnings]
     assert codes == ["raw_http_capture_on"]
-    assert "CHRYS_DEBUG_LLM_RAW_HTTP_LOG" in bootstrap.warnings[0].message
+    message = bootstrap.warnings[0].message
+    assert "CHRYS_DEBUG_LLM_RAW_HTTP_LOG" in message
+    assert "URLs, custom headers, or request bodies" in message
 
 
 def test_bootstrap_stays_quiet_while_raw_http_capture_is_off(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -745,3 +747,357 @@ def test_bootstrap_legacy_settings_migration_preserves_original_bytes(monkeypatc
         assert updated["notifications"]["enabled"] is False
     backup = config / "backups" / __version__ / document.name
     assert backup.is_file() and backup.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "zero",
+        "negative",
+        "document_error",
+        "user_rejected",
+        "env_rejected",
+        "root_rejected",
+        "root_fallback",
+        "root_moved",
+        "mutations_not_a_mapping",
+        "storage_not_a_mapping",
+        "workdir_rejected",
+        "normal",
+    ],
+)
+def test_idle_mutation_cleanup_requires_trustworthy_user_settings(monkeypatch, tmp_path, case):
+    from chrys.foundation.config.coercion import CoerceReason, invalid
+    from chrys.foundation.config.process_settings import install_process_settings, process_settings
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.config.settings_store import LoadedSettings, SettingsWarning
+
+    _isolate_startup(monkeypatch, tmp_path)
+    root = tmp_path / "archive"
+    (root / "sessions").mkdir(parents=True)
+    settings = Settings(session_root_dir=str(root), mutation_snapshot_max_idle_days=37)
+    loaded = LoadedSettings(settings=settings, provenance={})
+    if case in {"zero", "negative"}:
+        loaded = dataclasses.replace(
+            loaded, settings=dataclasses.replace(settings, mutation_snapshot_max_idle_days=0 if case == "zero" else -1)
+        )
+    elif case == "document_error":
+        loaded = dataclasses.replace(loaded, document_error=startup._CATALOG_LOAD_FAILED.bind(locale="test"))
+    elif case.endswith("_not_a_mapping"):
+        loaded = dataclasses.replace(loaded, unknown_keys=(case.removesuffix("_not_a_mapping"),))
+    elif case in {"user_rejected", "env_rejected", "root_rejected", "workdir_rejected"}:
+        layer = {"env_rejected": Source.ENV, "workdir_rejected": Source.WORKDIR}.get(case, Source.USER)
+        key = "storage.session_root_dir" if case == "root_rejected" else "mutations.snapshot.max_idle_days"
+        loaded = dataclasses.replace(
+            loaded,
+            warnings=(
+                SettingsWarning(
+                    key=key,
+                    origin=SettingOrigin(layer, path=tmp_path / "settings.yaml" if layer is not Source.ENV else None),
+                    outcome=invalid("bad", CoerceReason.EXPECTED_INT),
+                ),
+            ),
+        )
+    install_process_settings(loaded)
+    if case == "root_fallback":
+        # The configured root became unusable after bootstrap, so storage would fall back.
+        (root / "sessions").rmdir()
+        root.rmdir()
+        root.write_text("blocked", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        "chrys.service.mutations.idle_cleanup.delete_idle_mutation_blobs",
+        lambda *args, **_kwargs: calls.append(args),
+    )
+
+    # The directory the store opened; a root link pointed elsewhere since no longer leads to it.
+    from chrys.foundation.platform.paths import dir_identity
+
+    opened = (tmp_path / "before" if case == "root_moved" else root.resolve()) / "sessions"
+    opened_identity = dir_identity(opened) or (0, 0)
+    days = startup.trusted_idle_cleanup_days(loaded)
+    if days > 0:
+        startup._clean_up_idle_mutations(days, process_settings().session_root_dir, opened, opened_identity)
+
+    assert calls == ([(root.resolve() / "sessions", 37)] if case in {"normal", "workdir_rejected"} else [])
+
+
+def test_start_idle_mutation_cleanup_skips_thread_when_disabled_and_swallows_thread_start_error(monkeypatch, tmp_path):
+    import threading
+    from pathlib import Path
+
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.config.settings_store import LoadedSettings
+    from chrys.foundation.platform.paths import dir_identity
+
+    _isolate_startup(monkeypatch, tmp_path)
+    started = []
+
+    class _RecordingThread:
+        def __init__(self, *, target, name, daemon):
+            _ = target, daemon
+            self.name = name
+
+        def start(self):
+            started.append(self.name)
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading, "Thread", _RecordingThread)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    opened_identity = dir_identity(sessions_dir)
+    assert opened_identity is not None
+
+    # No synchronous stat()/lstat() may run on the foreground startup thread.
+    def fail_stat(*_args, **_kwargs):
+        raise AssertionError("start_idle_mutation_cleanup must not call stat() synchronously")
+
+    disabled = LoadedSettings(settings=Settings(), provenance={})
+    assert disabled.settings.mutation_snapshot_max_idle_days == 0
+    install_process_settings(disabled)
+    enabled = LoadedSettings(
+        settings=Settings(mutation_snapshot_max_idle_days=30, session_root_dir=str(tmp_path)),
+        provenance={},
+    )
+    with monkeypatch.context() as stat_guard:
+        stat_guard.setattr(Path, "stat", fail_stat)
+        stat_guard.setattr(os, "stat", fail_stat)
+        stat_guard.setattr(os, "lstat", fail_stat)
+        startup.start_idle_mutation_cleanup(disabled, sessions_dir, opened_identity=opened_identity)
+        assert started == []
+
+        install_process_settings(enabled)
+        startup.start_idle_mutation_cleanup(enabled, sessions_dir, opened_identity=None)
+        assert started == []
+
+        startup.start_idle_mutation_cleanup(enabled, sessions_dir, opened_identity=opened_identity)
+        assert started == ["icode-mutation-cleanup"]
+
+
+def test_configured_sessions_dir_refuses_symlink_sessions_entry(tmp_path):
+    from chrys.foundation.config.settings import configured_sessions_dir
+    from tests.support.symlinks import symlink_or_skip
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    root = tmp_path / "root"
+    root.mkdir()
+    symlink_or_skip(root / "sessions", archive, target_is_directory=True)
+    assert configured_sessions_dir(str(root)) is None
+
+
+def test_configured_sessions_dir_refuses_junction_sessions_entry(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from chrys.foundation.config.settings import configured_sessions_dir
+
+    root = tmp_path / "root"
+    sessions = root / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setattr(Path, "is_junction", lambda self: self == sessions)
+    assert configured_sessions_dir(str(root)) is None
+
+
+def test_clean_up_idle_mutations_does_not_create_missing_configured_root(monkeypatch, tmp_path, caplog):
+    from chrys.foundation.platform.paths import dir_identity
+
+    _isolate_startup(monkeypatch, tmp_path)
+    missing_root = tmp_path / "unmounted-drive"
+    opened = tmp_path / "opened" / "sessions"
+    opened.mkdir(parents=True)
+    opened_identity = dir_identity(opened)
+    assert opened_identity is not None
+    calls = []
+    monkeypatch.setattr(
+        "chrys.service.mutations.idle_cleanup.delete_idle_mutation_blobs",
+        lambda *args, **_kwargs: calls.append(args),
+    )
+
+    startup._clean_up_idle_mutations(30, str(missing_root), opened, opened_identity)
+    assert "Idle backup cleanup skipped because the configured sessions directory is unavailable." in caplog.text
+
+    assert calls == []
+    assert not missing_root.exists()
+
+
+def test_clean_up_idle_mutations_skips_when_root_directory_is_replaced_in_place(monkeypatch, tmp_path):
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.config.settings_store import LoadedSettings
+    from chrys.foundation.platform.paths import dir_identity
+    from chrys.service.state.store import JsonFileStateStore
+
+    _isolate_startup(monkeypatch, tmp_path)
+    root = tmp_path / "root"
+    opened = root / "sessions"
+    store = JsonFileStateStore(opened)
+    assert store.sessions_root_identity is not None
+    loaded = LoadedSettings(
+        settings=Settings(session_root_dir=str(root), mutation_snapshot_max_idle_days=30),
+        provenance={},
+    )
+    install_process_settings(loaded)
+
+    # Window 1: replace directory at the same path AFTER store init, BEFORE cleanup starts.
+    opened.rename(root / "sessions-old")
+    opened.mkdir()
+    assert dir_identity(opened) != store.sessions_root_identity
+
+    calls = []
+    monkeypatch.setattr(
+        "chrys.service.mutations.idle_cleanup.delete_idle_mutation_blobs",
+        lambda *args, **_kwargs: calls.append(args),
+    )
+
+    startup._clean_up_idle_mutations(30, str(root), store.sessions_root, store.sessions_root_identity)
+    assert calls == []
+
+
+def test_bootstrap_preserves_dangling_settings_symlink_across_restarts(monkeypatch, tmp_path):
+    from tests.support.symlinks import symlink_or_skip
+
+    _isolate_startup(monkeypatch, tmp_path)
+    settings_file = tmp_path / "config" / "settings.yaml"
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    offline_target = tmp_path / "offline-drive" / "settings.yaml"
+    symlink_or_skip(settings_file, offline_target)
+
+    # Boots 1 & 2 (offline): preserve the dangling symlink and keep cleanup disabled.
+    for _ in range(2):
+        bootstrap = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
+        assert settings_file.is_symlink()
+        assert not settings_file.exists()
+        assert bootstrap.loaded.document_error is not None
+        assert startup.trusted_idle_cleanup_days(bootstrap.loaded) == 0
+
+    # Boot 3 (online, external file has no migration ledger yet): startup migrations
+    # replace the healthy link, just like ordinary saves on main.
+    offline_target.parent.mkdir(parents=True, exist_ok=True)
+    offline_target.write_text("mutations:\n  snapshot:\n    max_idle_days: 90\n", encoding="utf-8")
+    online = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
+    assert not settings_file.is_symlink()
+    assert online.loaded.document_error is None
+    assert online.loaded.settings.mutation_snapshot_max_idle_days == 90
+
+    # Boot 4: the external target is independent after the ordinary migration
+    # replaced the link; editing it no longer changes the saved settings.
+    offline_target.write_text("mutations:\n  snapshot:\n    max_idle_days: 0\n", encoding="utf-8")
+    disabled = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
+    assert not settings_file.is_symlink()
+    assert disabled.loaded.document_error is None
+    assert disabled.loaded.settings.mutation_snapshot_max_idle_days == 90
+    assert startup.trusted_idle_cleanup_days(disabled.loaded) == 90
+
+
+def test_bootstrap_marks_dangling_config_dir_symlink_untrusted_with_online_sessions(monkeypatch, tmp_path):
+    """If ~/.chrys itself is an offline symlink while CHRYS_SESSION_ROOT_DIR is online, cleanup stays off."""
+    from tests.support.symlinks import symlink_or_skip
+
+    _isolate_startup(monkeypatch, tmp_path)
+    config_link = tmp_path / "config"
+    if config_link.exists():
+        config_link.rmdir()
+    offline_config = tmp_path / "offline-drive" / "chrys"
+    symlink_or_skip(config_link, offline_config, target_is_directory=True)
+    online_root = tmp_path / "online-sessions-root"
+    (online_root / "sessions").mkdir(parents=True)
+    monkeypatch.setenv("CHRYS_SESSION_ROOT_DIR", str(online_root))
+    monkeypatch.setenv("CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS", "30")
+
+    bootstrap = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
+    assert bootstrap.loaded.document_error is not None
+    assert startup.trusted_idle_cleanup_days(bootstrap.loaded) == 0
+
+
+def test_bootstrap_nested_non_mapping_mutations_snapshot_blocks_env_cleanup(monkeypatch, tmp_path):
+    """``mutations: {snapshot: false}`` in user YAML must block env-enabled cleanup."""
+    _isolate_startup(monkeypatch, tmp_path)
+    settings_file = tmp_path / "config" / "settings.yaml"
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    settings_file.write_text("mutations:\n  snapshot: false\n", encoding="utf-8")
+    monkeypatch.setenv("CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS", "30")
+
+    bootstrap = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
+    assert "mutations.snapshot" in bootstrap.loaded.unknown_keys
+    assert startup.trusted_idle_cleanup_days(bootstrap.loaded) == 0
+
+
+def test_bootstrap_invalid_user_yaml_leaf_blocks_env_cleanup(monkeypatch, tmp_path):
+    """A corrupted user YAML leaf for max_idle_days or session_root_dir still blocks env cleanup."""
+    _isolate_startup(monkeypatch, tmp_path)
+    settings_file = tmp_path / "config" / "settings.yaml"
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    settings_file.write_text("mutations:\n  snapshot:\n    max_idle_days:\n      typo: 1\n", encoding="utf-8")
+    monkeypatch.setenv("CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS", "7")
+
+    bootstrap = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
+    assert any(w.key == "mutations.snapshot.max_idle_days" for w in bootstrap.loaded.warnings)
+    assert startup.trusted_idle_cleanup_days(bootstrap.loaded) == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<<: {mutations: {snapshot: {max_idle_days: 0}}}\n<<: {mutations: {snapshot: {max_idle_days: 1}}}\n",
+        "mutations: {snapshot: {<<: {max_idle_days: 0}, <<: {max_idle_days: 1}}}\n",
+        "mutations:\n  snapshot:\n    max_idle_days: 0\n    max_idle_days: 1\n",
+        "mutations: bad\nmutations:\n  snapshot:\n    max_idle_days: 1\n",
+        "storage:\n  session_root_dir: ''\n  session_root_dir: ''\nmutations:\n  snapshot:\n    max_idle_days: 1\n",
+    ],
+)
+def test_bootstrap_migrations_preserve_duplicate_cleanup_gate(monkeypatch, tmp_path, text):
+    _isolate_startup(monkeypatch, tmp_path)
+    path = tmp_path / "config" / "settings.yaml"
+    path.write_text(text, encoding="utf-8")
+    for _ in range(2):
+        bootstrap = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
+        assert startup.trusted_idle_cleanup_days(bootstrap.loaded) == 0
+        assert any(
+            w.rejected and w.key in {"mutations.snapshot.max_idle_days", "storage.session_root_dir"}
+            for w in bootstrap.loaded.warnings
+        )
+
+
+@pytest.mark.parametrize("via_env", [False, True])
+def test_idle_cleanup_refuses_relative_session_root_across_cwds(monkeypatch, tmp_path, via_env: bool):
+    """A relative ``storage.session_root_dir`` must never authorize cleanup across working directories."""
+    from chrys.foundation.config.settings import configured_sessions_dir
+    from chrys.foundation.config.settings_store import resolve_cleanup_sessions_target
+    from chrys.foundation.platform.paths import dir_identity
+
+    _isolate_startup(monkeypatch, tmp_path)
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    (dir_a / "sessions").mkdir(parents=True)
+    (dir_b / "sessions").mkdir(parents=True)
+    settings_file = tmp_path / "config" / "settings.yaml"
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    if via_env:
+        settings_file.write_text("mutations:\n  snapshot:\n    max_idle_days: 7\n", encoding="utf-8")
+        monkeypatch.setenv("CHRYS_SESSION_ROOT_DIR", ".")
+    else:
+        monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+        settings_file.write_text(
+            "storage:\n  session_root_dir: .\nmutations:\n  snapshot:\n    max_idle_days: 7\n",
+            encoding="utf-8",
+        )
+
+    assert configured_sessions_dir(".") is None
+    assert resolve_cleanup_sessions_target(".") == ""
+
+    called: list[object] = []
+    monkeypatch.setattr(
+        "chrys.service.mutations.idle_cleanup.delete_idle_mutation_blobs",
+        lambda path, days, **_kwargs: called.append(path) or 0,
+    )
+
+    for cwd in (dir_a, dir_b):
+        monkeypatch.chdir(cwd)
+        bootstrap = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
+        assert startup.trusted_idle_cleanup_days(bootstrap.loaded) == 0
+        sessions_dir = cwd / "sessions"
+        ident = dir_identity(sessions_dir)
+        assert ident is not None
+        startup._clean_up_idle_mutations(7, ".", sessions_dir, ident)
+    assert called == []

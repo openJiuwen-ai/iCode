@@ -13,7 +13,7 @@ import pytest
 import chrys.orchestration.engine.engine as engine_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import Error, RollbackResult, UserRollback
+from chrys.foundation.events.types import Error, RollbackResult, UserRollback, Warning
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.engine.assembly import assemble_agent_engine
@@ -340,17 +340,33 @@ class TestRollbackFileRevert:
         engine.lifecycle.reset_session_to_welcome = _fake_reset  # type: ignore[assignment]
         monkeypatch.setattr(engine_services(engine).trajectory_recorder, "rollback", _fake_trajectory_rollback)
 
-        await engine._on_user_rollback(UserRollback(target_turn=0, revert_changes=True, selected_paths=["src/a.py"]))
+        await engine._on_user_rollback(
+            transition_command := UserRollback(target_turn=0, revert_changes=True, selected_paths=["src/a.py"])
+        )
 
         assert results == []
         assert tracker.rollback_calls == []
-        assert [error.code for error in errors] == ["rollback_reset_failed"]
-        assert errors[0].message == (
-            "Rollback to welcome could not reset the session because the session state is busy."
-        )
+        assert transition_command.result is not None
+        assert errors == []
+        assert [
+            error.code
+            for error in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Error) else []
+            )
+        ] == ["rollback_reset_failed"]
+        assert transition_command.result is not None
+        assert errors == []
+        assert ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[
+            0
+        ].message == ("Rollback to welcome could not reset the session because the session state is busy.")
         # The failed reset never commits, so the branch was never superseded.
         assert trajectory_rollback_calls == []
-        assert_display_message(errors[0], "rollback.reset_failed")
+        assert transition_command.result is not None
+        assert errors == []
+        assert_display_message(
+            ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[0],
+            "rollback.reset_failed",
+        )
 
 
 # ===========================================================================
@@ -416,13 +432,18 @@ async def test_rollback_welcome_lock_failure_does_not_revert_files(
     monkeypatch.setattr(engine_module, "SESSION_WRITE_LOCK_TIMEOUT_SECONDS", 0.0)
 
     with FileLock(lock_path):
-        await engine._on_user_rollback(UserRollback(target_turn=0, revert_changes=True, selected_paths=["src/a.py"]))
+        await engine._on_user_rollback(
+            transition_command := UserRollback(target_turn=0, revert_changes=True, selected_paths=["src/a.py"])
+        )
 
     assert tracker.rollback_calls == []
     assert events == []
-    assert [event.code for event in errors] == ["rollback_reset_failed"]
-    assert errors[0].message == ("Rollback to welcome could not reset the session because the session state is busy.")
-    assert_display_message(errors[0], "rollback.reset_failed")
+    assert errors == []
+    assert transition_command.result.error.code == "rollback_reset_failed"
+    assert transition_command.result.error.message == (
+        "Rollback to welcome could not reset the session because the session state is busy."
+    )
+    assert_display_message(transition_command.result.error, "rollback.reset_failed")
     assert engine.session_generation == 0
     assert engine.turns.turn_state.lease.prompt_admission_closed is False
 
@@ -478,3 +499,100 @@ async def test_rollback_reverts_explicit_turn_ids_above_target(
 
     assert tracker.rollback_calls == [({3}, None)]
     assert restore_calls == [("rb_test", False)]
+
+
+@pytest.mark.parametrize("target_turn", [0, 1])
+@pytest.mark.parametrize("backup_failure", ["missing", "read_eio"])
+@pytest.mark.parametrize("move", [False, True])
+@pytest.mark.parametrize("revert_files", [False, True])
+async def test_missing_backups_refuse_before_commit_and_keep_later_turn_recoverable(
+    tmp_path: Path,
+    target_turn: int,
+    monkeypatch: pytest.MonkeyPatch,
+    backup_failure: str,
+    move: bool,
+    revert_files: bool,
+    *,
+    engine_services,
+) -> None:
+    engine = _make_engine(tmp_path, engine_services=engine_services)
+    store = await seed_turns(engine, 3, engine_services=engine_services)
+    engine.lifecycle.on_session_restore = fake_restore_factory(engine, store, engine_services=engine_services)
+    snapshots = SnapshotStore(tmp_path / "mutation_store")
+    tracker = MutationTracker(snapshots)
+    a = tmp_path / "a.txt"
+    b = tmp_path / "b.txt"
+    a.write_text("A0", encoding="utf-8")
+    b.write_text("B0", encoding="utf-8")
+    tracker.start_turn(2)
+    destination = tmp_path / "moved.txt" if move else a
+    first = tracker.record(
+        str(destination),
+        MutationOp.MOVE if move else MutationOp.MODIFY,
+        MutationSource.EDIT_FILE,
+        "first",
+        old_path=str(a) if move else None,
+    )
+    assert first is not None
+    if not move:
+        assert first.before_hash is not None
+    if move:
+        a.rename(destination)
+    destination.write_text("A1", encoding="utf-8")
+    tracker.record_after(first)
+    # Simulate cleanup of the older turn while preserving the original ledger.
+    if backup_failure == "missing":
+        for blob in snapshots.mutations_dir.iterdir():
+            blob.unlink()
+    else:
+        from tests.support.mutation_blobs import fail_blob_reads
+
+        fail_blob_reads(monkeypatch, set(snapshots.mutations_dir.iterdir()))
+    tracker.start_turn(3)
+    newer = tracker.record(str(b), MutationOp.MODIFY, MutationSource.EDIT_FILE, "newer")
+    assert newer is not None and newer.before_hash is not None
+    b.write_text("B1", encoding="utf-8")
+    tracker.record_after(newer)
+    engine.session.mutation_tracker = tracker
+    session_file = store.session_dir("rb_test") / "session.json"
+    original = session_file.read_bytes()
+    ledger_before = tracker.serialize()
+    history = list(engine_services(engine).history.state["messages"])
+    warnings: list[Warning] = []
+    results: list[RollbackResult] = []
+    await _collect_events(engine.event_bus, Warning, warnings)
+    await _collect_events(engine.event_bus, RollbackResult, results)
+
+    selected_paths = None if revert_files else []
+    transition_command = UserRollback(target_turn=target_turn, revert_changes=True, selected_paths=selected_paths)
+    await engine._on_user_rollback(transition_command)
+
+    assert transition_command.result is not None
+    if not revert_files:
+        assert transition_command.result.error is None
+        assert engine.session.turn_number == target_turn
+        assert destination.read_text(encoding="utf-8") == "A1"
+        assert b.read_text(encoding="utf-8") == "B1"
+        return
+
+    assert results == []
+    assert tracker.serialize() == ledger_before
+    assert destination.read_text(encoding="utf-8") == "A1"
+    if move:
+        assert not a.exists()
+    assert warnings == []
+    assert transition_command.result is not None
+    assert isinstance(transition_command.result.error, Warning)
+    assert transition_command.result.error.code == "rollback_backup_removed"
+    assert b.read_text(encoding="utf-8") == "B1"
+    assert (snapshots.mutations_dir / newer.before_hash).is_file()
+    assert session_file.read_bytes() == original
+    assert engine_services(engine).history.state["messages"] == history
+    assert engine.session.turn_number == 3
+    assert {t.turn_id for t in tracker.get_all_turns()} == {2, 3}
+    assert (store.session_dir("rb_test") / "snapshots" / "turn_2.json").is_file()
+
+    await engine._on_user_rollback(UserRollback(target_turn=2, revert_changes=True))
+
+    assert b.read_text(encoding="utf-8") == "B0"
+    assert len(results) == 1

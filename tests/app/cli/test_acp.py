@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import io
 import logging
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -169,7 +171,12 @@ async def test_run_command_wires_buddy_callback_and_approval_timeout(
         def load_all(self) -> None:
             return None
 
+    sessions_root = Path("sessions")
+    sessions_root_identity = (1, 2)
+
     class _Manager:
+        state_store = SimpleNamespace(sessions_root=sessions_root, sessions_root_identity=sessions_root_identity)
+
         def __init__(self, **kwargs: Any) -> None:
             captured["manager_kwargs"] = kwargs
 
@@ -178,15 +185,32 @@ async def test_run_command_wires_buddy_callback_and_approval_timeout(
 
     class _Server:
         def __init__(
-            self, manager: _Manager, *, initial_vision: bool, permission_timeout_seconds: float, startup_warnings: tuple
+            self,
+            manager: _Manager,
+            *,
+            initial_vision: bool,
+            permission_timeout_seconds: float,
+            startup_warnings: tuple,
+            on_session_opened,
         ) -> None:
+            captured["on_session_opened"] = on_session_opened
             captured["server_manager"] = manager
             captured["initial_vision"] = initial_vision
             captured["permission_timeout_seconds"] = permission_timeout_seconds
 
     async def _run_agent(server: _Server) -> None:
+        assert cleanup_calls == []
+        captured["on_session_opened"]()
         captured["server"] = server
 
+    cleanup_calls = []
+    monkeypatch.setattr(
+        acp_cli,
+        "start_idle_mutation_cleanup",
+        lambda loaded, sessions_dir, *, opened_identity=None: cleanup_calls.append(
+            (loaded, sessions_dir, opened_identity)
+        ),
+    )
     loaded = load_settings()
     monkeypatch.setattr(acp_cli, "_prepare_runtime", lambda: (loaded, ()))
     monkeypatch.setattr(acp_cli, "AgentProfileRegistry", _Registry)
@@ -203,6 +227,7 @@ async def test_run_command_wires_buddy_callback_and_approval_timeout(
     assert captured["permission_timeout_seconds"] == approval_timeout
     assert captured["initial_vision"] is False
     assert captured["shutdown"] is True
+    assert cleanup_calls == [(captured["manager_kwargs"]["loaded_settings"], sessions_root, sessions_root_identity)]
 
 
 @pytest.mark.parametrize("listen_fails", [False, True])

@@ -646,6 +646,8 @@ async def test_pre_controller_hook_cancellation_keeps_terminal_audit_discoverabl
 
     envelope = json.loads((sessions_dir(tmp_path) / starts[0].sub_agent_log_file).read_text(encoding="utf-8"))
     assert envelope["meta"]["status"] == "cancelled"
+    assert envelope["meta"]["last_error"] == "cancelled"
+    assert envelope["meta"]["result_preview"] == ""
     assert envelope["meta"]["ended_at"]
 
 

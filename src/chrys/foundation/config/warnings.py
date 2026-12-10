@@ -137,7 +137,17 @@ _DORMANT_SOURCE_MESSAGES: Mapping[str, tuple[str, MessageDef]] = {
     "workdir.skills_enabled": ("workdir_skills_dormant", _WORKDIR_SKILLS_DORMANT),
 }
 
+_REJECTED_IDLE_CONFIRMATION = msg(
+    "settings.rejected.idle_cleanup_confirmation_required",
+    fallback="Ignoring {source}={raw}: confirm idle backup cleanup before applying this change.",
+)
+_DUPLICATE_YAML_KEY = msg(
+    "settings.rejected.duplicate_yaml_key",
+    fallback="{source} is specified more than once. Resolve the duplicate before enabling idle backup cleanup.",
+)
 _REASON_MESSAGES: Mapping[CoerceReason, MessageDef] = {
+    CoerceReason.DUPLICATE_YAML_KEY: _DUPLICATE_YAML_KEY,
+    CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED: _REJECTED_IDLE_CONFIRMATION,
     CoerceReason.EXPECTED_BOOL: _REJECTED_BOOL,
     CoerceReason.EXPECTED_INT: _REJECTED_INT,
     CoerceReason.EXPECTED_NON_NEGATIVE_INT: _REJECTED_NON_NEGATIVE_INT,
@@ -196,7 +206,7 @@ def warning_display_message(warning: SettingsWarning) -> MessageRef:
         return definition.bind(source=source, raw=outcome.raw, choices=DisplaySequence(outcome.choices))
     if reason in (CoerceReason.BELOW_MINIMUM, CoerceReason.ABOVE_MAXIMUM):
         return definition.bind(source=source, raw=outcome.raw, limit=_render_limit(outcome.limit))
-    if reason is CoerceReason.NOT_ALLOWED_IN_WORKDIR:
+    if reason in (CoerceReason.NOT_ALLOWED_IN_WORKDIR, CoerceReason.DUPLICATE_YAML_KEY):
         # The key is the problem, not its value — echoing what a repository
         # tried to set would only lend it column inches.
         return definition.bind(source=source)

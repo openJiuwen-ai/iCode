@@ -131,11 +131,17 @@ If iCode cannot save a backup during upgrade, it leaves the older trust keys in 
 
 #### Diagnostics
 
+For model and MCP connection failures, routine logs record error types and available status codes. See the app's error message for details.
+
 | Setting | Effect and notes | Takes effect |
 | --- | --- | --- |
-| Capture raw model HTTP requests | Records model requests and responses for troubleshooting. **Logs may contain API keys, complete prompts, and model responses in plain text.** Enable this only while troubleshooting and protect the log files. When finished, turn it off promptly and restart iCode. The log file, `llm_raw_http.jsonl`, is stored in the current session folder; see [Find the session ID and storage location](../daily-use/sessions.md#find-the-session-id-and-storage-location). | After restart |
+| Capture raw model HTTP requests | Records model requests and responses for troubleshooting. | After restart |
 
-After enabling raw capture, fully quit and restart iCode, resume the affected session, and send a request. The log is created when that request is sent; enabling the checkbox does not capture requests from the current process.
+**Logs may contain full prompts, model responses, and plaintext credentials.** iCode masks recognized authentication headers and sensitive URL parameters. Keep both new and older logs private.
+
+Enable this setting only while troubleshooting. Restart iCode, resume the affected session, and send a message to create `llm_raw_http.jsonl` in the [current session folder](../daily-use/sessions.md#find-the-session-id-and-storage-location). When finished, turn it off and restart iCode.
+
+If iCode cannot restrict the log file to your account, it logs a warning and skips the write. The model request continues.
 
 iCode uses structured error details to distinguish a rejected request from a temporary service failure, even when a gateway rewrites the HTTP status. The chat error retains the provider's explanation. Known content-filter and account-quota rejections stop iCode's automatic retry loop; the provider SDK may already have retried the HTTP request before returning the error.
 
@@ -181,6 +187,14 @@ For telemetry data types, storage locations, endpoint precedence, and collector 
 | Setting | Effect and notes | Takes effect |
 | --- | --- | --- |
 | Rollback snapshots to keep | Sets the maximum number of rollback snapshots kept per session. iCode creates a snapshot before it starts processing each newly submitted prompt; older snapshots are deleted automatically when the limit is exceeded. Snapshots are stored in the session folder's `snapshots` subdirectory. Keeping more snapshots lets `/rollback` return to more earlier session states, but uses more disk space. | On close |
+
+#### File backups
+
+| Setting | Effect and notes | Takes effect |
+| --- | --- | --- |
+| Cleanup after (days) | When set to a positive number of days and a session has not been used for that long (last saved or closed cleanly), iCode deletes the session's `mutations/` file backups on startup of the TUI (including `icode serve`), `icode run`, or `icode acp` (after the first successful session open), and `icode workflow run` (after the first accepted run). Sessions, conversation history, and per-turn `/rollback` snapshots are never deleted; only file restoration and diff content previews for those old sessions are removed. Deleted backups cannot be restored. Default `0` disables idle cleanup. | After restart |
+
+Enabling cleanup, shortening its retention, or changing its directory while enabled asks for confirmation showing the session directory and number of inactive days. Ambiguous duplicate YAML cleanup or storage keys disable trusted cleanup; saving an unrelated setting is allowed if normalization leaves cleanup disabled.
 
 ### Tools
 

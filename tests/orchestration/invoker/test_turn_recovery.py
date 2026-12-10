@@ -295,7 +295,11 @@ async def test_admission_errors_finalize_and_save_once(
         target = "run" if site == "backend_run" else "validate"
         original = backend.run if site == "backend_run" else backend.validate
         monkeypatch.setattr(
-            backend, target, create_autospec(original, side_effect=errors[error_name]("admission denied"))
+            backend,
+            target,
+            create_autospec(
+                original, side_effect=errors[error_name]("admission denied; X-Api-Key: sample-admission-key")
+            ),
         )
         save = engine.writer.save_current_session
         saved = create_autospec(save, side_effect=save)
@@ -304,8 +308,11 @@ async def test_admission_errors_finalize_and_save_once(
         await engine.wait_for_run_task()
         assert not engine_services(engine).fsm.is_running()
         assert engine.current.loaded.bindings.state.run_failed is True
-        assert engine.current.loaded.bindings.state.last_error == "admission denied"
-        assert "Turn admission failed: admission denied" in caplog.text
+        assert engine.current.loaded.bindings.state.last_error == "admission denied; X-Api-Key: sample-admission-key"
+        records = [record for record in caplog.records if record.getMessage().startswith("Turn admission failed:")]
+        assert len(records) == 1
+        assert records[0].getMessage() == f"Turn admission failed: {error_name}"
+        assert records[0].exc_info is None
         assert engine.execution_busy() is False
         # A fresh prompt saves the committed previous-turn cleanup before
         # request validation; the rejected pass still finalizes exactly once.

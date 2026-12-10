@@ -653,6 +653,11 @@ class ToolEventMiddleware(FunctionMiddleware):
                             raise
                         if mut_result.file_snapshot is not None:
                             metadata["file_snapshot"] = mut_result.file_snapshot
+                        if mut_result.file_before_missing or mut_result.file_after_missing:
+                            metadata["file_snapshot_missing"] = (
+                                mut_result.file_before_missing,
+                                mut_result.file_after_missing,
+                            )
                         if mut_result.file_operation is not None:
                             metadata["file_mutation_op"] = mut_result.file_operation
                         if mut_result.file_bytes_changed is not None:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import itertools
 import logging
 from asyncio import Lock
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import nullcontext
 from fractions import Fraction
 from functools import partial
@@ -551,7 +551,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         mounted = super().mount(*widgets, **kwargs)
         if transcript and self._rollback_preview_start is not None:
             self.call_after_refresh(self._extend_rollback_preview, widgets)
-        if transcript and any(widget.display for widget in widgets):
+        if transcript and any(
+            widget.display or self._process_controller.guide_owner_of(widget) is not None for widget in widgets
+        ):
             # Registered as children already: new output hides the row before it paints. A tool group mounts hidden
             # until its first call, and hides the row as it starts.
             self._sync_waiting_row()
@@ -620,14 +622,17 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         return waits_after(last)
 
     def _waiting_occurrence(self, row: LiveProcessRow) -> int:
-        # A folded preview represents its latest member while that member is hidden.
-        if (
-            (member := row.latest) is not None
-            and not member.display
-            and (stamp := self.transcript_occurrence(member)) is not None
-        ):
-            return stamp
-        return self._transcript_occurrences.get(row, 0)
+        # A folded preview represents the newest hidden activity it covers.
+        latest = self._transcript_occurrences.get(row, 0)
+        for member in (row.latest, row.answering):
+            if (
+                member is not None
+                and not member.display
+                and (stamp := self.transcript_occurrence(member)) is not None
+                and stamp > latest
+            ):
+                latest = stamp
+        return latest
 
     def record_transcript_occurrences(self, widgets: Iterable[Widget]) -> None:
         """Record live arrival order or raw replay order before display placement."""
@@ -1680,6 +1685,11 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
             await remove_shielded(widget)
             self._sync_waiting_row()
 
+    def clear_selection_for(self, widgets: Collection[Widget]) -> None:
+        """Retire a selection and its quote offer before *widgets* hide."""
+        if widgets:
+            self._clear_selection_touching(lambda node: node in widgets)
+
     def _clear_selection_touching(self, removes: Callable[[DOMNode], bool]) -> None:
         """Retire a selection and its quote offer before any of its widgets go away."""
         if not self.is_attached:
@@ -2476,7 +2486,8 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         folds: list[ToolGroup | StreamedMarkdownMessage | ContextFoldWidget] = [
             group for group in self.query(ToolGroup) if not group.collapse_locked
         ]
-        # Thinking that still streams keeps the state it has; an answer never folds here.
+        # Thinking that still streams keeps its own state; a final answer never folds here, while a provisional
+        # reply attached to an active live process row folds and opens with that row.
         folds.extend(message for message in self.query(StreamedMarkdownMessage) if message.foldable)
         folds.extend(marker for marker in self.query(ContextFoldWidget) if marker.has_summary())
         processes_collapsed = self._process_controller.folds_collapsed()

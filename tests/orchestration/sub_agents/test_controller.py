@@ -1625,11 +1625,11 @@ async def test_request_retry_ignored_when_not_paused():
 
 
 @pytest.mark.asyncio
-async def test_persists_pause_record_and_cleans_up_on_abort(tmp_path):
+async def test_persists_pause_record_and_cleans_up_on_abort(tmp_path, caplog):
     """A paused controller should write a json record under persist_dir
     and queue it for post-save cleanup on terminal exit."""
     bus = EventBus()
-    agent = _ScriptedAgent(outcomes=[RuntimeError("borked")])
+    agent = _ScriptedAgent(outcomes=[RuntimeError("borked; X-Api-Key: sample-pause-value")])
     queued: list[Path | None] = []
 
     ctrl = kernel_shell(
@@ -1675,6 +1675,8 @@ async def test_persists_pause_record_and_cleans_up_on_abort(tmp_path):
     ctrl.request_abort()
     await run_task
 
+    assert data["last_error"] == "borked; X-Api-Key: <redacted>"
+    assert "sample-pause-value" not in caplog.text
     assert queued == [persist_file]
     assert persist_file.exists()
 

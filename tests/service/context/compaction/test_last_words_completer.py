@@ -320,20 +320,25 @@ async def test_completer_transient_failure_retries_then_succeeds(tmp_path, monke
 @pytest.mark.parametrize(
     ("completer_result", "expected_completer_calls"),
     [
-        pytest.param(ConnectionError("still down"), 3, id="retry_budget_exhausted"),
+        pytest.param(ConnectionError("still down; X-Api-Key: sample-provider-value"), 3, id="retry_budget_exhausted"),
         pytest.param(
-            RuntimeError("400: prompt is too long: 210000 tokens > 200000 maximum"),
+            RuntimeError("400: prompt is too long: 210000 tokens > 200000 maximum; X-Api-Key: sample-provider-value"),
             1,
             id="context_window_rejection",
         ),
-        pytest.param(LastWordsToolCallError("tool call in summarization response"), 3, id="illegal_tool_calls"),
-        pytest.param(ValueError("malformed request"), 1, id="non_retryable_error"),
+        pytest.param(
+            LastWordsToolCallError("tool call in summarization response; X-Api-Key: sample-provider-value"),
+            3,
+            id="illegal_tool_calls",
+        ),
+        pytest.param(ValueError("malformed request; X-Api-Key: sample-provider-value"), 1, id="non_retryable_error"),
         pytest.param("   ", 3, id="empty_responses"),
     ],
 )
 async def test_completer_failure_demotes_to_fallback(
     tmp_path,
     monkeypatch,
+    caplog,
     completer_result: object,
     expected_completer_calls: int,
 ) -> None:
@@ -362,6 +367,11 @@ async def test_completer_failure_demotes_to_fallback(
     assert out == structured_note()
     assert len(completer.calls) == expected_completer_calls
     assert fallback.calls == 1
+    if isinstance(completer_result, Exception):
+        diagnostic_text = "".join(path.read_text(encoding="utf-8") for path in tmp_path.glob("last_words_*.log"))
+        assert "X-Api-Key" not in caplog.text
+        assert "X-Api-Key: <redacted>" in diagnostic_text
+        assert "sample-provider-value" not in caplog.text + diagnostic_text
 
 
 async def test_last_words_backs_off_on_429_too_many_tokens(tmp_path, monkeypatch) -> None:

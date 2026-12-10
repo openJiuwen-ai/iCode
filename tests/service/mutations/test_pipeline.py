@@ -12,7 +12,7 @@ import pytest
 
 from chrys.service.mutations.pipeline import (
     MutationContext,
-    _read_file_snapshot,
+    _read_file_snapshot_with_status,
     _read_shell_snapshots,
     finalize_mutation_tracking,
     prepare_mutation_tracking,
@@ -28,7 +28,7 @@ from chrys.service.mutations.types import (
 )
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
 
-# ──────────────── _read_file_snapshot ─────────────────────────────────
+# ──────────────── _read_file_snapshot_with_status ─────────────────────────────────
 
 
 def _make_mutation(
@@ -55,39 +55,39 @@ def _make_tracker(blobs: dict[str, bytes]) -> SimpleNamespace:
     return SimpleNamespace(store=store)
 
 
-def test_read_file_snapshot_basic() -> None:
+def test_read_file_snapshot_with_status_basic() -> None:
     tracker = _make_tracker({"aaa": b"before content", "bbb": b"after content"})
     mutation = _make_mutation()
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("before content", "after content")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("before content", "after content", False, False)
 
 
-def test_read_file_snapshot_no_before_hash() -> None:
+def test_read_file_snapshot_with_status_no_before_hash() -> None:
     tracker = _make_tracker({"bbb": b"after"})
     mutation = _make_mutation(before_hash=None)
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("", "after")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("", "after", False, False)
 
 
-def test_read_file_snapshot_no_after_hash() -> None:
+def test_read_file_snapshot_with_status_no_after_hash() -> None:
     tracker = _make_tracker({"aaa": b"before"})
     mutation = _make_mutation(after_hash=None)
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("before", "")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("before", "", False, False)
 
 
-def test_read_file_snapshot_both_none() -> None:
+def test_read_file_snapshot_with_status_both_none() -> None:
     tracker = _make_tracker({})
     mutation = _make_mutation(before_hash=None, after_hash=None)
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("", "")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("", "", False, False)
 
 
-def test_read_file_snapshot_blob_missing_returns_empty() -> None:
+def test_read_file_snapshot_with_status_blob_missing_returns_empty() -> None:
     tracker = _make_tracker({})  # no blobs at all
     mutation = _make_mutation(before_hash="missing", after_hash="also_missing")
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("", "")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("", "", True, True)
 
 
 async def test_finalize_mutation_tracking_reports_file_operation(tmp_path) -> None:

@@ -80,7 +80,8 @@ async def test_restore_updates_only_the_registry_paired_with_the_session_store(w
     engine = await workspace_case(destination, store=isolated)
     restore = SessionRestore(session_id=session_id, primary_cwd=str(destination), require_leave_confirmation=False)
     async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as events:
-        await engine.event_bus.publish(restore, raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := restore), raise_handler_errors=True)
+    assert transition_command.result is not None and transition_command.result.error is None
     (restored,) = events
     assert isinstance(restored, SessionRestored)
     assert engine.workspace.primary_cwd == str(destination)
@@ -90,7 +91,9 @@ async def test_restore_updates_only_the_registry_paired_with_the_session_store(w
     assert global_path.read_bytes() == before
 
     engine = await workspace_case(destination, store=active)
-    await engine.event_bus.publish(SessionRestore(session_id=session_id), raise_handler_errors=True)
+    await engine.event_bus.publish(
+        (transition_command := SessionRestore(session_id=session_id)), raise_handler_errors=True
+    )
     assert engine.workspace.primary_cwd == str(active_cwd)
     assert engine.workspace.name == "Active"
     assert engine.history_messages[0].text == "Active"
@@ -103,7 +106,7 @@ async def test_implicit_new_survives_membership_write_failure(workspace_case, mo
 
     with monkeypatch.context() as failure:
         failure.setattr(registry_module, "atomic_write_text", registry_disk_full)
-        await engine.event_bus.publish(SessionNew(), raise_handler_errors=True)
+        await engine.event_bus.publish((SessionNew()), raise_handler_errors=True)
 
     assert engine.workspace.id == workspace.id
     assert registry.snapshot().workspace_id_for_session(engine.session_id) is None
@@ -145,7 +148,7 @@ async def test_workspace_operations_leave_saved_conversation_bytes_and_mtime_unc
     assert_unchanged()
 
     await engine.event_bus.publish(
-        WorkspaceChange(require_leave_confirmation=False, workspace_operation=WorkspaceOperation.UNSPECIFY),
+        (WorkspaceChange(require_leave_confirmation=False, workspace_operation=WorkspaceOperation.UNSPECIFY)),
         raise_handler_errors=True,
     )
     assert_unchanged()
@@ -180,16 +183,22 @@ async def test_registry_failure_refuses_membership_operation_and_keeps_user_work
         failure.setattr(registry_module, "atomic_write_text", registry_disk_full)
         async with capture_event_sequence(engine.event_bus, Error) as errors:
             await engine.event_bus.publish(
-                WorkspaceChange(
-                    require_leave_confirmation=False,
-                    workspace_operation=operation,
-                    workspace_id=other.id if operation is WorkspaceOperation.SELECT else None,
+                (
+                    transition_command := WorkspaceChange(
+                        require_leave_confirmation=False,
+                        workspace_operation=operation,
+                        workspace_id=other.id if operation is WorkspaceOperation.SELECT else None,
+                    )
                 ),
                 raise_handler_errors=True,
             )
 
-    assert [error.code for error in errors] == ["workspace_selection_failed"]
-    assert "registry disk full" in errors[0].message
+    assert errors == []
+    assert transition_command.result is not None
+    assert [error.code for error in [transition_command.result.error]] == ["workspace_selection_failed"]
+    assert errors == []
+    assert transition_command.result is not None
+    assert "registry disk full" in [transition_command.result.error][0].message
     assert engine.session_id == sid
     assert (engine.workspace.id, engine.workspace.primary_cwd) == (current.id, str(root))
     assert saved.read_bytes() == before
@@ -251,7 +260,7 @@ async def test_workspace_fork_does_not_overwrite_a_selection_after_child_publica
             assert not registry.snapshot().maps_session(child)
             restore = workspace_restore(child, selected.id)
             async with capture_event_sequence(other_window.event_bus, Error, SessionRestored) as events:
-                await other_window.event_bus.publish(restore, raise_handler_errors=True)
+                await other_window.event_bus.publish((restore), raise_handler_errors=True)
             (restored,) = events
             assert isinstance(restored, SessionRestored)
             assert restored.session_id == child

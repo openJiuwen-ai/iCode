@@ -198,3 +198,5 @@ icode run "根据上一轮的结果，补充缺少的测试" --agent Code -s <se
 | `2` | 命令行参数无效，例如缺少 `--agent`，或同时提供或均未提供提示词和 `--task`。用法说明以纯文本写入标准错误，即使指定了 `--json` 也是如此。 |
 | `124` | 内部操作超时。`icode run` 不限制任务的总运行时间。 |
 | `130` | 运行被中断。 |
+
+`icode run -s <id> --json` 恢复失败时（包括历史已读入但运行时未能启动），退出码为 1，并在错误中返回具体 `code`（如 `session_restore_failed`、`workspace_membership_saved_open_failed`）、目标会话的规范 `session_id` 以及可用的配置修复提示。

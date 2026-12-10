@@ -30,7 +30,7 @@ from chrys.foundation.trajectory.writer import EmitResult
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import HookManager, check_operation
 from chrys.service.hooks.operation import HookOperation
-from chrys.service.hooks.outbox import DONE, FAILED, OutboxJob
+from chrys.service.hooks.outbox import DONE, FAILED, PENDING, OutboxJob
 from chrys.service.hooks.runner import HookResult
 from chrys.service.hooks.schema import (
     HookArgMatch,
@@ -47,6 +47,7 @@ from chrys.service.trajectory.session import SessionStartInfo, SessionTrajectory
 from tests.service.trajectory._fakes import FakeSink, make_context
 from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.stopped_child import STOPS_ITSELF
+from tests.support.symlinks import symlink_or_skip
 from tests.support.trajectory_invariants import assert_trajectory_file_accounted, assert_trajectory_operation_settlement
 from tests.support.waiting import wait_until
 
@@ -1835,3 +1836,143 @@ async def test_an_unreadable_result_file_still_discards_the_whole_file(hooks_dir
 
     assert decision.blocked is False
     assert decision.system_reminders == []
+
+
+@pytest.mark.asyncio
+async def test_recover_outbox_defers_pending_job_from_failed_workdir_source_before_max_retries(hooks_dir: Path) -> None:
+    failed_workdir_path = "/project/.chrys/hooks/hooks.yaml"
+    global_hook = _hook(hook_id="g1", event=HookEvent.AFTER_TURN, mode="async", delivery="durable")
+    mgr = HookManager(
+        file=MergedHooksFile(
+            global_=HooksFile(hooks=[global_hook], source="/config/hooks/hooks.yaml"),
+            hooks=[global_hook],
+            settings=HookSettings(outbox_retry_age_seconds=0.0, outbox_max_retries=2),
+        ),
+        hooks_dir=hooks_dir,
+        failed_sources=[("workdir", failed_workdir_path)],
+    )
+    job = mgr._outbox.write_pending(
+        hook_id="w1",
+        event=str(HookEvent.AFTER_TURN),
+        payload={"event": str(HookEvent.AFTER_TURN)},
+        hook_source="workdir",
+        hook_source_path=failed_workdir_path,
+    )
+    pending_file = hooks_dir / "outbox" / PENDING / f"{job.job_id}.json"
+    record = json.loads(pending_file.read_text(encoding="utf-8"))
+    record["retries"] = 2
+    pending_file.write_text(json.dumps(record), encoding="utf-8")
+
+    queued = await mgr.recover_outbox()
+
+    assert queued == 0
+    assert pending_file.exists()
+    assert list((hooks_dir / "outbox" / FAILED).glob("*.json")) == []
+
+
+@pytest.mark.asyncio
+async def test_recover_outbox_defers_legacy_job_without_source_when_any_source_failed(hooks_dir: Path) -> None:
+    global_hook = _hook(hook_id="g1", event=HookEvent.AFTER_TURN, mode="async", delivery="durable")
+    mgr = HookManager(
+        file=MergedHooksFile(
+            global_=HooksFile(hooks=[global_hook], source="/config/hooks/hooks.yaml"),
+            hooks=[global_hook],
+            settings=HookSettings(outbox_retry_age_seconds=0.0),
+        ),
+        hooks_dir=hooks_dir,
+        failed_sources=[("workdir", "/project/.chrys/hooks/hooks.yaml")],
+    )
+    job = mgr._outbox.write_pending(
+        hook_id="legacy-hook",
+        event=str(HookEvent.AFTER_TURN),
+        payload={"event": str(HookEvent.AFTER_TURN)},
+        hook_source="",
+    )
+
+    queued = await mgr.recover_outbox()
+
+    assert queued == 0
+    assert (hooks_dir / "outbox" / PENDING / f"{job.job_id}.json").exists()
+    assert list((hooks_dir / "outbox" / FAILED).glob("*.json")) == []
+
+
+@pytest.mark.asyncio
+async def test_recover_outbox_defers_workdir_job_under_broken_symlink_parent_dir(
+    hooks_dir: Path, tmp_path: Path
+) -> None:
+    mounted = tmp_path / "mounted_disk" / "proj_chrys"
+    mounted.mkdir(parents=True)
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir()
+    symlink_or_skip(proj_dir / ".chrys", mounted, target_is_directory=True)
+    mounted.rmdir()
+    (tmp_path / "mounted_disk").rmdir()
+
+    global_hook = _hook(hook_id="g1", event=HookEvent.AFTER_TURN, mode="async", delivery="durable")
+    mgr = HookManager(
+        file=MergedHooksFile(
+            global_=HooksFile(hooks=[global_hook], source="/config/hooks/hooks.yaml"),
+            hooks=[global_hook],
+            settings=HookSettings(outbox_retry_age_seconds=0.0),
+        ),
+        hooks_dir=hooks_dir,
+        failed_sources=[("workdir", str(proj_dir / ".chrys"))],
+    )
+    symlink_job = mgr._outbox.write_pending(
+        hook_id="w1",
+        event=str(HookEvent.AFTER_TURN),
+        payload={"event": str(HookEvent.AFTER_TURN)},
+        hook_source="workdir",
+        hook_source_path=str(proj_dir / ".chrys" / "hooks" / "hooks.yaml"),
+    )
+    resolved_job = mgr._outbox.write_pending(
+        hook_id="w2",
+        event=str(HookEvent.AFTER_TURN),
+        payload={"event": str(HookEvent.AFTER_TURN)},
+        hook_source="workdir",
+        hook_source_path=str(mounted / "hooks" / "hooks.yaml"),
+    )
+    unrelated_job = mgr._outbox.write_pending(
+        hook_id="w3",
+        event=str(HookEvent.AFTER_TURN),
+        payload={"event": str(HookEvent.AFTER_TURN)},
+        hook_source="workdir",
+        hook_source_path=str(tmp_path / "other-project" / ".chrys" / "hooks" / "hooks.yaml"),
+    )
+
+    queued = await mgr.recover_outbox()
+
+    assert queued == 0
+    assert (hooks_dir / "outbox" / PENDING / f"{symlink_job.job_id}.json").exists()
+    assert (hooks_dir / "outbox" / PENDING / f"{resolved_job.job_id}.json").exists()
+    assert not (hooks_dir / "outbox" / PENDING / f"{unrelated_job.job_id}.json").exists()
+    assert (hooks_dir / "outbox" / FAILED / f"{unrelated_job.job_id}.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_recover_outbox_defers_global_job_when_global_source_failed_with_parent_path(
+    hooks_dir: Path, tmp_path: Path
+) -> None:
+    workdir_hook = _hook(hook_id="w1", event=HookEvent.AFTER_TURN, mode="async", delivery="durable")
+    mgr = HookManager(
+        file=MergedHooksFile(
+            workdir=HooksFile(hooks=[workdir_hook], source="/project/.chrys/hooks/hooks.yaml"),
+            hooks=[workdir_hook],
+            settings=HookSettings(outbox_retry_age_seconds=0.0),
+        ),
+        hooks_dir=hooks_dir,
+        failed_sources=[("global", str(tmp_path / "home" / ".chrys"))],
+    )
+    job = mgr._outbox.write_pending(
+        hook_id="g1",
+        event=str(HookEvent.AFTER_TURN),
+        payload={"event": str(HookEvent.AFTER_TURN)},
+        hook_source="global",
+        hook_source_path=str(tmp_path / "unmounted" / ".chrys" / "hooks" / "hooks.yaml"),
+    )
+
+    queued = await mgr.recover_outbox()
+
+    assert queued == 0
+    assert (hooks_dir / "outbox" / PENDING / f"{job.job_id}.json").exists()
+    assert list((hooks_dir / "outbox" / FAILED).glob("*.json")) == []

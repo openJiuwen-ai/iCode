@@ -20,7 +20,6 @@ from chrys.app.workspace_commands import (
     WORKSPACE,
     WORKSPACE_CREATED,
     WORKSPACE_EDIT_APPLIES_ON_REOPEN,
-    WORKSPACE_UPDATE_FAILED,
     WorkspaceCommand,
     WorkspaceCommandReply,
     delete_workspace_request,
@@ -30,8 +29,9 @@ from chrys.app.workspace_commands import (
     parse_workspace_command,
     workspace_change,
 )
-from chrys.foundation.events.types import SessionNew, WorkspaceChange, WorkspaceChangeFinished, WorkspaceOperation
-from chrys.foundation.i18n import MessageRef
+from chrys.foundation.errors.display import with_display_hint
+from chrys.foundation.events.types import SessionNew, SessionTransitionResult, WorkspaceChange, WorkspaceOperation
+from chrys.foundation.i18n import DisplayBlock, DisplayJoined, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.workspace import WorkingDir, WorkspaceConfirmation, same_directory
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -53,6 +53,9 @@ if TYPE_CHECKING:
     from chrys.foundation.models.workspace import Workspace
     from chrys.foundation.models.workspace_operations import WorkspaceDefinitionEdit
     from chrys.service.workspaces.registry import RegistrySnapshot, WorkspaceRegistry
+
+
+_WORKSPACE_UPDATE_DIAGNOSTIC = msg("tui.workspace.update_diagnostic", fallback="{detail}", multiline=True)
 
 
 class WorkspacePickerController:
@@ -77,7 +80,9 @@ class WorkspacePickerController:
         apply_order: Callable[[WorkspaceOrder], None],
         allow_change: Callable[[], bool],
         locale_controller: LocaleController | None = None,
+        finish_transition: Callable[[SessionTransitionResult], Awaitable[None]] | None = None,
     ) -> None:
+        self._finish_transition = finish_transition
         self._state = state
         self._services = services
         self._view = view
@@ -109,7 +114,7 @@ class WorkspacePickerController:
         state = self._state
         if (
             state.run.agent_running
-            or state.run.agent_loading
+            or state.transition_busy
             or state.submit.active
             or state.session.restoring_session
             or self._services.execution_busy()
@@ -220,7 +225,7 @@ class WorkspacePickerController:
         if not self._view.is_attached:
             return
         if deferred:
-            reply = WorkspaceCommandReply((*reply.messages, WORKSPACE_EDIT_APPLIES_ON_REOPEN.bind()))
+            reply = replace(reply, messages=(*reply.messages, WORKSPACE_EDIT_APPLIES_ON_REOPEN.bind()))
         self._show_command_reply(reply)
         self._refresh()
 
@@ -239,9 +244,21 @@ class WorkspacePickerController:
         if not self._view.is_attached:
             return
         locale = self._locale_controller
-        message = "\n".join(
-            format_message(ref) if locale is None else render_str(locale.localizer, ref) for ref in reply.messages
-        )
+
+        def render(reference: MessageRef) -> str:
+            return format_message(reference) if locale is None else render_str(locale.localizer, reference)
+
+        lines = [render(reference) for reference in reply.messages]
+        if reply.diagnostic is not None:
+            error = reply.diagnostic
+            lines.append(
+                with_display_hint(
+                    render(error.display_message) if error.display_message is not None else error.message,
+                    render(error.display_hint) if error.display_hint is not None else None,
+                    render=render,
+                )
+            )
+        message = "\n".join(lines)
         self._notice(message, severity="error" if reply.error else "information")
 
     def argument_choices(self, action: str) -> list[tuple[str, str]]:
@@ -440,9 +457,14 @@ class WorkspacePickerController:
         if result is None:
             return None
         if result.error is not None:
-            raise WorkspaceRegistryError(
-                result.error.message, result.error.display_message or WORKSPACE_UPDATE_FAILED.bind()
+            display = result.error.display_message or _WORKSPACE_UPDATE_DIAGNOSTIC.bind(
+                detail=DisplayBlock(result.error.message)
             )
+            if result.error.display_hint is not None:
+                display = _WORKSPACE_UPDATE_DIAGNOSTIC.bind(
+                    detail=DisplayJoined((display, result.error.display_hint), "\n")
+                )
+            raise WorkspaceRegistryError(result.error.message, display)
         return result.workspace_update
 
     async def _switch(self, target: Workspace | None, owner: WorkspaceActionOwner, *, created: bool = False) -> bool:
@@ -513,25 +535,40 @@ class WorkspacePickerController:
 
     async def _request_change(
         self, event: WorkspaceChange, owner: WorkspaceActionOwner
-    ) -> WorkspaceChangeFinished | None:
+    ) -> SessionTransitionResult | None:
         if self.busy() or not self._current(owner):
             return None
-        reply = None
-
-        async def finished(result: WorkspaceChangeFinished) -> None:
-            nonlocal reply
-            if result.request_id == event.event_id:
-                reply = result
-
-        bus = self._services.bus
-        await bus.subscribe(WorkspaceChangeFinished, finished)
-        try:
-            if self.busy() or not self._current(owner):
-                return None
-            await bus.publish(event)
-        finally:
-            await bus.unsubscribe(WorkspaceChangeFinished, finished)
-        return reply
+        claim = self._state.session.try_claim_transition()
+        if claim is None:
+            return None
+        with claim:
+            # Re-capture without agent_loading so an AgentLoadStarted emitted by this
+            # command does not mask its own uncommitted cancellation in finally.
+            settle_owner = self._services.workspace_action_owner(
+                self._state, workflow_mode=self._workflow_mode(), ignore_loading=True
+            )
+            try:
+                await self._services.bus.publish(event)
+            finally:
+                result = event.result
+                current_settle_owner = self._services.workspace_action_owner(
+                    self._state, workflow_mode=self._workflow_mode(), ignore_loading=True
+                )
+                still_current = self._view.is_attached and settle_owner == current_settle_owner
+                if result is not None and (result.committed or still_current):
+                    if result.error is not None:
+                        # Definition editors present their own concrete error in the existing dialog.
+                        if not event.report_error:
+                            if self._finish_transition is not None and (
+                                (result.committed and result.runtime_session_id is None)
+                                or self._state.run.agent_loading
+                            ):
+                                await self._finish_transition(replace(result, error=None))
+                        elif self._finish_transition is not None:
+                            await self._finish_transition(result)
+                    elif result.committed and self._state.run.agent_loading and self._finish_transition is not None:
+                        await self._finish_transition(result)
+        return result
 
     def _notice(
         self, message: MessageRef | str, *, severity: Literal["information", "warning", "error"] = "warning"

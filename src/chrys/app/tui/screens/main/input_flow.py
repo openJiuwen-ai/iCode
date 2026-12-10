@@ -227,8 +227,8 @@ class InputFlowController:
         session. One whose text holds ``!`command``` placeholders carries its
         shortcut, so the engine runs them while it admits the message.
         """
-        if self._state.run.agent_loading:
-            # A load began after the keypress, before this worker ran: the draft waits in the composer.
+        if self._state.transition_busy:
+            # A load or foreground transition began after the keypress, before this worker ran: keep the draft.
             self._view.restore_input_draft(draft if draft is not None else text)
             return
         if not self._claim_submit(text, kind="turn", draft=draft):
@@ -499,7 +499,7 @@ class InputFlowController:
 
     def _begin_retry(self, text: str, draft: ChatDraft | None = None) -> UserRetry | None:
         """Reserve admission before scheduling, including same-tick clicks."""
-        if self._state.run.agent_running or self._state.submit.active:
+        if self._state.run.agent_running or self._state.submit.active or self._state.transition_busy:
             return None
 
         # Guidance shows as a note the retry's TurnStarted names by this id.

@@ -498,7 +498,7 @@ def _read_result_file(path: Path) -> tuple[dict[str, Any], HookResultFileStatus]
         return {}, "missing"
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         logger.warning("Hook result file %s contained invalid JSON: %s", path, exc)
         return {}, "invalid"
     if not isinstance(parsed, dict):

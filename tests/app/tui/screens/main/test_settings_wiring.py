@@ -93,11 +93,22 @@ def test_save_failures_toast_and_snap_the_panel_back(monkeypatch) -> None:
     monkeypatch.setattr(screen, "set_timer", lambda _seconds, _callback: None)
 
     screen._notify_settings_failure(RuntimeError("disk full"))
-    screen._notify_settings_rejected(PersistResult(written={}, rejected={"ui.theme": object()}))  # type: ignore[dict-item]
+    from chrys.foundation.config.coercion import CoerceReason, invalid
 
-    assert [severity for _message, severity in notifications] == ["error", "error"]
+    screen._notify_settings_rejected(
+        PersistResult(written={}, rejected={"ui.theme": invalid(None, CoerceReason.EXPECTED_TEXT)})
+    )
+    screen._notify_settings_rejected(
+        PersistResult(
+            written={},
+            rejected={"storage.session_root_dir": invalid(None, CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED)},
+        )
+    )
+
+    assert [severity for _message, severity in notifications] == ["error", "error", "error"]
     assert notifications[0][0] == "disk full"
-    assert coordinator.failed == 2
+    assert "settings.save_idle_cleanup_confirmation_required" in notifications[-1][0]
+    assert coordinator.failed == 3
 
 
 def test_inline_question_preference_follows_the_panel_before_the_reload_lands(monkeypatch) -> None:

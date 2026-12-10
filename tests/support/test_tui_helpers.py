@@ -79,12 +79,12 @@ def test_fake_carrying_a_removed_field_is_refused(
 
 def test_fake_part_of_the_wrong_type_is_refused() -> None:
     with pytest.raises(TypeError, match="_state is object, not MainScreenState"):
-        main_screen_parts(SimpleNamespace(_state=object()))
+        main_screen_parts(SimpleNamespace(is_mounted=True, _state=object()))
 
 
 def test_handlers_built_on_one_fake_share_its_parts() -> None:
     state = MainScreenState()
-    screen = SimpleNamespace(_state=state)
+    screen = SimpleNamespace(is_mounted=True, _state=state)
 
     backend = make_backend_handler(screen)
     services = screen._services
@@ -133,7 +133,9 @@ def test_screen_setter_writes_the_state_then_calls_the_fakes_setter(
     state = MainScreenState()
     services = MainScreenServices(bus=EventBus())
     seen: list[tuple[object, object]] = []
-    screen = SimpleNamespace(**{f"_{name}": lambda received: seen.append((received, read(state, services)))})
+    screen = SimpleNamespace(
+        is_mounted=True, **{f"_{name}": lambda received: seen.append((received, read(state, services)))}
+    )
 
     getattr(ScreenSetters(screen, state, services), name)(value)
 
@@ -148,6 +150,7 @@ def test_handler_setters_call_the_fakes_setter() -> None:
         return lambda value: seen.append((name, value, read()))
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _set_restoring_session=recorder("restoring", lambda: state.session.restoring_session),
         _set_creating_new_session=recorder("creating", lambda: state.session.creating_new_session),

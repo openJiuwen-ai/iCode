@@ -241,6 +241,7 @@ class AcpAgentClient:
                     client_capabilities=ClientCapabilities(
                         fs=FileSystemCapabilities(read_text_file=False, write_text_file=False),
                         terminal=False,
+                        field_meta={"chrys": {"humanOnlyPermission": True}},
                     ),
                     client_info=self._spec.client_info,
                 )

@@ -19,6 +19,7 @@ from uuid import uuid4
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
+    create_owner_only_directory,
     secure_unlink_owner_verified,
     surrogate_safe_text,
 )
@@ -58,7 +59,7 @@ def discard_spill(info: SpillInfo) -> None:
 
 def _ensure_owner_only_directory(path: Path) -> None:
     """Create the spill directory privately and tighten existing POSIX modes."""
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    create_owner_only_directory(path, parents=True, exist_ok=True)
     if get_platform().is_windows:
         return
 
