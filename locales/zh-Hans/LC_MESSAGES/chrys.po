@@ -1859,9 +1859,8 @@ msgstr "沙箱后端（下次启动生效）"
 #. English: Enable selected sandbox
 #. chrys-meta={"fingerprint":"e0fbc77f43ac67bef2e9913047eb4c9049527b8d8b5788bed988b5d0124cbc51","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
-#, fuzzy
 msgid "settings.sandbox.enabled.label"
-msgstr "在沙箱中运行 Shell"
+msgstr "启用所选沙箱"
 
 #. English: Sandbox: hide paths in its logs and trajectories
 #. chrys-meta={"fingerprint":"2c81e34ab9996dcf75031847296e9a944d5cbe01669cca86ed4cec0ff788a217","multiline":false,"placeholders":[]}

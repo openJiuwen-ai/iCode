@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from chrys.service.mutations import idle_cleanup
+from tests.support.waiting import wait_for
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership and descriptors")
@@ -56,14 +57,21 @@ def test_verified_directory_descriptor_is_close_on_exec(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ctime signature")
-def test_unlink_refuses_in_place_rewrite_with_restored_mtime(tmp_path: Path) -> None:
+async def test_unlink_refuses_in_place_rewrite_with_restored_mtime(tmp_path: Path) -> None:
     blob = tmp_path / ("a" * 64)
     blob.write_bytes(b"backup")
     st = blob.stat()
     signature = idle_cleanup._regular_file_signature(blob)
     assert signature is not None
-    blob.write_bytes(b"edited")
-    os.utime(blob, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    def rewritten_on_a_new_tick() -> bool:
+        blob.write_bytes(b"edited")
+        os.utime(blob, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return blob.stat().st_ctime_ns != st.st_ctime_ns
+
+    # Two writes can share a filesystem timestamp tick even with ns stat fields.
+    # Establish this test's ctime-only change before asking the cleanup to detect it.
+    await wait_for(rewritten_on_a_new_tick, description="rewrite has changed ctime while preserving mtime")
     directory = tmp_path.stat()
     assert not idle_cleanup._unlink_batch(
         tmp_path,
