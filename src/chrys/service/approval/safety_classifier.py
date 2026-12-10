@@ -336,7 +336,24 @@ def _read_posix_backtick_payload(
     return None
 
 
-def _posix_source_parts(command: str, *, decoded_carriers: bool) -> tuple[list[str], list[str | None]]:
+def _literal_heredoc_bounds(command: str, start: int, operator: int) -> tuple[int, int] | None:
+    """Return header and body ends for a simple, closed, quoted here-document."""
+    if start != command.rfind("\n", 0, operator) + 1:
+        return None
+    header_end = command.find("\n", operator + 2)
+    if header_end == -1:
+        return None
+    match = _LITERAL_HEREDOC_HEADER_RE.fullmatch(command, start, header_end)
+    if match is None or match.start("tabs") != operator + 2:
+        return None
+    tabs = r"\t*" if match["tabs"] else ""
+    end = re.compile(rf"^{tabs}{match['delimiter']}(?:\n|$)", re.MULTILINE).search(command, header_end + 1)
+    return (header_end, end.end()) if end is not None else None
+
+
+def _posix_source_parts(
+    command: str, *, decoded_carriers: bool, missing_ast: bool = False
+) -> tuple[list[str], list[str | None]]:
     """Find substitutions and, for Pre-Judge, split at unquoted command boundaries."""
     segments: list[str] = []
     payloads: list[str | None] = []
@@ -345,6 +362,7 @@ def _posix_source_parts(command: str, *, decoded_carriers: bool) -> tuple[list[s
     in_ansi_c = False
     escaped = False
     at_word_start = True
+    heredoc_uncertain = False
     index = 0
     start = 0
     while index < len(command):
@@ -412,6 +430,24 @@ def _posix_source_parts(command: str, *, decoded_carriers: bool) -> tuple[list[s
                 index = len(command) if end == -1 else end + 1
                 start = index
                 continue
+            if (
+                missing_ast
+                and not heredoc_uncertain
+                and command.startswith("<<", index)
+                and command[index - 1 : index] != "<"
+                and not command.startswith("<<<", index)
+            ):
+                bounds = _literal_heredoc_bounds(command, start, index)
+                if bounds is not None:
+                    header_end, index = bounds
+                    segments.append(command[start:header_end])
+                    start = index
+                    at_word_start = True
+                    continue
+                # Do not guess where an unrecognized body ends. Preserve review
+                # and keep scanning for positive evidence without skipping text.
+                payloads.append(None)
+                heredoc_uncertain = True
             if char in ";|\r\n" or (
                 char == "&" and command[index - 1 : index] not in {"<", ">"} and command[index + 1 : index + 2] != ">"
             ):
@@ -984,17 +1020,6 @@ def _certified_child_source_may_access_sensitive_data(command: str, *, shell_nam
     return None if unresolved else False
 
 
-def _without_literal_heredoc_body(command: str) -> str:
-    """Skip only a closed, quoted here-document on a simple first line."""
-    header, newline, body = command.partition("\n")
-    match = _LITERAL_HEREDOC_HEADER_RE.fullmatch(header)
-    if not newline or match is None:
-        return command
-    tabs = r"\t*" if match["tabs"] else ""
-    end = re.search(rf"^{tabs}{match['delimiter']}(?:\n|$)", body, re.MULTILINE)
-    return header + newline + body[end.end() :] if end is not None else command
-
-
 def _posix_command_indirection_may_access_sensitive_data(
     command: str, *, shell_name: str, depth: int, decoded_carriers: bool, missing_ast: bool
 ) -> bool | None:
@@ -1003,10 +1028,9 @@ def _posix_command_indirection_may_access_sensitive_data(
         return None if decoded_carriers else False
     if len(command) > _MAX_SHELL_INDIRECTION_ANALYSIS_CHARS:
         return True
-    scan_command = (
-        _without_literal_heredoc_body(command) if decoded_carriers and missing_ast and "<<" in command else command
+    source_segments, substitutions = _posix_source_parts(
+        command, decoded_carriers=decoded_carriers, missing_ast=missing_ast
     )
-    source_segments, substitutions = _posix_source_parts(scan_command, decoded_carriers=decoded_carriers)
     if decoded_carriers:
         segments: list[list[str]] = []
         for segment in source_segments:

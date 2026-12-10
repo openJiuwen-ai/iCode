@@ -768,6 +768,51 @@ async def test_review_p2_leading_redirection_approval(monkeypatch, caplog, mode,
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
+@pytest.mark.parametrize(
+    ("command", "detected"),
+    [
+        pytest.param(
+            "cat <<'FIXTURE'\n'\nFIXTURE\n<fixture.txt time printf café\n# '\n",
+            "unresolved",
+            id="first-line-quoted",
+        ),
+        pytest.param(
+            "printf café\ncat <<'FIXTURE'\n'\nFIXTURE\n<fixture.txt time printf café\n# '\n",
+            "unresolved",
+            id="later-line-quoted",
+        ),
+        pytest.param(
+            "printf café\ncat <<-'FIXTURE'\n\t'\n\tFIXTURE\n<fixture.txt time printf café\n# '\n",
+            "unresolved",
+            id="later-line-tabs",
+        ),
+        pytest.param(
+            "cat <<'ONE'\nfixture\nONE\ncat <<'FIXTURE'\n'\nFIXTURE\n<fixture.txt time printf café\n# '\n",
+            "unresolved",
+            id="sequential-quoted",
+        ),
+        pytest.param(
+            "printf café\ncat <<'FIXTURE'\n'\nFIXTURE\nprintf café time\n# '\n",
+            "clear",
+            id="later-line-no-carrier",
+        ),
+        pytest.param(
+            "printf café\ncat <<'FIXTURE'\n<<'literal' time bash\nFIXTURE\nprintf café",
+            "clear",
+            id="literal-body-not-command",
+        ),
+        pytest.param("cat <<FIXTURE\nfixture café\nFIXTURE\nprintf café", "unresolved", id="uncertified-unquoted"),
+    ],
+)
+async def test_review_p2_heredoc_boundary_approval(monkeypatch, caplog, mode, matches, command, detected):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, matches, command, "time", detected, clear_reason="unsupported_input"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True])
 async def test_plain_arithmetic_follows_ordinary_syntax_review(monkeypatch, caplog, mode, matches):
     command = 'echo "$((1 + 2))"'

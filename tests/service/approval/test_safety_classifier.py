@@ -495,6 +495,36 @@ def test_review_p2_dec07_decoded_prefix_is_checked_before_uncertainty():
         ("<time printf café time", False),
         ("""'>' fixture.txt time printf café""", False),
         ("2 >fixture.txt time printf café", False),
+        pytest.param("cat <<'FIXTURE'\n'\nFIXTURE\n<fixture.txt time printf café\n# '\n", None, id="first-line-quoted"),
+        pytest.param(
+            "printf café\ncat <<'FIXTURE'\n'\nFIXTURE\n<fixture.txt time printf café\n# '\n",
+            None,
+            id="later-line-quoted",
+        ),
+        pytest.param(
+            "printf café\ncat <<-'FIXTURE'\n\t'\n\tFIXTURE\n<fixture.txt time printf café\n# '\n",
+            None,
+            id="later-line-tabs",
+        ),
+        pytest.param(
+            "cat <<'ONE'\nfixture\nONE\ncat <<'FIXTURE'\n'\nFIXTURE\n<fixture.txt time printf café\n# '\n",
+            None,
+            id="sequential-quoted",
+        ),
+        pytest.param(
+            "printf café\ncat <<'FIXTURE'\n'\nFIXTURE\nprintf café time\n# '\n",
+            False,
+            id="later-line-no-carrier",
+        ),
+        pytest.param(
+            "printf café\ncat <<'FIXTURE'\n<<'literal' time bash\nFIXTURE\nprintf café",
+            False,
+            id="literal-body-not-command",
+        ),
+        pytest.param("printf '%s' 'café\ncat <<FIXTURE\nfixture\nFIXTURE\n'", False, id="multiline-quoted-text"),
+        pytest.param("cat <<FIXTURE\nfixture café\nFIXTURE\nprintf café", None, id="uncertified-unquoted"),
+        pytest.param("cat <<'ONE' <<'TWO'\nfirst café\nONE\nsecond\nTWO\nprintf café", None, id="uncertified-multiple"),
+        pytest.param("cat <<'FIXTURE'\nfixture café\n", None, id="uncertified-unterminated"),
     ],
 )
 def test_review_p2_leading_redirection_source(command, expected):
