@@ -696,7 +696,7 @@ _ROOMY_HEIGHT = 4
 """Rows a card needs for its border, the controls' row under its title and one row of content."""
 
 _COMPACT_INPUT_HEIGHT = 12
-"""Rows a card needs to fit the full 4-line composer box, its top gap and the queued note (2+2+1+6+1)."""
+"""Below this height, cap the composer to leave room for the thread and queued note."""
 
 _TIGHT_INPUT_HEIGHT = 8
 """Below this height even a 2-line composer box crowds the page; cap the composer to 1 text row."""
@@ -738,7 +738,7 @@ class BtwPanel(Vertical):
     /* The follow-up composer under the thread: one bordered input box like the main bar's,
        its action button inside the same border, the queue note below it. The box frames in
        the card's accent family, at the inner-box opacity. */
-    BtwPanel #btw-input-row { height: auto; margin: 1 0 0 0; }
+    BtwPanel #btw-input-row { height: auto; margin: 0; }
     BtwPanel #btw-input-box {
         height: auto; max-height: 6;
         border: round $tui-border-accent $inner-border-opacity;
@@ -776,10 +776,9 @@ class BtwPanel(Vertical):
         background: $foreground 25%; color: $text-muted;
     }
     BtwPanel #btw-queued { height: 1; margin: 0; padding: 0 1; color: $text-muted; }
-    /* On short cards (e.g. an 80x24 terminal where the card is 8-9 rows tall), drop the
-       input row's top gap and cap its box so multi-line drafts scroll internally instead of
-       clipping the box's bottom border or the queued notice off the card. */
-    BtwPanel.-compact-input #btw-input-row { margin: 0; }
+    /* On short cards (e.g. an 80x24 terminal where the card is 8-9 rows tall), cap the
+       input box so multi-line drafts scroll internally instead of clipping the box's
+       bottom border or the queued notice off the card. */
     BtwPanel.-compact-input #btw-input-box { max-height: 4; }
     BtwPanel.-compact-input #btw-input-box > BtwFollowUpInput,
     BtwPanel.-compact-input #btw-input-box > BtwFollowUpInput:focus { max-height: 2; }

@@ -139,7 +139,7 @@ async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_cl
         assert close.region.y == panel.content_region.y == panel.region.y + 1
         assert page.region.y == close.region.y + 1
         # The composer owns the rows under the thread's page, inside the same card.
-        assert page.region.bottom == panel.query_one("#btw-input-row").region.y - 1
+        assert page.region.bottom == panel.query_one("#btw-input-row").region.y
         assert page.region.bottom < panel.content_region.bottom
         controls = panel.query_one("#btw-history-controls")
         row = app.screen._compositor.render_strips()[close.region.y].text

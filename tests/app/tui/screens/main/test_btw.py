@@ -575,7 +575,7 @@ async def test_final_answer_stays_in_card_and_scrolls_without_shortening_sidebar
         page = panel.query_one(BtwPage)
         # The composer owns the row(s) under the thread's page, inside the same card.
         assert page.region.bottom < panel.content_region.bottom
-        assert page.region.bottom == panel.query_one("#btw-input-row").region.y - 1
+        assert page.region.bottom == panel.query_one("#btw-input-row").region.y
         assert session.seen.of(ev.UserMessage) == []
         if long_answer:
             # The question and its answer scroll together, inside the card.

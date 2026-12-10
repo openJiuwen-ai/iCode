@@ -69,7 +69,7 @@ Enter `/btw` without a question to reopen the latest answer; when the card is al
 
 ### Follow up on a side question
 
-Each side question and its follow-ups form one thread. While the card is open, type in the input row at the bottom of the card and press **Enter** to ask a follow-up on the thread you are viewing. The follow-up sees the current state of the main conversation plus the whole thread's earlier questions and answers. **Ctrl+J**, **Shift+Enter** and **Ctrl+Enter** insert a newline, as in the main input bar.
+Each side question and its follow-ups form one thread. While the card is open, type in the input row directly below the scrollable thread and press **Enter** to ask a follow-up on the thread you are viewing. The follow-up sees the current state of the main conversation plus the whole thread's earlier questions and answers. **Ctrl+J**, **Shift+Enter** and **Ctrl+Enter** insert a newline, as in the main input bar.
 
 - Opening the card (or clicking its question or answer text) puts the keyboard in its input row; clicking the main conversation's text still puts it back in the main input. Finishing a main turn does not pull focus away from the card's input row. While focus is inside the card, **PageUp**, **PageDown** and **Ctrl+End** scroll the card instead of the main conversation.
 - While a round is running, a follow-up you submit waits in a single queue slot: its text stays visible and read-only in the input row with *Queued · Esc to cancel* below, and starts automatically (clearing the input row) once the running round completes. If the running round fails or is interrupted, the queued follow-up returns to the input row for editing instead of running automatically. Only one follow-up can be queued until it starts or is cancelled.
