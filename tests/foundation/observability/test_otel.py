@@ -163,6 +163,35 @@ def test_owned_mcp_spans_gate_on_the_chrys_switch(monkeypatch) -> None:
         assert span.is_recording() is False, "no owned MCP span leak once chrys telemetry is off"
 
 
+@pytest.mark.parametrize("explicit_type", [None, "tool_error"])
+def test_owned_mcp_span_reports_exception_type_without_recording_exception_text(explicit_type: str | None) -> None:
+    from chrys.kernel.exceptions import ToolExecutionException
+    from chrys.kernel.instrumentation import OtelAttr, create_mcp_client_span, set_mcp_span_error
+
+    error_type = ValueError if explicit_type is None else ToolExecutionException
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    configure_telemetry(enabled=True, sensitive_data=False)
+    try:
+        with (
+            patch("chrys.kernel.instrumentation.get_tracer", return_value=provider.get_tracer(__name__)),
+            pytest.raises(error_type, match="upstream diagnostic"),
+            create_mcp_client_span("tools/call") as current_span,
+        ):
+            if explicit_type is not None:
+                set_mcp_span_error(current_span, explicit_type)
+            raise error_type("upstream diagnostic")
+
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.status.description is None
+        assert span.attributes[OtelAttr.ERROR_TYPE] == (explicit_type or error_type.__name__)
+        assert span.events == ()
+    finally:
+        provider.shutdown()
+
+
 def test_setup_otel_skips_file_fallback_when_otlp_endpoint_set(monkeypatch) -> None:
     """With an OTLP endpoint set, env-derived exporters are used — no JSONL files."""
     _clear_otlp_env(monkeypatch)

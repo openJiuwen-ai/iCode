@@ -159,7 +159,7 @@ If the test fails:
 - For an STDIO working directory error, check that the path after `Working directory:` is an existing folder you can enter. If the field is blank, check the current session's working directory. Correct the path or permissions and retry.
 - For other STDIO connection errors, inspect the executable, process exit code, and standard error output when shown. Check the command, arguments, and environment variables, and confirm that the command runs in the indicated working directory.
 
-For failures while loading the agent, press **F6** to view iCode's connection error logs. iCode captures only a limited amount of the server's standard error output; for complete server logs, follow the server's own logging instructions. Remove tokens, credentials, and other sensitive information before sharing diagnostics.
+When an MCP server fails while loading an agent, press **F6** to view iCode connection logs. The automatic connection warning displays the error summary and may also include the STDIO working-directory path, process exit code, the size of captured standard error in characters, and the count of non-JSON startup lines. You can also use the "Test" button on the server configuration card to view a limited preview of server output from that test. For complete logs, consult the server documentation, and remove sensitive information before sharing diagnostics.
 
 ## Reconnect with /reload
 

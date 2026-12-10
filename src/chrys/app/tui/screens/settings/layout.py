@@ -164,7 +164,7 @@ _HINT_LOG_RAW_HTTP_CAPTURE = msg(
     "tui.settings.hint.log.raw_http_capture",
     fallback=(
         "Writes raw model HTTP requests and responses in plain text to <session>/llm_raw_http.jsonl,"
-        " including sensitive data in the requests such as API keys."
+        " including prompts, model output, and any credentials in URLs, custom headers, or request bodies."
     ),
 )
 _HINT_OTEL_ENABLED = msg(

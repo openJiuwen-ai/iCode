@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import InvocationAnswerWithdrawn, RollbackSnapshotsChanged, TurnStarted
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.invocations import current_invocation_origin
@@ -424,7 +425,7 @@ class TurnRunner:
         state = self._current.require_loaded().bindings.state
         state.run_failed = True
         state.last_error = str(error)
-        logger.error("Turn admission failed: %s", error)
+        logger.error("Turn admission failed: %s", format_exception_log_summary(error))
 
     async def finalize_current_run(self) -> PostRunOutcome:
         """Finalize the just-ended executor pass and close the terminal boundary."""
@@ -625,8 +626,8 @@ class TurnRunner:
         """Run the turn-started callback; failures never block the run."""
         try:
             self._on_turn_started()
-        except Exception:
-            logger.debug("Failed to run turn started callback", exc_info=True)
+        except Exception as exc:
+            logger.debug("Failed to run turn started callback: %s", format_exception_log_summary(exc))
 
     def _open_turn_preamble(self) -> PreparationTrace | None:
         return PreparationTrace.open(
@@ -691,9 +692,9 @@ class TurnRunner:
             # reported — leave a persistent caveat, never absorb silently.
             self._workspace_change_tracker.notice_timed_out()
             logger.debug("Workspace notice computation exceeded its deadline")
-        except Exception:
+        except Exception as exc:
             self._workspace_change_tracker.clear_boundary_notice()
-            logger.debug("Workspace notice computation failed", exc_info=True)
+            logger.debug("Workspace notice computation failed: %s", format_exception_log_summary(exc))
 
     def _requeue_undelivered_file_change(self) -> None:
         """Return a drained notice that no model request received."""

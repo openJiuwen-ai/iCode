@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
-from chrys.foundation.errors import ErrorKind
+from chrys.foundation.errors import REDACTED, ErrorKind
 from chrys.foundation.models.failures import FailureFacts
 from chrys.foundation.retry import RetryAttemptInfo
 from chrys.foundation.trajectory.context import trajectory_scope
@@ -123,7 +123,7 @@ class TestFormatDropped:
 # Prior-turn prompt reconstruction was deleted by the scoped Phase-4 design.
 
 
-async def test_last_words_generator_raises_on_llm_failure(tmp_path):
+async def test_last_words_generator_raises_on_llm_failure(tmp_path, caplog):
     """Non-retryable failures are wrapped without replaying the outer agent run."""
     from chrys.service.context.compaction.last_words import LastWordsGenerator
     from chrys.service.profiles.models.resolver import default_profile
@@ -136,7 +136,7 @@ async def test_last_words_generator_raises_on_llm_failure(tmp_path):
 
         async def get_response(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
             self.calls += 1
-            raise RuntimeError("network down")
+            raise RuntimeError("network down; X-Api-Key: sample-provider-value")
 
     client = _BrokenClient()
     gen._client = client  # type: ignore[assignment]
@@ -151,6 +151,10 @@ async def test_last_words_generator_raises_on_llm_failure(tmp_path):
     assert client.calls == 1
     assert isinstance(excinfo.value.__cause__, RuntimeError)
     assert "network down" in str(excinfo.value.__cause__)
+    [diagnostic] = tmp_path.glob("last_words_*.log")
+    diagnostic_text = diagnostic.read_text(encoding="utf-8")
+    assert f"X-Api-Key: {REDACTED}" in diagnostic_text
+    assert "sample-provider-value" not in caplog.text + diagnostic_text
 
 
 async def test_last_words_generator_retries_empty_response_then_raises(tmp_path, monkeypatch):
@@ -198,7 +202,7 @@ async def test_last_words_generator_retries_empty_response_then_raises(tmp_path,
     ]
 
 
-async def test_last_words_generator_retries_transient_failure_and_succeeds(tmp_path, monkeypatch):
+async def test_last_words_generator_retries_transient_failure_and_succeeds(tmp_path, monkeypatch, caplog):
     """Transient LAST_WORDS failures resend only the summariser prompt."""
     from chrys.service.context.compaction.last_words import LastWordsGenerator
     from chrys.service.profiles.models.resolver import default_profile
@@ -220,7 +224,9 @@ async def test_last_words_generator_retries_transient_failure_and_succeeds(tmp_p
         async def get_response(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
             self.calls += 1
             if self.calls == 1:
-                raise ConnectionError("connection dropped")
+                raise ConnectionError("connection dropped; X-Api-Key: sample-provider-value") from OSError(
+                    "network unavailable"
+                )
             return _Response()
 
     client = _FlakyClient()
@@ -242,13 +248,18 @@ async def test_last_words_generator_retries_transient_failure_and_succeeds(tmp_p
     assert client.calls == 2
     assert retry_events == [
         RetryAttemptInfo(
-            reason="connection dropped",
+            reason="network unavailable",
             attempt=1,
             max_attempts=2,
             delay_seconds=0,
             facts=FailureFacts(kind=ErrorKind.UNKNOWN, retryable=True),
         )
     ]
+    diagnostic_text = "".join(path.read_text(encoding="utf-8") for path in tmp_path.glob("last_words_*.log"))
+    assert "ConnectionError <- OSError" in caplog.text
+    assert "X-Api-Key" not in caplog.text
+    assert f"X-Api-Key: {REDACTED}" in diagnostic_text
+    assert "sample-provider-value" not in caplog.text + diagnostic_text
     scheduled = sink.only(EventType.RETRY_SCHEDULED)
     started = sink.only(EventType.RETRY_STARTED)
     assert scheduled.payload["retry_mode"] == started.payload["retry_mode"] == RetryMode.COMPACTION

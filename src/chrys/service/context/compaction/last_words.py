@@ -56,8 +56,11 @@ from chrys.foundation.errors import (
     ProviderResponseError,
     clean_error_message,
     failure_facts,
+    format_exception_diagnostic,
+    format_exception_log_summary,
     is_retryable,
     may_be_context_overflow,
+    redact_single_line_log_text,
 )
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -691,7 +694,7 @@ def _log_detached_publish_failure(task: asyncio.Future) -> None:
         return
     exc = task.exception()
     if exc is not None:
-        _log.debug("LAST_WORDS committed publish failed after detach", exc_info=exc)
+        _log.debug("LAST_WORDS committed publish failed after detach: %s", format_exception_log_summary(exc))
 
 
 class LastWordsGenerator:
@@ -773,8 +776,8 @@ class LastWordsGenerator:
             return
         try:
             self._report_usage(usage_details)
-        except Exception:
-            _log.debug("side-call usage report failed", exc_info=True)
+        except Exception as exc:
+            _log.debug("side-call usage report failed: %s", format_exception_log_summary(exc))
 
     async def _get_client(self):
         # Fallback-only: the lazily created separate client (and its derived
@@ -993,7 +996,7 @@ class LastWordsGenerator:
             )
             try:
                 await self._publish_status_cancellable(finished)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
                 # A cancellation delivered while the finished signal awaits
                 # frontend handlers must be honored — returning the note
                 # would swallow the user's interrupt.  But when this
@@ -1003,7 +1006,9 @@ class LastWordsGenerator:
                 # the propagating one win.
                 if outcome != "canceled":
                     raise
-                _log.debug("LAST_WORDS finished publish cancelled during teardown", exc_info=True)
+                _log.debug(
+                    "LAST_WORDS finished publish cancelled during teardown: %s", format_exception_log_summary(exc)
+                )
 
     async def _publish_status_cancellable(self, status: CompactionStatus) -> None:
         """Publish a status signal, letting cancellation propagate.
@@ -1020,8 +1025,10 @@ class LastWordsGenerator:
             return
         try:
             await self._publish_status(status)
-        except Exception:
-            _log.debug("LAST_WORDS status publish failed (stage=%s)", status.stage, exc_info=True)
+        except Exception as exc:
+            _log.debug(
+                "LAST_WORDS status publish failed (stage=%s): %s", status.stage, format_exception_log_summary(exc)
+            )
 
     async def publish_committed(self) -> None:
         """Publish a ``stage="committed"`` status for the last generated note.
@@ -1250,6 +1257,7 @@ class LastWordsGenerator:
             try:
                 completion = await self._generate_once(list(candidate.messages), max_tokens=send_max_tokens)
             except Exception as exc:
+                summary = format_exception_log_summary(exc)
                 # A false positive only shrinks the candidate; a miss would resend
                 # the same oversized candidate until the retry budget runs out.
                 if may_be_context_overflow(exc):
@@ -1258,13 +1266,13 @@ class LastWordsGenerator:
                     _log.warning(
                         "LAST_WORDS fallback candidate '%s' hit a provider context rejection; shrinking: %s",
                         candidate.stage,
-                        clean_error_message(exc),
+                        summary,
                     )
                     self._write_log(
                         candidate.instruction,
                         "",
                         "",
-                        error=f"provider context rejection at {candidate.stage}; advancing shrink sequence: {exc}",
+                        error=f"provider context rejection at {candidate.stage}; advancing shrink sequence: {format_exception_diagnostic(exc)}",
                         request_note=f"fallback stage: {candidate.stage}",
                     )
                     self._keep_filled_window_note(
@@ -1281,12 +1289,15 @@ class LastWordsGenerator:
                         reason="corrective retry failed at the provider",
                     ):
                         return accepted
-                    _log.warning("LastWordsGenerator LLM call failed after local retries: %s", exc)
+                    _log.warning(
+                        "LastWordsGenerator LLM call failed after local retries: %s",
+                        summary,
+                    )
                     self._write_log(
                         candidate.instruction,
                         "",
                         "",
-                        error=str(exc),
+                        error=format_exception_diagnostic(exc),
                         request_note=f"fallback stage: {candidate.stage}",
                     )
                     raise LastWordsGenerationError("Failed to generate last words for the current task") from exc
@@ -1296,17 +1307,18 @@ class LastWordsGenerator:
                     delay,
                     transient_attempt + 1,
                     max_transient_retries,
-                    clean_error_message(exc),
+                    summary,
                 )
                 self._write_log(
                     candidate.instruction,
                     "",
                     "",
-                    error=f"attempt {transient_attempt + 1}/{max_transient_retries} failed, retrying: {exc}",
+                    error=f"attempt {transient_attempt + 1}/{max_transient_retries} failed, retrying: {format_exception_diagnostic(exc)}",
                     request_note=f"fallback stage: {candidate.stage}",
                 )
+                reason = redact_single_line_log_text(clean_error_message(exc))
                 await self._publish_retry_attempt(
-                    clean_error_message(exc),
+                    reason,
                     transient_attempt + 1,
                     max_transient_retries,
                     delay,
@@ -1532,9 +1544,17 @@ class LastWordsGenerator:
                 keep_tool_choice=True,
             )
         except Exception as exc:
-            _log.warning("LAST_WORDS extension failed, using the scoped slice: %s", clean_error_message(exc))
+            summary = format_exception_log_summary(exc)
+            _log.warning(
+                "LAST_WORDS extension failed, using the scoped slice: %s",
+                summary,
+            )
             self._write_log(
-                instruction, "", "", error=f"extension failed, using the scoped slice: {exc}", request_note=prompt_note
+                instruction,
+                "",
+                "",
+                error=f"extension failed, using the scoped slice: {format_exception_diagnostic(exc)}",
+                request_note=prompt_note,
             )
             self._keep_filled_window_note(exc, format_state, instruction=instruction, request_note=prompt_note)
             return None
@@ -1652,28 +1672,32 @@ class LastWordsGenerator:
                     on_usage=self._report_side_call_usage,
                 )
             except Exception as exc:
+                summary = format_exception_log_summary(exc)
                 if may_be_context_overflow(exc):
                     _log.warning(
                         "LAST_WORDS side call rejected for context-window size, demoting to fallback: %s",
-                        clean_error_message(exc),
+                        summary,
                     )
                     self._write_log(
                         instruction,
                         "",
                         "",
-                        error=f"context-window rejection, demoting to fallback: {exc}",
+                        error=f"context-window rejection, demoting to fallback: {format_exception_diagnostic(exc)}",
                         request_note=prompt_note,
                     )
                     self._keep_filled_window_note(exc, format_state, instruction=instruction, request_note=prompt_note)
                     return None
                 retryable = is_retryable(exc) or isinstance(exc, LastWordsToolCallError)
                 if attempt >= _COMPLETER_MAX_RETRIES or not retryable:
-                    _log.warning("LAST_WORDS side call failed after local retries, demoting to fallback: %s", exc)
+                    _log.warning(
+                        "LAST_WORDS side call failed after local retries, demoting to fallback: %s",
+                        summary,
+                    )
                     self._write_log(
                         instruction,
                         "",
                         "",
-                        error=f"side call failed, demoting to fallback: {exc}",
+                        error=f"side call failed, demoting to fallback: {format_exception_diagnostic(exc)}",
                         request_note=prompt_note,
                     )
                     return None
@@ -1683,17 +1707,18 @@ class LastWordsGenerator:
                     delay,
                     attempt + 1,
                     _COMPLETER_MAX_RETRIES,
-                    clean_error_message(exc),
+                    summary,
                 )
                 self._write_log(
                     instruction,
                     "",
                     "",
-                    error=f"attempt {attempt + 1}/{_COMPLETER_MAX_RETRIES} failed, retrying: {exc}",
+                    error=f"attempt {attempt + 1}/{_COMPLETER_MAX_RETRIES} failed, retrying: {format_exception_diagnostic(exc)}",
                     request_note=prompt_note,
                 )
+                reason = redact_single_line_log_text(clean_error_message(exc))
                 await self._publish_retry_attempt(
-                    clean_error_message(exc),
+                    reason,
                     attempt + 1,
                     _COMPLETER_MAX_RETRIES,
                     delay,
@@ -1880,8 +1905,8 @@ class LastWordsGenerator:
                     facts=facts,
                 )
             )
-        except Exception:
-            _log.debug("Failed to publish LAST_WORDS retry event", exc_info=True)
+        except Exception as exc:
+            _log.debug("Failed to publish LAST_WORDS retry event: %s", format_exception_log_summary(exc))
 
     async def _sleep_for_retry(self, delay_seconds: float, *, reason_code: str) -> None:
         trace = RetryBackoffTrace.open(
@@ -2010,8 +2035,8 @@ class LastWordsGenerator:
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as output:
                 output.write("\n".join(lines))
-        except Exception:
-            _log.debug("Failed to write last_words log", exc_info=True)
+        except Exception as exc:
+            _log.debug("Failed to write last_words log: %s", format_exception_log_summary(exc))
 
 
 @dataclass(frozen=True, slots=True)

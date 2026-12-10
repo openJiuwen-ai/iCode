@@ -984,7 +984,7 @@ async def test_fallback_short_note_acceptance_still_canonicalizes(tmp_path, monk
     assert out == "## Task\nDo it\n\n## Progress\nStarted\n\n## Next\nFinish"
 
 
-async def test_provider_context_rejection_advances_fallback_shrink_sequence(tmp_path):
+async def test_provider_context_rejection_advances_fallback_shrink_sequence(tmp_path, caplog):
     from chrys.service.context.compaction.last_words import LastWordsGenerator
     from chrys.service.profiles.models.resolver import default_profile
 
@@ -994,7 +994,7 @@ async def test_provider_context_rejection_advances_fallback_shrink_sequence(tmp_
         async def get_response(self, messages, *_args, **_kwargs):  # type: ignore[no-untyped-def]
             prompt_lengths.append(len(messages[1].text))
             if len(prompt_lengths) == 1:
-                raise RuntimeError("maximum context length exceeded")
+                raise RuntimeError("maximum context length exceeded; X-Api-Key: sample-provider-value")
 
             class _Response:
                 usage_details = None
@@ -1015,6 +1015,10 @@ async def test_provider_context_rejection_advances_fallback_shrink_sequence(tmp_
     )
     assert len(prompt_lengths) == 2
     assert prompt_lengths[1] < prompt_lengths[0]
+    diagnostic_text = "".join(path.read_text(encoding="utf-8") for path in tmp_path.glob("last_words_*.log"))
+    for text in (caplog.text, diagnostic_text):
+        assert "RuntimeError" in text
+        assert "sample-provider-value" not in text
 
 
 async def test_provider_context_rejection_traverses_shrink_ladder_at_zero_transient_budget(tmp_path):

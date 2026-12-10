@@ -919,5 +919,470 @@ def test_partial_cleanup_failure_logs_path_without_masking_copy_failure(
         # One undeletable entry must not keep every other copied file behind.
         assert [entry.name for entry in leftovers[0].rglob("*") if entry.is_file()] == ["blocked.txt"]
     assert str(leftovers[0]) in caplog.text
-    assert "cleanup refused" in caplog.text
+    assert "PermissionError" in caplog.text
+    assert "cleanup refused" not in caplog.text
     assert "may contain session data" in caplog.text
+
+
+@pytest.mark.parametrize("failure_persists", [False, True])
+@pytest.mark.parametrize("report_path", [False, True])
+def test_partial_cleanup_retries_scan_at_most_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_persists: bool,
+    report_path: bool,
+) -> None:
+    partial = tmp_path / ".partial-session"
+    partial.mkdir()
+    (partial / "session.json").write_text("session data", encoding="utf-8")
+    real_rmtree = shutil.rmtree
+    real_scandir = os.scandir
+    scans = 0
+
+    def scan(path: str | int):
+        nonlocal scans
+        scans += 1
+        if scans > 2:
+            pytest.fail("cleanup retried more than once")
+        if scans == 1 or failure_persists:
+            raise PermissionError(errno.EACCES, "cannot scan partial directory", path)
+        return real_scandir(path)
+
+    def remove(path: Path, *, onexc) -> None:
+        def report(function, entry, exc) -> None:
+            # Windows' path-based rmtree forwards the exception's optional filename.
+            onexc(function, entry if report_path else None, exc)
+
+        with monkeypatch.context() as during_rmtree:
+            during_rmtree.setattr(os, "scandir", scan)
+            real_rmtree(path, onexc=report)
+
+    monkeypatch.setattr(shutil, "rmtree", remove)
+    migration_module._remove_partial_dir(partial)
+
+    assert scans == 2
+    assert partial.exists() is failure_persists
+    assert ("PermissionError" in caplog.text) is failure_persists
+    assert "cannot scan partial directory" not in caplog.text
+
+
+@pytest.mark.skipif(not shutil.rmtree.avoids_symlink_attacks, reason="requires fd-based rmtree")
+def test_partial_cleanup_retries_directory_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    partial = tmp_path / ".partial-session"
+    partial.mkdir()
+    (partial / "session.json").write_text("session data", encoding="utf-8")
+    real_open = os.open
+    attempts = 0
+
+    def open_directory(path: Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        nonlocal attempts
+        if path == partial:
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError(errno.EACCES, "cannot open partial directory", path)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_directory)
+    migration_module._remove_partial_dir(partial)
+
+    assert attempts == 2
+    assert not partial.exists()
+
+
+def test_migration_copies_read_only_raw_http_log_owner_only(tmp_path: Path) -> None:
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    session_dir = src / "sess-ro-log"
+    session_dir.mkdir(parents=True)
+    (session_dir / "session.json").write_text('{"session_id":"sess-ro-log"}', encoding="utf-8")
+    raw_log = session_dir / RAW_HTTP_LOG_FILE_NAME
+    raw_log.write_text('{"event":"request"}\n', encoding="utf-8")
+    pinned_mtime = 1_700_000_000
+    os.utime(raw_log, (pinned_mtime, pinned_mtime))
+    raw_log.chmod(0o400)
+    copied_log = dst / "sess-ro-log" / RAW_HTTP_LOG_FILE_NAME
+    try:
+        report = run_session_migration(plan_session_migration(src, dst))
+        assert report.copied == ("sess-ro-log",)
+        assert report.failed == ()
+        assert copied_log.read_text(encoding="utf-8") == '{"event":"request"}\n'
+        assert int(copied_log.stat().st_mtime) == pinned_mtime
+        if sys.platform == "win32":
+            assert not copied_log.stat().st_mode & stat.S_IWRITE
+        else:
+            assert stat.S_IMODE(copied_log.stat().st_mode) == 0o400
+    finally:
+        for path in (raw_log, copied_log):
+            if path.exists():
+                path.chmod(0o600)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize("source_mode", [0o600, 0o400])
+def test_raw_http_migration_checks_read_write_on_fixed_owner_only_mode(tmp_path, monkeypatch, source_mode) -> None:
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    source = tmp_path / "src"
+    target = tmp_path / "dst"
+    session = _make_session(source, "fixed-mode")
+    raw = session / RAW_HTTP_LOG_FILE_NAME
+    raw.write_bytes(b"log record")
+    raw.chmod(source_mode)
+
+    real_open = migration_module.secure_open_owner_only_append
+    real_fchmod = os.fchmod
+    fixed_file: tuple[int, int] | None = None
+
+    def fixed_owner_only_open(path: Path):
+        nonlocal fixed_file
+        opened = real_open(path)
+        real_fchmod(opened.fd, 0o700)
+        info = os.fstat(opened.fd)
+        fixed_file = info.st_dev, info.st_ino
+        return opened
+
+    def fixed_owner_only_chmod(fd: int, mode: int) -> None:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != fixed_file:
+            real_fchmod(fd, mode)
+
+    monkeypatch.setattr(migration_module, "secure_open_owner_only_append", fixed_owner_only_open)
+    monkeypatch.setattr(os, "fchmod", fixed_owner_only_chmod)
+    report = run_session_migration(plan_session_migration(source, target))
+    migrated = target / session.name / raw.name
+    if source_mode == 0o600:
+        assert report.failed == ()
+        assert migrated.read_bytes() == b"log record"
+        assert stat.S_IMODE(migrated.stat().st_mode) == 0o700
+    else:
+        assert not migrated.exists()
+        assert "could not preserve" in report.failed[0][1]
+        assert _partials(target) == []
+        assert stat.S_IMODE(raw.stat().st_mode) == source_mode
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS immutable file flag")
+def test_migration_preserves_locked_raw_http_log(tmp_path: Path) -> None:
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    source = tmp_path / "src"
+    session = _make_session(source, "locked-log")
+    raw = session / RAW_HTTP_LOG_FILE_NAME
+    raw.write_text("record\n", encoding="utf-8")
+    raw.chmod(0o640)
+    flags = stat.UF_IMMUTABLE | stat.UF_HIDDEN
+    os.chflags(raw, flags)
+    target = tmp_path / "dst"
+    copied = target / session.name / raw.name
+    try:
+        report = run_session_migration(plan_session_migration(source, target))
+        assert report.failed == ()
+        assert copied.read_text(encoding="utf-8") == "record\n"
+        assert stat.S_IMODE(copied.stat().st_mode) == 0o600
+        assert copied.stat().st_flags & flags == flags
+        assert stat.S_IMODE(raw.stat().st_mode) == 0o640
+        assert raw.stat().st_flags & flags == flags
+    finally:
+        for path in (raw, copied):
+            if path.exists():
+                os.chflags(path, 0)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS flags")
+@pytest.mark.parametrize(("flags", "copied"), [(stat.UF_HIDDEN, True), (stat.UF_IMMUTABLE, False)])
+def test_raw_log_migration_requires_locks_but_not_optional_flags(tmp_path, monkeypatch, flags, copied) -> None:
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    source = tmp_path / "src"
+    target = tmp_path / "dst"
+    session = _make_session(source, "bsd-flags")
+    raw = session / RAW_HTTP_LOG_FILE_NAME
+    raw.write_bytes(b"log record")
+    real_chflags = os.chflags
+    real_chflags(raw, flags)
+
+    def unsupported_raw_flags(path, new_flags, *, follow_symlinks=True):
+        if Path(path).name == RAW_HTTP_LOG_FILE_NAME and Path(path).parent.name.startswith(".partial-"):
+            raise OSError(errno.ENOTSUP, "flags unavailable on target volume", path)
+        return real_chflags(path, new_flags, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "chflags", unsupported_raw_flags)
+    try:
+        report = run_session_migration(plan_session_migration(source, target))
+        expected = target / session.name / raw.name
+        if copied:
+            assert report.failed == ()
+            assert expected.read_bytes() == b"log record"
+        else:
+            assert not expected.exists()
+            assert "flags unavailable on target volume" in report.failed[0][1]
+        assert _partials(target) == []
+        assert raw.read_bytes() == b"log record"
+        assert raw.stat().st_flags & flags == flags
+    finally:
+        real_chflags(raw, 0)
+
+
+@pytest.mark.parametrize("failure_code", [None, errno.EPERM, errno.ENOTSUP, errno.ENOSYS, errno.ENOSPC])
+def test_migration_aborts_session_when_raw_http_log_owner_only_open_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_code: int | None,
+) -> None:
+    from chrys.foundation.platform.files import SecureFileError
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    session_dir = src / "sess-fail"
+    session_dir.mkdir(parents=True)
+    (session_dir / "session.json").write_text('{"session_id":"sess-fail"}', encoding="utf-8")
+    (session_dir / RAW_HTTP_LOG_FILE_NAME).write_text('{"event":"request"}\n', encoding="utf-8")
+
+    def _fail_owner_only(path: Path, *, tighten_legacy_permissions: bool = False):
+        del path, tighten_legacy_permissions
+        if failure_code is None:
+            raise SecureFileError("filesystem cannot enforce owner-only mode.")
+        raise OSError(failure_code, "owner-only open failed")
+
+    monkeypatch.setattr(migration_module, "secure_open_owner_only_append", _fail_owner_only)
+
+    report = run_session_migration(plan_session_migration(src, dst))
+    assert report.copied == ()
+    [(failed_path, reason)] = report.failed
+    assert failed_path == session_dir
+    assert "owner-only raw HTTP log" in reason
+    assert "choose a destination that supports owner-only file permissions" in reason
+    detail = "filesystem cannot enforce owner-only mode" if failure_code is None else "owner-only open failed"
+    assert f"{detail}. Resolve the reported error" in reason
+    assert not (dst / "sess-fail").exists()
+    assert _partials(dst) == []
+    assert (session_dir / RAW_HTTP_LOG_FILE_NAME).read_text(encoding="utf-8") == '{"event":"request"}\n'
+
+
+def test_migration_fails_explicitly_on_symlinked_root_raw_http_log(tmp_path: Path) -> None:
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+    from tests.support.symlinks import symlink_or_skip
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    session_dir = src / "sess-symlink-raw"
+    session_dir.mkdir(parents=True)
+    (session_dir / "session.json").write_text('{"session_id":"sess-symlink-raw"}', encoding="utf-8")
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"secret":true}\n', encoding="utf-8")
+    symlink_or_skip(session_dir / RAW_HTTP_LOG_FILE_NAME, outside)
+
+    report = run_session_migration(plan_session_migration(src, dst))
+    assert report.copied == ()
+    assert len(report.failed) == 1
+    assert "non-regular raw HTTP log" in report.failed[0][1]
+    assert not (dst / "sess-symlink-raw").exists()
+    assert (session_dir / "session.json").exists()
+
+
+@pytest.mark.parametrize("path_ctime_differs", [False, True])
+def test_migration_keeps_a_single_case_variant_available_for_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path_ctime_differs: bool,
+) -> None:
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    source = tmp_path / "src"
+    target = tmp_path / "dst"
+    session = _make_session(source, "case-variant")
+    original = session / RAW_HTTP_LOG_FILE_NAME.upper()
+    first = b'{"event":"legacy"}\n'
+    second = b'{"event":"request"}\n'
+    original.write_bytes(first)
+    if sys.platform != "win32":
+        original.chmod(0o600)
+
+    if path_ctime_differs:
+        # Model Windows returning creation time from lstat and change time from fstat.
+        real_lstat = os.lstat
+
+        def _lstat_with_creation_time(path, *args, **kwargs):
+            info = real_lstat(path, *args, **kwargs)
+            if path != original:
+                return info
+            return os.stat_result(
+                info,
+                {
+                    "st_atime_ns": info.st_atime_ns,
+                    "st_mtime_ns": info.st_mtime_ns,
+                    "st_ctime_ns": info.st_ctime_ns - 1_000_000_000,
+                },
+            )
+
+        monkeypatch.setattr(migration_module.os, "lstat", _lstat_with_creation_time)
+    report = run_session_migration(plan_session_migration(source, target))
+
+    assert report.failed == ()
+    assert report.copied == (session.name,), report
+    migrated = target / session.name / RAW_HTTP_LOG_FILE_NAME
+    raw_names = {entry.name for entry in migrated.parent.iterdir() if entry.name.casefold() == migrated.name}
+    assert raw_names == {RAW_HTTP_LOG_FILE_NAME}
+    appended = migration_module.secure_open_owner_only_append(
+        migrated, tighten_legacy_permissions=True, write_only=True
+    )
+    with os.fdopen(appended.fd, "ab") as writer:
+        assert not appended.created
+        writer.write(second)
+    assert migrated.read_bytes() == first + second
+    assert original.read_bytes() == first
+    assert {entry.name for entry in session.iterdir() if entry.name.casefold() == migrated.name} == {original.name}
+    assert _partials(target) == []
+
+
+def test_migration_rejects_case_variants_of_the_same_raw_http_log(tmp_path: Path) -> None:
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    session = _make_session(src, "case-variants")
+    raw = session / RAW_HTTP_LOG_FILE_NAME
+    alias = raw.with_name(raw.name.upper())
+    raw.write_bytes(b"first record")
+    if alias.exists():
+        pytest.skip("case-sensitive source filesystem required")
+    alias.write_bytes(b"second record")
+    raw.chmod(0o400)
+    try:
+        report = run_session_migration(plan_session_migration(src, dst))
+        assert report.copied == ()
+        assert "Conflicting raw HTTP log filenames" in report.failed[0][1]
+        assert raw.name in report.failed[0][1] and alias.name in report.failed[0][1]
+        assert raw.read_bytes() == b"first record"
+        assert alias.read_bytes() == b"second record"
+        assert _partials(dst) == []
+    finally:
+        raw.chmod(0o600)
+
+
+def test_migration_aborts_when_raw_http_log_replaced_or_added_during_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    from chrys.service.state.store import RAW_HTTP_LOG_FILE_NAME
+
+    # Case 1: same-name replacement during copytree aborts instead of publishing stale bytes.
+    src1 = tmp_path / "src1"
+    dst1 = tmp_path / "dst1"
+    sess1 = src1 / "sess-replace"
+    sess1.mkdir(parents=True)
+    (sess1 / "session.json").write_text('{"session_id":"sess-replace"}', encoding="utf-8")
+    raw1 = sess1 / RAW_HTTP_LOG_FILE_NAME
+    raw1.write_text('{"event":"old"}\n', encoding="utf-8")
+
+    real_copytree = shutil.copytree
+
+    def _replace_then_copy(src_dir, dst_dir, **kwargs):
+        replacement = sess1 / "replacement.tmp"
+        replacement.write_text('{"event":"newer-replacement"}\n', encoding="utf-8")
+        replacement.replace(raw1)
+        return real_copytree(src_dir, dst_dir, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", _replace_then_copy)
+    report1 = run_session_migration(plan_session_migration(src1, dst1))
+    assert report1.copied == ()
+    assert len(report1.failed) == 1
+    assert "changed during migration" in report1.failed[0][1]
+    assert not (dst1 / "sess-replace").exists()
+
+    # Case 2: late-appearing raw log during copytree aborts instead of silently omitting it.
+    src2 = tmp_path / "src2"
+    dst2 = tmp_path / "dst2"
+    sess2 = src2 / "sess-late"
+    sess2.mkdir(parents=True)
+    (sess2 / "session.json").write_text('{"session_id":"sess-late"}', encoding="utf-8")
+
+    def _create_then_copy(src_dir, dst_dir, **kwargs):
+        (sess2 / RAW_HTTP_LOG_FILE_NAME).write_text('{"event":"late"}\n', encoding="utf-8")
+        return real_copytree(src_dir, dst_dir, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", _create_then_copy)
+    report2 = run_session_migration(plan_session_migration(src2, dst2))
+    assert report2.copied == ()
+    assert len(report2.failed) == 1
+    assert "appeared during migration" in report2.failed[0][1]
+    assert not (dst2 / "sess-late").exists()
+
+    # Case 3: destination collision (handle.created=False) aborts instead of merging files.
+    src3 = tmp_path / "src3"
+    dst3 = tmp_path / "dst3"
+    sess3 = src3 / "sess-collide"
+    sess3.mkdir(parents=True)
+    (sess3 / "session.json").write_text('{"session_id":"sess-collide"}', encoding="utf-8")
+    (sess3 / RAW_HTTP_LOG_FILE_NAME).write_text('{"event":"one"}\n', encoding="utf-8")
+    monkeypatch.setattr(shutil, "copytree", real_copytree)
+    real_open = migration_module.secure_open_owner_only_append
+
+    def _non_created_open(path: Path, *, tighten_legacy_permissions: bool = False):
+        handle = real_open(path, tighten_legacy_permissions=tighten_legacy_permissions)
+        return type(handle)(fd=handle.fd, created=False)
+
+    monkeypatch.setattr(migration_module, "secure_open_owner_only_append", _non_created_open)
+    report3 = run_session_migration(plan_session_migration(src3, dst3))
+    assert report3.copied == ()
+    assert len(report3.failed) == 1
+    assert "Conflicting raw HTTP log" in report3.failed[0][1]
+    assert RAW_HTTP_LOG_FILE_NAME in report3.failed[0][1]
+    assert "remove or rename" in report3.failed[0][1]
+    assert not (dst3 / "sess-collide").exists()
+
+    # Case 4: replacement during reharden_document_image_artifacts (after copytree) also aborts.
+    monkeypatch.setattr(migration_module, "secure_open_owner_only_append", real_open)
+    src4 = tmp_path / "src4"
+    dst4 = tmp_path / "dst4"
+    sess4 = src4 / "sess-reharden-replace"
+    sess4.mkdir(parents=True)
+    (sess4 / "session.json").write_text('{"session_id":"sess-reharden-replace"}', encoding="utf-8")
+    raw4 = sess4 / RAW_HTTP_LOG_FILE_NAME
+    raw4.write_text('{"event":"old"}\n', encoding="utf-8")
+    real_reharden = migration_module.reharden_document_image_artifacts
+
+    def _replace_during_reharden(src_dir: Path, dst_dir: Path, *, legacy_import: bool = False) -> None:
+        real_reharden(src_dir, dst_dir, legacy_import=legacy_import)
+        replacement = sess4 / "replacement2.tmp"
+        replacement.write_text('{"event":"replaced-in-reharden"}\n', encoding="utf-8")
+        replacement.replace(raw4)
+
+    monkeypatch.setattr(migration_module, "reharden_document_image_artifacts", _replace_during_reharden)
+    report4 = run_session_migration(plan_session_migration(src4, dst4))
+    assert report4.copied == ()
+    assert len(report4.failed) == 1
+    assert "changed during migration" in report4.failed[0][1]
+    assert not (dst4 / "sess-reharden-replace").exists()
+    assert list(dst4.glob(".partial-*")) == []
+
+    # Case 5: a 0500 read-only archive whose final validation fails still cleans up its .partial-* staging dir.
+    if sys.platform != "win32" and os.geteuid() != 0:
+        src5 = tmp_path / "src5"
+        dst5 = tmp_path / "dst5"
+        sess5 = src5 / "sess-ro-dir-fail"
+        sess5.mkdir(parents=True)
+        (sess5 / "session.json").write_text('{"session_id":"sess-ro-dir-fail"}', encoding="utf-8")
+        raw5 = sess5 / RAW_HTTP_LOG_FILE_NAME
+        raw5.write_text('{"event":"ro-old"}\n', encoding="utf-8")
+        sess5.chmod(0o500)
+
+        def _fail_after_copystat(src_dir: Path, dst_dir: Path, *, legacy_import: bool = False) -> None:
+            real_reharden(src_dir, dst_dir, legacy_import=legacy_import)
+            raise OSError("simulated late validation failure")
+
+        monkeypatch.setattr(migration_module, "reharden_document_image_artifacts", _fail_after_copystat)
+        try:
+            report5 = run_session_migration(plan_session_migration(src5, dst5))
+            assert report5.copied == ()
+            assert len(report5.failed) == 1
+            assert not (dst5 / "sess-ro-dir-fail").exists()
+            assert list(dst5.glob(".partial-*")) == []
+        finally:
+            sess5.chmod(0o700)

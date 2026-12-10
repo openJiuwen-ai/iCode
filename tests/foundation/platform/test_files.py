@@ -1103,6 +1103,24 @@ def test_windows_secure_open_share_mode_includes_delete_sharing() -> None:
     assert files.WINDOWS_SECURE_OPEN_SHARE_MODE & files._WINDOWS_SHARE_WRITE
 
 
+def test_windows_write_only_open_requests_attribute_access_without_read_data(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "existing.jsonl"
+    create = Mock(return_value=123)
+    api = SimpleNamespace(
+        kernel32=SimpleNamespace(CreateFileW=create, GetFileInformationByHandleEx=Mock(return_value=True))
+    )
+    monkeypatch.setattr(files, "_windows_file_api", lambda: api)
+    monkeypatch.setattr(files, "_windows_final_path", lambda _api, _handle: files.ntpath.abspath(str(target)))
+    monkeypatch.setattr(files, "_windows_open_osfhandle", lambda _handle, _flags: 456)
+    monkeypatch.setattr(files, "verify_owner_only_fd", lambda _fd: None)
+
+    assert files._windows_secure_open(target, read=False, write=True, create=False, truncate=False, append=True) == 456
+
+    access = create.call_args.args[1]
+    assert access & 0x80  # FILE_READ_ATTRIBUTES
+    assert not access & 0x80000001  # GENERIC_READ and FILE_READ_DATA
+
+
 def test_windows_secure_open_owner_only_append_branch_maps_errors(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The Windows branch: create → ALREADY_EXISTS → open existing, both in append mode."""
     calls: list[dict[str, Any]] = []
@@ -1187,3 +1205,36 @@ def test_an_unconfined_refusal_on_the_parent_walk_stays_a_refusal(
     with pytest.raises(PermissionError):
         files._open_posix_parent(tmp_path / "a" / "f")
     assert calls == ["/"]
+
+
+def test_windows_secure_open_owner_only_append_forwards_tighten_legacy_permissions(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[bool] = []
+
+    def fake_windows_secure_open(
+        path,
+        *,
+        read: bool,
+        write: bool,
+        create: bool,
+        truncate: bool = False,
+        append: bool = False,
+        verify_identity_only: bool = False,
+        legacy_import: bool = False,
+        tighten_legacy_permissions: bool = False,
+    ) -> int:
+        del path, read, write, truncate, append, verify_identity_only, legacy_import
+        calls.append(tighten_legacy_permissions)
+        if create:
+            raise files.SecureFileError(183, "exists")
+        return 5151
+
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_windows_secure_open", fake_windows_secure_open)
+
+    handle = files.secure_open_owner_only_append(tmp_path / "events.jsonl", tighten_legacy_permissions=True)
+    assert handle.fd == 5151
+    assert handle.created is False
+    assert calls == [False, True]

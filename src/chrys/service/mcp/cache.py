@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.config.process_env import canonical_env_name
 from chrys.foundation.config.runtime_pointer import MODEL_POINTER_ENV
+from chrys.foundation.errors import format_exception_log_summary, format_exception_traceback_for_log
 from chrys.foundation.platform import get_platform
 from chrys.foundation.tool_call_context import get_tool_context, set_tool_context
 from chrys.foundation.tool_kinds import KIND_MCP, get_tool_kind, set_tool_kind
@@ -548,7 +549,14 @@ class MCPConnectionCache:
         try:
             mcp_tool = await self._open_marked_tool(effective)
         except Exception as exc:
-            logger.warning("MCP server '%s' did not reconnect: %s", config.name, exc)
+            summary = format_exception_log_summary(exc)
+            logger.warning("MCP server '%s' did not reconnect: %s", config.name, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "MCP server '%s' reconnect failure traceback:\n%s",
+                    config.name,
+                    format_exception_traceback_for_log(exc, summary=summary),
+                )
             error = self._connection_error(config, exc)
             problem = (
                 await entry.mcp_tool.probe_session(timeout=SESSION_PROBE_TIMEOUT_SECONDS)
@@ -880,8 +888,15 @@ class MCPConnectionCache:
     async def _close_tool(self, name: str, tool: MCPTool) -> None:
         try:
             await tool.__aexit__(None, None, None)
-        except Exception:
-            logger.exception("Error disconnecting cached MCP server '%s'", name)
+        except Exception as exc:
+            summary = format_exception_log_summary(exc)
+            logger.error("Error disconnecting cached MCP server '%s': %s", name, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Cached MCP server '%s' disconnect traceback:\n%s",
+                    name,
+                    format_exception_traceback_for_log(exc, summary=summary),
+                )
 
     def _connection_error(self, config: MCPServerConfig, exc: Exception) -> MCPConnectionError:
         if isinstance(exc, MCPConnectionError):
