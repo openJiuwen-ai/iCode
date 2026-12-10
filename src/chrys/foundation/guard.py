@@ -68,6 +68,8 @@ class Decision:
     """Safe diagnostics for invalid trusted values; never include their raw contents."""
     settings_problem: str = ""
     """Why the user's settings file could not be read; its sandbox settings were not used."""
+    json_stderr: bool = False
+    """Whether startup diagnostics should be emitted as JSON lines on stderr (``run --json``)."""
 
 
 @dataclass
@@ -258,6 +260,7 @@ class _NoToolCalls:
 _current: Guard = _NoGuard()
 _launch_decision: Decision | None = None
 _fork_selection: SandboxSelection | None = None
+_startup_json_stderr = False
 
 
 def current() -> Guard:
@@ -295,6 +298,12 @@ def set_current(guard: Guard, *, decision: Decision | None = None) -> None:
 def startup_fork_selection() -> SandboxSelection | None:
     """Inherited backend and enable state carried from a parent TUI window, if any."""
     return _fork_selection
+
+
+def clear_fork_selection() -> None:
+    """Release the inherited fork snapshot once settings have been explicitly reloaded."""
+    global _fork_selection
+    _fork_selection = None
 
 
 # ---------------------------------------------------------------- deciding
@@ -370,7 +379,7 @@ def parse_flags(argv: list[str]) -> tuple[list[str], bool | None, str | None]:
         elif arg == "--sandbox-on-unavailable" or arg.startswith("--sandbox-on-unavailable="):
             value = next(args, "") if arg == "--sandbox-on-unavailable" else arg.split("=", 1)[1]
             if value not in {"refuse", "warn"}:
-                _emit_startup_error(
+                emit_startup_error(
                     f"{APP_DISPLAY_NAME}: --sandbox-on-unavailable must be refuse or warn\n",
                     as_json=_wants_json_stderr(argv),
                     code="sandbox_config_error",
@@ -464,7 +473,7 @@ def decide(
     environ: Mapping[str, str] = os.environ if env is None else env
     problems: list[str] = []
     doc = settings_doc(config_dir / "settings.yaml", owned=True, problems=problems)
-    decision = Decision(settings_problem="; ".join(problems))
+    decision = Decision(settings_problem="; ".join(problems), json_stderr=_wants_json_stderr(argv))
     user_enabled = as_bool(doc.get("sandbox.files.enabled"))
     if user_enabled is not None:
         decision.enabled, decision.source = user_enabled, "settings"
@@ -593,7 +602,12 @@ def _load_plugin() -> _Plugin:
         }
     )
     if others:
-        sys.stderr.write(f"{APP_DISPLAY_NAME}: ignoring guards offered by other packages: {', '.join(others)}\n")
+        emit_startup_warning(
+            f"{APP_DISPLAY_NAME}: ignoring guards offered by other packages: {', '.join(others)}\n",
+            as_json=_startup_json_stderr,
+            code="sandbox_foreign_guards_ignored",
+            message=f"ignoring guards offered by other packages: {', '.join(others)}",
+        )
     if not ours:
         raise LookupError(f"the {DISTRIBUTION} package is not installed")
     if len(ours) > 1:
@@ -742,7 +756,8 @@ def _wants_json_stderr(argv: list[str]) -> bool:
     return bool(positionals) and positionals[0] == "run" and "--json" in before_sep
 
 
-def _emit_startup_error(text: str, *, as_json: bool, code: str = "sandbox_unavailable", message: str = "") -> None:
+def emit_startup_error(text: str, *, as_json: bool, code: str = "sandbox_unavailable", message: str = "") -> None:
+    """Write a startup sandbox error to stderr as plain text or one JSON line."""
     if as_json:
         import json
 
@@ -752,7 +767,8 @@ def _emit_startup_error(text: str, *, as_json: bool, code: str = "sandbox_unavai
     sys.stderr.flush()
 
 
-def _emit_startup_warning(text: str, *, as_json: bool, code: str = "sandbox_warning", message: str = "") -> None:
+def emit_startup_warning(text: str, *, as_json: bool, code: str = "sandbox_warning", message: str = "") -> None:
+    """Write a startup sandbox warning to stderr as plain text or one JSON line."""
     if as_json:
         import json
 
@@ -762,12 +778,13 @@ def _emit_startup_warning(text: str, *, as_json: bool, code: str = "sandbox_warn
     sys.stderr.flush()
 
 
-def unavailable(decision: Decision, reason: str, *, as_json: bool = False) -> GuardStatus:
+def unavailable(decision: Decision, reason: str, *, as_json: bool | None = None) -> GuardStatus:
     """A guard was asked for and can't be had: refuse to start, or warn and run without it.
 
     A working directory's own settings can ask for it but never stop iCode
     starting: from a repository, the request only warns.
     """
+    use_json = decision.json_stderr if as_json is None else as_json
     st = GuardStatus(state="inactive", requested=True, reasons=[*decision.configuration_warnings, reason])
     set_current(_NoGuard(st), decision=decision)
     if decision.on_unavailable == "refuse" and decision.source != "workdir":
@@ -775,16 +792,16 @@ def unavailable(decision: Decision, reason: str, *, as_json: bool = False) -> Gu
             f"{APP_DISPLAY_NAME}: the sandbox was requested but cannot be enabled: {reason}\n"
             f"  Start with --no-sandbox, or set {ENV_ON_UNAVAILABLE}=warn to start without it.\n"
         )
-        _emit_startup_error(
+        emit_startup_error(
             plain,
-            as_json=as_json,
+            as_json=use_json,
             code="sandbox_unavailable",
             message=f"the sandbox was requested but cannot be enabled: {reason}",
         )
         raise SystemExit(EXIT_UNAVAILABLE)
-    _emit_startup_warning(
+    emit_startup_warning(
         f"{APP_DISPLAY_NAME}: WARNING: sandbox requested but NOT active: {reason}\n",
-        as_json=as_json,
+        as_json=use_json,
         code="sandbox_unavailable",
         message=f"sandbox requested but NOT active: {reason}",
     )
@@ -811,7 +828,7 @@ def install_at_startup(
     try:
         rest, decision = decide(argv, config_dir, resolve_launch_roots=resolve_launch_roots)
     except ValueError as exc:
-        _emit_startup_error(
+        emit_startup_error(
             f"{APP_DISPLAY_NAME}: {exc}\n",
             as_json=as_json,
             code="sandbox_config_error",
@@ -819,14 +836,14 @@ def install_at_startup(
         )
         raise SystemExit(EXIT_UNAVAILABLE) from None
     for warning in decision.configuration_warnings:
-        _emit_startup_warning(
+        emit_startup_warning(
             f"{APP_DISPLAY_NAME}: WARNING: {warning}\n",
             as_json=as_json,
             code="sandbox_config_warning",
             message=warning,
         )
     if decision.settings_problem and installed():
-        _emit_startup_warning(
+        emit_startup_warning(
             f"{APP_DISPLAY_NAME}: the file-access sandbox settings could not be read: {decision.settings_problem}\n"
             "  They are not used for this start; fix the file, or start with --sandbox.\n",
             as_json=as_json,
@@ -837,10 +854,15 @@ def install_at_startup(
         reasons = [f"settings not read: {decision.settings_problem}"] if decision.settings_problem else []
         set_current(_NoGuard(GuardStatus(reasons=[*decision.configuration_warnings, *reasons])), decision=decision)
         return rest, _current.status()
+    global _startup_json_stderr
+    prev_json_stderr = _startup_json_stderr
+    _startup_json_stderr = as_json
     try:
         plugin = _load_plugin()
     except Exception as exc:  # not installed, or broken: never start without the guard silently
         return rest, unavailable(decision, f"{exc}", as_json=as_json)
+    finally:
+        _startup_json_stderr = prev_json_stderr
     try:
         guard = plugin.install(rest, decision, config_dir)
     except SystemExit:

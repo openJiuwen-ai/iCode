@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Generator
 from dataclasses import fields
 from pathlib import Path
 
@@ -23,7 +24,7 @@ import pytest
 from icode_sandbox import bootstrap, policy
 from icode_sandbox import reads as sandbox_reads
 from icode_sandbox.client import _running_binary
-from icode_sandbox.grants import GrantStore
+from icode_sandbox.grants import GrantKind, GrantStore
 from icode_sandbox.runtime import confine
 
 RUNTIME = Path(confine.__file__).resolve().parent
@@ -569,3 +570,145 @@ def test_grant_store_preserves_cross_process_workdir_grants(tmp_path: Path) -> N
     after_remove = GrantStore(config).list_persisted()
     assert confine.real(str(dir_a)) in {g.path for g in after_remove if g.kind == "workdir"}
     assert confine.real(str(dir_c)) in {g.path for g in after_remove if g.kind == "workdir"}
+
+
+def test_grant_store_preserves_workdir_grants_across_two_real_processes(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    workdir_a = tmp_path / "ws-a"
+    workdir_b = tmp_path / "ws-b"
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    dir_c = tmp_path / "dir-c"
+    for path in (config, workdir_a, workdir_b, dir_a, dir_b, dir_c):
+        path.mkdir(parents=True)
+
+    # Process B starts first and loads an empty GrantStore cache, then waits on stdin
+    # until Process A finishes persisting a workdir grant.
+    proc_b_code = (
+        "import sys; from pathlib import Path; from icode_sandbox.grants import GrantStore; "
+        "store = GrantStore(Path(sys.argv[1])); "
+        "store.entries('sess-b'); "
+        "print('READY', flush=True); "
+        "sys.stdin.readline(); "
+        "store.add('sess-b', 'session', sys.argv[2], workdir_root=sys.argv[4]); "
+        "store.add('sess-b', 'workdir', sys.argv[3], workdir_root=sys.argv[4])"
+    )
+    proc_a_code = (
+        "import sys; from pathlib import Path; from icode_sandbox.grants import GrantStore; "
+        "store = GrantStore(Path(sys.argv[1])); "
+        "store.add('sess-a', 'workdir', sys.argv[2], workdir_root=sys.argv[3])"
+    )
+    proc_b = subprocess.Popen(
+        [sys.executable, "-c", proc_b_code, str(config), str(dir_b), str(dir_c), str(workdir_b)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc_b.stdout is not None and proc_b.stdin is not None
+        assert proc_b.stdout.readline().strip() == "READY"
+        proc_a = subprocess.run(
+            [sys.executable, "-c", proc_a_code, str(config), str(dir_a), str(workdir_a)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc_a.returncode == 0, proc_a.stderr
+        proc_b.stdin.write("GO\n")
+        proc_b.stdin.flush()
+        _out, err = proc_b.communicate(timeout=15)
+        assert proc_b.returncode == 0, err
+    finally:
+        if proc_b.poll() is None:
+            proc_b.kill()
+            proc_b.wait(timeout=5)
+
+    persisted = GrantStore(config).list_persisted()
+    workdir_paths = {g.path for g in persisted if g.kind == "workdir"}
+    session_paths = {g.path for g in persisted if g.kind == "session" and g.scope_key == "sess-b"}
+    assert confine.real(str(dir_a)) in workdir_paths
+    assert confine.real(str(dir_c)) in workdir_paths
+    assert confine.real(str(dir_b)) in session_paths
+
+
+def test_running_grant_store_observes_cross_process_add_and_cli_revoke(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    workdir = tmp_path / "ws"
+    target = tmp_path / "granted"
+    for path in (config, workdir, target):
+        path.mkdir(parents=True)
+
+    running = GrantStore(config)
+    # Prime the running window's cache before another process writes or revokes.
+    assert running.paths("sess-live", str(workdir)) == []
+
+    add_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from pathlib import Path; from icode_sandbox.grants import GrantStore; "
+                "g = GrantStore(Path(sys.argv[1])).add('sess-other', 'workdir', sys.argv[2], workdir_root=sys.argv[3]); "
+                "print(g.id)"
+            ),
+            str(config),
+            str(target),
+            str(workdir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert add_proc.returncode == 0, add_proc.stderr
+    grant_id = add_proc.stdout.strip()
+    assert running.paths("sess-live", str(workdir)) == [confine.real(str(target))]
+    assert any(g.id == grant_id for g in running.entries("sess-live"))
+
+    revoke_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from pathlib import Path; from icode_sandbox.grants import GrantStore; "
+                "assert GrantStore(Path(sys.argv[1])).revoke_persisted(sys.argv[2]) is not None"
+            ),
+            str(config),
+            grant_id,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert revoke_proc.returncode == 0, revoke_proc.stderr
+    assert running.paths("sess-live", str(workdir)) == []
+    assert all(g.id != grant_id for g in running.entries("sess-live"))
+    assert all(g.id != grant_id for g in running.entries())
+
+
+@pytest.mark.parametrize("kind", ["session", "workdir"])
+def test_grant_cache_refreshes_after_an_interleaved_persisted_add(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: GrantKind
+) -> None:
+    first = GrantStore(tmp_path / "state")
+    second = GrantStore(tmp_path / "state")
+    workdir = str(tmp_path / "workspace")
+    first_path = str(tmp_path / "first")
+    second_path = str(tmp_path / "second")
+    actual_lock = first._file_lock
+
+    @contextlib.contextmanager
+    def write_after_unlock(path: Path) -> Generator[None]:
+        with actual_lock(path):
+            yield
+        second.add("chat", kind, second_path, workdir_root=workdir)
+
+    monkeypatch.setattr(first, "_file_lock", write_after_unlock)
+    first.add("chat", kind, first_path, workdir_root=workdir)
+
+    expected = {confine.real(first_path), confine.real(second_path)}
+    assert {entry.path for entry in first.list_persisted()} == expected
+    assert set(first.paths("chat", workdir)) == expected

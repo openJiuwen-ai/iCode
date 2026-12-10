@@ -114,7 +114,7 @@ def build_chrys_tui_argv(session_id: str, *, sandbox_selection: SandboxSelection
     """
     from chrys.foundation import guard
 
-    sandbox = guard.fork_flags(sandbox_selection)
+    sandbox = guard.fork_flags(sandbox_selection) if sandbox_selection is not None else guard.fork_flags()
     return [*_entrypoint_argv(), _TUI_SUBPROCESS_COMMAND, "--session", session_id, *sandbox]
 
 
@@ -122,11 +122,16 @@ def build_macos_fork_argv(session_id: str, *, sandbox_selection: SandboxSelectio
     # The terminal host creates the child independently of this process.
     from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR, resolve_session_root_dir
 
+    tui_argv = (
+        build_chrys_tui_argv(session_id, sandbox_selection=sandbox_selection)
+        if sandbox_selection is not None
+        else build_chrys_tui_argv(session_id)
+    )
     return [
         "/usr/bin/env",
         f"HOME={Path.home()}",
         f"{SESSION_ROOT_DIR_ENV_VAR}={resolve_session_root_dir(create=False)}",
-        *build_chrys_tui_argv(session_id, sandbox_selection=sandbox_selection),
+        *tui_argv,
     ]
 
 
@@ -171,10 +176,18 @@ async def launch_new_chrys_window(
         raise TerminalLaunchError(format_message(display_message), display_message=display_message)
     platform = get_platform()
     if platform.is_macos:
-        argv = await asyncio.to_thread(build_macos_fork_argv, session_id, sandbox_selection=sandbox_selection)
+        argv = (
+            await asyncio.to_thread(build_macos_fork_argv, session_id, sandbox_selection=sandbox_selection)
+            if sandbox_selection is not None
+            else await asyncio.to_thread(build_macos_fork_argv, session_id)
+        )
         await _launch_macos(argv, cwd=cwd)
         return
-    argv = build_chrys_tui_argv(session_id, sandbox_selection=sandbox_selection)
+    argv = (
+        build_chrys_tui_argv(session_id, sandbox_selection=sandbox_selection)
+        if sandbox_selection is not None
+        else build_chrys_tui_argv(session_id)
+    )
     launch = _launch_windows if platform.is_windows else _launch_linux
     await asyncio.to_thread(launch, argv, cwd=cwd)
 

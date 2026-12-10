@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation import guard
 from chrys.foundation.config.context import EvalContext
 from chrys.foundation.config.errors import RELOAD_SESSION_CHANGED, ConfigError, ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
@@ -739,6 +740,7 @@ class RuntimeControls:
                     load_settings,
                     workdir=self._session_workdir(),
                     eval_context=self._reload_eval_context(),
+                    apply_fork_selection=False,
                     **pins,
                 )
                 if event.manual:
@@ -766,6 +768,7 @@ class RuntimeControls:
                                 load_settings,
                                 workdir=self._session_workdir(),
                                 eval_context=self._reload_eval_context(),
+                                apply_fork_selection=False,
                                 **unpinned,
                             ),
                             confirmed_overrides=confirmed,
@@ -898,8 +901,12 @@ class RuntimeControls:
                         session=session,
                     )
                 finally:
-                    if release_pin and self._settings_handle.base is not old_loaded:
-                        self._session.model_profile_pinned = False
+                    if self._settings_handle.base is not old_loaded:
+                        # Retire the inherited selection at the same commit as the
+                        # reload, including a rebuild that fails after installing.
+                        guard.clear_fork_selection()
+                        if release_pin:
+                            self._session.model_profile_pinned = False
                 if resources is not None:
                     report.extend(mcp_refresh_report(resources.mcp))
                 if (
@@ -915,6 +922,7 @@ class RuntimeControls:
                         await finish_close(asyncio.create_task(asyncio.to_thread(profiles.normalize)))
                         profiles.check_versions()
                     self._settings_handle.install_prepared(self._settings_handle.prepare(loaded, session=session))
+                    guard.clear_fork_selection()
                     if release_pin:
                         self._session.model_profile_pinned = False
                     if profiles is not None:

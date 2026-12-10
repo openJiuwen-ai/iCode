@@ -23,7 +23,6 @@ import contextlib
 import json
 import os
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -42,6 +41,8 @@ else:
 GrantKind = Literal["once", "call", "turn", "session", "workdir"]
 GrantAccess = Literal["read", "write"]
 _PERSISTED: tuple[GrantKind, ...] = ("session", "workdir")
+_FileSig = tuple[int, int, int, int] | None
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -64,8 +65,8 @@ class GrantStore:
         self._lock = threading.RLock()
         self._grants: dict[str, Grant] = {}
         self._dir = state_dir
-        self._loaded_scopes: set[str] = set()
-        self._workdirs_loaded = False
+        self._session_sigs: dict[str, _FileSig] = {}
+        self._workdir_sig: _FileSig | object = _UNSET
 
     # ------------------------------------------------------------ persistence
 
@@ -95,8 +96,8 @@ class GrantStore:
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-        tmp = Path(name)
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(json.dumps({"grants": [asdict(g) for g in grants]}, indent=2))
@@ -112,7 +113,7 @@ class GrantStore:
     def _file_lock(self, path: Path) -> Generator[None]:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = path.with_suffix(path.suffix + ".lock")
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
         try:
             if fcntl is not None:
                 cast(Any, fcntl).flock(fd, cast(Any, fcntl).LOCK_EX)
@@ -124,15 +125,15 @@ class GrantStore:
             finally:
                 os.close(fd)
 
-    def _update_persisted_file(self, path: Path | None, mutator: Callable[[list[Grant]], list[Grant]]) -> list[Grant]:
-        """Cross-process locked read-modify-write for one persisted grant file."""
-        if path is None:
-            return []
+    def _update_persisted_file(
+        self, path: Path, mutator: Callable[[list[Grant]], list[Grant]]
+    ) -> tuple[list[Grant], _FileSig]:
+        """Return the written grants and their file version under the same lock."""
         with self._file_lock(path):
             current = self._read(path)
             updated = mutator(current)
             self._write(path, updated)
-            return updated
+            return updated, self._file_sig(path)
 
     def _sync_memory_for_kind(self, kind: GrantKind, scope_key: str, grants: list[Grant]) -> None:
         """Align in-memory cache for *kind* with the merged on-disk file."""
@@ -146,35 +147,68 @@ class GrantStore:
         for entry in grants:
             self._grants[entry.id] = entry
 
+    def _file_sig(self, path: Path | None) -> _FileSig:
+        if path is None:
+            return None
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _sync_session(self, scope_key: str) -> None:
+        path = self._session_file(scope_key)
+        if path is None:
+            return
+        sig = self._file_sig(path)
+        if scope_key in self._session_sigs and self._session_sigs[scope_key] == sig:
+            return
+        self._session_sigs[scope_key] = sig
+        grants = self._read(path) if sig is not None else []
+        self._sync_memory_for_kind("session", scope_key, grants)
+
+    def _sync_workdirs(self) -> None:
+        path = self._workdir_file()
+        if path is None:
+            return
+        sig = self._file_sig(path)
+        if self._workdir_sig is not _UNSET and self._workdir_sig == sig:
+            return
+        self._workdir_sig = sig
+        grants = self._read(path) if sig is not None else []
+        self._sync_memory_for_kind("workdir", "", grants)
+
     def _ensure_loaded(self, scope_key: str) -> None:
-        if scope_key not in self._loaded_scopes:
-            self._loaded_scopes.add(scope_key)
-            for grant in self._read(self._session_file(scope_key)):
-                self._grants.setdefault(grant.id, grant)
-        if not self._workdirs_loaded:
-            self._workdirs_loaded = True
-            for grant in self._read(self._workdir_file()):
-                self._grants.setdefault(grant.id, grant)
+        self._sync_session(scope_key)
+        self._sync_workdirs()
+
+    def _record_written_sig(self, kind: GrantKind, scope_key: str, sig: _FileSig) -> None:
+        if kind == "workdir":
+            self._workdir_sig = sig
+        else:
+            self._session_sigs[scope_key] = sig
 
     def _persist_add(self, grant: Grant) -> None:
         target = self._workdir_file() if grant.kind == "workdir" else self._session_file(grant.scope_key)
         if target is None:
             return
-        merged = self._update_persisted_file(
+        merged, sig = self._update_persisted_file(
             target,
             lambda current: [*(g for g in current if g.id != grant.id), grant],
         )
         self._sync_memory_for_kind(grant.kind, grant.scope_key, merged)
+        self._record_written_sig(grant.kind, grant.scope_key, sig)
 
     def _persist_remove(self, grant: Grant) -> None:
         target = self._workdir_file() if grant.kind == "workdir" else self._session_file(grant.scope_key)
         if target is None:
             return
-        merged = self._update_persisted_file(
+        merged, sig = self._update_persisted_file(
             target,
             lambda current: [g for g in current if g.id != grant.id],
         )
         self._sync_memory_for_kind(grant.kind, grant.scope_key, merged)
+        self._record_written_sig(grant.kind, grant.scope_key, sig)
 
     # ---------------------------------------------------------------- queries
 
@@ -252,6 +286,10 @@ class GrantStore:
         with self._lock:
             if scope_key is not None:
                 self._ensure_loaded(scope_key)
+            else:
+                self._sync_workdirs()
+                for key in tuple(self._session_sigs):
+                    self._sync_session(key)
             return sorted(
                 (
                     g

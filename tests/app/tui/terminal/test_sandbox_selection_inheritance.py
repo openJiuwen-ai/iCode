@@ -473,3 +473,89 @@ def test_forked_jiuwenbox_window_can_live_reload_enabled_from_settings_yaml(
     assert result["pending_backend"] == "jiuwenbox"
     assert result["pending_enabled"] is False
     assert "sandbox.backend" in result["deferred_process"]
+
+
+_FORKED_RESTORE_CHILD = r"""
+import asyncio, json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from chrys.app.cli.app import _enable_sandbox
+from chrys.foundation.config.context import EvalContext
+from chrys.foundation.config.process_settings import route_restart_settings
+from chrys.foundation.config.settings_store import SettingsHandle, load_settings
+from chrys.orchestration.engine.session_lifecycle import SessionLifecycle
+from chrys.orchestration.startup import bootstrap_runtime
+
+rest = _enable_sandbox(sys.argv[1:])
+root = Path(os.getcwd())
+other_ws = root / "other-ws"
+third_ws = root / "third-ws"
+other_ws.mkdir(exist_ok=True)
+third_ws.mkdir(exist_ok=True)
+bootstrap = bootstrap_runtime(workdir=root)
+handle = SettingsHandle(bootstrap.loaded)
+# Direct workspace-switch settings load must preserve the inherited selection.
+direct_switch = load_settings(workdir=other_ws)
+fake_lifecycle = SimpleNamespace(
+    _settings_handle=handle,
+    _reload_eval_context=lambda: EvalContext(frontend_default_max_transient_retries=3),
+    _session_pin_overrides=lambda: {},
+)
+staged = asyncio.run(SessionLifecycle.stage_workspace_settings(fake_lifecycle, str(other_ws)))
+handle.install(staged)
+# Staging a Settings panel reload reads YAML while ordinary loads still inherit.
+candidate_panel = load_settings(workdir=other_ws, apply_fork_selection=False)
+panel_reloaded, panel_deferred = route_restart_settings(candidate_panel, handle.base)
+after_candidate_switch = load_settings(workdir=third_ws)
+print(json.dumps({
+    "startup_enabled": bootstrap.loaded.settings.sandbox_enabled,
+    "direct_switch_enabled": direct_switch.settings.sandbox_enabled,
+    "direct_switch_layer": direct_switch.source_for("sandbox.enabled").layer.name,
+    "after_restore_enabled": staged.settings.sandbox_enabled,
+    "after_restore_layer": staged.source_for("sandbox.enabled").layer.name,
+    "after_panel_reload_enabled": panel_reloaded.settings.sandbox_enabled,
+    "after_panel_reload_layer": panel_reloaded.source_for("sandbox.enabled").layer.name,
+    "after_candidate_switch_enabled": after_candidate_switch.settings.sandbox_enabled,
+    "panel_deferred": list(panel_deferred),
+}))
+"""
+
+
+def test_forked_jiuwenbox_window_keeps_inherited_value_across_initial_restore_until_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    config = home / ("chrys" if sys.platform == "win32" else ".chrys")
+    config.mkdir(parents=True)
+    # Disk says jiuwenbox:false, while parent enabled jiuwenbox via env var.
+    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n")
+    _, parent = guard.decide(
+        [],
+        config,
+        env={"CHRYS_SANDBOX_BACKEND": "jiuwenbox", "CHRYS_SANDBOX_ENABLED": "1", "CHRYS_FILE_SANDBOX": "0"},
+    )
+    assert (parent.backend, parent.selected_enabled, parent.enabled) == ("jiuwenbox", True, False)
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    monkeypatch.setattr(launcher, "_entrypoint_argv", lambda: [sys.executable, "-c", _FORKED_RESTORE_CHILD])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    done = subprocess.run(
+        launcher.build_chrys_tui_argv("forked-jiuwenbox-restore"),
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert result["startup_enabled"] is True
+    assert result["direct_switch_enabled"] is True
+    assert result["direct_switch_layer"] == "CLI"
+    assert result["after_restore_enabled"] is True
+    assert result["after_restore_layer"] == "CLI"
+    assert result["after_panel_reload_enabled"] is False
+    assert result["after_panel_reload_layer"] == "USER"
+    assert result["after_candidate_switch_enabled"] is True
+    assert result["panel_deferred"] == []

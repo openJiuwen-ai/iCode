@@ -117,3 +117,37 @@ async def test_terminal_tab_preserves_bang_in_csh_directory_and_arguments(monkey
 
     monkeypatch.setattr(fork_tab, "run_macos_terminal_script", run_script)
     assert await fork_tab.ForkTabTarget("Terminal", "/dev/test").open("fork-id", str(work)) is None
+
+
+async def test_open_forwards_sandbox_selection_to_launch_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.foundation import guard
+    from chrys.foundation.sandbox.selection import SandboxSelection
+
+    seen: list[tuple[str, SandboxSelection | None]] = []
+    real_build = fork_tab.build_macos_fork_argv
+
+    def spy_build(session_id: str, *, sandbox_selection: SandboxSelection | None = None) -> list[str]:
+        seen.append((session_id, sandbox_selection))
+        return real_build(session_id, sandbox_selection=sandbox_selection)
+
+    monkeypatch.setattr(fork_tab, "build_macos_fork_argv", spy_build)
+    monkeypatch.setattr(
+        guard,
+        "_launch_decision",
+        guard.Decision(backend="jiuwenbox", selected_enabled=False, enabled=False, source="settings"),
+    )
+    run = create_autospec(
+        fork_tab.run_macos_terminal_script,
+        return_value=subprocess.CompletedProcess([], 0, "opened\n", ""),
+    )
+    monkeypatch.setattr(fork_tab, "run_macos_terminal_script", run)
+
+    selection = SandboxSelection("jiuwenbox", True)
+    reply = await fork_tab.ForkTabTarget("Terminal", "/dev/ttys003").open(
+        "full-fork-id", "/tmp/work", sandbox_selection=selection
+    )
+    assert reply is None
+    assert seen == [("full-fork-id", selection)]
+    _script, _tty, command = run.await_args.args
+    assert "--__sandbox-selection=jiuwenbox:on" in command
+    assert "--no-sandbox" in command

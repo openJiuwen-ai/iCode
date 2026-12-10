@@ -115,3 +115,43 @@ def test_run_json_emits_valid_json_for_sandbox_status_and_startup_errors(
     flag_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
     assert len(flag_lines) == 1
     assert json.loads(flag_lines[0])["code"] == "sandbox_config_error"
+
+
+def test_run_json_emits_valid_json_when_installed_bootstrap_fails_or_warns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from icode_sandbox import bootstrap
+    from icode_sandbox import guard as sandbox_guard
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    guard.set_current(guard._NoGuard())
+    monkeypatch.delenv(guard.ENV_INHERITED, raising=False)
+    monkeypatch.setattr(bootstrap.sandbox_client, "runtime", lambda: None)
+    monkeypatch.setattr(guard, "_load_plugin", lambda: sandbox_guard)
+    monkeypatch.setattr(bootstrap.confine, "available", lambda: (False, "kernel confinement unavailable"))
+
+    with pytest.raises(SystemExit) as refused:
+        guard.install_at_startup(["run", "--json", "--sandbox", "hi"], config_dir=tmp_path)
+    assert refused.value.code == guard.EXIT_UNAVAILABLE
+    refused_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(refused_lines) == 1
+    payload = json.loads(refused_lines[0])
+    assert payload["code"] == "sandbox_unavailable"
+    assert "kernel confinement unavailable" in payload["error"]
+
+    workdir = tmp_path / "repo"
+    (workdir / ".chrys").mkdir(parents=True)
+    plant_owner_only_bytes(tmp_path / "settings.yaml", b"workdir.config_enabled: true\n")
+    plant_owner_only_bytes(workdir / ".chrys" / "settings.yaml", b"sandbox.files.enabled: false\n")
+    guard.set_current(guard._NoGuard())
+    guard.install_at_startup(
+        ["run", "--json", "--sandbox", "--sandbox-on-unavailable=warn", "-C", str(workdir), "hi"],
+        config_dir=tmp_path,
+    )
+    warn_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(warn_lines) == 2
+    parsed = [json.loads(line) for line in warn_lines]
+    assert parsed[0]["code"] == "sandbox_workdir_off_ignored"
+    assert parsed[1]["code"] == "sandbox_unavailable"

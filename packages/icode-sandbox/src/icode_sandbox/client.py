@@ -578,14 +578,19 @@ class Runtime:
 
     def _scope_helper(self, scope: policy.Scope) -> _Helper | None:
         with self._state_lock:
-            helper = self._scope_helpers.get(scope.key)
-            if helper is not None and not helper.closed:
-                return helper
             paths = sorted(p for p in self.access_set(scope).paths() if policy.is_private(p))
             # All a file tool may change goes through here, in the private roots or not:
             # the helper's kernel boundary, not a check made earlier, decides where it lands.
             writes = self.write_set(scope)
-            helper = self._spawn_helper(sorted({*paths, *writes}), writes=writes)
+            needed_paths = frozenset({*paths, *writes})
+            needed_writes = frozenset(writes)
+            helper = self._scope_helpers.get(scope.key)
+            if helper is not None and not helper.closed:
+                if helper.paths == needed_paths and helper.writes == needed_writes:
+                    return helper
+                helper.retire()
+                self._scope_helpers.pop(scope.key, None)
+            helper = self._spawn_helper(sorted(needed_paths), writes=writes)
             self._scope_helpers[scope.key] = helper
             return helper
 

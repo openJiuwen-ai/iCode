@@ -356,11 +356,6 @@ def reattribute_command_line(loaded: LoadedSettings, previous: LoadedSettings) -
     return loaded.overlay(Source.CLI, **kept) if kept else loaded
 
 
-def is_installed() -> bool:
-    """Whether bootstrap has installed the process-lifetime settings snapshot."""
-    return _installed is not None
-
-
 def reset_process_settings() -> None:
     """Drop the installed snapshot so reads fall back to a fresh load."""
     global _installed

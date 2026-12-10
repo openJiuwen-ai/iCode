@@ -124,6 +124,45 @@ async def test_failed_settings_reload_keeps_workspace_baseline(
     assert tracker.baseline == baseline
 
 
+@pytest.mark.parametrize("manual", [False, True])
+async def test_fork_selection_survives_rejected_reload_until_settings_are_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual: bool
+) -> None:
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = user_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plant_owner_only_bytes(path, b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n")
+    inherited = SandboxSelection("jiuwenbox", True)
+    monkeypatch.setattr(guard, "_fork_selection", inherited)
+    freeze_process_env()
+    loaded = load_settings()
+    install_process_settings(loaded)
+    engine = assemble_agent_engine(EventBus(), loaded_settings=loaded)
+    engine.session.agent_profile = _profile()
+    assert engine.settings.sandbox_enabled is True
+
+    async def reject_rebuild(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("rebuild failed before install")
+
+    monkeypatch.setattr(engine.lifecycle, "start", reject_rebuild)
+    with pytest.raises(RuntimeError, match="rebuild failed before install"):
+        await engine._on_settings_reload(SettingsReload(manual=manual))
+
+    assert engine.settings.sandbox_enabled is True
+    assert load_settings(workdir=tmp_path).settings.sandbox_enabled is True
+
+    stub_engine_start(monkeypatch, engine, expect_operation="settings_reload")
+    await engine._on_settings_reload(SettingsReload(manual=manual))
+
+    assert engine.settings.sandbox_enabled is False
+    assert load_settings(workdir=tmp_path).settings.sandbox_enabled is False
+
+
 async def test_settings_reload_with_missing_registry_entry_reuses_active_profile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

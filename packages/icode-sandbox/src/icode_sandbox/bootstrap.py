@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -74,10 +73,15 @@ def settings_for(decision: core_guard.Decision, config_dir: Path) -> sandbox_cli
 launch_dirs = core_guard.launch_dirs
 
 
-def _fail(settings: sandbox_client.SandboxSettings, reason: str) -> sandbox_client.Status:
+def _fail(settings: sandbox_client.SandboxSettings, reason: str, *, json_stderr: bool = False) -> sandbox_client.Status:
     status = sandbox_client.Status(state="inactive", requested=True, reasons=[reason])
     sandbox_client._set_runtime(None, status)
-    decision = core_guard.Decision(enabled=True, source=settings.source, on_unavailable=settings.on_unavailable)
+    decision = core_guard.Decision(
+        enabled=True,
+        source=settings.source,
+        on_unavailable=settings.on_unavailable,
+        json_stderr=json_stderr,
+    )
     core_guard.unavailable(decision, reason)  # exits unless on_unavailable is warn
     return status
 
@@ -121,15 +125,21 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
         return sandbox_client.status()
 
     if settings.workdir_off_ignored:
-        sys.stderr.write(
-            "iCode: this working directory's settings ask to turn the sandbox off; they cannot, so it stays on.\n"
+        core_guard.emit_startup_warning(
+            "iCode: this working directory's settings ask to turn the sandbox off; they cannot, so it stays on.\n",
+            as_json=decision.json_stderr,
+            code="sandbox_workdir_off_ignored",
+            message="this working directory's settings ask to turn the sandbox off; they cannot, so it stays on.",
         )
-        sys.stderr.flush()
     ok, mechanism = confine.available()
     if not ok:
-        return _fail(settings, mechanism)
+        return _fail(settings, mechanism, json_stderr=decision.json_stderr)
     if confine.PLATFORM == "linux" and confine.thread_count() > 1:
-        return _fail(settings, f"{confine.thread_count()} threads were already running before the sandbox could start")
+        return _fail(
+            settings,
+            f"{confine.thread_count()} threads were already running before the sandbox could start",
+            json_stderr=decision.json_stderr,
+        )
 
     from icode_sandbox import patches
 
@@ -143,7 +153,7 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
     try:
         sessions_dir = resolve_sessions_dir(config_dir)
     except OSError as exc:
-        return _fail(settings, str(exc))
+        return _fail(settings, str(exc), json_stderr=decision.json_stderr)
     rt = sandbox_client.Runtime(config_dir=config_dir, settings=settings, sessions_dir=sessions_dir)
     try:
         rt.start_broker()
@@ -156,10 +166,14 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
         if rt.main_confined:
             # Confined, but the check after it failed and no hook is in place: neither
             # sandboxed nor free. Whatever ``on_unavailable`` says, stop.
-            sys.stderr.write(f"iCode: the sandbox failed after confining this process: {exc}\n")
-            sys.stderr.flush()
+            core_guard.emit_startup_error(
+                f"iCode: the sandbox failed after confining this process: {exc}\n",
+                as_json=decision.json_stderr,
+                code="sandbox_failed_after_confine",
+                message=f"the sandbox failed after confining this process: {exc}",
+            )
             raise SystemExit(EXIT_UNAVAILABLE) from exc
-        return _fail(settings, str(exc))
+        return _fail(settings, str(exc), json_stderr=decision.json_stderr)
 
     rt.status.state = "degraded" if rt.status.reasons else "active"
     rt.status.mechanism = mechanism
@@ -178,8 +192,12 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
         # running on would look unsandboxed while being half so. Whatever
         # ``on_unavailable`` says, stop.
         _kill_broker(rt)
-        sys.stderr.write(f"iCode: the sandbox failed after confining this process: {exc}\n")
-        sys.stderr.flush()
+        core_guard.emit_startup_error(
+            f"iCode: the sandbox failed after confining this process: {exc}\n",
+            as_json=decision.json_stderr,
+            code="sandbox_failed_after_confine",
+            message=f"the sandbox failed after confining this process: {exc}",
+        )
         raise SystemExit(EXIT_UNAVAILABLE) from exc
     return rt.status
 

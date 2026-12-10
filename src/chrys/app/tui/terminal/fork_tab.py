@@ -94,7 +94,11 @@ class ForkTabTarget:
     ) -> MessageRef | None:
         """Return only after the host acknowledges creating the tab or reports an error."""
         try:
-            argv = await asyncio.to_thread(build_macos_fork_argv, session_id, sandbox_selection=sandbox_selection)
+            argv = (
+                await asyncio.to_thread(build_macos_fork_argv, session_id, sandbox_selection=sandbox_selection)
+                if sandbox_selection is not None
+                else await asyncio.to_thread(build_macos_fork_argv, session_id)
+            )
             if self.host == "Ghostty":
                 command = shlex.join(macos_login_shell_argv(argv, cwd=cwd))
                 result = await run_macos_terminal_script(_GHOSTTY_SCRIPT, self.tty, cwd, command)

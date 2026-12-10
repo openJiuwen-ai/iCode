@@ -157,3 +157,47 @@ def test_status_session_short_id_resolves_grants_and_events(
     assert len(short_report["grants"]) == 1
     assert short_report["events"] == full_report["events"]
     assert len(short_report["events"]) == 1
+
+
+def test_status_session_ambiguous_short_id_does_not_guess_from_grants(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR
+    from chrys.foundation.util.session_ids import session_short_id
+    from icode_sandbox.grants import GrantStore
+    from tests.service.state._store_helpers import legacy_envelope
+
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.delenv(SESSION_ROOT_DIR_ENV_VAR, raising=False)
+    config = tmp_path / "config"
+    config.mkdir()
+    target_dir = tmp_path / "granted"
+    target_dir.mkdir()
+    id_a = "12345678-90ab-cdef-1111-111111111111"
+    id_b = "12345678-90ab-cdef-2222-222222222222"
+    short_id = session_short_id(id_a)
+    assert short_id == session_short_id(id_b)
+
+    sessions_dir = config / "sessions"
+    (sessions_dir / short_id).mkdir(parents=True)
+    # Two distinct stored identities sharing the same 12-char short prefix.
+    plant_owner_only_bytes(
+        sessions_dir / f"{short_id}.json",
+        json.dumps(legacy_envelope(id_a, primary_cwd=str(tmp_path), working_dirs=[str(tmp_path)])).encode(),
+    )
+    plant_owner_only_bytes(
+        sessions_dir / short_id / "session.json",
+        json.dumps(legacy_envelope(id_b, primary_cwd=str(tmp_path), working_dirs=[str(tmp_path)])).encode(),
+    )
+    # Only id_a has a grant: ambiguous resolution must NOT guess id_a.
+    GrantStore(config / "sandbox").add(id_a, "session", str(target_dir), workdir_root=str(tmp_path))
+
+    monkeypatch.setattr(cli, "_config_dir", lambda: config)
+    monkeypatch.setattr(cli.confine, "available", lambda: (True, "test mechanism"))
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "throwaway child only"))
+
+    assert cli.main(["status", "--session", short_id, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["session"] == short_id
+    assert report["grants"] == []

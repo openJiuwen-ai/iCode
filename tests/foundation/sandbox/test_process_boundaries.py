@@ -208,7 +208,12 @@ def test_sigkill_in_confined_subprocess_reports_signal_not_120(sandbox: Sandbox)
 
     result = sandbox.run(
         r"""
-import signal
+import asyncio, signal
+from chrys.foundation.config.settings import Settings
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.models.workspace import Workspace
+from chrys.service.tools.builtins.shell import ShellTools
+
 self_kill = subprocess.run(
     [sys.executable, '-c', 'import os, signal; os.kill(os.getpid(), signal.SIGKILL)'],
     capture_output=True,
@@ -223,9 +228,50 @@ finally:
     if proc.poll() is None:
         proc.kill()
         proc.wait(timeout=5)
+env = SessionEnvironment.capture('sigkill', Workspace.from_cwd(WS))
+tool = ShellTools(env, settings=Settings(sandbox_backend='process', sandbox_enabled=True))
+shell_output = asyncio.run(
+    tool.execute(f'{sys.executable} -c "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"', 'sigkill', timeout=15)
+)
 results['self_kill'] = self_kill.returncode
 results['parent_kill'] = parent_kill
+results['shell_output'] = shell_output
 """
     )
     assert result["self_kill"] == -signal.SIGKILL
     assert result["parent_kill"] == -signal.SIGKILL
+    assert "-9" in result["shell_output"], result["shell_output"]
+    assert "120" not in result["shell_output"], result["shell_output"]
+
+
+@needs_kernel
+def test_running_confined_window_enforces_cli_workdir_grant_revocation(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        r"""
+from icode_sandbox.grants import GrantStore
+
+scope = policy.Scope(key='live-window', roots=(WS,), workdir_root=WS)
+target = os.path.join(OTHER, 'f.txt')
+grant = RT.grant(scope, 'workdir', OTHER)
+# Opening spawns the live scope helper with OTHER allowed.
+fd = RT.open_scoped(scope, target, os.O_RDONLY)
+try:
+    results['before_revoke'] = os.read(fd, 20).decode()
+finally:
+    os.close(fd)
+old_helper = RT._scope_helpers['live-window']
+results['covers_before'] = RT.scope_covers(scope, target)
+# Simulate CLI ``icode sandbox grants --revoke <id>`` operating on disk via a separate GrantStore.
+cli_store = GrantStore(RT.config_dir / 'sandbox')
+assert cli_store.revoke_persisted(grant.id) is not None
+results['covers_after'] = RT.scope_covers(scope, target)
+check('open_after_revoke', lambda: os.read(RT.open_scoped(scope, target, os.O_RDONLY), 20).decode())
+results['old_helper_retired'] = old_helper.closed
+"""
+    )
+    assert result["before_revoke"] == "OTHER"
+    assert result["covers_before"] is True
+    assert result["covers_after"] is False
+    assert result["old_helper_retired"] is True
+    assert result["open_after_revoke"]["ok"] is False
+    assert result["open_after_revoke"]["error"] == "SandboxDenied"

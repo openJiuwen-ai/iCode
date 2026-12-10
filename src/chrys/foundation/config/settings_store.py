@@ -557,6 +557,7 @@ def load_settings(
     eval_context: EvalContext = DEFAULT_EVAL_CONTEXT,
     env: Mapping[str, str] | None = None,
     manual_reload: bool = False,
+    apply_fork_selection: bool = True,
     session_scoped_model: bool = False,
     session_default_model: SessionDefaultModel | None = None,
     **pins: Any,
@@ -576,6 +577,8 @@ def load_settings(
         env: Environment to read instead of ``os.environ``. Tests inject here;
             production passes nothing.
         manual_reload: Read the files strictly and judge an external model edit.
+        apply_fork_selection: Use the inherited startup snapshot on ordinary loads.
+            A reload can read YAML without consuming the snapshot until it commits.
         session_scoped_model: With ``manual_reload``, decide the default model
             for this session from the launch and the file, without reading or
             racing the process pointer.
@@ -689,14 +692,13 @@ def load_settings(
 
     if real_process:
         from chrys.foundation import guard
-        from chrys.foundation.config import process_settings as proc_settings
         from chrys.foundation.sandbox.selection import SandboxBackend
 
         fork_selection = guard.startup_fork_selection()
-        if fork_selection is not None and not manual_reload and not proc_settings.is_installed():
-            # Apply the forked window's inherited startup snapshot without
-            # exporting CHRYS_SANDBOX_* env vars, so later same-backend reloads
-            # can still update reloadable jiuwenbox settings from settings.yaml.
+        if fork_selection is not None and not manual_reload and apply_fork_selection:
+            # Apply the forked window's inherited startup snapshot across
+            # startup and ordinary workspace switches without exporting
+            # CHRYS_SANDBOX_* env vars, while letting explicit reloads read YAML.
             if "sandbox_backend" not in pins:
                 values["sandbox_backend"] = fork_selection.backend
                 provenance["sandbox.backend"] = SettingOrigin(layer=Source.CLI)

@@ -187,7 +187,7 @@ def _status(args: argparse.Namespace) -> int:
     print("Never granted:  " + ", ".join(report["floor"]))
     print("Never writable: " + ", ".join(report["write_floor"]))
     if args.session:
-        print(f"\nSession {args.session}")
+        print(f"\nSession {report['session']}")
         for grant in report["grants"]:
             print(f"  grant {grant['id']}  {grant['kind']:8} {grant.get('access', 'read'):5} {grant['path']}")
         if not report["grants"]:
@@ -200,7 +200,7 @@ def _status(args: argparse.Namespace) -> int:
 def _resolve_session_id(sessions_dir: Path, selector: str, store: GrantStore) -> str:
     """Resolve a full or 12-character short session ID to its canonical session ID."""
     from chrys.foundation.util.session_ids import session_short_id
-    from chrys.service.state.store import JsonFileStateStore
+    from chrys.service.state.store import AmbiguousSessionIdError, JsonFileStateStore
 
     cleaned = selector.strip()
     if not cleaned:
@@ -208,6 +208,8 @@ def _resolve_session_id(sessions_dir: Path, selector: str, store: GrantStore) ->
     if sessions_dir.is_dir():
         try:
             meta = JsonFileStateStore(sessions_dir).resolve_startup_session_sync(cleaned)
+        except AmbiguousSessionIdError:
+            return cleaned
         except OSError, ValueError:
             meta = None
         if meta is not None:
