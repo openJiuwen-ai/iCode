@@ -77,14 +77,19 @@ _LIVE_CHECK = (
 def _live_check() -> tuple[bool, str]:
     """Confine a throwaway process the way iCode would and check it took effect."""
     runtime_dir = str(Path(confine.__file__).resolve().parent)
-    result = subprocess.run(
-        [sys.executable, "-I", "-S", "-c", _LIVE_CHECK, runtime_dir, policy.home()],
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-        timeout=30,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _LIVE_CHECK, runtime_dir, policy.home()],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "live check timed out after 30s"
+    except OSError as exc:
+        return False, f"live check failed to start: {exc}"
     if result.returncode == 0:
         return True, "confinement works"
     return False, (result.stderr.strip().splitlines() or ["unknown failure"])[-1]

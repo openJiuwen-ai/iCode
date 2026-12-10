@@ -214,6 +214,7 @@ def _isolated_process_guard(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(guard, "_current", guard._NoGuard())
     monkeypatch.setattr(guard, "_launch_decision", None)
+    monkeypatch.setattr(guard, "_live_selection", None)
     # Policy starts fresh; the sandboxed runner cannot undo its kernel state.
     monkeypatch.setattr(guard, "_process_confined", sandbox_harness.is_confined())
     if sandbox_harness.is_confined():

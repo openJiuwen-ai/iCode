@@ -99,7 +99,7 @@ def test_explicit_common_process_disable_survives_new_window(
     assert parent.source == source
     monkeypatch.setattr(guard, "_launch_decision", parent)
     flags = guard.fork_flags()
-    assert flags == (["--__sandbox-selection=process:off"] if source == "env" else []) + ["--no-sandbox"]
+    assert flags == ["--__sandbox-selection=process:off", "--no-sandbox"]
     _, child = guard.decide([*flags, "run", "hello"], tmp_path, env={})
     assert child.enabled is False
 

@@ -79,3 +79,36 @@ def test_default_status_exposes_process_capability_independently(monkeypatch, ca
         assert report["backends"]["jiuwenbox"]["works"] is None
     else:
         assert "process" in output and "test mechanism" in output
+
+
+@pytest.mark.parametrize("backend", ["", "jiuwenbox", "process"])
+def test_status_reports_process_probe_timeout_without_failing_json_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], backend: str
+) -> None:
+    import subprocess
+
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    yaml_text = f"sandbox.backend: {backend}\nsandbox.enabled: true\n" if backend else "{}\n"
+    plant_owner_only_bytes(tmp_path / "settings.yaml", yaml_text.encode())
+    freeze_process_env()
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli.confine, "available", lambda: (True, "test mechanism"))
+
+    def timed_out(*_args: object, **_kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=["python"], timeout=30)
+
+    monkeypatch.setattr(cli.subprocess, "run", timed_out)
+    assert cli.main(["status", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    expected_selected = backend or "jiuwenbox"
+    assert report["selected_backend"] == expected_selected
+    assert report["backends"]["process"]["supported"] is True
+    assert report["backends"]["process"]["works"] is False
+    assert "timed out" in report["backends"]["process"]["live_check"]
+    assert report["backends"]["jiuwenbox"]["works"] is None
+    if expected_selected == "process":
+        assert report["works"] is False
+        assert "timed out" in report["live_check"]
+    else:
+        assert report["works"] is None

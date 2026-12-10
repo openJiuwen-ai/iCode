@@ -257,6 +257,7 @@ class _NoToolCalls:
 
 _current: Guard = _NoGuard()
 _launch_decision: Decision | None = None
+_live_selection: SandboxSelection | None = None
 
 
 def current() -> Guard:
@@ -286,9 +287,23 @@ def status_report() -> dict[str, Any]:
 
 def set_current(guard: Guard, *, decision: Decision | None = None) -> None:
     """Install *guard* for this process (the loader and tests only)."""
-    global _current, _launch_decision
+    global _current, _launch_decision, _live_selection
     _current = guard
     _launch_decision = decision
+    _live_selection = None
+
+
+def note_runtime_selection(selection: SandboxSelection) -> None:
+    """Record the effective reloadable selection so forked windows match the live parent."""
+    global _live_selection
+    if not selection.problem:
+        _live_selection = selection
+
+
+def clear_runtime_selection() -> None:
+    """Drop the live selection snapshot (tests and process-settings reset)."""
+    global _live_selection
+    _live_selection = None
 
 
 # ---------------------------------------------------------------- deciding
@@ -391,19 +406,27 @@ def fork_flags() -> list[str]:
 
     A workdir-only request may warn; promoting it to an explicit request in the
     child must not silently turn that warning into a startup refusal. Preserve
-    the policy even when a terminal host does not inherit our environment.
+    the running backend and enable state even when a terminal host does not
+    inherit our environment or settings on disk have since changed.
     """
     decision = _launch_decision
     if decision is None:
+        if (
+            _live_selection is not None
+            and _live_selection.backend == SandboxBackend.JIUWENBOX
+            and _live_selection.enabled
+        ):
+            return [f"{FORK_SELECTION_OPTION}{SandboxBackend.JIUWENBOX}:on", *startup_flags(False)]
         return startup_flags(True) if status().requested else []
-    if decision.source in {"env", "cli"}:
-        state = "on" if decision.selected_enabled else "off"
-        policy = decision.on_unavailable if decision.enabled else None
-        return [f"{FORK_SELECTION_OPTION}{decision.backend}:{state}", *startup_flags(decision.enabled, policy)]
-    if not decision.enabled:
-        return startup_flags(False) if decision.source != "default" else []
-    policy = "warn" if decision.source == "workdir" else decision.on_unavailable
-    return startup_flags(True, policy)
+    backend = decision.backend
+    selected_enabled = decision.selected_enabled
+    if _live_selection is not None and _live_selection.backend == backend and backend == SandboxBackend.JIUWENBOX:
+        selected_enabled = _live_selection.enabled
+    if decision.source == "default" and not decision.enabled and not selected_enabled:
+        return []
+    state = "on" if selected_enabled else "off"
+    policy = ("warn" if decision.source == "workdir" else decision.on_unavailable) if decision.enabled else None
+    return [f"{FORK_SELECTION_OPTION}{backend}:{state}", *startup_flags(decision.enabled, policy)]
 
 
 def restore_fork_selection(argv: list[str]) -> list[str]:

@@ -236,3 +236,161 @@ def test_new_window_preserves_enabled_process_over_user_jiuwenbox(
         True,
         "",
     )
+
+
+@pytest.mark.parametrize(
+    "pending_disk_yaml",
+    [
+        b"sandbox.backend: process\nsandbox.enabled: true\n",
+        b"sandbox.backend: process\nsandbox.enabled: false\n",
+        b"sandbox.backend: process\nsandbox.enabled: yess\n",
+        b"sandbox.files.enabled: true\n",
+    ],
+)
+def test_new_window_keeps_running_jiuwenbox_while_pending_process_switch_waits_for_restart(
+    pending_disk_yaml: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    config = home / ("chrys" if sys.platform == "win32" else ".chrys")
+    config.mkdir(parents=True)
+    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\n")
+    _, parent = guard.decide([], config, env={})
+    assert (parent.backend, parent.selected_enabled, parent.enabled, parent.source) == (
+        "jiuwenbox",
+        True,
+        False,
+        "settings",
+    )
+    # User saved a pending backend switch on disk, but the parent has not restarted.
+    plant_owner_only_bytes(config / "settings.yaml", pending_disk_yaml)
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    monkeypatch.setattr(launcher, "_entrypoint_argv", lambda: [sys.executable, "-c", _CHILD])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    done = subprocess.run(
+        launcher.build_chrys_tui_argv("pending-switch-from-jiuwenbox"),
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    next_flags = result.pop("fork_flags")
+    assert (result["rest"], result["backend"], result["enabled"], result["process_active"], result["problem"]) == (
+        ["__tui_subprocess__", "--session", "pending-switch-from-jiuwenbox"],
+        "jiuwenbox",
+        True,
+        False,
+        "",
+    )
+    again = subprocess.run(
+        [sys.executable, "-c", _CHILD, "__tui_subprocess__", "--session", "pending-switch-from-jiuwenbox", *next_flags],
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert again.returncode == 0, again.stdout + again.stderr
+    following = json.loads(again.stdout.strip().splitlines()[-1])
+    assert (following["backend"], following["enabled"], following["process_active"], following["problem"]) == (
+        "jiuwenbox",
+        True,
+        False,
+        "",
+    )
+
+
+def test_new_window_keeps_running_process_while_pending_jiuwenbox_switch_waits_for_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    config = home / ("chrys" if sys.platform == "win32" else ".chrys")
+    config.mkdir(parents=True)
+    plant_owner_only_bytes(
+        config / "settings.yaml",
+        b"sandbox.backend: process\nsandbox.enabled: true\nsandbox.files.on_unavailable: warn\n",
+    )
+    _, parent = guard.decide([], config, env={})
+    assert (parent.backend, parent.selected_enabled, parent.enabled, parent.source) == (
+        "process",
+        True,
+        True,
+        "settings",
+    )
+    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\n")
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    monkeypatch.setattr(launcher, "_entrypoint_argv", lambda: [sys.executable, "-c", _CHILD])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    done = subprocess.run(
+        launcher.build_chrys_tui_argv("pending-switch-from-process"),
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert (result["rest"], result["backend"], result["enabled"], result["problem"]) == (
+        ["__tui_subprocess__", "--session", "pending-switch-from-process"],
+        "process",
+        True,
+        "",
+    )
+
+
+def test_new_window_keeps_live_reloaded_jiuwenbox_enable_while_pending_process_switch_waits_for_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.foundation.config.process_settings import (
+        install_process_settings,
+        reset_process_settings,
+        route_restart_settings,
+    )
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.config.settings_store import LoadedSettings
+
+    home = tmp_path / "home"
+    config = home / ("chrys" if sys.platform == "win32" else ".chrys")
+    config.mkdir(parents=True)
+    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n")
+    _, parent = guard.decide([], config, env={})
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    startup = LoadedSettings(settings=Settings(sandbox_backend="jiuwenbox", sandbox_enabled=False), provenance={})
+    reloaded = LoadedSettings(settings=Settings(sandbox_backend="jiuwenbox", sandbox_enabled=True), provenance={})
+    pending = LoadedSettings(settings=Settings(sandbox_backend="process", sandbox_enabled=True), provenance={})
+    try:
+        install_process_settings(startup)
+        in_force, _ = route_restart_settings(reloaded, startup)
+        _held, deferred = route_restart_settings(pending, in_force)
+        assert "sandbox.backend" in deferred
+        plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: process\nsandbox.enabled: true\n")
+        monkeypatch.setattr(launcher, "_entrypoint_argv", lambda: [sys.executable, "-c", _CHILD])
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
+        env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+        done = subprocess.run(
+            launcher.build_chrys_tui_argv("live-reloaded-jiuwenbox"),
+            cwd=home,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        result = json.loads(done.stdout.strip().splitlines()[-1])
+        assert (result["backend"], result["enabled"], result["process_active"], result["problem"]) == (
+            "jiuwenbox",
+            True,
+            False,
+            "",
+        )
+    finally:
+        reset_process_settings()

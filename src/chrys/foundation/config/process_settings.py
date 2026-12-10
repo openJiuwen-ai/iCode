@@ -301,6 +301,7 @@ def route_restart_settings(
         provenance={key: origin for key, origin in in_force.provenance.items() if key in held_keys},
         sealed=in_force.sealed_keys & held_keys,
     )
+    guard.note_runtime_selection(guard.runtime_selection(routed.settings.sandbox_selection()))
 
     candidate_values = asdict(candidate.settings)
     routed_values = asdict(routed.settings)
@@ -360,6 +361,9 @@ def reset_process_settings() -> None:
     """Drop the installed snapshot so reads fall back to a fresh load."""
     global _installed
     _installed = None
+    from chrys.foundation import guard
+
+    guard.clear_runtime_selection()
 
 
 def process_settings() -> ProcessSettings:
