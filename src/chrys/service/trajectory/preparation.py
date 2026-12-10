@@ -206,6 +206,7 @@ class PreparationTrace:
                 )
             )
             self._terminal_settlement = settlement
+            self._context.finalizers.track_settlement(settlement)
         if settlement is not None:
             await asyncio.shield(settlement)
 
@@ -226,6 +227,7 @@ class PreparationTrace:
                 wait_for_ack=False,
             )
         )
+        self._context.finalizers.track_settlement(self._terminal_settlement)
 
     async def _emit_finished_after_start(
         self,

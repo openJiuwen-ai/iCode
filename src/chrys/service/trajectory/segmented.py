@@ -10,6 +10,7 @@ each one fits the line budget exactly as the writer will see it.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import Mapping, Sequence
@@ -27,6 +28,7 @@ from chrys.foundation.trajectory.envelope import (
 from chrys.foundation.trajectory.fingerprint import DOMAIN_SEGMENT_VALUE, keyed_fingerprint
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.segments import ENCODING_ARRAY_SLICE, SegmentPlan, plan_segments
+from chrys.foundation.trajectory.writer import EmitResult
 
 logger = logging.getLogger(__name__)
 
@@ -130,11 +132,15 @@ def plan_segmented(
 async def emit_segmented(context: TrajectoryContext, **kwargs: Any) -> bool:
     """Emit a segmented event (see :func:`plan_segmented`), awaiting each ack; ``False`` on failure."""
     pending: list[EventDraft] = []
+    settlement: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    context.finalizers.track_settlement(settlement)
     try:
         base, segments = plan_segmented(context, **kwargs)
         pending = [base, *segments]
         while pending:
-            await context.sink.emit(pending[0])
+            outcome = await context.sink.emit(pending[0])
+            if outcome is EmitResult.DEGRADED:
+                return False
             pending.pop(0)
     except Exception:
         logger.debug("Trajectory segmented emit failed for %s", kwargs.get("event_type"), exc_info=True)
@@ -147,6 +153,9 @@ async def emit_segmented(context: TrajectoryContext, **kwargs: Any) -> bool:
             with contextlib.suppress(Exception):
                 context.sink.emit_soon(draft)
         raise
+    finally:
+        if not settlement.done():
+            settlement.set_result(None)
     return True
 
 
@@ -154,9 +163,11 @@ def emit_segmented_soon(context: TrajectoryContext, **kwargs: Any) -> bool:
     """Queue a segmented event in order without awaiting acks (synchronous producers)."""
     try:
         base, segments = plan_segmented(context, **kwargs)
-        context.sink.emit_soon(base)
+        if context.sink.emit_soon(base) is EmitResult.DEGRADED:
+            return False
         for segment in segments:
-            context.sink.emit_soon(segment)
+            if context.sink.emit_soon(segment) is EmitResult.DEGRADED:
+                return False
     except Exception:
         logger.debug("Trajectory segmented emit failed for %s", kwargs.get("event_type"), exc_info=True)
         return False

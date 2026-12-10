@@ -9,7 +9,7 @@ import errno
 import json
 import os
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,7 +50,7 @@ from chrys.service.trajectory.session import (
 )
 from tests.support.secure_files import plant_owner_only_bytes
 from tests.support.symlinks import symlink_or_skip
-from tests.support.trajectory_invariants import assert_trajectory_accounted
+from tests.support.trajectory_invariants import assert_trajectory_accounted, assert_trajectory_operation_settlement
 from tests.support.waiting import DEFAULT_WAIT_TIMEOUT as WAIT_TIMEOUT
 from tests.support.waiting import wait_until
 
@@ -475,6 +475,172 @@ async def test_emit_soon_before_activation_activates_in_the_background(
     events = _events(session_dir)
     assert _types(events)[-1] == EventType.TURN_STARTED
     assert events[-1].sequence == 4
+
+
+async def test_emit_soon_before_activation_preserves_fifo_order_and_blocks_overtaking(
+    tmp_path: Path, make_trajectory: TrajectoryFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_dir = tmp_path / "burst"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+    for index in range(1, 7):
+        assert trajectory.emit_soon(_draft(index)) is None
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+    turns = [event for event in _events(session_dir) if event.event_type == EventType.TURN_STARTED]
+    assert [event.payload["turn_number"] for event in turns] == [1, 2, 3, 4, 5, 6]
+
+    inflight_dir = tmp_path / "inflight"
+    inflight_dir.mkdir()
+    trajectory = make_trajectory(inflight_dir)
+    original_activate = trajectory._activate
+    started = threading.Event()
+    release = threading.Event()
+
+    def _paused_activate() -> None:
+        started.set()
+        release.wait(WAIT_TIMEOUT)
+        original_activate()
+
+    monkeypatch.setattr(trajectory, "_activate", _paused_activate)
+    assert trajectory.emit_soon(_draft(1)) is None
+    assert trajectory.emit_soon(_draft(2)) is None
+    assert await wait_until(started.is_set)
+    assert trajectory.emit_soon(_draft(3)) is None
+    concurrent_emit = asyncio.create_task(trajectory.emit(_draft(4)))
+    await asyncio.sleep(0)
+    release.set()
+    assert await concurrent_emit is EmitResult.WRITTEN
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+    turns = [event for event in _events(inflight_dir) if event.event_type == EventType.TURN_STARTED]
+    assert [event.payload["turn_number"] for event in turns] == [1, 2, 3, 4]
+    assert [event.sequence for event in turns] == [4, 5, 6, 7]
+
+
+async def test_emit_segmented_soon_before_activation_keeps_base_before_segments(
+    tmp_path: Path, make_trajectory: TrajectoryFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.service.trajectory.segmented import SEGMENT_EVENT_TYPE, emit_segmented_soon
+
+    session_dir = tmp_path / "segmented"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+    started = threading.Event()
+    release = threading.Event()
+    original_activate = trajectory._activate
+
+    def _paused_activate() -> None:
+        started.set()
+        release.wait(WAIT_TIMEOUT)
+        original_activate()
+
+    monkeypatch.setattr(trajectory, "_activate", _paused_activate)
+    ctx = trajectory.context(turn_id="1" * 32, run_operation_id="a" * 32)
+    references = [{"kind": "file", "path": f"/workspace/very/long/path/entry_{i:02d}/" + "x" * 180} for i in range(40)]
+    assert emit_segmented_soon(
+        ctx,
+        event_type=EventType.TURN_STARTED,
+        payload={"turn_number": 1},
+        array_fields={"/references": references},
+    )
+    assert await wait_until(started.is_set)
+    release.set()
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+
+    events = _events(session_dir)
+    base_events = [e for e in events if e.event_type == EventType.TURN_STARTED]
+    seg_events = [e for e in events if e.event_type == SEGMENT_EVENT_TYPE]
+    assert len(base_events) == 1
+    assert len(seg_events) > 1
+    assert all(base_events[0].sequence < seg.sequence for seg in seg_events)
+    assert [seg.payload["segment_index"] for seg in seg_events] == list(range(len(seg_events)))
+
+
+async def test_emit_soon_rejected_while_closing_and_cancelled_emit_propagates(
+    tmp_path: Path, make_trajectory: TrajectoryFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_dir = tmp_path / "closing"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+    started = threading.Event()
+    release = threading.Event()
+    original_activate = trajectory._activate
+
+    def _paused_activate() -> None:
+        started.set()
+        release.wait(WAIT_TIMEOUT)
+        original_activate()
+
+    monkeypatch.setattr(trajectory, "_activate", _paused_activate)
+    assert trajectory.emit_soon(_draft(1)) is None
+    assert await wait_until(started.is_set)
+
+    cancelled_emit = asyncio.create_task(trajectory.emit(_draft(99)))
+    await asyncio.sleep(0)
+    cancelled_emit.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_emit
+
+    closing_task = asyncio.create_task(trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN))
+    await asyncio.sleep(0)
+    assert trajectory.emit_soon(_draft(2)) is EmitResult.DEGRADED
+    release.set()
+    assert await closing_task is True
+
+    turns = [event for event in _events(session_dir) if event.event_type == EventType.TURN_STARTED]
+    assert [event.payload["turn_number"] for event in turns] == [1, 99]
+
+
+async def test_tool_operation_abandoned_soon_before_activation_keeps_start_before_finish(
+    tmp_path: Path, make_trajectory: TrajectoryFactory
+) -> None:
+    from chrys.service.analytics import Precision, TrajectoryAnalyzer
+    from chrys.service.trajectory.tools import ToolOperationTrace
+
+    session_dir = tmp_path / "abandoned"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+    turn_id = "1" * 32
+    trajectory.emit_soon(
+        EventDraft(
+            event_type=EventType.TURN_STARTED,
+            actor=trajectory.main_actor,
+            turn_id=turn_id,
+            payload={"turn_number": 1},
+        )
+    )
+    ctx = trajectory.context(turn_id=turn_id, run_operation_id="a" * 32)
+    trace = ToolOperationTrace(
+        ctx,
+        operation_id="b" * 32,
+        result_item_id=None,
+        result_carrier_item_id=None,
+    )
+    trace.abandoned_soon(
+        tool_name="read_file",
+        tool_kind="filesystem.read",
+        batch_index=0,
+        invocation_order=0,
+        arguments={},
+        invocation_metadata={},
+        tool_context=None,
+        outcome="cancelled",
+    )
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+
+    events = _events(session_dir)
+    tool_events = [
+        event for event in events if event.event_type in {"tool.operation.started", "tool.operation.finished"}
+    ]
+    assert [event.event_type for event in tool_events] == ["tool.operation.started", "tool.operation.finished"]
+    assert tool_events[0].sequence < tool_events[1].sequence
+
+    analysis = TrajectoryAnalyzer().load(trajectory_events_path(session_dir))
+    assert analysis is not None
+    assert analysis.turns
+    tool_ops = [op for turn in analysis.turns for op in turn.operations if op.family == "tool.operation"]
+    assert len(tool_ops) == 1
+    assert tool_ops[0].operation_id == "b" * 32
+    assert tool_ops[0].precision is Precision.EXACT
 
 
 async def test_emit_blocking_from_a_worker_thread(tmp_path: Path, make_trajectory: TrajectoryFactory) -> None:
@@ -1305,3 +1471,675 @@ async def test_second_live_recorder_is_disabled_while_the_lease_is_held(
     third = make_trajectory(session_dir)
     assert await third.emit(_draft(4)) is EmitResult.WRITTEN
     assert third.runtime_id != first.runtime_id
+
+
+async def test_wait_trace_started_cancelled_before_activation_preserves_exact_tool_operation(
+    tmp_path: Path, make_trajectory: TrajectoryFactory
+) -> None:
+    from chrys.service.analytics import Precision, TrajectoryAnalyzer
+    from chrys.service.trajectory.tools import ToolOperationTrace
+
+    session_dir = tmp_path / "wait_cancel"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+    turn_id = "1" * 32
+    op_id = "b" * 32
+    assert (
+        trajectory.emit_soon(
+            EventDraft(
+                event_type=EventType.TURN_STARTED,
+                actor=trajectory.main_actor,
+                turn_id=turn_id,
+                payload={"turn_number": 1},
+            )
+        )
+        is None
+    )
+    ctx = trajectory.context(turn_id=turn_id, run_operation_id="a" * 32)
+    trace = ToolOperationTrace(
+        ctx,
+        operation_id=op_id,
+        result_item_id=None,
+        result_carrier_item_id=None,
+    )
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert task is not None
+    loop.call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await trace.started(
+            tool_name="read_file",
+            tool_kind="filesystem.read",
+            batch_index=0,
+            invocation_order=0,
+            arguments={},
+            invocation_metadata={},
+            tool_context=None,
+        )
+    trace.finished_soon(outcome="cancelled", duration_ms=10)
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+
+    events = _events(session_dir)
+    tool_events = [e for e in events if e.event_type in {"tool.operation.started", "tool.operation.finished"}]
+    assert [e.event_type for e in tool_events] == ["tool.operation.started", "tool.operation.finished"]
+
+    analysis = TrajectoryAnalyzer().load(trajectory_events_path(session_dir))
+    assert analysis.turns
+    tool_ops = [op for turn in analysis.turns for op in turn.operations if op.operation_id == op_id]
+    assert len(tool_ops) == 1
+    assert tool_ops[0].precision is Precision.EXACT
+
+
+async def test_emit_segmented_cancelled_before_activation_preserves_base_and_segments(
+    tmp_path: Path, make_trajectory: TrajectoryFactory
+) -> None:
+    from chrys.foundation.trajectory.ids import new_analytics_id
+    from chrys.service.trajectory.segmented import emit_segmented
+
+    session_dir = tmp_path / "segmented_cancel"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+    turn_id = "1" * 32
+    assert (
+        trajectory.emit_soon(
+            EventDraft(
+                event_type=EventType.TURN_STARTED,
+                actor=trajectory.main_actor,
+                turn_id=turn_id,
+                payload={"turn_number": 1},
+            )
+        )
+        is None
+    )
+    ctx = trajectory.context(turn_id=turn_id, run_operation_id="a" * 32)
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert task is not None
+    loop.call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await emit_segmented(
+            ctx,
+            event_type=EventType.COMPACTION_PHASE_FINISHED,
+            operation_id=new_analytics_id(),
+            payload={"compaction_run_id": new_analytics_id(), "phase": "phase1"},
+            array_fields={"/payload/turn_numbers": list(range(3000))},
+        )
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+
+    events = _events(session_dir)
+    base_events = [e for e in events if e.event_type == EventType.COMPACTION_PHASE_FINISHED]
+    segment_events = [e for e in events if e.event_type == EventType.SEGMENT]
+    assert len(base_events) == 1
+    assert len(segment_events) >= 1
+
+
+async def test_mixed_emit_soon_and_emit_preserve_strict_fifo_order_without_overtaking(
+    tmp_path: Path, make_trajectory: TrajectoryFactory
+) -> None:
+    session_dir = tmp_path / "mixed_order"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+    loop = asyncio.get_running_loop()
+
+    assert trajectory.emit_soon(_draft(1)) is None
+    loop.call_soon(trajectory.emit_soon, _draft(3))
+    assert await trajectory.emit(_draft(2)) is EmitResult.WRITTEN
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+
+    turns = [event for event in _events(session_dir) if event.event_type == EventType.TURN_STARTED]
+    assert [event.payload["turn_number"] for event in turns] == [1, 2, 3]
+
+
+async def test_trajectory_recorder_bind_session_during_close_does_not_reuse_or_clear_new_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.orchestration.engine.trajectory import TrajectoryRecorder
+
+    session_dir = tmp_path / "bind_during_close"
+    session_dir.mkdir()
+    recorder = TrajectoryRecorder()
+    first = recorder.bind_session(
+        session_id=SESSION_ID,
+        session_dir=session_dir,
+        write_lock_path=None,
+        session_start_info=lambda: START_INFO,
+    )
+    assert await first.emit(_draft(1)) is EmitResult.WRITTEN
+
+    writer = first.writer
+    assert writer is not None
+    ack_wait_entered = asyncio.Event()
+    release_ack_wait = asyncio.Event()
+    orig_wait = writer.wait
+
+    async def _paused_wait(submitted: Any) -> EmitResult:
+        ack_wait_entered.set()
+        await release_ack_wait.wait()
+        return await orig_wait(submitted)
+
+    monkeypatch.setattr(writer, "wait", _paused_wait)
+
+    try:
+        assert first.emit_soon(_draft(2)) is None
+        await asyncio.wait_for(ack_wait_entered.wait(), timeout=WAIT_TIMEOUT)
+
+        close_task = asyncio.create_task(recorder.close(reason=RuntimeFinishReason.SESSION_SWITCH))
+        assert await wait_until(lambda: first._closing and first._close_task is not None)
+        old_close_task = recorder._close_task
+        assert old_close_task is not None
+        assert first._closing is True
+        assert first._closed is False
+        assert first.is_closed is True
+
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+
+        assert first._closing is True
+        assert first._closed is False
+        assert first.is_closed is True
+
+        second = recorder.bind_session(
+            session_id=SESSION_ID,
+            session_dir=session_dir,
+            write_lock_path=None,
+            session_start_info=lambda: START_INFO,
+        )
+        assert second is not first
+        assert recorder.trajectory is second
+
+        release_ack_wait.set()
+        await asyncio.wait_for(old_close_task, timeout=WAIT_TIMEOUT)
+        assert first._close_task is not None and first._close_task.done()
+        assert first._closed is True
+        assert first.worker_stuck is False
+        assert recorder.trajectory is second
+    finally:
+        release_ack_wait.set()
+    await recorder.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN)
+
+
+async def test_worker_thread_emit_soon_during_drain_is_queued_in_order(
+    tmp_path: Path, make_trajectory: TrajectoryFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_dir = tmp_path / "worker_drain"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+
+    writer_published = threading.Event()
+    release_drain = threading.Event()
+    original_activate = trajectory._activate
+
+    def _activate_and_pause() -> None:
+        original_activate()
+        writer_published.set()
+        release_drain.wait(WAIT_TIMEOUT)
+
+    monkeypatch.setattr(trajectory, "_activate", _activate_and_pause)
+
+    assert trajectory.emit_soon(_draft(1)) is None
+    assert await wait_until(writer_published.is_set)
+
+    worker_result: list[EmitResult | None] = []
+
+    def _worker() -> None:
+        worker_result.append(trajectory.emit_soon(_draft(2)))
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join(timeout=WAIT_TIMEOUT)
+    assert worker_result == [None]
+
+    release_drain.set()
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+
+    turns = [event for event in _events(session_dir) if event.event_type == EventType.TURN_STARTED]
+    assert [event.payload["turn_number"] for event in turns] == [1, 2]
+
+
+async def test_close_under_eager_task_factory_does_not_deadlock(
+    tmp_path: Path, make_trajectory: TrajectoryFactory
+) -> None:
+    session_dir = tmp_path / "eager_close"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+    assert await trajectory.emit(_draft(1)) is EmitResult.WRITTEN
+
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        closed = await asyncio.wait_for(
+            trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN),
+            timeout=WAIT_TIMEOUT,
+        )
+        assert closed is True
+    finally:
+        loop.set_task_factory(previous_factory)
+
+
+async def test_eager_task_factory_concurrent_activation_does_not_wedge_drain(
+    tmp_path: Path, make_trajectory: TrajectoryFactory
+) -> None:
+    session_dir = tmp_path / "eager_concurrent_drain"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+
+    drain_factory_entered = threading.Event()
+    worker_emitted = threading.Event()
+    worker_results: list[EmitResult] = []
+    first_task = True
+
+    def _worker() -> None:
+        try:
+            if drain_factory_entered.wait(timeout=WAIT_TIMEOUT):
+                worker_results.append(trajectory.emit_blocking(_draft(0)))
+        finally:
+            worker_emitted.set()
+
+    worker = threading.Thread(target=_worker)
+    worker.start()
+
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+
+    def _factory(target_loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        nonlocal first_task
+        if first_task:
+            first_task = False
+            drain_factory_entered.set()
+            assert worker_emitted.wait(timeout=WAIT_TIMEOUT)
+        return asyncio.eager_task_factory(target_loop, coro, **kwargs)
+
+    loop.set_task_factory(_factory)
+    try:
+        assert trajectory.emit_soon(_draft(1)) is None
+        assert trajectory.emit_soon(_draft(2)) is None
+        assert await asyncio.wait_for(trajectory.emit(_draft(3)), timeout=WAIT_TIMEOUT) is EmitResult.WRITTEN
+        assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+    finally:
+        loop.set_task_factory(previous_factory)
+        drain_factory_entered.set()
+        worker_emitted.set()
+        worker.join(timeout=WAIT_TIMEOUT)
+
+    assert worker_results == [EmitResult.WRITTEN]
+    assert trajectory._pre_activation_task is None
+    turns = [event for event in _events(session_dir) if event.event_type == EventType.TURN_STARTED]
+    assert [event.payload["turn_number"] for event in turns] == [0, 1, 2, 3]
+
+
+async def test_drain_pre_activation_payload_factory_cancelled_resolves_dequeued_emit(
+    tmp_path: Path, make_trajectory: TrajectoryFactory
+) -> None:
+    session_dir = tmp_path / "drain_payload_cancelled"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+
+    def _raise_cancelled(_sequence: int) -> dict[str, Any]:
+        raise asyncio.CancelledError
+
+    assert trajectory.emit_soon(_draft(1)) is None
+    drain_task = trajectory._pre_activation_task
+    assert drain_task is not None
+
+    emit_2 = asyncio.create_task(trajectory.emit(_draft(2), payload_factory=_raise_cancelled))
+    emit_3 = asyncio.create_task(trajectory.emit(_draft(3)))
+
+    res_2 = await asyncio.wait_for(emit_2, timeout=WAIT_TIMEOUT)
+    res_3 = await asyncio.wait_for(emit_3, timeout=WAIT_TIMEOUT)
+    assert res_2 is EmitResult.DEGRADED
+    assert res_3 is EmitResult.DEGRADED
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(drain_task, timeout=WAIT_TIMEOUT)
+    assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+
+
+async def test_drain_pre_activation_wait_task_creation_error_resolves_dequeued_emit(
+    tmp_path: Path, make_trajectory: TrajectoryFactory
+) -> None:
+    session_dir = tmp_path / "drain_wait_task_error"
+    session_dir.mkdir()
+    trajectory = make_trajectory(session_dir)
+
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+
+    def _failing_wait_task_factory(
+        target_loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any
+    ) -> asyncio.Task[Any]:
+        if getattr(getattr(coro, "cr_code", None), "co_name", None) == "_wait_and_resolve":
+            raise RuntimeError("boom")
+        if previous_factory is not None:
+            return previous_factory(target_loop, coro, **kwargs)
+        return asyncio.Task(coro, loop=target_loop, **kwargs)
+
+    loop.set_task_factory(_failing_wait_task_factory)
+    try:
+        assert trajectory.emit_soon(_draft(1)) is None
+        drain_task = trajectory._pre_activation_task
+        assert drain_task is not None
+
+        emit_2 = asyncio.create_task(trajectory.emit(_draft(2)))
+        emit_3 = asyncio.create_task(trajectory.emit(_draft(3)))
+
+        res_2 = await asyncio.wait_for(emit_2, timeout=WAIT_TIMEOUT)
+        res_3 = await asyncio.wait_for(emit_3, timeout=WAIT_TIMEOUT)
+        assert res_2 is EmitResult.DEGRADED
+        assert res_3 is EmitResult.DEGRADED
+        with pytest.raises(RuntimeError, match="boom"):
+            await asyncio.wait_for(drain_task, timeout=WAIT_TIMEOUT)
+        assert await trajectory.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN) is True
+    finally:
+        loop.set_task_factory(previous_factory)
+
+    turns = [event for event in _events(session_dir) if event.event_type == EventType.TURN_STARTED]
+    assert [event.payload["turn_number"] for event in turns] == [1, 2]
+
+
+async def test_closing_overlap_allows_accepted_tool_and_segmented_settlement_but_rejects_new_ops(
+    tmp_path: Path, make_trajectory: TrajectoryFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.service.trajectory.segmented import SEGMENT_EVENT_TYPE, emit_segmented
+    from chrys.service.trajectory.tools import ToolOperationTrace
+    from tests.support.trajectory_invariants import assert_trajectory_operation_settlement
+
+    # Case A: ToolOperationTrace.started() cancelled after close() starts
+    dir_a = tmp_path / "overlap_tool"
+    dir_a.mkdir()
+    traj_a = make_trajectory(dir_a)
+    started_a = threading.Event()
+    release_a = threading.Event()
+    orig_activate_a = traj_a._activate
+
+    def _paused_a() -> None:
+        started_a.set()
+        release_a.wait(WAIT_TIMEOUT)
+        orig_activate_a()
+
+    monkeypatch.setattr(traj_a, "_activate", _paused_a)
+    try:
+        assert traj_a.emit_soon(_draft(1)) is None
+        assert await wait_until(started_a.is_set)
+
+        ctx_a = traj_a.context(turn_id="1" * 32, run_operation_id="a" * 32)
+        op_id = "c" * 32
+        trace = ToolOperationTrace(
+            ctx_a,
+            operation_id=op_id,
+            result_item_id=None,
+            result_carrier_item_id=None,
+        )
+        start_task = asyncio.create_task(
+            trace.started(
+                tool_name="read_file",
+                tool_kind="filesystem.read",
+                batch_index=0,
+                invocation_order=0,
+                arguments={},
+                invocation_metadata={},
+                tool_context=None,
+            )
+        )
+        await asyncio.sleep(0)
+
+        close_task_a = asyncio.create_task(traj_a.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN))
+        await asyncio.sleep(0)
+        assert traj_a.is_closed is True
+        assert traj_a.emit_soon(_draft(2)) is EmitResult.DEGRADED
+
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+        trace.finished_soon(outcome="cancelled", duration_ms=0)
+
+        release_a.set()
+        assert await close_task_a is True
+    finally:
+        release_a.set()
+
+    events_a = _events(dir_a)
+    assert_trajectory_operation_settlement(events_a)
+    tool_events = [
+        e for e in events_a if e.event_type in {EventType.TOOL_OPERATION_STARTED, EventType.TOOL_OPERATION_FINISHED}
+    ]
+    assert [e.event_type for e in tool_events] == [EventType.TOOL_OPERATION_STARTED, EventType.TOOL_OPERATION_FINISHED]
+    assert tool_events[0].operation_id == tool_events[1].operation_id == op_id
+    assert tool_events[0].sequence < tool_events[1].sequence
+    turns_a = [e for e in events_a if e.event_type == EventType.TURN_STARTED]
+    assert [e.payload["turn_number"] for e in turns_a] == [1]
+
+    # Case B: emit_segmented() cancelled at first await after close() starts
+    dir_b = tmp_path / "overlap_segmented"
+    dir_b.mkdir()
+    traj_b = make_trajectory(dir_b)
+    started_b = threading.Event()
+    release_b = threading.Event()
+    orig_activate_b = traj_b._activate
+
+    def _paused_b() -> None:
+        started_b.set()
+        release_b.wait(WAIT_TIMEOUT)
+        orig_activate_b()
+
+    monkeypatch.setattr(traj_b, "_activate", _paused_b)
+    try:
+        assert traj_b.emit_soon(_draft(1)) is None
+        assert await wait_until(started_b.is_set)
+
+        ctx_b = traj_b.context(turn_id="1" * 32, run_operation_id="a" * 32)
+        references = [
+            {"kind": "file", "path": f"/workspace/very/long/path/entry_{i:02d}/" + "x" * 180} for i in range(40)
+        ]
+        seg_task = asyncio.create_task(
+            emit_segmented(
+                ctx_b,
+                event_type=EventType.TURN_FINISHED,
+                payload={"turn_number": 1},
+                array_fields={"/references": references},
+            )
+        )
+        await asyncio.sleep(0)
+
+        close_task_b = asyncio.create_task(traj_b.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN))
+        await asyncio.sleep(0)
+        assert traj_b.is_closed is True
+
+        seg_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await seg_task
+
+        release_b.set()
+        assert await close_task_b is True
+    finally:
+        release_b.set()
+
+    events_b = _events(dir_b)
+    base_events = [e for e in events_b if e.event_type == EventType.TURN_FINISHED]
+    seg_events = [e for e in events_b if e.event_type == SEGMENT_EVENT_TYPE]
+    assert len(base_events) == 1
+    assert len(seg_events) > 1
+    assert all(base_events[0].sequence < seg.sequence for seg in seg_events)
+    assert [seg.payload["segment_index"] for seg in seg_events] == list(range(len(seg_events)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item_count", [10, 600])
+async def test_uncancelled_emit_segmented_overlapping_close_reassembles_all_segments(
+    tmp_path: Path, make_trajectory: TrajectoryFactory, item_count: int
+) -> None:
+    from chrys.foundation.trajectory.context import trajectory_scope
+    from chrys.foundation.trajectory.event_types import CompactionSkipReason
+    from chrys.foundation.trajectory.segments import reassemble_array_slice
+    from chrys.service.trajectory.compaction import record_compaction_skipped
+    from chrys.service.trajectory.segmented import SEGMENT_EVENT_TYPE, emit_segmented
+
+    traj = make_trajectory(tmp_path)
+    ctx = traj.context(turn_id="1" * 32, run_operation_id="a" * 32)
+    hook_ids = [f"{i:032x}" for i in range(item_count)]
+
+    with trajectory_scope(ctx):
+        record_compaction_skipped(
+            reason_code=CompactionSkipReason.DISABLED,
+            estimated_input_tokens=10,
+            trigger_tokens=100,
+            max_context_tokens=1000,
+        )
+
+    seg_task = asyncio.create_task(
+        emit_segmented(
+            ctx,
+            event_type=EventType.TURN_RESPONSE_SETTLED,
+            payload={"turn_number": 1},
+            array_fields={"/payload/waited_hook_operation_ids": hook_ids},
+        )
+    )
+    close_task = asyncio.create_task(traj.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN))
+
+    seg_ok, close_ok = await asyncio.gather(seg_task, close_task)
+    assert seg_ok is True
+    assert close_ok is True
+
+    events = _events(tmp_path)
+    assert_trajectory_accounted(read_trajectory(trajectory_events_path(tmp_path)))
+    bases = [e for e in events if e.event_type == EventType.TURN_RESPONSE_SETTLED]
+    assert len(bases) == 1
+    base = bases[0]
+    declared = base.segmented_fields[0].segment_count
+    segments = [
+        e for e in events if e.event_type == SEGMENT_EVENT_TYPE and e.payload.get("parent_event_id") == base.event_id
+    ]
+    assert len(segments) == declared
+    assert reassemble_array_slice([s.payload for s in segments]) == hook_ids
+
+
+@pytest.mark.asyncio
+async def test_active_closing_rejects_new_events_but_accepts_open_operation_finish_once(
+    tmp_path: Path, make_trajectory: TrajectoryFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traj = make_trajectory(tmp_path)
+    assert await traj.ensure_active()
+    writer = traj.writer
+    assert writer is not None
+
+    ack_entered = asyncio.Event()
+    release_ack = asyncio.Event()
+    orig_wait = writer.wait
+
+    async def _held_wait(submitted: Any) -> EmitResult:
+        ack_entered.set()
+        await release_ack.wait()
+        return await orig_wait(submitted)
+
+    monkeypatch.setattr(writer, "wait", _held_wait)
+    op_id = "c" * 32
+    assert (
+        traj.emit_soon(
+            EventDraft(
+                event_type=EventType.TOOL_OPERATION_STARTED,
+                actor=traj.main_actor,
+                operation_id=op_id,
+                payload={"tool_name": "read_file"},
+            )
+        )
+        is None
+    )
+    assert await asyncio.wait_for(ack_entered.wait(), timeout=WAIT_TIMEOUT)
+
+    close_task = asyncio.create_task(traj.close(reason=RuntimeFinishReason.GRACEFUL_SHUTDOWN))
+    await asyncio.sleep(0)
+    assert traj.is_closed is True
+
+    assert traj.emit_soon(_draft(99)) is EmitResult.DEGRADED
+    assert await traj.emit(_draft(100)) is EmitResult.DEGRADED
+    assert traj.emit_blocking(_draft(101)) is EmitResult.DEGRADED
+
+    finish_draft = EventDraft(
+        event_type=EventType.TOOL_OPERATION_FINISHED,
+        actor=traj.main_actor,
+        operation_id=op_id,
+        payload={"outcome": "ok"},
+    )
+    assert traj.emit_soon(finish_draft) is None
+    assert traj.emit_soon(finish_draft) is EmitResult.DEGRADED
+
+    release_ack.set()
+    assert await close_task is True
+
+    events = _events(tmp_path)
+    assert_trajectory_operation_settlement(events)
+    assert [e for e in events if e.event_type == EventType.TURN_STARTED] == []
+    tool_events = [
+        e for e in events if e.event_type in {EventType.TOOL_OPERATION_STARTED, EventType.TOOL_OPERATION_FINISHED}
+    ]
+    assert [e.event_type for e in tool_events] == [EventType.TOOL_OPERATION_STARTED, EventType.TOOL_OPERATION_FINISHED]
+
+
+@pytest.mark.asyncio
+async def test_emit_segmented_returns_false_when_base_or_segment_is_degraded() -> None:
+    from chrys.foundation.trajectory.context import TrajectoryContext, main_actor
+    from chrys.foundation.trajectory.finalizers import RecordingFinalizers
+    from chrys.foundation.trajectory.revisions import RevisionRegistry
+    from chrys.service.trajectory.segmented import emit_segmented, emit_segmented_soon
+    from tests.service.trajectory._fakes import SESSION_ID
+
+    class _DegradingSink:
+        def __init__(self, fail_at: int) -> None:
+            self.fail_at = fail_at
+            self.calls = 0
+
+        @property
+        def fingerprint_key(self) -> bytes | None:
+            return None
+
+        async def emit(
+            self, draft: EventDraft, *, payload_factory: Callable[[int], Mapping[str, Any]] | None = None
+        ) -> EmitResult:
+            self.calls += 1
+            return EmitResult.DEGRADED if self.calls >= self.fail_at else EmitResult.WRITTEN
+
+        def emit_blocking(
+            self, draft: EventDraft, *, payload_factory: Callable[[int], Mapping[str, Any]] | None = None
+        ) -> EmitResult:
+            return EmitResult.DEGRADED
+
+        def emit_soon(
+            self, draft: EventDraft, *, payload_factory: Callable[[int], Mapping[str, Any]] | None = None
+        ) -> EmitResult | None:
+            self.calls += 1
+            return EmitResult.DEGRADED if self.calls >= self.fail_at else None
+
+    for fail_at in (1, 2):
+        sink = _DegradingSink(fail_at)
+        ctx = TrajectoryContext(
+            sink=sink,
+            session_id=SESSION_ID,
+            actor=main_actor(SESSION_ID),
+            turn_id="1" * 32,
+            revisions=RevisionRegistry(),
+            finalizers=RecordingFinalizers(),
+        )
+        ok = await emit_segmented(
+            ctx,
+            event_type=EventType.TURN_RESPONSE_SETTLED,
+            payload={"turn_number": 1},
+            array_fields={"/payload/waited_hook_operation_ids": [f"{i:032x}" for i in range(600)]},
+        )
+        assert ok is False
+
+        sink_soon = _DegradingSink(fail_at)
+        ctx_soon = TrajectoryContext(
+            sink=sink_soon,
+            session_id=SESSION_ID,
+            actor=main_actor(SESSION_ID),
+            turn_id="1" * 32,
+            revisions=RevisionRegistry(),
+            finalizers=RecordingFinalizers(),
+        )
+        ok_soon = emit_segmented_soon(
+            ctx_soon,
+            event_type=EventType.TURN_RESPONSE_SETTLED,
+            payload={"turn_number": 1},
+            array_fields={"/payload/waited_hook_operation_ids": [f"{i:032x}" for i in range(600)]},
+        )
+        assert ok_soon is False

@@ -6648,8 +6648,19 @@
     },
     "chrys.service.trajectory.session": {
       "SessionTrajectory._close_writer": [
-        ["gather", "await asyncio.gather(*tuple(self._background_waits), return_exceptions=True)", "unresolved"],
+        ["gather", "await asyncio.gather(pending, return_exceptions=True)", "unresolved"],
+        ["wrapper", "await self._drain_close_settlements()", "unresolved", "chrys.service.trajectory.session.SessionTrajectory._drain_close_settlements"],
+        ["wrapper", "await self._drain_close_settlements()", "unresolved", "chrys.service.trajectory.session.SessionTrajectory._drain_close_settlements"],
         ["awaitable", "await writer.close(reason=reason, join_timeout=self._close_join_timeout)", "unresolved"]
+      ],
+      "SessionTrajectory._drain_close_settlements": [
+        ["gather", "await asyncio.gather(*pending, return_exceptions=True)", "unresolved"]
+      ],
+      "SessionTrajectory._drain_pre_activation": [
+        ["thread_pool", "await asyncio.to_thread(self._activate)", "unresolved"]
+      ],
+      "SessionTrajectory._wait_and_resolve": [
+        ["sync_primitive", "await writer.wait(submitted)", "unresolved"]
       ],
       "SessionTrajectory.checkpoint": [
         ["awaitable", "await state.writer.checkpoint()", "unresolved"]
@@ -6658,10 +6669,12 @@
         ["shield", "await asyncio.shield(task)", "unresolved"]
       ],
       "SessionTrajectory.emit": [
-        ["awaitable", "await state.writer.emit(draft, payload_factory=payload_factory)", "unresolved"],
+        ["shield", "await asyncio.shield(fut)", "unresolved"],
+        ["awaitable", "await direct_writer.emit(draft, payload_factory=payload_factory)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(self.emit_blocking, draft, payload_factory=payload_factory)", "unresolved"]
       ],
       "SessionTrajectory.ensure_active": [
+        ["shield", "await asyncio.shield(pending)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(self._activate)", "unresolved"]
       ]
     },

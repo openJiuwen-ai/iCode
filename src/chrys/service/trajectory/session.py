@@ -25,6 +25,7 @@ import errno
 import logging
 import os
 import threading
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -63,6 +64,61 @@ from chrys.foundation.trajectory.writer import (
 from chrys.foundation.util.lock import FileLock
 
 logger = logging.getLogger(__name__)
+
+_LIFECYCLE_START_TO_FAMILY: Final[dict[str, str]] = {
+    EventType.WORKFLOW_RUN_STARTED: "workflow.run",
+    EventType.WORKFLOW_NODE_STARTED: "workflow.node",
+    EventType.PREPARATION_STARTED: "preparation",
+    EventType.MODEL_RUN_STARTED: "model.run",
+    EventType.MODEL_CYCLE_STARTED: "model.cycle",
+    EventType.MODEL_EXCHANGE_STARTED: "model.exchange",
+    EventType.TOOL_OPERATION_STARTED: "tool.operation",
+    EventType.APPROVAL_REQUESTED: "approval",
+    EventType.COMPACTION_STARTED: "compaction",
+    EventType.SUB_AGENT_STARTED: "sub_agent",
+    EventType.WAIT_STARTED: "wait",
+    EventType.HOOK_OPERATION_STARTED: "hook.operation",
+    EventType.BACKGROUND_TASK_STARTED: "background.task",
+}
+
+_LIFECYCLE_FINISH_TO_FAMILY: Final[dict[str, str]] = {
+    EventType.WORKFLOW_RUN_FINISHED: "workflow.run",
+    EventType.WORKFLOW_NODE_FINISHED: "workflow.node",
+    EventType.PREPARATION_FINISHED: "preparation",
+    EventType.MODEL_RUN_FINISHED: "model.run",
+    EventType.MODEL_CYCLE_FINISHED: "model.cycle",
+    EventType.MODEL_EXCHANGE_FINISHED: "model.exchange",
+    EventType.TOOL_OPERATION_FINISHED: "tool.operation",
+    EventType.APPROVAL_RESOLVED: "approval",
+    EventType.COMPACTION_FINISHED: "compaction",
+    EventType.SUB_AGENT_FINISHED: "sub_agent",
+    EventType.WAIT_FINISHED: "wait",
+    EventType.HOOK_OPERATION_FINISHED: "hook.operation",
+    EventType.BACKGROUND_TASK_FINISHED: "background.task",
+}
+
+
+def _lifecycle_key(draft: EventDraft, mapping: Mapping[str, str]) -> tuple[str, str] | None:
+    family = mapping.get(draft.event_type)
+    if family is None:
+        return None
+    if family == "approval":
+        raw_id = draft.payload.get("approval_request_id")
+        return (family, raw_id) if isinstance(raw_id, str) and raw_id else None
+    return (family, draft.operation_id) if draft.operation_id else None
+
+
+def _opening_lifecycle_key(draft: EventDraft) -> tuple[str, str] | None:
+    if draft.event_type == EventType.TURN_STARTED:
+        return ("turn", draft.turn_id) if isinstance(draft.turn_id, str) and draft.turn_id else None
+    return _lifecycle_key(draft, _LIFECYCLE_START_TO_FAMILY)
+
+
+def _closing_lifecycle_key(draft: EventDraft) -> tuple[str, str] | None:
+    if draft.event_type == EventType.TURN_FINISHED:
+        return ("turn", draft.turn_id) if isinstance(draft.turn_id, str) and draft.turn_id else None
+    return _lifecycle_key(draft, _LIFECYCLE_FINISH_TO_FAMILY)
+
 
 TRAJECTORY_DIR_NAME: Final = "trajectory"
 TRAJECTORY_EVENTS_FILE_NAME: Final = "events.jsonl"
@@ -227,9 +283,20 @@ class SessionTrajectory:
         # independently of the current scan until a runtime can report it.
         self._recovered_truncated_bytes = 0
         self._closed = False
+        self._closing = False
         self._worker_stuck = False
         self._recovery: RecoveryScan | None = None
         self._background_waits: set[asyncio.Task[Any]] = set()
+        self._pre_activation_lock = threading.Lock()
+        self._pre_activation_queue: deque[
+            tuple[EventDraft, Callable[[int], Mapping[str, Any]] | None, asyncio.Future[EmitResult] | None]
+        ] = deque()
+        self._pre_activation_task: asyncio.Task[None] | None = None
+        self._open_operations: set[tuple[str, str]] = set()
+        self._open_segmented_bases: dict[str, int] = {}
+        self._finalizer_thread_id: int | None = None
+        self._drain_scheduled = False
+        self._drain_loop: asyncio.AbstractEventLoop | None = None
         self._close_task: asyncio.Task[bool] | None = None
 
     # ----------------------------------------------------------------- props
@@ -251,11 +318,11 @@ class SessionTrajectory:
         # A terminal cleanup failure can still leave its writer published so
         # ``close`` can reach the worker; that runtime is not recording.
         state = self._activation
-        return state.writer is not None and state.disabled_reason is None and not self._closed
+        return state.writer is not None and state.disabled_reason is None and not self._closing and not self._closed
 
     @property
     def is_closed(self) -> bool:
-        return self._closed
+        return self._closed or self._closing
 
     @property
     def disabled_reason(self) -> str | None:
@@ -326,16 +393,115 @@ class SessionTrajectory:
 
     # ------------------------------------------------------------------ emit
 
+    def _track_accepted_draft(self, draft: EventDraft) -> None:
+        if (open_key := _opening_lifecycle_key(draft)) is not None:
+            self._open_operations.add(open_key)
+        if (close_key := _closing_lifecycle_key(draft)) is not None:
+            self._open_operations.discard(close_key)
+        if draft.segmented_fields:
+            total = sum(decl.segment_count for decl in draft.segmented_fields)
+            if total > 0:
+                self._open_segmented_bases[draft.event_id] = total
+        elif draft.event_type == EventType.SEGMENT:
+            parent_id = draft.payload.get("parent_event_id")
+            if isinstance(parent_id, str) and parent_id in self._open_segmented_bases:
+                remaining = self._open_segmented_bases[parent_id] - 1
+                if remaining <= 0:
+                    del self._open_segmented_bases[parent_id]
+                else:
+                    self._open_segmented_bases[parent_id] = remaining
+
+    def _consume_closing_continuation(self, draft: EventDraft) -> bool:
+        if (close_key := _closing_lifecycle_key(draft)) is not None and close_key in self._open_operations:
+            self._open_operations.discard(close_key)
+            return True
+        if draft.event_type == EventType.SEGMENT:
+            parent_id = draft.payload.get("parent_event_id")
+            if isinstance(parent_id, str) and parent_id in self._open_segmented_bases:
+                remaining = self._open_segmented_bases[parent_id] - 1
+                if remaining <= 0:
+                    del self._open_segmented_bases[parent_id]
+                else:
+                    self._open_segmented_bases[parent_id] = remaining
+                return True
+        return self._finalizer_thread_id == threading.get_ident()
+
+    def _start_drain_task(self, loop: asyncio.AbstractEventLoop) -> None:
+        coro = self._drain_pre_activation()
+        try:
+            task = loop.create_task(coro)
+        except BaseException:
+            coro.close()
+            with self._pre_activation_lock:
+                self._drain_scheduled = False
+                pending = list(self._pre_activation_queue)
+                self._pre_activation_queue.clear()
+            for _, _, fut in pending:
+                if fut is not None and not fut.done():
+                    fut.set_result(EmitResult.DEGRADED)
+            raise
+        with self._pre_activation_lock:
+            if not task.done():
+                self._pre_activation_task = task
+                track_task = True
+            else:
+                track_task = False
+        if track_task:
+            self._background_waits.add(task)
+            task.add_done_callback(self._background_waits.discard)
+
+    async def _wait_and_resolve(
+        self,
+        writer: TrajectoryWriter,
+        submitted: Any,
+        fut: asyncio.Future[EmitResult],
+    ) -> None:
+        try:
+            outcome = await writer.wait(submitted)
+        except BaseException:
+            if not fut.done():
+                fut.set_result(EmitResult.DEGRADED)
+            raise
+        if not fut.done():
+            fut.set_result(outcome)
+
     async def emit(
         self, draft: EventDraft, *, payload_factory: Callable[[int], Mapping[str, Any]] | None = None
     ) -> EmitResult:
         state = self._activation
-        if state.disabled_reason is not None:
+        if state.disabled_reason is not None or self._closed:
             return EmitResult.DEGRADED
-        if state.writer is not None:
-            return await state.writer.emit(draft, payload_factory=payload_factory)
-        if self._closed:
-            return EmitResult.DEGRADED
+        loop = asyncio.get_running_loop()
+        direct_writer: TrajectoryWriter | None = None
+        fut: asyncio.Future[EmitResult] | None = None
+        with self._pre_activation_lock:
+            state = self._activation
+            if state.disabled_reason is not None or self._closed:
+                return EmitResult.DEGRADED
+            has_pre_activation = (
+                self._drain_scheduled or self._pre_activation_task is not None or bool(self._pre_activation_queue)
+            )
+            if self._closing:
+                if not self._consume_closing_continuation(draft):
+                    return EmitResult.DEGRADED
+                if has_pre_activation:
+                    fut = loop.create_future()
+                    self._pre_activation_queue.append((draft, payload_factory, fut))
+                elif state.writer is not None:
+                    direct_writer = state.writer
+                else:
+                    return EmitResult.DEGRADED
+            elif has_pre_activation:
+                self._track_accepted_draft(draft)
+                fut = loop.create_future()
+                self._pre_activation_queue.append((draft, payload_factory, fut))
+            elif state.writer is not None:
+                self._track_accepted_draft(draft)
+                direct_writer = state.writer
+        if fut is not None:
+            return await asyncio.shield(fut)
+        if direct_writer is not None:
+            return await direct_writer.emit(draft, payload_factory=payload_factory)
         # Opening the log and committing this draft ride the same thread
         # call, so a producer cancelled while the log is still opening
         # keeps the line an active writer would already have committed
@@ -347,17 +513,24 @@ class SessionTrajectory:
         self, draft: EventDraft, *, payload_factory: Callable[[int], Mapping[str, Any]] | None = None
     ) -> EmitResult:
         state = self._activation
-        if state.writer is None and state.disabled_reason is None and not self._closed:
+        if state.writer is None and state.disabled_reason is None and not self._closing and not self._closed:
             # A no-op when another thread got there first; it holds the
             # activation lock either way, so the read below is of a settled
             # state and never of an activation halfway through.
             self._activate()
+        with self._pre_activation_lock:
             state = self._activation
-        if state.writer is None or state.disabled_reason is not None:
-            # Failed activation cleanup can leave a terminal writer behind:
-            # the runtime it belongs to was never announced.
-            return EmitResult.DEGRADED
-        return state.writer.emit_blocking(draft, payload_factory=payload_factory)
+            writer = state.writer
+            if writer is None or state.disabled_reason is not None or self._closed:
+                # Failed activation cleanup can leave a terminal writer behind:
+                # the runtime it belongs to was never announced.
+                return EmitResult.DEGRADED
+            if self._closing:
+                if not self._consume_closing_continuation(draft):
+                    return EmitResult.DEGRADED
+            else:
+                self._track_accepted_draft(draft)
+        return writer.emit_blocking(draft, payload_factory=payload_factory)
 
     def emit_soon(
         self, draft: EventDraft, *, payload_factory: Callable[[int], Mapping[str, Any]] | None = None
@@ -366,39 +539,133 @@ class SessionTrajectory:
 
         With an active writer the sequence is taken right here (so ordering
         against later ``emit`` calls holds) and the bounded ack wait runs in
-        a background task. Before activation the whole ``emit`` is scheduled
-        instead — activation must not block the loop — which only affects
-        events that precede the recorder's first awaited event.
+        a background task. Before activation drafts are appended to a FIFO
+        queue and drained serially by a single background task — activation
+        must not block the loop — preserving call order for events that
+        precede the recorder's first awaited event.
 
         ``None`` says the line took its sequence; a result says the sink
         refused it outright and no line will ever carry it.
         """
         state = self._activation
-        if state.disabled_reason is not None:
-            return EmitResult.DEGRADED
-        writer = state.writer
-        if writer is not None:
-            submitted = writer.submit(draft, payload_factory=payload_factory)
-            if isinstance(submitted.result, EmitResult):
-                return submitted.result
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return None
-            task = loop.create_task(writer.wait(submitted))
-            self._background_waits.add(task)
-            task.add_done_callback(self._background_waits.discard)
-            return None
-        if self._closed:
+        if state.disabled_reason is not None or self._closed:
             return EmitResult.DEGRADED
         try:
-            loop = asyncio.get_running_loop()
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
+            loop = None
+        schedule_drain = False
+        direct_writer: TrajectoryWriter | None = None
+        use_blocking = False
+        with self._pre_activation_lock:
+            state = self._activation
+            if state.disabled_reason is not None or self._closed:
+                return EmitResult.DEGRADED
+            writer = state.writer
+            has_pre_activation = (
+                self._drain_scheduled or self._pre_activation_task is not None or bool(self._pre_activation_queue)
+            )
+            if self._closing:
+                if not self._consume_closing_continuation(draft):
+                    return EmitResult.DEGRADED
+                if writer is not None and not has_pre_activation:
+                    direct_writer = writer
+                elif has_pre_activation and (
+                    loop is not None or (self._drain_loop is not None and not self._drain_loop.is_closed())
+                ):
+                    self._pre_activation_queue.append((draft, payload_factory, None))
+                    return None
+                else:
+                    return EmitResult.DEGRADED
+            elif writer is not None and not has_pre_activation:
+                self._track_accepted_draft(draft)
+                direct_writer = writer
+            elif loop is not None:
+                self._track_accepted_draft(draft)
+                self._pre_activation_queue.append((draft, payload_factory, None))
+                if not self._drain_scheduled and self._pre_activation_task is None:
+                    self._drain_scheduled = True
+                    self._drain_loop = loop
+                    schedule_drain = True
+            elif has_pre_activation:
+                if self._drain_loop is not None and not self._drain_loop.is_closed():
+                    self._track_accepted_draft(draft)
+                    self._pre_activation_queue.append((draft, payload_factory, None))
+                    return None
+                return EmitResult.DEGRADED
+            else:
+                use_blocking = True
+        if direct_writer is not None:
+            submitted = direct_writer.submit(draft, payload_factory=payload_factory)
+            if isinstance(submitted.result, EmitResult):
+                return submitted.result
+            if loop is None:
+                return None
+            task = loop.create_task(direct_writer.wait(submitted))
+            if not task.done():
+                self._background_waits.add(task)
+                task.add_done_callback(self._background_waits.discard)
+            return None
+        if use_blocking:
             return self.emit_blocking(draft, payload_factory=payload_factory)
-        task = loop.create_task(self.emit(draft, payload_factory=payload_factory))
-        self._background_waits.add(task)
-        task.add_done_callback(self._background_waits.discard)
+        if schedule_drain and loop is not None:
+            self._start_drain_task(loop)
         return None
+
+    async def _drain_pre_activation(self) -> None:
+        finished_cleanly = False
+        current_fut: asyncio.Future[EmitResult] | None = None
+        try:
+            if self._needs_activation():
+                await asyncio.to_thread(self._activate)
+            loop = asyncio.get_running_loop()
+            while True:
+                with self._pre_activation_lock:
+                    if not self._pre_activation_queue:
+                        self._pre_activation_task = None
+                        self._drain_scheduled = False
+                        finished_cleanly = True
+                        return
+                    draft, payload_factory, current_fut = self._pre_activation_queue.popleft()
+                state = self._activation
+                writer = state.writer
+                if writer is None or state.disabled_reason is not None:
+                    if current_fut is not None and not current_fut.done():
+                        current_fut.set_result(EmitResult.DEGRADED)
+                    current_fut = None
+                    continue
+                submitted = writer.submit(draft, payload_factory=payload_factory)
+                if isinstance(submitted.result, EmitResult):
+                    if current_fut is not None and not current_fut.done():
+                        current_fut.set_result(submitted.result)
+                    current_fut = None
+                    continue
+                coro = (
+                    self._wait_and_resolve(writer, submitted, current_fut)
+                    if current_fut is not None
+                    else writer.wait(submitted)
+                )
+                try:
+                    wait_task = loop.create_task(coro)
+                except BaseException:
+                    coro.close()
+                    raise
+                current_fut = None
+                if not wait_task.done():
+                    self._background_waits.add(wait_task)
+                    wait_task.add_done_callback(self._background_waits.discard)
+        finally:
+            if not finished_cleanly:
+                if current_fut is not None and not current_fut.done():
+                    current_fut.set_result(EmitResult.DEGRADED)
+                with self._pre_activation_lock:
+                    leftover = list(self._pre_activation_queue)
+                    self._pre_activation_queue.clear()
+                    self._pre_activation_task = None
+                    self._drain_scheduled = False
+                for _, _, fut in leftover:
+                    if fut is not None and not fut.done():
+                        fut.set_result(EmitResult.DEGRADED)
 
     async def ensure_active(self) -> bool:
         """Open the log now if it has not been opened yet; return whether it is recording.
@@ -406,6 +673,9 @@ class SessionTrajectory:
         Callers that must know the live branch — or place an event against a
         known sequence — cannot wait for the first emit to activate lazily.
         """
+        if (pending := self._pre_activation_task) is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(pending)
         if self._needs_activation():
             await asyncio.to_thread(self._activate)
         return self.is_active
@@ -455,39 +725,76 @@ class SessionTrajectory:
 
     async def close(self, *, reason: str) -> bool:
         """Close the runtime (see :meth:`TrajectoryWriter.close`); idempotent."""
+        create_task = False
+        writer: TrajectoryWriter | None = None
         with self._activation_lock:
             if self._close_task is not None:
                 task = self._close_task
+            elif self._closed:
+                return True
             else:
-                if self._closed:
-                    return True
-                self._closed = True
                 state = self._activation
                 writer = state.writer
-                if writer is None:
-                    self._finalizers.close()
-                    self._activation = replace(
-                        state, disabled_reason=state.disabled_reason or TrajectoryDisabledReason.CLOSED
+                with self._pre_activation_lock:
+                    has_pending_drain = (
+                        self._pre_activation_task is not None
+                        or self._drain_scheduled
+                        or bool(self._pre_activation_queue)
                     )
+                    if writer is None and not has_pending_drain:
+                        self._closed = True
+                        self._open_operations.clear()
+                        self._open_segmented_bases.clear()
+                        self._activation = replace(
+                            state, disabled_reason=state.disabled_reason or TrajectoryDisabledReason.CLOSED
+                        )
+                    else:
+                        self._closing = True
+                if writer is None and not has_pending_drain:
+                    self._finalizers.close()
                     return True
-                task = asyncio.ensure_future(self._close_writer(writer, reason=reason))
-                self._close_task = task
-        # The close is what hands the descriptor and this session's writer
-        # lease back, and ``_closed`` is already set, so it can never be
-        # abandoned half-done: cancellation detaches this caller, and every
-        # later caller waits on the same close rather than being told the
-        # runtime is already closed.
+                create_task = True
+        if create_task:
+            task = asyncio.ensure_future(self._close_writer(writer, reason=reason))
+            self._close_task = task
         return await asyncio.shield(task)
 
-    async def _close_writer(self, writer: TrajectoryWriter, *, reason: str) -> bool:
+    async def _drain_close_settlements(self) -> None:
+        while True:
+            pending: list[asyncio.Future[Any]] = [t for t in self._background_waits if not t.done()]
+            pending.extend(self._finalizers.pending_settlements())
+            if not pending:
+                return
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _close_writer(self, writer: TrajectoryWriter | None, *, reason: str) -> bool:
         # Producers can retire while this recorder stays open. Preserve their
-        # real results until here, then settle anything still being observed
-        # before freezing the writer (including starts whose ack is pending).
-        self._finalizers.close()
-        if self._background_waits:
-            # ``emit_soon`` acks still in flight: their lines are already
-            # queued ahead of the close marker, so only the waits are gathered.
-            await asyncio.gather(*tuple(self._background_waits), return_exceptions=True)
+        # real results until here, drain any pre-activation queue, then settle
+        # anything still being observed before freezing the writer (including
+        # starts whose ack is pending).
+        if (pending := self._pre_activation_task) is not None:
+            await asyncio.gather(pending, return_exceptions=True)
+        await self._drain_close_settlements()
+        with self._pre_activation_lock:
+            self._finalizer_thread_id = threading.get_ident()
+        try:
+            self._finalizers.close()
+        finally:
+            with self._pre_activation_lock:
+                self._finalizer_thread_id = None
+        await self._drain_close_settlements()
+        with self._activation_lock:
+            with self._pre_activation_lock:
+                self._closed = True
+                self._open_operations.clear()
+                self._open_segmented_bases.clear()
+            state = self._activation
+            writer = state.writer
+            if writer is None:
+                self._activation = replace(
+                    state, disabled_reason=state.disabled_reason or TrajectoryDisabledReason.CLOSED
+                )
+                return True
         closed = False
         try:
             closed = await writer.close(reason=reason, join_timeout=self._close_join_timeout)

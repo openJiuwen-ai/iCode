@@ -1768,3 +1768,209 @@ class TestExchangeFacts:
         assert "model_profile_id" not in facts
         assert facts["request_model"] == "<Model Not Configured>"
         assert malformed_id_pointers({"payload": facts}) == []
+
+
+async def test_cancelled_input_preparation_during_pre_activation_drain_settles_before_engine_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.foundation.events.types import UserMessage
+    from chrys.foundation.trajectory.context import bind_trajectory
+    from chrys.foundation.trajectory.event_types import CompactionSkipReason
+    from chrys.service.trajectory.compaction import record_compaction_skipped
+    from tests.support.pipeline_helpers import MockResponse, create_test_engine
+    from tests.support.trajectory_invariants import assert_trajectory_operation_settlement
+
+    ctx = await create_test_engine([MockResponse(text="ok")], tmp_path)
+    traj_ctx = ctx.engine.trajectory_context()
+    assert traj_ctx is not None
+    assert isinstance(traj_ctx.sink, SessionTrajectory)
+    traj = traj_ctx.sink
+
+    activated = threading.Event()
+    release_activate = threading.Event()
+    original_activate = traj._activate
+
+    def _paused_after_activate() -> None:
+        original_activate()
+        activated.set()
+        release_activate.wait(timeout=ENGINE_TURN_TIMEOUT)
+
+    monkeypatch.setattr(traj, "_activate", _paused_after_activate)
+
+    try:
+        with bind_trajectory(traj.context()):
+            record_compaction_skipped(
+                reason_code=CompactionSkipReason.DISABLED,
+                estimated_input_tokens=10,
+                trigger_tokens=100,
+                max_context_tokens=1000,
+            )
+        assert await wait_until(activated.is_set)
+        assert traj.writer is not None
+
+        loop = asyncio.get_running_loop()
+
+        async def _submit_and_cancel(target_ctx: Any = ctx, target_loop: asyncio.AbstractEventLoop = loop) -> None:
+            target_loop.call_soon(asyncio.current_task().cancel)  # type: ignore[union-attr]
+            await target_ctx.engine.turns.on_user_message(UserMessage(text="hello"))
+
+        submit_task = asyncio.create_task(_submit_and_cancel())
+        with pytest.raises(asyncio.CancelledError):
+            await submit_task
+        assert not traj.is_closed
+
+        cleanup_task = asyncio.create_task(ctx.cleanup())
+        assert await wait_until(lambda: traj.is_closed)
+        release_activate.set()
+        await asyncio.wait_for(cleanup_task, timeout=ENGINE_TURN_TIMEOUT)
+    finally:
+        release_activate.set()
+
+    writer = traj.writer
+    assert writer is not None
+    assert writer.runtime_closed is True
+    session_dir = ctx.engine.session_dir
+    assert session_dir is not None
+    result = read_trajectory(trajectory_events_path(session_dir))
+    assert_trajectory_accounted(result)
+    assert_trajectory_operation_settlement(result.events)
+
+    prep_started = [e for e in result.events if e.event_type == EventType.PREPARATION_STARTED]
+    prep_finished = [e for e in result.events if e.event_type == EventType.PREPARATION_FINISHED]
+    assert len(prep_started) == 1
+    assert len(prep_finished) == 1
+    assert prep_started[0].operation_id == prep_finished[0].operation_id
+    assert prep_started[0].sequence < prep_finished[0].sequence
+    assert prep_finished[0].payload["outcome"] == "cancelled"
+
+
+async def test_cancelled_input_preparation_without_activation_pause_settles_repeatedly(
+    tmp_path: Path,
+) -> None:
+    from chrys.foundation.events.types import UserMessage
+    from chrys.foundation.trajectory.context import bind_trajectory
+    from chrys.foundation.trajectory.event_types import CompactionSkipReason
+    from chrys.service.trajectory.compaction import record_compaction_skipped
+    from tests.support.pipeline_helpers import MockResponse, create_test_engine
+    from tests.support.trajectory_invariants import assert_trajectory_operation_settlement
+
+    for idx in range(5):
+        run_dir = tmp_path / f"run_{idx}"
+        run_dir.mkdir()
+        ctx = await create_test_engine([MockResponse(text="ok")], run_dir)
+        traj_ctx = ctx.engine.trajectory_context()
+        assert traj_ctx is not None
+        assert isinstance(traj_ctx.sink, SessionTrajectory)
+        traj = traj_ctx.sink
+
+        with bind_trajectory(traj.context()):
+            record_compaction_skipped(
+                reason_code=CompactionSkipReason.DISABLED,
+                estimated_input_tokens=10,
+                trigger_tokens=100,
+                max_context_tokens=1000,
+            )
+
+        loop = asyncio.get_running_loop()
+
+        async def _submit_and_cancel(target_ctx: Any = ctx, target_loop: asyncio.AbstractEventLoop = loop) -> None:
+            target_loop.call_soon(asyncio.current_task().cancel)  # type: ignore[union-attr]
+            await target_ctx.engine.turns.on_user_message(UserMessage(text="hello"))
+
+        submit_task = asyncio.create_task(_submit_and_cancel())
+        with pytest.raises(asyncio.CancelledError):
+            await submit_task
+
+        await asyncio.wait_for(ctx.cleanup(), timeout=ENGINE_TURN_TIMEOUT)
+
+        session_dir = ctx.engine.session_dir
+        assert session_dir is not None
+        result = read_trajectory(trajectory_events_path(session_dir))
+        assert_trajectory_accounted(result)
+        assert_trajectory_operation_settlement(result.events)
+
+        prep_started = [e for e in result.events if e.event_type == EventType.PREPARATION_STARTED]
+        prep_finished = [e for e in result.events if e.event_type == EventType.PREPARATION_FINISHED]
+        assert len(prep_started) == len(prep_finished)
+        if prep_started:
+            assert prep_started[0].operation_id == prep_finished[0].operation_id
+            assert prep_started[0].sequence < prep_finished[0].sequence
+            assert prep_finished[0].payload["outcome"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_engine_cleanup_completes_under_continuous_post_activation_emit_soon(
+    tmp_path: Path,
+) -> None:
+    from chrys.foundation.trajectory.context import trajectory_scope
+    from chrys.foundation.trajectory.event_types import CompactionSkipReason, WaitCategory
+    from chrys.service.trajectory.compaction import record_compaction_skipped
+    from chrys.service.trajectory.waits import WaitTrace
+    from tests.support.pipeline_helpers import MockResponse, create_test_engine
+    from tests.support.trajectory_invariants import assert_trajectory_operation_settlement
+
+    ctx = await create_test_engine([MockResponse(text="ok")], tmp_path)
+    scope = ctx.engine.trajectory_context()
+    assert scope is not None
+    assert isinstance(scope.sink, SessionTrajectory)
+    sink = scope.sink
+    assert await sink.ensure_active()
+
+    wait_trace = WaitTrace(scope, category=WaitCategory.MCP_CONNECT, target_operation_id=None)
+    await wait_trace.started()
+
+    with trajectory_scope(scope):
+        record_compaction_skipped(
+            reason_code=CompactionSkipReason.DISABLED,
+            estimated_input_tokens=10,
+            trigger_tokens=100,
+            max_context_tokens=1000,
+        )
+
+    cleanup_task = asyncio.create_task(ctx.cleanup())
+    emitted_before_close_start = 0
+    emitted_after_close_start = 0
+
+    async def _continuous_producer() -> None:
+        nonlocal emitted_before_close_start, emitted_after_close_start
+        with trajectory_scope(scope):
+            for _ in range(500):
+                if cleanup_task.done() and emitted_after_close_start > 0:
+                    break
+                is_closing = sink.is_closed
+                if is_closing:
+                    emitted_after_close_start += 1
+                else:
+                    emitted_before_close_start += 1
+                record_compaction_skipped(
+                    reason_code=CompactionSkipReason.DISABLED,
+                    estimated_input_tokens=10,
+                    trigger_tokens=100,
+                    max_context_tokens=1000,
+                )
+                await asyncio.sleep(0)
+
+    producer_task = asyncio.create_task(_continuous_producer())
+    try:
+        await asyncio.wait_for(cleanup_task, timeout=ENGINE_TURN_TIMEOUT)
+    finally:
+        await asyncio.gather(producer_task, return_exceptions=True)
+
+    assert emitted_after_close_start > 0
+    assert emitted_after_close_start < 500
+    writer = sink.writer
+    assert writer is not None
+    assert writer.runtime_closed is True
+    session_dir = ctx.engine.session_dir
+    assert session_dir is not None
+    result = read_trajectory(trajectory_events_path(session_dir))
+    assert_trajectory_accounted(result)
+    assert_trajectory_operation_settlement(result.events)
+
+    skipped = [e for e in result.events if e.event_type == EventType.COMPACTION_SKIPPED]
+    assert len(skipped) == 1 + emitted_before_close_start
+    wait_started = [e for e in result.events if e.event_type == EventType.WAIT_STARTED]
+    wait_finished = [e for e in result.events if e.event_type == EventType.WAIT_FINISHED]
+    assert len(wait_started) == 1
+    assert len(wait_finished) == 1
+    assert wait_started[0].operation_id == wait_finished[0].operation_id
