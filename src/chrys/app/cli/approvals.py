@@ -19,6 +19,7 @@ from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.config.warnings import trust_conflict_warning
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.platform import get_platform
+from chrys.foundation.platform.files import Blocker, BlockerKind
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.approval.grant_store import (
@@ -50,25 +51,30 @@ def _diagnostic(message: str, *, as_json: bool) -> str:
     return message if as_json else escaped(message)
 
 
-def _repair_hint(store: ApprovalGrantStore, blocked: Path) -> str:
-    """The repair advice for *blocked*, never suggesting a directory be removed.
+def _repair_hint(blocker: Blocker) -> str:
+    """The repair advice for *blocker*, chosen from the kind the preflight observed.
 
-    A blocker in a shared parent is a container the user may not own: telling them to
-    remove it would take everything else in that directory with it.  So only an entry
-    that is not a directory gets "remove": the store, its lock (even when a leftover
-    directory sits where the lock belongs), and a link -- which ``is_dir`` would
-    otherwise follow into the directory that must not be removed.
+    Re-probing the entry here would answer a different question than the check did:
+    ``is_dir`` is False for a directory this process may not search, and true for a
+    junction that no permission change can clear.  So a container is never suggested
+    for removal, a link or reparse point must be replaced rather than repaired, and an
+    entry the check could not classify gets advice that mentions neither.
     """
-    is_container = not blocked.is_symlink() and blocked.is_dir() and blocked not in (store.path, store.lock_path)
-    if is_container:
+    if blocker.kind is BlockerKind.CONTAINER:
         # The path stays last so the end of the line delimits it: a directory whose own
         # name reads like prose would otherwise hide where the name starts and ends.
         return (
             "Restore access to this directory by hand (the path is escaped for display; "
-            f"it cannot be replaced automatically): {blocked}"
+            f"it cannot be replaced automatically): {blocker.entry}"
+        )
+    if blocker.kind is BlockerKind.UNKNOWN:
+        return (
+            "Check or restore access to this by hand (the path is escaped for display; "
+            f"it cannot be replaced automatically): {blocker.entry}"
         )
     return (
-        f"Fix or remove this by hand (the path is escaped for display; it cannot be replaced automatically): {blocked}"
+        "Fix or remove this by hand (the path is escaped for display; "
+        f"it cannot be replaced automatically): {blocker.entry}"
     )
 
 
@@ -248,11 +254,10 @@ def main(argv: list[str] | None = None) -> int:
             if blocker is not None:
                 # Naming the command here would suggest a repair that cannot work, and
                 # this line is prose rather than a command, so the path is neither
-                # shell-quoted nor left free to look pastable. `_repair_hint` keeps the
-                # path last and refuses to advise removing a directory.
-                problem, blocked = blocker
-                sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
-                sys.stderr.write(escaped(_repair_hint(store, blocked)) + "\n")
+                # shell-quoted nor left free to look pastable. The preflight already
+                # said what the entry is; `_repair_hint` only chooses the wording.
+                sys.stderr.write(escaped(f"  reason: {blocker.reason}") + "\n")
+                sys.stderr.write(escaped(_repair_hint(blocker)) + "\n")
             else:
                 refusal = _session_hint_refusal(config_dir, name, store.path)
                 if refusal is None:
@@ -287,10 +292,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 # Naming `clear --all` here would suggest a repair that cannot work.
                 # The shared store's parent is often a directory the user does not own,
-                # so `_repair_hint` decides whether removing the entry is even advice.
-                problem, blocked = blocker
-                sys.stderr.write(escaped(f"  reason: {problem}") + "\n")
-                sys.stderr.write(escaped(_repair_hint(shared_store, blocked)) + "\n")
+                # so the preflight's kind decides whether removing it is advice at all.
+                sys.stderr.write(escaped(f"  reason: {blocker.reason}") + "\n")
+                sys.stderr.write(escaped(_repair_hint(blocker)) + "\n")
     if args.action == "revoke":
         for store, grant in rows:
             if grant.id == args.id:

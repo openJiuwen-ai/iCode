@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -471,6 +472,28 @@ def test_clear_repairs_a_store_the_preflight_calls_repairable(service):
         assert store.path.stat().st_mode & 0o777 == 0o600
     finally:
         store.path.chmod(0o600)
+
+
+def test_a_parent_that_is_really_a_file_still_reads_as_no_record(service, monkeypatch):
+    """A parent that is a file raises ENOTDIR; wrapping it must not turn that into "broken".
+
+    ``_read`` treats a missing parent and a non-directory one as "nothing stored yet"
+    and only reraises anything else. A wrapper that dropped the errno would send this
+    case down the unreadable path and make an empty store look damaged.
+    """
+    assert service.remember(command(), "EXACT_WORKSPACE")
+    store = service.store
+    real_lstat = Path.lstat
+
+    def not_a_directory(self: Path):
+        if self == store.path.parent:
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", not_a_directory)
+
+    assert store.load() == []
+    assert store.unreadable is False
 
 
 def test_clear_reports_a_lock_leaf_that_is_not_a_regular_file(service):

@@ -25,7 +25,7 @@ from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
-from chrys.foundation.platform.files import SecureFileError, atomic_write_owner_only_text
+from chrys.foundation.platform.files import Blocker, BlockerKind, SecureFileError, atomic_write_owner_only_text
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.approval.grant_store import GRANTS_FILE, ApprovalGrantStore, session_grants_path
 from chrys.service.approval.reuse import ApprovalReuseService
@@ -468,10 +468,10 @@ def test_cli_names_a_read_only_lock_as_the_blocker(grants, capsys):
     try:
         blocker = store.target_blocker()
         assert blocker is not None
-        problem, blocked = blocker
-        assert blocked == lock
-        assert "read-only" in problem
-        assert store.target_problem() == problem
+        assert blocker.entry == lock
+        assert "read-only" in blocker.reason
+        assert blocker.kind is BlockerKind.ENTRY
+        assert store.target_problem() == blocker.reason
 
         assert approvals.main(["list"]) == 1
         err = capsys.readouterr().err
@@ -589,32 +589,65 @@ def test_cli_reports_an_unsearchable_parent_instead_of_a_traceback(grants, capsy
     assert approvals.main(["list"]) == 1
     err = capsys.readouterr().err
     assert "cannot be inspected" in err
-    # The unreachable component is a container, so the advice is not to remove it.
-    [fix] = [line for line in err.splitlines() if line.startswith(("Fix or remove", "Restore access"))]
-    assert fix.startswith("Restore access")
+    # The component exists but could not be stat'ed, so nothing tells us whether it is a
+    # container: the advice must neither suggest removing it nor claim a plain chmod.
+    [fix] = [line for line in err.splitlines() if line.startswith(("Fix or remove", "Restore access", "Check or"))]
+    assert fix.startswith("Check or restore")
+    assert "remove" not in fix
     assert fix.endswith(escaped(str(config_dir)))
 
 
-def test_repair_hint_never_advises_removing_a_directory(tmp_path):
-    """A parent may be a shared container, so only entries are safe to remove."""
-    directory = tmp_path / "config"
-    directory.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    link = tmp_path / "link"
-    symlink_or_skip(link, outside, target_is_directory=True)
-    store = ApprovalGrantStore(directory / GRANTS_FILE)
-    # A leftover directory where the lock belongs is a stray entry, not a container.
-    store.lock_path.mkdir()
+def test_the_hint_never_probes_the_entry_the_preflight_already_classified(grants, monkeypatch):
+    """A permission-denied parent must not be re-inspected to choose the wording.
 
-    hint = approvals._repair_hint(store, directory)
+    ``is_dir`` is False for a directory this process may not search, so a second probe
+    would silently downgrade the advice to "remove" and invite deleting the config
+    directory that holds the sessions.
+    """
+    binding, _ = grants
+    shared = binding.runtime.platform.config_dir / GRANTS_FILE
+    atomic_write_owner_only_text(shared, "{")
+    config_dir = shared.parent
+    real_lstat = Path.lstat
+
+    def unsearchable(self: Path):
+        if self == config_dir:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", unsearchable)
+    blocker = ApprovalGrantStore(shared).target_blocker()
+    assert blocker is not None
+
+    def second_probe(*_args, **_kwargs):
+        raise AssertionError("second probe")
+
+    monkeypatch.setattr(Path, "is_dir", second_probe)
+    monkeypatch.setattr(Path, "is_symlink", second_probe)
+
+    hint = approvals._repair_hint(blocker)
+    assert hint.startswith("Check or restore")
     assert "remove" not in hint
-    assert hint.endswith(str(directory))
-    # A link resolves to a directory but is itself the entry to remove, so it must
-    # not be classified by what it points at.
-    assert "Fix or remove" in approvals._repair_hint(store, link)
-    assert "Fix or remove" in approvals._repair_hint(store, store.path)
-    assert "Fix or remove" in approvals._repair_hint(store, store.lock_path)
+    assert hint.endswith(str(blocker.entry))
+
+
+def test_repair_hint_follows_the_kind_the_preflight_observed():
+    """Each kind picks its own wording, and every form ends with the path."""
+    entry = Path("/somewhere/x")
+
+    container = approvals._repair_hint(Blocker("why", entry, BlockerKind.CONTAINER))
+    assert container.startswith("Restore access")
+    assert "remove" not in container
+
+    unknown = approvals._repair_hint(Blocker("why", entry, BlockerKind.UNKNOWN))
+    assert unknown.startswith("Check or restore")
+    assert "remove" not in unknown
+
+    # A link, a reparse point and a leftover entry are all replaced, not re-permissioned.
+    for kind in (BlockerKind.LINK, BlockerKind.REPARSE, BlockerKind.ENTRY):
+        assert approvals._repair_hint(Blocker("why", entry, kind)).startswith("Fix or remove")
+    for kind in BlockerKind:
+        assert approvals._repair_hint(Blocker("why", entry, kind)).endswith(str(entry))
 
 
 def test_json_diagnostics_survive_a_path_utf8_cannot_encode():
@@ -685,10 +718,11 @@ def test_target_blocker_names_the_linked_directory_not_the_store(grants, capsys)
     store = ApprovalGrantStore(link / GRANTS_FILE)
     blocker = store.target_blocker()
     assert blocker is not None
-    problem, blocked = blocker
-    assert "symbolic link" in problem
-    assert blocked.samefile(link)
-    assert store.path != blocked
+    assert "symbolic link" in blocker.reason
+    assert blocker.entry.samefile(link)
+    assert store.path != blocker.entry
+    # A link is replaced or removed; permissions on what it points at cannot help.
+    assert blocker.kind is BlockerKind.LINK
 
     assert approvals.main(["list"]) == 1
     # The link is the entry to remove even though it resolves to a directory: a hint

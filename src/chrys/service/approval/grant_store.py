@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.models.workdir_migration import BackupOriginal, ReportReadError
 from chrys.foundation.platform.files import (
+    Blocker,
+    BlockerKind,
     SecureFileError,
     atomic_write_owner_only_bytes,
     replace_blocker_target,
@@ -210,14 +212,16 @@ class ApprovalGrantStore:
         except OSError as error:
             raise SecureFileError(f"Approval store owner could not be verified: {self.path} ({error})") from error
 
-    def target_blocker(self) -> tuple[str, Path] | None:
-        """Why ``clear`` cannot replace a leaf, and the entry that actually blocks it.
+    def target_blocker(self) -> Blocker | None:
+        """Why ``clear`` cannot replace a leaf, the entry that blocks it, and its kind.
 
         The reasoning for the leaf mirror lives on :meth:`target_problem`; this method
         additionally tells the caller *which* file to name in a repair hint, because a
         blocker in the lock file and a blocker in the store are repaired differently.
-        The second element is the path the reason itself names, so a hint never sends
-        the user to delete a file that is not in the way.
+        The entry is the path the reason itself names, so a hint never sends the user
+        to delete a file that is not in the way, and the kind is what the check saw:
+        the store and its lock are entries even when a leftover directory sits where
+        one of them belongs.
         """
         blocker = replace_blocker_target(self.path)
         if blocker is not None:
@@ -226,8 +230,13 @@ class ApprovalGrantStore:
             return blocker
         try:
             self._verify_target_repairable()
+        except SecureFileError as error:
+            return Blocker(str(error) or error.__class__.__name__, self.path, BlockerKind.ENTRY)
         except (OSError, ValueError) as error:
-            return str(error) or error.__class__.__name__, self.path
+            # The leaf could not be inspected at all -- a parent component is missing or
+            # is really a file -- so which entry is in the way is not something this
+            # check can say.
+            return Blocker(str(error) or error.__class__.__name__, self.path, BlockerKind.UNKNOWN)
         lock = self.lock_path
         try:
             # On Windows the lock is opened without O_NOFOLLOW, so a link to a regular
@@ -237,7 +246,7 @@ class ApprovalGrantStore:
         except FileNotFoundError:
             lock_info = None
         except OSError as error:
-            return f"Approval lock cannot be inspected: {lock} ({error})", lock
+            return Blocker(f"Approval lock cannot be inspected: {lock} ({error})", lock, BlockerKind.ENTRY)
         if lock_info is not None:
             if not stat.S_ISREG(lock_info.st_mode):
                 # A directory or FIFO — and on POSIX a link — where the lock file belongs
@@ -245,18 +254,18 @@ class ApprovalGrantStore:
                 # written. Only the leaf kind is checked: opening an existing `.lock` for
                 # read/write creates no new entry, so the parent's writability is not a
                 # precondition here.
-                return f"Approval lock is not a regular file: {lock}", lock
+                return Blocker(f"Approval lock is not a regular file: {lock}", lock, BlockerKind.ENTRY)
             if not os.access(lock, os.W_OK):
                 # The lock is opened `O_RDWR`, so an existing read-only lock fails the
                 # clear even though the store itself could be replaced. On Windows this
                 # reports the read-only attribute; NTFS rights are not observable here,
                 # which is the same lower bound `replace_blocker_target` accepts for the
                 # store.
-                return f"Approval lock is read-only: {lock}", lock
+                return Blocker(f"Approval lock is read-only: {lock}", lock, BlockerKind.ENTRY)
             if not os.access(lock, os.R_OK):
                 # `FileLock` opens the sidecar `O_RDWR`, so a write-only (0200) lock
                 # fails the clear at `os.open` exactly like a read-only one.
-                return f"Approval lock is write-only: {lock}", lock
+                return Blocker(f"Approval lock is write-only: {lock}", lock, BlockerKind.ENTRY)
         return None
 
     def target_problem(self) -> str | None:
@@ -266,7 +275,7 @@ class ApprovalGrantStore:
         printing when the command it names could actually succeed.
         """
         blocker = self.target_blocker()
-        return None if blocker is None else blocker[0]
+        return None if blocker is None else blocker.reason
 
     def _write_rules(self, rules: list[dict[str, Any]]) -> bool:
         return self._write_rules_or_reason(rules) is None

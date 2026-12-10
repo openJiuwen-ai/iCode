@@ -17,9 +17,10 @@ import time
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
+from enum import StrEnum, auto
 from functools import cache
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, NamedTuple, cast
 
 from chrys.foundation.platform.c_api import declare_functions, struct_fields
 
@@ -31,12 +32,63 @@ class SecureFileError(OSError):
     """Raised when an owner-only file cannot be opened or verified securely."""
 
 
-class _LinkedParentError(SecureFileError):
-    """The parent chain holds a link; ``entry`` is the component the message names."""
+class BlockerKind(StrEnum):
+    """What the entry a replace blocker names actually is.
 
-    def __init__(self, message: str, entry: Path) -> None:
+    Decided where the entry was observed, because a caller that re-probes it can get a
+    different answer: ``is_dir`` is False for a directory the process may not search,
+    and True for a Windows junction whose reparse point no permission change can clear.
+    """
+
+    CONTAINER = auto()
+    """A directory that holds the entry and possibly more; never advise removing it."""
+
+    LINK = auto()
+    """A symbolic link in the parent chain; replace or remove the link itself."""
+
+    REPARSE = auto()
+    """A Windows reparse point, a junction included; permissions cannot clear it."""
+
+    ENTRY = auto()
+    """The store or its lock: the entry the repair replaces or deletes."""
+
+    UNKNOWN = auto()
+    """The check could not tell; say so instead of guessing either way."""
+
+
+class Blocker(NamedTuple):
+    """A replace blocker: why, which entry, and what that entry was seen to be."""
+
+    reason: str
+    entry: Path
+    kind: BlockerKind
+
+
+class _ParentChainError(SecureFileError):
+    """A parent-chain check failed; ``entry`` is the component the message names.
+
+    ``errno`` is carried over from the underlying ``OSError``: callers downstream branch
+    on it -- a missing parent or one that is really a file means "no record yet", not
+    "unreadable" -- and wrapping must not turn that into a different answer.
+    """
+
+    def __init__(self, message: str, entry: Path, kind: BlockerKind, *, errno_: int | None = None) -> None:
         super().__init__(message)
         self.entry = entry
+        self.kind = kind
+        self.errno = errno_
+
+
+class _LinkedParentError(_ParentChainError):
+    """The parent chain holds a link, or a component that cannot be inspected."""
+
+
+class _UnopenableParentError(_ParentChainError):
+    """A parent component could not be opened the way the write path opens it."""
+
+
+_LINK_PHRASES = {BlockerKind.LINK: "symbolic link", BlockerKind.REPARSE: "reparse point"}
+"""How each linked component is named in the reason text."""
 
 
 @dataclass(frozen=True)
@@ -359,12 +411,13 @@ def digest_bytes(raw: bytes | None) -> str | None:
     return None if raw is None else hashlib.sha256(raw).hexdigest()
 
 
-def _linked_parent(path: Path) -> tuple[Path, str] | None:
-    """The first ancestor of *path* that is a link, and which kind it is.
+def _linked_parent(path: Path) -> tuple[Path, BlockerKind] | None:
+    """The first ancestor of *path* that is a link, and which kind of link it is.
 
     Raises :class:`_LinkedParentError` when an existing ancestor cannot be inspected
-    at all, naming that ancestor: a caller that only learned "something failed" could
-    not tell the user which component to look at.
+    at all, naming that ancestor and carrying the ``OSError``'s errno: a caller that
+    only learned "something failed" could not tell the user which component to look
+    at, and one that lost the errno would stop recognising a parent that is a file.
     """
     resolved = path.absolute()
     current = Path(resolved.anchor)
@@ -379,11 +432,16 @@ def _linked_parent(path: Path) -> tuple[Path, str] | None:
             # PermissionError here. Letting it out would replace the diagnostic with a
             # traceback from a function that promises a reason string, and the user
             # would never learn which component was unreachable.
-            raise _LinkedParentError(f"Secure file parent cannot be inspected: {current} ({error})", current) from error
+            raise _LinkedParentError(
+                f"Secure file parent cannot be inspected: {current} ({error})",
+                current,
+                BlockerKind.UNKNOWN,
+                errno_=error.errno,
+            ) from error
         if stat.S_ISLNK(info.st_mode):
-            return current, "symbolic link"
+            return current, BlockerKind.LINK
         if _is_windows() and _windows_stat_file_attributes(info) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            return current, "reparse point"
+            return current, BlockerKind.REPARSE
     return None
 
 
@@ -393,7 +451,7 @@ def _validate_link_free_parent(path: Path) -> None:
     if linked is None:
         return
     current, kind = linked
-    raise _LinkedParentError(f"Secure file parent is a {kind}: {current}", current)
+    raise _LinkedParentError(f"Secure file parent is a {_LINK_PHRASES[kind]}: {current}", current, kind)
 
 
 def _darwin_acl_api() -> _DarwinAclAPI:
@@ -532,18 +590,42 @@ def _clear_posix_nonblock(fd: int) -> None:
 
 
 def _open_posix_parent(path: Path) -> tuple[int, str]:
-    """Open each existing parent component with no-follow directory handles."""
+    """Open each existing parent component with no-follow directory handles.
+
+    An ``os.open`` that fails names the component it failed on, not the leaf's parent:
+    when a session directory is searchable but the ``sessions`` directory above it is
+    not readable, the repair is at ``sessions``, and a hint that sent the user to the
+    session folder would describe a layer that is already reachable.
+    """
     absolute = path.absolute()
     if not absolute.name:
         raise SecureFileError("Secure file path has no filename.")
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
-    directory_fd = os.open(absolute.anchor, flags)
+    try:
+        directory_fd = os.open(absolute.anchor, flags)
+    except OSError as error:
+        raise _UnopenableParentError(
+            f"Parent directory cannot be opened: {absolute.anchor} ({error})",
+            Path(absolute.anchor),
+            BlockerKind.CONTAINER,
+            errno_=error.errno,
+        ) from error
+    current = Path(absolute.anchor)
     try:
         for component in absolute.parts[1:-1]:
-            next_fd = os.open(component, flags, dir_fd=directory_fd)
+            try:
+                next_fd = os.open(component, flags, dir_fd=directory_fd)
+            except OSError as error:
+                raise _UnopenableParentError(
+                    f"Parent directory cannot be opened: {current / component} ({error})",
+                    current / component,
+                    BlockerKind.CONTAINER,
+                    errno_=error.errno,
+                ) from error
             os.close(directory_fd)
             directory_fd = next_fd
+            current /= component
     except BaseException:
         os.close(directory_fd)
         raise
@@ -1421,44 +1503,53 @@ def replace_blocker(path: Path) -> str | None:
     not the fine-grained NTFS rights that deny adding entries to a reachable one.
     """
     blocker = replace_blocker_target(path)
-    return None if blocker is None else blocker[0]
+    return None if blocker is None else blocker.reason
 
 
-def replace_blocker_target(path: Path) -> tuple[str, Path] | None:
-    """Why *path* could not be replaced atomically, and the entry that blocks it.
+def replace_blocker_target(path: Path) -> Blocker | None:
+    """Why *path* could not be replaced atomically, the entry that blocks it, and its kind.
 
-    Same checks as :func:`replace_blocker`.  The second element is what a repair hint
-    must name: an ancestor when the parent chain or the parent's permission is the
-    obstacle, *path* itself when only its own mode is.  Naming the leaf for a parent
-    blocker sends the user to delete a file that is not in the way.
+    Same checks as :func:`replace_blocker`.  The entry is what a repair hint must name:
+    an ancestor when the parent chain or the parent's permission is the obstacle,
+    *path* itself when only its own mode is.  Naming the leaf for a parent blocker
+    sends the user to delete a file that is not in the way.
+
+    The kind is decided here, from what this check itself observed, because a caller
+    re-probing the entry can be told something else: ``is_dir`` is False for a
+    directory this process may not search, and True for a junction that no permission
+    change can make writable.
     """
     try:
         _validate_link_free_parent(path)
-    except _LinkedParentError as error:
+    except _ParentChainError as error:
         # The entry the message names, from the same walk: a second walk could see a
         # different chain and hand the hint a path the reason never mentions.
-        return str(error), error.entry
+        return Blocker(str(error), error.entry, error.kind)
     except SecureFileError as error:
         # No refusal from the validator takes this branch today: it has one reason, and
         # that one names its entry. This is a guard, not a live path -- without it a
         # second reason added later would escape as a traceback from a function that
         # promises a reason string.
-        return str(error), path.parent
+        return Blocker(str(error), path.parent, BlockerKind.UNKNOWN)
     if _is_windows():
         if not _windows_parent_accepts_new_entry(path):
-            return f"Parent directory is not writable: {path.parent}", path.parent
+            return Blocker(f"Parent directory is not writable: {path.parent}", path.parent, BlockerKind.CONTAINER)
         if path.exists() and not os.access(path, os.W_OK):
             # On Windows this reports the read-only attribute, the one mode the platform
             # does honour for replacement; NTFS rights on the leaf are not observable.
-            return f"File is read-only: {path}", path
+            return Blocker(f"File is read-only: {path}", path, BlockerKind.ENTRY)
         return None
     try:
         directory_fd, _name = _open_posix_parent(path)
+    except _UnopenableParentError as error:
+        return Blocker(str(error), error.entry, error.kind)
     except OSError as error:
-        return f"Parent directory cannot be opened: {path.parent} ({error})", path.parent
+        return Blocker(
+            f"Parent directory cannot be opened: {path.parent} ({error})", path.parent, BlockerKind.CONTAINER
+        )
     try:
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory_fd, effective_ids=True):
-            return f"Parent directory is not writable: {path.parent}", path.parent
+            return Blocker(f"Parent directory is not writable: {path.parent}", path.parent, BlockerKind.CONTAINER)
     finally:
         os.close(directory_fd)
     try:
@@ -1468,7 +1559,7 @@ def replace_blocker_target(path: Path) -> tuple[str, Path] | None:
     except FileNotFoundError:
         return None
     except OSError as error:
-        return f"Approval store cannot be inspected: {path} ({error})", path
+        return Blocker(f"Approval store cannot be inspected: {path} ({error})", path, BlockerKind.ENTRY)
     return None
 
 
