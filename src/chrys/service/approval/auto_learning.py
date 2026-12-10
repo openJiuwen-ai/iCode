@@ -9,6 +9,7 @@ import logging
 from contextvars import Context
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.util.session_ids import session_id_key
 from chrys.service.session.runtime_metadata import BASELINE_REPLY_COUNT_KEY
 
@@ -73,8 +74,12 @@ class AutoBaselineLearner:
                     examples, BaselineStore(config_dir), profile, "both", checkpoint=folder / "approval-learning.json"
                 )
                 logger.info("Baseline learning for %s validated %d suggestion(s)", session_id, result.suggestions)
-            except Exception:
-                logger.exception("Automatic baseline learning failed for session %s", session_id)
+            except Exception as exc:
+                logger.error(
+                    "Automatic baseline learning failed for session %s: %s",
+                    session_id,
+                    format_exception_log_summary(exc),
+                )
 
     async def drain(self) -> None:
         task = self._task

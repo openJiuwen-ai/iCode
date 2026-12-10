@@ -10,6 +10,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from chrys.app.cli.approval_baselines import _learn
@@ -413,6 +414,38 @@ async def test_missing_reference_and_future_record_version_do_not_learn_from_sum
     approval["authorization"] = json.dumps({**record, "schema_version": 99})
     _save(folder, history)
     assert read_examples(folder) == []
+
+
+async def test_automatic_learning_logs_only_safe_error_summary(session, tmp_path, caplog):
+    from chrys.service.approval import auto_learning
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, history, model = session
+    history.messages.extend([Message("user", ["edit"]), _call(tmp_path, "guide.md", "one", "user_approved")])
+    _save(folder, history)
+
+    async def fail(*args, **kwargs):
+        request = httpx.Request("POST", "https://gateway.invalid/")
+        response = httpx.Response(502, request=request, json={"echo": "private-session-text"})
+        try:
+            raise httpx.HTTPStatusError("private-gateway-credential", request=request, response=response)
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(f"Model request failed: {response.text}") from exc
+
+    model.side_effect = fail
+    learner = auto_learning.AutoBaselineLearner()
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    with caplog.at_level("DEBUG", logger=auto_learning.__name__):
+        learner.submit(config, folder, _SESSION, profile)
+        await learner.drain()
+        await learner.close()
+
+    assert "private-session-text" not in caplog.text
+    assert "private-gateway-credential" not in caplog.text
+    (failure,) = [r for r in caplog.records if r.name == auto_learning.__name__ and r.levelname == "ERROR"]
+    assert failure.exc_info is None
+    assert _SESSION in failure.getMessage()
+    assert "RuntimeError <- HTTPStatusError (HTTP 502)" in failure.getMessage()
 
 
 async def test_automatic_learning_coalesces_triggers_and_keeps_candidates_inert(session, tmp_path, monkeypatch):
