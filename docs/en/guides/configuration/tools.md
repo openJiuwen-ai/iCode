@@ -30,6 +30,8 @@ Every agent also has the `sleep` tool, so it has no option in this list. The age
 
 Only the main agent keeps a todo list. A sub-agent or workflow node whose profile enables Todo List gets a `todo_write` tool that reports that todo tracking is unavailable, so enable this kind only for profiles you run as the main agent.
 
+Todo content may span multiple lines. The model’s todo reminders fold those lines into one checklist entry per stored item; saved content keeps its original line breaks.
+
 Check the kinds to enable, uncheck those you do not need, then click "Save".
 
 If you modify the agent used by the current session, the new tool configuration takes effect starting with subsequent requests.
