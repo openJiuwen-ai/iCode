@@ -32,6 +32,8 @@ import shutil
 import stat as stat_mod
 import subprocess
 import sys
+import weakref
+from collections.abc import Callable
 from typing import Any, cast
 
 from icode_sandbox import client as sandbox_client
@@ -750,27 +752,51 @@ def _patched_execute_child(self, args, executable, preexec_fn, close_fds, pass_f
             env,
             *rest,
         )
-        _link_session(self.pid, rt, slot_id)
+        _link_session(self.pid, rt, slot_id, weakref.ref(self))
     finally:
         _starting_stub.reset(starting)
         stub_sock.close()
 
 
-def _link_session(stub_pid: int, rt: sandbox_client.Runtime, slot_id: int) -> None:
+def _link_session(
+    stub_pid: int,
+    rt: sandbox_client.Runtime,
+    slot_id: int,
+    proc_ref: Callable[[], subprocess.Popen | None] | None = None,
+) -> None:
     """Make iCode's process handling of the stub reach the command behind it."""
+    import psutil
+
     from chrys.foundation.platform import process
 
     found: list[int] = []
+    runtime_ref = weakref.ref(rt)
+    broker_pid = rt.broker_pid()
+    try:
+        stub_created = psutil.Process(stub_pid).create_time()
+    except psutil.NoSuchProcess:
+        stub_created = None
 
     def resolve() -> int:
         """The command's session; 0 while it hasn't started, -1 once it is gone (its pid may be reused)."""
+        try:
+            if psutil.Process(stub_pid).create_time() != stub_created:
+                return -1  # The caller's pid now names an unrelated process.
+        except psutil.NoSuchProcess:
+            pass  # Its original command may still have living descendants.
         if not found:
-            pid = rt.slot_pid(slot_id)
+            runtime = runtime_ref()
+            if runtime is None:
+                return -1
+            pid = runtime.slot_pid(slot_id)
             if pid <= 0:
+                owner = proc_ref() if proc_ref is not None else None
+                if proc_ref is not None and (owner is None or owner.returncode is not None):
+                    return -1
                 return 0
             found.append(pid)
         pid = found[0]
-        if pid < 0 or not _still_the_command(pid, rt.broker_pid()):
+        if pid < 0 or not _still_the_command(pid, broker_pid):
             found[0] = -1
             return -1
         return pid

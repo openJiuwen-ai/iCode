@@ -63,6 +63,8 @@ Hooks, skill scripts and MCP servers run under the same limits: a hook that writ
 
 Git works in a repository's root, a linked worktree and a submodule. If your working folder is a subfolder of a repository, git also has to read the rest of the repository. That isn't open by default; add the repository's root under `sandbox.files.commands.allow_paths` if you want git to work there.
 
+Closing the last owner of a session releases its file helpers and pending logs for an unsaved session. Shared sessions keep their permissions until their last owner closes. Git metadata paths stay fixed while a workspace is in use; closing unrelated workspaces does not change those permissions.
+
 ## When the model needs another folder
 
 In a session where iCode asks you before running tools (manual approval), a read outside the working folders opens an approval dialog naming the file:

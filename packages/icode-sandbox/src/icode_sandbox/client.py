@@ -249,6 +249,13 @@ class Runtime:
                 close_fds=True,
                 start_new_session=True,
             )
+            try:
+                threading.Thread(target=proc.wait, daemon=True).start()
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                mine.close()
+                raise
         finally:
             theirs.close()
         self._control = mine
@@ -350,8 +357,10 @@ class Runtime:
         with self._state_lock:
             if self._service_roots.get(owner) == tuple(sorted(accepted)):
                 return refused
+            previous = self._service_roots.get(owner, ())
             self._service_roots[owner] = tuple(sorted(accepted))
             self._refresh_service()
+            self._forget_git_roots(previous)
         for path in refused:
             self.audit("root_refused", path=path, owner=owner)
             if self.status.state == "active":
@@ -361,8 +370,22 @@ class Runtime:
 
     def unregister_roots(self, owner: str) -> None:
         with self._state_lock:
-            if self._service_roots.pop(owner, None) is not None:
+            previous = self._service_roots.pop(owner, None)
+            if previous is not None:
                 self._refresh_service()
+                self._forget_git_roots(previous)
+
+    def _forget_git_roots(self, roots: tuple[str, ...]) -> None:
+        """Drop retired roots only; live siblings retain the Git binding they approved."""
+        active = self._active_roots()
+        for root in roots:
+            if root not in active:
+                self._git_write_paths.pop(root, None)
+
+    def _active_roots(self) -> set[str]:
+        return {root for paths in self._service_roots.values() for root in paths} | {
+            root for scope in self._scopes.values() for root in scope.roots
+        }
 
     def service_paths(self) -> list[str]:
         """What iCode's own code may read through the service helper: served roots and their ancestors' configs."""
@@ -416,23 +439,31 @@ class Runtime:
                 self._holders[key] = remaining
                 return
             self._holders.pop(key, None)
-            self._scopes.pop(key, None)
+            scope = self._scopes.pop(key, None)
             helper = self._scope_helpers.pop(key, None)
             ended = self.grants.end_turn(key)
             # Keep root removal in the ownership lock so a new owner's roots
             # cannot be removed by the previous owner's delayed close.
             self.unregister_roots(f"scope:{key}")
+            if scope is not None:
+                self._forget_git_roots(scope.roots)
             if helper is not None:
                 helper.retire()
-        if ended:
-            self.audit("turn_end", scope=key, revoked=[grant.path for grant in ended])
-        self.audit("scope_released", scope=key)
+            if ended:
+                self.audit("turn_end", scope=key, revoked=[grant.path for grant in ended])
+            self.audit("scope_released", scope=key)
+            # Write final events before dropping an unsaved session's pending buffer.
+            # Keep this in the ownership lock so a new owner cannot lose its events.
+            self._session_lines.pop(key, None)
 
     def bind_scope(self, scope: policy.Scope) -> None:
         with self._state_lock:
+            previous = self._scopes.get(scope.key)
             self._scopes[scope.key] = scope
-        self.register_roots(f"scope:{scope.key}", list(scope.roots))
-        self._refresh_scope(scope.key)
+            self.register_roots(f"scope:{scope.key}", list(scope.roots))
+            if previous is not None:
+                self._forget_git_roots(previous.roots)
+            self._refresh_scope(scope.key)
 
     def access_set(self, scope: policy.Scope) -> policy.AccessSet:
         def allowed(path: str) -> bool:
@@ -455,22 +486,29 @@ class Runtime:
     def _writable_only(self, paths: list[str]) -> list[str]:
         """*paths* less what can't be made writable (a workspace may hold or be such a folder)."""
         kept = []
-        for path in paths:
-            if path not in self._write_protected:
-                self._write_protected[path] = self.is_write_protected(path)
-            if not self._write_protected[path]:
-                kept.append(path)
+        with self._state_lock:
+            for path in paths:
+                if path not in self._write_protected:
+                    if len(self._write_protected) >= 256:
+                        self._write_protected.pop(next(iter(self._write_protected)))
+                    self._write_protected[path] = self.is_write_protected(path)
+                if not self._write_protected[path]:
+                    kept.append(path)
         return kept
 
     def _git_dirs(self, roots: list[str]) -> list[str]:
-        """Git folders outside *roots*; each root's are decided once, so a later ``.git`` changes nothing."""
+        """Bind each live workspace's Git folders once; a later ``.git`` change grants nothing."""
         found: list[str] = []
-        for root in roots:
-            cached = self._git_write_paths.get(root)
-            if cached is None:
-                named = policy.git_write_paths(root, self._read_once)
-                cached = self._git_write_paths[root] = [p for p in named if self._git_dir_usable(root, p)]
-            found += cached
+        with self._state_lock:
+            active = self._active_roots()
+            for root in roots:
+                cached = self._git_write_paths.get(root)
+                if cached is None:
+                    named = policy.git_write_paths(root, self._read_once)
+                    cached = [p for p in named if self._git_dir_usable(root, p)]
+                    if root in active:
+                        self._git_write_paths[root] = cached
+                found += cached
         return found
 
     def _read_once(self, path: str) -> str:
@@ -829,9 +867,11 @@ class Runtime:
     def _log_to_session(self, scope: str, line: bytes) -> None:
         """Write to the session's own log; a session not yet saved has no folder, so its lines wait."""
         with self._state_lock:
+            target = self._session_log(scope)
+            if target is None and scope not in self._holders and scope not in self._scopes:
+                return  # Late events still reach the process log, but cannot resurrect a closed buffer.
             pending = self._session_lines.setdefault(scope, deque(maxlen=200))
             pending.append(line)
-            target = self._session_log(scope)
             if target is None:
                 return
             lines = b"".join(pending)

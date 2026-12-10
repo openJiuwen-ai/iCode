@@ -104,6 +104,7 @@ class Broker:
         self.syscalls = confine.linux_syscall_filter() if confine.PLATFORM == "linux" else None
         self._next_slot = 0
         self._slot_pids: dict[int, int] = {}
+        self._helpers: set[subprocess.Popen] = set()
         home = confine.real(os.path.expanduser("~"))
         homes = {home, _account_home(home)}
         builtin_floor = [os.path.join(h, p) for h in homes for p in _BUILTIN_FLOOR]
@@ -276,7 +277,7 @@ class Broker:
             else:
                 ruleset = confine.linux_prepare(start, self._guard_opened)
                 preexec = partial(confine.linux_restrict, ruleset, self.syscalls)
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 argv,
                 pass_fds=[theirs.fileno()],
                 stdin=subprocess.DEVNULL,
@@ -284,6 +285,14 @@ class Broker:
                 start_new_session=True,
                 preexec_fn=preexec,  # noqa: PLW1509 — two syscalls through a handle already loaded
             )
+            with _live_lock:
+                self._helpers.add(proc)
+            try:
+                threading.Thread(target=self._reap_helper, args=(proc,), daemon=True).start()
+            except BaseException:
+                proc.kill()
+                self._reap_helper(proc)
+                raise
         except BaseException:
             mine.close()
             raise
@@ -293,6 +302,21 @@ class Broker:
                 os.close(ruleset)
         fd = mine.detach()
         return fd
+
+    def _reap_helper(self, proc: subprocess.Popen) -> None:
+        try:
+            proc.wait()
+        finally:
+            with _live_lock:
+                self._helpers.discard(proc)
+
+    def close_helpers(self) -> None:
+        """The control connection owns helpers, including ones whose client fd survived it."""
+        with _live_lock:
+            helpers = tuple(self._helpers)
+        for proc in helpers:
+            proc.kill()
+            self._reap_helper(proc)
 
     # ------------------------------------------------------------------ slot
 
@@ -660,6 +684,8 @@ def main() -> int:
             for pid in list(_live):
                 kill_session(pid)
         raise
+    finally:
+        broker.close_helpers()
     return 0
 
 

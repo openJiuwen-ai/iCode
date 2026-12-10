@@ -522,6 +522,7 @@ async def spawn_managed_stdio_process(
 # to the command's, so everything below — liveness, CPU, stopped members,
 # signals — sees and reaches the real command.
 _linked_sessions: dict[int, Callable[[], int]] = {}
+_linked_registrations = 0
 
 
 def link_process_session(stub_session_id: int, resolve: Callable[[], int]) -> None:
@@ -530,7 +531,14 @@ def link_process_session(stub_session_id: int, resolve: Callable[[], int]) -> No
     *resolve* answers 0 while that session isn't known yet, and a negative
     number once it is gone for good: the link is then dropped.
     """
+    global _linked_registrations
     _linked_sessions[stub_session_id] = resolve
+    _linked_registrations += 1
+    if _linked_registrations % 64 == 0:
+        # Resolve outside any lock: a resolver may perform IPC or register a new link.
+        # A finished leader can still have live descendants; only the resolver knows.
+        for session_id in tuple(_linked_sessions):
+            _linked_session(session_id)
 
 
 def _linked_session(session_id: int) -> int:
@@ -542,7 +550,8 @@ def _linked_session(session_id: int) -> int:
     except Exception:
         return 0
     if found < 0:
-        _linked_sessions.pop(session_id, None)
+        if _linked_sessions.get(session_id) is resolve:
+            _linked_sessions.pop(session_id, None)
         return 0
     return found
 

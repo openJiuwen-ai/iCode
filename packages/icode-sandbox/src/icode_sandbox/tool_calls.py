@@ -34,13 +34,13 @@ if TYPE_CHECKING:
 class SandboxToolCalls:
     def __init__(self, rt: sandbox_client.Runtime, host: ToolCallHost) -> None:
         self._rt = rt
-        self._host = host
+        self._host: ToolCallHost | None = host
         self._key = host.session_id or "default"
         rt.hold_scope(self._key)
         self._closed = False
 
     async def run(self, context: Any, proceed: Callable[[], Awaitable[None]]) -> None:
-        rt, host = self._rt, self._host
+        rt, host = self._rt, self._require_host()
         validity = host.execution_validity
         validity.require_valid()
         roots = host.workspace_roots or ([host.workspace_cwd] if host.workspace_cwd else [])
@@ -52,10 +52,12 @@ class SandboxToolCalls:
                 sandbox_reads.candidate_paths, tool_kind, context.arguments, host.workspace_cwd
             )
             validity.require_valid()
+            self._require_host()
             targets = await asyncio.to_thread(
                 sandbox_reads.write_targets, tool_kind, context.arguments, host.workspace_cwd
             )
             validity.require_valid()
+            self._require_host()
             call_grants: list[str] = []
             try:
                 admitted = True
@@ -72,6 +74,7 @@ class SandboxToolCalls:
                             break
                 if admitted:
                     validity.require_valid()
+                    self._require_host()
                     await proceed()
             finally:
                 for grant_id in call_grants:
@@ -80,17 +83,24 @@ class SandboxToolCalls:
             await self._report(scope.key, tool_name)
 
     def end_turn(self) -> None:
-        if self._host.can_request:
+        if self._host is not None and self._host.can_request:
             self._rt.end_turn(self._key)
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            self._host = None
             self._rt.release_scope(self._key)
+
+    def _require_host(self) -> ToolCallHost:
+        if self._host is None:
+            raise asyncio.CancelledError("sandbox tool-call owner is closed")
+        return self._host
 
     async def _report(self, scope_key: str, tool_name: str) -> None:
         """Pass this call's refusals on to the session's trajectory and frontends."""
         rt = self._rt
+        host = self._require_host()
         for denial in rt.take_unreported(scope_key):
             if denial.outcome == "granted":
                 continue
@@ -110,9 +120,9 @@ class SandboxToolCalls:
                 # Recording never stands in the way of the refusal it describes.
                 with contextlib.suppress(Exception):
                     trajectory.sink.emit_soon(draft)
-            await self._host.publish(
+            await host.publish(
                 SandboxAccessDenied(
-                    session_id=self._host.session_id,
+                    session_id=host.session_id,
                     path=denial.path,
                     tool=tool,
                     outcome=denial.outcome,
@@ -132,7 +142,7 @@ class SandboxToolCalls:
         access: GrantAccess = "read",
     ) -> bool:
         """Ask the person to grant a read or write the sandbox would refuse; ``False`` sets the refusal."""
-        rt, host = self._rt, self._host
+        rt, host = self._rt, self._require_host()
         validity.require_valid()
         if (
             access == "read"
@@ -165,6 +175,7 @@ class SandboxToolCalls:
             # Use the call-entry lifetime even if the host has bound a new pass.
             # No await may separate this check from committing the grant.
             validity.require_valid()
+            self._require_host()
             if response is not None and response.approved:
                 try:
                     call_grant = sandbox_reads.apply_answer(scope, blocked.path, response.remember_choice, access)
