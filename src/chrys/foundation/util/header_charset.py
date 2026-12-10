@@ -28,8 +28,8 @@ from __future__ import annotations
 import string
 
 # RFC 9110 ``token`` — the grammar for HTTP field (header) names.
-_HEADER_NAME_SPECIALS = "!#$%&'*+-.^_`|~"
-_HEADER_NAME_CHARS = frozenset(_HEADER_NAME_SPECIALS + string.ascii_letters + string.digits)
+HEADER_NAME_SPECIALS = "!#$%&'*+-.^_`|~"
+_HEADER_NAME_CHARS = frozenset(HEADER_NAME_SPECIALS + string.ascii_letters + string.digits)
 
 
 def find_non_printable_ascii(value: str) -> int | None:
@@ -114,7 +114,7 @@ def header_name_charset_error(name: str) -> str | None:
         if char not in _HEADER_NAME_CHARS:
             return (
                 f"Header name {name!r} contains {_describe_char(char)} at position {index + 1}; "
-                f"header names may only use letters, digits, and {_HEADER_NAME_SPECIALS} characters."
+                f"header names may only use letters, digits, and {HEADER_NAME_SPECIALS} characters."
             )
     return None
 

@@ -2160,13 +2160,13 @@ msgstr "将通知偏好迁移到 {path} 时出错（{error}）。下次启动时
 msgid "startup.notifications_migration_retry"
 msgstr "无法导入以往的通知偏好，下次启动时将重试。"
 
-#. English: Raw HTTP capture is on ({source}): request and response logs record
-#. API keys, prompts and model output unredacted. Turn it off when you are
-#. done.
-#. chrys-meta={"fingerprint":"fd6133b7df24206d743a991be3061a706ec40ca1a0fa33881b1abdafb7ea36dd","multiline":false,"placeholders":["source"]}
+#. English: Raw HTTP capture is on ({source}): logs record prompts, model
+#. output, and any credentials in URLs, custom headers, or request bodies in
+#. plain text. Turn it off when you are done.
+#. chrys-meta={"fingerprint":"a2791eb9e1a75154a33eb2ee542e6e578cac70595cef60c89d6257c4c2130bac","multiline":false,"placeholders":["source"]}
 #: src/chrys/orchestration/startup.py
 msgid "startup.raw_http_capture_on"
-msgstr "原始 HTTP 抓包已开启（{source}）：请求与响应日志会原样记录 API key、提示词和模型输出。用完请及时关闭。"
+msgstr "原始 HTTP 抓包已开启（{source}）：日志会以明文记录提示词、模型输出，以及 URL、自定义请求头或请求体中的凭据。用完请及时关闭。"
 
 #. English: Migrated working directory data in {files}. Backups are in
 #. {backup}.
@@ -12540,13 +12540,12 @@ msgstr "将永久清理闲置超期的会话文件备份，最早在闲置超过
 msgid "tui.settings.confirm.otel_sensitive_data"
 msgstr "这会在遥测数据中记录提示词、模型回复、工具参数和工具结果。是否继续？"
 
-#. English: This writes raw model HTTP requests and responses in plain text to
-#. <session>/llm_raw_http.jsonl, including sensitive data in the requests such
-#. as API keys. Continue?
-#. chrys-meta={"fingerprint":"97650a2c2d2671cbf3471ba7382c7f75e2de705fa03535f487550822e41b930f","multiline":false,"placeholders":[]}
+#. English: Logs prompts, output, and credentials in URLs/headers/bodies in
+#. plain text to <session>/llm_raw_http.jsonl. Continue?
+#. chrys-meta={"fingerprint":"93d138c1dbd30a6d89a0d2e7d76eeacacf1453d442a54816c7b5b1d195f109a2","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/rows.py
 msgid "tui.settings.confirm.raw_http_capture"
-msgstr "这会将模型的原始 HTTP 请求和响应以明文写入 <session>/llm_raw_http.jsonl，包括请求中的 API 密钥等敏感信息。是否继续？"
+msgstr "将以明文把提示词、输出及 URL/请求头/请求体凭据写入 <session>/llm_raw_http.jsonl。是否继续？"
 
 #. English: Confirm setting
 #. chrys-meta={"fingerprint":"2a1dd2357edb6c25058526bbcee89fdfb0c2334f97cfb7af01bed93c5efc845a","multiline":false,"placeholders":[]}
@@ -12712,12 +12711,12 @@ msgid "tui.settings.hint.llm.retry.max_transient"
 msgstr "留空 = 前端默认值（{default}）；0 = 从不重试；最多 {maximum}。"
 
 #. English: Writes raw model HTTP requests and responses in plain text to
-#. <session>/llm_raw_http.jsonl, including sensitive data in the requests such
-#. as API keys.
-#. chrys-meta={"fingerprint":"b3e9fc33b4307b95187312f0d2ab2949ef7918e07a2f6697938628b6dc20c29f","multiline":false,"placeholders":[]}
+#. <session>/llm_raw_http.jsonl, including prompts, model output, and any
+#. credentials in URLs, custom headers, or request bodies.
+#. chrys-meta={"fingerprint":"bc4fbe602ec87f5ed9c9e656b38ad43b726fbcb3d4255c49b1623930ffb94ac3","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.log.raw_http_capture"
-msgstr "将模型的原始 HTTP 请求和响应以明文写入 <session>/llm_raw_http.jsonl，包括请求中的 API 密钥等敏感信息。"
+msgstr "将模型的原始 HTTP 请求和响应以明文写入 <session>/llm_raw_http.jsonl，包括提示词、模型输出，以及 URL、自定义请求头或请求体中的凭据。"
 
 #. English: Model that judges tool approvals in auto mode.
 #. chrys-meta={"fingerprint":"0aed872b52f4930ab2a4b8e8b87e66cb9a4316af94931942784af1fbe4e3d77e","multiline":false,"placeholders":[]}

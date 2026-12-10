@@ -8,6 +8,7 @@ the three tool method wrappers, and ContextManager wiring.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -655,11 +656,13 @@ async def test_recall_of_an_unfolded_turn_says_only_that_it_has_no_block() -> No
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("overflow", [True, False])
-    async def test_recall_failure_keeps_the_exception_text_from_the_model(self, overflow: bool) -> None:
+    async def test_recall_failure_redacts_diagnostics_and_keeps_model_error(
+        self, overflow: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
         error = (
             await openai_context_overflow()
             if overflow
-            else ConnectionError("connect to https://gateway.internal/v1 failed; sk-test-secret; /Users/me/.chrys")
+            else ConnectionError("gateway unavailable; X-Api-Key: fixture-recall-value")
         )
 
         class _Client:
@@ -677,7 +680,10 @@ async def test_recall_of_an_unfolded_turn_says_only_that_it_has_no_block() -> No
         metadata: dict[str, object] = {}
         token = tool_result_metadata.set(metadata)
         try:
-            with patch("chrys.service.llm.clients.create_client", return_value=_Client()):
+            with (
+                patch("chrys.service.llm.clients.create_client", return_value=_Client()),
+                caplog.at_level(logging.WARNING, logger="chrys.service.context.providers.context_management"),
+            ):
                 result = await provider._recall_context(compressed_context_id=ctx_id, question="what happened?")
         finally:
             tool_result_metadata.reset(token)
@@ -688,7 +694,11 @@ async def test_recall_of_an_unfolded_turn_says_only_that_it_has_no_block() -> No
         # An overflow points at the block's full summary, which no longer comes with the default listing.
         assert ("list_compressed_contexts with its compressed_context_id" in result) is overflow
         assert metadata[TOOL_ERROR_KIND_METADATA_KEY] == "context_recall_failed"
-        for leaked in ("131072", "gateway.internal", "sk-test-secret", "/Users/me"):
+        (record,) = [record for record in caplog.records if record.getMessage().startswith("recall_context failed:")]
+        assert record.exc_info is None
+        if not overflow:
+            assert record.getMessage() == "recall_context failed: ConnectionError"
+        for leaked in ("131072", "fixture-recall-value"):
             assert leaked not in result
             assert leaked not in str(metadata)
 

@@ -516,17 +516,12 @@ async def test_reopening_during_the_final_flush_defers_the_reload_too(monkeypatc
 
 async def test_confirm_pushes_a_warning_confirm_dialog_and_relays_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
     from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
+    from chrys.app.tui.screens.settings.rows import confirm_message_for
 
     h = _Harness(monkeypatch)
     answers: list[bool] = []
 
-    message = msg(
-        "tui.settings.confirm.raw_http_capture",
-        fallback=(
-            "This writes raw model HTTP requests and responses in plain text to <session>/llm_raw_http.jsonl,"
-            " including sensitive data in the requests such as API keys. Continue?"
-        ),
-    ).bind()
+    message = confirm_message_for("log.raw_http_capture")
     h.coordinator.confirm(message, answers.append)
 
     assert len(h.view.pushed) == 1
@@ -534,7 +529,7 @@ async def test_confirm_pushes_a_warning_confirm_dialog_and_relays_the_answer(mon
     assert isinstance(dialog, ConfirmDialog)
     assert dialog._title == "确认设置"
     assert dialog._message == (
-        "这会将模型的原始 HTTP 请求和响应以明文写入 <session>/llm_raw_http.jsonl，包括请求中的 API 密钥等敏感信息。是否继续？"  # noqa: RUF001
+        "将以明文把提示词、输出及 URL/请求头/请求体凭据写入 <session>/llm_raw_http.jsonl。是否继续？"  # noqa: RUF001
     )
     assert dialog._confirm_label == "继续"
     assert dialog._cancel_label == "取消"

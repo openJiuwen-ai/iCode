@@ -82,6 +82,7 @@ from chrys.app.tui.widgets import Checkbox, ConfigAddButton, EnhancedTextArea, H
 from chrys.app.tui.widgets import EnhancedInput as Input
 from chrys.app.tui.widgets.config_card import CardListChanged, CollapsibleConfigCard
 from chrys.foundation.branding import APP_DISPLAY_NAME
+from chrys.foundation.errors import format_exception_log_summary, format_exception_traceback_for_log
 from chrys.foundation.i18n import DisplayBlock, MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar, sanitize_terminal_block
 from chrys.foundation.platform import get_platform
@@ -1954,8 +1955,8 @@ class MCPConfigPanel(VerticalScroll):
             )
             self.app.push_screen(dialog, callback=self._import_selected)
             self._opening_import_loader = None
-        except Exception:
-            logger.exception("Opening MCP import dialog failed")
+        except Exception as exc:
+            logger.error("Opening MCP import dialog failed: %s", format_exception_log_summary(exc))
         finally:
             self._close_pending_import()
 
@@ -2073,7 +2074,7 @@ class MCPConfigPanel(VerticalScroll):
             self._adapter.set_reserved_tool_names(self._current_reserved_tool_names())
             report = await self._adapter.test_connection(config)
         except asyncio.CancelledError as exc:
-            logger.info("MCP connection test cancelled: %s", self._exception_chain_summary(exc))
+            logger.info("MCP connection test cancelled: %s", format_exception_log_summary(exc))
             dialog.set_result(
                 success=False,
                 message=self._format_connection_error(exc, render_message=self._render_message),
@@ -2083,12 +2084,18 @@ class MCPConfigPanel(VerticalScroll):
                 raise
         except Exception as exc:
             kind = self._classify_connection_error(exc)
-            logger.warning(
-                "MCP connection test failed (%s): %s",
-                kind,
-                self._exception_chain_summary(exc),
-                exc_info=exc,
-            )
+            summary = format_exception_log_summary(exc)
+            logger.warning("MCP connection test failed (%s): %s", kind, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                tb_target = (
+                    exc.cause
+                    if isinstance(exc, MCPConnectionError) and exc.__traceback__ is None and exc.cause is not None
+                    else exc
+                )
+                logger.debug(
+                    "MCP connection test failure traceback:\n%s",
+                    format_exception_traceback_for_log(tb_target, summary=summary),
+                )
             dialog.set_result(
                 success=False,
                 message=self._format_connection_error(exc, render_message=self._render_message),
@@ -2151,14 +2158,6 @@ class MCPConfigPanel(VerticalScroll):
             return "connect_failed"
 
         return "unknown"
-
-    @classmethod
-    def _exception_chain_summary(cls, exc: BaseException) -> str:
-        parts: list[str] = []
-        for err in cls._exception_chain(exc):
-            text = str(err).strip()
-            parts.append(f"{err.__class__.__name__}: {text}" if text else err.__class__.__name__)
-        return " <- ".join(parts)
 
     @classmethod
     def _format_connection_error(

@@ -1654,7 +1654,7 @@ class Settings:
             apply=Apply.RESTART,
             group="log",
             kind=Kind.BOOL,
-            # Captured exchanges contain API keys and full message content.
+            # Captured exchanges contain full message content and may still carry custom credentials.
             risk=Risk.DANGEROUS,
             invalid_policy=InvalidPolicy.SAFE_DEFAULT,
         ),

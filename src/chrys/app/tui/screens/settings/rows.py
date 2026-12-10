@@ -94,8 +94,8 @@ _CONFIRM_APPROVAL_AUTO = msg(
 _CONFIRM_RAW_HTTP_CAPTURE = msg(
     "tui.settings.confirm.raw_http_capture",
     fallback=(
-        "This writes raw model HTTP requests and responses in plain text to <session>/llm_raw_http.jsonl,"
-        " including sensitive data in the requests such as API keys. Continue?"
+        "Logs prompts, output, and credentials in URLs/headers/bodies in plain text to"
+        " <session>/llm_raw_http.jsonl. Continue?"
     ),
 )
 _CONFIRM_OTEL_SENSITIVE = msg(

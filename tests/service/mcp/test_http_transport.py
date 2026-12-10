@@ -177,6 +177,74 @@ async def test_streamable_http_post_failure_uses_readable_empty_exception_label(
     assert error.error.message == "HTTP MCP request failed: Read failed (ReadError)"
 
 
+async def test_streamable_http_status_error_redacts_apostrophe_query_in_jsonrpc_error() -> None:
+    """HTTPStatusError converted to JSONRPCError must not leak query values containing apostrophes."""
+    import httpx
+    from mcp.types import JSONRPCError, JSONRPCRequest
+
+    request_url = "https://mcp.example/mcp?api_key=LEFT'SECRET_SUFFIX&ticket=TICKET_SENTINEL"
+    request = httpx.Request("POST", request_url)
+    response = httpx.Response(401, request=request)
+    status_err = httpx.HTTPStatusError(
+        f"Client error '401 Unauthorized' for url '{request.url}'",
+        request=request,
+        response=response,
+    )
+    msg = JSONRPCRequest(jsonrpc="2.0", id=9, method="initialize", params={})
+    with _post_failure_transport(msg, status_err) as client:
+        async with _chrys_streamable_http_client(
+            request_url,
+            http_client=client,
+            terminate_on_close=False,
+        ) as (read_stream, _write_stream, _get_session_id):
+            received = await asyncio.wait_for(read_stream.receive(), timeout=20.0)
+
+    error = received.message.root
+    assert isinstance(error, JSONRPCError)
+    for secret in ("LEFT", "SECRET_SUFFIX", "TICKET_SENTINEL"):
+        assert secret not in error.error.message
+    assert "HTTP 401 for POST https://mcp.example/mcp?<redacted>" in error.error.message
+
+
+async def test_streamable_http_local_protocol_error_omits_rejected_header_value() -> None:
+    """h11/httpx LocalProtocolError must not echo rejected header values into JSONRPCError."""
+    import httpx
+    from mcp.types import JSONRPCError, JSONRPCRequest
+
+    proto_err = httpx.LocalProtocolError("Illegal header value b' SECRET_HEADER_VALUE'")
+    msg = JSONRPCRequest(jsonrpc="2.0", id=10, method="initialize", params={})
+    with _post_failure_transport(msg, proto_err) as client:
+        async with _chrys_streamable_http_client(
+            "https://mcp.example/mcp",
+            http_client=client,
+            terminate_on_close=False,
+        ) as (read_stream, _write_stream, _get_session_id):
+            received = await asyncio.wait_for(read_stream.receive(), timeout=20.0)
+
+    error = received.message.root
+    assert isinstance(error, JSONRPCError)
+    assert "SECRET_HEADER_VALUE" not in error.error.message
+    assert "HTTP local protocol error" in error.error.message
+
+
+async def test_streamable_http_connection_error_redacts_delivered_diagnostic() -> None:
+    import httpx
+    from mcp.types import JSONRPCError, JSONRPCRequest
+
+    failure = httpx.ConnectError("Unable to connect to https://mcp.example/mcp?token=sample-private-value")
+    msg = JSONRPCRequest(jsonrpc="2.0", id=11, method="initialize", params={})
+    with _post_failure_transport(msg, failure) as client:
+        async with _chrys_streamable_http_client(
+            "https://mcp.example/mcp", http_client=client, terminate_on_close=False
+        ) as (read_stream, _write_stream, _get_session_id):
+            received = await asyncio.wait_for(read_stream.receive(), timeout=20.0)
+
+    error = received.message.root
+    assert isinstance(error, JSONRPCError)
+    assert "Unable to connect" in error.error.message
+    assert "sample-private-value" not in error.error.message
+
+
 async def test_streamable_http_post_failure_for_non_request_reraises() -> None:
     """Only request messages get synthetic JSON-RPC errors; other POST failures still raise."""
     from mcp.types import JSONRPCNotification

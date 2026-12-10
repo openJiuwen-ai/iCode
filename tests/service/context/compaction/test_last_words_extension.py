@@ -119,15 +119,15 @@ async def test_without_the_live_request_the_note_comes_from_the_slice_alone(tmp_
 @pytest.mark.parametrize(
     "first_answer",
     [
-        LastWordsToolCallError("the answer called a tool"),
-        ProviderResponseError("server_error", "Upstream failed.", retryable=True),
+        LastWordsToolCallError("the answer called a tool; X-Api-Key: sample-provider-value"),
+        ProviderResponseError("server_error", "Upstream failed; X-Api-Key: sample-provider-value", retryable=True),
         "",
         "Here is what happened so far, without the headings the note needs.",
     ],
     ids=["tool-call", "provider-error", "empty", "format-violation"],
 )
 async def test_a_failed_extension_is_not_repeated_and_the_slice_writes_the_note(
-    tmp_path: Path, first_answer: str | Exception
+    tmp_path: Path, first_answer: str | Exception, caplog: pytest.LogCaptureFixture
 ) -> None:
     gen = make_generator(tmp_path)
     note = structured_note()
@@ -148,6 +148,11 @@ async def test_a_failed_extension_is_not_repeated_and_the_slice_writes_the_note(
     # The second request holds the current task only.
     assert [message.text for message in completer.calls[1]["base_messages"] if message.role == "user"] == [_OPENER]
     assert gen._client is None
+    if isinstance(first_answer, Exception):
+        diagnostic_text = "".join(path.read_text(encoding="utf-8") for path in tmp_path.glob("last_words_*.log"))
+        assert "X-Api-Key" not in caplog.text
+        assert "X-Api-Key: <redacted>" in diagnostic_text
+        assert "sample-provider-value" not in caplog.text + diagnostic_text
 
 
 async def test_an_extension_that_fits_exactly_is_sent_and_one_token_more_is_not(tmp_path: Path) -> None:

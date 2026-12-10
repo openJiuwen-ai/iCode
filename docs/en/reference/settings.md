@@ -176,7 +176,7 @@ To send a notification, the master switch, the corresponding event switch, and a
 
 ### Diagnostics and telemetry
 
-**Raw HTTP logs may contain plaintext API keys, full prompts, and model responses.** Enable this only after confirming where the data will go and who can access it. After troubleshooting, turn off diagnostic options you no longer need and restart iCode.
+**Raw HTTP logs may contain full conversations and plaintext credentials.** Enable this only while troubleshooting. See [Diagnostics settings](../guides/configuration/settings.md#diagnostics).
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |

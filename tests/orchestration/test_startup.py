@@ -489,7 +489,7 @@ def _quiet_bootstrap(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 
 
 def test_bootstrap_warns_while_raw_http_capture_is_on(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """A valid setting, in force, that writes API keys to disk until turned off.
+    """A valid setting, in force, that writes prompts, model output, and custom credentials to disk until turned off.
 
     Never a coercion warning — nothing was rejected — so it has to be composed
     from what the process actually installed, or the one dangerous switch that
@@ -503,7 +503,9 @@ def test_bootstrap_warns_while_raw_http_capture_is_on(monkeypatch: pytest.Monkey
     assert bootstrap.loaded.warnings == ()
     codes = [warning.code for warning in bootstrap.warnings]
     assert codes == ["raw_http_capture_on"]
-    assert "CHRYS_DEBUG_LLM_RAW_HTTP_LOG" in bootstrap.warnings[0].message
+    message = bootstrap.warnings[0].message
+    assert "CHRYS_DEBUG_LLM_RAW_HTTP_LOG" in message
+    assert "URLs, custom headers, or request bodies" in message
 
 
 def test_bootstrap_stays_quiet_while_raw_http_capture_is_off(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
