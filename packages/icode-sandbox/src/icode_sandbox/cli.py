@@ -166,11 +166,12 @@ def _status(args: argparse.Namespace) -> int:
     }
     if args.session:
         store = GrantStore(config_dir / "sandbox")
-        report["session"] = args.session
+        session_id = _resolve_session_id(sessions_dir, args.session, store)
+        report["session"] = session_id
         report["grants"] = [
-            g.__dict__ for g in store.list_persisted() if g.scope_key == args.session or g.kind == "workdir"
+            g.__dict__ for g in store.list_persisted() if g.scope_key == session_id or g.kind == "workdir"
         ]
-        report["events"] = _session_events(config_dir, args.session, limit=args.limit)
+        report["events"] = _session_events(config_dir, session_id, limit=args.limit)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
@@ -194,6 +195,33 @@ def _status(args: argparse.Namespace) -> int:
         for event in report["events"]:
             print(f"  {event.get('t')}  {event.get('event'):14} {event.get('path', '')} {event.get('outcome', '')}")
     return 0
+
+
+def _resolve_session_id(sessions_dir: Path, selector: str, store: GrantStore) -> str:
+    """Resolve a full or 12-character short session ID to its canonical session ID."""
+    from chrys.foundation.util.session_ids import session_short_id
+    from chrys.service.state.store import JsonFileStateStore
+
+    cleaned = selector.strip()
+    if not cleaned:
+        return selector
+    if sessions_dir.is_dir():
+        try:
+            meta = JsonFileStateStore(sessions_dir).resolve_startup_session_sync(cleaned)
+        except OSError, ValueError:
+            meta = None
+        if meta is not None:
+            return meta.session_id
+    # Fall back to persisted grant scope keys when only sandbox state exists.
+    short = cleaned.lower()
+    matches = {
+        grant.scope_key
+        for grant in store.list_persisted()
+        if grant.kind == "session" and session_short_id(grant.scope_key).lower() == short
+    }
+    if len(matches) == 1:
+        return next(iter(matches))
+    return cleaned
 
 
 def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[str, Any]]:

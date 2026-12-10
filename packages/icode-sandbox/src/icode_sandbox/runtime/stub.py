@@ -177,7 +177,11 @@ def main() -> int:
                 os.write(2, f"sandbox: {message['error']}\n".encode(errors="replace"))
             break
     if code < 0:
-        _signal.signal(-code, _signal.SIG_DFL)
+        try:  # noqa: SIM105 — keep stub free of stdlib imports (contextlib)
+            _signal.signal(-code, _signal.SIG_DFL)
+        except OSError, ValueError:
+            # Uncatchable signals (SIGKILL, SIGSTOP) already use the kernel default.
+            pass
         os.kill(os.getpid(), -code)
         return 128 - code
     return code

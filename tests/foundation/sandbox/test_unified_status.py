@@ -112,3 +112,48 @@ def test_status_reports_process_probe_timeout_without_failing_json_report(
         assert "timed out" in report["live_check"]
     else:
         assert report["works"] is None
+
+
+def test_status_session_short_id_resolves_grants_and_events(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR
+    from chrys.foundation.util.session_ids import session_short_id
+    from icode_sandbox.client import SESSION_EVENTS_FILE
+    from icode_sandbox.grants import GrantStore
+    from tests.service.state._store_helpers import legacy_envelope
+
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.delenv(SESSION_ROOT_DIR_ENV_VAR, raising=False)
+    config = tmp_path / "config"
+    config.mkdir()
+    target_dir = tmp_path / "granted"
+    target_dir.mkdir()
+    full_id = "12345678-90ab-cdef-1234-567890abcdef"
+    short_id = session_short_id(full_id)
+
+    sessions_dir = config / "sessions"
+    (sessions_dir / short_id).mkdir(parents=True)
+    envelope = legacy_envelope(full_id, primary_cwd=str(tmp_path), working_dirs=[str(tmp_path)])
+    plant_owner_only_bytes(sessions_dir / f"{short_id}.json", json.dumps(envelope).encode())
+    GrantStore(config / "sandbox").add(full_id, "session", str(target_dir), workdir_root=str(tmp_path))
+    (sessions_dir / short_id / SESSION_EVENTS_FILE).write_text(
+        json.dumps({"t": 1.0, "scope": full_id, "event": "denied", "path": str(target_dir), "outcome": "deny"}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(cli, "_config_dir", lambda: config)
+    monkeypatch.setattr(cli.confine, "available", lambda: (True, "test mechanism"))
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "throwaway child only"))
+
+    assert cli.main(["status", "--session", short_id, "--json"]) == 0
+    short_report = json.loads(capsys.readouterr().out)
+    assert cli.main(["status", "--session", full_id, "--json"]) == 0
+    full_report = json.loads(capsys.readouterr().out)
+
+    assert short_report["session"] == full_id
+    assert short_report["grants"] == full_report["grants"]
+    assert len(short_report["grants"]) == 1
+    assert short_report["events"] == full_report["events"]
+    assert len(short_report["events"]) == 1

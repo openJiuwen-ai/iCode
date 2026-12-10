@@ -369,14 +369,18 @@ def test_new_window_keeps_live_reloaded_jiuwenbox_enable_while_pending_process_s
     try:
         install_process_settings(startup)
         in_force, _ = route_restart_settings(reloaded, startup)
-        _held, deferred = route_restart_settings(pending, in_force)
+        held, deferred = route_restart_settings(pending, in_force)
         assert "sandbox.backend" in deferred
+        # Unrelated previews (such as workflow settings preview) calling route_restart_settings
+        # must not mutate global guard fork flags when no window selection is supplied.
+        assert guard.fork_flags() == ["--__sandbox-selection=jiuwenbox:off", "--no-sandbox"]
         plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: process\nsandbox.enabled: true\n")
         monkeypatch.setattr(launcher, "_entrypoint_argv", lambda: [sys.executable, "-c", _CHILD])
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
         env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+        live_selection = guard.runtime_selection(held.settings.sandbox_selection())
         done = subprocess.run(
-            launcher.build_chrys_tui_argv("live-reloaded-jiuwenbox"),
+            launcher.build_chrys_tui_argv("live-reloaded-jiuwenbox", sandbox_selection=live_selection),
             cwd=home,
             env=env,
             capture_output=True,
@@ -394,3 +398,78 @@ def test_new_window_keeps_live_reloaded_jiuwenbox_enable_while_pending_process_s
         )
     finally:
         reset_process_settings()
+
+
+_FORKED_RELOAD_CHILD = r"""
+import json, os, sys
+from pathlib import Path
+from chrys.app.cli.app import _enable_sandbox
+from chrys.app.tui.screens.settings.provenance import provenance_view
+from chrys.foundation import guard
+from chrys.foundation.config.process_env import freeze_process_env
+from chrys.foundation.config.process_settings import install_process_settings, route_restart_settings
+from chrys.foundation.config.settings_store import load_settings
+from chrys.foundation.config.user_settings import user_settings_path
+
+rest = _enable_sandbox(sys.argv[1:])
+freeze_process_env()
+startup = load_settings()
+install_process_settings(startup)
+editable_at_startup = provenance_view(startup, "sandbox.enabled").editable
+settings_path = user_settings_path()
+settings_path.write_bytes(b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n")
+if os.name != "nt":
+    settings_path.chmod(0o600)
+candidate_off = load_settings(manual_reload=True)
+reloaded_off, deferred_off = route_restart_settings(candidate_off, startup)
+settings_path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: true\n")
+if os.name != "nt":
+    settings_path.chmod(0o600)
+candidate_process = load_settings(manual_reload=True)
+reloaded_process, deferred_process = route_restart_settings(candidate_process, reloaded_off)
+print(json.dumps({
+    "startup_backend": startup.settings.sandbox_backend,
+    "startup_enabled": startup.settings.sandbox_enabled,
+    "editable_at_startup": editable_at_startup,
+    "reloaded_backend": reloaded_off.settings.sandbox_backend,
+    "reloaded_enabled": reloaded_off.settings.sandbox_enabled,
+    "deferred_off": list(deferred_off),
+    "pending_backend": reloaded_process.settings.sandbox_backend,
+    "pending_enabled": reloaded_process.settings.sandbox_enabled,
+    "deferred_process": list(deferred_process),
+}))
+"""
+
+
+def test_forked_jiuwenbox_window_can_live_reload_enabled_from_settings_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    config = home / ("chrys" if sys.platform == "win32" else ".chrys")
+    config.mkdir(parents=True)
+    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\n")
+    _, parent = guard.decide([], config, env={})
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    monkeypatch.setattr(launcher, "_entrypoint_argv", lambda: [sys.executable, "-c", _FORKED_RELOAD_CHILD])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    done = subprocess.run(
+        launcher.build_chrys_tui_argv("forked-jiuwenbox-reload"),
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert result["startup_backend"] == "jiuwenbox"
+    assert result["startup_enabled"] is True
+    assert result["editable_at_startup"] is True
+    assert result["reloaded_backend"] == "jiuwenbox"
+    assert result["reloaded_enabled"] is False
+    assert result["deferred_off"] == []
+    assert result["pending_backend"] == "jiuwenbox"
+    assert result["pending_enabled"] is False
+    assert "sandbox.backend" in result["deferred_process"]

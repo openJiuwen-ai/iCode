@@ -22,14 +22,22 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
+import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable, Generator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from icode_sandbox.runtime import confine
+
+if sys.platform != "win32":
+    import fcntl
+else:
+    fcntl = None  # type: ignore[assignment]
 
 GrantKind = Literal["once", "call", "turn", "session", "workdir"]
 GrantAccess = Literal["read", "write"]
@@ -87,10 +95,56 @@ class GrantStore:
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"grants": [asdict(g) for g in grants]}, indent=2), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps({"grants": [asdict(g) for g in grants]}, indent=2))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    @contextlib.contextmanager
+    def _file_lock(self, path: Path) -> Generator[None]:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                cast(Any, fcntl).flock(fd, cast(Any, fcntl).LOCK_EX)
+            yield
+        finally:
+            try:
+                if fcntl is not None:
+                    cast(Any, fcntl).flock(fd, cast(Any, fcntl).LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _update_persisted_file(self, path: Path | None, mutator: Callable[[list[Grant]], list[Grant]]) -> list[Grant]:
+        """Cross-process locked read-modify-write for one persisted grant file."""
+        if path is None:
+            return []
+        with self._file_lock(path):
+            current = self._read(path)
+            updated = mutator(current)
+            self._write(path, updated)
+            return updated
+
+    def _sync_memory_for_kind(self, kind: GrantKind, scope_key: str, grants: list[Grant]) -> None:
+        """Align in-memory cache for *kind* with the merged on-disk file."""
+        stale = [
+            gid
+            for gid, existing in self._grants.items()
+            if existing.kind == kind and (kind == "workdir" or existing.scope_key == scope_key)
+        ]
+        for gid in stale:
+            del self._grants[gid]
+        for entry in grants:
+            self._grants[entry.id] = entry
 
     def _ensure_loaded(self, scope_key: str) -> None:
         if scope_key not in self._loaded_scopes:
@@ -102,12 +156,25 @@ class GrantStore:
             for grant in self._read(self._workdir_file()):
                 self._grants.setdefault(grant.id, grant)
 
-    def _flush(self, scope_key: str) -> None:
-        self._write(
-            self._session_file(scope_key),
-            [g for g in self._grants.values() if g.kind == "session" and g.scope_key == scope_key],
+    def _persist_add(self, grant: Grant) -> None:
+        target = self._workdir_file() if grant.kind == "workdir" else self._session_file(grant.scope_key)
+        if target is None:
+            return
+        merged = self._update_persisted_file(
+            target,
+            lambda current: [*(g for g in current if g.id != grant.id), grant],
         )
-        self._write(self._workdir_file(), [g for g in self._grants.values() if g.kind == "workdir"])
+        self._sync_memory_for_kind(grant.kind, grant.scope_key, merged)
+
+    def _persist_remove(self, grant: Grant) -> None:
+        target = self._workdir_file() if grant.kind == "workdir" else self._session_file(grant.scope_key)
+        if target is None:
+            return
+        merged = self._update_persisted_file(
+            target,
+            lambda current: [g for g in current if g.id != grant.id],
+        )
+        self._sync_memory_for_kind(grant.kind, grant.scope_key, merged)
 
     # ---------------------------------------------------------------- queries
 
@@ -134,7 +201,7 @@ class GrantStore:
             self._ensure_loaded(scope_key)
             self._grants[grant.id] = grant
             if kind in _PERSISTED:
-                self._flush(scope_key)
+                self._persist_add(grant)
         return grant
 
     def paths(self, scope_key: str, workdir_root: str = "", access: GrantAccess | None = None) -> list[str]:
@@ -178,7 +245,7 @@ class GrantStore:
         with self._lock:
             grant = self._grants.pop(grant_id, None)
             if grant is not None and grant.kind in _PERSISTED:
-                self._flush(grant.scope_key)
+                self._persist_remove(grant)
         return grant
 
     def entries(self, scope_key: str | None = None) -> list[Grant]:
@@ -209,11 +276,21 @@ class GrantStore:
             return None
         files = [*sorted((self._dir / "sessions").glob("*.json")), self._workdir_file()]
         for path in files:
-            grants = self._read(path)
-            kept = [g for g in grants if g.id != grant_id]
-            if len(kept) != len(grants):
-                self._write(path, kept)
+            if path is None:
+                continue
+            removed: list[Grant] = []
+            with self._file_lock(path):
+                current = self._read(path)
+                kept: list[Grant] = []
+                for entry in current:
+                    if entry.id == grant_id:
+                        removed.append(entry)
+                    else:
+                        kept.append(entry)
+                if removed:
+                    self._write(path, kept)
+            if removed:
                 with self._lock:
                     self._grants.pop(grant_id, None)
-                return next(g for g in grants if g.id == grant_id)
+                return removed[0]
         return None

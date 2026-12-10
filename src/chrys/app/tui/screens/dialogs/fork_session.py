@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
 
     from chrys.app.tui.i18n import LocaleController
+    from chrys.foundation.sandbox.selection import SandboxSelection
 
 ForkSessionResult = Literal["stay", "switch", "new_window", "new_tab"]
 ForkSessionState = Literal["loading", "success", "error"]
@@ -65,12 +66,14 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
         tab_target: ForkTabTarget | None = None,
         cwd: str = "",
         locale_controller: LocaleController | None = None,
+        sandbox_selection: SandboxSelection | None = None,
     ) -> None:
         self._locale_controller = locale_controller
         self._fork_id = fork_id
         self._show_new_window = show_new_window
         self._tab_target = tab_target
         self._cwd = cwd
+        self._sandbox_selection = sandbox_selection
         self._open_error: ForkSessionMessage | None = None if tab_target else TAB_UNAVAILABLE.bind()
         self._opening = False
         self._state: ForkSessionState = "success" if fork_id else "loading"
@@ -225,11 +228,21 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
         target = self._tab_target
         try:
             if target:
-                self._open_error = await target.open(self._fork_id, self._cwd)
+                if self._sandbox_selection is not None:
+                    self._open_error = await target.open(
+                        self._fork_id, self._cwd, sandbox_selection=self._sandbox_selection
+                    )
+                else:
+                    self._open_error = await target.open(self._fork_id, self._cwd)
                 if self._open_error:
                     self._tab_target = None
             else:
-                await launch_new_chrys_window(self._fork_id, cwd=self._cwd)
+                if self._sandbox_selection is not None:
+                    await launch_new_chrys_window(
+                        self._fork_id, cwd=self._cwd, sandbox_selection=self._sandbox_selection
+                    )
+                else:
+                    await launch_new_chrys_window(self._fork_id, cwd=self._cwd)
                 self._open_error = None
         except TerminalLaunchError as exc:
             self._open_error = exc.display_message or sanitize_legacy_scalar(str(exc))

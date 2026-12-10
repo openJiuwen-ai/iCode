@@ -687,13 +687,34 @@ def load_settings(
                         )
                     )
 
-    if real_process and "sandbox_files_enabled" not in pins:
+    if real_process:
         from chrys.foundation import guard
+        from chrys.foundation.config import process_settings as proc_settings
+        from chrys.foundation.sandbox.selection import SandboxBackend
 
-        flag = guard.startup_file_flag()
-        if flag is not None:
-            values["sandbox_files_enabled"] = flag
-            provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+        fork_selection = guard.startup_fork_selection()
+        if fork_selection is not None and not manual_reload and not proc_settings.is_installed():
+            # Apply the forked window's inherited startup snapshot without
+            # exporting CHRYS_SANDBOX_* env vars, so later same-backend reloads
+            # can still update reloadable jiuwenbox settings from settings.yaml.
+            if "sandbox_backend" not in pins:
+                values["sandbox_backend"] = fork_selection.backend
+                provenance["sandbox.backend"] = SettingOrigin(layer=Source.CLI)
+                sealed.discard("sandbox.backend")
+            if "sandbox_enabled" not in pins:
+                values["sandbox_enabled"] = fork_selection.enabled
+                provenance["sandbox.enabled"] = SettingOrigin(layer=Source.CLI)
+                sealed.discard("sandbox.enabled")
+            if "sandbox_files_enabled" not in pins:
+                values["sandbox_files_enabled"] = (
+                    fork_selection.backend == SandboxBackend.PROCESS and fork_selection.enabled
+                )
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+        elif "sandbox_files_enabled" not in pins:
+            flag = guard.startup_file_flag()
+            if flag is not None:
+                values["sandbox_files_enabled"] = flag
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
 
     # With an explicit process backend, the legacy startup switch controls
     # that backend's common enable bit too (the same precedence as decide()).

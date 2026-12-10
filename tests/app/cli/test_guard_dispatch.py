@@ -73,3 +73,45 @@ def test_serve_passes_sandbox_choice_to_sessions_without_confining_server(monkey
     _, decision = guard.decide(child, Path("/nonexistent"), env={})
     assert decision.source == "cli"
     assert decision.enabled is (flag == "--sandbox")
+
+
+def test_run_json_emits_valid_json_for_sandbox_status_and_startup_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    guard.set_current(guard._NoGuard(guard.GuardStatus(state="active", requested=True, mechanism="Seatbelt")))
+    run._report_sandbox(as_json=True)
+    status_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(status_lines) == 1
+    status_payload = json.loads(status_lines[0])
+    assert status_payload["sandbox"]["state"] == "active"
+    assert "Sandbox: active" in status_payload["message"]
+
+    guard.set_current(guard._NoGuard())
+    monkeypatch.setattr(guard, "_load_plugin", lambda: (_ for _ in ()).throw(LookupError("missing guard")))
+    with pytest.raises(SystemExit) as refused:
+        guard.install_at_startup(["run", "--json", "--sandbox", "hi"], config_dir=tmp_path)
+    assert refused.value.code == guard.EXIT_UNAVAILABLE
+    refused_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(refused_lines) == 1
+    refused_payload = json.loads(refused_lines[0])
+    assert refused_payload["code"] == "sandbox_unavailable"
+    assert "missing guard" in refused_payload["error"]
+
+    plant_owner_only_bytes(tmp_path / "settings.yaml", b"sandbox.backend: invalid\nsandbox.enabled: true\n")
+    with pytest.raises(SystemExit) as bad_cfg:
+        guard.install_at_startup(["run", "--json", "hi"], config_dir=tmp_path)
+    assert bad_cfg.value.code == guard.EXIT_UNAVAILABLE
+    cfg_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(cfg_lines) == 1
+    assert json.loads(cfg_lines[0])["code"] == "sandbox_config_error"
+
+    with pytest.raises(SystemExit) as bad_flag:
+        guard.install_at_startup(["run", "--json", "--sandbox-on-unavailable=bogus", "hi"], config_dir=tmp_path)
+    assert bad_flag.value.code == 2
+    flag_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(flag_lines) == 1
+    assert json.loads(flag_lines[0])["code"] == "sandbox_config_error"

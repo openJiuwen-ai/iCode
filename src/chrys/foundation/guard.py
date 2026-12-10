@@ -257,7 +257,7 @@ class _NoToolCalls:
 
 _current: Guard = _NoGuard()
 _launch_decision: Decision | None = None
-_live_selection: SandboxSelection | None = None
+_fork_selection: SandboxSelection | None = None
 
 
 def current() -> Guard:
@@ -287,23 +287,14 @@ def status_report() -> dict[str, Any]:
 
 def set_current(guard: Guard, *, decision: Decision | None = None) -> None:
     """Install *guard* for this process (the loader and tests only)."""
-    global _current, _launch_decision, _live_selection
+    global _current, _launch_decision
     _current = guard
     _launch_decision = decision
-    _live_selection = None
 
 
-def note_runtime_selection(selection: SandboxSelection) -> None:
-    """Record the effective reloadable selection so forked windows match the live parent."""
-    global _live_selection
-    if not selection.problem:
-        _live_selection = selection
-
-
-def clear_runtime_selection() -> None:
-    """Drop the live selection snapshot (tests and process-settings reset)."""
-    global _live_selection
-    _live_selection = None
+def startup_fork_selection() -> SandboxSelection | None:
+    """Inherited backend and enable state carried from a parent TUI window, if any."""
+    return _fork_selection
 
 
 # ---------------------------------------------------------------- deciding
@@ -379,7 +370,12 @@ def parse_flags(argv: list[str]) -> tuple[list[str], bool | None, str | None]:
         elif arg == "--sandbox-on-unavailable" or arg.startswith("--sandbox-on-unavailable="):
             value = next(args, "") if arg == "--sandbox-on-unavailable" else arg.split("=", 1)[1]
             if value not in {"refuse", "warn"}:
-                sys.stderr.write(f"{APP_DISPLAY_NAME}: --sandbox-on-unavailable must be refuse or warn\n")
+                _emit_startup_error(
+                    f"{APP_DISPLAY_NAME}: --sandbox-on-unavailable must be refuse or warn\n",
+                    as_json=_wants_json_stderr(argv),
+                    code="sandbox_config_error",
+                    message="--sandbox-on-unavailable must be refuse or warn",
+                )
                 raise SystemExit(2)
             policy = value
         else:
@@ -401,27 +397,26 @@ def startup_flags(enabled: bool | None, on_unavailable: str | None = None) -> li
     return flags
 
 
-def fork_flags() -> list[str]:
+def fork_flags(selection: SandboxSelection | None = None) -> list[str]:
     """Carry the parent's choice and effective failure policy across desktop launches.
 
     A workdir-only request may warn; promoting it to an explicit request in the
     child must not silently turn that warning into a startup refusal. Preserve
     the running backend and enable state even when a terminal host does not
-    inherit our environment or settings on disk have since changed.
+    inherit our environment or settings on disk have since changed. *selection*,
+    when supplied by the originating window, reflects its effective live state
+    without letting unrelated previews mutate process-wide guard state.
     """
     decision = _launch_decision
+    live = selection if selection is not None and not selection.problem else None
     if decision is None:
-        if (
-            _live_selection is not None
-            and _live_selection.backend == SandboxBackend.JIUWENBOX
-            and _live_selection.enabled
-        ):
+        if live is not None and live.backend == SandboxBackend.JIUWENBOX and live.enabled:
             return [f"{FORK_SELECTION_OPTION}{SandboxBackend.JIUWENBOX}:on", *startup_flags(False)]
         return startup_flags(True) if status().requested else []
     backend = decision.backend
     selected_enabled = decision.selected_enabled
-    if _live_selection is not None and _live_selection.backend == backend and backend == SandboxBackend.JIUWENBOX:
-        selected_enabled = _live_selection.enabled
+    if live is not None and live.backend == backend and backend == SandboxBackend.JIUWENBOX:
+        selected_enabled = live.enabled
     if decision.source == "default" and not decision.enabled and not selected_enabled:
         return []
     state = "on" if selected_enabled else "off"
@@ -434,9 +429,13 @@ def restore_fork_selection(argv: list[str]) -> list[str]:
 
     Terminal servers may replace the environment. This transports only the
     backend and enable bit, never arbitrary variables or executable text.
+    Recorded as a startup snapshot rather than environment variables, so
+    same-backend settings reloads keep working in the forked window.
     The CLI calls this only for its private TUI-subprocess entrypoint.
     """
+    global _fork_selection
     rest: list[str] = []
+    parsed: SandboxSelection | None = None
     args = iter(argv)
     for arg in args:
         if arg == "--":
@@ -449,9 +448,8 @@ def restore_fork_selection(argv: list[str]) -> list[str]:
         if backend not in SandboxBackend or state not in {"on", "off"}:
             sys.stderr.write(f"{APP_DISPLAY_NAME}: invalid sandbox selection for the new window.\n")
             raise SystemExit(2)
-        os.environ["CHRYS_SANDBOX_BACKEND"] = backend
-        os.environ["CHRYS_SANDBOX_ENABLED"] = "1" if state == "on" else "0"
-        os.environ[ENV_ENABLED] = "1" if backend == SandboxBackend.PROCESS and state == "on" else "0"
+        parsed = SandboxSelection(backend, state == "on")
+    _fork_selection = parsed
     return rest
 
 
@@ -511,6 +509,18 @@ def decide(
         decision.on_unavailable = policy
     if flag is not None:
         decision.enabled, decision.source = flag, "cli"
+    if _fork_selection is not None:
+        # A forked window's explicit startup snapshot takes precedence over
+        # on-disk settings (which may hold a pending switch or invalid edit)
+        # without writing CHRYS_SANDBOX_* into os.environ.
+        decision.backend = _fork_selection.backend
+        decision.selected_enabled = _fork_selection.enabled
+        decision.enabled = _fork_selection.enabled and _fork_selection.backend == SandboxBackend.PROCESS
+        if decision.source not in {"env", "cli"}:
+            decision.source = "cli"
+        if decision.enabled:
+            roots()
+        return rest, decision
     backend_coercer = choice_coercer(choices=BACKEND_CHOICES)
     backend_env = backend_coercer(environ.get("CHRYS_SANDBOX_BACKEND"))
     backend_value = backend_env
@@ -712,7 +722,47 @@ def installed() -> bool:
     )
 
 
-def unavailable(decision: Decision, reason: str) -> GuardStatus:
+def _wants_json_stderr(argv: list[str]) -> bool:
+    """Whether *argv* invokes ``run --json`` so startup stderr stays valid JSON."""
+    before_sep = argv[: argv.index("--")] if "--" in argv else argv
+    positionals: list[str] = []
+    skip_next = False
+    for arg in before_sep:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--sandbox-on-unavailable":
+            skip_next = True
+            continue
+        if arg in {"--sandbox", "--no-sandbox"} or arg.startswith("--sandbox-on-unavailable="):
+            continue
+        if not arg.startswith("-"):
+            positionals.append(arg)
+            break
+    return bool(positionals) and positionals[0] == "run" and "--json" in before_sep
+
+
+def _emit_startup_error(text: str, *, as_json: bool, code: str = "sandbox_unavailable", message: str = "") -> None:
+    if as_json:
+        import json
+
+        sys.stderr.write(json.dumps({"error": message or text.strip(), "code": code}, ensure_ascii=False) + "\n")
+    else:
+        sys.stderr.write(text)
+    sys.stderr.flush()
+
+
+def _emit_startup_warning(text: str, *, as_json: bool, code: str = "sandbox_warning", message: str = "") -> None:
+    if as_json:
+        import json
+
+        sys.stderr.write(json.dumps({"warning": message or text.strip(), "code": code}, ensure_ascii=False) + "\n")
+    else:
+        sys.stderr.write(text)
+    sys.stderr.flush()
+
+
+def unavailable(decision: Decision, reason: str, *, as_json: bool = False) -> GuardStatus:
     """A guard was asked for and can't be had: refuse to start, or warn and run without it.
 
     A working directory's own settings can ask for it but never stop iCode
@@ -721,14 +771,23 @@ def unavailable(decision: Decision, reason: str) -> GuardStatus:
     st = GuardStatus(state="inactive", requested=True, reasons=[*decision.configuration_warnings, reason])
     set_current(_NoGuard(st), decision=decision)
     if decision.on_unavailable == "refuse" and decision.source != "workdir":
-        sys.stderr.write(
+        plain = (
             f"{APP_DISPLAY_NAME}: the sandbox was requested but cannot be enabled: {reason}\n"
             f"  Start with --no-sandbox, or set {ENV_ON_UNAVAILABLE}=warn to start without it.\n"
         )
-        sys.stderr.flush()
+        _emit_startup_error(
+            plain,
+            as_json=as_json,
+            code="sandbox_unavailable",
+            message=f"the sandbox was requested but cannot be enabled: {reason}",
+        )
         raise SystemExit(EXIT_UNAVAILABLE)
-    sys.stderr.write(f"{APP_DISPLAY_NAME}: WARNING: sandbox requested but NOT active: {reason}\n")
-    sys.stderr.flush()
+    _emit_startup_warning(
+        f"{APP_DISPLAY_NAME}: WARNING: sandbox requested but NOT active: {reason}\n",
+        as_json=as_json,
+        code="sandbox_unavailable",
+        message=f"sandbox requested but NOT active: {reason}",
+    )
     return st
 
 
@@ -742,6 +801,7 @@ def install_at_startup(
 
     Called first thing in the command dispatcher, before any thread exists.
     """
+    as_json = _wants_json_stderr(argv)
     if _current.active:
         # A second entry into ``main`` in the same process: the decision was made once.
         rest, _decision = decide(argv, config_dir or _config_dir())
@@ -751,18 +811,28 @@ def install_at_startup(
     try:
         rest, decision = decide(argv, config_dir, resolve_launch_roots=resolve_launch_roots)
     except ValueError as exc:
-        sys.stderr.write(f"{APP_DISPLAY_NAME}: {exc}\n")
+        _emit_startup_error(
+            f"{APP_DISPLAY_NAME}: {exc}\n",
+            as_json=as_json,
+            code="sandbox_config_error",
+            message=str(exc),
+        )
         raise SystemExit(EXIT_UNAVAILABLE) from None
     for warning in decision.configuration_warnings:
-        sys.stderr.write(f"{APP_DISPLAY_NAME}: WARNING: {warning}\n")
-    if decision.configuration_warnings:
-        sys.stderr.flush()
-    if decision.settings_problem and installed():
-        sys.stderr.write(
-            f"{APP_DISPLAY_NAME}: the file-access sandbox settings could not be read: {decision.settings_problem}\n"
-            "  They are not used for this start; fix the file, or start with --sandbox.\n"
+        _emit_startup_warning(
+            f"{APP_DISPLAY_NAME}: WARNING: {warning}\n",
+            as_json=as_json,
+            code="sandbox_config_warning",
+            message=warning,
         )
-        sys.stderr.flush()
+    if decision.settings_problem and installed():
+        _emit_startup_warning(
+            f"{APP_DISPLAY_NAME}: the file-access sandbox settings could not be read: {decision.settings_problem}\n"
+            "  They are not used for this start; fix the file, or start with --sandbox.\n",
+            as_json=as_json,
+            code="sandbox_settings_unreadable",
+            message=f"the file-access sandbox settings could not be read: {decision.settings_problem}",
+        )
     if not decision.enabled:
         reasons = [f"settings not read: {decision.settings_problem}"] if decision.settings_problem else []
         set_current(_NoGuard(GuardStatus(reasons=[*decision.configuration_warnings, *reasons])), decision=decision)
@@ -770,13 +840,13 @@ def install_at_startup(
     try:
         plugin = _load_plugin()
     except Exception as exc:  # not installed, or broken: never start without the guard silently
-        return rest, unavailable(decision, f"{exc}")
+        return rest, unavailable(decision, f"{exc}", as_json=as_json)
     try:
         guard = plugin.install(rest, decision, config_dir)
     except SystemExit:
         raise
     except Exception as exc:
-        return rest, unavailable(decision, f"{type(exc).__name__}: {exc}")
+        return rest, unavailable(decision, f"{type(exc).__name__}: {exc}", as_json=as_json)
     guard.status().reasons.extend(decision.configuration_warnings)
     set_current(guard, decision=decision)
     return rest, guard.status()

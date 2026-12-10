@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import json
 import os
 import sys
 import time
@@ -423,12 +424,15 @@ def _exception_display_message(
     return runtime.localizer.render(exc.display_message)
 
 
-def _report_sandbox() -> None:
+def _report_sandbox(*, as_json: bool = False) -> None:
     """One stderr line saying whether reads are sandboxed (only when it was asked for)."""
-    from chrys.foundation.guard import status_line
+    from chrys.foundation.guard import status_line, status_report
 
     if (line := status_line()) is not None:
-        sys.stderr.write(line + "\n")
+        if as_json:
+            sys.stderr.write(json.dumps({"sandbox": status_report(), "message": line}, ensure_ascii=False) + "\n")
+        else:
+            sys.stderr.write(line + "\n")
         sys.stderr.flush()
 
 
@@ -439,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.prompt is None) == (args.task is None):
         parser.error("provide either a prompt or --task FILE, not both")
-    _report_sandbox()
+    _report_sandbox(as_json=args.json)
     if (
         args.workspace is None
         and (missing_cwd := launch_cwd_missing_message(workdir_flag=True, workdir=args.cwd)) is not None

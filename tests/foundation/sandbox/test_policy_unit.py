@@ -534,3 +534,38 @@ def test_broker_refuses_whole_private_root_under_directory_alias(
     child.mkdir()
     profile["write_allow" if write else "allow"] = [os.path.join(alternate, "child")]
     assert instance.check(profile).mode == "except"
+
+
+def test_grant_store_preserves_cross_process_workdir_grants(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    workdir_a = tmp_path / "ws-a"
+    workdir_b = tmp_path / "ws-b"
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    dir_c = tmp_path / "dir-c"
+    for path in (config, workdir_a, workdir_b, dir_a, dir_b, dir_c):
+        path.mkdir(parents=True)
+
+    store_a = GrantStore(config)
+    store_b = GrantStore(config)
+
+    # Process A saves a workdir grant while Process B already loaded an empty cache.
+    store_b.entries("sess-b")
+    store_a.add("sess-a", "workdir", str(dir_a), workdir_root=str(workdir_a))
+    # Process B saves a session grant and another workdir grant; neither may clobber A's workdir grant.
+    grant_b_session = store_b.add("sess-b", "session", str(dir_b), workdir_root=str(workdir_b))
+    store_b.add("sess-b", "workdir", str(dir_c), workdir_root=str(workdir_b))
+
+    fresh = GrantStore(config)
+    persisted = fresh.list_persisted()
+    workdir_paths = {g.path for g in persisted if g.kind == "workdir"}
+    session_paths = {g.path for g in persisted if g.kind == "session" and g.scope_key == "sess-b"}
+    assert confine.real(str(dir_a)) in workdir_paths
+    assert confine.real(str(dir_c)) in workdir_paths
+    assert confine.real(str(dir_b)) in session_paths
+
+    # Removing B's session grant must not drop A's workdir grant.
+    store_b.revoke(grant_b_session.id)
+    after_remove = GrantStore(config).list_persisted()
+    assert confine.real(str(dir_a)) in {g.path for g in after_remove if g.kind == "workdir"}
+    assert confine.real(str(dir_c)) in {g.path for g in after_remove if g.kind == "workdir"}

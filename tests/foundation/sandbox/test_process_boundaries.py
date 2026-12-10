@@ -200,3 +200,32 @@ results['after'] = len([g for g in RT.grants.entries(scope.key) if g.kind == 'on
 """
     )
     assert (result["pending"], result["value"], result["after"]) == (1, "UPDATED", 0)
+
+
+@needs_kernel
+def test_sigkill_in_confined_subprocess_reports_signal_not_120(sandbox: Sandbox) -> None:
+    import signal
+
+    result = sandbox.run(
+        r"""
+import signal
+self_kill = subprocess.run(
+    [sys.executable, '-c', 'import os, signal; os.kill(os.getpid(), signal.SIGKILL)'],
+    capture_output=True,
+    text=True,
+    timeout=15,
+)
+proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+try:
+    proc.kill()
+    parent_kill = proc.wait(timeout=15)
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+results['self_kill'] = self_kill.returncode
+results['parent_kill'] = parent_kill
+"""
+    )
+    assert result["self_kill"] == -signal.SIGKILL
+    assert result["parent_kill"] == -signal.SIGKILL
