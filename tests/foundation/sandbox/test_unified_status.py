@@ -45,7 +45,7 @@ def test_status_reports_the_selected_scope_without_claiming_a_session_is_guarded
     assert report["active_in_this_process"] is False
     assert report["scope"] == ("file_and_command_access" if backend == "process" else "shell_commands")
     assert report["works"] is (True if backend == "process" else None)
-    assert probes == (["probe"] if backend == "process" else [])
+    assert probes == ["probe"]
 
 
 def test_invalid_status_selection_does_not_emit_a_misleading_off_report(
@@ -59,3 +59,23 @@ def test_invalid_status_selection_does_not_emit_a_misleading_off_report(
     captured = capsys.readouterr()
     assert not captured.out
     assert "sandbox.backend" in captured.err
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+@pytest.mark.parametrize("available", [False, True])
+def test_default_status_exposes_process_capability_independently(monkeypatch, capsys, json_output, available):
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli.confine, "available", lambda: (available, "test mechanism"))
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "throwaway child only"))
+    assert cli.main(["status", *(["--json"] if json_output else [])]) == 0
+    output = capsys.readouterr().out
+    if json_output:
+        report = json.loads(output)
+        assert report["selected_backend"] == "jiuwenbox"
+        assert report["selected_enabled"] is False
+        assert report["backends"]["process"]["supported"] is available
+        assert report["backends"]["process"]["works"] is available
+        assert report["backends"]["jiuwenbox"]["works"] is None
+    else:
+        assert "process" in output and "test mechanism" in output

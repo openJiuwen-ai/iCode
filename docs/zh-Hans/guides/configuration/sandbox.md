@@ -50,6 +50,10 @@ sandbox:
 
 `icode sandbox status --json` 报告所选后端、保护范围及下次启动开关。process 会通过一次性子进程检查真实隔离，但不表示检查进程或其他会话已经受保护。jiuwenbox 返回 `works: null`：状态查询不会启动或连接服务，真实可用性在执行 Shell 时验证。`grants` 和 `probe` 只检查 process 后端。
 
+后端切换等待重启时，运行中的沙箱完整保留当前配置：后端、开关、URL、令牌、网络策略和校验状态。其他可重载设置仍正常生效。同一 jiuwenbox 后端的连接和网络配置仍可重载。
+
+新终端窗口也会保留显式关闭的 process 选择，即使终端宿主丢失父进程环境且用户文件选择了 jiuwenbox。`sandbox status --json` 新增 `backends`，始终列出两种后端的能力；`selected_backend` 和 `selected_enabled` 仍表示当前配置。process 能力包含一次性子进程隔离检查，jiuwenbox 保持未检查（`works: null`），不会启动服务。
+
 ## 沙箱关闭时
 
 命令正常执行，保留流式输出与后台任务。详见[后台命令](./tools.md#在后台继续运行的命令)。

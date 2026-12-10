@@ -396,9 +396,9 @@ def fork_flags() -> list[str]:
     decision = _launch_decision
     if decision is None:
         return startup_flags(True) if status().requested else []
-    if decision.backend == SandboxBackend.JIUWENBOX and decision.source in {"env", "cli"}:
+    if decision.source in {"env", "cli"} and (decision.backend == SandboxBackend.JIUWENBOX or not decision.enabled):
         state = "on" if decision.selected_enabled else "off"
-        return [f"{FORK_SELECTION_OPTION}{SandboxBackend.JIUWENBOX}:{state}", *startup_flags(False)]
+        return [f"{FORK_SELECTION_OPTION}{decision.backend}:{state}", *startup_flags(False)]
     if not decision.enabled:
         return startup_flags(False) if decision.source != "default" else []
     policy = "warn" if decision.source == "workdir" else decision.on_unavailable
@@ -422,12 +422,12 @@ def restore_fork_selection(argv: list[str]) -> list[str]:
             rest.append(arg)
             continue
         backend, _, state = arg.removeprefix(FORK_SELECTION_OPTION).partition(":")
-        if backend != SandboxBackend.JIUWENBOX or state not in {"on", "off"}:
+        if backend not in SandboxBackend or state not in {"on", "off"}:
             sys.stderr.write(f"{APP_DISPLAY_NAME}: invalid sandbox selection for the new window.\n")
             raise SystemExit(2)
         os.environ["CHRYS_SANDBOX_BACKEND"] = backend
         os.environ["CHRYS_SANDBOX_ENABLED"] = "1" if state == "on" else "0"
-        os.environ[ENV_ENABLED] = "0"
+        os.environ[ENV_ENABLED] = "1" if backend == SandboxBackend.PROCESS and state == "on" else "0"
     return rest
 
 
@@ -665,6 +665,13 @@ def process_selection_problem() -> str:
     ):
         return ""
     return "The process sandbox is not active. Restart iCode to apply sandbox.backend/enabled."
+
+
+def process_platform_supported() -> bool:
+    """Cheap platform gate for configuration UI; status/probe check runtime readiness."""
+    from chrys.foundation.platform import get_platform
+
+    return get_platform().os_name in {"macos", "linux"}
 
 
 def installed() -> bool:

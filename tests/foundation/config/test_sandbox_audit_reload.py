@@ -2,7 +2,7 @@
 
 """Invalid edits and startup overrides must not change the running protection."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import create_autospec
 
@@ -176,3 +176,72 @@ def test_legacy_override_cannot_reattribute_a_rejected_common_enable() -> None:
     assert loaded.settings.sandbox_enabled is False
     assert loaded.source_for("sandbox.enabled").layer is Source.DEFAULT
     assert loaded.sealed_keys == frozenset({"sandbox.enabled"})
+
+
+@pytest.mark.parametrize("enable", ["true", "yess"])
+def test_backend_switch_holds_all_running_settings_until_restart(enable, monkeypatch):
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.config.user_settings import user_settings_path
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    monkeypatch.setattr(guard, "_launch_decision", None)
+    freeze_process_env()
+    path = user_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plant_owner_only_bytes(
+        path,
+        b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\nsandbox.url: http://localhost:9000\nsandbox.token: test-secret\nsandbox.network: offline\n",
+    )
+    old = load_settings()
+    plant_owner_only_bytes(
+        path,
+        f"sandbox.backend: process\nsandbox.enabled: {enable}\nsandbox.network: guarded\nllm.retry.max_transient: 3\n".encode(),
+    )
+    candidate = load_settings(manual_reload=True)
+    try:
+        install_process_settings(old)
+        routed, deferred = route_restart_settings(candidate, old)
+        for name in ("sandbox_backend", "sandbox_enabled", "sandbox_url", "sandbox_token", "sandbox_network"):
+            assert asdict(routed.settings)[name] == asdict(old.settings)[name]
+        assert routed.settings.sandbox_selection() == old.settings.sandbox_selection()
+        assert routed.sealed_keys == old.sealed_keys
+        assert routed.settings.max_transient_retries == 3
+        assert routed.provenance["sandbox.url"] == old.provenance["sandbox.url"]
+        assert "sandbox.backend" in deferred
+    finally:
+        reset_process_settings()
+
+
+def test_same_backend_connection_and_network_settings_still_reload(monkeypatch):
+    monkeypatch.setattr(guard, "_launch_decision", None)
+    old = LoadedSettings(
+        settings=Settings(
+            sandbox_backend="jiuwenbox",
+            sandbox_enabled=True,
+            sandbox_url="http://old:9000",
+            sandbox_token="old",
+            sandbox_network="offline",
+        ),
+        provenance={},
+    )
+    candidate = replace(
+        old,
+        settings=replace(
+            old.settings,
+            sandbox_url="http://new:9000",
+            sandbox_token="new",
+            sandbox_network="guarded",
+            max_transient_retries=3,
+        ),
+    )
+    try:
+        install_process_settings(old)
+        routed, deferred = route_restart_settings(candidate, old)
+        assert routed.settings.sandbox_url == "http://new:9000"
+        assert routed.settings.sandbox_token == "new"
+        assert routed.settings.sandbox_network == "guarded"
+        assert routed.settings.max_transient_retries == 3
+        assert not deferred
+    finally:
+        reset_process_settings()

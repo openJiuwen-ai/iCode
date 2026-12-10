@@ -50,6 +50,10 @@ Backend changes or conflicts keep the running backend and its enable state until
 
 `icode sandbox status --json` reports the selected backend, its scope and the next-start enable state. For process it runs a throwaway confinement check; this does not mean the inspecting process or another session is protected. For jiuwenbox it reports `works: null`: no server is started or contacted by status, and readiness is established by the actual Shell command. `grants` and `probe` inspect the process backend only.
 
+While a backend switch awaits restart, the running sandbox keeps its entire configuration together: backend, enable bit, URL, token, network policy and validation state. Unrelated reloadable settings still apply. A same-backend jiuwenbox reload can still change its connection and network settings.
+
+New terminal windows also retain an explicitly disabled process selection, even when the terminal host drops the parent environment and the user file selects jiuwenbox. `sandbox status --json` adds a `backends` capability map for both backends regardless of the selected one; `selected_backend` and `selected_enabled` remain the configured choice. The process capability includes a throwaway confinement check; the jiuwenbox capability remains unchecked (`works: null`) and starts no service.
+
 ## While the sandbox is off
 
 Commands run normally, with streaming and background tasks. See [background commands](./tools.md#commands-that-keep-running-in-the-background).

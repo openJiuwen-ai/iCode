@@ -2,7 +2,7 @@
 
 The file-access sandbox keeps iCode, and everything it runs for you, from reading files outside the folders you work in. If a web page, file or tool output tricks the model into reading something unrelated, such as your documents, another project or your SSH keys, the operating system refuses the read.
 
-The sandbox is off by default. It works on macOS and Linux (kernel 5.19 or later, which Ubuntu 22.04's newer kernels and Ubuntu 24.04 have). It is not available on Windows.
+The sandbox is off by default. It works on macOS and Linux (kernel 5.19 or later, which Ubuntu 22.04's newer kernels and Ubuntu 24.04 have). It is not available on Windows; the Settings panel disables its switch and explains the platform requirement.
 
 ## Turn it on
 

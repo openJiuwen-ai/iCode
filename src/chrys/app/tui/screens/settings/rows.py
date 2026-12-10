@@ -27,6 +27,7 @@ from chrys.app.tui.screens.settings.provenance import ProvenanceView, is_greyed_
 from chrys.app.tui.theme_loader import theme_is_read_only
 from chrys.app.tui.widgets import Checkbox, Select
 from chrys.app.tui.widgets import EnhancedInput as Input
+from chrys.foundation import guard
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.coercion import CoerceReason, CoerceStatus
 from chrys.foundation.config.settings import (
@@ -44,6 +45,11 @@ if TYPE_CHECKING:
 
     from chrys.app.tui.screens.settings.ports import SettingsPanelPorts
     from chrys.foundation.config.settings_store import IdleCleanupPolicy, PersistResult
+
+_PROCESS_PLATFORM_UNSUPPORTED = msg(
+    "tui.settings.sandbox.process_platform_unsupported",
+    fallback="The process sandbox requires macOS or Linux. It cannot be enabled on this platform.",
+)
 
 _BADGE_DANGEROUS = msg("tui.settings.badge.dangerous", fallback="⚠")
 
@@ -246,6 +252,8 @@ class SettingRow(Vertical):
         self._error = None
         if self.spec.key == "sandbox.files.enabled":
             self.display = not self._common_sandbox_selected()
+            if not guard.process_platform_supported():
+                self.read_only_reason = _PROCESS_PLATFORM_UNSUPPORTED.bind()
         self.write_control(value, editable=self.display and provenance.editable and self.read_only_reason is None)
         self.refresh_localization()
         self._projected = True

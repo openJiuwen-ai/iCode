@@ -56,7 +56,8 @@ async def test_common_selection_hides_legacy_switch_and_remains_startable(backen
     assert (decision.backend, decision.selected_enabled) == (backend or "jiuwenbox", enabled)
 
 
-async def test_legacy_only_user_can_still_enable_process_from_panel() -> None:
+async def test_legacy_only_user_can_still_enable_process_from_panel(monkeypatch) -> None:
+    monkeypatch.setattr(guard, "process_platform_supported", lambda: True)
     freeze_process_env()
     ports = _PersistPorts(settings=load_settings().settings)
     app = Host()
@@ -114,3 +115,31 @@ async def test_legacy_switch_cannot_write_over_sealed_or_restart_pending_selecti
     if case == "external-reload":
         _, decision = guard.decide(["run", "hello"], get_platform().config_dir, env={})
         assert decision.backend == "process" and decision.enabled is True
+
+
+async def test_unsupported_process_platform_cannot_save_enable(monkeypatch):
+    monkeypatch.setattr(guard, "process_platform_supported", lambda: False)
+    freeze_process_env()
+    ports = _PersistPorts(settings=load_settings().settings)
+    app = Host()
+    async with app.run_test(size=(100, 46)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        row = _rows(dialog)["sandbox.files.enabled"]
+        control = row.query_one(Checkbox)
+        assert row.display and control.disabled
+        assert "macOS" in row.hint_text() and "Linux" in row.hint_text()
+        control.value = True
+        await pilot.pause()
+        assert not ports.persisted
+        await dialog.dismiss(None)
+
+
+@pytest.mark.parametrize("os_name,supported", [("windows", False), ("macos", True), ("linux", True)])
+def test_process_platform_gate(os_name, supported, monkeypatch):
+    from dataclasses import replace
+
+    from chrys.foundation import platform
+
+    info = replace(platform.get_platform(), os_name=os_name)
+    monkeypatch.setattr(platform, "get_platform", lambda: info)
+    assert guard.process_platform_supported() is supported

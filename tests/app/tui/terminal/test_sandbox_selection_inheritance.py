@@ -78,7 +78,7 @@ def test_new_window_preserves_environment_selected_jiuwenbox(
     assert following == result
 
 
-@pytest.mark.parametrize("payload", ["unknown:on", "jiuwenbox:invalid", "process:on", "jiuwenbox:on:extra"])
+@pytest.mark.parametrize("payload", ["unknown:on", "jiuwenbox:invalid", "process:invalid", "jiuwenbox:on:extra"])
 def test_invalid_private_window_selection_stops_before_runtime(payload: str, tmp_path: Path) -> None:
     env = {key: value for key, value in os.environ.items() if not key.startswith("CHRYS_")}
     env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), APPDATA=str(tmp_path), CHRYS_OTEL="0")
@@ -94,3 +94,32 @@ def test_invalid_private_window_selection_stops_before_runtime(payload: str, tmp
     assert child.returncode == 2
     assert "invalid sandbox selection" in child.stderr
     assert not child.stdout
+
+
+def test_new_window_preserves_disabled_process_over_user_jiuwenbox(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    config = home / ("chrys" if sys.platform == "win32" else ".chrys")
+    config.mkdir(parents=True)
+    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\n")
+    _, decision = guard.decide([], config, env={"CHRYS_SANDBOX_BACKEND": "process", "CHRYS_SANDBOX_ENABLED": "0"})
+    monkeypatch.setattr(guard, "_launch_decision", decision)
+    monkeypatch.setattr(launcher, "_entrypoint_argv", lambda: [sys.executable, "-c", _CHILD])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    done = subprocess.run(
+        launcher.build_chrys_tui_argv("inherited"),
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert (result["backend"], result["enabled"], result["process_active"], result["problem"]) == (
+        "process",
+        False,
+        False,
+        "",
+    )

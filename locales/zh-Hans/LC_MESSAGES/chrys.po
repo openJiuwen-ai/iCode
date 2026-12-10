@@ -13364,6 +13364,13 @@ msgstr "请先关闭主题编辑器，再重新加载设置。"
 msgid "tui.settings.reload_workflow_busy"
 msgstr "请等工作流运行结束后再刷新设置。"
 
+#. English: The process sandbox requires macOS or Linux. It cannot be enabled
+#. on this platform.
+#. chrys-meta={"fingerprint":"f282463b21d029c9ec541f710618540226dda304d2c296d340565c1e3ce4e72b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.sandbox.process_platform_unsupported"
+msgstr "进程沙箱需要 macOS 或 Linux，无法在当前平台启用。"
+
 #. English: Could not save settings; the store rejected: {keys}.
 #. chrys-meta={"fingerprint":"16a74971b57de5711328da353dbee3a64d24fe1089f8b419d04f51f960848eac","multiline":false,"placeholders":["keys"]}
 #: src/chrys/app/tui/screens/main/screen.py

@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from chrys.foundation import guard as core_guard
 from chrys.foundation.branding import APP_COMMAND
@@ -29,6 +29,39 @@ from icode_sandbox import policy
 from icode_sandbox.bootstrap import resolve_settings
 from icode_sandbox.grants import GrantStore
 from icode_sandbox.runtime import confine
+
+
+class BackendCapability(TypedDict):
+    supported: bool
+    works: bool | None
+    live_check: str
+    mechanism: str
+
+
+class StatusReport(TypedDict, total=False):
+    backend: str
+    selected_backend: str
+    selected_enabled: bool
+    scope: str
+    active_in_this_process: bool
+    platform: str
+    supported: bool
+    mechanism: str
+    works: bool | None
+    live_check: str
+    enabled_at_next_start: bool
+    decided_by: str
+    on_unavailable: str
+    private_roots: list[str]
+    floor: list[str]
+    main_allow_extra: list[str]
+    commands_allow_extra: list[str]
+    commands_write_extra: list[str]
+    write_floor: list[str]
+    session: str
+    grants: list[dict[str, Any]]
+    events: list[dict[str, Any]]
+    backends: dict[str, BackendCapability]
 
 
 def _config_dir() -> Path:
@@ -68,9 +101,22 @@ def _status(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    ok, mechanism = confine.available()
+    live_ok, live = _live_check() if ok else (False, mechanism)
+    capabilities: dict[str, BackendCapability] = {
+        "process": {"supported": ok, "works": live_ok, "live_check": live, "mechanism": mechanism},
+        "jiuwenbox": {
+            "supported": sys.platform == "linux",
+            "works": None,
+            "live_check": "Not checked; the selected Shell backend starts on its first command.",
+            "mechanism": "jiuwenbox",
+        },
+    }
+    report: StatusReport
     if decision.backend == SandboxBackend.JIUWENBOX and not args.session:
         report = {
             "backend": decision.backend,
+            "backends": capabilities,
             "selected_backend": decision.backend,
             "selected_enabled": decision.selected_enabled,
             "scope": "shell_commands",
@@ -87,13 +133,13 @@ def _status(args: argparse.Namespace) -> int:
             print(f"Next start:     {'sandbox ON' if decision.selected_enabled else 'sandbox off'}")
             print(f"Supported here: {report['supported']}")
             print(report["live_check"])
+            print(f"process: supported={ok}, works={live_ok} ({mechanism}; {live})")
         return 0
     sessions_dir = resolve_sessions_dir(config_dir, create=False)
     _rest, settings = resolve_settings([], config_dir)
-    ok, mechanism = confine.available()
-    live_ok, live = _live_check() if ok else (False, mechanism)
     report = {
         "backend": SandboxBackend.PROCESS,
+        "backends": capabilities,
         "selected_backend": decision.backend,
         "selected_enabled": decision.selected_enabled,
         "scope": "file_and_command_access",

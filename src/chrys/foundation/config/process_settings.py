@@ -268,16 +268,25 @@ def route_restart_settings(
             files_enabled=in_force.settings.sandbox_files_enabled,
         )
     )
-    candidate_selection = candidate.settings.sandbox_selection()
-    rejected_live_enable = (
-        running_selection.backend == SandboxBackend.JIUWENBOX and "sandbox.enabled" in candidate.sealed_keys
+    candidate_selection = select_backend(
+        backend=candidate.settings.sandbox_backend,
+        enabled=candidate.settings.sandbox_enabled,
+        files_enabled=candidate.settings.sandbox_files_enabled,
     )
-    hold_sandbox_enable = not rejected_live_enable and (
-        running_selection.backend == "process"
+    # A pending backend change is one transaction: do not feed the old backend
+    # the new backend's URL, network policy, enable bit or rejection seals.
+    backend_change = (
+        candidate_selection.backend != running_selection.backend
         or bool(candidate_selection.problem)
-        or candidate_selection.backend != running_selection.backend
+        or "sandbox.backend" in candidate.sealed_keys
     )
-    conditional_names = {"sandbox_enabled"} if hold_sandbox_enable else set()
+    conditional_names = (
+        {name for name, entry in specs.items() if entry.key.startswith("sandbox.")}
+        if backend_change
+        else {"sandbox_enabled"}
+        if running_selection.backend == SandboxBackend.PROCESS
+        else set()
+    )
     held_names = tuple(
         name
         for name, entry in specs.items()

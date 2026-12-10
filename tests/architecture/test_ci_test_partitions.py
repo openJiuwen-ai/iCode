@@ -76,5 +76,14 @@ def test_typecheck_remains_enabled_for_unrecognized_core_labels(platform: str) -
     # in the workflow expression, and a core shard without the key typechecks.
     assert all(isinstance(row.get("skip_typecheck", False), bool) for row in rows)
     labels = [row["label"] for row in rows if not row["label"].endswith("/tui") and not row.get("skip_typecheck")]
-    assert step["run"] == "uv run ty check --error-on-warning src/chrys"
+    assert step["run"] == "uv run ty check --error-on-warning src/chrys packages/icode-sandbox/src"
     assert len(labels) == 1
+
+
+def test_lint_and_format_include_the_process_distribution() -> None:
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+    commands = [step.get("run", "") for job in jobs.values() for step in job.get("steps", [])]
+    for tool in ("ruff check", "ruff format"):
+        selected = [command for command in commands if tool in command]
+        assert selected
+        assert all("packages/icode-sandbox/src/" in command for command in selected)

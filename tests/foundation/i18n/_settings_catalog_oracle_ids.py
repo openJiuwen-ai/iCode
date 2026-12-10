@@ -214,6 +214,7 @@ SETTINGS_MESSAGE_IDS: frozenset[str | tuple[str, str]] = frozenset(
         "tui.settings.select.active",
         "tui.settings.select.current",
         "tui.settings.select.default",
+        "tui.settings.sandbox.process_platform_unsupported",
         "tui.settings.session_root.browse",
         "tui.settings.session_root.in_use",
         "tui.settings.session_root.invalid",
