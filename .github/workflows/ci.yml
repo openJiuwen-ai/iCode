@@ -150,7 +150,16 @@ jobs:
             artifact: macos
             os: macos
             workers: 6
-            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
+            pytest_args: >-
+              tests --ignore=tests/architecture --ignore=tests/app/tui
+              --ignore=tests/foundation/sandbox --ignore=tests/service/sandbox
+          # Native sandbox tests spend much of this shard's time in subprocesses.
+          - label: macos/sandbox
+            artifact: macos-sandbox
+            os: macos
+            workers: 6
+            skip_typecheck: true
+            pytest_args: tests/foundation/sandbox tests/service/sandbox
           # The same TUI cut as Linux and Windows (see test_linux).
           - label: macos/1/tui
             artifact: macos-tui-1
