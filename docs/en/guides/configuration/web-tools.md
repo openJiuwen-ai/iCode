@@ -1,31 +1,31 @@
 # Configure web tools
 
-The web tools let an agent look things up on the internet: `web_search` finds pages and returns their URLs and summaries, and `web_fetch` reads the text of a page at a known URL. This guide explains how to turn them on for an agent, where their requests go, and how to choose a search provider and limit network access.
+Web tools let an agent look up online information: `web_search` searches the web and returns links and summaries, and `web_fetch` reads page text from a URL. This guide covers enabling both tools, where requests go, configuring search providers, and controlling network access.
 
-**Web tools are off by default.** No agent shipped with iCode (Code, QA, Explore, or General) includes them, so iCode sends no search queries and fetches no pages until you enable the tools for an agent.
+**Web tools are off by default.** None of iCode's built-in agents (Code, QA, Explore, General) enable them, so no search or fetch requests are made until you turn them on.
 
-`web_search` is separate from the "File search" tools (`grep` and `glob`), which only search files on your machine.
+`web_search` is separate from "File search" (`grep`, `glob`), which searches only local files.
 
 ## Turn on web tools
 
 ### Add the tools to an agent
 
-Enter `/agents tools` in the input field, select the agent, check **Web search**, **Web fetch**, or both, and click "Save". Both are available straight away. Web search sends its queries to Exa (exa.ai) unless you choose another provider, so read [Where web requests go](#where-web-requests-go) before you turn it on.
+Enter `/agents tools`, select an agent, check **Web search** and/or **Web fetch**, and click **Save**. With no provider configured, web search queries go to Exa (exa.ai); review [Where web requests go](#where-web-requests-go) before enabling it.
 
-To do the same in an agent profile, add the tool kinds to `tools.builtins`:
+You can also enable them in an agent profile under `tools.builtins`:
 
 ```yaml
 tools:
   builtins: [filesystem.read, search, web_search, web_fetch]
 ```
 
-Web tools belong to each agent separately. A sub-agent such as General gets them only if its own profile includes them. To add them to a built-in agent, edit and save it in the TUI; iCode then saves your own copy of that agent (see [Override built-in agents](../../reference/agent-profile.md#override-built-in-agents)).
+Web tools are configured per agent; sub-agents use them only if enabled in their own profiles. Editing and saving a built-in agent in the TUI saves your personal override (see [Override built-in agents](../../reference/agent-profile.md#override-built-in-agents)).
 
 ### Turn a web tool off
 
-To turn a tool off without removing it from your agents, press **F10** to open **Settings**, select the **Tools** tab, and set **Web search mode** or **Web fetch mode** to `off` in the **Web search** section. **Web search mode** defaults to `auto` and **Web fetch mode** to `on`, so an agent that includes a tool can use it.
+Press **F10** to open **Settings → Tools** and set **Web search mode** (default `auto`) or **Web fetch mode** (default `on`) to `off`. This sets the default and only affects agents that inherit it.
 
-These settings apply only to agents whose profile does not set a mode. A mode set in an agent profile takes precedence, so a profile can turn a tool off for that agent alone, and a profile that sets `on` keeps the tool even when the setting is `off`:
+A `mode` set in an agent profile takes precedence over user settings. If an agent explicitly sets `auto` or `on`, turn it off by setting `mode: off` in that agent's profile (or disabling `web_search` / `web_fetch` in its tools):
 
 ```yaml
 tools:
@@ -33,50 +33,48 @@ tools:
     mode: off
 ```
 
-Changes in **Settings** apply when you close the dialog. Changes to an agent's tools apply from the next request.
+Settings changes apply when you close the dialog; agent tool changes apply to subsequent requests.
 
 ## Where web requests go
 
-With `web_search` turned on and no provider configured, the default mode `auto` sends your search queries to **Exa's public, anonymous search endpoint at `https://mcp.exa.ai/mcp`**. Exa is a third-party search service. No API key or account is needed. iCode sends only what the agent searches for and how many results it wants, not your files or the conversation itself; the agent writes the queries, so they can include details from your task. The service has free-tier rate limits and can be unavailable. To send queries somewhere else, [choose a search provider](#choose-a-search-provider); to stop searching, set the mode to `off`.
+When `web_search` is enabled without a configured provider, default `auto` mode sends queries to **Exa's public anonymous endpoint (`https://mcp.exa.ai/mcp`)**, a free third-party service with rate limits and no API key required. iCode sends only the query and result count—not your files or conversation—though queries authored by the agent may contain task context. To use another service, see [Choose a search provider](#choose-a-search-provider).
 
-`web_fetch` requests each URL directly from the website that hosts it, or through the [web proxy](#control-network-access) if you set one. Requests identify themselves with the user agent `Chrys-Web/1.0` and never send cookies or stored credentials.
+`web_fetch` requests each URL directly from the target website (or via your [web proxy](#control-network-access)) with User-Agent `Chrys-Web/1.0`, sending no cookies or stored credentials.
 
-Search results and fetched pages are returned to the agent as tool results, so they are also sent to the model provider along with the rest of the conversation. Requests are made only when the agent calls a tool, never at startup.
+Search results and fetched pages are returned as tool results and therefore sent to your model provider with the conversation. Requests happen only when the agent calls a tool, never at startup.
 
 ## Approve web tool calls
 
-The `web_search` and `web_fetch` kinds require approval by default. This default applies after any explicit `approval.overrides` rules and before the profile's `approval.default`, so an agent's `default: auto` does not remove it. The current approval mode decides how the request is handled, as for any other tool:
+`web_search` and `web_fetch` require approval by default, even when an agent sets `approval.default: auto` (explicit `approval.overrides` still win, such as `approval.overrides: {web_search: auto}`):
 
-- In manual mode, each web tool call opens the **Approval Required** dialog.
-- In automatic mode, the approval judge model may approve the call.
-- In bypass mode, including the headless CLI `icode run`, web tool calls run without asking.
+- **Manual mode**: Every web tool call opens the approval dialog.
+- **Automatic mode**: The approval judge model decides whether to approve.
+- **Bypass mode** (including `icode run`): Calls run without asking.
 
-To stop being asked about searches, set an override in the agent profile, for example `approval.overrides: {web_search: auto}`. See [Configure approval modes](./approval.md).
+See [Configure approval modes](./approval.md).
 
 ## Choose a search provider
 
-Configure search providers in the agent profile under `tools.web_search`. The fields are listed in the [agent profile reference](../../reference/agent-profile.md#toolsweb_search). Each provider has an ID of your choice in `providers`, and the mode decides how providers are used:
+Configure providers under `tools.web_search` in an agent profile (all fields are documented in the [agent profile reference](../../reference/agent-profile.md#toolsweb_search)):
 
 | Mode | Behavior |
 | --- | --- |
-| `auto` | With no `provider`, `fallback_chain`, or `providers`, uses anonymous Exa. With a `providers` map, you must also set `fallback_chain` to the provider IDs to try, in order. |
-| `provider` | Uses exactly one provider, named in `provider`. `fallback_chain` is not allowed. |
-| `off` | Turns web search off for this agent. |
+| `auto` | Uses anonymous Exa if no `providers` are configured; with `providers`, requires `fallback_chain` listing provider IDs in order. |
+| `provider` | Uses the single provider named in `provider` (`fallback_chain` is not allowed). |
+| `off` | Disables web search for this agent. |
 
-`true` and `false` are also accepted: `true` means `auto` (`on` for `web_fetch`) and `false` means `off`.
-
-If the combination is invalid, such as `auto` with a `providers` map but no `fallback_chain`, the agent starts without its web tools and iCode shows a warning with the reason (see [When web tools do not appear](#when-web-tools-do-not-appear)). An unknown mode or a malformed provider entry makes the whole profile invalid instead.
+Booleans are also accepted: `true` means `auto` (`on` for `web_fetch`) and `false` means `off`. Invalid combinations start the agent without web tools and show a warning; unknown modes or malformed entries invalidate the profile.
 
 ### Search services that need no key
 
 | Type | Service |
 | --- | --- |
-| `exa_mcp` | Exa's public endpoint, the same service `auto` uses by default |
+| `exa_mcp` | Exa public endpoint (`auto` default) |
 | `bing_html` | Bing search result pages |
-| `duckduckgo_html` | DuckDuckGo's HTML search result pages |
-| `keenable` | Keenable's public search API (keenable.ai) |
+| `duckduckgo_html` | DuckDuckGo HTML search result pages |
+| `keenable` | Keenable public search API (keenable.ai, IP rate-limited) |
 
-These types accept only `type`: the endpoints are fixed and take no credentials. For example, to use DuckDuckGo instead of Exa:
+These types use fixed endpoints with no credentials and take only `type`. For example, to use DuckDuckGo:
 
 ```yaml
 tools:
@@ -89,9 +87,7 @@ tools:
         type: duckduckgo_html
 ```
 
-`bing_html` and `duckduckgo_html` read ordinary search result pages rather than an official API, so availability and result quality depend on the service and your network. Advertising and generated answers are left out. A captcha, consent page, or unfamiliar page layout is reported as an error, never as an empty result.
-
-`keenable` sends only the query and the number of results to `https://api.keenable.ai/v1/search/public`, with the header `X-Keenable-Title: iCode`. No API key or account is needed; the service has free rate limits per IP address.
+`bing_html` and `duckduckgo_html` parse standard search pages, so availability depends on the site and network; captchas or blocked pages report errors rather than empty results.
 
 ### Search APIs with a key
 
@@ -101,7 +97,7 @@ tools:
 | `brave` | Brave Search API | `BRAVE_SEARCH_API_KEY` |
 | `exa` | Exa Search API (authenticated) | `EXA_API_KEY` |
 
-Set `api_key_env` to the name of the environment variable that holds the key:
+Point `api_key_env` to the environment variable holding your key:
 
 ```yaml
 tools:
@@ -117,26 +113,19 @@ tools:
         api_key_env: EXA_API_KEY
 ```
 
-iCode reads the key from the environment that started iCode. Set it before starting iCode; after changing it, restart iCode. A missing or empty variable cannot provide a credential. User and working-directory `.env` files are not loaded. Only the keys of the providers the agent actually uses are read.
+Keys are read from the launch environment (`.env` files are not loaded); restart iCode after changing them.
 
 ### Fall back to another provider
 
-In `auto` mode, iCode tries the providers in `fallback_chain` in order and returns the first answer, including an empty one. It moves on to the next provider when:
+In `auto` mode, iCode tries providers in `fallback_chain` order and returns the first response (including empty results):
 
-- The provider runs out of its share of the time limit (see [Time limits and retries](#time-limits-and-retries)).
-- A connection error, HTTP 5xx, 408, or 429 persists after one retry.
-- The provider cannot be reached: its name cannot be resolved, it resolves to a private address, or the connection is refused in a way a retry cannot fix (for example, a certificate rejected by a proxy).
-- The request is too large for the provider, such as a long query that no longer fits in its URL.
-- The provider redirects, returns a captcha or consent page, or sends a response that is too large, uses an unsupported compression, or cannot be read.
-- `exa_mcp`, `bing_html`, `duckduckgo_html`, or `keenable` returns any HTTP 4xx error, or `exa_mcp` reports that the search failed (for example, its free rate limit was reached). An empty result from `exa_mcp` is an answer, so the chain stops there.
-
-If you see `Error: exa_rate_limited`, Exa has reported that its anonymous search limit was reached. iCode does not immediately retry this error; it tries the next provider in your fallback chain, if any. When Exa is the last provider, including the default setup, the error suggests trying again later or configuring a [search API with a key](#search-apis-with-a-key).
-
-For keyed and custom providers, an HTTP 4xx error usually means a configuration problem, such as a wrong key, so the chain stops and the agent receives the error with its status, for example `Error: http_4xx (HTTP 403)`. Errors caused by the request itself, such as an empty query, also stop the chain. There is no hidden fallback: iCode tries only the providers you list.
+- On timeouts, persistent connection/5xx/408/429 failures (after one retry), unreachable hosts, or free-tier limits/blocks (such as `exa_rate_limited`), iCode moves to the next provider.
+- For keyed or custom providers, HTTP 4xx errors (such as bad credentials) or invalid queries stop the chain immediately and return the status code.
+- iCode only tries providers you list; there is no hidden fallback.
 
 ### Use your own search endpoint
 
-The `custom_http` type connects to any HTTP search service that returns JSON. Map the request and response in the profile:
+`custom_http` connects to any JSON-returning HTTP search endpoint:
 
 ```yaml
 tools:
@@ -165,7 +154,7 @@ tools:
           snippet_pointer: /summary
 ```
 
-A custom endpoint also needs a grant in your user settings. The grant names the exact endpoint URL and every environment variable the provider may read. Add it in **Settings** under **Custom search endpoints**, or in the user `settings.yaml`:
+Custom endpoints must also be granted in user settings (**Settings → Tools → Custom search endpoints**, or user `settings.yaml`) with the exact endpoint URL and allowed environment variable names:
 
 ```yaml
 tools:
@@ -175,21 +164,16 @@ tools:
         credential_env_names: [CORP_SEARCH_API_KEY]
 ```
 
-Mapping rules:
+Mapping notes:
 
-- `{$input: NAME}` inserts a value from the search: `query`, `limit`, `allowed_domains`, or `blocked_domains`. `{$env: NAME}` inserts an environment variable, which must also be listed in the grant. Each marker replaces a whole value and keeps its type.
-- `method` is `GET` or `POST`. `GET` sends `request.query_params`, with lists becoming repeated parameters. `POST` can also send a `request.json` body.
-- `auth.location` is `header`, `query`, or `none`. Put keys only in `auth` or `$env` markers, never directly in headers.
-- The `*_pointer` fields are JSON Pointers, such as `/data/items`. `results_pointer` and `url_pointer` are required. If the results container is missing, the search fails instead of returning nothing.
-
-Two presets fill in the mapping for common services:
-
-- SearXNG: `type: custom_http`, `preset: searxng`, and your instance's `endpoint`, such as `https://search.example.com/search`. JSON output must be enabled on the SearXNG server.
-- SerpAPI: `type: custom_http` and `preset: serpapi`. Grant `https://serpapi.com/search` with `credential_env_names: [SERPAPI_API_KEY]`.
+- `{$input: NAME}` substitutes search inputs (`query`, `limit`, `allowed_domains`, `blocked_domains`); `{$env: NAME}` substitutes a granted environment variable.
+- `method` is `GET` (using `request.query_params`) or `POST` (also supporting `request.json`); `auth.location` is `header`, `query`, or `none`.
+- `*_pointer` fields use JSON Pointer syntax; `results_pointer` and `url_pointer` are required.
+- Built-in presets: `preset: searxng` (set your `endpoint` and enable JSON output on SearXNG) and `preset: serpapi` (grant `https://serpapi.com/search` with `SERPAPI_API_KEY`).
 
 ### DeepSeek Search API
 
-DeepSeek offers a standalone Search API that any DeepSeek model can use through the local `web_search` tool. In the agent profile:
+You can point local `web_search` at DeepSeek's standalone Search API using `custom_http`:
 
 ```yaml
 tools:
@@ -218,7 +202,7 @@ tools:
           snippet_pointer: /summary
 ```
 
-Grant the endpoint in your user settings, then set the API key in the environment:
+Grant the endpoint in user `settings.yaml` and set `DEEPSEEK_API_KEY` in your environment:
 
 ```yaml
 tools:
@@ -228,49 +212,27 @@ tools:
         credential_env_names: [DEEPSEEK_API_KEY]
 ```
 
-`/summary` returns a longer result summary. For request fields, query syntax, billing, and limits, see the [DeepSeek search guide](https://api-docs.deepseek.com/guides/search/).
-
-DeepSeek's Fetch API is a separate endpoint. iCode's `web_fetch` reads pages directly and does not call it; to use DeepSeek Fetch, wrap it in an MCP server or a script tool.
+See the [DeepSeek search guide](https://api-docs.deepseek.com/guides/search/) for query syntax, billing, and limits. iCode's `web_fetch` reads pages directly and does not call DeepSeek's Fetch API.
 
 ## Control network access
 
-Network access for web tools is set only in your user settings. Working directory settings and agent profiles cannot change it, so a repository you open cannot widen what the tools may reach. The common search options are on the **Tools** tab of **Settings**; the fetch lists are set in the user `settings.yaml`. For every key, see the [settings file reference](../../reference/settings.md#web-tools).
+Network restrictions are configured only in **user settings** (working-directory settings and agent profiles cannot loosen them). Common search options are on **Settings → Tools**; see the [settings file reference](../../reference/settings.md#web-tools) for all keys.
 
-```yaml
-tools:
-  web_egress:
-    proxy_url: ""        # an explicit HTTP(S) proxy for web tools only
-    proxy_dns: local     # remote: the proxy resolves host names
-  web_search:
-    private_origins: []
-    http_origins: []
-    custom_endpoints: []
-  web_fetch:
-    denied_origins: []   # never fetch these; this always wins
-    allowed_origins: []  # when not empty, fetch only these
-    private_origins: []  # allow these even if they resolve to a private address
-    http_origins: []     # allow plain http:// for these
-```
+Origin list entries must be exact origins (scheme, host, and optional port—such as `https://docs.example.com` or `http://127.0.0.1:8080`—with no paths, credentials, or wildcards). Each entry matches only that exact origin and does not cover subdomains or `www.` variants—list each variant separately:
 
-List entries are origins: a scheme, host, and optional port, such as `https://docs.example.com` or `http://127.0.0.1:8080`. They cannot include paths, queries, credentials, or wildcards. Default ports and upper-case host names are normalized. In **Settings**, lists are entered as JSON arrays, such as `["https://docs.example.com"]`, and are checked with the same rules the tools use before they are saved.
+- **HTTPS only**: Plain `http://` is blocked unless listed in `http_origins`.
+- **Public addresses only**: Private, loopback, and link-local destinations are blocked unless listed in `private_origins`.
+- **Fetch allow/deny lists**: `web_fetch.denied_origins` always wins; when `web_fetch.allowed_origins` is non-empty, only listed origins can be fetched. Search and fetch lists are independent.
+- **Dedicated proxy**: Web tools ignore `HTTP_PROXY` / `HTTPS_PROXY`. Set `tools.web_egress.proxy_url` to an `http://` or `https://` proxy (no credentials or path). Environment CA settings such as `SSL_CERT_FILE` still apply.
 
-The rules work as follows:
-
-- **HTTPS only**: plain `http://` is refused unless the origin is in `http_origins`.
-- **Public addresses only**: before connecting, iCode resolves the host name and refuses private, loopback, link-local, and other non-public addresses unless the origin is in `private_origins`. iCode then connects to the address it checked, while keeping the original host name for the request and TLS certificate checks. With **Web proxy DNS** set to `remote`, the proxy resolves the name instead; see [Use a fake-IP proxy](#use-a-fake-ip-proxy).
-- **Fetch lists**: `denied_origins` always wins. When `allowed_origins` is not empty, `web_fetch` reads only from those origins.
-- **Search and fetch are separate**: an exemption for search never lets `web_fetch` reach that origin, and the reverse.
-- **Proxy**: web tools ignore proxy variables such as `HTTP_PROXY` and `HTTPS_PROXY`. To use a proxy, set **Web proxy URL** (`tools.web_egress.proxy_url`) to an `http://` or `https://` proxy address without credentials or a path. It applies only to web tools. With **Web proxy DNS** at its default `local`, iCode reaches a site through the proxy at its IPv4 addresses only, so a site that has only IPv6 addresses fails with `proxy_ipv6_unsupported`. With `remote`, the proxy resolves the name and may reach such a site over IPv6. In either mode, a URL that names an IPv6 address directly, such as `https://[2001:db8::1]/`, cannot go through the proxy. Certificate settings from the environment, such as `SSL_CERT_FILE`, are still honored.
-- Host names may contain underscores, such as `http://search_box:8080`, in tool URLs, origin lists, and the proxy URL.
-
-For example, to use a SearXNG instance at `http://127.0.0.1:8080/search`, grant that endpoint in `custom_endpoints` and add `http://127.0.0.1:8080` to both `tools.web_search.private_origins` and `tools.web_search.http_origins`.
+For example, to use a local SearXNG instance at `http://127.0.0.1:8080/search`, grant it in `custom_endpoints` and add `http://127.0.0.1:8080` to both `tools.web_search.private_origins` and `tools.web_search.http_origins`.
 
 ### Use a fake-IP proxy
 
-Some proxies, such as Clash or Surge in TUN or fake-IP mode, answer DNS lookups with placeholder addresses in `198.18.0.0/15` and connect to the real site themselves. Those addresses are not public, so every web request fails with `private_address_blocked`, and the error adds a hint that names this setting. To use such a proxy:
+Proxies such as Clash or Surge in TUN/fake-IP mode return placeholder addresses in `198.18.0.0/15`, which fail with `private_address_blocked`. To use one:
 
-1. Set **Web proxy URL** (`tools.web_egress.proxy_url`) to the proxy's HTTP port, such as `http://127.0.0.1:7890`.
-2. Set **Web proxy DNS** (`tools.web_egress.proxy_dns`) to `remote`.
+1. Set `tools.web_egress.proxy_url` to the proxy's HTTP port (such as `http://127.0.0.1:7890`).
+2. Set `tools.web_egress.proxy_dns` to `remote`:
 
 ```yaml
 tools:
@@ -279,68 +241,28 @@ tools:
     proxy_dns: remote
 ```
 
-With `remote`, iCode sends the host name to the proxy, and the proxy decides which address it finally connects to. Blocking private and other non-public destinations for a name is then the proxy's job, not iCode's. iCode still applies every other rule: HTTPS only, the origin lists, redirect checks, and TLS certificate checks against the host name. It also still refuses URLs that name a non-public address directly, such as `https://127.0.0.1` or `https://localhost`, unless the origin is in `private_origins`. An IPv6 address written in a URL still cannot go through a proxy and fails with `proxy_ipv6_unsupported`.
+With `remote`, the proxy resolves hostnames and handles private-address filtering for resolved names (and can also reach IPv6-only sites through the proxy). iCode still enforces HTTPS-only, origin lists, TLS certificate checks, and blocks literal private URLs (such as `https://127.0.0.1` or `https://localhost`) unless the origin is listed in `private_origins`. iCode never switches to `remote` automatically.
 
-iCode never switches to `remote` on its own. Adding the fake-IP range to `private_origins` is not a substitute: the lists hold single origins, and exempting the range would also let names that resolve to your own network through.
+## Domain filtering, timeouts, and content limits
 
-## Filter search results by domain
-
-The agent can limit a search to `allowed_domains` or exclude `blocked_domains`, but not both at once. A domain also covers its subdomains. iCode always checks the results itself, and how much the provider helps depends on the provider:
-
-- Tavily and the Exa API filter by domain themselves.
-- Exa's public endpoint cannot filter, so iCode asks it for more results and keeps only the matching ones.
-- Other providers receive the filter as `site:` and `-site:` terms in the query.
-
-When the filter removes results, the search output reports how many.
-
-## Time limits and retries
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| Search `timeout_seconds` | 30 seconds | Deadline for the whole search call, including time spent waiting for a free connection slot |
-| Fetch `timeout_seconds` | 60 seconds | Deadline for the whole fetch call |
-
-Within a search, each remaining provider gets an equal share of the time left. A transient failure (a connection error, or HTTP 5xx, 408, or 429) is retried once within that share. A provider that runs out of time passes the search to the next provider in `fallback_chain`.
-
-Set these limits in the user `settings.yaml` (`tools.web_search.timeout_seconds` and `tools.web_fetch.timeout_seconds`, 1 to 120 seconds), or per agent under `tools.web_search` and `tools.web_fetch` in the profile.
-
-## Limits of fetched pages and search results
-
-- `web_fetch` reads one URL with GET. It accepts text, HTML, JSON, and XML. HTML is converted to Markdown after scripts, styles, forms, and hidden templates are removed. PDFs, images, and other binary files are refused, and the body of an error response is never returned.
-- The `prompt` the agent passes to `web_fetch` is shown to you and included with the page as a focus hint. No second model reads the page.
-- Same-site redirects (same scheme and port, with or without a `www.` prefix) are followed for up to 2 hops, each checked against the network rules. A redirect to another site is reported to the agent with the new URL, which it must fetch explicitly.
-- Responses are limited to 2 MiB, both as sent and after decompression. Web fetch and the Bing and DuckDuckGo adapters accept only gzip or uncompressed responses.
-- A fetched page returns at most 16,000 tokens by default (`tools.web_fetch.max_tokens`, up to 64,000). The agent can ask for less, but not more. Search output is limited to about 8,000 tokens.
-- Fetched pages are reused for 15 minutes (up to 64 pages and 16 MiB), and URLs that differ only in the `#fragment` share one copy.
-- Web search and web fetch share 3 simultaneous connections per agent, and an agent can make at most 20 searches in one continuous run (a pass), shared by the model requests and tool calls in it. A new pass, such as one after a steering message, resets the allowance; an ordinary request retry does not.
-- iCode does not run JavaScript, does not read `robots.txt`, and does not summarize pages. Use `denied_origins` to keep `web_fetch` away from specific origins. Each entry matches exactly one origin: it does not cover subdomains or the `www.` variant, so list each one you mean.
-
-Search results and page text come from outside sources. iCode marks them as untrusted data for the agent; check the source links before relying on important claims.
+- **Domain filtering**: Agents can pass `allowed_domains` or `blocked_domains` (not both; subdomains included) to `web_search`.
+- **Timeouts and retries**: Defaults are 30s for search and 60s for fetch (configurable from 1 to 120s in user settings or agent profiles). Transient connection errors and HTTP 5xx/408/429 retry once within the timeout budget.
+- **Content and size limits**: `web_fetch` uses GET for text, HTML (converted to Markdown), JSON, and XML; it does not run JavaScript and rejects binary files (PDFs, images). Cross-site redirects are not followed automatically—the new URL is returned to the agent. Responses cap at 2 MiB; outputs default to 16,000 tokens for `web_fetch` (`tools.web_fetch.max_tokens`, up to 64,000) and ~8,000 tokens for `web_search`.
+- **Untrusted external data**: Search results and fetched pages are marked as untrusted external data; verify critical claims against the source links.
 
 ## Provider-run web tools
 
-Some model services can run web tools themselves. When a model profile declares such a tool in its `chat_options`, for example `{"tools": [{"type": "web_search"}]}` or `{"tools": [{"type": "web_fetch"}]}`, the provider's tool takes over that name. If the agent also includes the matching iCode tool, the local tool is turned off for that run and iCode shows a notice once. Each name is separate: a provider-run `web_search` leaves a local `web_fetch` in place, and the reverse.
+If a model profile declares a server-side web tool in `chat_options` (such as DeepSeek Responses API's `tools: [{"type": "web_search"}]`; see [Chat Options](./chat-options.md)), the provider's tool takes over that name and disables the matching local tool for that run with a notice (leaving the other tool unaffected).
 
-Provider-run web tools run on the model provider's side, so iCode's approval rules and network settings do not apply to them. To use iCode's own tools instead, remove the declaration from the model's `chat_options`.
-
-### DeepSeek
-
-DeepSeek's Responses API supports a server-side `web_search` tool. To use it:
-
-- Model profile: provider "DeepSeek (OpenAI)", API style "Responses".
-- Add a `tools` row in **Chat Options** with the value `[{"type": "web_search"}]`.
-- Do not include local `web_search` in the agent's `tools.builtins`; if you do, iCode turns the local tool off for that run and shows a notice. `web_fetch` is unaffected.
-
-See the [DeepSeek Responses API guide](https://api-docs.deepseek.com/guides/responses_api/) for supported models, billing, and limits; you can also use the [DeepSeek Search API](#deepseek-search-api) above through the local `web_search` tool.
+Provider-run tools execute on the model provider's side and are not governed by iCode's approval or network rules. Remove the declaration from `chat_options` to use iCode's local tools instead.
 
 ## When web tools do not appear
 
-If iCode cannot set up an agent's web tools, for example because a key variable is missing or a custom endpoint is not granted, the agent still starts without them and iCode shows a warning that names the agent and the reason. If a key variable is missing or has changed, set it in the launch environment and restart iCode. For other configuration fixes, save the agent again or restart iCode.
+If setup fails (such as a missing key variable or ungranted custom endpoint), the agent still starts without web tools and shows a warning with the reason. Check that:
 
-Also check that:
-
-- The agent includes `web_search` or `web_fetch` in `tools.builtins`.
-- The tool's mode is not `off`: the profile's `tools.web_search.mode` or `tools.web_fetch.mode`, or, when the profile sets none, **Web search mode** or **Web fetch mode** in **Settings**.
+- `web_search` or `web_fetch` is enabled in `tools.builtins`.
+- The tool's mode is not `off` (in the agent profile or **Settings → Tools**).
+- Required API key environment variables are set before starting iCode.
 - The model profile does not declare a provider-run web tool with the same name.
 
-To see which tools are loaded, enter `/runtime` in the input field; see [Tool kinds and names](../../reference/tool-kinds-and-names.md).
+Enter `/runtime` to inspect loaded tools (see [Tool kinds and names](../../reference/tool-kinds-and-names.md)).

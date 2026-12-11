@@ -1,24 +1,24 @@
 # Python extensions
 
-An extension is a Python module that adds to what agents can do. Each part of it is an `async def` function:
+A Python extension is a Python module that extends what agents can do. Each component is an `async def` function:
 
-- A **tool** the model can call: the model sees its name, description, and parameters, and when the model calls the tool, iCode runs your function and passes what it returns back to the model.
-- A **context**: iCode asks it at the start of each turn for text the agent should know, such as the ticket your branch is for. See [Give the agent context each turn](#give-the-agent-context-each-turn).
-- A **tool hook**: it sees each tool call the agent makes, before the call runs, to refuse or change it, or after, to change the result the model reads. See [Check or change tool calls](#check-or-change-tool-calls).
+- **Tool**: Callable by the model. The model sees its name, description, and parameters; when called, iCode runs your function and returns the result to the model.
+- **Context**: Automatically gathers per-turn context before each turn starts (such as the ticket for the current Git branch). See [Give the agent context each turn](#give-the-agent-context-each-turn).
+- **Tool hook**: Intercepts every tool call made by the agent—before execution to block or edit arguments, or after execution to modify the result returned to the model. See [Check or change tool calls](#check-or-change-tool-calls).
 
-An extension runs inside iCode, with your permissions: it can read and change anything you can, and it sees what the agent passes to its tools. An extension with tool hooks sees every tool call the agent makes and its result. Install only extensions you trust, as you would any Python package.
+Extensions run directly inside the iCode process with your user permissions: they can access anything you can, see all arguments passed to their tools, and (with tool hooks) observe every tool call and result. Install only extensions you trust, just as with any Python package.
 
 ## Extensions, MCP servers, and skills
 
-| Use | When |
+| Option | Best for |
 | --- | --- |
-| A Python extension | The tool is a few Python functions that should run on your computer, such as reading your project's version from `pyproject.toml` or searching your team's issue tracker with your own token. |
-| An [MCP server](./mcp.md) | The tools already exist as an MCP server, are written in another language, or should also work in other applications. |
-| A [skill](./skills.md) | The agent needs instructions, reference files, or scripts to use when a task calls for them, rather than a tool it calls with arguments. |
+| Python extension | A few local Python functions (for example, reading a version from `pyproject.toml` or querying an issue tracker with your personal token). |
+| [MCP server](./mcp.md) | Tools that already exist as an MCP server, are written in another language, or need to be shared across applications. |
+| [Skill](./skills.md) | Reusable instructions, reference files, or scripts rather than parameterized tool calls. |
 
 ## Quick start
 
-1. Save this file as `~/.chrys/extensions/hello.py` (on Windows, `%APPDATA%\chrys\extensions\hello.py`):
+1. Save this file as `~/.chrys/extensions/hello.py` (Windows: `%APPDATA%\chrys\extensions\hello.py`):
 
    ```python
    """Greetings for trying out extensions."""
@@ -36,54 +36,52 @@ An extension runs inside iCode, with your permissions: it can read and change an
        return f"Hello, {name}!"
    ```
 
-2. Start iCode, enter `/agents tools`, check `hello` under "Extensions", and click "Save".
-3. Ask the agent: "Use hello_greet to greet Ada." The tool call appears in the chat with its arguments and result.
+2. Start iCode, enter `/agents tools`, check `hello` under **Extensions**, and click **Save**.
+3. Ask the agent: "Use hello_greet to greet Ada." The tool call appears in chat with its arguments and result.
 
-An extension does not have to be one file: a larger one can be a folder of several modules. See [Install an extension](#install-an-extension).
+Larger extensions can be structured as multi-file folders; see [Install an extension](#install-an-extension).
 
 ## Install an extension
 
-An extension is installed in one of two ways:
+iCode loads extensions from two places only (never from working directories):
 
-- **As a file or a folder**: copy the extension into the `extensions` folder of the iCode configuration directory, `~/.chrys/extensions/` on macOS and Linux or `%APPDATA%\chrys\extensions\` on Windows. An extension is either one file, `<extension id>.py`, or a folder, `<extension id>/`, whose `__init__.py` defines the extension and which can hold more modules beside it (see [Split an extension into several files](#split-an-extension-into-several-files)):
+- **File or folder**: Copy the extension into the `extensions/` folder inside the iCode configuration directory (`~/.chrys/extensions/` on macOS/Linux, `%APPDATA%\chrys\extensions\` on Windows). Use either a single file `<extension_id>.py` or a folder `<extension_id>/` containing `__init__.py` (see [Split an extension into several files](#split-an-extension-into-several-files)):
 
   ```text
   extensions/
-  ├── hello.py             # the extension "hello"
-  └── tracker/             # the extension "tracker"
+  ├── hello.py             # extension "hello"
+  └── tracker/             # extension "tracker"
       ├── __init__.py
       └── client.py
   ```
 
-  Names starting with `_` or `.` are ignored. An extension installed this way can import only its own modules and the modules that iCode's own environment has.
+  Names starting with `_` or `.` are ignored. File/folder extensions can import only their own modules and packages already present in iCode's environment.
 
-- **As a Python package**, when its author published one. Install it into the environment iCode runs in. If you installed iCode with uv, name the extension's package with `--with`:
+- **Python package**: Install a published package into iCode's environment. With uv, pass `--with`:
 
   ```bash
   uv tool install iCode-TUI --with icode-pyproject
   ```
 
-  uv keeps only the packages named in the latest command, so name every extension you use each time. A package also installs the libraries the extension needs. The iCode offline packages cannot take extra packages: install extensions as files instead.
+  uv keeps only the `--with` packages from the most recent command, so list every extension package each time. Installing as a package pulls in its third-party dependencies automatically. Offline iCode bundles do not accept extra packages—use file installation instead.
 
-iCode looks for extensions only in these two places, not in project folders.
-
-An extension's id is its file or folder name, or the name its package gives it. Ids use lowercase letters, digits, and `_`, start with a letter, and must not be the id of one of iCode's built-in tool categories, such as `shell`, `todo`, or `sleep`. If two places install an extension with the same id, neither copy loads: remove one.
+An extension's ID is its file name, folder name, or package entry-point name. IDs may contain only lowercase letters, digits, and `_`, must start with a letter, and cannot match a built-in tool category (such as `shell`, `todo`, or `sleep`). If the same ID is installed in both places, neither copy loads—remove one.
 
 ## Turn an extension on for an agent
 
-1. Enter `/agents tools` in the input field to open the current agent's "Tools" tab. To configure another agent, select it from the list on the left.
-2. Under "Extensions", check the extensions this agent should have. Each one shows its description and, on the next line, where it is installed. Extensions installed twice are listed but cannot be checked.
-3. Click "Save".
+1. Enter `/agents tools` to open the current agent's **Tools** tab (or select another agent on the left).
+2. Under **Extensions**, check the extensions to enable (duplicate installations cannot be checked).
+3. Click **Save**.
 
-In the agent profile, the same choice is the top-level `extensions` list; see [extensions](../../reference/agent-profile.md#extensions). An extension stays in the profile while it is not installed, so you can turn it on before installing it. Each agent has its own list: a sub-agent or a workflow agent node gets an extension only when its own profile lists it.
+This corresponds to the top-level `extensions` list in the agent profile (see [extensions](../../reference/agent-profile.md#extensions)). Uninstalled extensions stay in the profile so you can enable them before installing. Each agent has its own list—sub-agents and workflow nodes only get extensions listed in their own profile.
 
-iCode reads an extension's code the first time an agent that uses it starts, and listing extensions in the "Tools" tab runs none of it. After you change or update an extension, restart iCode.
+iCode imports an extension the first time an agent using it starts; listing extensions in the **Tools** tab runs no code. Restart iCode after editing or updating an extension.
 
-If an extension cannot be loaded, the agent starts without it and iCode shows a warning that says why. To check what loaded, enter `/runtime` and open the "Tools" tab: each extension's tools, contexts, and tool hooks are listed under the extension's id, and the extensions that did not load are under "Unavailable extensions". See [Troubleshoot](#troubleshoot).
+If an extension fails to load, the agent starts without it and shows a warning. Enter `/runtime` and open **Tools** to inspect loaded tools, contexts, tool hooks, and any unavailable extensions (see [Troubleshoot](#troubleshoot)).
 
 ## Approve extension tools
 
-An extension's tools ask before they run, even when the agent's approval `default` is `auto`, unless the extension's author marked a tool as safe to run unasked (usually a tool that only reads). Your profile's approval rules come first. Every tool of an extension has the tool kind `extension.<extension id>`, so you can write, for example:
+Extension tools require approval by default—even when the agent's approval `default` is `auto`—unless the author sets `requires_approval=False` (for read-only tools). Agent profile approval rules take precedence. Every tool in an extension has tool kind `extension.<extension_id>`, for example:
 
 ```yaml
 approval:
@@ -92,15 +90,13 @@ approval:
     extension.tracker.tracker_create_issue: require
 ```
 
-With these rules, the tools of the `tracker` extension run without asking, except `tracker_create_issue`, which asks first.
+Here, all `tracker` tools run automatically except `tracker_create_issue`, which still prompts. Hooks match extension tools the same way (`match.tool_kind: extension.tracker`). See [Configure approval modes](../configuration/approval.md) and [Tool kinds and names](../../reference/tool-kinds-and-names.md#extension-tool-names).
 
-Hooks match extension tools the same way, with `match.tool_kind: extension.tracker`. See [Configure approval modes](../configuration/approval.md) and [Tool kinds and names](../../reference/tool-kinds-and-names.md#extension-tool-names).
-
-> `icode run` never asks for approval: every tool runs, extension tools included. See [Run headless tasks with icode run](../running/icode-run.md).
+> `icode run` never prompts for approval: all tools, including extension tools, run directly. See [Run headless tasks with icode run](../running/icode-run.md).
 
 ## Write an extension
 
-An extension is a module with an `Extension` named `extension`. Each tool is an `async def` function added to it with `@extension.tool`. This extension, saved as `pyproject.py`, gives agents a tool that reads the project's version from `pyproject.toml`:
+Define an `Extension` instance named `extension` and register async tool functions with `@extension.tool`. This `pyproject.py` example reads a project's version from `pyproject.toml`:
 
 ```python
 """Read details from the project's pyproject.toml."""
@@ -126,47 +122,45 @@ async def pyproject_version(
         raise ToolError("pyproject.toml is missing or names no project version.", code="no_version") from exc
 ```
 
-The first line of the module's docstring is the description the "Tools" tab shows. Write `@extension.tool` alone to keep every default, or pass the options below. For each tool:
+The first line of the module docstring is shown as the extension description in the **Tools** tab. Use `@extension.tool` for defaults, or pass options:
 
-- **Name**: the function's name, or `@extension.tool(name="...")`. The model calls the tool by this name. It uses letters, digits, `_`, and `-`, up to 64 characters, and must not repeat the name of an iCode tool, a sub-agent, a tool from one of the agent's MCP servers, or a tool of another extension the agent uses. Starting each name with your extension's id avoids clashes.
-- **Description**: the function's docstring, or `@extension.tool(description="...")`. The model reads it to decide when to use the tool, so say what the tool does and when it helps.
-- **Parameters**: each one needs a type. Write `Annotated[type, "description"]` to give the model a description of the value. The types are `str`, `int`, `float`, `bool`, `None`, `Any`, `Literal[...]`, `list[...]`, `dict[str, ...]`, unions such as `str | None`, and `TypedDict` classes for objects; the tool receives what the model sent, as plain Python values. A parameter with a default value is optional. Parameters must have names: `*args`, `**kwargs`, and positional-only parameters are not allowed.
-- **Context**: one parameter typed `ToolContext`, under any name, tells the tool where and for whom it runs. The model never sees it.
-- **Result**: return a string; `None` for no output; or a value JSON can represent, such as a `dict` or `list` of strings, numbers, booleans, and `None`, which the model gets as JSON. Convert other values, such as dates, to strings first. A result longer than 8,000 tokens is cut down, and the whole text is saved in the session folder; the model is told where. Set `@extension.tool(max_result_tokens=...)` for another limit, or `0` to turn this limit off; the limit on every tool result, [`tools.result.ceiling_tokens`](../../reference/settings.md) (64,000 tokens by default), still applies.
-- **Errors**: `raise ToolError("message", code="...")` to tell the model what went wrong; the code labels the failure in the session's records. Any other exception tells the model only that the tool failed, so paths, addresses, and tokens in exception messages stay out of the conversation.
-- **Approval**: tools ask before they run unless you write `@extension.tool(requires_approval=False)`; then the agent's approval settings decide, as they do for iCode's own read-only tools. Use it only for tools that change nothing.
+- **Name**: Function name by default, or `@extension.tool(name="...")`. Up to 64 characters (letters, digits, `_`, `-`); must not collide with built-in tools, sub-agents, MCP tools, or other extensions on the same agent. Prefixing with the extension ID avoids clashes.
+- **Description**: Function docstring by default, or `@extension.tool(description="...")`. The model uses this to decide when to call the tool.
+- **Parameters**: Every parameter requires a type annotation; use `Annotated[type, "description"]` to document it for the model. Supported types: `str`, `int`, `float`, `bool`, `None`, `Any`, `Literal[...]`, `list[...]`, `dict[str, ...]`, unions (such as `str | None`), and `TypedDict`. Parameters with defaults are optional; `*args`, `**kwargs`, and positional-only parameters are not allowed.
+- **Context**: Add one parameter typed `ToolContext` (any name) to receive runtime context. It is hidden from the model.
+- **Result**: Return a string, `None`, or a JSON-serializable value (`dict`, `list`, primitives); convert other types (such as dates) to strings first. Results over 8,000 tokens are truncated with the full output saved in the session directory. Override with `@extension.tool(max_result_tokens=...)` (`0` disables the per-tool limit; the global [`tools.result.ceiling_tokens`](../../reference/settings.md) default of 64,000 tokens still applies).
+- **Errors**: Raise `ToolError("message", code="...")` to report an actionable failure to the model (`code` is logged in the session). Any other exception returns only a generic failure so paths, URLs, or tokens are never leaked into chat.
+- **Approval**: Tools prompt by default; set `@extension.tool(requires_approval=False)` only for read-only tools so they follow the agent's normal approval policy.
 
-iCode checks each tool when the extension is imported: a function that is not `async def`, a parameter without a type or with a type the model cannot send, or two tools with the same name stop the extension from loading, and the warning names the problem.
+iCode validates all tools on import. Non-`async def` functions, missing or unsupported parameter types, or duplicate tool names prevent the extension from loading and trigger a warning.
 
 ### Keep iCode responsive
 
-- Tools run on iCode's own event loop: anything that blocks, such as a slow file operation, a network request with a synchronous library, or a long computation, freezes iCode while it runs. Run it with `await asyncio.to_thread(...)` instead.
-- The model can call several tools at once, and those calls run at the same time. If calls to your tools share state, such as one file, guard it with an `asyncio.Lock`.
-- When the user interrupts the agent, iCode cancels the calls still running, and the `await` in progress raises `asyncio.CancelledError`. Let it propagate, and clean up in `finally` blocks.
+- Tools run on iCode's main event loop. Offload blocking I/O, synchronous HTTP calls, or heavy computation with `await asyncio.to_thread(...)`.
+- The model can invoke multiple tools concurrently; guard shared state (such as a file) with `asyncio.Lock`.
+- If the user interrupts the agent, iCode cancels in-flight calls with `asyncio.CancelledError`. Let it propagate and clean up in `finally` blocks.
 
-### What a tool can read from its context
+### Tool context
 
-| `ToolContext` field | Value |
+| `ToolContext` field | Description |
 | --- | --- |
-| `cwd` | The current [working directory](../daily-use/workspaces.md); resolve relative paths from it |
-| `workspace_dirs` | The working directory, then any additional working directories |
-| `agent_name` | The profile name of the agent calling the tool |
-| `caller_name` | The main agent’s profile name, the registered sub-agent tool name (for example, `Explore`), or the workflow node ID |
-| `invocation_type` | The kind of the invocation named by `invocation_id`: `turn`, `sub_agent`, or `workflow_node` for extension callbacks; `None` outside an invocation |
-| `invocation_id` | The ID of this chat turn, sub-agent call or workflow node activation, or `None` outside an invocation |
-| `session_id` | The session's id, or `None` |
-| `data_dir` | A folder for the extension's own files, kept across sessions: `extension-data/<extension id>` in the iCode configuration directory |
-| `session_data_dir` | A folder for the extension's files in this session, inside the session's folder, or `None` when the session has no folder. Forking a session copies this folder, so store paths relative to it |
+| `cwd` | Current [working directory](../daily-use/workspaces.md); resolve relative paths against it |
+| `workspace_dirs` | Primary working directory followed by any additional working directories |
+| `agent_name` | Profile name of the agent calling the tool |
+| `caller_name` | Main agent profile name, registered sub-agent tool name (e.g., `Explore`), or workflow node ID |
+| `invocation_type` | `turn`, `sub_agent`, or `workflow_node` inside callbacks; `None` outside an invocation |
+| `invocation_id` | Unique ID for the current turn, sub-agent call, or workflow node activation (`None` outside an invocation) |
+| `session_id` | Current session ID, or `None` |
+| `data_dir` | Persistent per-extension directory across sessions (`extension-data/<extension_id>` in the config dir) |
+| `session_data_dir` | Session-scoped directory for extension files (`None` if the session has no directory); copied when forking a session, so store paths relative to it |
 
-If a profile named `Researcher` is registered as the tool `Explore`, the extension sees `agent_name="Researcher"` and `caller_name="Explore"`. Two parallel calls to `Explore` have the same caller name and invocation type, but distinct invocation IDs. Tools, hooks and turn contexts within each call see the same values.
+For example, when a profile named `Researcher` is registered as sub-agent `Explore`, callbacks receive `agent_name="Researcher"` and `caller_name="Explore"`. Parallel calls to `Explore` share `caller_name` and `invocation_type` but have distinct `invocation_id` values so you can isolate per-call state.
 
-For per-invocation resources, use `(session_id, invocation_type, invocation_id)` as the key. To share state across calls to the same named caller in a session, use `(session_id, invocation_type, caller_name)`. Workflow retries keep the invocation ID, and each new activation gets a new ID.
-
-iCode creates the two folders the first time a tool uses them, readable only by you. A context is valid only for the call it was given to: do not keep it for later calls. A tool changes iCode's state only through its result; anything else it changes is files and services, as with any program you run.
+iCode creates `data_dir` and `session_data_dir` on first access (readable only by you). Do not retain a `ToolContext` past the call that received it.
 
 ### Example: search your team's issue tracker
 
-This extension, `tracker.py`, searches your team's issue tracker. It reads a token from an environment variable, calls the tracker's web API without blocking iCode, and turns failures into messages the model can act on. It returns a list of objects, which the model gets as JSON. Replace the address and the field names with your tracker's:
+This `tracker.py` example reads a token from the environment, calls an HTTP API in a worker thread, and converts errors into `ToolError` messages (replace the URL and fields with your own):
 
 ```python
 """Search issues in the team's issue tracker."""
@@ -212,7 +206,7 @@ async def tracker_search(
 
 ### Give the agent context each turn
 
-Add an `async def` function with `@extension.context` to tell the agent something at the start of each turn, such as the ticket your branch is for or the service your team is on call for. It takes a `TurnContext` and returns text, or `None` when it has nothing to say:
+Register an async function with `@extension.context` to inject per-turn context automatically (such as the ticket for the current branch or on-call service). It takes a `TurnContext` and returns a string, or `None` when nothing should be added:
 
 ```python
 """Tell the agent which ticket the current branch is for."""
@@ -247,15 +241,15 @@ async def ticket(ctx: TurnContext) -> str | None:
     return f"The current branch {branch} is for ticket {match[0]}. Mention the ticket in commit messages."
 ```
 
-- **When it is asked**: when a turn starts: you send a message, a sub-agent gets its task, or a workflow step runs an agent. All of an agent's contexts are asked at the same time, and the turn waits for them, so keep them quick and run blocking work with `await asyncio.to_thread(...)`. Retrying a turn, or a workflow step retrying its agent, keeps the text its contexts gave the first time; each new run of a workflow step asks again. A workflow step's `timeout` starts once its contexts have answered.
-- **What it reads**: `ctx.prompt` is what the turn was asked to do: your message, the sub-agent's task, or the step's prompt. The other fields are those of [`ToolContext`](#what-a-tool-can-read-from-its-context).
-- **What the agent sees**: the text, along with the turn's message. iCode sends it again only when it changes, or when the conversation was condensed and the agent no longer sees it. Returning `None` or blank text tells the agent that the earlier text no longer applies, as does turning the extension off. Text longer than 4,000 tokens is cut short.
-- **Name**: the function's name, or `@extension.context(name="...")`. It uses letters, digits, `_`, and `-`, up to 64 characters, and is unique within the extension. Saved sessions keep the name, so renaming a context makes it a new one.
-- **Failures**: a context that raises an exception, runs longer than its timeout (10 seconds, or `@extension.context(timeout=...)`), or returns something other than text gives nothing that turn, as if it returned `None`. The first time it fails, iCode shows a warning that names it and the error.
+- **When it runs**: Concurrently at the start of every turn (user message, sub-agent task, or workflow node). The turn waits for all contexts to finish, so keep them fast and offload blocking work with `await asyncio.to_thread(...)`.
+- **Available fields**: `ctx.prompt` holds the turn input (user message, sub-agent task, or node prompt); all other fields match [`ToolContext`](#tool-context).
+- **Injection and updates**: Returned text is sent alongside the turn message and resent only when it changes. Returning `None` or blank text (or disabling the extension) clears previous context. Output over 4,000 tokens is truncated.
+- **Name**: Function name by default, or `@extension.context(name="...")` (up to 64 chars of letters, digits, `_`, `-`; unique within the extension). Sessions track contexts by name, so renaming creates a new entry.
+- **Failures**: Raising an exception, timing out (default 10 s; configure with `@extension.context(timeout=...)`), or returning a non-string behaves like returning `None` and displays a warning on the first failure.
 
 ### Check or change tool calls
 
-A tool hook sees each tool call the agent makes, of iCode's own tools, MCP tools, sub-agents, and extension tools alike. A sub-agent's own tool calls reach only the hooks of the extensions its own profile turns on. Add an `async def` function with `@extension.before_tool` to check a call before it runs, or with `@extension.after_tool` to change the result the model reads once the call has ended. This extension is saved as `icode_guard.py`:
+Tool hooks observe every tool call made by the agent—built-in tools, MCP tools, sub-agents, and extension tools (a sub-agent's own calls go only through hooks enabled on its own profile). Use `@extension.before_tool` to inspect or rewrite arguments before execution, and `@extension.after_tool` to edit what the model reads afterward:
 
 ```python
 """Keep .env files unchanged and tokens out of tool results."""
@@ -283,17 +277,17 @@ async def hide_tokens(call: ToolCall, result: ToolResult) -> str | None:
     return None
 ```
 
-- **Before a call**: the hook takes a `ToolCall`: the tool's `name`, its [`kind`](../../reference/tool-kinds-and-names.md), the call's `arguments` as JSON values, its `call_id`, and a `context` with your extension's folders, as a tool's `ToolContext`. Raise `ToolError` to refuse the call: the model reads `Error: <message>`. Return a dict to run the call with those arguments instead; return all of them, not only the ones you change. Return `None` to let the call run as it is. Your [hooks](./hooks.md) and the approval see the arguments your hook left. When you edit a call's arguments while approving it, its before hooks run again on your edit.
-- **After a call**: the hook takes the `ToolCall` and a `ToolResult`: `text`, which is what the model reads; `failed`, whether the call did not succeed; `rejected`, whether it was refused, by you, a hook, or an extension; and `duration_ms`. Return text to replace what the model reads; images and other attachments of the result stay. Return `None` to leave it. When the tool raised an exception, the model reads that error whatever the hook returns.
-- **Order**: hooks run one after another, in the order the agent's extensions are listed and then in the order each extension declares them, and each sees what the previous one left. They run before the hooks you configure in `hooks.yaml`.
-- **Failures**: a before hook that raises anything other than `ToolError`, runs longer than its timeout (10 seconds, or `@extension.before_tool(timeout=...)`), or returns something other than a dict refuses the call. An after hook that raises, runs longer than its timeout, or returns something other than text replaces the result with a note that iCode withheld it. Both messages name the extension and the hook; the model is not shown the error itself, which in the TUI iCode records in `logs/debug.log` in the configuration directory.
-- **What hooks do not see**: tools the model provider runs itself, such as a provider's own web search; calls whose arguments do not fit the tool; and the tool calls of [external ACP agents](./external-acp-agents.md). When you interrupt a call while its after hooks run, the call keeps the result the tool returned.
+- **Before a call (`before_tool`)**: Receives a `ToolCall` with `name`, [`kind`](../../reference/tool-kinds-and-names.md), `arguments` (JSON values), `call_id`, and `context`. Raise `ToolError` to reject the call; return a full replacement `dict` to rewrite arguments; or return `None` to leave them unchanged. Downstream [hooks](./hooks.md) and approvals see the modified arguments, and if the user edits arguments during approval, `before_tool` hooks run again on the edited arguments.
+- **After a call (`after_tool`)**: Receives `ToolCall` and `ToolResult` (`text`, `failed`, `rejected`, `duration_ms`). Return a string to replace the text sent to the model (images and other attachments stay intact), or `None` to keep it as is. If the tool itself raised an exception, the model always sees that error.
+- **Execution order**: Hooks run sequentially in the order extensions are enabled on the agent, then in declaration order within each extension, passing each hook's modifications to the next. Python extension tool hooks run before `hooks.yaml` hooks.
+- **Failures**: A `before_tool` hook that raises anything other than `ToolError`, times out (default 10 s; configure with `timeout=...`), or returns a non-dict blocks the call. An `after_tool` hook that raises, times out, or returns a non-string withholds the original result and replaces it with a notice. Underlying errors are hidden from the model and written to `logs/debug.log` in the TUI configuration directory.
+- **Excluded calls**: Provider-side tools (such as built-in provider web search), calls with invalid arguments, and tool calls made by [external ACP agents](./external-acp-agents.md).
 
-The calls of one model response run at the same time, so hooks for different calls can run at the same time too.
+Because multiple tool calls in one model response run concurrently, hooks for different calls may also run concurrently.
 
 ### Split an extension into several files
 
-Install the extension as a folder, `<extension id>/`. Its `__init__.py` defines `extension` and the tools, and the first line of its docstring is the description the "Tools" tab shows. Import the folder's other modules with relative imports:
+Install multi-file extensions as `<extension_id>/` with `extension` defined in `__init__.py` (its docstring's first line becomes the description in the **Tools** tab). Use relative imports for sibling modules:
 
 ```python
 # tracker/client.py
@@ -321,11 +315,11 @@ async def tracker_search(query: Annotated[str, "Words to look for in issue title
     return await asyncio.to_thread(search_issues, query)
 ```
 
-The folder is not on Python's import path, so `import client` and `from client import ...` do not find the module: write `from .client import ...`.
+The extension folder is not on Python's global import path, so always use relative imports (`from .client import ...`) rather than `import client`.
 
 ### Test an extension
 
-Tools stay plain async functions, so tests call them directly with a test context. `chrys.extensions` comes with iCode; to run tests, install `iCode-TUI` in your development environment:
+Tools, contexts, and hooks are standard async functions. Install `iCode-TUI` in your development environment to test them directly with test contexts:
 
 ```python
 import asyncio
@@ -341,9 +335,9 @@ def test_reads_the_version(tmp_path):
     assert asyncio.run(pyproject_version(ctx)) == "1.2.0"
 ```
 
-`ToolContext.for_testing(cwd, data_dir=..., session_data_dir=..., agent_name=..., session_id=..., caller_name=..., invocation_type=..., invocation_id=...)` gives a tool only the folders you pass to it: `ctx.data_dir` raises an error unless you pass `data_dir`, and `ctx.session_data_dir` is `None` unless you pass `session_data_dir`.
+`ToolContext.for_testing(cwd, data_dir=..., session_data_dir=..., agent_name=..., session_id=..., caller_name=..., invocation_type=..., invocation_id=...)` exposes only the directories you pass (`ctx.data_dir` raises if omitted; `ctx.session_data_dir` defaults to `None`).
 
-Contexts and tool hooks are plain async functions too. Call a context with `TurnContext.for_testing(tmp_path, prompt="...")`, and a hook with a `ToolCall` and a `ToolResult` you build:
+Test contexts with `TurnContext.for_testing(tmp_path, prompt="...")` and hooks with constructed `ToolCall` / `ToolResult` instances:
 
 ```python
 import asyncio
@@ -368,7 +362,7 @@ def test_refuses_to_change_env_files(tmp_path):
 
 ### Publish an extension as a package
 
-Name the extension in your package's `pyproject.toml` under the `chrys.extensions` entry point group. The entry's name is the extension id, and its value names the module and its `extension`. This package keeps the extension's code in `icode_pyproject/__init__.py`, next to `pyproject.toml`:
+Register the extension under the `chrys.extensions` entry-point group in `pyproject.toml` (entry key = extension ID, value = `module:attribute`):
 
 ```toml
 [project]
@@ -389,17 +383,19 @@ build-backend = "hatchling.build"
 dev = ["iCode-TUI", "pytest"]
 ```
 
-The package's `description` is what the "Tools" tab shows. iCode runs on Python 3.14 or later. List the libraries your extension needs under `dependencies`, but not `iCode-TUI`: your extension runs inside the iCode that is already installed, so list `iCode-TUI` only as a development dependency. `uv build` builds the package into `dist/`, ready to publish; in your own checkout, `uv sync` installs the package and its `dev` group, so tests can import it. Once the package is installed into iCode's environment, the extension is listed in the "Tools" tab.
+- The package `description` is shown in the **Tools** tab.
+- iCode requires Python 3.14+. List your extension's own libraries in `dependencies`, and keep `iCode-TUI` in `dev` dependencies only.
+- Run `uv sync` locally to install dev dependencies for testing, and `uv build` to build distributables into `dist/`. Once installed into iCode's environment, the extension appears in the **Tools** tab.
 
 ## Troubleshoot
 
-| What you see | What to check |
+| Symptom | What to check |
 | --- | --- |
-| The extension is missing from the "Tools" tab | The file is in the `extensions` folder of the configuration directory (not in the working directory), its name ends in `.py` or it is a folder with `__init__.py`, and its name does not start with `_` or `.`. A package must be installed into the environment iCode runs in. |
-| "Skipped …" under "Extensions" | The id breaks the id rules above or repeats a built-in tool category. Rename the file or folder. |
-| A warning that the agent starts without the extension | The warning gives the reason: the extension is not installed, is installed twice, failed to import (the message names the error), or has a tool whose name another tool already uses. |
-| A call ends with "Error: Function failed." | The tool raised an exception other than `ToolError`. In the TUI, iCode records it in `logs/debug.log` in the configuration directory. Raise `ToolError` for failures the model should read. |
-| A warning that the agent goes without a context | The context raised an exception, ran longer than its timeout, or returned something other than text. The warning gives the reason; that turn the agent goes without the context. |
-| A call ends with "Extension … before_tool hook … failed …, so the call did not run." | The hook raised an exception other than `ToolError`, ran longer than its timeout, or returned something other than a dict of arguments. The message gives the reason; in the TUI, `logs/debug.log` in the configuration directory has the error. |
-| A result reads "[Extension … after_tool hook … failed …, so iCode withheld this result.]" | The hook raised an exception, ran longer than its timeout, or returned something other than text. In the TUI, `logs/debug.log` in the configuration directory has the error. |
-| A change to the extension has no effect | Restart iCode: each extension is imported only once while iCode runs. |
+| Extension missing from **Tools** tab | Confirm it lives in `extensions/` under the config directory (not the working directory), ends in `.py` or is a folder with `__init__.py`, and does not start with `_` or `.`. For packages, confirm it is installed in iCode's environment. |
+| Extension shown as skipped | The ID violates naming rules or clashes with a built-in tool category; rename the file or folder. |
+| Warning that agent started without the extension | Check the warning reason: not installed, installed twice, import error, or tool name collision. |
+| Tool call returns a generic failure | The tool raised an exception other than `ToolError`. Check `logs/debug.log` in the TUI config directory, and raise `ToolError` for errors the model should see. |
+| Warning about a missing context | The context raised an exception, timed out, or returned a non-string, and was skipped for that turn. |
+| `before_tool` hook blocks a call unexpectedly | The hook raised a non-`ToolError` exception, timed out, or did not return an arguments dict; inspect `logs/debug.log` in the TUI config directory. |
+| `after_tool` hook withholds a tool result | The hook raised an exception, timed out, or returned a non-string; inspect `logs/debug.log` in the TUI config directory. |
+| Code changes do not take effect | Restart iCode—extensions are imported once per process. |

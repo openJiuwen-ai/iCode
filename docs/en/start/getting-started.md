@@ -1,42 +1,40 @@
 # Getting started with iCode
 
-This tutorial shows how to install iCode, configure a model, and use agents to complete a development task in a project.
-
-Enter `/workspace new <name>` to create a workspace for related folders and conversations. The bottom status bar shows the current workspace, and the sidebar **Workspace** page groups conversations by workspace. Its conversation list refreshes when you reopen the sidebar or return from a workflow.
+This tutorial walks through installing iCode, configuring a model, and using agents to complete a development task in a project.
 
 ## 1. Install iCode
 
-Install iCode with [uv](https://docs.astral.sh/uv/getting-started/installation/). If Python 3.14 is not on your system, uv downloads it for you:
+Install iCode with [uv](https://docs.astral.sh/uv/getting-started/installation/). If Python 3.14 is not installed, uv downloads it automatically:
 
 ```shell
 uv tool install iCode-TUI
 ```
 
-To upgrade later, run `uv tool upgrade iCode-TUI`; when a newer version is out, the iCode welcome screen tells you so. To remove iCode, run `uv tool uninstall iCode-TUI`.
+- **Upgrade**: Run `uv tool upgrade iCode-TUI` (the welcome screen also alerts you when a newer version is available).
+- **Remove**: Run `uv tool uninstall iCode-TUI`.
+- **Prerequisites**: Windows (x64) and Linux (x86-64 / ARM64, glibc 2.27+) need no extra setup. On Apple silicon Macs, run `xcode-select --install` first so uv can build a native dependency.
 
-Windows (x64) and Linux (x86-64 or ARM64, glibc 2.27 or later) need nothing else. On a Mac with Apple silicon, first install the Xcode Command Line Tools with `xcode-select --install`; uv uses them to build one dependency during installation.
-
-If you used an iCode offline package before, remove it first with `icode uninstall` (see [Uninstall iCode](#uninstall-icode)). If your version does not have that command, delete the folder it unpacked into: `~/Library/Application Support/pyapp/chrys` on macOS, `~/.local/share/pyapp/chrys` on Linux (or `$XDG_DATA_HOME/pyapp/chrys` if you set `XDG_DATA_HOME`), or `%LOCALAPPDATA%\pyapp\data\chrys` on Windows. Then delete `~/.local/bin/chrys` on macOS or Linux, or the `%LOCALAPPDATA%\chrys\bin` folder on Windows.
-
-If uv reports that `icode` already exists, an earlier iCode offline install or another program with the same name is in the way. If it is an iCode offline install, remove it as described above, then run the install command again.
+If you previously installed an iCode offline package (or uv reports that `icode` already exists), uninstall the offline version first with `icode uninstall` (see [Uninstall iCode](#uninstall-icode)), then run the uv install again.
 
 ### Offline packages
 
-On an Intel Mac, Windows on Arm, an older Linux, or a device without internet access, use the prebuilt offline packages from [iCode Releases](https://github.com/openJiuwen-ai/iCode/releases) instead. The packages include Python and every dependency, so you do not need to install Python separately.
+On Intel Macs, Windows on Arm, older Linux distributions, or offline machines, use the prebuilt offline packages from [iCode Releases](https://github.com/openJiuwen-ai/iCode/releases). They bundle Python and all dependencies.
 
-The install script picks the package for your computer, checks the download and installs it. Run the same command again later to upgrade. On macOS or Linux:
+**Using the install script** (selects your platform, verifies the download, and installs; rerun the same command to upgrade):
+
+On macOS or Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/openJiuwen-ai/iCode/main/scripts/install.sh | sh
 ```
 
-On Windows, in PowerShell:
+On Windows (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/openJiuwen-ai/iCode/main/scripts/install.ps1 | iex
 ```
 
-The script downloads from GitHub, and from GitCode if GitHub fails. If GitHub is slow or unreachable where you are, get the script from GitCode and download from there:
+The script downloads from GitHub and falls back to GitCode on failure. To fetch and download directly from GitCode:
 
 ```bash
 curl -fsSL https://raw.gitcode.com/openJiuwen/iCode/raw/main/scripts/install.sh | sh -s -- --source gitcode
@@ -46,15 +44,13 @@ curl -fsSL https://raw.gitcode.com/openJiuwen/iCode/raw/main/scripts/install.sh 
 $env:ICODE_SOURCE = "gitcode"; irm https://raw.gitcode.com/openJiuwen/iCode/raw/main/scripts/install.ps1 | iex
 ```
 
-To install a particular version, end the command with `| sh -s -- --version 0.29.1` instead of `| sh`. On Windows, run `$env:ICODE_VERSION = "0.29.1"` first. A setting made with `$env:` lasts until you close that PowerShell window.
+To pin a specific version, replace `| sh` with `| sh -s -- --version 0.29.1` on macOS/Linux, or run `$env:ICODE_VERSION = "0.29.1"` first on Windows (applies to the current PowerShell session).
 
-On macOS and Linux, passing an empty value to `--version` or `--source` (for example, `--version ""` or `--source=`) stops installation with an error. If you pass a shell variable to either option, make sure it contains a value.
-
-To install by hand instead, download the package for your platform and follow the steps below. In the commands, `<version>` and `<architecture>` are placeholders. Replace them with the actual values in the downloaded filename.
+**Manual installation**: Download the package for your platform and replace `<version>` and `<architecture>` with the values from the filename.
 
 #### macOS
 
-Choose `icode-macos-aarch64-v<version>-offline.tar.gz` for Apple silicon or `icode-macos-x86_64-v<version>-offline.tar.gz` for Intel, then run the following in your download directory:
+Download `icode-macos-aarch64-v<version>-offline.tar.gz` (Apple silicon) or `icode-macos-x86_64-v<version>-offline.tar.gz` (Intel), then run:
 
 ```bash
 tar xzf icode-macos-<architecture>-v<version>-offline.tar.gz
@@ -64,7 +60,7 @@ chmod +x ./icode
 
 #### Linux
 
-Choose `icode-linux-x86_64-v<version>-offline.tar.gz` or `icode-linux-aarch64-v<version>-offline.tar.gz` for your processor, then run the following in your download directory:
+Download `icode-linux-x86_64-v<version>-offline.tar.gz` (glibc 2.17+) or `icode-linux-aarch64-v<version>-offline.tar.gz` (glibc 2.18+; musl-only distros such as Alpine are not supported), then run:
 
 ```bash
 tar xzf icode-linux-<architecture>-v<version>-offline.tar.gz
@@ -72,17 +68,15 @@ chmod +x ./icode
 ./icode install
 ```
 
-The Linux x86-64 package requires glibc 2.17 or later, and the ARM64 package requires glibc 2.18 or later. Distributions that provide only musl, such as Alpine Linux, are not supported by the prebuilt packages.
-
 #### Windows
 
-Download and extract `icode-windows-x86_64-v<version>-offline.zip`, or `icode-windows-aarch64-v<version>-offline.zip` on Windows on Arm. Open PowerShell, go to the extracted directory, and run:
+Download and extract `icode-windows-x86_64-v<version>-offline.zip` (or `aarch64` for Windows on Arm), open PowerShell in the extracted folder, and run:
 
 ```powershell
 .\icode.exe install
 ```
 
-The installer attempts to add iCode to the current user's `PATH`. Open a new terminal after installation.
+The installer adds iCode to your user `PATH`. Open a new terminal once finished.
 
 ### Verify the installation
 
@@ -90,171 +84,134 @@ The installer attempts to add iCode to the current user's `PATH`. Open a new ter
 icode --version
 ```
 
-The command should print the iCode version number. If you installed with uv and your terminal cannot find `icode`, run `uv tool update-shell` and open a new terminal.
+This should print the installed version. If `icode` is not found:
 
-With an offline package, if your system cannot find `icode` on macOS or Linux, add `~/.local/bin` to `PATH` as the installer instructs. If the installer reported that `~/.local/bin/icode` already exists, that command starts another program; use `chrys` instead. On Windows, open a new terminal; if the installer reported that updating the user PATH failed, add `%LOCALAPPDATA%\chrys\bin` to your user `PATH` manually.
+- **uv install**: Run `uv tool update-shell` and open a new terminal.
+- **Offline package**: On macOS/Linux, add `~/.local/bin` to `PATH` (if another `icode` command already exists, use `chrys` instead). On Windows, open a new terminal or add `%LOCALAPPDATA%\chrys\bin` to your user `PATH`.
 
 ### Uninstall iCode
-
-Run:
 
 ```shell
 icode uninstall
 ```
 
-If you installed an offline package, the command lists what it will remove: the `icode` and `chrys` commands and the files the package unpacked. It removes them once you confirm. On Windows, it also removes iCode from your user `PATH`, and the last files go a moment after the command exits. The package you downloaded stays where you saved it.
+- **Offline package**: Lists and removes the `icode`/`chrys` commands and unpacked files (and removes iCode from user `PATH` on Windows). Downloaded archives remain untouched.
+- **uv install**: Prints the `uv tool uninstall iCode-TUI` command to run.
 
-If you installed with uv, the command only shows what to run: `uv tool uninstall iCode-TUI`.
+iCode stores its settings, API keys, model profiles, agents, skills, and sessions in `~/.chrys` (`%APPDATA%\chrys` on Windows) by default. Uninstalling keeps this directory. To remove data and sessions as well, run:
 
-iCode keeps its data in `~/.chrys` (`%APPDATA%\chrys` on Windows): your settings, API keys, model profiles, agents, skills, sessions and more. Uninstalling keeps this folder. To delete it and everything in it as well, run `icode uninstall --purge`; if you save sessions in another folder, the `sessions` folder there is deleted too, unless that folder is set as a relative path: a relative sessions folder is left in place and the command tells you where it is. If you installed with uv, do this before `uv tool uninstall`, while the `icode` command still exists. Add `--yes` to skip the confirmation.
+```shell
+icode uninstall --purge
+```
+
+If you configured a custom session directory: when set to an **absolute path**, `--purge` also deletes its `sessions` subdirectory outside the config directory; when set to a **relative path**, those sessions stay in place. Add `--yes` to skip confirmation. If you installed with uv, run `icode uninstall --purge` before `uv tool uninstall iCode-TUI`.
 
 ## 2. Start iCode in a working directory
 
-Start this tutorial in a project managed with Git or one that you can safely restore. Before asking an agent to modify files, save any unsaved content and record existing changes with a Git commit. This lets you distinguish the agent's changes and restore the previous state if needed.
+Use a Git-tracked project or a directory you can safely restore. Save any unsaved files and commit existing changes before asking an agent to edit code so you can review or revert changes easily.
 
-In a terminal, go to the working directory and start iCode:
+Navigate to your project directory and launch iCode:
 
 ```shell
 cd <working-directory>
 icode
 ```
 
-Replace `<working-directory>` with the actual path to your project. To switch directories after startup, see [Working directory](../guides/daily-use/workspaces.md).
-
-iCode first prints `Starting iCode...` and shows a loading screen while it gets ready. When the main screen appears, it keeps showing that it is loading until the agent is ready.
+Replace `<working-directory>` with your project path. To switch directories or organize workspaces after launch, see [Working directory](../guides/daily-use/workspaces.md).
 
 ## 3. Configure a model
 
-1. Press **F4** or click `f4 Models` at the bottom of the screen to open the **Model Configuration** dialog.
-2. Click **New**.
-3. Enter a **Profile Name** of your choice, such as `My Model`.
-4. In the **Model Options** section, select the **Provider** and **API Style**. Only OpenAI and DeepSeek (OpenAI) provide an API Style option. Before configuring it, check the model service's documentation for supported APIs and follow its recommendation when choosing **Chat Completions** or **Responses**. If the service supports only one API, select its corresponding style; if it supports both, choose according to the service's recommendation or your needs.
-5. Enter the model ID in the **Model** field, and fill in the **Base URL** and **API Key** fields as required by the model service. These field names start with the selected provider, for example **OpenAI Model**.
-6. Set **Max Context Window** and the **Max Output Tokens** field according to the model provider's documentation.
-7. Save the profile and close the dialog. If no model profile was previously available, this profile automatically becomes the active model profile.
+1. Press **F4** or click `f4 Models` in the bottom status bar to open **Model Configuration**.
+2. Click **New** and enter a **Profile Name** (for example, `My Model`).
+3. Select a **Provider**. For OpenAI or DeepSeek (OpenAI), choose the **API Style** (`Chat Completions` or `Responses`) recommended by your provider's documentation.
+4. Fill in the **Model** ID, **Base URL**, and **API Key** as required by the service.
+5. Set **Max Context Window** and **Max Output Tokens** according to the model documentation.
+6. Save and close the dialog. If no model profile existed before, this one becomes active automatically.
 
 > **Tip**
 >
-> An API key entered directly is stored locally in the model profile file. To avoid writing the key to that file, [provide the API key through an environment variable](../guides/configuration/models.md#provide-an-api-key-through-an-environment-variable).
+> Directly entered API keys are stored in the local profile file. To avoid saving keys on disk, [provide the API key through an environment variable](../guides/configuration/models.md#provide-an-api-key-through-an-environment-variable).
 
 ### Verify the model connection
 
-Submit the following in the input field:
+Submit the following message:
 
 ```text
 Hello
 ```
 
-iCode should reply with a greeting. If the model service returns an error, check the model profile again, including the model ID, base URL, and API key.
-
-While an agent runs, the status bar above the input shows elapsed time, tool calls and, while text is arriving, its speed. Long runs include hours and days, for example `1d 4h 20m 50s`. Tool cards, background tasks, CLI progress, and the F12 timing dashboard also support days; compact displays keep only the largest time units.
-
-Once the agent answers, the answer's header shows how long the whole turn took, for example `Code Agent - 02:04 (6m 5s)`: from when you sent your message, or clicked **Continue** or **Retry**, to the answer, including the time the agent waited for your approval or reply. A message you send while the agent works doesn't restart it. It shows the same when you reopen the session.
+iCode should reply with a greeting. If an error occurs, double-check the model ID, base URL, and API key. While an agent runs, the status bar above the input shows elapsed time, tool calls, and output speed.
 
 ## 4. Use agents
 
 ### Select an agent
 
-iCode provides two main agents by default: Q&A Agent and Code Agent. Both can read the project, analyze code, and discuss approaches, but they have different roles and tools. Q&A Agent primarily provides read-only capabilities for understanding projects, explaining code, and analyzing problems. Code Agent can modify files and run commands, making it suitable for writing, reviewing, refactoring, debugging, and validating code.
+iCode ships with two main agents:
 
-You can switch agents when no agent task is running. Type `#` in the empty input field to open the agent list. Filter it by display name or profile name. Select an agent by clicking it, or use the up and down arrow keys and press Enter. You can also click the agent name in the status bar above the input field to switch agents in the agent selection dialog.
+- **Q&A Agent**: Read-only focus—ideal for exploring a codebase, explaining code, and planning changes.
+- **Code Agent**: Can edit files and run commands—ideal for implementing, refactoring, debugging, and testing.
+
+When the agent is idle, type `#` in an empty input field to filter and pick an agent (arrow keys + **Enter**, or click), or click the agent name in the status bar.
 
 ### Use Q&A Agent
 
-Q&A Agent helps you understand a project, analyze code, trace implementations, and discuss approaches **without modifying the project**. It answers based on the project contents and aims to provide evidence you can trace back to its source.
-
-After switching to **Q&A Agent**, type `/new` in the input field and press Enter to start a new session.
-
-The following examples assume the current project is a to-do app and illustrate how to use the agents. Adapt the questions and tasks to your own project.
+Switch to **Q&A Agent**, type `/new`, and press **Enter** to start a fresh session. Adapt the example below (for a sample to-do app) to your project:
 
 ```text
 Analyze the task list implementation and propose a plan for adding a "Clear completed tasks" feature. Explain which files need to change and the implementation steps.
 ```
 
-Q&A Agent may search for files, read their contents, or run read-only commands. Open the work process to see them. Tool calls appear as cards, grouped under one header while the agent works through them. While they run, the header shows what the agent is doing; once they are done, it says what the calls did, by kind, for example `▸ Read 3 files · searched for 2 patterns · ran 1 command`, and ends with how many failed or were interrupted, if any, which stay in view when the window is too narrow for the whole line. When the agent made a single call there and it succeeded, the header says what that call did instead, for example `▸ Read src/app.py` or `▸ Ran zsh command: Run the tests`; a path inside the folder you work in is shown relative to it. While the agent waits with `sleep`, the header shows why and counts down the time left, for example `Sleeping: Waiting for CI · 29s left`; to stop waiting, open the work process and the cards, then click **Skip**. Once done, it says how long the agent slept and why, for example `▸ Slept 23s: Waiting for CI`. Click the header to show or hide the cards. After completing its analysis, the agent presents an implementation plan.
+Q&A Agent searches and reads relevant files. Tool calls fold into collapsible cards—click a header to inspect details. If the agent waits with `sleep`, expand its card and click **Skip** to continue early. When finished, it presents an implementation plan.
 
 ### Use Code Agent
 
-Code Agent handles tasks that require **modifying files, running commands, and validating results**. It reads the relevant code first, then implements, debugs, or refactors it as requested.
-
-After Q&A Agent provides an implementation plan, you can switch to **Code Agent** in the same session. Switching agents preserves the current session's context, so Code Agent can continue the development task using the existing plan:
+Switch to **Code Agent** in the same session. Switching agents keeps the conversation context, so Code Agent can build directly on the plan:
 
 ```text
 Implement the "Clear completed tasks" feature using the plan we just discussed. Modify the code and run the necessary tests.
 ```
 
-If an approval dialog appears, review the tool call before approving it. Pay particular attention to the command, target files, and scope of its effects, and approve only when they match your expectations. For the behavior of each approval mode, see [Configure approval modes](../guides/configuration/approval.md).
+When an approval dialog appears, review the command, target files, and scope before approving. See [Configure approval modes](../guides/configuration/approval.md) for mode details.
 
-When the task is complete, review the agent's final response and use `/diff` to browse the file changes recorded in the current session. Then use Git or another version control tool to inspect the complete working directory changes. Confirm that the feature works correctly, the necessary tests pass, and there are no unrelated changes. Once you have verified the changes, you can commit them.
+After the task finishes, review the reply, run `/diff` to inspect session file changes, and verify the full working tree and tests with Git before committing.
 
 ### Ask about iCode itself
 
-You can ask the agent about iCode in the input field, for example:
-
-- "What features does iCode offer?"
-- "How do I configure an MCP server in iCode?"
-- "How does iCode's context compaction work?"
-
-The agent looks up the answer in the user guide that comes with your installed version and tells you which pages it used. If a feature described in the guide is not turned on for the current agent, the answer says so. If the agent cannot read files, it tells you that it could not check the guide.
-
-To read the guide yourself, type `/help` or press **F8**.
+Ask the agent directly about iCode in the input field (for example, "How do I configure an MCP server in iCode?"). It checks the bundled user guide for your installed version and cites the pages it used. To browse the guide yourself, run `/help` or press **F8**.
 
 ### Run commands in the built-in terminal
 
-When the agent is idle, type `!` in an empty message box to open the terminal in the current working directory. Commands you type there run directly in your shell. Outside full-screen programs such as vim, press **Escape** twice to return to chat while the shell keeps running. Exit a full-screen program first to use this shortcut, or run `exit` at the shell prompt to end the shell. During a turn, a leading `!` stays in your message.
+When the agent is idle, type `!` in an empty input field to open a shell in the current working directory. Outside full-screen apps like vim, press **Esc** twice to return to chat while leaving the shell running; run `exit` to close the shell. During an active turn, a leading `!` stays in your message as plain text.
 
 ### Write multi-line messages
 
-Press **Enter** to send a message, and **Shift+Enter**, **Ctrl+Enter** or **Ctrl+J** to start a new line. Press **Ctrl+O** to write in a larger editor.
+- **Send**: Press **Enter**.
+- **New line**: Press **Shift+Enter**, **Ctrl+Enter**, or **Ctrl+J** (in macOS Terminal or some tmux setups where the first two send the message, use **Ctrl+J**).
+- **Prompt editor**: Press **Ctrl+O** to edit in a larger view, then **Ctrl+O** or **Ctrl+Enter** to commit.
 
-Some terminals, including macOS's built-in Terminal and some tmux setups, can't tell Shift+Enter or Ctrl+Enter apart from Enter and send the message instead. Use Ctrl+J there.
+### Attach files, images, quotes, and long text
 
-In Windows Terminal and other terminals that use the Kitty keyboard protocol, you can type `+`, `-`, `*`, `/`, and `.` with the numeric keypad. The decimal key uses the character supplied by your terminal when available, such as a comma.
-
-In other multi-line fields, **Enter** and **Shift+Enter** start a new line. In the Ctrl+O editor, press **Ctrl+O** or **Ctrl+Enter** to commit.
-
-### Attach images, quote the conversation and paste long text
-
-Type `@` to open the file list, then press Enter to insert the highlighted file if there is a match or send as usual if there is no selectable file (continuing the turn when **Continue** shows). If a file name contains spaces or fullwidth punctuation (such as `report（1）.png`), pick it from the list or write it quoted as `@"report（1）.png"`.
-
-Paste a screenshot or an image, or drop an image file into the message box, and it shows as **[Image #1]**. Select part of the conversation with the mouse to show **Quote │ Copy**. Click **Quote** to insert **[Quote #1]** at the cursor, or click **Copy** to put the selected text on the clipboard. Opening prompt history with **Ctrl+R** hides the buttons and keeps the selection. Long pasted text, more than 800 characters or six lines or more (fewer in a very short terminal), shows as **[Pasted text #1 +5 lines]**. Keep typing around them as usual; each message numbers each kind from 1. In `/diff`, point at a line to reveal 💬, click its number to write a comment (Shift+Enter for a new line), then press Enter to add it to the message box; click 💬 to edit, and return to chat to send. The quote also carries the line before and after it; click the label to preview it, with 💬 on the quoted line.
-
-Click an image or quote label for a read-only preview. A label is edited as one piece: the cursor steps over it, and Backspace or Delete removes all of it. Click a pasted-text label to edit that text in the prompt editor; it stays folded while it is still long. Press **Ctrl+O** to open the prompt editor on the full text to be sent: save without changes to keep the labels; after any change, the message box shows the full text. Press **Ctrl+Z** to undo a save that changed the message.
-
-When you send, each label is replaced by what it stands for: the images go to the model with your message, pasted text goes back where its label was, and a quote goes on lines of its own as a block quote, so any headings, lists or code in it stay inside the quote. A quote is what someone else said, so an `@file` or `` !`command` `` in it does nothing: it is sent with a backslash in front so it stays plain text. Pasted text counts as your own words and works like typed text. Your message, and what you bring back with the Up arrow or from prompt history, shows that full text rather than the labels. After you send a message, press **Ctrl+Z** in the empty message box to get the whole message back, labels included.
+- **Files**: Type `@` to open the file picker and press **Enter** to insert the selected path. For names with spaces or special punctuation (such as `report (1).png`), choose from the list or quote it as `@"report (1).png"`.
+- **Images and long text**: Pasting or dropping an image inserts an **[Image #1]** tag; long pasted text folds into a **[Pasted text #1 …]** tag. Click an image or quote tag to preview it, click a pasted-text tag to edit it, or press **Ctrl+O** to edit the full message.
+- **Quotes and `/diff` comments**: Select conversation text to click **Quote** (inserts **[Quote #1]**) or **Copy**. In `/diff`, hover a line and click 💬 to write a line comment, then press **Enter** to add it to your input.
+- **Recover a sent message**: Press **Ctrl+Z** in the empty input box right after sending to restore the message with its tags.
 
 ### Read and copy replies
 
-All agents' replies support Markdown, formulas and Mermaid diagrams. Formulas in your own messages are not rendered as math.
-
-Lists and quotes can contain headings, tables, code and formulas.
-
-Single-line math is written with `$...$` or `\(...\)`. Display formulas in `math` code blocks, `$$...$$` or `\[...\]` can show fractions, matrices and aligned equations. Ordinary text, prices and shell variables keep their Markdown formatting. Formulas that are unsupported or too wide are shown as complete, wrapped source.
-
-For example, `$x^{n+1}$` displays as xⁿ⁺¹ and `$90^\circ$` as 90°.
-
-Mermaid code blocks appear as diagrams; choose **Open full diagram** to view and scroll the full result. Some diagrams are simplified with a notice; unsupported diagrams stay as source.
-
-iCode folds thinking, text between tool calls and tool groups into one line while the agent works. The line shows the latest activity, switching to **Replying…** once the latest step finishes and the agent starts its reply (or summarizing the process if you already expanded the reply preview). Click it to see each step, then click the heading or the vertical line along the left to fold the process again. If a tool asks a question or a sub-agent pauses for your input, its tool group appears below the folded line. When the turn ends with a reply, an interruption or an error, the process folds again and the heading summarizes any tool calls.
-
-When the model service returns readable thinking, a folded row above the reply shows **Thinking**. As text arrives, the row adds an estimated token count and then the recent speed, for example `Thinking (3.2k tokens · 70 tok/s)`. The figures appear in muted text and update at the same cadence whether the process is folded or open. When thinking ends, the row shows **Thought:** followed by the opening words. After opening the process, click it at any time, even while the model is still writing, to unfold it and read it in full, or to fold it again (`/fold` folds or unfolds all complete thinking, tool groups, text between tool calls and compaction summaries at once). Once the model moves on to a tool call or its reply, the thinking folds, as tool groups do; so does text the model writes before a tool call, to one line showing how it begins. Thinking has no **Copy** button, and copying replies leaves it out.
-
-While the agent writes, the folded line (or a visible **Replying…** row when there are no earlier steps, while the latest step is still running, or after you expand it) shows the **Replying…** label in green with the current segment’s estimated token count and, once enough output arrives, recent speed. To read the reply as it streams, open the process and then click its **Replying…** row (or click the visible row directly); click the header again to collapse it. Text between tool calls keeps its place and becomes an expandable row showing its opening words. When the turn finishes, the full reply replaces the progress row and appears at the end of the turn with a thick green bar. It stays below any messages you sent during the turn when you reopen the session. Once the final reply arrives, clicking **Interrupt** leaves the completed turn intact. When you open the process, a short guide marks the start of its first step. A blank row below the last folded step carries the outer guide to the bottom.
-
-Mouse selection copies what is displayed, without adding newlines for screen wrapping. Use **Copy** beside the message header to copy the original Markdown and LaTeX. Reopening an older conversation uses the current rendering.
+- **Rich rendering**: Replies support Markdown, math formulas (`$...$`, `$$...$$`, and `math` code blocks), and Mermaid diagrams (click **Open full diagram** to view and scroll).
+- **Folding and expanding**: Thinking, tool calls, and intermediate text collapse into a compact activity row. Click to expand or collapse at any time, or run `/fold` to toggle all sections at once.
+- **Copying**: Mouse selection copies rendered text without wrap-induced line breaks. Click **Copy** beside a message header to copy the original Markdown and LaTeX (excluding thinking).
 
 ## 5. End the session
 
-To finish using iCode, type `/exit` or press `Ctrl+Q` to exit.
+Type `/exit` or press **Ctrl+Q** to quit iCode.
 
 ## Next steps
 
-You have installed iCode, configured a model, and learned the basics of Q&A Agent and Code Agent, including how to use them together in the same session to complete a development task.
+You have installed iCode, configured a model, and completed your first task. Continue exploring:
 
-You can continue exploring:
-
-- [Configure agents](../guides/configuration/agents.md) to create or modify agents and set their instructions, models, tools, and sub-agents
-- [Configure models](../guides/configuration/models.md) to connect to and switch between model services
-- [Working directory](../guides/daily-use/workspaces.md)
-- [Configure approval modes](../guides/configuration/approval.md)
+- [Configure agents](../guides/configuration/agents.md) to customize instructions, models, tools, and sub-agents
+- [Configure models](../guides/configuration/models.md) to connect and switch between model services
+- [Working directory](../guides/daily-use/workspaces.md) to switch directories and organize workspaces
+- [Configure approval modes](../guides/configuration/approval.md) to control tool approval behavior
 - Extend iCode with [Skills](../guides/extensions/skills.md), [MCP](../guides/extensions/mcp.md), and [Python extensions](../guides/extensions/python-extensions.md)

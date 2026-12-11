@@ -1,239 +1,187 @@
 # Run iCode in a browser
 
-`icode serve` displays the iCode terminal user interface (TUI) in a browser, where you can chat, approve tool calls, and change configuration.
+`icode serve` runs the iCode TUI in a browser, supporting chat, tool approvals, and configuration. Run `icode serve --help` for all options.
 
-Run `icode serve --help` to view startup options.
+First, [install iCode](../../start/getting-started.md#1-install-icode) on the host machine (the server). The browser only renders the UI—all file edits and commands run on the server with the permissions of the OS user who started the service. All visitors share the server's configuration, files, and sessions without separate user accounts.
 
-This guide calls the device running the browser the “local device” and the machine running the iCode service the “server.” The server can be the local device or a remote server accessed over a network.
+If no model is configured yet, [configure a model](../../start/getting-started.md#3-configure-a-model) after your first login. Keep the browser tab connected while a task runs; closing, refreshing, or losing the connection interrupts it.
 
-Before you begin, [install iCode](../../start/getting-started.md#1-install-icode) on the server. The browser provides the interface; iCode uses the server's configuration and reads and modifies files and runs commands with the permissions of the system user who started the service. All these operations take place on the server. All visitors share its configuration, files, and sessions; they do not receive separate accounts.
-
-After your first login, if no model is configured, [configure a model](../../start/getting-started.md#3-configure-a-model) in the browser interface before starting a conversation. Keep the page connected while a task is running. Closing or refreshing the page, or losing the connection, interrupts any task running in that page.
-
-Choose the section that matches the server's location and how you want to access it:
+Choose the setup that matches your environment:
 
 | Scenario | Instructions |
 | --- | --- |
 | Run and access iCode locally | [Start iCode locally](#start-icode-locally) |
-| Access iCode on a remote server over SSH | [Access remote iCode from your local device](#access-remote-icode-from-your-local-device) |
-| Access iCode through a fixed HTTPS domain | [Access iCode through a fixed HTTPS domain](#access-icode-through-a-fixed-https-domain) |
+| Access a remote server over SSH | [Access remote iCode from your local device](#access-remote-icode-from-your-local-device) |
+| Access through a fixed HTTPS domain | [Access iCode through a fixed HTTPS domain](#access-icode-through-a-fixed-https-domain) |
 
 ## Start iCode locally
 
 ### 1. Start the service
 
-In a terminal on your local device, change to your working directory and start the service:
+In your working directory, run:
 
 ```shell
 icode serve --auth-required
 ```
 
-Follow the terminal prompts to enter and confirm a browser login password. The password cannot be empty. `--auth-required` enables password login; without an authentication option, access does not require login.
-
-The service is running when the terminal displays `Serving iCode TUI on ...` and an access URL.
+Enter and confirm a nonempty browser login password when prompted (omitting auth flags allows unauthenticated access). The service is ready once `Serving iCode TUI on ...` appears.
 
 ### 2. Log in through the browser
 
-Open `http://localhost:7777` in your local browser and enter the password you set at startup. `localhost` refers to your local device, and `7777` is the service port.
+Open `http://localhost:7777` and enter your password. iCode uses the server's existing model profiles; send "Hello" to verify.
 
-The iCode interface should appear after login, using any existing model configuration on the server. Once a model is configured, send “Hello” and check that you receive a reply.
-
-The directory where you started the service is the initial working directory. Click the directory path at the right end of the conversation area's bottom border to [switch working directories](../daily-use/workspaces.md#change-the-working-directory-during-a-session). Use `icode serve -s <id>` to open a saved chat in each new browser connection. The session uses its saved working directory. If another tab or terminal has it open, close that instance and choose **Retry**, or choose **Start new session** to work separately.
+The startup directory is the initial working directory—click the bottom-right path to [change working directories](../daily-use/workspaces.md#change-the-working-directory-during-a-session). Pass `icode serve -s <id>` to open a saved session (in its saved directory) for each new browser connection; if another tab or terminal holds that session, close it and click **Retry**, or click **Start new session**.
 
 ### 3. Finish using iCode
 
-Keep the service terminal running while you use iCode. Once your tasks are finished, press `Ctrl+C` in that terminal to stop the service.
+Keep the service terminal running while using iCode, and press **Ctrl+C** to stop it.
 
-Each time you open a page and establish a connection, the server starts a separate iCode instance. Conversation history is saved on the server. After reopening the page, you can [restore a saved session](../daily-use/sessions.md#resume-an-existing-session).
-
-Browser logins remain valid for 12 hours, and you must log in again after the service restarts. Five consecutive incorrect passwords from the same client address lock out that address. Only restarting the service clears the lockout. Restarting disconnects all connected pages.
+Each browser connection launches an independent iCode instance on the server, while history is stored on disk so you can [resume saved sessions](../daily-use/sessions.md#resume-an-existing-session) after reconnecting. Logins last 12 hours and reset when the service restarts. Five consecutive wrong passwords lock out that client address until the service restarts (which disconnects all active tabs).
 
 ## Access remote iCode from your local device
 
-If you can already log in to the remote server over SSH, you can create an SSH tunnel to forward your local browser's connection to remote iCode over an encrypted channel, without configuring a domain. The following steps require two terminal windows on your local device.
+If you have SSH access to a remote server, forward the connection over an SSH tunnel without setting up a domain (requires two local terminals).
 
-### 1. Log in to the remote server and start iCode in the first terminal
+### 1. Log in to the remote server and start iCode
 
 ```shell
 ssh <user>@<server>
 ```
 
-Replace `<user>` with the server's SSH username and `<server>` with its IP address or hostname. Log in using an SSH key or password.
-
-After login, commands in this terminal run on the remote server. Change to the remote working directory, then start iCode:
+Change to your remote working directory and start the service:
 
 ```shell
 icode serve --auth-required
 ```
 
-Set a browser login password, confirm that the terminal displays the service URL, and keep the terminal running.
+Set the login password, confirm the service URL appears, and leave the terminal running.
 
-### 2. Create a tunnel in the second terminal
-
-Open a second terminal on your local device and run:
+### 2. Create the SSH tunnel in a second terminal
 
 ```shell
 ssh -N -o ExitOnForwardFailure=yes -L 7777:localhost:7777 <user>@<server>
 ```
 
-Use the same username and server address as in the previous step. After SSH authentication, the terminal usually produces no further output and does not return to the command prompt. Keep it running.
-
-If your SSH login requires a different port or a specific key, add the same connection options to both commands.
+After authentication, the terminal stays silent without a prompt—leave it running. If SSH requires a custom port or key, pass the same options to both commands.
 
 ### 3. Open iCode in your local browser
 
-Visit `http://localhost:7777` and enter the iCode browser login password you set in step 1.
-
-When the browser connects to your local `localhost:7777`, the SSH tunnel forwards the connection to remote iCode. Keep `localhost` in the browser URL for this example; do not replace it with the remote IP address.
-
-When your tasks are finished, press `Ctrl+C` in the first terminal to stop iCode and in the second terminal to close the SSH tunnel.
+Open `http://localhost:7777` and enter the password from step 1 (keep `localhost`; do not substitute the remote IP). Press **Ctrl+C** in both terminals when finished.
 
 ## Access iCode through a fixed HTTPS domain
 
-To access iCode at a fixed address such as `https://icode.example.com`, deploy a reverse proxy. The browser establishes an encrypted connection to the proxy, which forwards requests to iCode.
-
-This section assumes an existing HTTPS proxy. Configure the domain and certificate on the proxy; iCode itself does not serve HTTPS.
+To serve iCode at a fixed address such as `https://icode.example.com`, place it behind a reverse proxy that handles TLS (iCode itself does not serve HTTPS).
 
 ### 1. Start iCode
 
-The following example requires the proxy and iCode to run on the same server. In a terminal on the server, change to your working directory, replace `icode.example.com` with your actual domain, and run:
+When the proxy runs on the same host, enter your working directory, replace `icode.example.com`, and run:
 
 ```shell
 icode serve --host 127.0.0.1 --port 7777 --public-url https://icode.example.com --auth-required
 ```
 
-Set a browser login password and keep the terminal running. This command makes iCode accept connections only from the same server. The browser accesses the address specified by `--public-url` through the proxy.
+### 2. Configure the reverse proxy
 
-### 2. Configure the proxy connection
+Ensure the proxy:
 
-The proxy must:
+- Forwards requests for the domain to `http://127.0.0.1:7777`.
+- Preserves the original `Host` header so iCode can validate the hostname.
+- Supports WebSocket connections.
 
-- Forward requests for the domain to `http://127.0.0.1:7777`.
-- Preserve the original `Host` header from browser requests so iCode can check the access domain.
-- Support WebSocket connections so the page can continuously transmit input and replies.
-
-By default, iCode counts incorrect passwords by proxy address, so multiple visitors may share a failure count. If the proxy is trusted and correctly rewrites `X-Forwarded-For` (the client address request header), add `--auth-trust-forwarded-for` to the iCode startup command to count failures by the visitor address supplied by the proxy instead.
+By default, failed login attempts are counted per proxy IP, which can lock out multiple visitors together. If your proxy is trusted and overwrites `X-Forwarded-For` reliably, add `--auth-trust-forwarded-for` to count failures per visitor address instead.
 
 ### 3. Verify access
 
-Replace `icode.example.com` with your actual domain and open the corresponding HTTPS address in your local browser, such as `https://icode.example.com`. Do not add the iCode port `:7777`. The browser should display the iCode login page without a certificate warning. After login, send a message and confirm that you receive a reply.
-
-The connection from the browser to the proxy is encrypted; the proxy still connects to iCode over HTTP within the server.
+Open `https://icode.example.com` (without `:7777`), confirm there is no certificate warning, log in, and test a message.
 
 ### Other deployment arrangements
 
-If the proxy runs on another server or in a separate container, it may not be able to reach iCode at `127.0.0.1`. After adjusting the listening address, use firewall or container network rules to restrict access to the backend port to trusted proxies, preventing direct connections that bypass the HTTPS proxy. Setting an HTTPS `--public-url` does not encrypt the HTTP connection from the proxy to iCode.
+If the proxy runs on another host or container and cannot reach `127.0.0.1`, adjust `--host` and restrict the backend port to trusted proxies using firewall or container network rules. An HTTPS `--public-url` does not encrypt HTTP traffic between the proxy and iCode.
 
 ## Read the password from a file or environment variable
 
-When you cannot enter a password interactively in the terminal, provide it through a file or environment variable. Both methods enable authentication automatically, so `--auth-required` is unnecessary. You cannot use both methods at the same time.
+For non-interactive startup, supply the password via a file or environment variable (both enable auth automatically without `--auth-required`, and cannot be combined):
 
-### Use a password file
+- **Password file**: Save a nonempty password in a UTF-8 plain text file (trailing newlines are ignored):
 
-Create a UTF-8 plain text file on the server and write the login password to it. The password cannot be empty; trailing newlines in the file are ignored.
+  ```shell
+  icode serve --auth-password-file "<password-file>"
+  ```
 
-Change to your working directory and start iCode with the password file:
+- **Environment variable**: Set a nonempty variable (such as `CHRYS_SERVE_PASSWORD`) and pass its name:
 
-```shell
-icode serve --auth-password-file "<password-file>"
-```
-
-Replace `<password-file>` with the path to the password file on the server. Startup no longer prompts for a password. Use the password in the file to log in through the browser.
-
-### Use an environment variable
-
-On the server, set an environment variable for the process that starts iCode, such as `CHRYS_SERVE_PASSWORD`, to a nonempty login password. Then run:
-
-```shell
-icode serve --auth-password-env CHRYS_SERVE_PASSWORD
-```
-
-The argument to `--auth-password-env` is the environment variable's name. Startup no longer prompts for a password. Use the variable's value to log in through the browser.
+  ```shell
+  icode serve --auth-password-env CHRYS_SERVE_PASSWORD
+  ```
 
 ## Access iCode directly through a LAN IP address
 
-Direct access through a LAN IP address transmits login passwords and conversation content in plain text. Use it only in a network environment where you explicitly accept this risk.
-
-On the server, change to your working directory, replace `192.168.1.20` with the server's actual LAN IP address, and run:
+Direct LAN access over HTTP sends passwords and conversations in plain text—use only on networks where you accept this risk. Replace `192.168.1.20` with the server's LAN IP and run:
 
 ```shell
 icode serve --host 0.0.0.0 --public-url http://192.168.1.20:7777 --auth-required --allow-insecure-auth
 ```
 
-`--host 0.0.0.0` allows other devices to connect to iCode. `--allow-insecure-auth` explicitly allows plain text password login over the network. Without this option, iCode refuses to start in this example.
-
-In your local browser, visit the server's actual LAN IP address, such as `http://192.168.1.20:7777`, and log in. If you cannot connect, check that your local device can reach the server and that the server's firewall allows the client to access TCP port `7777`.
+`--host 0.0.0.0` listens on all interfaces, and `--allow-insecure-auth` explicitly permits plain text login (otherwise iCode refuses to start). Visit `http://192.168.1.20:7777` in your browser; if it fails to connect, verify network reachability and firewall rules for TCP port `7777`.
 
 ## Troubleshooting
 
-### The `icode` command is not found
-
-Confirm that iCode is installed on the server and that its installation directory is on `PATH`. If you just installed it, reopen the terminal and run this command to verify:
-
-```shell
-icode --version
-```
-
 ### Local startup reports that the port is in use
 
-Specify an available port with `--port` and use the same port in the browser URL. For example, if `8888` is available:
+Pick a free port with `--port` and use the same port in the browser:
 
 ```shell
 icode serve --port 8888 --auth-required
 ```
 
-Then visit `http://localhost:8888`.
+Then open `http://localhost:8888`.
 
 ### The SSH tunnel reports that the local port is in use
 
-Change the first port after `-L` to an available local port, keeping the last port set to the port remote iCode is listening on. For example, if remote iCode uses `7777` and local port `8888` is available, run this on your local device:
+Change the first port in `-L` (for example, `8888`) and restart remote iCode with the matching `--public-url`:
 
 ```shell
+# Local tunnel
 ssh -N -o ExitOnForwardFailure=yes -L 8888:localhost:7777 <user>@<server>
-```
 
-Replace `<user>` and `<server>` with the SSH username and server address. Also restart iCode on the remote server with the new browser access URL:
-
-```shell
+# Remote server
 icode serve --public-url http://localhost:8888 --auth-required
 ```
 
-Then visit `http://localhost:8888` on your local device.
+Then open `http://localhost:8888` locally.
 
 ### The browser cannot connect
 
-First confirm that the iCode service is still running, then check that the browser URL matches your access method: use `localhost` for the local or SSH examples, the configured domain for HTTPS, or the server IP for a direct LAN connection.
-
-If the address is correct but you still cannot connect, check that the SSH tunnel is running for SSH access, or check domain resolution and the proxy service for HTTPS access.
+Verify iCode is still running and the URL matches your access method (`localhost` for local/SSH, your domain for HTTPS, or the server IP for LAN). If the URL is right, check the SSH tunnel or DNS and proxy configuration.
 
 ### The HTTPS page shows a certificate warning
 
-Confirm that the browser is using the configured domain. Check whether the proxy certificate has expired, matches the domain, and was issued by an authority the browser trusts.
+Confirm you are visiting the configured domain and check that the proxy certificate is valid, matches the domain, and is trusted by the browser.
 
 ### The HTTPS page returns `502`
 
-Check that iCode is still running, that the proxy's forwarding address and port match iCode's listening configuration, and that the proxy can reach that address. Consult the proxy logs for the specific cause.
+Confirm iCode is running, the proxy target host and port match iCode's listener, and the proxy can reach it (check proxy logs for details).
 
 ### The page returns `421`
 
-Use the domain or IP address and port displayed when iCode starts. When accessing through a proxy, check that it preserves the original `Host` header.
+Use the host and port shown at startup; behind a proxy, verify it preserves the original `Host` header.
 
 ### The WebSocket connection returns `403`
 
-Check that the browser URL matches the address specified by `--public-url`, including the scheme (`http` or `https`), domain, and port. iCode rejects connections with a mismatched origin.
+Verify the browser URL matches `--public-url` exactly, including scheme (`http` or `https`), host, and port.
 
 ### Login returns `403`
 
-If the message is `Invalid login token`, reopen the login page and enter the password again. If it is `Invalid login origin`, check that the browser URL matches the access URL configured for iCode.
+For `Invalid login token`, reload the login page and sign in again. For `Invalid login origin`, verify the browser URL matches the configured access URL.
 
 ### Too many password attempts
 
-The client address is locked out. First confirm that no tasks are running in other pages, then press `Ctrl+C` in the iCode terminal and restart the service. If multiple visitors using a proxy are locked out at once, check the conditions in the HTTPS section to determine whether enabling `--auth-trust-forwarded-for` is appropriate.
+The client IP is locked out. Once other tabs finish their tasks, press **Ctrl+C** and restart the service. If multiple users behind a proxy were locked out together, consider enabling `--auth-trust-forwarded-for`.
 
 ### The previous conversation is missing after a refresh or disconnection
 
-When the page reconnects, the server starts a new iCode instance. Follow the steps for restoring a saved session to restore conversation history, but interrupted tasks do not resume automatically.
+Reconnecting starts a fresh instance. [Resume your saved session](../daily-use/sessions.md#resume-an-existing-session) from the session list; interrupted tasks do not resume automatically.
 
 ### Copying fails
 
-If a copy dialog appears, click **Copy**. If copying still fails, select the text in the dialog and copy it manually using your browser's copy shortcut.
+Click **Copy** in the copy dialog, or select the text and copy it with your browser's shortcut.
