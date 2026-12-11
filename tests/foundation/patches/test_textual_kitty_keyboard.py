@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tests for the Textual Kitty keyboard IME patch."""
+"""Tests for the Textual Kitty keyboard patch."""
 
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ def test_file_patch_fragments_match_installed_textual() -> None:
         textual_kitty_keyboard._NEW_KEY,
     )
     assert any(fragment in source for fragment in key_fragments)
+    assert textual_kitty_keyboard._OLD_KEYPAD_TEXT in source or textual_kitty_keyboard._NEW_KEYPAD_TEXT in source
 
 
 def test_file_patch_adds_multi_codepoint_key_guard(
@@ -69,6 +70,7 @@ def test_file_patch_adds_multi_codepoint_key_guard(
                 textual_kitty_keyboard._OLD_REGEX,
                 textual_kitty_keyboard._OLD_PARSE,
                 textual_kitty_keyboard._OLD_KEY,
+                textual_kitty_keyboard._OLD_KEYPAD_TEXT,
                 "",
             )
         ),
@@ -81,11 +83,12 @@ def test_file_patch_adds_multi_codepoint_key_guard(
         [patch for patch in patcher._patches if patch.package == "textual" and patch.module_file == "_xterm_parser.py"]
     )
 
-    assert [result.status for result in results] == ["applied", "applied", "applied", "applied", "applied"]
+    assert [result.status for result in results] == ["applied"] * 6
     source = target.read_text(encoding="utf-8")
     assert textual_kitty_keyboard._NEW_PARSE_WITH_RELEASE_GUARD in source
     assert textual_kitty_keyboard._NEW_KEY in source
     assert textual_kitty_keyboard._OLD_KEY not in source
+    assert textual_kitty_keyboard._NEW_KEYPAD_TEXT in source
 
 
 def test_file_patch_accepts_equivalent_key_guard(
@@ -101,6 +104,7 @@ def test_file_patch_accepts_equivalent_key_guard(
                 textual_kitty_keyboard._NEW_SEARCH_THRESHOLD,
                 textual_kitty_keyboard._NEW_REGEX,
                 textual_kitty_keyboard._NEW_PARSE_WITH_RELEASE_GUARD,
+                textual_kitty_keyboard._NEW_KEYPAD_TEXT,
                 textual_kitty_keyboard._EQUIVALENT_KEY,
                 "",
             )
@@ -114,12 +118,14 @@ def test_file_patch_accepts_equivalent_key_guard(
         [patch for patch in patcher._patches if patch.package == "textual" and patch.module_file == "_xterm_parser.py"]
     )
 
-    assert [result.status for result in results] == ["skipped", "skipped", "skipped", "skipped", "skipped"]
+    assert [result.status for result in results] == ["skipped"] * 6
     assert target.read_text(encoding="utf-8").endswith(f"{textual_kitty_keyboard._EQUIVALENT_KEY}\n")
 
 
-def test_runtime_key_guard_matches_file_patch_fragment() -> None:
-    assert textual_kitty_keyboard._NEW_KEY in inspect.getsource(textual_kitty_keyboard.apply_runtime_patch)
+def test_runtime_key_handling_matches_file_patch_fragments() -> None:
+    source = inspect.getsource(textual_kitty_keyboard.apply_runtime_patch)
+    assert textual_kitty_keyboard._NEW_KEY in source
+    assert textual_kitty_keyboard._NEW_KEYPAD_TEXT in source
 
 
 def test_runtime_patch_guard_target_matches_installed_textual() -> None:
@@ -255,6 +261,42 @@ def test_runtime_patch_preserves_functional_keys() -> None:
     keys = _keys_for("\x1b[13;2u")
 
     assert [(key.key, key.character) for key in keys] == [("shift+enter", None)]
+
+
+@pytest.mark.parametrize(
+    ("parameters", "key", "character"),
+    [
+        ("57409", "decimal", "."),
+        ("57410;1", "divide", "/"),
+        ("57411;65", "multiply", "*"),
+        ("57412;129", "subtract", "-"),
+        ("57413;193", "add", "+"),
+        ("57413;129:2", "add", "+"),
+        ("57413;130", "shift+add", None),
+        ("57413;131", "alt+add", None),
+        ("57413;133", "ctrl+add", None),
+        ("57413;9", "super+add", None),
+        ("57413;17", "hyper+add", None),
+        ("57413;33", "meta+add", None),
+        ("57409;129;44", "decimal", ","),
+        ("57413;2;43", "add", "+"),
+        ("57415", "equal", None),
+        ("57416", "separator", None),
+        ("57417", "left", None),
+    ],
+)
+def test_runtime_patch_decodes_kitty_keypad_operators(parameters: str, key: str, character: str | None) -> None:
+    apply_runtime_patch()
+
+    keys = _keys_for(f"\x1b[{parameters}u")
+
+    assert [(event.key, event.character) for event in keys] == [(key, character)]
+
+
+def test_runtime_patch_ignores_kitty_keypad_release() -> None:
+    apply_runtime_patch()
+
+    assert _keys_for("\x1b[57413;129:3u") == []
 
 
 def test_runtime_patch_rejects_extra_kitty_parameter_fields() -> None:

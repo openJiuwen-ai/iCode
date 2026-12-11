@@ -209,6 +209,8 @@ Q&A Agent 给出实现方案后，可以在同一会话中切换到 **Code Agent
 
 有些终端（包括 macOS 自带的“终端”和部分 tmux 配置）无法区分 Shift+Enter 或 Ctrl+Enter 与 Enter，这时按相应的组合键会直接发送消息，请改用 Ctrl+J。
 
+在 Windows Terminal 等使用 Kitty 键盘协议的终端中，可用数字小键盘输入 `+`、`-`、`*`、`/` 和 `.`。如果终端为小数键提供了字符，例如逗号，iCode 会按终端提供的字符输入。
+
 在其他多行输入框中，按 **Enter** 或 **Shift+Enter** 换行。在 Ctrl+O 编辑器中，按 **Ctrl+O** 或 **Ctrl+Enter** 提交。
 
 ### 附带图片、引用对话和粘贴长文本
