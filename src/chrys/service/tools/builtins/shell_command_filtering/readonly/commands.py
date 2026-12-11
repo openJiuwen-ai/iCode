@@ -215,6 +215,10 @@ def _is_safe_uniq(args: list[str]) -> bool:
     i = 0
     while i < len(args):
         arg = args[i]
+        if positionals > 0:
+            # macOS/BSD uniq stops parsing options at the first file operand, so any
+            # later argument (including `--` or flags like `-c`) can become an output file.
+            return False
         if arg == "--":
             positionals += len(args) - i - 1
             break
