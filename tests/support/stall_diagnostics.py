@@ -5,7 +5,7 @@
 A CI runner stalls in ways the failing wait cannot explain: a ``pilot.pause`` that
 spends thirty seconds on one widget, a five-second wait that misses by one. With
 ``CHRYS_TEST_STALL_DIAGNOSTICS`` set, a daemon thread samples every 0.2 s and, for
-a test whose call phase ran long or failed, writes a report to the real stderr (a
+a test phase that ran long or failed, writes a report to the real stderr (a
 duplicate of fd 2 taken before capture starts, as faulthandler does) so it lands
 in the CI log next to the test.
 
@@ -13,8 +13,9 @@ The report says, for the loop thread, how much of the phase it sat in the
 selector and what it was running when it did not; for the default executor, how
 deep its queue was and which calls held its threads (on Windows every Textual
 timer sleep is one of them, so its ``cpu_count + 4`` threads are the scarce
-resource); and whether the sampler itself was ever kept from running, which is
-the process or its VM being frozen rather than anything inside it.
+resource); and whether the sampler itself was ever kept from running. A gap can
+come from a GC pause, the runner not scheduling the process, or other work
+holding the GIL.
 ``describe_pending_pumps`` names the widgets a timed-out Pilot wait still held.
 """
 
@@ -29,7 +30,7 @@ import time
 from collections import Counter
 from concurrent.futures import thread as futures_thread
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -39,17 +40,20 @@ if TYPE_CHECKING:
 
 ENV_FLAG = "CHRYS_TEST_STALL_DIAGNOSTICS"
 SAMPLE_INTERVAL_SECONDS = 0.2
-REPORT_AFTER_SECONDS = 25.0
-"""A green call phase longer than this is reported too: an outlier is the stall that stayed under the timeout."""
+REPORT_AFTER_SECONDS = 10.0
+"""Report slow phases even if they stayed below the test timeout."""
 FREEZE_GAP_SECONDS = 2.0
-"""The sampler oversleeping by this much means every thread stopped, not one of them."""
+"""A sampler delay this far beyond its interval is worth reporting."""
 GC_PAUSE_SECONDS = 0.1
-"""A collection at least this long is listed: it holds the GIL, so it stops every thread, the sampler included."""
+"""Report the elapsed time between the GC start and stop callbacks."""
 _EXECUTOR_THREAD_PREFIX = "asyncio_"  # asyncio names its default executor's threads so
 _LOOP_STACK_DEPTH = 6
 _GC_PAUSES_KEPT = 256
 _monotonic = time.monotonic
 """Bound at import: tests patch ``time.monotonic`` to a constant, and the phase clock must not follow them."""
+
+
+TestPhase = Literal["setup", "call", "teardown"]
 
 
 def enabled() -> bool:
@@ -58,11 +62,12 @@ def enabled() -> bool:
 
 @dataclass
 class PhaseRecord:
-    """One test's call phase as the sampler saw it."""
+    """One test phase as the sampler saw it."""
 
     nodeid: str
     started_at: float
     interval: float
+    when: TestPhase = "call"
     ended_at: float | None = None
     samples: int = 0
     idle_samples: int = 0
@@ -77,7 +82,7 @@ class PhaseRecord:
     executor_queued_samples: int = 0
     executor_busy: Counter[str] = field(default_factory=Counter)
     freezes: list[tuple[float, float, str]] = field(default_factory=list)
-    """(offset into the phase, gap, what the loop thread was doing at the sample after the gap)."""
+    """(offset of the first sample after the gap, gap, loop state at that sample)."""
     gc_pauses: list[tuple[float, int, float]] = field(default_factory=list)
     """(offset into the phase, generation, seconds) of every collection at least ``GC_PAUSE_SECONDS`` long."""
 
@@ -132,7 +137,7 @@ def _executor_signature(frame: FrameType) -> str | None:
 
 
 class StallSampler(threading.Thread):
-    """Samples the loop thread and the default executor while a test's call phase is open."""
+    """Samples the loop thread and the default executor while a test phase is open."""
 
     def __init__(
         self,
@@ -162,10 +167,10 @@ class StallSampler(threading.Thread):
         gc.callbacks.append(self._on_gc)
         super().start()
 
-    def begin_phase(self, nodeid: str) -> PhaseRecord:
+    def begin_phase(self, nodeid: str, *, when: TestPhase = "call") -> PhaseRecord:
         """Open a phase; the sampler thread fills in the returned record until :meth:`end_phase`."""
         with self._lock:
-            self._phase = phase = PhaseRecord(nodeid, _monotonic(), self._interval)
+            self._phase = phase = PhaseRecord(nodeid, _monotonic(), self._interval, when=when)
         return phase
 
     def sampled(self) -> tuple[int, int]:
@@ -220,10 +225,11 @@ class StallSampler(threading.Thread):
         """
         with self._lock:
             now = _monotonic()
-            gap = now - last
             phase = self._phase
             if phase is None:
                 return now
+            # The time before this phase opened belongs to a different phase.
+            gap = now - max(last, phase.started_at)
             frames = sys._current_frames()
             try:
                 phase.samples += 1
@@ -279,7 +285,9 @@ class StallSampler(threading.Thread):
 
 def format_report(phase: PhaseRecord, *, failed: bool) -> str:
     outcome = "failed" if failed else "passed"
-    lines = [f"=== stall diagnostics: {phase.nodeid} ({outcome} after {phase.seconds:.1f}s in the call phase)"]
+    lines = [f"=== stall diagnostics: {phase.nodeid} ({outcome} after {phase.seconds:.1f}s in the {phase.when} phase)"]
+    if worker := os.environ.get("PYTEST_XDIST_WORKER"):
+        lines.append(f"pytest worker: {worker}")
     if not phase.samples:
         lines.append("no samples: the phase ended before the sampler woke")
     else:
@@ -305,10 +313,10 @@ def format_report(phase: PhaseRecord, *, failed: bool) -> str:
         else:
             lines.append("default executor: no threads seen")
         if phase.freezes:
-            lines.append(f"the sampler itself stalled {len(phase.freezes)}x (every thread stopped):")
-            lines.extend(f"  {gap:.1f}s at +{at:.1f}s, then {state}" for at, gap, state in phase.freezes)
+            lines.append(f"the sampler itself stalled {len(phase.freezes)}x (no samples during the gap):")
+            lines.extend(f"  {gap:.1f}s gap ending at +{at:.1f}s, then {state}" for at, gap, state in phase.freezes)
         else:
-            lines.append("the sampler itself never stalled: the process kept running")
+            lines.append("no long gaps in sampler activity")
     # Collections are logged by the collecting thread, so they are known even when no sample was taken.
     if phase.gc_pauses:
         total = sum(seconds for _, _, seconds in phase.gc_pauses)

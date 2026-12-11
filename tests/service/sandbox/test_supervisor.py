@@ -28,6 +28,7 @@ import pytest
 from chrys.service.sandbox import backend, client, runtime_hold, supervisor
 from chrys.service.sandbox.backend import SandboxError, run_shell
 from chrys.service.sandbox.runtime_hold import RuntimeHold
+from tests.support.ci import CI_LINUX_ONLY
 from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for, wait_until
 
@@ -1635,6 +1636,7 @@ async def test_run_shell_disables_trust_env_only_for_the_bundled_server(
     assert trust_env[0] is True
 
 
+@CI_LINUX_ONLY
 def test_jiuwenbox_appears_only_inside_supervisor_functions() -> None:
     allowed = (_SRC / "service" / "sandbox" / "supervisor.py").resolve()
     with earlier_tests_heap_frozen():

@@ -261,6 +261,7 @@ REGULAR_RULES = (
             "tests/support/mcp_reload_probe_server.py",
         ),
     ),
+    TestRule("tests/app/acp/test_settings_reload_full.py", ("tests/support/mcp_reload_probe_server.py",)),
     TestRule("tests/app/tui/screens/test_reload_mcp.py", ("tests/support/mcp_reload_probe_server.py",)),
     TestRule("tests/service/mcp/test_stdio_cwd.py", ("tests/service/mcp/mcp_cwd_server.py",)),
     TestRule("tests/orchestration/engine/test_settings_reload.py", ("tests/support/mcp_reload_probe_server.py",)),
