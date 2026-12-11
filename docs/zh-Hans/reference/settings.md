@@ -63,7 +63,7 @@ llm:
 | `approval.default_mode` | `CHRYS_DEFAULT_APPROVAL_MODE` | `manual` | 字符串；`manual`（手动）、`auto`（自动）或 `bypass`（跳过）。修改默认模式不影响当前会话 |
 | `approval.allow_git_writes` | `CHRYS_APPROVAL_ALLOW_GIT_WRITES` | `true` | 布尔值；关闭后，Git 仓库内的文件写入和编辑也按当前审批模式处理。工作目录不可覆盖 |
 | `approval.auto_review` | `CHRYS_APPROVAL_AUTO_REVIEW` | `direct` | 字符串；`direct`（直接审查）或 `formal`（逐项风险检查），仅在 `auto` 模式下生效。工作目录不可覆盖，无效值回退 `direct`。见[选择自动审查方式](../guides/configuration/approval.md#选择自动审查方式) |
-| `approval.baseline_learning_interval_replies` | `CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES` | `0` | 每成功保存 N 次主智能体回复后处理撤销并提出候选。须手动激活。`0` 暂停。仅用户设置。见[计数规则](../guides/configuration/approval.md#设置建议间隔) |
+| `approval.baseline_learning_interval_replies` | `CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES` | `0` | 仅用户设置。每成功保存 N 次主智能体回复后自动学习，处理撤销并提出建议。新规则须手动启用。`0` 关闭自动学习。手动编辑设置文件后，在空闲时执行 `/reload`。见[开启自动学习](../guides/configuration/approval.md#开启自动学习) |
 | `approval.timeout_seconds` | `CHRYS_APPROVAL_TIMEOUT_SECONDS` | `0` | 整数；TUI 和 ACP 等待人工审批的秒数，`0`（或负数调整为 `0`）表示不超时；超时则拒绝该工具调用。重启后生效 |
 | `ui.approval.defer_while_judging` | 无 | `true` | 布尔值；自动审批模式下，TUI 仅在裁判标记风险或评估失败时弹出审批窗口；`false` 表示评估期间立即弹出。`icode acp` 和 `icode run` 忽略此键 |
 | `workdir.config_enabled` | 无 | `false` | 布尔值；是否加载会话主工作目录的 `.chrys/settings.yaml`（须在用户设置中开启） |

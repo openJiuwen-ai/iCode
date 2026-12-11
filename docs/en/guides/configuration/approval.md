@@ -85,6 +85,82 @@ icode approval clear --all                   # clear everything
 
 Session-scoped approvals are removed when the session is deleted and are not copied by `/fork`. Working-directory and workspace approvals remain until cleared (use the full ID for a deleted workspace).
 
+## Personalized approval baselines
+
+If you already know which command or files to approve again, select [Remember Approval](#remember-approvals) in the dialog. Your choice takes effect as soon as you approve. To review past decisions and choose which operations to allow on which files, ask iCode to suggest personalized rules.
+
+For example, you can let the main agent edit part of `docs/guide.md`. Overwriting the whole file or creating a file requires separate permission. Personalized rules apply only to the built-in file write and edit tools. Sensitive files and Shell commands keep their usual approval requirements.
+
+### Review and enable suggestions
+
+**A one-time approval covers only that request.** iCode can use it to suggest a rule. You must enable the rule before it can approve future requests.
+
+1. Find the [session ID](../daily-use/sessions.md#find-the-session-id-and-storage-location) in `/sessions`. In a terminal, run `icode model list` and choose a model profile ID. During learning, iCode may send relevant user messages, file paths, operations and approval information to that model.
+2. Substitute both IDs below to learn from the saved session and list the rules.
+
+   ```sh
+   icode approval baseline learn --session SESSION_ID --model MODEL_PROFILE_ID
+   icode approval baseline list
+   ```
+
+3. Find a rule marked `candidate`. Check the supporting decisions, operation, file paths and which sessions the rule covers. For example, `file.edit` on `docs/*.md` allows edits to all files ending in `.md` directly under `docs/`, including files added later. It excludes subdirectories.
+4. If the scope suits you, replace `RULE_ID` with the rule's `id` below. To enable a shared suggestion for just one session, append `--session SESSION_ID` to the command.
+
+   ```sh
+   icode approval baseline activate RULE_ID
+   ```
+
+Run `icode approval baseline list` again to check that the rule is `active`. Shared rules also apply to other sessions in the same workspace or working directory.
+
+### Revoke a rule
+
+**To stop using a rule immediately**, run the following commands and check that the state changes to `revoked`.
+
+```sh
+icode approval baseline revoke RULE_ID
+icode approval baseline list
+```
+
+To stop using a shared rule in just one session, append `--session SESSION_ID` to the `revoke` command. Look for a separate `revoked` entry for that session. The shared rule stays active in other sessions.
+
+In your next message after an edit, you can also say “Ask me before editing `docs/guide.md` again.” **A request in chat takes effect only after iCode recognizes and saves it during learning.** By default, you need to run `learn` manually. Even with automatic learning on, the next operation may happen first. Check with `list` and use `revoke` if the rule is still active.
+
+If you reject or edit a request in the approval dialog, the next round of learning may withdraw suggestions or rules that match the original request.
+
+After you revoke a rule, other rules, [remembered approvals](#manage-remembered-approvals) or [automatic approval for Git repositories](#understand-automatic-approval-and-safety-protections) can still allow the same operation.
+
+### Turn on automatic learning
+
+Automatic learning is off by default. To learn without running `learn` manually, set a learning interval. For example, with an interval of `3`, iCode starts learning after every three successfully saved replies from the main agent in each session. It uses the current model in the background while you continue chatting.
+
+**Use the Settings dialog**
+
+1. When the agent is idle, enter `/settings safety`, or press **F10** and select **Safety**.
+2. Under **Approval**, find **Suggest rules every N saved main replies**.
+3. Enter a positive integer such as `3`. Press **Enter** to save and **Esc** to return to chat. No restart is needed.
+
+**Alternatively, edit your user settings file**
+
+Use `~/.chrys/settings.yaml` on macOS and Linux or `%APPDATA%\chrys\settings.yaml` on Windows. If the file already has an `approval` section, add or update the interval there.
+
+```yaml
+approval:
+  baseline_learning_interval_replies: 3
+```
+
+Save the file and run `/reload` in iCode when the agent is idle.
+
+**Check the results**
+
+Run `icode approval baseline list` in a terminal. Learning can revoke existing rules and suggest new ones. You still need to review and enable each `candidate` manually. The list may stay the same if there are no suitable suggestions.
+
+**Counting replies and pausing learning**
+
+- A reply counts once even if it uses several tools. Failed or interrupted replies do not count. A retry counts once if iCode saves the successful reply.
+- Resuming a session keeps its count. A session created with `/fork` starts at zero.
+- Changing the interval keeps the count. iCode checks the new interval the next time it saves a successful reply.
+- Set the interval back to `0` to pause counting and automatic learning. Enabled rules stay active, and you can still run `learn` manually.
+
 ## Understand automatic approval and safety protections
 
 These operations normally run without prompting:
@@ -122,95 +198,3 @@ Use the Shell tool to run icode --version
 Open **F10 → Settings → Safety → Approval** and set **Human approval timeout (seconds)** (applies to both TUI and ACP). The default is **0 (no timeout)**; positive values set a limit in seconds. Restart iCode after saving.
 
 When a timeout is set, unanswered requests are automatically declined once it expires. Without a timeout, requests wait until answered, cancelled, the session closes, or the ACP server stops.
-
-## Personalized approval baselines
-
-Use a baseline when you want to review the evidence for a recurring file operation and grant a precise scope. For example, an overwrite rule for `docs/*.md` covers existing Markdown files directly under `docs/` in the same physical root and workspace. Creating a file, editing a paragraph and changing a file in a subdirectory each require their own matching permission. A single approval can support a candidate. Only an explicit `activate` grants ongoing permission.
-
-| What you want | Which control to use |
-| --- | --- |
-| Allow ordinary writes in a workspace Git repository | Enable direct Git writes. This native shortcut runs before baseline matching. |
-| Repeat a known command or modify the same files | Choose **Remember Approval** in the dialog. The grant takes effect when you approve. |
-| Restrict permission by operation and path, or review past decisions first | Inspect a baseline candidate’s evidence, operation, selector and scope before activating it. |
-| Review intent on each remaining call | Use the approval judge in automatic mode or decide yourself in manual mode. |
-
-**To stop using a rule immediately**, find its ID with `icode approval baseline list` and run `icode approval baseline revoke RULE_ID`. Add `--session SESSION_ID` to pause it in one session. The command prints the affected rule ID and scope. Check for `revoked` with `list`. Git shortcuts, remembered grants and other applicable rules can still approve future calls.
-
-A chat instruction such as “Ask me before editing that file again” takes effect only when learning recognizes and saves the withdrawal. Use the filename if the previous turn involved several targets or other tools. With the default settings, run `learn` manually. Even with scheduling enabled, another call can arrive before the worker processes the message. Use `revoke` for immediate confirmation.
-
-### Schedule suggestions
-
-This user setting schedules a run after every three successfully saved main-agent replies.
-
-```yaml
-approval:
-  baseline_learning_interval_replies: 3
-```
-
-The default `0` pauses counting and new scheduling. Tool calls, failures, interruptions and failed saves contribute zero. A successful saved retry counts once. Resuming keeps the count. A fork starts at zero. Changing the interval preserves progress and checks the new threshold on the next successful save. For example, lowering it from five to two after two replies triggers on the next saved reply and resets the count. Use **Safety → Approval** or run `/reload` while idle after editing settings. If you tested an earlier revision, rename `approval.baseline_learn_every` to the key above and use `CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES` for the environment override.
-
-Each engine runs one extraction at a time. Repeated triggers for a session share one pending request. The worker reads the latest saved history when it reaches that session and uses the last requested profile. It checks all withdrawals first. Automatic extraction records fingerprints of processed evidence in the session’s `approval-learning.json`. It skips unchanged evidence for the same model, including successful empty results. When saving progress, it keeps the current fingerprints and up to 4,096 others so switching back to a recent model can reuse earlier results. Evicted evidence may be processed again. Failed batches can retry on a later trigger. Closing iCode cancels background work. Manual `learn` reconsiders the full selection.
-
-Extract preferences using a saved session ID and a configured iCode model profile ID:
-
-```sh
-icode approval baseline learn --session SESSION_ID --model MODEL_PROFILE_ID --anchors both
-icode approval baseline list
-icode approval baseline activate RULE_ID
-icode approval baseline revoke RULE_ID
-```
-
-Choose `query` for preference-bearing user instructions, `call` for approved calls, or `both` to combine them. Overlapping anchors in one turn and workspace share a slice. Learning sends the selected user text, actions, paths and decision sources to the chosen model. Rejections, changed arguments and follow-up corrections supply counterexamples. Older sessions with missing historical state or decision provenance provide limited candidate evidence. A baseline match never reinforces its own rule. Inspect the selector, regex, operation and evidence IDs with list before activating a candidate.
-
-Learning reads the original calls and approval decisions from saved history, including compressed turns. A clear instruction in the next turn can withdraw an earlier approval, even after an interruption. For example, “Ask me before editing `docs/guide.md`” counts as a counterexample. “Don’t ask me before editing `docs/guide.md`; allow it directly” preserves the approval. For a file with a single-word name, use backticks when referring to it. A reference such as “that action” needs a single identifiable target. Conditional or ambiguous wording does not create a durable counterexample.
-
-A single manual approval, judge approval or native auto-approval can support a candidate with no quoted preference. The learner labels a preference inferred from decisions as `inferred`, an explicit standing preference as `ongoing`, and a one-time permission as `once`. A repeated permission limited to the current session is labeled `session`. The inferred, ongoing and session durations can produce candidates after validation. One-time suggestions are skipped. Every new rule needs manual activation. Relearning merges evidence and preserves existing active or revoked states. Entries live in `approval-baselines.json` in the user configuration directory.
-
-Each candidate in `list` shows its proposed `scope` and `session_id`. Plain `activate RULE_ID` uses that scope. The default covers future sessions in the same named workspace and physical root, or the same root outside named workspaces. For a shared candidate, use the following commands to limit your decision to one saved session. Both accept the short ID shown by iCode or its full UUID.
-
-```bash
-icode approval baseline activate RULE_ID --session SESSION_ID
-icode approval baseline revoke RULE_ID --session SESSION_ID
-```
-
-A session decision has its own rule ID. Activating a shared candidate for one session leaves the shared candidate available for later review. Revoking a shared rule for one session makes matching calls fall back to native approval there, even when another personalized allow rule overlaps. Other sessions keep their decisions. To undo the exception, activate the revoked session rule by ID. Session decisions follow the saved session when resumed. A fork or a new session has a different ID.
-
-After `learn`, “For this session, ask me before editing `docs/guide.md`” creates an exception for the observed path. “For this project, ask me before editing `docs/guide.md`” withdraws matching grants in that workspace. Learning saves recognized withdrawals before requesting model suggestions. A session withdrawal follows the message that requested it, including when a fork replays that message. If an older fork lacks the original session for a message, the learner skips its session-only withdrawal. The config file retains session records for inspection after the session is deleted. Version 4 records shared counterexample IDs. Version 5 tracks processed session withdrawals separately from the 64 evidence entries displayed per rule. The store reads older versions and imports session withdrawal IDs still present in their evidence. After manual reactivation, replaying the same evidence preserves the active rule. A new counterexample can withdraw it again. Older formats saved only paths, so the first identified counterexample after upgrade counts as new evidence.
-
-For older records the learner uses the recorded workspace ID when available. Otherwise it looks up the saved session in the iCode workspace registry and verifies the primary directory. Without a reliable binding, the rule applies only to sessions in the same directory outside a named workspace. To use a previously stored rule with an empty `workspace` in a named workspace, run `icode approval baseline activate RULE_ID --workspace "Workspace name"`. A workspace ID also works. The primary directories must match. After binding, use `list` to find the new rule ID. The previous unscoped rule appears as `revoked`.
-
-Personalized baselines cover creates and overwrites through the built-in `write_file` tool and edits through `edit_file`. Each operation needs its own rule. Shell commands, including writes to the same file, follow the existing Shell approval and execution settings. The learner uses only calls to the two file tools.
-
-Personalized rules use the operation and the path relative to the physical workspace root. iCode resolves parent directory links before checking scope and sensitive destinations. A final symlink or a file with multiple hard links is ineligible for personalized approval. Other approval mechanisms still apply. iCode checks the target again before writing. Rules do not follow files across renames or track past hard links.
-
-Grants require the recorded spelling or a matching selector. Withdrawals also check case and Unicode variants against the filesystem. On a case-sensitive volume, rejecting an overwrite of `docs/README.MD` leaves `docs/*.md` and its candidates intact when the rejected file has one link and the spelling `docs/README.md` inferred from the wildcard is confirmed absent. A create normally targets a missing name. If a recorded edit or overwrite target disappears, or identity cannot be checked, withdrawals remain conservative. A missing recorded spelling cannot establish that two case variants were independent approvals. A reference such as “that file” still needs a unique target.
-
-### Withdrawing permission for a particular operation
-
-If one turn both edited and overwrote the same file, “Ask me before overwriting `docs/guide.md`” selects only the overwrite. The learner distinguishes creating, overwriting and editing. A general request to ask before modifying the file needs a unique operation. If the named operation did not occur or the target is ambiguous, inspect `list` and revoke the intended rule by ID. The withdrawal count from `learn` includes previously processed records.
-
-You can quote the path used in the call, `./docs/guide.md`, the recorded workspace-relative target or its absolute path. For a directory link, iCode associates the recorded spelling with the physical target captured at approval time. Changing the link later does not redirect the withdrawal. Historical aliases are usable only when the original spelling was saved. These aliases do not extend grants.
-
-### If personalized approvals are paused
-
-Normal updates allow up to 1,000 active or candidate rules and a 2 MiB store. Withdrawals can use up to 4 MiB in total. Session vetoes and shared counterexamples do not consume grant slots. iCode keeps prior withdrawals when space runs low.
-
-While replacing the store for a withdrawal, iCode creates `approval-baselines.paused` beside it. If the lock or initial read fails, iCode tries to save a separate `approval-baselines.blocked` marker so another writer cannot clear it. If the update fails or is interrupted, either marker disables personalized approvals across restarts. Native shortcuts and remembered grants still apply. Automatic learning logs the error. The CLI reports the pause and the marker path. An `active` row in `list` cannot approve calls while paused.
-
-Stop other writers before recovery. Back up the store, restore write access or address the size limit, retry affected withdrawals and verify the resulting rules. If you must start with an empty store, keep the old file as a backup and review any grants before reactivating them. Remove the listed markers only after checking all affected permissions. A later successful write cannot confirm an earlier failed withdrawal. If even the marker cannot be written, only the current process can enforce the pause. Stop other sessions and retry before restarting.
-
-### Review the evidence behind a selector
-
-If a shared counterexample arrives first, learning filters out matching proposals. If the candidate already exists, it becomes `revoked`. Its original evidence stays available and `candidate_withdrawal` records one triggering counterexample. Discarding a session candidate does not create a session veto. Replaying the affected session also repairs older stale candidates. After explicit activation by ID, replaying the same evidence preserves that decision. A new counterexample can withdraw the rule again.
-
-`approval baseline list` shows up to 64 matching shared counterexamples in `shared_counterexamples`, including paths and evidence IDs. The total is in `shared_counterexample_count`. Check the rule state as well. A reactivated rule can still have historical counterexamples.
-
-`approval baseline list` shows each decision source (human, judge, native policy or unknown), the observed file and references to the original guidance. Rules report `ongoing` for explicit standing grants and `inferred` for behavior-based suggestions. A candidate stays inactive until you activate it.
-
-One observed approval can support an exact file. A suggested direct-child wildcard requires a matching explicit grant or independent human approvals for two different matching files in the same scope. Inspect `generalization` and the cited evidence IDs. To choose a wider scope yourself, run `icode approval baseline activate RULE_ID --selector 'docs/*.md'` on an exact candidate. To widen a revoked session rule, first activate its exact rule ID, then run the command with `--selector`. Other session exceptions still apply.
-
-On Windows, saving a session, forking it or rolling it back writes the primary `session.json` with the current user as owner and access restricted to that user. This also applies when personalized approval is off. The writer verifies the temporary file before replacing the previous checkpoint. Existing files keep their permissions until rewritten.
-
-New decisions keep their original identity and message references across compression, restore and fork. One-off instructions still apply after mid-turn guidance. An image-only message counts as present. If any original guidance is missing or has no usable text, the learner skips new suggestions from that call.
-
-A verified rejection in the approval dialog still counts as a counterexample when learning runs. Editing the arguments counts against the original proposal only. A recorded session restriction or a session limit in the available guidance keeps that withdrawal local. Once saved, a session withdrawal stays local even if a later replay lacks the original message. A later verified user withdrawal can still identify the target of the call.
