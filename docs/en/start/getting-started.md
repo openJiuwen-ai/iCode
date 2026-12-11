@@ -209,6 +209,8 @@ Press **Enter** to send a message, and **Shift+Enter**, **Ctrl+Enter** or **Ctrl
 
 Some terminals, including macOS's built-in Terminal and some tmux setups, can't tell Shift+Enter or Ctrl+Enter apart from Enter and send the message instead. Use Ctrl+J there.
 
+In Windows Terminal and other terminals that use the Kitty keyboard protocol, you can type `+`, `-`, `*`, `/`, and `.` with the numeric keypad. The decimal key uses the character supplied by your terminal when available, such as a comma.
+
 In other multi-line fields, **Enter** and **Shift+Enter** start a new line. In the Ctrl+O editor, press **Ctrl+O** or **Ctrl+Enter** to commit.
 
 ### Attach images, quote the conversation and paste long text

@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # Contains code adapted from Textual (MIT License; see NOTICE).
 
-"""Patch: keep Textual's Kitty keyboard input compatible with IMEs.
+"""Patch: keep Textual's Kitty keyboard input compatible with IMEs and keypads.
 
 Problem
 -------
@@ -21,6 +21,9 @@ as one or more Unicode codepoints. The resulting ``Key.character`` is the
 committed text, so widgets receive the same text they would have received from a
 plain UTF-8 terminal input path. Raise the search cap enough for normal IME
 commit chunks to reach the final sequence byte.
+
+Recover text for the five common keypad operators when the terminal only sends
+their functional key codes. Keep terminal-provided text and modified key names.
 
 Some Chrys TUI modules import Textual before ``bootstrap_runtime()`` applies
 site-package patches, so this module also exposes an in-process monkey patch
@@ -104,6 +107,16 @@ _NEW_KEY = """\
                 key = text
             else:
                 key = _character_to_key(chr(codepoint))"""
+
+_OLD_KEYPAD_TEXT = "\n\n        key_tokens: list[str] = []"
+
+_NEW_KEYPAD_TEXT = """
+        elif 57409 <= codepoint <= 57413 and end == "u" and text is None and modifiers in (0, 1, 65, 129, 193):
+            # Kitty's five operator codes are consecutive. The modifier values
+            # allow omission or 1 plus any combination of the two lock bits.
+            return events.Key(key, "./*-+"[codepoint - 57409])
+
+        key_tokens: list[str] = []"""
 
 _RUNTIME_PATCH_MARKER = "_chrys_kitty_multi_codepoint_text"
 _RUNTIME_PATCH_TEXTUAL_VERSION = "8.2.7"
@@ -201,6 +214,10 @@ def apply_runtime_patch() -> None:
                 key = text
             else:
                 key = _character_to_key(chr(codepoint))
+        elif 57409 <= codepoint <= 57413 and end == "u" and text is None and modifiers in (0, 1, 65, 129, 193):
+            # Kitty's five operator codes are consecutive. The modifier values
+            # allow omission or 1 plus any combination of the two lock bits.
+            return events.Key(key, "./*-+"[codepoint - 57409])
 
         key_tokens: list[str] = []
         if modifiers and key not in MODIFIER_FUNCTIONAL_KEYS and text_str is not None:
@@ -264,5 +281,12 @@ register(
         new_fragment=_NEW_KEY,
         description="Guard multi-character Kitty keyboard text key conversion",
         equivalent_fragments=(_EQUIVALENT_KEY,),
+    ),
+    FilePatch(
+        package="textual",
+        module_file="_xterm_parser.py",
+        old_fragment=_OLD_KEYPAD_TEXT,
+        new_fragment=_NEW_KEYPAD_TEXT,
+        description="Recover text from Kitty keypad operator codes",
     ),
 )

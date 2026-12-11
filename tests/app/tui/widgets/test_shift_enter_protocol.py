@@ -35,6 +35,27 @@ class _InputApp(App[None]):
         self.submitted.append(event.text)
 
 
+async def test_kitty_keypad_operators_reach_input_bar_through_windows_parser() -> None:
+    app = _InputApp()
+    async with app.run_test() as pilot:
+        input_bar = app.query_one(InputBar)
+        input_bar.query_one(TextArea).focus()
+        parser = get_parser_class()()
+        # Include Windows Terminal's Num Lock flag and both press and release.
+        typing = "\x1b[57404;129u\x1b[57413;129u\x1b[57413;129:3u\x1b[57412;129u"
+        typing += "\x1b[57411;129u\x1b[57410;129u\x1b[57409;129u\x1b[57409;129;44u"
+        for byte in typing:
+            for event in parser.feed(byte):
+                app.post_message(event)
+        await wait_for(lambda: input_bar.value == "5+-*/.,", pilot=pilot, description="keypad operators reach InputBar")
+        assert not app.submitted
+
+        for event in parser.feed("\x1b[57414;129u"):
+            app.post_message(event)
+        await wait_for(lambda: bool(app.submitted), pilot=pilot, description="keypad Enter submits")
+        assert app.submitted == ["5+-*/.,"]
+
+
 @pytest.mark.parametrize(
     ("windows", "sequence"),
     [
