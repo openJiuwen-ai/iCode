@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The footer's sandbox indicator and the sandbox panel, in the real app.
+"""The footer's sandbox status and warning indicator, in the real app.
 
 The process under test is not confined: the sandbox status is set directly,
 the way ``icode_sandbox/bootstrap.py`` leaves it.
@@ -18,7 +18,6 @@ from chrys.foundation.events.bus import EventBus
 from icode_sandbox import client as sandbox_client
 from icode_sandbox.guard import GUARD
 from icode_sandbox.tui.indicator import SandboxIndicator
-from icode_sandbox.tui.panel import SandboxDialog
 from tests.support.waiting import wait_for
 
 from .test_hook_indicator_flow import _frame, _make_app, _ready
@@ -70,26 +69,17 @@ async def test_every_requested_state_is_visible(
         )
 
 
-async def test_clicking_opens_the_panel_with_the_state(tmp_path: Path, sandbox_status: None) -> None:
-    _set("inactive", requested=True, reasons=["Landlock is not available in this kernel"])
+async def test_indicator_explains_unavailable_sandbox_without_opening_a_panel(
+    tmp_path: Path, sandbox_status: None
+) -> None:
+    reason = "Landlock is not available in this kernel"
+    _set("inactive", requested=True, reasons=[reason])
     app = _make_app(tmp_path, EventBus())
     async with app.run_test(size=(160, 40)) as pilot:
         main = await _ready(pilot)
+        indicator = main.query_one(SandboxIndicator)
+        assert reason in str(indicator.tooltip)
         await pilot.click(SandboxIndicator)
-        await wait_for(
-            lambda: isinstance(app.screen, SandboxDialog) and app.screen.is_mounted,
-            pilot=pilot,
-            description="panel opens",
-        )
-        frame = _frame(app)
-        assert "requested-not-active" in frame
-        assert "Landlock is not available" in frame
-        assert "not confined" in frame
-        await pilot.press("escape")
-        await wait_for(lambda: app.screen is main, pilot=pilot, description="panel closes")
+        assert app.screen is main
         await pilot.press("f7")
-        await wait_for(
-            lambda: isinstance(app.screen, SandboxDialog) and app.screen.is_mounted,
-            pilot=pilot,
-            description="F7 opens the panel",
-        )
+        assert app.screen is main
