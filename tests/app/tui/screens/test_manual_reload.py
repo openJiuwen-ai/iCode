@@ -424,6 +424,48 @@ async def test_no_file_edit_preserves_the_model_used_by_the_next_request(agent_e
         assert get_model_pointer()[0] == session.builds.profiles[-1] == expected
 
 
+@pytest.mark.parametrize("explicit_reload", ["command", "sandbox-panel"])
+async def test_forked_window_keeps_sandbox_until_explicit_change(agent_engine, tmp_path, monkeypatch, explicit_reload):
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = settings_path()
+    plant_owner_only_bytes(path, b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n")
+    monkeypatch.setattr(guard, "_fork_selection", SandboxSelection("jiuwenbox", True))
+    activate_model_profile(MAIN_MODEL)
+    loaded = load_settings()
+    install_process_settings(loaded)
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=loaded.settings) as session:
+        assert session.engine.settings.sandbox_enabled is True
+
+        await session.main._config_actions.on_model_picked(FAST_MODEL)
+
+        assert get_model_pointer()[0] == session.builds.profiles[-1] == FAST_MODEL
+        assert session.engine.settings.sandbox_backend == "jiuwenbox"
+        assert session.engine.settings.sandbox_enabled is True
+        assert load_settings(workdir=tmp_path).settings.sandbox_enabled is True
+
+        coordinator = session.main._settings_coordinator()
+        coordinator.schedule_persist({"session.title.auto": False})
+        coordinator.on_dialog_closed()
+        assert await coordinator.wait_for_finalize(coordinator.finalize_failures) is None
+        assert session.engine.settings.session_title_auto is False
+        assert session.engine.settings.sandbox_enabled is True
+
+        if explicit_reload == "command":
+            await reload_report(session)
+        else:
+            coordinator.schedule_persist({"sandbox.enabled": False})
+            coordinator.on_dialog_closed()
+            assert await coordinator.wait_for_finalize(coordinator.finalize_failures) is None
+
+        assert session.engine.settings.sandbox_enabled is False
+        assert load_settings(workdir=tmp_path).settings.sandbox_enabled is False
+
+
 @pytest.mark.parametrize("during_flush", [False, True], ids=["awaiting-finalizer", "flushing-writes"])
 async def test_panel_finalize_failure_stops_only_this_reload(agent_engine, tmp_path, monkeypatch, during_flush):
     settings_path()

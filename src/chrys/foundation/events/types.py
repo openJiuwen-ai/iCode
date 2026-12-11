@@ -494,6 +494,8 @@ class SettingsReload(Event):
     """With ``manual``: the model this reload selects stays with this session, as ACP's hosts share one pointer."""
     follow_process_model: bool = False
     """The default model was just set for the whole process: what this session settled on earlier ends."""
+    reload_sandbox: bool = False
+    """The settings panel saved a sandbox toggle; apply it over any inherited fork selection."""
 
 
 @dataclass

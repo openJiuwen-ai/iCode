@@ -711,6 +711,7 @@ class RuntimeControls:
         release_pin = False
         old_effective = self._settings_handle.loaded
         old_loaded = self._settings_handle.base
+        reload_sandbox = event.manual or event.reload_sandbox
         session = (
             self._settings_handle.session_values
             if event.manual
@@ -740,7 +741,7 @@ class RuntimeControls:
                     load_settings,
                     workdir=self._session_workdir(),
                     eval_context=self._reload_eval_context(),
-                    apply_fork_selection=False,
+                    apply_fork_selection=not reload_sandbox,
                     **pins,
                 )
                 if event.manual:
@@ -902,9 +903,10 @@ class RuntimeControls:
                     )
                 finally:
                     if self._settings_handle.base is not old_loaded:
-                        # Retire the inherited selection at the same commit as the
-                        # reload, including a rebuild that fails after installing.
-                        guard.clear_fork_selection()
+                        # Retire an inherited selection only when the explicit change lands,
+                        # including a rebuild that fails after installing it.
+                        if reload_sandbox:
+                            guard.clear_fork_selection()
                         if release_pin:
                             self._session.model_profile_pinned = False
                 if resources is not None:
@@ -922,7 +924,8 @@ class RuntimeControls:
                         await finish_close(asyncio.create_task(asyncio.to_thread(profiles.normalize)))
                         profiles.check_versions()
                     self._settings_handle.install_prepared(self._settings_handle.prepare(loaded, session=session))
-                    guard.clear_fork_selection()
+                    if reload_sandbox:
+                        guard.clear_fork_selection()
                     if release_pin:
                         self._session.model_profile_pinned = False
                     if profiles is not None:

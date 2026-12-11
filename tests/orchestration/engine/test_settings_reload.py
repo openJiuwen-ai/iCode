@@ -150,14 +150,15 @@ async def test_fork_selection_survives_rejected_reload_until_settings_are_instal
         raise RuntimeError("rebuild failed before install")
 
     monkeypatch.setattr(engine.lifecycle, "start", reject_rebuild)
+    event = SettingsReload(manual=manual, reload_sandbox=not manual)
     with pytest.raises(RuntimeError, match="rebuild failed before install"):
-        await engine._on_settings_reload(SettingsReload(manual=manual))
+        await engine._on_settings_reload(event)
 
     assert engine.settings.sandbox_enabled is True
     assert load_settings(workdir=tmp_path).settings.sandbox_enabled is True
 
     stub_engine_start(monkeypatch, engine, expect_operation="settings_reload")
-    await engine._on_settings_reload(SettingsReload(manual=manual))
+    await engine._on_settings_reload(event)
 
     assert engine.settings.sandbox_enabled is False
     assert load_settings(workdir=tmp_path).settings.sandbox_enabled is False

@@ -160,7 +160,7 @@ class SettingsCoordinator:
         in_force = _values_by_key(settings_handle.loaded)
         self.restart_in_force: Mapping[str, Any] = {key: in_force[key] for key in self._restart_keys}
         self._desired: dict[str, Any] = {}
-        self._reload_dirty = False
+        self._pending_reload_keys: set[str] = set()
         self._close_epoch = 0
         self._ack = False
         self._finalize_task: asyncio.Task[None] | None = None
@@ -308,7 +308,7 @@ class SettingsCoordinator:
         )
 
     def reload_dirty(self) -> bool:
-        return self._reload_dirty
+        return bool(self._pending_reload_keys)
 
     def turn_in_progress(self) -> bool:
         return self._callbacks.turn_in_progress()
@@ -353,8 +353,7 @@ class SettingsCoordinator:
         if "approval.default_mode" in result.written:
             # The shared handle has already recorded this receipt, including any environment override.
             self.projected_value("approval.default_mode")
-        if any(key in self._reload_keys for key in result.written):
-            self._reload_dirty = True
+        self._pending_reload_keys.update(self._reload_keys.intersection(result.written))
         self._reproject_dialog()
 
     def on_write_failed(self) -> None:
@@ -383,7 +382,7 @@ class SettingsCoordinator:
             if (
                 is_greyed_layer(loaded.controlling_source_for(key))
                 or values[key] == self._desired[key]
-                or (key in self._reload_keys and not self._reload_dirty)
+                or (key in self._reload_keys and not self._pending_reload_keys)
             ):
                 del self._desired[key]
 
@@ -413,15 +412,17 @@ class SettingsCoordinator:
             # Checked after the flush, the last await before the reload.
             if self._dialog_open:
                 return
-            if not self._reload_dirty:
+            if not self._pending_reload_keys:
                 return
-            self._reload_dirty = False
+            pending = self._pending_reload_keys.copy()
+            self._pending_reload_keys.clear()
             self._ack = False
-            await self._services.bus.publish(SettingsReload())
-            if not self._ack:
-                self._reload_dirty = True
-                return
-            if self._close_epoch == epoch:
+            try:
+                await self._services.bus.publish(SettingsReload(reload_sandbox="sandbox.enabled" in pending))
+            finally:
+                if not self._ack:
+                    self._pending_reload_keys.update(pending)
+            if not self._ack or self._close_epoch == epoch:
                 return
 
     async def _flush(self) -> None:
