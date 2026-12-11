@@ -526,13 +526,19 @@ async def test_workspace_remove_folder_completion_removes_only_the_reference_fol
     suggestions = main.query_one(SuggestionList)
     await wait_for(lambda: suggestions.is_visible and suggestions.mode == "subcommands", pilot=pilot)
     assert suggestions.render().plain.splitlines() == [reference.path]
+    changes = await capture_events(engine.event_bus, WorkspaceChange)
     await pilot.press("enter")
     if not exact:
         assert composer.value == command + reference.path
+        assert not changes
         assert registry.snapshot().workspace(current.id) == current
         await pilot.press("enter")
     assert composer.value == ""
-    await wait_for(lambda: not engine.workspace.working_dirs, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT)
+    await wait_for(lambda: bool(changes) and changes[0].result is not None, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT)
+    (change,) = changes
+    assert change.result is not None
+    assert change.result.error is None
+    assert not engine.workspace.working_dirs
     saved = registry.snapshot().workspace(current.id)
     assert saved is not None and saved.working_dirs == []
     assert saved.primary_cwd == current.primary_cwd

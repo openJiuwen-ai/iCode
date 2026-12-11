@@ -27,6 +27,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Never, cast
 
+from chrys.foundation.models.execution_validity import current_execution_validity
 from chrys.foundation.platform.c_api import declare_functions, struct_fields
 from chrys.foundation.platform.child_reap import install_stopped_child_reap_fix
 from chrys.foundation.platform.runtime_paths import is_windows_store_python_stub
@@ -888,9 +889,12 @@ async def _spawn_windows_managed_stdio_process(
         error: int | None = None
         suspended = False
         denial_retry_waits = (None, *_WINDOWS_SPAWN_DENIAL_BACKOFF_SECONDS)
+        validity = current_execution_validity.get()
         for index, backoff in enumerate(denial_retry_waits):
             if backoff is not None:
                 await asyncio.sleep(backoff)
+                if validity is not None:
+                    validity.require_valid()
             job_attribute: _WindowsAttribute = (
                 _PROC_THREAD_ATTRIBUTE_JOB_LIST,
                 (wintypes.HANDLE * 1)(job_handle),
