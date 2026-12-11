@@ -4,45 +4,44 @@ This guide explains how to configure memory for the main agent.
 
 ## Prepare memory content
 
-**Memory is added to the system prompt when the main agent loads.** iCode reads the memory files configured for the current main agent and provides their content to the agent as reference material. Memory content uses part of the model's context window and is sent to the model service with requests. Avoid including sensitive information such as secret keys or access tokens in memory.
+**Memory is added to the system prompt when the main agent loads.** iCode reads the main agent's configured memory files and sends them with model requests, which uses context window space. Do not put secrets such as API keys or access tokens in memory files.
 
-**Sub-agents do not load memory.** Sub-agents neither inherit the main agent's loaded memory nor load memory from their own agent profiles. Agent nodes in [workflows](../running/workflows.md), however, load the memory configured in their agent profiles.
+**Sub-agents do not load memory.** Sub-agents neither inherit the main agent's memory nor load their own; agent nodes in [workflows](../running/workflows.md) do load their own configured memory.
 
-**Memory is suited to stable, reusable information.** iCode only loads memory files with the `.md` or `.txt` extension. Memory should contain information that can be reused across tasks, such as project conventions, background material, and frequently needed information. Keep it brief, clear, and up to date; instructions for a temporary task are better included directly in the current request.
+**Store stable, reusable information.** Only `.md` and `.txt` files are loaded. Keep project conventions and shared context concise and up to date; put one-off task instructions directly in your message.
 
-**The default agents already use AGENTS.md as memory.** The main agents included with iCode, such as Code Agent, load `AGENTS.md` from the working directory. To add general project instructions, start by maintaining this file. If it is not needed, remove its entry from the "Memory" tab.
+**Default agents include `AGENTS.md`.** Built-in main agents (such as Code Agent) load `AGENTS.md` from the working directory by default. Maintain that file for general project guidance, or remove the entry from the "Memory" tab if you don't need it.
 
 ## Add a memory file
 
-1. Enter `/agents memory` in the input field to open the current agent's "Memory" tab. To configure another main agent, select it from the list on the left.
-2. Click "+ Add File" in the "Files" section.
-3. Enter a path, or use "Browse" to select a `.md` or `.txt` file. With "Relative path" selected, enter a relative path, such as `AGENTS.md` or `docs/context.md`; otherwise, enter an absolute path.
+1. Enter `/agents memory` in the input field to open the current agent's "Memory" tab (or select another main agent on the left).
+2. Under "Files", click "+ Add File".
+3. Enter a path or click "Browse" to pick a `.md` or `.txt` file. With "Relative path" checked, enter a relative path (such as `AGENTS.md` or `docs/context.md`); otherwise enter an absolute path.
 
-    > **Note:** Relative paths are resolved against the current working directory when memory loads, rather than the directory where the agent profile was created. This lets the same agent load each working directory’s own `AGENTS.md`. Relative paths must stay inside the working directory; use an absolute path for files outside it.
-4. Click "Save", then close the agent configuration window.
+   > **Note:** Relative paths resolve against the current working directory at load time, allowing one agent to load each project's own `AGENTS.md`. Relative paths must stay inside the working directory; use an absolute path for files outside it.
+
+4. Click "Save" and close the window.
 
 ## Add a memory folder
 
-To load a set of reference files, click "+ Add Folder" in the "Folders" section. With "Relative path" selected, enter a relative path; otherwise, enter an absolute path. When finished, click "Save", then close the agent configuration window.
+To load a set of reference files, click "+ Add Folder" under "Folders", enter a relative or absolute path, click "Save", and close the window.
 
-iCode first loads the `.md` and `.txt` files directly in the folder, then scans subfolders one level at a time. For each configured folder, it scans at most two levels of subfolders and loads at most 100 files. If an important file may fall outside these limits, add it separately in the "Files" section.
+Each configured folder scans up to two subfolder levels and loads up to 100 `.md` or `.txt` files. Add critical files individually under "Files" if they might fall outside those limits.
 
 ## Load and reload memory
 
-If the same file is both added individually and discovered in a folder, it is loaded only once. The combined content from all memory sources is limited to 35,000 tokens. Individually added files load first, then folders. Once a file would exceed the limit, that file and all remaining files are skipped, and iCode displays a warning.
+A file added both individually and through a folder is loaded only once. Combined memory across all sources is capped at 35,000 tokens—individual files load first, then folders. If adding a file would exceed the limit, it and any remaining files are skipped with a warning.
 
-After switching working directories or changing the current agent profile, iCode reloads memory using the new paths.
-
-After editing a memory file on disk, run `/reload` while the session is idle. The next request includes the updated text. With OpenAI Responses service storage, a change to memory can end the previous service continuation. iCode reports this and continues from local conversation history.
+Switching working directories or updating the active agent automatically reloads memory. After editing a memory file on disk, run `/reload` while idle so the next request picks up the updated content.
 
 ## Verify that memory is loaded
 
-Enter `/runtime` in the input field, or click the file count at the right end of the status bar above the input field, to open "Runtime Details". Switch to the "Files" tab. This page lists the files actually loaded, grouped by their configured source. If the expected files appear in the list, memory has loaded.
+Enter `/runtime` in the input field, or click the file count on the right side of the status bar, then open the "Files" tab in "Runtime Details" to see loaded files grouped by source.
 
-If an expected file is missing, check the following:
+If an expected file is missing, check:
 
-* Does the path exist, and does the file have the `.md` or `.txt` extension?
-* For a relative path, is the file in the current working directory?
-* Does the entry type match the actual path? A file entry must point to a file, and a folder entry to a folder.
-* Is there a warning that the content exceeds 35,000 tokens or that some files were skipped?
-* Did you click "Save" after changing the configuration?
+- The path exists and has a `.md` or `.txt` extension.
+- Any relative path stays within the current working directory.
+- The entry type matches the target (file vs. folder).
+- No warning indicates the 35,000-token limit was reached or files were skipped.
+- You clicked "Save" after editing the configuration.
