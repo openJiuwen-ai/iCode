@@ -8,7 +8,7 @@ import asyncio
 import errno
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes, secure_open_owner_only_binary
@@ -95,13 +95,16 @@ async def learn_examples(
     from chrys.service.llm.one_shot import get_final_response
     from chrys.service.profiles.models.options import effective_chat_options
 
-    missing = sum(e.context == "missing" for e in examples)
+    missing = sum(e.context == "missing" and not e.can_withdraw for e in examples)
     # Process all withdrawals, even if every positive was already sent to the model.
     negatives = [item for item in examples if item.can_withdraw]
     if negatives:
         conflicts = tuple(x.counterexample() for x in negatives if not x.session_only)
         withdrawals = tuple(x.session_withdrawal() for x in negatives if x.session_only)
-        await asyncio.to_thread(store.withdraw, conflicts, withdrawals)
+        narrowed = await asyncio.to_thread(store.withdraw, conflicts, withdrawals)
+        if narrowed:
+            # Apply the same scope when filtering this run's model suggestions.
+            negatives = [replace(x, session_only=True) if x.id in narrowed else x for x in negatives]
 
     eligible = [item for item in examples if item.can_suggest]
     completed: set[str] = set()

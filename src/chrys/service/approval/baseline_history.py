@@ -177,9 +177,14 @@ def _recorded_example(
         and bool(refs)
         and isinstance(raw_refs, list)
         and len(refs) == len(raw_refs)
-        and all(texts.get(ref) for ref in refs)
+        and all(ref in texts for ref in refs)
     )
-    query = "\n".join(texts[ref] for ref in refs) if complete else ""
+    # An image-only message exists even though the text extractor cannot use it.
+    # Partial guidance may narrow a withdrawal, but cannot justify a new grant
+    # or widen an existing session restriction to the workspace.
+    available = [texts[ref] for ref in refs if ref in texts]
+    guidance = "\n".join(available)
+    query = guidance if complete and all(part.strip() for part in available) else ""
     source = decision_source(record.get("decision_source"))
     example = Example(
         origin,
@@ -191,7 +196,7 @@ def _recorded_example(
         path,
         source,
         normalized_session_id(session),
-        bool(SESSION_SCOPE.search(query))
+        bool(SESSION_SCOPE.search(guidance))
         or (action.get("baseline_scope") == "session" and not WORKSPACE_SCOPE.search(query)),
         refs,
         "recorded" if complete else "missing",

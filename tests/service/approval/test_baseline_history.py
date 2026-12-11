@@ -387,6 +387,125 @@ async def test_legacy_injected_continuation_preserves_once(session, tmp_path):
     model.assert_not_awaited()
 
 
+def _record_decision(history, root, messages, *, decision="rejected", source="user", resumed=False, local=False):
+    from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+
+    op = new_analytics_id()
+    modified = decision == "modified"
+    outcome = "approved" if modified else decision
+    call = _call(root, "guide.md", op, f"{source}_{outcome}")
+    approval = call.contents[0].additional_properties["_approval"]
+    action = json.loads(approval["baseline_action"])
+    if local:
+        action["baseline_scope"] = "session"
+    approved = dict(action, path="other.md") if modified else action
+    refs = [ensure_analytics_item_id(m.additional_properties) for m in messages]
+    approval["authorization"] = json.dumps(
+        {
+            "schema_version": 1,
+            "origin_evidence_id": op,
+            "origin_session_id": _SESSION,
+            "turn_id": new_analytics_id(),
+            "call_id": op,
+            "decision_source": source,
+            "decision": outcome,
+            "arguments_modified": modified,
+            "user_message_refs": [None, *refs] if resumed else refs,
+            "proposed_action": action,
+            "approved_action": approved if outcome == "approved" else None,
+        }
+    )
+    history.messages.extend([*messages, call])
+    return op
+
+
+@pytest.mark.parametrize("decision", ["rejected", "modified"])
+@pytest.mark.parametrize("resumed", [False, True], ids=["image", "missing-prefix"])
+async def test_explicit_denial_retires_candidate_without_text(session, tmp_path, capsys, decision, resumed):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("old",))
+    other = replace(rule, selector="other.md", pattern=path_pattern("other.md"))
+    store.propose([rule, other])
+    image = Content.from_uri("data:image/png;base64,QUJD", media_type="image/png")
+    op = _record_decision(history, tmp_path, [Message("user", [image])], decision=decision, resumed=resumed)
+    (row,) = await _replay(config, folder, history)
+    assert row.context == ("missing" if resumed else "recorded")
+    assert row.can_withdraw and not row.can_suggest
+    output = capsys.readouterr().out
+    assert "Recognized 1 withdrawal" in output and "Skipped" not in output
+    review = {r.id: (r, conflicts, count) for r, conflicts, count in store.review()}
+    revoked, conflicts, count = review[rule.id]
+    assert revoked.state == "revoked" and revoked.candidate_withdrawal == row.counterexample()
+    assert count == 1 and [c.evidence_id for c in conflicts] == [op]
+    unchanged, conflicts, count = review[other.id]
+    assert unchanged.state == "candidate" and not conflicts and count == 0
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("scope", ["text", "recorded"])
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_denial_keeps_session_scope_with_image_injection(session, tmp_path, scope, resumed):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "*.md", path_pattern("*.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    image = Content.from_uri("data:image/png;base64,QUJD", media_type="image/png")
+    text = "Only in this session" if scope == "text" else "Update the guide in this workspace"
+    messages = [
+        Message("user", [text]),
+        Message("user", [image], additional_properties={HistoryMarkerKind.INJECTED_KEY: True}),
+    ]
+    _record_decision(history, tmp_path, messages, resumed=resumed, local=scope == "recorded")
+    (row,) = await _replay(config, folder, history)
+    assert row.context == ("missing" if resumed else "recorded")
+    assert not row.can_suggest
+    assert row.session_only and row.can_withdraw
+    assert not replace(row, session_id=None).can_withdraw
+    assert not store.matching(rule.root, "docs", rule.operation, "guide.md", _SESSION)
+    assert store.matching(rule.root, "docs", rule.operation, "guide.md", "123456789abc") == (rule.id,)
+    assert store.matching(rule.root, "docs", rule.operation, "other.md", _SESSION) == (rule.id,)
+    assert all(count == 0 for _, _, count in store.review())
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_insufficient_guidance_does_not_support_new_grants(session, tmp_path, resumed):
+    config, folder, history, model = session
+    image = Content.from_uri("data:image/png;base64,QUJD", media_type="image/png")
+    message = Message("user", ["Always allow editing guide.md"] if resumed else [image])
+    _record_decision(history, tmp_path, [message], decision="approved", resumed=resumed)
+    (row,) = await _replay(config, folder, history)
+    assert row.context == ("missing" if resumed else "recorded")
+    assert not row.can_suggest and not row.can_withdraw
+    assert not BaselineStore(config).load()
+    model.assert_not_awaited()
+
+
+async def test_missing_guidance_does_not_upgrade_judge_rejection(session, tmp_path):
+    config, folder, history, model = session
+    _record_decision(history, tmp_path, [Message("user", ["Update the guide"])], source="judge", resumed=True)
+    (row,) = await _replay(config, folder, history)
+    assert row.context == "missing" and not row.can_withdraw
+    model.assert_not_awaited()
+
+
+def test_missing_reference_cannot_turn_a_mismatched_call_into_a_denial(session, tmp_path):
+    _, folder, history, _ = session
+    _record_decision(history, tmp_path, [Message("user", ["Update the guide"])])
+    approval = history.messages[-1].contents[0].additional_properties["_approval"]
+    record = json.loads(approval["authorization"])
+    record["user_message_refs"] = [new_analytics_id()]
+    approval["authorization"] = json.dumps(record)
+    _save(folder, history)
+    (denial,) = read_examples(folder)
+    assert denial.context == "missing" and denial.can_withdraw
+    approval["authorization"] = json.dumps({**record, "call_id": new_analytics_id()})
+    _save(folder, history)
+    assert read_examples(folder) == []
+
+
 async def test_missing_reference_and_future_record_version_do_not_learn_from_summary(session, tmp_path):
     _, folder, history, model = session
     operation = new_analytics_id()
@@ -1070,3 +1189,41 @@ async def test_saved_correction_retires_a_learned_candidate_but_replay_respects_
     store.activate(candidate.id)
     await _replay(config, folder, history)
     assert store.matching(candidate.root, candidate.workspace, candidate.operation, "docs/guide.md") == (candidate.id,)
+
+
+async def test_replay_without_original_scope_keeps_denial_in_its_session(session, tmp_path):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    _record_decision(history, tmp_path, [Message("user", ["Only in this session"])])
+    (original,) = await _replay(config, folder, history)
+    assert original.session_only
+    assert store.matching(rule.root, "docs", rule.operation, "guide.md", "123456789abc") == (rule.id,)
+
+    # Only a summary survives. The saved decision still refers to the original message.
+    history.messages[0] = Message("user", ["summary"])
+    (replayed,) = await _replay(config, folder, history)
+    assert replayed.id == original.id and replayed.context == "missing"
+    assert not store.matching(rule.root, "docs", rule.operation, "guide.md", _SESSION)
+    assert store.matching(rule.root, "docs", rule.operation, "guide.md", "123456789abc") == (rule.id,)
+    assert all(count == 0 for _, _, count in store.review())
+    model.assert_not_awaited()
+
+    # The same replay must not suppress a shared suggestion during extraction.
+    history.insert_turn_marker()
+    accepted = _record_decision(history, tmp_path, [Message("user", ["Update the guide"])], decision="approved")
+    model.return_value = SimpleNamespace(
+        text=json.dumps([{"call": accepted, "selector": "guide.md", "duration": "inferred"}])
+    )
+    await _replay(config, folder, history)
+    shared = next(r for r in store.load() if r.id == rule.id)
+    assert accepted in shared.evidence and shared.state == "active"
+
+    # A distinct denial without a session limit can still withdraw that rule.
+    history.insert_turn_marker()
+    fresh = _record_decision(history, tmp_path, [Message("user", ["Update the guide"])])
+    await _replay(config, folder, history)
+    shared, conflicts, count = next(row for row in store.review() if row[0].id == rule.id)
+    assert shared.state == "revoked" and count == 1 and conflicts[0].evidence_id == fresh

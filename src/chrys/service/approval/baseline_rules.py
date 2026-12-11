@@ -227,6 +227,10 @@ class Counterexample(NamedTuple):
     path: str
     evidence_id: str = ""
 
+    @property
+    def session_evidence_id(self) -> str:
+        return f"{self.evidence_id}:negative"
+
     def matches(self, rule: Rule) -> bool:
         return rule.covers(self.root, self.workspace, self.operation, self.path, withdrawal=True)
 
@@ -293,8 +297,14 @@ class RuleSet:
                 )
             self.rules[rule.id] = rule
 
-    def withdraw(self, conflicts: tuple[Counterexample, ...], local: tuple[Rule, ...]) -> None:
-        observed = set(conflicts)
+    def withdraw(self, conflicts: tuple[Counterexample, ...], local: tuple[Rule, ...]) -> set[str]:
+        """Return the IDs of incoming shared withdrawals that must stay session-only."""
+        # A replay can lose the message that limited the denial to one session.
+        # Use the durable event IDs, even after the review details have expired.
+        local_keys = {key for _, key in self.session_withdrawals}
+        local_keys.update(key for rule in local for key in rule.evidence)
+        narrowed = {c.evidence_id for c in conflicts if c.evidence_id and c.session_evidence_id in local_keys}
+        observed = {c for c in conflicts if c.evidence_id not in narrowed}
         fresh = observed - self.history
         self.history.update(fresh)
         # Replaying a denial may repair an older stale candidate, but only a
@@ -317,3 +327,4 @@ class RuleSet:
             self.session_withdrawals.update(events)
             previous = self.rules.get(withdrawal.id)
             self.rules[withdrawal.id] = withdrawal.merge(previous) if previous else withdrawal
+        return narrowed

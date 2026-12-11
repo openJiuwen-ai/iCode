@@ -221,10 +221,11 @@ def test_session_joins_actual_decider_and_ignores_automatic_reuse(tmp_path):
             ]
         },
     }
-    (tmp_path / "session.json").write_text(json.dumps(session))
+    atomic_write_owner_only_text(tmp_path / "session.json", json.dumps(session))
     folder = tmp_path / "trajectory"
     folder.mkdir()
-    (folder / "events.jsonl").write_text(
+    atomic_write_owner_only_text(
+        folder / "events.jsonl",
         json.dumps(
             {
                 "session_id": "s",
@@ -232,7 +233,7 @@ def test_session_joins_actual_decider_and_ignores_automatic_reuse(tmp_path):
                 "payload": {"target_tool_operation_id": "one", "decision": "approved", "decider": "judge"},
             }
         )
-        + "\n"
+        + "\n",
     )
     assert [(e.kind, e.decision_source) for e in read_examples(tmp_path)] == [
         ("approval", "judge"),
@@ -349,7 +350,7 @@ async def test_legacy_session_membership_learns_and_matches_named_workspace(tmp_
         },
     }
     archive = tmp_path / "session.json"
-    archive.write_text(json.dumps(session))
+    atomic_write_owner_only_text(archive, json.dumps(session))
     items = read_examples(tmp_path, selected=session_id, registry=registry.snapshot())
     assert [(i.path, i.workspace, i.kind) for i in items] == [("guide.md", workspace.id, "approval")]
     llm = AsyncMock(return_value=json.dumps([{"call": items[0].id, "duration": "inferred", "selector": "guide.md"}]))
@@ -361,11 +362,11 @@ async def test_legacy_session_membership_learns_and_matches_named_workspace(tmp_
     assert not store.matching(rule.root, other.id, "file.edit", "guide.md")
     assert not store.matching(rule.root, "", "file.edit", "guide.md")
     session["meta"]["workspace_id"] = other.id
-    archive.write_text(json.dumps(session))
+    atomic_write_owner_only_text(archive, json.dumps(session))
     assert read_examples(tmp_path, registry=registry.snapshot())[0].workspace == other.id
     del session["meta"]["workspace_id"]
     registry.remove_session_workspace(session_id)
-    archive.write_text(json.dumps(session))
+    atomic_write_owner_only_text(archive, json.dumps(session))
     assert read_examples(tmp_path, registry=registry.snapshot())[0].workspace == ""
 
 
@@ -994,6 +995,9 @@ def test_session_replay_outlives_the_review_window(tmp_path, count):
     store.activate(rule.id)
     reopened = BaselineStore(tmp_path)
     reopened.withdraw((), events)
+    # Replaying an old event without its original scope cannot create a shared denial.
+    reopened.withdraw((replace(sample, id="event-0").counterexample(),), ())
+    assert all(total == 0 for _, _, total in reopened.review())
     assert reopened.matching(rule.root, "docs", rule.operation, rule.selector, session) == (rule.id,)
     reopened.withdraw((), (replace(sample, id="later").session_withdrawal(),))
     assert not reopened.matching(rule.root, "docs", rule.operation, rule.selector, session)

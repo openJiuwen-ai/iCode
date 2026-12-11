@@ -265,7 +265,9 @@ def _atomic_write_bytes(path: Path, payload: bytes, *, create_parents: bool = Tr
         raise
 
 
-def atomic_write_text(path: Path, payload: str, *, encoding: str = "utf-8", create_parents: bool = True) -> bytes:
+def atomic_write_text(
+    path: Path, payload: str, *, encoding: str = "utf-8", create_parents: bool = True, windows_user_owned: bool = False
+) -> bytes:
     """Atomically write text to *path* with a durable same-directory replace.
 
     ``errors="backslashreplace"`` makes the encode TOTAL: a lone surrogate (an
@@ -284,7 +286,14 @@ def atomic_write_text(path: Path, payload: str, *, encoding: str = "utf-8", crea
     duplicate the encoding contract above in a second place that can drift.
     """
     encoded = payload.encode(encoding, errors="backslashreplace")
-    _atomic_write_bytes(path, encoded, create_parents=create_parents)
+    if windows_user_owned and _is_windows():
+        # A checkpoint must remain intact if verification fails. Verify the
+        # user-owned temporary file before committing it with os.replace.
+        if create_parents:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        _write_windows_owner_only(path, encoded, verify_before_replace=True)
+    else:
+        _atomic_write_bytes(path, encoded, create_parents=create_parents)
     return encoded
 
 
@@ -1612,6 +1621,10 @@ def atomic_write_owner_only_bytes(path: Path, payload: bytes, *, create_parents:
     if not _is_windows():
         _atomic_write_owner_only_posix(path, payload)
         return
+    _write_windows_owner_only(path, payload, verify_before_replace=False)
+
+
+def _write_windows_owner_only(path: Path, payload: bytes, *, verify_before_replace: bool) -> None:
     fd, tmp_path = _create_windows_owner_only_temp(path)
     published = False
     # os.replace preserves the file object, so the temp identity is also the
@@ -1625,10 +1638,12 @@ def atomic_write_owner_only_bytes(path: Path, payload: bytes, *, create_parents:
             file.write(payload)
             file.flush()
             os.fsync(file.fileno())
+        if verify_before_replace:
+            os.close(secure_open_owner_only(tmp_path, read=True))
         replace_with_retry(tmp_path, path)
         published = True
-        verify_fd = secure_open_owner_only(path, read=True)
-        os.close(verify_fd)
+        if not verify_before_replace:
+            os.close(secure_open_owner_only(path, read=True))
         fsync_directory(path.parent)
     except BaseException:
         if fd >= 0:

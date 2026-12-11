@@ -51,14 +51,21 @@ class Example:
     kind: EvidenceKind = "approval"
 
     @property
+    def _has_guidance(self) -> bool:
+        # Legacy approvals can still support exact candidates from the call alone.
+        return self.context == "legacy" or (self.context == "recorded" and bool(self.query.strip()))
+
+    @property
     def can_suggest(self) -> bool:
-        return self.context != "missing" and self.kind in {"approval", "observation"}
+        return self._has_guidance and self.kind in {"approval", "observation"}
 
     @property
     def can_withdraw(self) -> bool:
+        # A verified human rejection or edit establishes opposition to the
+        # proposed action independently of the original prompt.
         return (
-            self.context != "missing"
-            and self.kind == "negative"
+            self.kind == "negative"
+            and (self.decision_source == "user" or self._has_guidance)
             and (not self.session_only or self.session_id is not None)
         )
 
@@ -82,6 +89,7 @@ class Example:
     def session_withdrawal(self) -> Rule:
         if self.session_id is None or not self.session_only or not self.can_withdraw:
             raise ValueError("Missing session withdrawal evidence")
+        evidence_id = self.counterexample().session_evidence_id
         return Rule(
             self.root,
             self.workspace,
@@ -89,11 +97,11 @@ class Example:
             self.path,
             path_pattern(self.path),
             "revoked",
-            (f"{self.id}:negative",),
+            (evidence_id,),
             self.session_id,
             (
                 Evidence(
-                    f"{self.id}:negative",
+                    evidence_id,
                     self.decision_source,
                     user_message_refs=self.user_message_refs,
                     path=self.path,

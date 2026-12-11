@@ -219,10 +219,11 @@ class BaselineStore:
             with self._transaction() as state:
                 state.add_candidates(candidates)
 
-    def withdraw(self, conflicts: tuple[Counterexample, ...], local: tuple[Rule, ...]) -> None:
-        if conflicts or local:
-            with self._transaction(withdrawal=True) as state:
-                state.withdraw(conflicts, local)
+    def withdraw(self, conflicts: tuple[Counterexample, ...], local: tuple[Rule, ...]) -> set[str]:
+        if not conflicts and not local:
+            return set()
+        with self._transaction(withdrawal=True) as state:
+            return state.withdraw(conflicts, local)
 
     @contextmanager
     def _transaction(self, *, withdrawal: bool = False) -> Generator[RuleSet]:
