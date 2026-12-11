@@ -183,6 +183,8 @@ class LiveTranscriptRenderer:
             if preview is not None and preview.is_attached and preview.is_provisional:
                 # This text belongs above a boundary that already sealed its live process.
                 preview.settle_intermediate(folded=self._fold_passed_text)
+                if self._process is not None and self._process.owner_of(preview) is not None:
+                    return preview
             return None
         # What follows it starts now: it folds at once, as what it went past does.
         message.settle_intermediate(folded=self._fold_passed_text)
@@ -708,7 +710,14 @@ class LiveTranscriptRenderer:
         msg = SystemMessage(text, warning=warning)
         if key is not None:
             msg.id = key
-        await self._mount.mount_transcript_widget(msg)
+        process = self._process if key is None and not warning else None
+        if process is not None:
+            process.add_live_notice(msg)
+        try:
+            await self._mount.mount_transcript_widget(msg)
+        finally:
+            if process is not None and not msg.is_attached:
+                process.forget_live_notice(msg)
 
     async def update_system(self, key: str, new_text: str) -> None:
         """Update the first system message matching ``key``."""

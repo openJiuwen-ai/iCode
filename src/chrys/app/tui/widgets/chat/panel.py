@@ -559,6 +559,14 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
             self._sync_waiting_row()
         return mounted
 
+    def set_resume_status(self, status: MessageRef | None) -> None:
+        self._process_controller.set_resume_status(status)
+        self._sync_waiting_row()
+
+    def set_retry_admission_status(self, status: MessageRef | None) -> None:
+        self._process_controller.set_retry_admission_status(status)
+        self._sync_waiting_row()
+
     def _sync_waiting_row(self) -> None:
         """Show the waiting row once a running turn has waited a moment with nothing moving; hide it once it moves.
 
@@ -567,7 +575,11 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         row = self._chrome.waiting_row
         if row is None or row.parent is not self:
             return
-        if self._turn_waits():
+        process = self._process_controller
+        resuming = process.retry_admission_status is not None or (
+            self.agent_running and process.resume_status is not None
+        )
+        if not resuming and self._turn_waits():
             if not row.display and self._waiting_row_timer is None:
                 self._waiting_row_moment += 1
                 self._waiting_row_timer = self.set_timer(
@@ -577,7 +589,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         if self._waiting_row_timer is not None:
             self._waiting_row_timer.stop()
             self._waiting_row_timer = None
-        if row.display:
+        if resuming and not process.has_active_title:
+            row.display = True
+        elif row.display:
             # The rows it gives up go in the layout that hides it, as a fold's do.
             self.entry_folded()
             row.display = False
@@ -598,10 +612,8 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
             return False
         last: Widget | None = None
         latest = 0
-        for row in self._process_controller.waiting_live_rows():
-            occurrence = self._waiting_occurrence(row)
-            if occurrence > latest:
-                last, latest = row, occurrence
+        if (row := self._process_controller.waiting_live_row()) is not None:
+            last, latest = row, self._waiting_occurrence(row)
 
         # Completed segments can reorder an answer after their activity. Check the last two candidates.
         remaining = 2
@@ -1621,13 +1633,11 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
                 if attached:
                     self.app.stylesheet.update_nodes(attached)
         mounted_prompt = any(isinstance(widget, UserMessage) and not widget.is_injection for widget in batch)
-        if mounted_prompt or any(isinstance(widget, ProcessBlock) for widget in batch):
+        if mounted_prompt or any(self._process_controller.is_completed_title(widget) for widget in batch):
             try:
                 async with self._turn_completion_lock:
                     with self.app.batch_update():
-                        if mounted_prompt and await self._process_controller.complete_replayed_turn(
-                            self._replay_mount.fold_choice
-                        ):
+                        if mounted_prompt and await self._process_controller.complete_replayed_turn():
                             self.process_members_changed()
                         await self._process_controller.resume_replayed_title()
                         self._sync_waiting_row()
@@ -2629,7 +2639,6 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         pass's output starts new ones.
         """
         await self._live_renderer.prepare_retry(steered=True)
-        self._process_controller.seal_segment()
         if isinstance(status := self._find_trailing_status(), RetryMessage):
             await remove_shielded(status)
         self._sync_waiting_row()
@@ -2662,10 +2671,14 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         except Exception:
             logger.exception("Failed to remove released live process rows")
 
-    async def _end_live_process(self) -> None:
+    async def _end_live_process(self, preserved_folds: dict[Widget, bool] | None = None) -> None:
+        fold_choice = self._replay_mount.fold_choice
+        if preserved_folds is not None:
+            # Only a newer /fold supersedes the interrupted section's visible state.
+            fold_choice = partial(fold_choice, since=self._replay_mount.fold_generation)
         with self.app.batch_update():
             await self._process_controller.end_live()
-            await self._process_controller.complete_live(self._replay_mount.fold_choice)
+            await self._process_controller.complete_live(fold_choice, preserved_folds=preserved_folds)
         self.process_members_changed()
         self._sync_waiting_row()
 
@@ -3113,7 +3126,8 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         async with self._turn_completion_lock:
             with self.app.batch_update():
                 await self._live_renderer.add_interrupted(reason, source)
-                await self._end_live_process()
+                preserved_folds = self._process_controller.section_fold_states() if source == "user" else None
+                await self._end_live_process(preserved_folds)
 
     async def add_error(self, text: str, *, action_label: MessageRef | str | None = ERROR_RETRY_ACTION) -> None:
         """Display an error message, replacing any trailing error/interrupted widget."""
@@ -3197,6 +3211,17 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         )
         self._retry_settled_status_captured = True
 
+    async def resume_stopped_activity(self) -> None:
+        """Take over the stopped activity as soon as a Continue or Retry is accepted."""
+        if (status := self._retry_settled_status) is None:
+            return
+        async with self._turn_completion_lock:
+            captured = status()
+            if captured is not None and self._find_trailing_status() is captured:
+                with self.app.batch_update():
+                    self._process_controller.continue_stopped_turn()
+                    await self._process_controller.resume_stopped_title()
+
     async def clear_settled_status(self) -> None:
         """Remove exactly the card captured when the retry started, if still trailing.
 
@@ -3211,12 +3236,13 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         self._retry_settled_status_captured = False
         captured = status() if status is not None else None
         if not isinstance(captured, (ErrorMessage, InterruptedMessage)):
+            self._sync_waiting_row()
             return
         # A replayed stop may still be mounting its title. It must settle before Continue takes it over.
         async with self._turn_completion_lock:
-            if captured.is_mounted and self._find_trailing_status() is captured:
-                self._process_controller.continue_stopped_turn()
-                with self.app.batch_update():
+            with self.app.batch_update():
+                if captured.is_mounted and self._find_trailing_status() is captured:
+                    self._process_controller.continue_stopped_turn()
                     await remove_shielded(captured)
                     await self._process_controller.resume_stopped_title()
                 self._sync_waiting_row()

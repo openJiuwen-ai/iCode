@@ -54,6 +54,7 @@ from chrys.app.tui.widgets.chat.fold_rows import (
     PREVIEW_SOURCE_CHARS,
     THINKING_LABEL,
     THOUGHT_LABEL,
+    render_resume_title,
     text_preview,
 )
 from chrys.app.tui.widgets.chat.guide_fold import GuideFoldMixin, GuideSurfaceMixin
@@ -639,6 +640,7 @@ class _FoldRowHeader(_AgentHeader):
     """
 
     COMPONENT_CLASSES: ClassVar[set[str]] = {"fold-row-header--label", "fold-row-header--preview"}
+    resume_status = reactive[MessageRef | None](None, init=False)
 
     def __init__(
         self,
@@ -670,6 +672,8 @@ class _FoldRowHeader(_AgentHeader):
         Offsets are characters of the row; a selection running on past the row copies the whole preview,
         past where the row cuts it.
         """
+        if self._collapsed and self.resume_status is not None:
+            return None
         label, head, _, preview = self._shown_row()
         if not preview:
             return f"[{label}]", "\n"
@@ -727,6 +731,8 @@ class _FoldRowHeader(_AgentHeader):
         return self._row
 
     def render(self) -> Text:
+        if self._collapsed and self.resume_status is not None:
+            return render_resume_title(self, self.resume_status)
         row = self._shown_row()
         width = self.content_size.width
         text = Text(row.head + row.preview)
@@ -885,6 +891,11 @@ class StreamedMarkdownMessage(GuideFoldMixin, FoldGap, ProcessMember):
 
     def guide_title(self) -> Widget:
         return self.query_one(_AgentHeader)
+
+    def set_resume_status(self, status: MessageRef | None) -> None:
+        """Show the resume status in the collapsed text preview."""
+        with contextlib.suppress(NoMatches):
+            self.query_one(_FoldRowHeader).resume_status = status
 
     def can_toggle_from_guide(self) -> bool:
         return self._is_final or isinstance(self, ThinkingMessage)
@@ -1744,7 +1755,7 @@ async def remove_withdrawn_answer(container: Widget, segment_ids: Iterable[str])
     return removed
 
 
-class SystemMessage(Static):
+class SystemMessage(Static, ProcessMember):
     """System notification — dim, unobtrusive."""
 
     DEFAULT_CSS = """
@@ -1762,6 +1773,7 @@ class SystemMessage(Static):
     def __init__(self, text: str, *, warning: bool = False) -> None:
         super().__init__(Text(f"  ◦ {text}"))
         self.set_class(warning, "-warning")
+        self.fold_with_process = False
 
 
 class ConversationStatusAction:

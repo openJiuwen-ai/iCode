@@ -1163,7 +1163,7 @@ class BackendEventHandler:
         if not s.agent_running:
             return
 
-        self._ui().show_status(STATUS_THINKING.bind())
+        self._ui().show_status(STATUS_THINKING.bind(), unless_resuming=True)
         s.debug("AgentThinking")
 
     async def on_rollback_snapshots_changed(self, event: RollbackSnapshotsChanged) -> None:
@@ -1211,11 +1211,11 @@ class BackendEventHandler:
                 ui.finish_thinking_segment(event.segment_id)
         elif event.channel == "answer":
             ui.note_output_text(event.text)
-            ui.show_status(STATUS_STREAMING.bind())
+            ui.show_status(STATUS_STREAMING.bind(), unless_resuming=not event.text.strip())
             await ui.add_answer_delta(event.segment_id, event.text)
         else:
             ui.note_output_text(event.text)
-            ui.show_status(STATUS_THINKING.bind())
+            ui.show_status(STATUS_THINKING.bind(), unless_resuming=not event.text.strip())
             await ui.add_thinking_delta(event.segment_id, event.channel, event.text)
 
     async def on_agent_message(self, event: InvocationMessage) -> None:
@@ -1408,7 +1408,7 @@ class BackendEventHandler:
         if self._live_diff.record_tool_result(event):
             self._callbacks.refresh_diff_preview(False)
         s.refresh_git_branch()
-        ui.show_status(STATUS_THINKING.bind())
+        ui.show_status(STATUS_THINKING.bind(), unless_resuming=True)
         from chrys.app.tui.widgets.chat.tool_call import fmt_duration
 
         s.debug("InvocationToolCallResult", f"{event.tool_name} ({fmt_duration(event.duration_ms)})")
@@ -1975,7 +1975,7 @@ class BackendEventHandler:
             failure_reason=event.failure_reason,
         )
         if s.agent_running and event.outcome != "canceled":
-            self._ui().show_status(STATUS_THINKING.bind())
+            self._ui().show_status(STATUS_THINKING.bind(), unless_resuming=True)
         from chrys.app.tui.widgets.chat.tool_call import fmt_duration
 
         format_warning = f" — {event.format_violation}" if event.format_violation else ""

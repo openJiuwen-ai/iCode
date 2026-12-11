@@ -18,6 +18,7 @@ from chrys.app.tui.widgets.chat.messages import AgentMessage, SystemMessage, _Fo
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.process_block import ProcessBlock
 from chrys.app.tui.widgets.chat.selection_controller import ChatSelectionController
+from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.app.tui.widgets.chat.waiting_row import WaitingRow
 from chrys.foundation.config import Settings
 from tests.app.tui.widgets.chat.test_live_process_row import (
@@ -27,9 +28,10 @@ from tests.app.tui.widgets.chat.test_live_process_row import (
     _read,
     _row,
     _settled,
+    _status_shows,
     _think,
 )
-from tests.support.tui_helpers import ChatPanelApp, LocalizedWidgetApp, click_when_settled
+from tests.support.tui_helpers import ChatPanelApp, LocalizedWidgetApp, chat_content_children, click_when_settled
 from tests.support.waiting import wait_for
 
 if TYPE_CHECKING:
@@ -38,7 +40,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
 
 
-async def test_reply_stays_visible_while_latest_tool_runs_then_folds_when_tool_finishes() -> None:
+async def test_reply_owns_the_only_folded_row_even_while_a_tool_runs() -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.add_user_message("prompt")
@@ -47,8 +49,8 @@ async def test_reply_stays_visible_while_latest_tool_runs_then_folds_when_tool_f
         await _settled(pilot)
         row = _row(panel)
         preview = panel.query_one(AgentMessage)
-        assert "web_search" in _painted(row) and row._work_running
-        assert preview.display and preview.collapsed
+        assert _painted(row).startswith("▸ Replying...") and row._work_running
+        assert not preview.display and preview.collapsed
 
         await panel.add_tool_result("c1", "web_search", "Found it.")
         await _settled(pilot)
@@ -56,7 +58,7 @@ async def test_reply_stays_visible_while_latest_tool_runs_then_folds_when_tool_f
         assert _painted(row).startswith("▸ Replying...") and row._work_running
 
 
-async def test_earlier_tool_finishing_after_later_thinking_keeps_folded_row_on_replying() -> None:
+async def test_old_tool_results_and_reply_deltas_do_not_overtake_a_new_thought() -> None:
     async with ChatPanelApp(thinking_expanded=_on).run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.add_user_message("prompt")
@@ -65,11 +67,88 @@ async def test_earlier_tool_finishing_after_later_thinking_keeps_folded_row_on_r
         await _think(panel, "r1", "Later thought.")
         await _settled(pilot)
         row = _row(panel)
-        assert _painted(row).startswith("▸ Replying...") and row._work_running
+        assert _painted(row) == "▸ Thought: Later thought." and not panel.query_one(AgentMessage).display
 
         await panel.add_tool_result("c1", "web_search", "Found it.")
+        await panel.add_answer_delta("a1", " More text for the earlier reply.")
         await _settled(pilot)
-        assert _painted(row).startswith("▸ Replying...") and row._work_running
+        assert _painted(row) == "▸ Thought: Later thought."
+        assert not panel.query_one(AgentMessage).display
+
+        await panel.abandon_thinking(("r1",))
+        await _settled(pilot)
+        assert _painted(row).startswith("▸ Replying...") and not panel.query_one(AgentMessage).display
+
+
+@pytest.mark.parametrize("read_still_running", [False, True], ids=["tools-finished", "last-tool-finishes-under-answer"])
+async def test_the_row_shows_replying_as_soon_as_the_answer_streams(
+    monkeypatch: pytest.MonkeyPatch,
+    read_still_running: bool,
+) -> None:
+    async with ChatPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        await panel.add_user_message("prompt")
+        await _read(panel, "c1", "/tmp/a.py", done=not read_still_running)
+        if not read_still_running:
+            await _read(panel, "c2", "/tmp/b.py")
+        await _settled(pilot)
+        row = _row(panel)
+        repaint = create_autospec(row.refresh, side_effect=row.refresh)
+        monkeypatch.setattr(row, "refresh", repaint)
+        if read_still_running:
+            await panel.add_answer_delta("final", "Answering while the read runs.")
+            await _settled(pilot)
+            assert _painted(row).startswith("▸ Replying...")
+            assert not panel.query_one(AgentMessage).display
+            await panel.add_tool_result("c1", "read_file", "ok")
+            await panel.add_answer_delta("final", " Still answering.")
+            await wait_for(
+                lambda: _painted(row).startswith("▸ Replying..."),
+                pilot=pilot,
+                description="the reply remains the latest activity",
+            )
+        else:
+            await panel.add_answer_delta("final", " ")
+            assert not _painted(row).startswith("▸ Replying...")
+            await panel.add_answer_delta("final", "Both files agree.")
+        await _settled(pilot)
+        assert _painted(row).startswith("▸ Replying...")
+        assert row._work_running
+        rendered = row.render()
+        reply_style = row.text_style_of("liveprocessrow--reply")
+        assert any(span.style == reply_style for span in rendered.spans)
+        if read_still_running:
+            return
+
+        assert row.region.height == 2 and not row.gap_above and row._tail_padding
+        answer = panel.query(AgentMessage).last()
+        assert not answer.display and answer.text == "Both files agree."
+        children = chat_content_children(panel)
+        assert children.index(row) < children.index(answer)
+
+        def _reply_token_count() -> int:
+            shown = _painted(row)
+            if not shown.startswith("▸ Replying... ("):
+                return 0
+            count_text = shown.split("(", 1)[1].split(" ", 1)[0]
+            return int(count_text) if count_text.isdigit() else 0
+
+        before_tokens = _reply_token_count()
+        assert before_tokens > 0
+        await panel.add_answer_delta("final", " Here is why it matters.")
+        await wait_for(
+            lambda: _reply_token_count() > before_tokens,
+            pilot=pilot,
+            description="the folded replying token count grows",
+        )
+        panel.finish_answer_segment("final", completed=True)
+        await _read(panel, "c3", "/tmp/c.py", done=False)
+        await _status_shows(pilot, panel, "Reading /tmp/c.py")
+        await wait_for(lambda: row._work_running, pilot=pilot, description="the new tool resumes activity animation")
+        assert row._work_running and row.latest is panel.query(ToolGroup).last()
+        assert not answer.display and answer.collapsed
+        assert repaint.call_count > 0
+        assert all(not call.kwargs.get("layout", False) for call in repaint.call_args_list)
 
 
 async def test_reply_opened_during_running_tool_stays_open_after_tool_finishes() -> None:
@@ -82,13 +161,16 @@ async def test_reply_opened_during_running_tool_stays_open_after_tool_finishes()
         row = _row(panel)
         preview = panel.query_one(AgentMessage)
         header = preview.query_one(_FoldRowHeader)
+        await click_when_settled(pilot, row)
         await click_when_settled(pilot, header)
         await wait_for(lambda: not preview.collapsed, pilot=pilot, description="overlapping reply opens")
 
         await panel.add_tool_result("c1", "web_search", "Found it.")
         await _settled(pilot)
         assert preview.display and not preview.collapsed
-        assert _painted(row) == "▸ 1 tool call: 1 web search" and not row._work_running
+        assert _painted(row) == "▾ 1 tool call: 1 web search" and not row._work_running
+        await click_when_settled(pilot, row)
+        assert not preview.display and _painted(row).startswith("▸ Replying...")
 
 
 async def test_folded_reply_withholds_failure_suffix_until_opened_or_completed() -> None:
@@ -192,8 +274,8 @@ async def test_hidden_reply_while_tool_still_runs_after_notice_clears_waiting_ro
 
         await panel.add_answer_delta("a1", "Reply while search runs.")
         await _settled(pilot)
-        assert "web_search" in _painted(_row(panel))
-        assert panel.query_one(AgentMessage).display
+        assert _painted(_row(panel)).startswith("▸ Replying...")
+        assert not panel.query_one(AgentMessage).display
         assert not panel.query_one(WaitingRow).display
 
         await panel.add_tool_result("c1", "web_search", "Done.")
@@ -268,10 +350,6 @@ async def test_hiding_reply_preview_clears_active_selection(monkeypatch: pytest.
         monkeypatch.setattr(pilot.app.screen, "clear_selection", clear_selection)
 
         await _think(panel, "r1", "Later thought.", finish=False)
-        await _settled(pilot)
-        assert preview.display
-
-        panel.finish_thinking_segment("r1")
         await _settled(pilot)
         assert not preview.display
         assert not pilot.app.screen.selections
@@ -360,22 +438,20 @@ async def test_explicitly_expanded_standalone_reply_stays_open_when_thinking_sta
         await _think(panel, "r1", "Later thought.", finish=False)
         await _settled(pilot)
         row = _row(panel)
-        assert row.collapsed
+        assert not row.collapsed
         assert preview.display and not preview.collapsed
-        assert _painted(row).startswith("▸ Thinking")
+        assert _painted(row) == "▾ Activity"
 
-        # Finishing thinking summarizes the outer row so only the open reply shows Replying... and ticks.
         panel.finish_thinking_segment("r1")
         await _settled(pilot)
-        assert _painted(row) == "▸ Activity"
+        assert _painted(row) == "▾ Activity"
         assert not row._work_running
         assert preview.display and not preview.collapsed and preview._reply_progress_timer is not None
 
-        # Collapsing the inner reply folds it back into the process row as the single Replying... line.
-        await click_when_settled(pilot, header)
+        await click_when_settled(pilot, row)
         await _settled(pilot)
         assert not preview.display and preview.collapsed and preview._reply_progress_timer is None
-        assert _painted(row).startswith("▸ Replying...") and row._work_running
+        assert _painted(row) == "▸ Thought: Later thought." and not row._work_running
 
 
 @pytest.mark.parametrize(("locale", "label"), [("en", "Replying..."), ("zh-Hans", "正在回复…")])

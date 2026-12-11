@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from textual.events import Click
 from textual.message import Message
+from textual.reactive import reactive
 from textual.widgets import Static
 
 from chrys.app.tui.i18n import render_str, widget_localizer
@@ -20,13 +21,14 @@ from chrys.app.tui.widgets.chat.fold_rows import (
     ToolTally,
     fit_fold_row,
     fold_row_styles,
+    render_resume_title,
 )
 from chrys.app.tui.widgets.chat.guide_fold import ProcessGuideMixin
 from chrys.app.tui.widgets.chat.messages import ThinkingMessage, folds_with_turn
 from chrys.app.tui.widgets.chat.process_visibility import ProcessMember
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.app.tui.widgets.chat.transcript_panel import note_fold
-from chrys.foundation.i18n import msg
+from chrys.foundation.i18n import MessageRef, msg
 
 if TYPE_CHECKING:
     from rich.text import Text
@@ -84,6 +86,8 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
     }
     """
 
+    _resume_status = reactive[MessageRef | None](None, init=False)
+
     def __init__(self, members: list[ProcessMember], *, segment_index: int, tally: ToolTally) -> None:
         super().__init__()
         self.members = members
@@ -128,7 +132,12 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
 
         A turn that made no calls reads ``▸ Activity``.
         """
+        if self.collapsed and self._resume_status is not None:
+            return render_resume_title(self, self._resume_status)
         return render_process_title(self, self.tally, collapsed=self.collapsed)
+
+    def set_resume_status(self, status: MessageRef | None) -> None:
+        self._resume_status = status
 
     def try_finalize_fold(self) -> None:
         """Apply the latest intent, including after the last interactive member finishes."""

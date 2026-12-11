@@ -292,6 +292,69 @@ async def test_an_injection_during_a_streamed_segment_keeps_the_complete_reply_t
         )
 
 
+@pytest.mark.parametrize("steer", [False, True], ids=["queued", "send-now"])
+async def test_a_consumed_injection_summarizes_previous_activity_before_an_interrupt(
+    tmp_path: Path, steer: bool
+) -> None:
+    bus = EventBus()
+    app = make_chrys_app(tmp_path, engine=SessionGenerationEngine(), event_bus=bus)
+    async with app.run_test(size=(120, 36)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        panel = main.query_one(ChatPanel)
+        main._set_agent_running(True)
+        await panel.add_user_message("Check the changes.")
+        await _read(panel, "first", "src/a.py")
+        await _read(panel, "second", "src/b.py")
+        row = panel.query_one(LiveProcessRow)
+        await wait_for(lambda: "src/b.py" in _painted(row), pilot=pilot, description="latest activity paints")
+
+        await bus.publish(
+            UserInjectResult(session_id="s1", text="Unused note.", consumed=False),
+            raise_handler_errors=True,
+        )
+        assert "src/b.py" in _painted(row)
+        assert len(panel.query(TranscriptUserMessage)) == 1
+
+        if steer:
+            await bus.publish(InvocationSteered(origin=_ORIGIN, session_id="s1"), raise_handler_errors=True)
+            assert "src/b.py" in _painted(row)
+
+        await bus.publish(
+            UserInjectResult(session_id="s1", text="Just check src.", consumed=True),
+            raise_handler_errors=True,
+        )
+        note = panel.mounted_user_messages()[-1]
+        summary = "▸ 2 tool calls: 2 reads"
+        await wait_for(
+            lambda: note.display and row.region.y < note.region.y and _painted(row) == summary,
+            pilot=pilot,
+            description="the completed section is summarized as the consumed note appears",
+        )
+        assert len(panel.query(LiveProcessRow)) == 1
+
+        await click_when_settled(pilot, row)
+        await wait_for(
+            lambda: all(group.display for group in panel.query(ToolGroup)),
+            pilot=pilot,
+            description="the previous calls remain available above the note",
+        )
+        await click_when_settled(pilot, row)
+        await pilot.press("escape")
+        await click_when_settled(pilot, "#confirm-yes")
+        await wait_for(
+            lambda: bool(panel.query(InterruptedMessage)) and bool(panel.query(ProcessBlock)),
+            pilot=pilot,
+            description="the interruption and previous summary are shown",
+        )
+        block = panel.query_one(ProcessBlock)
+        await wait_for(
+            lambda: block.region.y < note.region.y and _painted(block) == summary,
+            pilot=pilot,
+            description="interrupt keeps the title above the note",
+        )
+
+
 async def test_an_injection_delivered_after_completion_still_goes_above_the_final_reply(tmp_path: Path) -> None:
     bus = EventBus()
     release = asyncio.Event()
