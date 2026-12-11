@@ -213,7 +213,7 @@ class LoadedSettings:
     requested_sandbox_backend: str | None = None
     """When a fork snapshot masks the configuration, the backend requested before that overlay.
 
-    An empty string marks a rejected or conflicting backend request.
+    None means no request. An empty string marks a rejected or conflicting backend request.
     """
 
     def overlay(self, layer: Source, **values: Any) -> LoadedSettings:
@@ -722,12 +722,18 @@ def load_settings(
         if fork_selection is not None and not manual_reload:
             # Restart routing needs the request before the inherited selector masks it.
             _apply_legacy_process_file_flag(values, provenance, sealed, pins)
-            requested = select_backend(
-                backend=values.get("sandbox_backend", ""),
-                enabled=values.get("sandbox_enabled", False),
-                files_enabled=values.get("sandbox_files_enabled", False),
-            )
-            requested_sandbox_backend = "" if requested.problem or "sandbox.backend" in sealed else requested.backend
+            backend = values.get("sandbox_backend", "")
+            files_enabled = values.get("sandbox_files_enabled", False)
+            if "sandbox.backend" in sealed:
+                requested_sandbox_backend = ""
+            elif backend or "sandbox.enabled" in provenance or files_enabled:
+                # The selector's default is not a backend change in a forked window.
+                requested = select_backend(
+                    backend=backend,
+                    enabled=values.get("sandbox_enabled", False),
+                    files_enabled=files_enabled,
+                )
+                requested_sandbox_backend = "" if requested.problem else requested.backend
             # Apply the forked window's inherited startup snapshot across
             # startup and ordinary workspace switches without exporting
             # CHRYS_SANDBOX_* env vars, while letting explicit reloads read YAML.

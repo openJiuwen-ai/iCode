@@ -65,33 +65,33 @@ sandbox:
 - `sandbox.token`: Optional. Leave empty with the built-in sandbox; set when an external `sandbox.url` service requires a token.
 - `sandbox.network`: `guarded` (default), `host`, or `offline` (see [Network access](#network-access)).
 
-Set these options in your user settings. The rest of the jiuwenbox guide applies to Shell commands.
+Set these options in your user settings. jiuwenbox confines Shell commands.
 
-## Requirements and failure behavior
+### Requirements and failure behavior
 
-The sandbox runs on **Linux** only, requires `bubblewrap` and `python3` installed locally, and needs a kernel with Landlock support. Running iCode as `root` is not supported in sandbox mode.
+jiuwenbox is available on **Linux**. The built-in engine requires `bubblewrap`, `python3`, and a kernel with Landlock support. Run iCode as a non-root user.
 
-When enabled, if the sandbox cannot run a command—including on Windows or macOS, when dependencies or Landlock are missing, or when the sandbox engine fails—the Shell tool returns an error and **never falls back to running on the host**.
+When jiuwenbox is enabled and cannot run a command—including on Windows or macOS, when dependencies or Landlock are missing, or when the sandbox engine fails—the Shell tool returns an error and **never falls back to running on the host**.
 
 [Approval modes](./approval.md) still apply before any command enters the sandbox; declined commands do not run.
 
-## Output and execution differences
+### Output and execution differences
 
-In sandbox mode, Shell commands behave differently in a few ways:
+jiuwenbox changes how Shell commands run.
 
 - **No live streaming**: Output and exit code appear together in the tool result after the command finishes.
 - **Output cap**: The sandbox retains the first 16 MiB of stdout and 16 MiB of stderr, dropping excess output with a truncation note.
 - **No background commands**: Commands do not move to the background on timeout, **Ctrl+T** does not background them, and they do not appear under **Background Tasks**.
 - **Process cleanup**: Stopping a command, hitting its timeout, or finishing terminates that command and any child processes it spawned without affecting other commands in the sandbox.
 
-## Files and sensitive directories
+### Files and sensitive directories
 
 - **Writable workspace**: The session workspace and any additional working directories are mounted writable; changes write directly to the host and are not rolled back when the sandbox stops (added or removed directories take effect on the next Shell command).
 - **Read-only sensitive configs**: If the workspace contains your home directory (such as starting iCode in `~` or `/home`), common sensitive files and directories under your home directory remain read-only when present as real files/directories—such as `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.gitconfig`, `.git-credentials`, `.npmrc`, `.pypirc`, `.bashrc`, `.zshrc`, `.config/gh`, `.config/gcloud`, and `.local/share/keyrings`.
 - **Hidden iCode directories**: `~/.chrys` and your session storage directory appear empty and read-only inside the sandbox (unless you explicitly start iCode in a subfolder inside `~/.chrys`).
 - **Disallowed roots**: The workspace or working directories cannot be `/`, `/tmp`, `/run`, or `/var/run` (use a subdirectory such as `/tmp/project` instead), or Shell commands will fail immediately.
 
-## Network access
+### Network access
 
 `sandbox.network` controls networking for iCode's built-in sandbox (external `sandbox.url` services control their own networking):
 
@@ -106,7 +106,7 @@ In sandbox mode, Shell commands behave differently in a few ways:
 
 A host service that replaces its listening socket at the same path is treated as a new listener, even when the filesystem reuses the old socket file’s attributes. A sandbox that can reach the replacement is stopped and replaced before the next command. Ordinary accepted connections to an unchanged listener do not trigger replacement.
 
-## Resource limits
+### Resource limits
 
 - **Memory and processes**: When the host permits cgroups, all commands in the sandbox share a 4 GiB memory limit and 1024-process limit, and exceeding either stops work in the sandbox; if cgroups are unavailable, commands still run without these limits.
 - **Disk space**: Individual created files are capped at 4 GiB. If the workspace filesystem drops below 1 GiB free, the sandbox stops commands and refuses new ones until space is freed (an in-flight write may briefly cross the threshold).

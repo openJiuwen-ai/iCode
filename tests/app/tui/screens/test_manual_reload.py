@@ -465,6 +465,51 @@ async def test_forked_window_keeps_sandbox_until_explicit_reload(agent_engine, t
         assert load_settings(workdir=tmp_path).settings.sandbox_enabled is False
 
 
+@pytest.mark.parametrize(
+    "document,restart_required",
+    [
+        pytest.param(None, False, id="missing-settings"),
+        pytest.param(b"session.title.auto: false\n", False, id="unrelated-settings"),
+        pytest.param(b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n", True, id="explicit-backend"),
+        pytest.param(b"sandbox.enabled: true\n", True, id="legacy-jiuwenbox-enable"),
+        pytest.param(b"sandbox.enabled: false\n", True, id="legacy-jiuwenbox-disable"),
+    ],
+)
+async def test_forked_process_model_pick_only_warns_for_configured_backend(
+    agent_engine, tmp_path, monkeypatch, document, restart_required
+):
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from tests.support.event_capture import capture_events
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = settings_path()
+    _, launch = guard.decide(["--sandbox"], path.parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", launch)
+    selection = SandboxSelection("process", True)
+    monkeypatch.setattr(guard, "_fork_selection", selection)
+    loaded = load_settings(model_profile=MAIN_MODEL)
+    install_process_settings(loaded)
+    if document is not None:
+        plant_owner_only_bytes(path, document)
+    else:
+        assert not path.exists()
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=loaded.settings) as session:
+        warnings = await capture_events(session.bus, ev.Warning)
+
+        await session.main._config_actions.on_model_picked(FAST_MODEL)
+
+        assert get_model_pointer()[0] == session.builds.profiles[-1] == FAST_MODEL
+        assert session.engine.settings.sandbox_selection() == selection
+        assert guard.startup_fork_selection() == selection
+        assert any(w.code == "settings_restart_required" and "sandbox.backend" in w.message for w in warnings) is (
+            restart_required
+        )
+
+
 @pytest.fixture
 def forked_remote_sandbox(monkeypatch):
     from chrys.foundation import guard
