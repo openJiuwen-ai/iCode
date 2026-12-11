@@ -235,7 +235,7 @@ def _is_safe_uniq(args: list[str]) -> bool:
         if positionals > 1:
             return False
         i += 1
-    return True
+    return positionals <= 1
 
 
 def _is_safe_readonly_arg_command(command: str, args: list[str]) -> bool:
