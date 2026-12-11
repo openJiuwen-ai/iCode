@@ -25,7 +25,6 @@ import sys
 import time
 from pathlib import Path
 
-import uvicorn
 from mcp import types
 from mcp.server.fastmcp import FastMCP
 from starlette.responses import PlainTextResponse
@@ -77,6 +76,8 @@ class _RequireToken:
 
 
 def _serve_http(server: FastMCP, state: Path, port_file: Path) -> None:
+    import uvicorn
+
     app = server.streamable_http_app()
     app.add_middleware(_RequireToken, token=state / "token")
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

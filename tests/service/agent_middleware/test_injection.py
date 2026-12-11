@@ -52,6 +52,7 @@ from chrys.service.state.serializers import (
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.trajectory.preparation import PreparationOutcome
 from tests.support.event_capture import collect_events
+from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 
 # ---------------------------------------------------------------------------
@@ -1017,16 +1018,17 @@ def test_injection_anchor_does_not_retain_source_and_dead_tiers_use_structural_f
     streaming-rebuild path."""
     from chrys.service.agent_middleware.injection import InjectionAnchor
 
-    source = Message("tool", [Content.from_function_result(call_id="c1", result="payload")])
-    anchor = InjectionAnchor.from_message(source)
-    source_contents_ref = weakref.ref(source.contents)
+    with earlier_tests_heap_frozen():
+        source = Message("tool", [Content.from_function_result(call_id="c1", result="payload")])
+        anchor = InjectionAnchor.from_message(source)
+        source_contents_ref = weakref.ref(source.contents)
 
-    del source
-    gc.collect()
+        del source
+        gc.collect()
 
-    assert source_contents_ref() is None, "anchors must not pin their source"
-    rebuilt = Message("tool", [Content.from_function_result(call_id="c1", result="payload")])
-    assert anchor.find_in([rebuilt]) == 0
+        assert source_contents_ref() is None, "anchors must not pin their source"
+        rebuilt = Message("tool", [Content.from_function_result(call_id="c1", result="payload")])
+        assert anchor.find_in([rebuilt]) == 0
 
 
 def test_injection_anchor_ignores_message_id_hit_with_wrong_shape() -> None:

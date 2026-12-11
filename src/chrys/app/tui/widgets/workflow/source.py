@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from rich.segment import Segment
 from rich.syntax import Syntax
 
-from chrys.app.tui.util.source_text import sanitize_source_text
+from chrys.app.tui.util.source_text import mark_hidden_format, sanitize_source_text
 
 if TYPE_CHECKING:
     from rich.console import Console, ConsoleOptions, RenderResult
@@ -32,9 +32,9 @@ class WorkflowSourceSyntax(Syntax):
     """
 
     def __init__(self, source: bytes) -> None:
-        # Normalize source whitespace before replacing terminal control characters.
+        # Normalize source whitespace before replacing terminal control and hidden format characters.
         super().__init__(
-            sanitize_source_text(source.decode("utf-8", errors="replace")),
+            mark_hidden_format(sanitize_source_text(source.decode("utf-8", errors="replace"))),
             "python",
             line_numbers=True,
             word_wrap=False,

@@ -12,7 +12,7 @@ from rich.console import Console, ConsoleDimensions, ConsoleOptions
 from rich.syntax import Syntax
 from rich.text import Text
 
-from chrys.app.tui.util.source_text import sanitize_source_text
+from chrys.app.tui.util.source_text import mark_hidden_format, sanitize_source_text
 from chrys.app.tui.widgets.workflow.source import WorkflowSourceSyntax
 
 if TYPE_CHECKING:
@@ -56,7 +56,7 @@ def _console(color_system: _ColorSystem) -> Console:
 
 
 def _plain(source: bytes) -> Syntax:
-    code = sanitize_source_text(source.decode("utf-8", errors="replace"))
+    code = mark_hidden_format(sanitize_source_text(source.decode("utf-8", errors="replace")))
     return Syntax(code, "python", line_numbers=True, word_wrap=False)
 
 
@@ -117,3 +117,13 @@ def test_source_is_lexed_once_per_recent_width(monkeypatch: pytest.MonkeyPatch) 
     for width, total in ((100, 3), (139, 3), (138, 4)):
         _render(console, view, console.options.update_width(width))
         assert len(lexed) == total, width
+
+
+def test_workflow_source_marks_bidi_and_zero_width_characters() -> None:
+    """Regression test: bidi override and zero-width chars are replaced with U+FFFD in display code."""
+    trojan = b"# safe \xe2\x80\xae\xe2\x81\xa6\xe2\x80\x8b\xef\xbb\xbf comment\npass\n"
+    view = WorkflowSourceSyntax(trojan)
+    assert view.source == trojan
+    for ch in ("\u202e", "\u2066", "\u200b", "\ufeff"):
+        assert ch not in view.code
+    assert "\ufffd\ufffd\ufffd\ufffd" in view.code

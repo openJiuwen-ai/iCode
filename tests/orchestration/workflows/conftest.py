@@ -27,7 +27,7 @@ FAKE_WORKER = Path(__file__).with_name("fake_worker.py")
 
 @pytest.fixture
 def frozen_earlier_heap() -> Iterator[None]:
-    """Keep earlier tests' heap out of timed workflow handshakes; current objects still collect."""
+    """Collect discarded cycles before timing workflows on a long-lived pytest worker."""
     with earlier_tests_heap_frozen(collect_first=True):
         yield
 
