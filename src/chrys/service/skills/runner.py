@@ -33,7 +33,12 @@ from chrys.foundation.text.model_json import model_path
 from chrys.foundation.text.tool_output import process_carriage_returns, strip_ansi
 from chrys.foundation.tool_result_metadata import PARTIAL_OUTPUT_LABEL
 from chrys.service.skills.constants import DEFAULT_SCRIPT_RESULT_MAX_TOKENS
-from chrys.service.tools.result_metadata import record_process_result, record_process_timeout, tool_error
+from chrys.service.tools.result_metadata import (
+    mark_process_effects_completed,
+    record_process_result,
+    record_process_timeout,
+    tool_error,
+)
 from chrys.service.tools.spill import bound_process_output
 from chrys.service.tools.workspace_paths import working_dir_missing_error
 
@@ -253,6 +258,7 @@ class SubprocessScriptRunner:
                         process_group_id=process_group_id,
                     )
 
+                mark_process_effects_completed()
                 captures = (stdout_capture.snapshot(), stderr_capture.snapshot())
                 record_process_result(proc.returncode or 0)
                 canonical = _script_output(*captures, returncode=proc.returncode) or "(no output)"

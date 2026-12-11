@@ -117,7 +117,7 @@ async def test_unreadable_shell_content_probe_marks_detection_incomplete(
         context = await prepare_mutation_tracking(
             tracker, "shell", {"command": "touch real/file.txt"}, "shell", True, str(workspace)
         )
-    assert turn.detection_truncated is (phase == "before")
+    assert not turn.detection_truncated
     await asyncio.to_thread(_rewrite_at_mtime, target, b"edit 1", before_scan[str(target)].mtime_ns)
     assert await asyncio.to_thread(scanner.scan_paths, [str(target)]) == before_scan
     with monkeypatch.context() as patch:

@@ -9,6 +9,7 @@ import os
 import shlex
 import subprocess
 from collections.abc import Callable
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import pytest
@@ -90,6 +91,37 @@ def test_read_git_target_kind_repo_root_is_directory(
     assert read_git_target_kind(str(tmp_path), "0" * 40, ".") is None
 
 
+def test_batch_ignores_unrequested_git_paths_that_cannot_be_decoded(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo")
+
+    def write_object(*args: str, payload: bytes) -> bytes:
+        return subprocess.run(["git", *args], cwd=repo, input=payload, capture_output=True, check=True).stdout.strip()
+
+    original = b"original content\n"
+    blob = write_object("hash-object", "-w", "--stdin", payload=original)
+    blob_row = b"100644 blob " + blob + b"\t"
+    # Build the tree directly so the host need not support the legacy name.
+    directory = write_object("mktree", "-z", payload=blob_row + b"kept.py\0" + blob_row + b"legacy-\xff.py\0")
+    tree = write_object("mktree", "-z", payload=b"040000 tree " + directory + b"\tdir\0").decode("ascii")
+
+    def windows_fsdecode(path: bytes) -> str:
+        return path.decode("utf-8", errors="surrogatepass")
+
+    windows_os = ModuleType("os")
+    windows_os.__dict__.update(vars(os), fsdecode=windows_fsdecode)
+    monkeypatch.setattr(git_state, "os", windows_os)
+
+    paths = ["dir", "dir/kept.py", "dir/missing.py"]
+    results = git_state.read_git_blobs_at_paths(str(repo), tree, paths, max_blob_bytes=100)
+    assert results.keys() == {"dir/kept.py"}
+    saved = results["dir/kept.py"]
+    assert saved is not None and saved.data == original
+
+
 # ===========================================================================
 # capture_before + detect_implicit_changes
 # ===========================================================================
@@ -105,6 +137,82 @@ class TestGitDiffCalibration:
         cal.capture_before()
         changes = cal.detect_implicit_changes(set())
         assert changes == []
+
+    @pytest.mark.parametrize("batch_fails", [False, True])
+    def test_bulk_changes_read_old_git_backups_in_batches(
+        self,
+        tmp_path: Path,
+        git_repo_factory: Callable[[Path], Path],
+        monkeypatch: pytest.MonkeyPatch,
+        batch_fails: bool,
+    ) -> None:
+        repo = git_repo_factory(tmp_path / "repo")
+        folder = repo / "source [files]"
+        folder.mkdir()
+        originals = {folder / f"file {index}.py": b"same original\n" for index in range(20)}
+        originals[folder / "generated-a.py"] = b"a" * (300 * 1024)
+        originals[folder / "generated-b.py"] = b"b" * (300 * 1024)
+        deleted = folder / "deleted.py"
+        originals[deleted] = b"deleted original\n"
+        unchanged = folder / "unchanged.py"
+        large = folder / "large.py"
+        for path, contents in (originals | {unchanged: b"unchanged\n", large: b"x" * (1024 * 1024)}).items():
+            path.write_bytes(contents)
+        subprocess.run(
+            ["git", "add", "source [files]"],
+            cwd=repo,
+            env=git_state.git_subprocess_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "source files"], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, check=True
+        )
+        tree = git_state.read_git_blobs_at_paths(
+            str(repo),
+            "HEAD",
+            ["source [files]", "source [files]/deleted.py"],
+            max_blob_bytes=100,
+        )
+        assert "source [files]" not in tree
+        old_entry = tree["source [files]/deleted.py"]
+        assert old_entry is not None and old_entry.data == originals[deleted]
+        monkeypatch.setattr(git_state, "_MAX_BLOB_BATCH_BYTES", 512 * 1024)
+        calibrator = GitDiffCalibrator(str(repo), max_snapshot_file_bytes=600 * 1024)
+        assert not calibrator.capture_before()
+
+        for path in originals.keys() - {deleted}:
+            path.write_bytes(b"formatted\n")
+        deleted.unlink()
+        large.write_bytes(b"large file changed\n")
+        created = folder / "created.py"
+        created.write_bytes(b"new file\n")
+
+        queries: list[list[str]] = []
+        run_git = git_state._run_git
+
+        def watch_reads(root: str, args: list[str], *, timeout: float, request: bytes | None = None):
+            queries.append(args)
+            if batch_fails and args == ["cat-file", "--batch"]:
+                return subprocess.CompletedProcess(args, 0, b"invalid object response", b"")
+            if request is None:
+                return run_git(root, args, timeout=timeout)
+            return run_git(root, args, timeout=timeout, request=request)
+
+        monkeypatch.setattr(git_state, "_run_git", watch_reads)
+        changes = {os.path.relpath(change.path, repo): change for change in calibrator.detect_implicit_changes(set())}
+        assert not calibrator.detection_truncated
+        assert len(changes) == len(originals) + 2
+        for path, content in originals.items():
+            change = changes[os.path.relpath(path, repo)]
+            assert change.before_data == content
+            assert change.operation is (MutationOp.DELETE if path == deleted else MutationOp.MODIFY)
+        assert changes[os.path.relpath(large, repo)].before_skip is SnapshotSkipReason.TOO_LARGE
+        assert changes[os.path.relpath(created, repo)].operation is MutationOp.CREATE
+        assert changes[os.path.relpath(created, repo)].before_data is None
+        assert queries.count(["cat-file", "--batch"]) == 2
+        assert sum(args[0] == "show" for args in queries) == (len(originals) if batch_fails else 0)
 
     def test_detects_newly_dirty_tracked_file(self, tmp_path: Path, git_repo_factory: Callable[[Path], Path]) -> None:
         """A tracked file modified during the turn is detected."""
