@@ -93,10 +93,18 @@ iCode 首次使用该模型时运行此命令，并将输出作为密钥保存�
 
 如需开启自适应思考并返回可读摘要，请在 [Chat 选项](./chat-options.md#anthropic) 中添加 `thinking` 字段，设为 `{"type": "adaptive", "display": "summarized"}`。
 
-在 Anthropic 官方地址上，iCode 会自动为支持的 Claude 模型处理思考块绑定与固定预算思考（`"type": "enabled"`）下的交错思考。如需覆盖默认行为，可在模型配置文件（macOS/Linux 为 `~/.chrys/models/`，Windows 为 `%APPDATA%\chrys\models\`）中设置以下字段，再在 TUI 中执行 `/reload`：
+在 Anthropic 官方地址上，支持的 Claude 模型（Opus 5.5、Fable 5.1、Sonnet 5.5）使用自适应思考时，若先前对话发生变动（如上下文压缩），iCode 会请求服务端忽略不再匹配的思考块而非拒绝请求；使用固定预算思考（`"type": "enabled"`）时，iCode 也会为支持的模型自动开启交错思考。
 
-- `thinking_block_binding`：控制思考块绑定方式，可选 `auto`（默认，仅官方地址启用）、`drop_block`（不带旧思考块重发）、`error`（直接报错）或 `off`（禁用绑定检查）。
-- `auto_interleaved_thinking: false`：禁用固定预算思考的自动交错思考。
+如需覆盖默认行为，可在模型配置文件（macOS/Linux 为 `~/.chrys/models/`，Windows 为 `%APPDATA%\chrys\models\`）中添加以下字段，再在 TUI 中执行 `/reload`（在 TUI 中保存配置会保留这些字段）：
+
+| `thinking_block_binding` | iCode 向服务端发送的要求 |
+| --- | --- |
+| `auto`（默认） | 在 Anthropic 官方地址上，为支持的自适应思考模型忽略不再匹配的思考块。 |
+| `drop_block` | 在任意地址和任意模型上（自适应或固定预算思考）要求忽略不再匹配的思考块。 |
+| `error` | 在任意地址和任意模型上（自适应或固定预算思考）要求拒绝包含不匹配思考块的请求。 |
+| `off` | 不发送额外要求（Chat 选项 `thinking` 中手写的 `block_binding` 仍按原样发送）。 |
+
+如果服务端仍因思考块不匹配而拒绝请求，iCode 会去掉先前思考块重试一次；设为 `error` 时则直接报告拒绝而不重试。如需关闭固定预算思考下的自动交错思考，可添加 `auto_interleaved_thinking: false`。
 
 ### 删除模型配置
 
@@ -158,3 +166,24 @@ iCode 会尽量给出可读的失败原因，并在下方附上原始错误信�
 | 模型配置的最大上下文窗口大于服务端支持的上限 | 将“最大上下文窗口”调至提示中给出的上限或更小并保存。 |
 
 iCode 自动读取 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY` 环境变量（大小写均可），支持 `http://`、`https://`、`socks5://` 和 `socks5h://` 代理。若环境变量包含不支持的协议（如 `socks://`）或无法解析的规则，iCode 会在启动时提示并忽略该变量；修改为受支持的地址（如 `socks5h://127.0.0.1:7897`）后重启即可生效。
+
+## 按请求用途路由模型调用
+
+iCode 会自动在发出的模型请求中附带 `Chrys-Request-Role`（以及 `Chrys-Model-Id`）请求头，便于网关在同一服务下按用途路由到不同上游：
+
+| `Chrys-Request-Role` | 对应请求 |
+| --- | --- |
+| `main_agent` | 主聊天智能体或工作流智能体节点 |
+| `sub_agent` | 子智能体调用 |
+| `compaction` | 上下文压缩摘要 |
+| `approval_judge` | 自动审批裁判审查 |
+| `pet` | Buddy 伙伴回复 |
+| `context_recall` | 已压缩历史的按需回查 |
+| `session_title` | 会话标题生成 |
+| `side_question` | `/btw` 顺便问 |
+| `rsi_optimizer` | RSI 优化器请求 |
+| `model_test` | 模型配置中的 **测试** 请求 |
+
+来自工作流的模型请求还会额外附带 `Chrys-Request-Scope: workflow`（非工作流请求不带该头）。同时匹配两个请求头可定位工作流智能体节点（`main_agent` + `workflow`），单独匹配作用域头则覆盖工作流下的子智能体、压缩与审批审查。外部 ACP 智能体自行发出的请求使用其自带的请求头。
+
+建议为缺失或未知取值保留默认路由。对于有状态的 Responses 调用，请将轮询和续接请求路由到持有状态的同一上游；压缩请求可能复用所属智能体的会话 ID 与提示词缓存前缀，路由时请勿重新绑定会话。

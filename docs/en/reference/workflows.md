@@ -82,7 +82,7 @@ Custom workflows require trust confirmation before first load:
 icode workflow run echo --trust --input "Hello"
 ```
 
-Trust is saved so subsequent runs can omit `--trust`. Re-confirmation is required whenever the workflow source (for folders, any non-hidden file excluding `__pycache__`), built workflow definition, or selected Python interpreter environment changes (changes to installed third-party packages are not tracked). After editing files in a workflow folder, reopen the workflow in the TUI to re-confirm.
+Trust is saved so subsequent runs can omit `--trust`. Re-confirmation is required whenever the workflow source, built workflow definition, or selected Python interpreter environment changes (changes to installed third-party packages are not tracked). For a single `.py` file, trust checks only that file—other Python files it imports are not checked; for a workflow folder, it covers every non-hidden file excluding `__pycache__` (reopen the workflow in the TUI after editing folder files to re-confirm).
 
 > [!WARNING]
 > Workflow code executes with your user account's permissions. Previewing a trusted workflow executes top-level code, and starting a run loads it again. Keep side effects inside node functions, leaving only imports, definitions, and workflow construction at module level.

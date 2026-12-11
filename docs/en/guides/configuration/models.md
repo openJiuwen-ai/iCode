@@ -93,10 +93,18 @@ Edits to the active profile apply to subsequent requests after you save and clos
 
 To enable adaptive thinking with readable summaries, add a `thinking` row with `{"type": "adaptive", "display": "summarized"}` in [Chat Options](./chat-options.md#anthropic).
 
-On Anthropic's official endpoint, iCode automatically handles thinking-block binding and interleaved thinking for fixed-budget thinking (`"type": "enabled"`) on supported Claude models. To override the defaults, add these fields to the profile YAML file (`~/.chrys/models/` on macOS/Linux, `%APPDATA%\chrys\models\` on Windows) and run `/reload` in the TUI:
+On Anthropic's official endpoint, when supported Claude models (Opus 5.5, Fable 5.1, Sonnet 5.5) use adaptive thinking, iCode asks the service to omit thinking blocks that no longer match an edited/compacted conversation instead of refusing the request. For fixed-budget thinking (`"type": "enabled"`) on the official endpoint, iCode also enables interleaved thinking automatically (except on models that do not support it in that mode).
 
-- `thinking_block_binding`: `auto` (default, official endpoint only), `drop_block` (retry without earlier thinking blocks), `error` (fail instead of retrying), or `off` (disable binding checks).
-- `auto_interleaved_thinking: false`: Disable automatic interleaved thinking for fixed-budget thinking.
+To override these defaults, add fields to the profile YAML file (`~/.chrys/models/` on macOS/Linux, `%APPDATA%\chrys\models\` on Windows) and run `/reload` in the TUI (saving from the TUI preserves them):
+
+| `thinking_block_binding` | What iCode asks the service |
+| --- | --- |
+| `auto` (default) | Omit mismatched thinking blocks for supported models using adaptive thinking on Anthropic's official endpoint. |
+| `drop_block` | Omit mismatched thinking blocks at any endpoint and with any model (adaptive or fixed-budget thinking). |
+| `error` | Refuse requests with mismatched thinking blocks at any endpoint and with any model (adaptive or fixed-budget thinking). |
+| `off` | Send no preference (any `block_binding` written in `thinking` under Chat Options is still sent as written). |
+
+If the service still refuses a request due to mismatched thinking, iCode retries once without earlier thinking blocks—except under `error`, which reports the refusal instead. To turn off automatic interleaved thinking for fixed-budget thinking, add `auto_interleaved_thinking: false`.
 
 ### Delete a model profile
 
@@ -158,3 +166,24 @@ When a request fails, iCode shows a readable cause along with the raw error text
 | The model profile's maximum context window is larger than the server's limit | Lower "Max Context Window" to the server limit shown in the message (or less) and save. |
 
 iCode reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` (case-insensitive) and supports `http://`, `https://`, `socks5://`, and `socks5h://` proxies. Unsupported schemes (such as `socks://`) or unreadable rules are ignored with a startup warning; switch to a supported URL (for example `socks5h://127.0.0.1:7897`) and restart iCode.
+
+## Route model requests by purpose
+
+iCode automatically attaches `Chrys-Request-Role` (alongside `Chrys-Model-Id`) to model requests it sends so a gateway can route traffic to different upstreams within a service:
+
+| `Chrys-Request-Role` | Request |
+| --- | --- |
+| `main_agent` | Main chat agent or workflow node agent |
+| `sub_agent` | Delegated sub-agent |
+| `compaction` | Context compaction summary |
+| `approval_judge` | Automatic approval review |
+| `pet` | Buddy companion reply |
+| `context_recall` | Query against compressed conversation history |
+| `session_title` | Session title generation |
+| `side_question` | `/btw` side question |
+| `rsi_optimizer` | RSI optimizer request |
+| `model_test` | Model profile **Test** request |
+
+Requests made on behalf of a workflow also carry `Chrys-Request-Scope: workflow` (omitted for non-workflow calls). Combine both headers to target workflow node agents (`main_agent` + `workflow`), or match the scope header alone for all workflow sub-agents, compaction, and approval reviews. Requests sent directly by external ACP agents use those agents' own headers.
+
+Keep a default gateway route for missing or unfamiliar header values. For stateful Responses calls, keep polls and continuation requests on the upstream holding their state; route compaction requests without rebinding the parent agent's session so cached prompt prefixes can still be reused.

@@ -110,7 +110,7 @@ If you configured a custom session directory: when set to an **absolute path**, 
 
 Use a Git-tracked project or a directory you can safely restore. Save any unsaved files and commit existing changes before asking an agent to edit code so you can review or revert changes easily.
 
-Navigate to your project directory and launch iCode:
+Navigate to your working directory and launch iCode:
 
 ```shell
 cd <working-directory>

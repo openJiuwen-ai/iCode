@@ -4,7 +4,7 @@ The working directory is the default location iCode uses for file operations and
 
 ## Choose a working directory at startup
 
-Navigate to your project directory and launch iCode:
+Navigate to your working directory and launch iCode:
 
 ```shell
 cd <working-directory>
