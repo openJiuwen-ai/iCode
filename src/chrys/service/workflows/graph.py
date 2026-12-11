@@ -291,6 +291,13 @@ def _edge_from(raw: Mapping[str, Any]) -> EdgeSpec:
     )
 
 
+def _is_finite_number(value: int | float) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _node_from(
     raw: Mapping[str, Any],
     in_edges: list[str],
@@ -311,11 +318,19 @@ def _node_from(
     backoff = retry_raw.get("backoff")
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ManifestError(f"node {node_id!r} retry.max_attempts must be an int >= 1.")
-    if isinstance(backoff, bool) or not isinstance(backoff, int | float) or not math.isfinite(backoff) or backoff < 0:
+    if (
+        isinstance(backoff, bool)
+        or not isinstance(backoff, int | float)
+        or backoff < 0
+        or not _is_finite_number(backoff)
+    ):
         raise ManifestError(f"node {node_id!r} retry.backoff must be a finite non-negative number.")
     timeout = raw.get("timeout")
     if timeout is not None and (
-        isinstance(timeout, bool) or not isinstance(timeout, int | float) or not math.isfinite(timeout) or timeout <= 0
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int | float)
+        or timeout <= 0
+        or not _is_finite_number(timeout)
     ):
         raise ManifestError(f"node {node_id!r} timeout must be a finite positive number or null.")
     callable_raw = raw.get("callable")
