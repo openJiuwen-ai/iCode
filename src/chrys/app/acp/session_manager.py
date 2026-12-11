@@ -872,9 +872,21 @@ class AcpSessionManager:
         """Delete a model profile from disk and registry."""
         self.load_registries()
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
-        deleted = delete_model_profile(profile_id)
-        if deleted:
-            self._model_registry.remove(profile_id)
+        source_paths = self._model_registry.source_paths(profile_id)
+        deleted = False
+        # The same id may be registered from several files (an edit-save writes the
+        # canonical ``<id>.yaml`` next to the ``.yml`` it was loaded from). Remove
+        # every one of them, or a reload will resurrect the profile from the file
+        # that was left behind.  ``delete_model_profile`` validates ownership.
+        for path in source_paths:
+            if delete_model_profile(profile_id, path=path):
+                deleted = True
+        if not source_paths:
+            deleted = delete_model_profile(profile_id)
+        # Always drop the in-memory entry.  The file may already be gone (deleted
+        # externally), and leaving a stale entry keeps the profile selectable
+        # until the next process restart.
+        self._model_registry.remove(profile_id)
         return {"id": profile_id, "deleted": deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:

@@ -146,6 +146,28 @@ class ModelProfileRegistry:
         self.revision += 1
         return True
 
+    def source_paths(self, profile_id: str) -> list[Path]:
+        """Return every on-disk source file recorded for *profile_id*.
+
+        A single id may be recorded from several files — for example after an
+        edit-save that writes the canonical ``<id>.yaml`` alongside the original
+        ``.yml`` the profile was loaded from.  Callers that delete a profile must
+        remove all of them, or a reload will resurrect the entry from the file
+        that was left behind.  A profile registered without a disk source has no
+        paths here.
+        """
+        return [path for path, profile in self.sources.items() if profile.id == profile_id]
+
+    def source_path(self, profile_id: str) -> Path | None:
+        """Return the first on-disk source file recorded for *profile_id*, if any.
+
+        The recorded path is the real file the profile was loaded from (which
+        may be a ``.yml`` file or a filename that does not match the id).  Use
+        :meth:`source_paths` when every recorded file matters (e.g. deletion).
+        """
+        paths = self.source_paths(profile_id)
+        return paths[0] if paths else None
+
     def load_all(self, user_dir: Path | None = None) -> int:
         """Load all user profiles. Returns total loaded."""
         return self.load_profiles(user_dir)
