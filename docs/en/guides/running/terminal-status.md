@@ -1,29 +1,34 @@
 # Show iCode's status in your terminal
 
-When the iCode terminal interface runs inside a terminal that speaks the Program Status Protocol (OSC 7501), iCode continuously tells the terminal what it is doing: idle, working, waiting for you, finished, or failed. The terminal can then show that status wherever it likes — a badge on the tab, a status list, a notification when a reply is ready. You get to work in another window and still see at a glance what iCode is up to.
+When the iCode TUI runs inside a terminal supporting the Program Status Protocol (OSC 7501), iCode automatically reports its status—idle, working, waiting for input, done, or failed. Your terminal can surface this as a tab badge, status list, or notification so you can monitor progress from other windows.
 
-This works automatically. There is nothing to enable and no configuration: as soon as iCode starts, it begins reporting, and it keeps the terminal's picture current through every turn.
+Reporting is automatic and requires no configuration.
 
 ## What iCode reports
 
-| iCode moment | Reported state |
+| Trigger | Reported state |
 | --- | --- |
-| iCode started, a running turn was interrupted, or a workflow run was cancelled | `idle` — waiting for your next message |
-| A reply or a workflow run is in progress | `working` |
-| iCode is waiting on you: a tool approval, an answer to a question (including a workflow node's question), or your retry-or-abort decision on a failed sub-agent task or workflow node | `blocked` — with the tool name, the question text, or the failed task's name as the message |
-| A turn finished or a workflow run completed | `done` — the message is the opening line of the reply, when there is one |
-| The turn or workflow run failed | `error` — the message is the first line of the error |
+| Startup, interrupted turn, or cancelled workflow run | `idle` (waiting for your next message) |
+| Reply or workflow run in progress | `working` |
+| Waiting on you: tool approval, a question (including workflow node questions), or a retry/abort decision for a failed sub-agent or workflow node | `blocked` (message: tool name, question text, or failed task name) |
+| Turn or workflow run completed | `done` (message: first line of the reply, if any) |
+| Turn or workflow run failed | `error` (message: first line of the error) |
 
-While several decisions are pending at once — two approvals, an approval plus a question — the status stays `blocked` until you have answered the last one. When you answer an approval or a question, the status returns to `working` for the rest of the run, then lands on `done` or `error`.
+When multiple decisions are pending at once (such as two approvals, or an approval and a question), the status stays `blocked` until you respond to all of them, then returns to `working` and ends on `done` or `error`.
 
-`done` appears as soon as the reply is readable in iCode; the session save and the end-of-turn hooks may still be running at that moment.
-
-When you continue an interrupted turn, reporting returns to `working` as soon as the retry takes over, even while the previous turn is finishing cancellation. Creating or restoring a chat or workflow session, or switching between chat and workflow mode, clears the previous result.
+Creating or restoring a chat or workflow session, or switching between chat and workflow mode, clears the previous outcome. Quitting iCode sends a final `idle` report so finished runs stop notifying after you exit.
 
 ## Where it shows up
 
-Terminals that implement the protocol decide how to present it; check your terminal's documentation for whether it consumes OSC 7501 and what it does with the reports. Terminals that do not know the protocol ignore it completely, so iCode's reporting never disturbs them. If you run iCode inside a terminal multiplexer, the multiplexer is the terminal iCode reports to — the status only reaches your outer terminal if the multiplexer passes the protocol through.
+- **Terminal support**: Presentation is up to your terminal—check its documentation for OSC 7501 support. Unsupported terminals silently ignore the sequences.
+- **Multiplexers**: Inside a terminal multiplexer (such as tmux), status reaches your outer terminal only if the multiplexer passes OSC 7501 through.
+- **Supported entry points**: Reporting is enabled only in the native TUI (chat and workflow modes). Browser sessions (`icode serve`), headless runs (`icode run`, `icode workflow run`), and the ACP server (`icode acp`) do not emit OSC 7501 reports.
 
-What iCode sends is the state; a `kind` where the wait has one (`kind=permission` for a tool approval and `kind=question` for a question, including a workflow node's); the stable program identifier `iCode` (`app=iCode`); and, where noted above, a short single line of text (a tool name, a question, a failed task's name, the opening of a reply or an error). When you quit iCode, it reports `idle` one last time: quitting is taken as having seen the result, so a finished run does not keep notifying after you left. This also applies when you quit with a workflow error dialog still open.
+## Protocol fields (for terminal developers)
 
-Reporting is enabled only in the native TUI, including its chat and workflow modes. Browser sessions (`icode serve`), headless commands (`icode run` and `icode workflow run`), and the ACP server (`icode acp`) do not send OSC 7501 reports.
+Each OSC 7501 report from iCode includes:
+
+- Stable application ID: `app=iCode`
+- State: `idle`, `working`, `blocked`, `done`, or `error`
+- Wait kind (when `blocked` and applicable): `kind=permission` for tool approval, `kind=question` for a question (including workflow node questions)
+- Short single-line message: tool name, question text, failed task name, or opening line of a reply/error

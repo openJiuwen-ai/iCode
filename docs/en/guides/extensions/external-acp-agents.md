@@ -1,130 +1,85 @@
 # Configure external ACP agents
 
-This guide explains how to connect an external agent that supports the Agent Client Protocol (ACP) in the terminal user interface (TUI) and add it as a sub-agent of the main agent.
+This guide explains how to connect an external agent that supports ACP (Agent Client Protocol) in the TUI and add it as a sub-agent.
 
-**External ACP agents can be used as sub-agents or workflow nodes, but not as the main chat agent**. Each time an external ACP agent is called, iCode starts an external agent process for that invocation and communicates with it over ACP. The external agent handles the task and tool calls; approval requests, execution status, progress updates, and the final result are passed over the ACP connection. When the invocation ends, iCode closes the connection and terminates the process.
+**External ACP agents can be used as sub-agents or workflow nodes, not as the main chat agent.** You do not need to start a server in advance: when testing or invoking the agent, iCode automatically spawns the configured process over stdio, exchanges approval requests, progress, and results over ACP, and terminates the process when the call finishes.
 
 ## Prepare the external agent
 
-Before configuring an external agent, confirm that it:
+Before configuring an external agent, make sure it:
 
-- Is installed on the device running iCode.
-- Supports running an ACP server over standard input and output (stdio).
-- Has completed any required login or authentication, or has the environment variables needed for authentication ready.
-- Can start in ACP mode using an executable and arguments.
+- Is installed locally and can start an ACP server over stdio using an executable and arguments.
+- Is authenticated already, or has the required authentication environment variables ready.
 
-You do not need to start the ACP server in advance. When testing the connection or calling the sub-agent, iCode automatically starts the external agent process using the configuration and establishes an ACP connection over stdio.
-
-Before the initial setup, consult the external agent's documentation and prepare the following information:
-
-- The executable and arguments required to start ACP mode.
-- The required authentication information.
-- Optional session modes, models, and other configuration options.
-
-You can specify the session mode, model, and other configuration options during the initial setup, or fill them in using the test results after a successful connection.
+Check the agent's documentation for its startup command, authentication requirements, and any optional session modes, models, or config options (optional settings can also be filled in after the first connection test).
 
 ## Create a profile and test the connection
 
 ### Create an external ACP agent profile
 
-1. Open the "Agent Configuration" window.
-2. Click "New" and enter a name, display name, and description.
-3. Change "Agent Type" to "External ACP". iCode automatically enables "Sub-Agent only".
-4. Open the "ACP Settings" tab, enter the program name or path in "Executable", and add each startup argument separately.
-5. Add any environment variables required for authentication. The external agent does not inherit iCode's environment, so add them here; see [Use environment variables](#use-environment-variables).
-6. You can leave "Session Mode", "Model ID", and "Config Options" blank for now. Click "Test" after completing the basic setup.
+1. Open **Agent Configuration**, click **New**, and fill in the name, display name, and description.
+2. Change **Agent Type** to **External ACP** (iCode automatically enables **Sub-Agent only**).
+3. Open the **ACP Settings** tab and enter **Executable** and **Arguments** separately. For example, for `example-agent acp --model example-model`, enter `example-agent` as the executable and add `acp`, `--model`, and `example-model` as separate arguments—do not put the entire command in **Executable**.
+4. Add any environment variables required for authentication (external agents do not inherit iCode's environment; see [Use environment variables](#use-environment-variables)).
+5. Leave **Session Mode**, **Model ID**, and **Config Options** blank for now, then click **Test**.
 
-Fill in "Executable" and "Arguments" separately. For example, if the startup command is:
-
-```text
-example-agent acp --model example-model
-```
-
-Enter `example-agent` in "Executable", then add `acp`, `--model`, and `example-model` as separate startup arguments. Do not enter the entire command in "Executable".
-
-> **Note**
->
-> Changing a custom agent's "Agent Type" from "Built-in" to "External ACP" clears its existing configuration except for basic information such as its name, display name, and description. To keep the original configuration, create a new external ACP agent.
+> **Note**: Changing an existing custom agent's **Agent Type** from **Built-in** to **External ACP** clears all settings except basic info (name, display name, description). Create a new profile if you want to keep the original configuration.
 
 ### Test the connection
 
-When testing a connection, iCode starts a temporary external agent process and checks whether it can establish an ACP session, without sending a task. After a successful connection, the report shows sections for identity, capabilities, modes, models, configuration options, and authentication methods, listing the information provided by the external agent. Information the agent does not provide may appear as "Not advertised.", "The agent did not report its identity.", or a blank entry. This does not indicate a connection failure.
+Clicking **Test** starts a temporary process to verify that an ACP session can be established (without running a task), then closes it. A successful report lists identity, capabilities, modes, models, configuration options, and authentication methods; blank or undeclared sections do not indicate a connection failure.
 
-When the test ends, iCode closes the temporary process.
+If the test fails, check:
 
-If the connection fails, check the following in order:
-
-- Whether the error message and the end of the standard error output indicate missing dependencies, incorrect arguments, or authentication failure.
-- Whether the executable and startup arguments are correct.
-- Whether the authentication information or environment variables are valid.
+- Whether the error message or standard error output mentions missing dependencies, invalid arguments, or authentication errors.
+- Whether the executable and arguments are correct.
+- Whether authentication credentials and environment variables are valid.
 - Whether the configured working directory exists and is accessible.
 
 ### Example: Configure iCode as an external ACP agent
 
-iCode itself can also provide an ACP server over stdio. Use the following configuration:
+iCode can serve ACP over stdio itself:
 
-- "Executable": `icode`
-- "Arguments": add `acp`
+- **Executable**: `icode`
+- **Arguments**: `acp`
 
-This configuration corresponds to the startup command:
-
-```bash
-icode acp
-```
-
-This command starts the iCode ACP server, offering the `Code` agent by default and using `manual` approval mode. For more configuration and usage instructions for the iCode ACP server, see [Use the iCode ACP server](../running/icode-acp.md).
+This runs `icode acp`, exposing the `Code` agent with `manual` approval mode by default. See [Use the iCode ACP server](../running/icode-acp.md) for more options.
 
 ## Use environment variables
 
-The external agent does not inherit the environment iCode runs in. It starts with only a basic set of variables — `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, and `USER` on macOS and Linux; `APPDATA`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATH`, `PATHEXT`, `PROCESSOR_ARCHITECTURE`, `SYSTEMDRIVE`, `SYSTEMROOT`, `TEMP`, `USERNAME`, and `USERPROFILE` on Windows — plus the environment variables set in the agent profile. Add anything else the agent needs, such as API keys or proxy settings like `HTTPS_PROXY`, as environment variables in the profile.
+External agents do not inherit iCode's environment. They start with only essential OS variables (such as `PATH` and `HOME`) plus variables explicitly configured on the profile—add API keys or proxy variables like `HTTPS_PROXY` here.
 
-In the executable, arguments, environment variable values, and working directory, you can use `{{ENV_VAR}}` to reference environment variables in the environment where iCode runs. This lets you reuse existing configuration values without entering fixed values or sensitive information directly in the agent profile. Environment variable names can contain only letters, digits, and underscores, and cannot start with a digit.
+Executable, arguments, environment variable values, and working directory support `{{ENV_VAR}}` placeholders referencing variables in iCode's environment (letters, digits, and underscores only; cannot start with a digit), such as `{{EXTERNAL_AGENT_API_KEY}}`. Variables are resolved on save, test, and launch; a missing or empty variable causes saving, testing, or invocation to fail.
 
-For example, if an API key is stored in the `EXTERNAL_AGENT_API_KEY` environment variable, set the value of the environment variable required by the external agent to:
+Arguments and environment variable values also support `{{!command}}` (for example, `{{!tokenprovider gettoken}}`); see [Get an API key from a command](../configuration/models.md#get-an-api-key-from-a-command). The command runs once on each launch and its value stays fixed while the agent runs (`{{!command}}` is not supported in executable or working directory).
 
-```text
-{{EXTERNAL_AGENT_API_KEY}}
-```
-
-iCode reads the referenced environment variables when you save the profile, when you test the connection, and each time it starts the external agent. If a referenced variable does not exist or has an empty value, the profile cannot be saved, and the connection test or invocation fails.
-
-Arguments and environment variable values can also use what a command prints, with `{{!command}}`, such as `{{!tokenprovider gettoken}}`. See [Get an API key from a command](../configuration/models.md#get-an-api-key-from-a-command) for what the command has to do. The command runs each time iCode starts the external agent, and a running agent keeps the value it started with. If the command fails the first time, the external agent does not start. The executable and working directory cannot use a command.
-
-While the agent runs, other users of this computer may be able to see its arguments. If the agent can read a secret from an environment variable, put it there.
+> **Security notice**: Other local users may be able to view a running process's command-line arguments. Pass secrets via environment variables whenever the external agent supports them.
 
 ## Set the working directory
 
-iCode ignores leading and trailing whitespace in the text you enter for "Working Directory", including in YAML. If the field is empty or contains only whitespace, the external agent uses the current iCode session's working directory.
+Leave **Working Directory** blank to use the current session's working directory, or provide an absolute path or a path relative to the session's working directory.
 
-"Working Directory" accepts a relative or absolute path. Relative paths are resolved against the current session's working directory.
-
-By default, the external agent's working directory must be within the current session's primary working directory or any additional working directory. To use a directory outside all of these locations, select "Allow any working directory". This option only relaxes directory validation; it does not change the external agent's file permissions. Before enabling it, confirm that the external agent program is trusted and check whether the target directory contains sensitive files.
+By default, the working directory must stay inside the session's primary or additional working directories. Enable **Allow any working directory** to relax this check. This option only relaxes path validation and does not change filesystem permissions—verify the agent is trustworthy and check for sensitive files before enabling it.
 
 ## Adjust the external agent's configuration
 
-After the first successful connection test, use the test report to refine the external agent's configuration:
+After a successful test, use the IDs shown in the report to refine optional settings (leave blank to use the agent's defaults, and re-test after edits):
 
-- **Session Mode**: Set the external agent's session mode. Enter a mode ID listed in the test report.
-- **Model ID**: Specify the model the external agent uses. Enter a model ID listed in the test report. This setting does not affect the model used by the main agent.
-- **Config Options**: Set other configuration options provided by the external agent. Enter the corresponding option IDs and values from the test report.
+- **Session Mode**: Mode ID from the test report.
+- **Model ID**: Model for the external agent (does not affect the main agent's model).
+- **Config Options**: Option IDs and values from the test report.
 
-All of these settings can be left blank. When they are blank, iCode uses the external agent's defaults. Test the connection again after changing the configuration.
-
-By default, the connection test fails if the external agent does not support the specified session mode or configuration options. To ignore unsupported settings and continue connecting, enable "Best effort mode and config options".
-
-"Model ID" is applied on a best-effort basis. If the external agent does not list the specified model, or answers the switch with an unsupported-method or invalid-parameters error, iCode continues using the external agent's default model. Any other error while switching the model fails the connection.
+By default, testing fails if the external agent does not support the chosen session mode or config options; enable **Best effort mode and config options** if you want unsupported options to be ignored instead. If the external agent does not support the specified **Model ID**, iCode falls back to its default model (other model-switching errors still fail the connection).
 
 ## Set the result and timeouts
 
-"Result" determines what the main agent receives:
+**Result** controls what is returned to the main agent:
 
-- **Last message segment**: Returns only the external agent's final reply segment. Suitable for most tasks.
-- **Full transcript**: Returns all message segments the external agent sends during the invocation. Suitable for tasks where the complete response sequence is needed.
+- **Last message segment**: Returns only the final reply segment (suitable for most tasks).
+- **Full transcript**: Returns all message segments emitted during the call.
 
-"Handshake Timeout (seconds)" limits how long iCode waits to start the process, complete ACP initialization, and open a session. "Idle Timeout (seconds; 0 disables)" limits how long iCode waits without receiving any activity during an invocation. Set it to `0` to allow an unlimited idle wait. The **Test** button waits at most 15 seconds: a Handshake Timeout longer than that does not extend the test, while a shorter one still ends the test sooner, so an agent that starts more slowly can fail the test yet still work when invoked.
+**Handshake Timeout (seconds)** limits how long iCode waits for process startup and ACP initialization. **Idle Timeout (seconds; 0 disables)** limits inactivity during an invocation (`0` disables it). The **Test** button waits at most 15 seconds, so a slow-starting agent may time out during testing while still working when invoked.
 
 ## Add the external ACP agent to the main agent
 
-After saving the external agent profile, follow the steps in [Configure sub-agents for an agent](../configuration/agents.md#configure-sub-agents-for-an-agent) to add it to the main agent.
-
-In the "Profile" dropdown, external ACP agent names have an `(ACP)` marker. Select the corresponding profile and save.
+Save the profile and follow [Configure sub-agents for an agent](../configuration/agents.md#configure-sub-agents-for-an-agent) to attach it to your main agent. External ACP agents appear with an `(ACP)` suffix in the **Profile** dropdown.

@@ -1,30 +1,26 @@
 # Write and use shortcuts
 
-A shortcut is a prompt you save once as a Markdown file and reuse by typing `/` and its name. Choosing it fills the prompt into the input field, where you can edit it before you send it. A shortcut can also take arguments, switch the agent or model for the session, and fill in the output of shell commands when it is sent. Shortcuts work in the iCode window; `icode run` and editors connected through `icode acp` send `/name` as plain text.
+A shortcut is a reusable prompt stored as a Markdown file: type `/` and its name in the TUI to insert the prompt into the input field, edit it if needed, and send it. Shortcuts can also accept arguments, switch the session's agent or model, and inline shell command output on send. Shortcuts work in the TUI only; `icode run` and editors connected through `icode acp` treat `/name` as plain text.
 
 ## Where shortcut files go
 
-iCode looks for shortcut files in these locations.
+iCode loads shortcuts from these locations:
 
-| Folder | macOS and Linux | Windows |
+| Location | macOS and Linux | Windows |
 | --- | --- | --- |
-| Your shortcuts | `~/.chrys/shortcuts` | `%APPDATA%\chrys\shortcuts` |
-| Working directory shortcuts | `.chrys/shortcuts` in the working directory and its parent directories up to the Git repository root | Same |
-| Workspace shortcuts | Each reference folder’s own `.chrys/shortcuts` | Same |
+| Personal shortcuts | `~/.chrys/shortcuts` | `%APPDATA%\chrys\shortcuts` |
+| Working directory shortcuts | `.chrys/shortcuts` in the working directory and parent directories up to the Git root | Same |
+| Workspace shortcuts | Each [reference folder's](../daily-use/workspaces.md#workspaces) own `.chrys/shortcuts` | Same |
 
-New and changed files show the next time you type `/`, or after `/reload`.
+New or edited files take effect the next time you type `/` or run `/reload`.
 
-iCode skips shortcut directories that link outside the Git repository. Outside a Git repository, iCode checks the working directory itself. For [reference folders](../daily-use/workspaces.md#workspaces), iCode reads only each folder’s own shortcut directory.
+The file path becomes the shortcut name: `review.md` maps to `/review`, and `git/commit-msg.md` maps to `/git/commit-msg`. When the same name exists in multiple places, the first match wins in this order: personal directory, closest directory moving up from the working directory, then workspace reference folders in list order.
 
-The file name is the shortcut's name: `review.md` is `/review`. A file in a subfolder keeps the folder in its name: `git/commit-msg.md` is `/git/commit-msg`. When two folders hold a shortcut with the same name, the first one read is used: your own shortcuts, then the closest matching directory, starting at the working directory, and then the reference folders, in workspace folder order.
-
-Some files are not loaded: a name with spaces (it could not be typed after `/`), a file or folder whose name starts with `.`, and a subfolder that is a link. If a shortcut you expect is missing, check its file name.
-
-To see which shortcuts are loaded and where each comes from, enter `/runtime` and open the **Shortcuts** tab.
+Files with spaces in their names, hidden files or folders starting with `.`, `.chrys/shortcuts` directories pointing outside the Git repository, and symlinked subdirectories are ignored (outside a Git repository, only the working directory itself is scanned). Run `/runtime` and open the **Shortcuts** tab to inspect loaded shortcuts and their sources.
 
 ## Write a shortcut
 
-A shortcut file is Markdown with optional settings at the top, between `---` lines:
+A shortcut is a Markdown file with optional frontmatter between `---` lines:
 
 ```text
 ---
@@ -42,44 +38,32 @@ Focus on $ARGUMENTS.
 
 | Setting | Effect |
 | --- | --- |
-| `description` | Shown next to the name in the `/` list. |
-| `agent` | The agent to switch to when the prompt is sent. |
-| `model` | The model to switch to when the prompt is sent: a model profile's name, or `provider/model`. |
+| `description` | Shown next to the name in the `/` completion list. |
+| `agent` | Agent to switch to when sending. |
+| `model` | Model to switch to when sending (profile name or `provider/model`). |
 
-Everything after the settings is the prompt.
+Everything after the frontmatter is the prompt body, which supports:
 
-In the prompt you can use:
-
-- `$ARGUMENTS`: everything typed after the name.
-- `$1`, `$2`, …: one argument each, split at spaces; quote an argument that contains spaces (`"the meeting moved"`). The highest-numbered one takes all the remaining arguments.
-- No placeholder at all: what you type after the name is added at the end of the prompt, after a blank line.
-- `` !`command` ``: runs `command` in the session's working directory when the prompt is sent, and puts its output in its place.
+- `$ARGUMENTS`: Everything typed after the shortcut name.
+- `$1`, `$2`, …: Space-separated positional arguments (quote arguments containing spaces, such as `"the meeting moved"`). The highest-numbered placeholder receives all remaining arguments.
+- No placeholder: Any text after the name is appended to the prompt after a blank line.
+- `` !`command` ``: Runs `command` in the session's working directory on send and replaces the placeholder with its output.
 
 ## Use a shortcut
 
-1. Type `/` in the input field. Shortcuts are listed in the **Prompt Shortcuts** group.
-2. Choose one, or type its name, with or without arguments (`/review error handling`), and press **Tab** or **Enter**.
-3. The prompt fills the input field. Arguments you did not give are highlighted: press **Tab** to move between them and type to fill them in. Each unfilled argument is one unit: **Backspace** or **Delete** removes it in one go, and undo brings it back. If you press **Enter** while some are still empty, iCode asks once before sending. Stepping through your prompt history with **↑** and back with **↓** brings the prompt back as it was, highlights included. After confirming the full-screen editor, untouched arguments stay highlighted, and the prompt still belongs to its shortcut. In Vim mode, each unfilled argument counts as one character and as a word of its own for `w` / `b` / `e`.
-4. Edit the prompt if you like, then press **Enter** to send it.
+1. Type `/` in the input field to see shortcuts under **Prompt Shortcuts**.
+2. Select one, or type its name with optional arguments (such as `/review error handling`) and press **Tab** or **Enter**.
+3. The prompt fills the input field with unfilled arguments highlighted. Press **Tab** to jump between them and fill them in; if any remain empty, pressing **Enter** prompts once before sending.
+4. Edit as needed and press **Enter** to send.
 
 ### Commands in the prompt
 
-When you send the prompt, your [prompt hooks](hooks.md) check it first, as you typed it, commands included. Then each `` !`command` `` in it runs in the session's working directory, and its output replaces it in the message the model receives; the conversation shows the message with the output. A command may run for up to 10 seconds, and up to 16 KB of its output is kept. While the commands run, the status bar says so and other actions, such as switching the agent or starting a new session, wait; press **Esc** to cancel.
+When a shortcut contains `` !`command` ``, a card above the input field shows how many commands will run. On send, your [prompt hooks](hooks.md) check the raw input first, then each command runs in the session's working directory and its output replaces the placeholder. Each command is limited to 10 seconds and 16 KB of output; press **Esc** to cancel while running.
 
-If a hook blocks the prompt, a command fails to start, times out or is cancelled, or iCode cannot send the prompt for another reason, the prompt returns to the input field with its highlights. As soon as it appears, you can edit it or press **Enter** to try again. If you typed something else in the meantime, iCode keeps what you typed.
-
-The commands run only if the shortcut is still loaded from the same file for the session's working directory. If that file has moved, was deleted, or is no longer loaded for the current working directory, iCode shows an error. When the prompt returns to the input field, press **Enter** to send it as plain text, including the command placeholders.
-
-Whenever sending will run commands, a card above the input field says how many, such as `2 commands in the input run when sent`.
-
-While a task is running, a prompt that runs commands or switches the agent or model is not sent: it stays in the input field, and you can send it when the task ends. A prompt that only switches can be added to the running task as it is: click **✕ Don't switch** first.
-
-Such a prompt always starts a new turn. After a task stopped or failed, press **Enter** to send it; the **Continue** button sends what is in the input field as a note, as typed, so it leaves such a prompt where it is.
-
-Once you choose a shortcut, the input field holds that shortcut's prompt until you clear it or replace it, however much you edit it. Every `` !`…` `` in it when you press **Enter** runs, including any you typed or pasted. That includes one inside a **[Pasted text #n]** label, which you see only when you click the label. One inside a **[Quote #n]** label does not run: a quote is sent as plain text. A message you type yourself without choosing a shortcut never runs commands.
+Commands run only for prompts triggered through a shortcut—plain messages you type and text inside `[Quote #n]` tags never execute `` !`command` ``—and only if the shortcut is still loaded from the same file for the current working directory (otherwise sending fails with an error). Once a shortcut is selected, however, editing or pasting into the draft keeps shortcut execution active until you clear or replace the input: pressing **Enter** also runs any `` !`command` `` you typed or pasted afterward, including commands inside collapsed long-paste tags. While a task is running, shortcuts containing `` !`command` `` always wait until the task ends so you can press **Enter** to start a new turn; switch-only shortcuts can be sent into the running task immediately after clicking **✕ Don't switch**.
 
 ### Agent and model
 
-If the shortcut sets an `agent` or `model` that differs from the one in use, a card above the input field shows the change, such as `Code → QA`. When you send the prompt, the session switches to it first and stays on it for the rest of the session, also if the prompt itself is then not sent. A new session (`/new` or `/clear`) starts on the agent and model new sessions use: the agent you last chose with `#` (or started with) and your default model.
+When a shortcut specifies a different `agent` or `model`, a card above the input field previews the change (such as `Code → QA`). Sending switches the current session first; the switch applies only to the current session, while new sessions (`/new` or `/clear`) use your defaults.
 
-To send the prompt without switching, click **✕ Don't switch** on the card. Choosing an agent with `#` or a model with `$` yourself also replaces the card's switch. If the agent or model named in the file is not found, the card says so and the prompt is sent with the current one. An agent that is set to its own model always runs that model: if the shortcut names a different one, a notice says it was not applied and the prompt is sent on the agent's model, and the session does not keep the shortcut's model for later.
+Click **✕ Don't switch** on the card—or select an agent with `#` / model with `$` manually—to cancel or override the switch. If the requested agent or model is missing, iCode shows a notice and keeps the current setting; if the target agent uses a dedicated model, iCode shows a notice, switches to that agent on its own model, and ignores the shortcut's `model` without carrying it over.
