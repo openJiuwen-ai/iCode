@@ -141,7 +141,7 @@ icode run --task missing.md -a QA --json
 {"error": "Task file does not exist: missing.md", "code": "task_file_not_found"}
 ```
 
-`error` describes the failure and `code` gives a machine-readable category. When an error occurs after session creation or while restoring a session, the JSON also includes `session_id` and any repair hints.
+`error` describes the failure and `code` gives a machine-readable category. When the error is tied to an identified session (such as failing after session creation or failing to open a resolved session), the JSON may also include optional `session_id` and repair hints; errors where no single session could be identified (such as `session_not_found` or an ambiguous ID) omit `session_id`.
 
 ## Continue an existing session
 

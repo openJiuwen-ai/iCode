@@ -4,8 +4,7 @@ RSI（Recursive Self-Improvement）是一套**实验性离线优化闭环**：�
 
 目前 RSI **仅支持命令行**（`icode rsi …`），没有 TUI 或 ACP 入口。任务数据保存在 `<config_dir>/rsi/tasks/`（macOS/Linux 默认为 `~/.chrys/rsi/tasks/`），与聊天会话和工作流会话相互独立。
 
-> [!WARNING]
-> 评测与优化均以无交互模式运行，**不会弹出工具审批提示**（与 `icode run` 相同）。导出的智能体配置在投入使用前务必人工审阅。
+> **警告**：评测与优化均以无交互模式运行，**不会弹出工具审批提示**（与 `icode run` 相同）。导出的智能体配置在投入使用前务必人工审阅。
 
 ## 工作流程
 

@@ -4,8 +4,7 @@ RSI (Recursive Self-Improvement) is an **experimental offline optimization loop*
 
 RSI is **CLI-only** (`icode rsi …`), with no TUI or ACP interface. Tasks are stored under `<config_dir>/rsi/tasks/` (`~/.chrys/rsi/tasks/` by default on macOS and Linux), separate from chat and workflow sessions.
 
-> [!WARNING]
-> Evaluations and optimization run headlessly **without tool approval prompts** (like `icode run`). Always review exported agent profiles before using them.
+> **Warning**: Evaluations and optimization run headlessly **without tool approval prompts** (like `icode run`). Always review exported agent profiles before using them.
 
 ## How the loop works
 

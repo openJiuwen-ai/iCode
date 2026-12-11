@@ -84,8 +84,7 @@ icode workflow run echo --trust --input "Hello"
 
 信任记录会被持久化，后续运行可省略 `--trust`。当工作流源码、构建出的工作流定义或所选 Python 解释器环境发生变化时，需重新确认信任（已安装第三方包的变化不在此列）。单个 `.py` 文件仅校验该文件本身，不校验其导入的其他 Python 文件；工作流文件夹则涵盖所有非隐藏项（不含 `__pycache__`），修改文件夹内文件后请在 TUI 中重新打开工作流并再次确认。
 
-> [!WARNING]
-> 工作流代码以当前系统用户的权限执行。确认信任后的预览会执行模块顶层代码，正式运行时会再次加载。请务必将实际业务逻辑放入节点函数，模块顶层只保留导入、函数定义和工作流构建。
+> **警告**：工作流代码以当前系统用户的权限执行。确认信任后的预览会执行模块顶层代码，正式运行时会再次加载。请务必将实际业务逻辑放入节点函数，模块顶层只保留导入、函数定义和工作流构建。
 
 ## Python API
 
@@ -458,10 +457,14 @@ Retry(max_attempts: int, backoff: float = 0.0)
 
 ### 数据与输出限制
 
-工作流适用于传递任务文本和轻量 JSON 数据。返回值若无法序列化或超出体积、嵌套深度上限，节点会直接失败（不会自动截断）。
+工作流适用于传递任务文本和轻量 JSON 数据。返回值若无法序列化或超出以下上限，节点或尝试会直接失败（不会自动截断）：
 
-- **`ctx.emit()`**：每次尝试均受发送频率与累计体积上限约束，超限会导致该次尝试失败。
-- **标准输出 / 错误（如 `print()`）**：Python 节点每次尝试合计保留前 64 KiB（UTF-8），超出部分截断，不影响节点返回值也不会导致失败。
+| 项目 | 上限 |
+| --- | --- |
+| 单个 `WorkflowValue` 消息 | UTF-8 JSON 最大 16 MiB；最大嵌套深度 64 层；最多 200,000 个值；单个字符串最长 4,194,304 字符 |
+| `combine` 汇合输入合计 | 最大 12 MiB |
+| `ctx.emit()`（每次尝试） | 任意连续 1 秒内最多 200 条；累计最多 10,000 条；累计最大 8 MiB |
+| 标准输出 / 错误（如 `print()`） | Python 节点每次尝试合计保留前 64 KiB（UTF-8），超出部分截断，不影响节点返回值也不会导致失败 |
 
 ### 输入调度与输出收集
 
@@ -508,8 +511,7 @@ Retry(max_attempts: int, backoff: float = 0.0)
 
 在 TUI 中，节点耗尽自动重试或遇到不可自动重试的错误后会进入 `awaiting_retry`，用户可查看诊断后手动重试或取消运行；CLI 不支持手动重试，失败即终止整个运行。
 
-> [!NOTE]
-> 重试可能重复执行文件写入或外部请求，请确保关键操作幂等。超时或取消不会撤销已发生的副作用，也不保证立即终止阻塞中的同步 Python 函数。
+> **注意**：重试可能重复执行文件写入或外部请求，请确保关键操作幂等。超时或取消不会撤销已发生的副作用，也不保证立即终止阻塞中的同步 Python 函数。
 
 ## 执行环境
 
@@ -659,6 +661,8 @@ FAIL code-review (package): 1 error
 | `target` | 对象：包含 `path`、`layout`（`file`/`package`）、`workflow_id`、`entry`、`package_dir`、`source_digest`、`files` |
 | `stages` | 对象数组：各阶段的 `name` 与 `status`（`pass`/`fail`/`skipped`） |
 | `diagnostics` | 对象数组：问题列表，每项含 `severity`、`code`、`stage`、`message`、`file`、`line`、`column`、`end_line`、`end_column`、`node`、`source_line`、`notes`、`hint`、`traceback` |
+| `diagnostics_truncated` | 布尔值：是否因数量上限省略了部分加载问题 |
+| `sites_truncated` | 布尔值：节点过多未能全部记录声明位置（图结构或绑定诊断可能缺少行号） |
 | `workflow` | 对象或 `null`：加载成功时含 `title`、`node_count`、`edge_count`、`outputs` |
 | `output` | 对象：加载期间捕获的 `text` 及是否截断（`truncated`） |
 
@@ -723,7 +727,7 @@ icode workflow run demo-workflow --input "interactive: false`ndepth: deep`nhow a
 | `node_id` | 字符串：相关失败节点 ID，无则为空 |
 | `error` | 字符串：错误描述，无错误时为 `""` |
 | `duration` | 数值：总耗时秒数 |
-| `diagnostics` | 对象或 `null`：加载期（`load`）及节点外（`native`）捕获的输出文本，不包含节点内部 `print()` |
+| `diagnostics` | 对象或 `null`：加载期与节点外诊断，不包含节点内部 `print()`；含 `load`（`text`、`truncated`）与 `native`（`text`、`dropped_bytes`），读取失败时返回 `{"error": "..."}` |
 | `outputs` | 对象数组：按声明顺序排列的最终输出，无结果时为空数组 |
 
 `outputs` 数组每项的结构如下：

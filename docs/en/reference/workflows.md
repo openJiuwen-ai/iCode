@@ -84,8 +84,7 @@ icode workflow run echo --trust --input "Hello"
 
 Trust is saved so subsequent runs can omit `--trust`. Re-confirmation is required whenever the workflow source, built workflow definition, or selected Python interpreter environment changes (changes to installed third-party packages are not tracked). For a single `.py` file, trust checks only that file—other Python files it imports are not checked; for a workflow folder, it covers every non-hidden file excluding `__pycache__` (reopen the workflow in the TUI after editing folder files to re-confirm).
 
-> [!WARNING]
-> Workflow code executes with your user account's permissions. Previewing a trusted workflow executes top-level code, and starting a run loads it again. Keep side effects inside node functions, leaving only imports, definitions, and workflow construction at module level.
+> **Warning**: Workflow code executes with your user account's permissions. Previewing a trusted workflow executes top-level code, and starting a run loads it again. Keep side effects inside node functions, leaving only imports, definitions, and workflow construction at module level.
 
 ## Python API
 
@@ -458,10 +457,14 @@ Retry(max_attempts: int, backoff: float = 0.0)
 
 ### Data and output limits
 
-Workflows are designed for task text and lightweight JSON data. Unserializable return values or values exceeding size/nesting limits fail the node rather than being silently truncated.
+Workflows are designed for task text and lightweight JSON data. Unserializable return values or values exceeding these limits fail the node or attempt rather than being silently truncated:
 
-- **`ctx.emit()`**: Rate- and volume-limited per attempt; exceeding limits fails the attempt.
-- **Direct `sys.stdout` / `sys.stderr` (e.g., `print()`)**: Retains the first 64 KiB (UTF-8) per attempt; excess output is truncated without failing the node or changing its return value.
+| Item | Limit |
+| --- | --- |
+| Single `WorkflowValue` message | 16 MiB UTF-8 JSON; max nesting depth 64; max 200,000 values; max 4,194,304 chars per string |
+| `combine` combined inputs | 12 MiB total |
+| `ctx.emit()` (per attempt) | 200 messages per rolling 1s; 10,000 total messages; 8 MiB total |
+| Direct `sys.stdout` / `sys.stderr` (e.g., `print()`) | Retains the first 64 KiB (UTF-8) per attempt; excess output is truncated without failing the node or changing its return value |
 
 ### Input scheduling and output collection
 
@@ -508,8 +511,7 @@ How retries execute:
 
 In the TUI, a node that fails without automatic retries enters `awaiting_retry`, allowing you to inspect diagnostics and manually retry or cancel the run. The CLI does not support manual retry and terminates the run immediately.
 
-> [!NOTE]
-> Retries may repeat file writes or external requests—design side effects to be idempotent. Timeouts and cancellations do not roll back prior side effects and cannot immediately interrupt blocking synchronous Python code.
+> **Note**: Retries may repeat file writes or external requests—design side effects to be idempotent. Timeouts and cancellations do not roll back prior side effects and cannot immediately interrupt blocking synchronous Python code.
 
 ## Execution environment
 
@@ -659,6 +661,8 @@ FAIL code-review (package): 1 error
 | `target` | Object: `path`, `layout` (`file`/`package`), `workflow_id`, `entry`, `package_dir`, `source_digest`, `files` |
 | `stages` | Array of objects: each stage's `name` and `status` (`pass`/`fail`/`skipped`) |
 | `diagnostics` | Array of objects: each with `severity`, `code`, `stage`, `message`, `file`, `line`, `column`, `end_line`, `end_column`, `node`, `source_line`, `notes`, `hint`, `traceback` |
+| `diagnostics_truncated` | Boolean: `true` if some load problems were omitted |
+| `sites_truncated` | Boolean: `true` if too many nodes prevented recording all declaration sites (graph/binding diagnostics may omit line numbers) |
 | `workflow` | Object or `null`: `title`, `node_count`, `edge_count`, `outputs` once loaded |
 | `output` | Object: captured load `text` and `truncated` flag |
 
@@ -723,7 +727,7 @@ Default text mode writes output nodes' `text` to stdout in declaration order (se
 | `node_id` | String: failed node ID, or `""` |
 | `error` | String: error message, or `""` |
 | `duration` | Number: elapsed seconds |
-| `diagnostics` | Object or `null`: captured `load` and non-node (`native`) output; excludes per-node `print()` |
+| `diagnostics` | Object or `null`: captured load/non-node diagnostics (excludes per-node `print()`); contains `load` (`text`, `truncated`) and `native` (`text`, `dropped_bytes`), or `{"error": "..."}` if reading diagnostics fails |
 | `outputs` | Array of objects: final outputs in declaration order, or `[]` |
 
 Each entry in `outputs` contains:

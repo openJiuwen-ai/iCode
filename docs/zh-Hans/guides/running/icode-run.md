@@ -141,7 +141,7 @@ icode run --task missing.md -a QA --json
 {"error": "Task file does not exist: missing.md", "code": "task_file_not_found"}
 ```
 
-`error` 为错误描述，`code` 为错误类别。如果错误发生在会话创建后或恢复指定会话时，输出还会附带 `session_id` 及可用的修复提示。
+`error` 为错误描述，`code` 为错误类别。当错误已绑定到具体识别出的会话时（如会话创建后失败，或已识别目标会话但恢复失败），输出还可能附带可选的 `session_id` 及修复提示；若会话不存在（如 `session_not_found`）或 ID 有歧义，则不含 `session_id`。
 
 ## 继续已有会话
 
