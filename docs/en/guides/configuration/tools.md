@@ -59,6 +59,7 @@ Managing background commands in the TUI:
 
 Lifecycle:
 
-- **Main agent**: Commands stay running across turns in TUI and ACP sessions and stop when the session ends—new session (including `/clear`), switching or deleting the session, or quitting iCode (the TUI prompts before stopping them). Rolling back turns with `/rollback` stops commands started in discarded turns, but `/rollback` may not restore files a command modified after moving to the background.
+- **Main agent**: Commands stay running across turns in TUI and ACP sessions and stop when the session ends—new session (including `/clear`), switching or deleting the session, or quitting iCode normally (the TUI prompts before stopping them). Rolling back turns with `/rollback` stops commands started in discarded turns, but `/rollback` may not restore files a command modified after moving to the background.
+- **Unexpected exit**: On macOS and Linux, background commands may keep running if iCode crashes or is force-killed; the next TUI launch prompts whether to stop leftover commands, while restarting ACP automatically cleans up commands left by previous ACP sessions.
 - **Sub-agents, workflows, and `icode run`**: Background commands stop automatically when the sub-agent, workflow node, or `icode run` invocation finishes.
 - **Interrupts and detached daemons**: Interrupting the agent stops only the foreground command it is waiting on, not existing background commands. Programs that detach themselves (such as services started with `-d`) keep running after the session ends.

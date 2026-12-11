@@ -38,7 +38,7 @@ Automatic mode offers two review strategies, defaulting to **Direct review**:
 | Strategy | Description |
 | --- | --- |
 | Direct review (default) | Weighs your request and the proposed action together—runs safe calls and asks you about suspicious ones. |
-| Individual risk checks | Evaluates a risk checklist (such as deleting or emptying files, sensitive file access, sensitive data transfer, or violating user boundaries) and explains why confirmation is needed when flagged. |
+| Individual risk checks | Evaluates a risk checklist (such as deleting or emptying files, sensitive file access, sensitive data transfer, or violating user boundaries); when human confirmation is needed, the dialog explains why. |
 
 With either strategy, if the judge model is unavailable, times out, or fails to produce a valid verdict, iCode falls back to asking you rather than auto-approving. This setting applies only in automatic mode and does not affect unguarded actions or [remembered approvals](#remember-approvals).
 
