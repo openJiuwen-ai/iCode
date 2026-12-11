@@ -71,7 +71,7 @@ async def test_cancelled_path_preparation_cannot_create_an_implicit_mention_gran
     try:
         with pytest.raises(asyncio.CancelledError):
             await mw.process(_ctx("read_file", "filesystem.read", {"path": str(target)}), run)
-        assert rt.grants.entries("lifetime") == []
+        assert rt.grants.entries("lifetime", str(home / "ws")) == []
         assert ran == []
         assert not any(d.outcome == "granted" for d in rt.denials)
     finally:
@@ -94,7 +94,7 @@ async def test_access_answer_preserves_scopes_and_never_persists_a_late_grant(
         await bus.publish(ApprovalResponse(request_id=request.request_id, approved=True, remember_choice=choice))
 
     async def run() -> None:
-        seen.extend(g.kind for g in rt.grants.entries("lifetime"))
+        seen.extend(g.kind for g in rt.grants.entries("lifetime", str(home / "ws")))
         ran.append("ran")
 
     await bus.subscribe(ApprovalRequest, reply)
@@ -108,13 +108,13 @@ async def test_access_answer_preserves_scopes_and_never_persists_a_late_grant(
             assert seen == [choice.removeprefix("FOLDER_").lower() if choice else "call"]
             assert ran == ["ran"]
         expected = [] if late or not choice else [choice.removeprefix("FOLDER_").lower()]
-        assert [g.kind for g in rt.grants.entries("lifetime")] == expected
+        assert [g.kind for g in rt.grants.entries("lifetime", str(home / "ws"))] == expected
         persisted = GrantStore(home / "config" / "sandbox").list_persisted()
         assert [g.kind for g in persisted] == (
             [expected[0]] if expected and expected[0] in {"session", "workdir"} else []
         )
         mw.reset()
-        assert all(g.kind != "turn" for g in rt.grants.entries("lifetime"))
+        assert all(g.kind != "turn" for g in rt.grants.entries("lifetime", str(home / "ws")))
     finally:
         await mw.close()
 
@@ -145,7 +145,7 @@ async def test_cancellation_after_accepted_grant_cleans_call_grants_and_keeps_du
         with pytest.raises(asyncio.CancelledError):
             await mw.process(_ctx("read_file", "filesystem.read", {"path": str(target)}), run)
         expected = [choice.removeprefix("FOLDER_").lower()] if choice else []
-        assert [g.kind for g in rt.grants.entries("lifetime")] == expected
+        assert [g.kind for g in rt.grants.entries("lifetime", str(home / "ws"))] == expected
         assert [g.kind for g in GrantStore(home / "config" / "sandbox").list_persisted()] == expected
     finally:
         await mw.close()

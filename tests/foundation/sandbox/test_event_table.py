@@ -164,7 +164,7 @@ def test_session_end_stops_the_helper_after_its_last_owner(rt: client.Runtime, h
     assert not helper.closed
     rt.release_scope(scope.key)
     assert helper.closed
-    assert scope.key not in rt.snapshot()["scopes"]
+    assert scope.key not in rt._scopes
 
 
 def test_a_protected_path_is_never_added(home: Path) -> None:
@@ -186,12 +186,13 @@ def test_sessions_do_not_see_each_others_set(rt: client.Runtime, home: Path) -> 
     assert _reads(rt, two) == {str(home / "ws2")}
 
 
-def test_denials_are_reported_once_and_to_their_own_session(rt: client.Runtime) -> None:
-    rt.record_denial("/a", "s1", "read_file", "refused")
-    rt.record_denial("/b", "s2", "grep", "protected")
-    assert [d.path for d in rt.take_unreported("s1")] == ["/a"]
-    assert rt.take_unreported("s1") == []
-    assert [d.path for d in rt.take_unreported("s2")] == ["/b"]
+def test_unrelated_scope_and_unowned_denials_are_audited_without_call_notification(rt: client.Runtime) -> None:
+    with client.collect_tool_denials("s1", "call-a") as captured:
+        rt.record_denial("/a", "s1", "read_file", "refused")
+        rt.record_denial("/b", "s2", "grep", "protected")
+    rt.record_denial("/unowned", "s1", "", "denied")
+    assert [d.path for d in captured] == ["/a"]
+    assert [d.path for d in rt.denials] == ["/a", "/b", "/unowned"]
 
 
 def test_redacted_logs_keep_paths_out_and_digests_stable(home: Path) -> None:

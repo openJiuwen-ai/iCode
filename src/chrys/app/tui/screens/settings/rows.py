@@ -27,7 +27,6 @@ from chrys.app.tui.screens.settings.provenance import ProvenanceView, is_greyed_
 from chrys.app.tui.theme_loader import theme_is_read_only
 from chrys.app.tui.widgets import Checkbox, Select
 from chrys.app.tui.widgets import EnhancedInput as Input
-from chrys.foundation import guard
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.coercion import CoerceReason, CoerceStatus
 from chrys.foundation.config.settings import (
@@ -37,7 +36,14 @@ from chrys.foundation.config.settings import (
     default_session_root_dir,
 )
 from chrys.foundation.config.settings_store import IDLE_CLEANUP_SETTING_KEYS
-from chrys.foundation.config.spec import Apply, ChoiceProvider, Kind, Risk, SettingSpec, Source, field_names_by_key
+from chrys.foundation.config.spec import (
+    Apply,
+    ChoiceProvider,
+    Kind,
+    Risk,
+    SettingSpec,
+    field_names_by_key,
+)
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageDef, MessageRef, msg
 
 if TYPE_CHECKING:
@@ -45,11 +51,6 @@ if TYPE_CHECKING:
 
     from chrys.app.tui.screens.settings.ports import SettingsPanelPorts
     from chrys.foundation.config.settings_store import IdleCleanupPolicy, PersistResult
-
-_PROCESS_PLATFORM_UNSUPPORTED = msg(
-    "tui.settings.sandbox.process_platform_unsupported",
-    fallback="The process sandbox requires macOS or Linux. It cannot be enabled on this platform.",
-)
 
 _BADGE_DANGEROUS = msg("tui.settings.badge.dangerous", fallback="⚠")
 
@@ -250,31 +251,9 @@ class SettingRow(Vertical):
         self._last_value = self._ports.projected_value(self.spec.key)
         value = self._submitted_value()
         self._error = None
-        if self.spec.key == "sandbox.files.enabled":
-            self.display = not self._common_sandbox_selected()
-            if not guard.process_platform_supported():
-                self.read_only_reason = _PROCESS_PLATFORM_UNSUPPORTED.bind()
-        self.write_control(value, editable=self.display and provenance.editable and self.read_only_reason is None)
+        self.write_control(value, editable=provenance.editable and self.read_only_reason is None)
         self.refresh_localization()
         self._projected = True
-
-    def _common_sandbox_selected(self) -> bool:
-        loaded = self._ports.loaded
-        return bool(
-            self._ports.projected_value("sandbox.backend")
-            or self._ports.projected_value("sandbox.enabled")
-            or any(
-                loaded.controlling_source_for(key).layer is not Source.DEFAULT
-                for key in ("sandbox.backend", "sandbox.enabled")
-            )
-            # Reload holds RESTART fields at their running values, while this
-            # snapshot still records the user's newly saved common selection.
-            or any(name in loaded.file_values for name in ("sandbox_backend", "sandbox_enabled"))
-            or any(
-                warning.rejected and warning.key in {"sandbox.backend", "sandbox.enabled"}
-                for warning in loaded.warnings
-            )
-        )
 
     def _submitted_value(self) -> Any:
         return self._cleanup_value if self._cleanup_edit is not None else self._last_value
@@ -349,9 +328,6 @@ class SettingRow(Vertical):
         if self.read_only_reason is not None:
             if value != self._last_value:
                 self.project()
-            return
-        if self.spec.key == "sandbox.files.enabled" and self._common_sandbox_selected():
-            self.project()
             return
         if not self._projected or value == self._submitted_value():
             # Controls announce their initial state while mounting; nothing

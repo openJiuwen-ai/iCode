@@ -27,7 +27,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import confine
+import confine  # ty: ignore[unresolved-import]
 
 _CHANGES = frozenset({"mkdir", "unlink", "rmdir", "rename", "symlink"})
 _WRITE_BITS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC

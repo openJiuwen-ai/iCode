@@ -137,7 +137,10 @@ def test_status_session_short_id_resolves_grants_and_events(
     (sessions_dir / short_id).mkdir(parents=True)
     envelope = legacy_envelope(full_id, primary_cwd=str(tmp_path), working_dirs=[str(tmp_path)])
     plant_owner_only_bytes(sessions_dir / f"{short_id}.json", json.dumps(envelope).encode())
-    GrantStore(config / "sandbox").add(full_id, "session", str(target_dir), workdir_root=str(tmp_path))
+    store = GrantStore(config / "sandbox")
+    own_grant = store.add(full_id, "session", str(target_dir), workdir_root=str(tmp_path))
+    matching_grant = store.add("other-session", "workdir", str(target_dir), workdir_root=str(tmp_path))
+    store.add(full_id, "workdir", str(target_dir), workdir_root=str(tmp_path / "other-workspace"))
     (sessions_dir / short_id / SESSION_EVENTS_FILE).write_text(
         json.dumps({"t": 1.0, "scope": full_id, "event": "denied", "path": str(target_dir), "outcome": "deny"}) + "\n",
         encoding="utf-8",
@@ -154,7 +157,7 @@ def test_status_session_short_id_resolves_grants_and_events(
 
     assert short_report["session"] == full_id
     assert short_report["grants"] == full_report["grants"]
-    assert len(short_report["grants"]) == 1
+    assert {grant["id"] for grant in short_report["grants"]} == {own_grant.id, matching_grant.id}
     assert short_report["events"] == full_report["events"]
     assert len(short_report["events"]) == 1
 

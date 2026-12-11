@@ -228,6 +228,31 @@ def test_grant_lifetimes(tmp_path: Path) -> None:
     assert GrantStore(tmp_path).list_persisted() == []
 
 
+@pytest.mark.parametrize("kind", ["session", "workdir"])
+@pytest.mark.parametrize("action", ["add", "revoke"])
+def test_failed_grant_write_leaves_live_and_persisted_state_unchanged(tmp_path, monkeypatch, kind, action):
+    import errno
+
+    store = GrantStore(tmp_path / "state")
+    path = str(tmp_path / "granted")
+    workspace = str(tmp_path / "workspace")
+    grant = store.add("s1", kind, path, workspace) if action == "revoke" else None
+
+    def fail_write(*_args):
+        raise OSError(errno.ENOSPC, "simulated full grant store")
+
+    monkeypatch.setattr(store, "_write", fail_write)
+    with pytest.raises(OSError) as raised:
+        if grant is None:
+            store.add("s1", kind, path, workspace)
+        else:
+            store.revoke(grant.id)
+    assert raised.value.errno == errno.ENOSPC
+    expected = [grant.path] if grant else []
+    assert store.paths("s1", workspace) == expected
+    assert GrantStore(tmp_path / "state").paths("s1", workspace) == expected
+
+
 def test_once_grant_is_consumed(tmp_path: Path) -> None:
     store = GrantStore(None)
     store.add("s", "once", str(tmp_path / "f"))
@@ -665,7 +690,7 @@ def test_running_grant_store_observes_cross_process_add_and_cli_revoke(tmp_path:
     assert add_proc.returncode == 0, add_proc.stderr
     grant_id = add_proc.stdout.strip()
     assert running.paths("sess-live", str(workdir)) == [confine.real(str(target))]
-    assert any(g.id == grant_id for g in running.entries("sess-live"))
+    assert any(g.id == grant_id for g in running.entries("sess-live", str(workdir)))
 
     revoke_proc = subprocess.run(
         [
@@ -685,7 +710,7 @@ def test_running_grant_store_observes_cross_process_add_and_cli_revoke(tmp_path:
     )
     assert revoke_proc.returncode == 0, revoke_proc.stderr
     assert running.paths("sess-live", str(workdir)) == []
-    assert all(g.id != grant_id for g in running.entries("sess-live"))
+    assert all(g.id != grant_id for g in running.entries("sess-live", str(workdir)))
     assert all(g.id != grant_id for g in running.entries())
 
 

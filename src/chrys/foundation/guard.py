@@ -112,6 +112,8 @@ class ToolCallHost(Protocol):
 
     def tool_kind(self, context: Any) -> str: ...
 
+    def tool_call_id(self, context: Any) -> str: ...
+
     def may_ask(self) -> bool:
         """Whether the person can be asked now (manual approval)."""
         ...
@@ -187,10 +189,6 @@ class Guard(Protocol):
         """The footer widget showing the state, or ``None``."""
         ...
 
-    def panel(self) -> Any:
-        """The screen to push for the panel (F7), or ``None``."""
-        ...
-
 
 class _NoGuard:
     """No guard: every hook does nothing."""
@@ -240,9 +238,6 @@ class _NoGuard:
         return 2
 
     def indicator(self) -> Any:
-        return None
-
-    def panel(self) -> Any:
         return None
 
 
@@ -553,10 +548,12 @@ def decide(
         and decision.source not in {"env", "cli"}
     ):
         decision.enabled, decision.source = True, "workdir"
-    legacy_enabled = decision.enabled
-    if backend == "process" and (flag is not None or env_value.usable):
-        enabled, legacy_enabled = decision.enabled, False
-    selection = select_backend(backend=backend, enabled=enabled, files_enabled=legacy_enabled)
+    selection = select_backend(
+        backend=backend,
+        enabled=enabled,
+        files_enabled=decision.enabled,
+        legacy_process_flag=decision.enabled if flag is not None or env_value.usable else None,
+    )
     if selection.problem:
         raise ValueError(selection.problem)
     decision.backend = selection.backend
@@ -715,18 +712,10 @@ def process_selection_problem() -> str:
     return "The process sandbox is not active. Restart iCode to apply sandbox.backend/enabled."
 
 
-def process_platform_supported() -> bool:
-    """Cheap platform gate for configuration UI; status/probe check runtime readiness."""
-    from chrys.foundation.platform import get_platform
-
-    return get_platform().os_name in {"macos", "linux"}
-
-
 def installed() -> bool:
     """Whether a guard distribution is installed (its entry point is offered); nothing is loaded.
 
-    The settings page and ``--help`` offer the switch only then: turned on
-    without the package, every later start would refuse.
+    Only offer the command-line switch when its runtime can be loaded.
     """
     import importlib.metadata
 

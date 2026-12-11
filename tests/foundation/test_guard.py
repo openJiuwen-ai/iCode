@@ -170,7 +170,7 @@ def test_with_no_guard_every_hook_does_nothing() -> None:
     with nothing.session_scope("s", ["/"], "/"):
         pass
     assert nothing.walk_start("/x") is None
-    assert (nothing.indicator(), nothing.panel(), nothing.active) == (None, None, False)
+    assert (nothing.indicator(), nothing.active) == (None, False)
 
 
 _UNTOUCHED = r"""

@@ -31,13 +31,13 @@ process 后端的路径授权只允许访问该路径，不等于批准工具操
 
 ## 旧配置与切换
 
-不指定 `sandbox.backend` 时，`sandbox.enabled: true` 仍表示 jiuwenbox，`sandbox.files.enabled: true` 表示 process；两个旧开关同时开启会被拒绝。迁移到公共入口时，删除旧的 `sandbox.files.enabled` 键；旧键为 true 且与公共后端或 `enabled: false` 冲突时会报错。设置面板的文件沙箱开关属于旧 process 入口。配置了公共后端或公共开关后，该旧开关会隐藏，避免面板保存出相互冲突的选择；公共选择请使用此文件。
+不指定 `sandbox.backend` 时，`sandbox.enabled: true` 仍表示 jiuwenbox，`sandbox.files.enabled: true` 表示 process；两个旧开关同时开启会被拒绝。迁移到公共入口时，删除旧的 `sandbox.files.enabled` 键；旧键为 true 且与公共后端或 `enabled: false` 冲突时会报错。
 
 `CHRYS_SANDBOX_BACKEND`、`CHRYS_SANDBOX_ENABLED` 优先于文件中的公共设置。`--sandbox`、`--no-sandbox` 和 `CHRYS_FILE_SANDBOX` 仍只控制 process，不会启用或关闭 jiuwenbox。显式 `--no-sandbox` 或 `CHRYS_FILE_SANDBOX=0` 会在启动和运行时加载中覆盖旧的 `sandbox.files.enabled: true`，包括新终端窗口。不要把 process 请求与已启用的 jiuwenbox 混用。只有用户文件和环境变量均未指定公共后端或公共开关时，工作目录的旧配置才可请求 process 保护；显式关闭也属于用户选择，项目不能覆盖，更不能削弱用户已有要求。
 
 更换实际选中的后端必须重启，包括通过旧开关切换。重启之前，原后端及其启用状态会一起保留。process 的启用和关闭也必须重启，因为运行中进程的限制无法解除。保持 jiuwenbox 后端不变时，沿用其已有的智能体重载行为。继承了进程限制的子进程也不能启动 jiuwenbox（含远程服务）；切换时应启动一个新的、未受限的 iCode 进程。
 
-后端更换或冲突时，原后端及启用状态保留至重启。对于同一个 jiuwenbox 后端，非法的 `sandbox.enabled` 会拒绝后续 Shell 命令，直到重载有效值；不会悄悄关闭保护。统一配置无效或已保存但等待重启时，设置面板也会隐藏旧开关。新终端窗口会保留通过环境变量选择的 jiuwenbox 后端及启用状态，即使终端宿主不继承原进程环境。
+后端更换或冲突时，原后端及启用状态保留至重启。对于同一个 jiuwenbox 后端，非法的 `sandbox.enabled` 会拒绝后续 Shell 命令，直到重载有效值；不会悄悄关闭保护。新终端窗口会保留通过环境变量选择的 jiuwenbox 后端及启用状态，即使终端宿主不继承原进程环境。
 
 通过 `/fork` 在新终端打开的会话会继承原会话的沙箱后端和启用状态。切换模型或工作目录会保留这一选择。若要在派生会话中更改同一 jiuwenbox 后端的启用状态，请修改用户 `settings.yaml` 中的 `sandbox.enabled`，然后执行 `/reload`。
 

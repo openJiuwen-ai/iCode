@@ -23,16 +23,20 @@ class SandboxSelection:
     problem: str = ""
 
 
-def select_backend(*, backend: str, enabled: bool, files_enabled: bool = False) -> SandboxSelection:
+def select_backend(
+    *, backend: str, enabled: bool, files_enabled: bool = False, legacy_process_flag: bool | None = None
+) -> SandboxSelection:
     """Blank backend preserves the two legacy switches; conflicting choices fail closed.
 
     ``sandbox.enabled`` without a backend keeps its established jiuwenbox
     meaning. The unpublished file switch remains readable for existing users.
-    An explicit process choice makes enabled the common switch; old true file
-    settings may agree with it, but cannot silently override a new off choice.
+    An explicit process choice makes enabled the common switch. A legacy CLI
+    or environment flag can override it; the legacy YAML key must agree.
     """
     if backend and backend not in SandboxBackend:
         return SandboxSelection("", False, "sandbox.backend must select a supported backend.")
+    if backend == SandboxBackend.PROCESS and legacy_process_flag is not None:
+        return SandboxSelection(backend, legacy_process_flag)
     if backend:
         if files_enabled and (backend != SandboxBackend.PROCESS or not enabled):
             return SandboxSelection(backend, False, "sandbox.files.enabled conflicts with sandbox.backend/enabled.")

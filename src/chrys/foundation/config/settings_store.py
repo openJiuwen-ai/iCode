@@ -561,10 +561,8 @@ class SettingsHandle:
 def _apply_legacy_process_file_flag(
     values: dict[str, Any], provenance: dict[str, SettingOrigin], sealed: set[str], pins: Mapping[str, Any]
 ) -> None:
-    # With an explicit process backend, the legacy startup switch controls
-    # that backend's common enable bit too (the same precedence as decide()).
-    # Rejection seals remain intact: an invalid common selector is never healed
-    # by a legacy override.
+    # Attribute the shared selector's legacy override to the flag that supplied it.
+    # An invalid common value or a caller pin still owns the enable setting.
     file_origin = provenance.get("sandbox.files.enabled")
     if (
         values.get("sandbox_backend") == "process"
@@ -573,7 +571,12 @@ def _apply_legacy_process_file_flag(
         and "sandbox_enabled" not in pins
         and "sandbox.enabled" not in sealed
     ):
-        values["sandbox_enabled"] = values["sandbox_files_enabled"]
+        selection = select_backend(
+            backend=values["sandbox_backend"],
+            enabled=values.get("sandbox_enabled", False),
+            legacy_process_flag=values["sandbox_files_enabled"],
+        )
+        values["sandbox_enabled"] = selection.enabled
         provenance["sandbox.enabled"] = file_origin
 
 

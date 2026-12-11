@@ -20,7 +20,7 @@ Started as ``python -I -S stub.py <sock-fd> <spec-json>``.
 # ``signal`` pull in ``enum``, ``typing`` pulls in much more. It speaks the same
 # frames as ``wire.py``.
 import _json
-import _signal
+import _signal  # ty: ignore[unresolved-import]
 import _socket
 import array
 import os

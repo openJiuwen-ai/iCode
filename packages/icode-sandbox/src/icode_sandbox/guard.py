@@ -90,11 +90,6 @@ class SandboxGuard:
 
         return SandboxIndicator()
 
-    def panel(self) -> Any:
-        from icode_sandbox.tui.panel import SandboxDialog
-
-        return SandboxDialog()
-
 
 GUARD = SandboxGuard()
 

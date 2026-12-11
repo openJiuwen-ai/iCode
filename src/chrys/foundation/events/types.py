@@ -1034,6 +1034,7 @@ class SandboxAccessDenied(Event):
     tool: str = ""
     outcome: str = "refused"
     access: str = "read"
+    tool_call_id: str = ""
 
 
 @dataclass

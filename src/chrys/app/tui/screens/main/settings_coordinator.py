@@ -353,7 +353,7 @@ class SettingsCoordinator:
         if "approval.default_mode" in result.written:
             # The shared handle has already recorded this receipt, including any environment override.
             self.projected_value("approval.default_mode")
-        if self._reload_keys.intersection(result.written):
+        if any(key in self._reload_keys for key in result.written):
             self._reload_dirty = True
         self._reproject_dialog()
 
@@ -417,12 +417,11 @@ class SettingsCoordinator:
                 return
             self._reload_dirty = False
             self._ack = False
-            try:
-                await self._services.bus.publish(SettingsReload())
-            finally:
-                if not self._ack:
-                    self._reload_dirty = True
-            if not self._ack or self._close_epoch == epoch:
+            await self._services.bus.publish(SettingsReload())
+            if not self._ack:
+                self._reload_dirty = True
+                return
+            if self._close_epoch == epoch:
                 return
 
     async def _flush(self) -> None:

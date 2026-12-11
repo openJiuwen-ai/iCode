@@ -1052,44 +1052,22 @@ results["iCode's own, outside a tool"] = {{"ok": True, "value": attempt(lambda: 
     assert made == ["own"]
 
 
-def test_the_panel_and_the_cli_tell_write_grants_from_read_grants(sandbox: Sandbox, home: Path) -> None:
+def test_persisted_grants_tell_write_grants_from_read_grants(sandbox: Sandbox, home: Path) -> None:
     r = _tools(
         sandbox,
         home,
         r"""
-from icode_sandbox.tui.panel import SandboxDialog
-from chrys.app.tui.theme import TuiVariableDefaultsMixin
-from rich.console import Console
-from textual.app import App
-from textual.widgets import Static
-import io
-
-class Host(TuiVariableDefaultsMixin, App):
-    pass
-
 async def scenario():
     mw = middleware()
     ANSWER.update(approved=True, remember="EXACT_SESSION")
     await call(mw, "write_file", path=os.path.join(GRANT, "w.txt"), content="x")
     await call(mw, "read_file", path=os.path.join(OTHER, "f.txt"))
-    app = Host()
-    async with app.run_test(size=(180, 90)) as pilot:
-        dialog = SandboxDialog()
-        await app.push_screen(dialog)
-        await pilot.pause()
-        console = Console(width=170, file=io.StringIO(), force_terminal=False, _environ={})
-        for widget in dialog.query(Static):
-            console.print(widget.content)
-        results["panel"] = {"ok": True, "value": console.file.getvalue()}
     await mw.close()
 run(scenario)
 results["cli"] = {"ok": True, "value": [g.access + " " + g.path for g in RT.grants.list_persisted()]}
 """,
     )
-    lines = r["panel"]["value"].splitlines()
     granted, other = str(sandbox.granted.resolve()), str(sandbox.other.resolve())
-    assert any("can write" in line and granted in line for line in lines), r["panel"]
-    assert not any("can write" in line and other in line for line in lines), r["panel"]
     assert sorted(r["cli"]["value"]) == sorted([f"write {granted}", f"read {other}"])
 
 

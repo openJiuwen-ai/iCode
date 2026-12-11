@@ -245,6 +245,47 @@ results['shell_output'] = shell_output
 
 
 @needs_kernel
+def test_sandbox_managed_group_has_time_to_finish_sigterm_cleanup(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        r"""
+from chrys.foundation.platform.process import terminate_process_group
+
+source = '''
+import signal
+import time
+
+count = 0
+
+def on_terminate(_signum, _frame):
+    global count
+    count += 1
+
+signal.signal(signal.SIGTERM, on_terminate)
+print("ready", flush=True)
+while count == 0:
+    time.sleep(0.01)
+time.sleep(0.2)
+print(f"cleaned up after {count} signal", flush=True)
+'''
+proc = subprocess.Popen(
+    [sys.executable, '-c', source], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    text=True, start_new_session=True,
+)
+try:
+    assert proc.stdout.readline().strip() == 'ready'
+    assert terminate_process_group(proc.pid)
+    output, _ = proc.communicate(timeout=5)
+    results['cleanup'] = [proc.returncode, output.strip()]
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+"""
+    )
+    assert result["cleanup"] == [0, "cleaned up after 1 signal"]
+
+
+@needs_kernel
 def test_running_confined_window_enforces_cli_workdir_grant_revocation(sandbox: Sandbox) -> None:
     result = sandbox.run(
         r"""

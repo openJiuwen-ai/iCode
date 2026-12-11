@@ -1339,6 +1339,7 @@ class ChrysAcpServer:
                     "tool": event.tool,
                     "outcome": event.outcome,
                     "access": event.access,
+                    **({"toolCallId": event.tool_call_id} if event.tool_call_id else {}),
                 },
             )
             return

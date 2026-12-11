@@ -45,7 +45,8 @@ class SandboxToolCalls:
         validity.require_valid()
         roots = host.workspace_roots or ([host.workspace_cwd] if host.workspace_cwd else [])
         scope = sandbox_reads.scope_for(host.session_id, roots, host.workspace_cwd)
-        with sandbox_client.scoped(scope):
+        call_id = host.tool_call_id(context)
+        with sandbox_client.scoped(scope), sandbox_client.collect_tool_denials(scope.key, call_id) as denials:
             tool_name = context.function.name
             tool_kind = host.tool_kind(context)
             paths = await asyncio.to_thread(
@@ -79,8 +80,8 @@ class SandboxToolCalls:
             finally:
                 for grant_id in call_grants:
                     rt.revoke(grant_id)
-            # After a failed or cancelled call they stay queued for the session's next one.
-            await self._report(scope.key, tool_name)
+                if denials and validity.is_valid and not self._closed:
+                    await self._report(tuple(denials), tool_name, call_id)
 
     def end_turn(self) -> None:
         if self._host is not None and self._host.can_request:
@@ -97,11 +98,11 @@ class SandboxToolCalls:
             raise asyncio.CancelledError("sandbox tool-call owner is closed")
         return self._host
 
-    async def _report(self, scope_key: str, tool_name: str) -> None:
+    async def _report(self, denials: tuple[sandbox_client.Denial, ...], tool_name: str, call_id: str) -> None:
         """Pass this call's refusals on to the session's trajectory and frontends."""
         rt = self._rt
         host = self._require_host()
-        for denial in rt.take_unreported(scope_key):
+        for denial in denials:
             if denial.outcome == "granted":
                 continue
             tool = denial.tool or tool_name
@@ -114,6 +115,7 @@ class SandboxToolCalls:
                         "tool": tool,
                         "outcome": denial.outcome,
                         "access": denial.access,
+                        **({"tool_call_id": call_id} if call_id else {}),
                     },
                     parent_operation_id=current_tool_operation_id(),
                 )
@@ -127,6 +129,7 @@ class SandboxToolCalls:
                     tool=tool,
                     outcome=denial.outcome,
                     access=denial.access,
+                    tool_call_id=call_id,
                 )
             )
 

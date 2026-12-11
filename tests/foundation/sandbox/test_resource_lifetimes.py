@@ -215,6 +215,51 @@ async def test_close_during_path_preparation_cannot_run_or_recreate_scope(
         await mw.close()
 
 
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_parallel_tool_denials_stay_with_their_call(rt, home, monkeypatch, first_fails):
+    from chrys.foundation.events.types import SandboxAccessDenied
+    from chrys.service.agent_middleware.events.hook_dispatch import set_call_id
+    from tests.service.agent_middleware.test_approval import _ctx
+    from tests.support.event_capture import capture_events
+
+    mw, bus, _latch = _middleware(rt, home, monkeypatch)
+    seen = await capture_events(bus, SandboxAccessDenied)
+    first_recorded = asyncio.Event()
+    release_first = asyncio.Event()
+    first = _ctx("test_tool", "test", {})
+    second = _ctx("test_tool", "test", {})
+    set_call_id(first, "first")
+    set_call_id(second, "second")
+    path_a, path_b = str(home / "first"), str(home / "second")
+
+    async def run_first():
+        await asyncio.to_thread(rt.record_denial, path_a, "lifetime", "", "denied")
+        first_recorded.set()
+        await release_first.wait()
+        if first_fails:
+            raise PermissionError("tool refused by its file hook")
+
+    async def run_second():
+        rt.record_denial(path_b, "lifetime", "", "denied")
+
+    task = asyncio.create_task(mw._guard_calls.run(first, run_first))
+    try:
+        await wait_for(first_recorded.is_set)
+        await mw._guard_calls.run(second, run_second)
+        assert [event.path for event in seen] == [path_b]
+        release_first.set()
+        if first_fails:
+            with pytest.raises(PermissionError, match="tool refused"):
+                await task
+        else:
+            await task
+        assert [(event.path, event.tool_call_id) for event in seen] == [(path_b, "second"), (path_a, "first")]
+    finally:
+        release_first.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await mw.close()
+
+
 def test_last_owner_discards_unsaved_audit_lines_but_sibling_does_not(rt: client.Runtime) -> None:
     rt.hold_scope("unsaved")
     rt.hold_scope("unsaved")

@@ -45,7 +45,7 @@ _original_io_open = io.open
 _original_os_open = os.open
 _original_listdir = os.listdir
 _original_scandir = os.scandir
-_original_execute_child = subprocess.Popen._execute_child  # type: ignore[attr-defined]
+_original_execute_child = subprocess.Popen._execute_child  # ty: ignore[unresolved-attribute]
 _original_getcwd = os.getcwd
 _original_getcwdb = os.getcwdb
 _original_chdir = os.chdir
@@ -216,7 +216,7 @@ def _wrap_fd(fd: int, path: str, mode: str, buffering: int, encoding, errors, ne
         raise
     raw = getattr(getattr(stream, "buffer", stream), "raw", stream)
     with contextlib.suppress(AttributeError, TypeError):
-        raw.name = path
+        raw.name = path  # ty: ignore[invalid-assignment]
     return stream
 
 
@@ -811,6 +811,8 @@ def _still_the_command(pid: int, broker_pid: int) -> bool:
     the kernel doesn't hand out a pid still in use as a session id, so while a
     member remains the number can't belong to anyone else. Empty, it is gone.
     """
+    if sys.platform == "win32":
+        return False
     import psutil
 
     try:
@@ -892,37 +894,37 @@ def install() -> None:
         sys.addaudithook(_dev_alarm)
     if not _cwd:
         remember_cwd()
-    os.getcwd = _patched_getcwd
-    os.getcwdb = _patched_getcwdb
-    os.chdir = _patched_chdir
-    builtins.open = _patched_open
-    io.open = _patched_open
-    os.open = _patched_os_open
-    os.listdir = _patched_listdir
-    os.scandir = _patched_scandir
-    os.mkdir = _patched_mkdir
-    os.unlink = _patched_unlink
-    os.remove = _patched_unlink
-    os.rmdir = _patched_rmdir
-    os.replace = _patched_replace
-    os.rename = _patched_replace
-    os.symlink = _patched_symlink
-    os.link = _patched_link
-    os.truncate = _patched_truncate
-    if _original_mkfifo is not None:
-        os.mkfifo = _patched_mkfifo
-    if _original_mknod is not None:
-        os.mknod = _patched_mknod
-    os.chmod = _patched_chmod
-    if _original_chown is not None:
-        os.chown = _patched_chown
-    os.utime = _patched_utime
-    os.system = _patched_system
-    if _original_posix_spawn is not None:
+    os.getcwd = _patched_getcwd  # ty: ignore[invalid-assignment]
+    os.getcwdb = _patched_getcwdb  # ty: ignore[invalid-assignment]
+    os.chdir = _patched_chdir  # ty: ignore[invalid-assignment]
+    builtins.open = _patched_open  # ty: ignore[invalid-assignment]
+    io.open = _patched_open  # ty: ignore[invalid-assignment]
+    os.open = _patched_os_open  # ty: ignore[invalid-assignment]
+    os.listdir = _patched_listdir  # ty: ignore[invalid-assignment]
+    os.scandir = _patched_scandir  # ty: ignore[invalid-assignment]
+    os.mkdir = _patched_mkdir  # ty: ignore[invalid-assignment]
+    os.unlink = _patched_unlink  # ty: ignore[invalid-assignment]
+    os.remove = _patched_unlink  # ty: ignore[invalid-assignment]
+    os.rmdir = _patched_rmdir  # ty: ignore[invalid-assignment]
+    os.replace = _patched_replace  # ty: ignore[invalid-assignment]
+    os.rename = _patched_replace  # ty: ignore[invalid-assignment]
+    os.symlink = _patched_symlink  # ty: ignore[invalid-assignment]
+    os.link = _patched_link  # ty: ignore[invalid-assignment]
+    os.truncate = _patched_truncate  # ty: ignore[invalid-assignment]
+    if sys.platform != "win32" and _original_mkfifo is not None:
+        cast(Any, os).mkfifo = _patched_mkfifo
+    if sys.platform != "win32" and _original_mknod is not None:
+        cast(Any, os).mknod = _patched_mknod
+    os.chmod = _patched_chmod  # ty: ignore[invalid-assignment]
+    if sys.platform != "win32" and _original_chown is not None:
+        cast(Any, os).chown = _patched_chown
+    os.utime = _patched_utime  # ty: ignore[invalid-assignment]
+    os.system = _patched_system  # ty: ignore[invalid-assignment]
+    if sys.platform != "win32" and _original_posix_spawn is not None:
         os.posix_spawn = _guarded_spawn(_original_posix_spawn)
-    if _original_posix_spawnp is not None:
+    if sys.platform != "win32" and _original_posix_spawnp is not None:
         os.posix_spawnp = _guarded_spawn(_original_posix_spawnp)
-    subprocess.Popen._execute_child = _patched_execute_child  # type: ignore[attr-defined]
+    subprocess.Popen._execute_child = _patched_execute_child  # ty: ignore[unresolved-attribute]
 
 
 def uninstall() -> None:
@@ -934,7 +936,7 @@ def uninstall() -> None:
     os.open = _original_os_open
     os.listdir = _original_listdir
     os.scandir = _original_scandir
-    subprocess.Popen._execute_child = _original_execute_child  # type: ignore[attr-defined]
+    subprocess.Popen._execute_child = _original_execute_child  # ty: ignore[unresolved-attribute]
     os.getcwd = _original_getcwd
     os.getcwdb = _original_getcwdb
     os.chdir = _original_chdir
@@ -947,16 +949,16 @@ def uninstall() -> None:
     os.symlink = _original_symlink
     os.link = _original_link
     os.truncate = _original_truncate
-    if _original_mkfifo is not None:
+    if sys.platform != "win32" and _original_mkfifo is not None:
         os.mkfifo = _original_mkfifo
-    if _original_mknod is not None:
+    if sys.platform != "win32" and _original_mknod is not None:
         os.mknod = _original_mknod
     os.chmod = _original_chmod
-    if _original_chown is not None:
+    if sys.platform != "win32" and _original_chown is not None:
         os.chown = _original_chown
     os.utime = _original_utime
     os.system = _original_system
-    if _original_posix_spawn is not None:
+    if sys.platform != "win32" and _original_posix_spawn is not None:
         os.posix_spawn = _original_posix_spawn
-    if _original_posix_spawnp is not None:
+    if sys.platform != "win32" and _original_posix_spawnp is not None:
         os.posix_spawnp = _original_posix_spawnp

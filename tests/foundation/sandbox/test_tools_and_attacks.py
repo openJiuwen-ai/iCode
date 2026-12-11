@@ -128,7 +128,7 @@ async def scenario():
     third = middleware(session="sess-3")
     ANSWER.update(approved=False)
     results["workdir grant, new session"] = {"ok": True, "value": await call(third, "read_file", path=G)}
-    for grant in RT.grants.entries("sess-3"):
+    for grant in RT.grants.entries("sess-3", WS):
         RT.revoke(grant.id)
     for grant in RT.grants.entries("sess-1"):
         RT.revoke(grant.id)

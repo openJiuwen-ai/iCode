@@ -2,7 +2,7 @@
 
 文件访问沙箱让 iCode 以及它替你运行的一切，都读不到你工作文件夹以外的文件。如果网页、文件或工具输出诱使模型去读无关的内容，比如你的文档、其他项目或 SSH 密钥，操作系统会直接拒绝这次读取。
 
-沙箱默认关闭。支持 macOS 和 Linux（内核 5.19 及以上；Ubuntu 22.04 的较新内核和 Ubuntu 24.04 都满足），Windows 暂不支持；设置面板会禁用相应开关，并显示平台要求。
+沙箱默认关闭。支持 macOS 和 Linux（内核 5.19 及以上；Ubuntu 22.04 的较新内核和 Ubuntu 24.04 都满足）。
 
 ## 开启
 
@@ -10,7 +10,7 @@
 
 - 仅本次启动：`icode --sandbox`（`icode run --sandbox …`、`icode acp --sandbox` 同理）。`--no-sandbox` 仅本次关闭。
 - 仅本次启动，通过环境变量：`CHRYS_FILE_SANDBOX=1`。
-- 每次都开：在 `~/.chrys/settings.yaml` 中设置 `sandbox.backend: process` 和 `sandbox.enabled: true`。旧的 `sandbox.files.enabled` 和设置面板开关仍保留为兼容入口。
+- 每次都开：在 `~/.chrys/settings.yaml` 中设置 `sandbox.backend: process` 和 `sandbox.enabled: true`。已有配置仍可使用 `sandbox.files.enabled`。
 
 工作目录自己的设置（只有你开启了工作目录设置才生效）可以打开沙箱，但不能关闭。工作目录的设置试图关闭时，iCode 会在启动时提示，沙箱保持开启。
 
@@ -105,7 +105,7 @@ tools:
 
 ## 查看沙箱状态
 
-- 沙箱生效时，底栏显示 **🛡**（降级或未生效时会显示文字警告）。点击它或按 **F7** 可打开沙箱面板：查看哪些位置可读、每个会话的授权（可 **撤销**），以及最近的拒绝记录。
+- 沙箱生效时底栏显示 **🛡**，保护降级或不可用时会显示警告。用 `icode sandbox status --session ID` 查看会话授权，用 `icode sandbox grants --revoke ID` 撤销已保存的授权。
 - `icode sandbox status` 显示这台电脑是否支持沙箱（并实际检查能否生效），以及下次启动是否会启用。加上 `--session ID` 可查看某个会话的授权和沙箱事件，这些事件也保存在该会话的文件夹里。
 - 要求开启沙箱时，`icode run` 和 `icode workflow run` 会输出一行说明沙箱是否生效；通过 ACP 连接的编辑器可在服务端能力信息中看到同样的状态。
 - `icode sandbox grants` 列出已记住的授权；`icode sandbox grants --revoke ID` 删除一条。

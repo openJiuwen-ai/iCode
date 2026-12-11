@@ -100,6 +100,22 @@ class Denial:
     access: str = "read"
 
 
+_tool_denials: contextvars.ContextVar[tuple[str, str, deque[Denial]] | None] = contextvars.ContextVar(
+    "sandbox_tool_denials", default=None
+)
+
+
+@contextlib.contextmanager
+def collect_tool_denials(scope_key: str, call_id: str) -> Generator[deque[Denial]]:
+    """Collect this invocation's denials, including hooks run by asyncio.to_thread."""
+    denials: deque[Denial] = deque(maxlen=200)
+    token = _tool_denials.set((scope_key, call_id, denials))
+    try:
+        yield denials
+    finally:
+        _tool_denials.reset(token)
+
+
 @dataclass
 class Status:
     state: str = "inactive"  # active | degraded | inactive
@@ -202,10 +218,8 @@ class Runtime:
         self._scope_helpers: dict[str, _Helper] = {}
         self._holders: dict[str, int] = {}
         self.readable_tops: list[str] = []
-        self._self_check = ""
         self._version = 0
         self.denials: deque[Denial] = deque(maxlen=200)
-        self._unreported: deque[Denial] = deque(maxlen=200)
         self._session_lines: dict[str, deque[bytes]] = {}
         self._redact_key: bytes | None = None
         self.main_allow: list[str] = []
@@ -288,7 +302,6 @@ class Runtime:
 
         core_guard.note_confined()
         confine.self_check(policy.home())
-        self._self_check = f"passed: {policy.home()} unreadable after confinement"
 
     # ---------------------------------------------------------------- broker
 
@@ -779,17 +792,22 @@ class Runtime:
     def record_denial(self, path: str, scope: str, tool: str, outcome: str, access: str = "read") -> None:
         denial = Denial(time.time(), path, scope, tool, outcome, access)
         self.denials.append(denial)
-        self._unreported.append(denial)
-        self.audit("deny", path=path, scope=scope, tool=tool, outcome=outcome, access=access)
-
-    def take_unreported(self, scope: str) -> list[Denial]:
-        """Denials of *scope* not yet passed on to the session's trajectory and frontends."""
-        with self._state_lock:
-            taken = [d for d in self._unreported if d.scope == scope]
-            kept = [d for d in self._unreported if d.scope != scope]
-            self._unreported.clear()
-            self._unreported.extend(kept)
-        return taken
+        call_id = ""
+        capture = _tool_denials.get()
+        if capture is not None:
+            scope_key, captured_call_id, pending = capture
+            if scope_key == scope:
+                pending.append(denial)
+                call_id = captured_call_id
+        self.audit(
+            "deny",
+            path=path,
+            scope=scope,
+            tool=tool,
+            outcome=outcome,
+            access=access,
+            **({"tool_call_id": call_id} if call_id else {}),
+        )
 
     def logged_path(self, path: str) -> str:
         """*path* as logs may hold it: a keyed digest under ``sandbox.files.audit.redact_paths``.
@@ -889,31 +907,6 @@ class Runtime:
             return None
         folder = self.sessions_dir / session_short_id(scope)
         return folder / SESSION_EVENTS_FILE if folder.is_dir() else None
-
-    def snapshot(self) -> dict[str, Any]:
-        with self._state_lock:
-            scopes = {
-                key: {
-                    "roots": list(scope.roots),
-                    "workdir_root": scope.workdir_root,
-                    "access": self.access_set(scope).paths(),
-                    "grants": [g.__dict__ for g in self.grants.entries(key)],
-                }
-                for key, scope in self._scopes.items()
-            }
-        return {
-            "self_check": self._self_check,
-            "state": self.status.label(),
-            "mechanism": self.status.mechanism,
-            "reasons": list(self.status.reasons),
-            "broker_pid": self._broker_pid,
-            "private_roots": self.private_roots,
-            "main_allow": self.main_allow,
-            "service_paths": self.service_paths(),
-            "floor": policy.floor(self.settings.floor_extra),
-            "scopes": scopes,
-            "denials": [d.__dict__ for d in list(self.denials)[-20:]],
-        }
 
 
 @dataclass

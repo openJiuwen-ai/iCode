@@ -2,7 +2,7 @@
 
 The file-access sandbox keeps iCode, and everything it runs for you, from reading files outside the folders you work in. If a web page, file or tool output tricks the model into reading something unrelated, such as your documents, another project or your SSH keys, the operating system refuses the read.
 
-The sandbox is off by default. It works on macOS and Linux (kernel 5.19 or later, which Ubuntu 22.04's newer kernels and Ubuntu 24.04 have). It is not available on Windows; the Settings panel disables its switch and explains the platform requirement.
+The sandbox is off by default. It works on macOS and Linux (kernel 5.19 or later, which Ubuntu 22.04's newer kernels and Ubuntu 24.04 have).
 
 ## Turn it on
 
@@ -10,7 +10,7 @@ The sandbox is decided when iCode starts and stays that way until iCode exits. C
 
 - For one start: `icode --sandbox` (also `icode run --sandbox …` and `icode acp --sandbox`). `--no-sandbox` turns it off for one start.
 - For one start, from the environment: `CHRYS_FILE_SANDBOX=1`.
-- Every time: set `sandbox.backend: process` and `sandbox.enabled: true` in `~/.chrys/settings.yaml`. The previous `sandbox.files.enabled` and Settings panel switch remain available as legacy selectors.
+- Every time: set `sandbox.backend: process` and `sandbox.enabled: true` in `~/.chrys/settings.yaml`. Existing files can still use `sandbox.files.enabled`.
 
 A working directory's own settings (used only if you turned on working directory settings) can switch the sandbox on, but not off. If they try to switch it off, iCode says so at startup and the sandbox stays on.
 
@@ -105,7 +105,7 @@ When a turn is stopped, steered or replaced, pending sandbox access requests bel
 
 ## See what the sandbox is doing
 
-- The footer shows **🛡** while the sandbox is active (and a spelled-out warning when it is degraded or not active). Click it, or press **F7**, to open the sandbox panel: what is readable, the grants of each session (with **Revoke**), and the most recent refusals.
+- The footer shows **🛡** while the sandbox is active and a warning when protection is degraded or unavailable. Use `icode sandbox status --session ID` to inspect a session and `icode sandbox grants --revoke ID` to revoke a saved grant.
 - `icode sandbox status` shows whether this computer supports the sandbox (and checks that it works), and whether the next start will use it. Add `--session ID` to see a session's grants and its sandbox events, which are also kept in the session's folder.
 - `icode run` and `icode workflow run` print one line saying whether the sandbox is active when it was asked for; an editor connected over ACP gets the same in the server's capabilities.
 - `icode sandbox grants` lists remembered grants; `icode sandbox grants --revoke ID` removes one.

@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import contextlib
 
-import confine
+import confine  # ty: ignore[unresolved-import]
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _live: dict[int, subprocess.Popen] = {}

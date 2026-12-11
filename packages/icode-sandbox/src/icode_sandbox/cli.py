@@ -166,11 +166,9 @@ def _status(args: argparse.Namespace) -> int:
     }
     if args.session:
         store = GrantStore(config_dir / "sandbox")
-        session_id = _resolve_session_id(sessions_dir, args.session, store)
+        session_id, workdir = _resolve_session_scope(sessions_dir, args.session, store)
         report["session"] = session_id
-        report["grants"] = [
-            g.__dict__ for g in store.list_persisted() if g.scope_key == session_id or g.kind == "workdir"
-        ]
+        report["grants"] = [g.__dict__ for g in store.entries(session_id, workdir)]
         report["events"] = _session_events(config_dir, session_id, limit=args.limit)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -197,23 +195,23 @@ def _status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_session_id(sessions_dir: Path, selector: str, store: GrantStore) -> str:
-    """Resolve a full or 12-character short session ID to its canonical session ID."""
+def _resolve_session_scope(sessions_dir: Path, selector: str, store: GrantStore) -> tuple[str, str]:
+    """Resolve the canonical session ID and its saved primary working directory."""
     from chrys.foundation.util.session_ids import session_short_id
     from chrys.service.state.store import AmbiguousSessionIdError, JsonFileStateStore
 
     cleaned = selector.strip()
     if not cleaned:
-        return selector
+        return selector, ""
     if sessions_dir.is_dir():
         try:
             meta = JsonFileStateStore(sessions_dir).resolve_startup_session_sync(cleaned)
         except AmbiguousSessionIdError:
-            return cleaned
+            return cleaned, ""
         except OSError, ValueError:
             meta = None
         if meta is not None:
-            return meta.session_id
+            return meta.session_id, meta.primary_cwd
     # Fall back to persisted grant scope keys when only sandbox state exists.
     short = cleaned.lower()
     matches = {
@@ -222,8 +220,8 @@ def _resolve_session_id(sessions_dir: Path, selector: str, store: GrantStore) ->
         if grant.kind == "session" and session_short_id(grant.scope_key).lower() == short
     }
     if len(matches) == 1:
-        return next(iter(matches))
-    return cleaned
+        return next(iter(matches)), ""
+    return cleaned, ""
 
 
 def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[str, Any]]:

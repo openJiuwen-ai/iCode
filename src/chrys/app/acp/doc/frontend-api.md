@@ -825,9 +825,10 @@ One-way `ext_notification` pushes, bridged from `EventBus`:
 
 - Runtime / session: `chrys/runtime_update`, `chrys/session_restored`,
   `chrys/usage_update`, `chrys/profile_switched`, `chrys/workspace_updated`,
-  `chrys/approval_reviewed`, `chrys/sandbox_denied` (`path`, `tool`, `outcome`, `access`: a read or write
-  iCode attempted for a tool that the file-access sandbox refused; a command's own refused
-  reads are not reported, the kernel answers the command directly).
+  `chrys/approval_reviewed`, `chrys/sandbox_denied`. A sandbox refusal includes `path`, `tool`,
+  `outcome`, `access`, and `toolCallId` when the calling tool has an ID. This event covers file
+  operations that iCode attempts on behalf of a tool. The kernel answers a child command's
+  file operations directly.
 - Agent load lifecycle: `chrys/agent_load_started`, `chrys/agent_load_progress`,
   `chrys/agent_load_finished`, `chrys/agent_load_failed`.
   Nested initialization updates add optional `stage` (`mcp` or `skills`),

@@ -277,23 +277,6 @@ include = ["src/chrys/foundation/patches/*.py"]
 unresolved-attribute = "ignore"
 invalid-assignment = "ignore"
 
-# The sandbox's process hooks replace stdlib callables (open, os.open, listdir,
-# Popen._execute_child) wholesale — the essence of the file, as for the patches above.
-[[tool.ty.overrides]]
-include = ["packages/icode-sandbox/src/icode_sandbox/patches.py"]
-
-[tool.ty.overrides.rules]
-unresolved-attribute = "ignore"
-invalid-assignment = "ignore"
-
-# Standalone sandbox processes (``python -I -S <script>``) import their sibling
-# ``confine`` module by path, not through the chrys package.
-[[tool.ty.overrides]]
-include = ["packages/icode-sandbox/src/icode_sandbox/runtime/broker.py", "packages/icode-sandbox/src/icode_sandbox/runtime/helper.py", "packages/icode-sandbox/src/icode_sandbox/runtime/stub.py", "packages/icode-sandbox/src/icode_sandbox/runtime/trampoline.py"]
-
-[tool.ty.overrides.rules]
-unresolved-import = "ignore"
-
 # The tab-selection patch constructs _FormattedLine with parameters the patch itself
 # provides at runtime; stock textual's types cannot see them.
 [[tool.ty.overrides]]

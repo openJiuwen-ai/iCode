@@ -583,12 +583,12 @@ def terminate_process_group(process_group_id: int) -> bool:
     with contextlib.suppress(OSError):
         if process_group_id == posix_os.getpgrp():
             return False
-    if (linked := _linked_session(process_group_id)) > 0:
-        signal_process_session(linked, signal.SIGTERM)
+    if _linked_session(process_group_id) > 0:
+        return signal_process_session(process_group_id, signal.SIGTERM)
     try:
         posix_os.killpg(process_group_id, signal.SIGTERM)
-    except ProcessLookupError, PermissionError, OSError:
-        return linked > 0
+    except OSError:
+        return False
     return True
 
 
@@ -1269,15 +1269,13 @@ def signal_process_session(process_session_id: int, signum: int) -> bool:
             return False
     statuses = list(_iter_posix_process_statuses())
     members = [status for status in statuses if status.session_id == process_session_id and status.pgid > 0]
-    sent_linked = False
-    if (linked := _linked_session(process_session_id)) > 0:
-        # A live stub already relays the signals it can catch to the command's
-        # own group; reach the rest of the command's session directly.
-        stub_alive = any(status.state[:1] not in {"Z", ""} for status in members)
-        skip = {linked} if stub_alive and signum in STUB_RELAYED_SIGNALS else set()
-        sent_linked = _signal_session_members(statuses, linked, signum, skip_groups=skip)
+    linked = _linked_session(process_session_id)
+    stub_group = next(
+        (status.pgid for status in members if status.pid == process_session_id and status.state[:1] not in {"Z", ""}),
+        None,
+    )
     own_group = os.getpgrp()
-    sent = False
+    sent = relayed = False
     for process_group_id in sorted({status.pgid for status in members} - {own_group}):
         try:
             os.killpg(process_group_id, signum)
@@ -1287,11 +1285,18 @@ def signal_process_session(process_session_id: int, signum: int) -> bool:
                     with contextlib.suppress(OSError):
                         os.kill(status.pid, signum)
                         sent = True
+                        relayed |= status.pid == process_session_id and process_group_id == stub_group
         except OSError:
             continue
         else:
             sent = True
-    return sent or sent_linked
+            relayed |= process_group_id == stub_group
+    if linked <= 0:
+        return sent
+    # Let the notified stub relay to the command's own group. Reach the rest
+    # of the linked session directly, including the command if the stub is gone.
+    skip = {linked} if relayed and signum in STUB_RELAYED_SIGNALS else set()
+    return _signal_session_members(statuses, linked, signum, skip_groups=skip) or sent
 
 
 STUB_RELAYED_SIGNALS = frozenset(

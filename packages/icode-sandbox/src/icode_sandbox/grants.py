@@ -233,9 +233,10 @@ class GrantStore:
         )
         with self._lock:
             self._ensure_loaded(scope_key)
-            self._grants[grant.id] = grant
-            if kind in _PERSISTED:
+            if self._dir is not None and kind in _PERSISTED:
                 self._persist_add(grant)
+            else:
+                self._grants[grant.id] = grant
         return grant
 
     def paths(self, scope_key: str, workdir_root: str = "", access: GrantAccess | None = None) -> list[str]:
@@ -245,14 +246,11 @@ class GrantStore:
             self._ensure_loaded(scope_key)
             return sorted(
                 {
-                    g.path
-                    for g in self._grants.values()
-                    if (access is None or g.access == access)
-                    and (
-                        (g.kind in ("call", "turn", "session") and g.scope_key == scope_key)
-                        # Never a write grant, whatever a stored file says.
-                        or (g.kind == "workdir" and workdir and g.workdir_root == workdir and g.access == "read")
-                    )
+                    grant.path
+                    for grant in self._grants.values()
+                    if grant.kind != "once"
+                    and (access is None or grant.access == access)
+                    and self._matches(grant, scope_key, workdir)
                 }
             )
 
@@ -277,12 +275,25 @@ class GrantStore:
 
     def revoke(self, grant_id: str) -> Grant | None:
         with self._lock:
-            grant = self._grants.pop(grant_id, None)
-            if grant is not None and grant.kind in _PERSISTED:
+            grant = self._grants.get(grant_id)
+            if grant is None:
+                return None
+            if self._dir is not None and grant.kind in _PERSISTED:
                 self._persist_remove(grant)
-        return grant
+            else:
+                del self._grants[grant_id]
+            return grant
 
-    def entries(self, scope_key: str | None = None) -> list[Grant]:
+    @staticmethod
+    def _matches(grant: Grant, scope_key: str, workdir: str) -> bool:
+        if grant.kind == "workdir":
+            # Working directory grants are read-only, even if the file says otherwise.
+            return bool(workdir) and grant.workdir_root == workdir and grant.access == "read"
+        return grant.scope_key == scope_key
+
+    def entries(self, scope_key: str | None = None, workdir_root: str = "") -> list[Grant]:
+        """List applicable grants, or all loaded grants when no scope is given."""
+        workdir = confine.real(workdir_root) if workdir_root else ""
         with self._lock:
             if scope_key is not None:
                 self._ensure_loaded(scope_key)
@@ -291,11 +302,7 @@ class GrantStore:
                 for key in tuple(self._session_sigs):
                     self._sync_session(key)
             return sorted(
-                (
-                    g
-                    for g in self._grants.values()
-                    if scope_key is None or g.scope_key == scope_key or g.kind == "workdir"
-                ),
+                (g for g in self._grants.values() if scope_key is None or self._matches(g, scope_key, workdir)),
                 key=lambda g: g.created_at,
             )
 

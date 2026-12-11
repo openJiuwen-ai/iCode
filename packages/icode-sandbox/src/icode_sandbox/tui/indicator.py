@@ -3,32 +3,26 @@
 """SandboxIndicator — the file-access sandbox's state, in the footer row.
 
 Always shown when the sandbox was requested, so "requested but not active" can
-never go unnoticed; hidden when the sandbox is simply off. Clicking it opens
-the sandbox panel (:class:`~icode_sandbox.tui.panel.SandboxDialog`).
+never go unnoticed; hidden when the sandbox is simply off.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 from rich.text import Text
-from textual.message import Message
 
 from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.widgets.selection import NonSelectableStatic
 from chrys.foundation.i18n import msg
 from icode_sandbox import client as sandbox_client
 
-if TYPE_CHECKING:
-    from textual.events import Click
-
-# Active is the steady state: one glyph, so the footer keys keep their room
-# (details in the tooltip and on F7). Trouble states spell themselves out.
+# Use one glyph for active protection so the footer keys keep their room.
+# Trouble states spell themselves out.
 _ACTIVE = msg("tui.sandbox.indicator.active", fallback="🛡")
 _DEGRADED = msg("tui.sandbox.indicator.degraded", fallback="🛡 Sandbox: degraded")
 _OFF = msg("tui.sandbox.indicator.off", fallback="⚠ Sandbox NOT active")
 _TOOLTIP_STATE = msg("tui.sandbox.indicator.tooltip_state", fallback="File-access sandbox: {state} ({mechanism})")
-_TOOLTIP_HINT = msg("tui.sandbox.indicator.tooltip_hint", fallback="Click for details and grants.")
 _LABELS = {
     "active": (_ACTIVE, "sandbox-indicator--active"),
     "degraded": (_DEGRADED, "sandbox-indicator--degraded"),
@@ -64,13 +58,7 @@ class SandboxIndicator(NonSelectableStatic):
         color: $error;
         text-style: bold;
     }
-    SandboxIndicator:hover {
-        background: $control-background;
-    }
     """
-
-    class Clicked(Message):
-        """The user clicked the indicator."""
 
     def on_mount(self) -> None:
         self._shown: tuple[str, str, tuple[str, ...]] | None = None
@@ -94,9 +82,4 @@ class SandboxIndicator(NonSelectableStatic):
         self.update(Text(render_str(localizer, definition.bind()), style=self.get_component_rich_style(component)))
         lines = [render_str(localizer, _TOOLTIP_STATE.bind(state=status.label(), mechanism=status.mechanism or "-"))]
         lines += [f"• {reason}" for reason in status.reasons[-3:]]
-        lines.append(render_str(localizer, _TOOLTIP_HINT.bind()))
         self.tooltip = "\n".join(lines)
-
-    def on_click(self, event: Click) -> None:
-        event.stop()
-        self.post_message(self.Clicked())

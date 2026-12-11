@@ -1086,6 +1086,36 @@ def test_terminate_process_group_uses_platform_abstraction(monkeypatch: pytest.M
     assert not process_mod.terminate_process_group(12345)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("stub_alive", [True, False])
+def test_linked_group_termination_reaches_each_command_process_once(monkeypatch, stub_alive):
+    stub, command, child = 100001, 100002, 100003
+    remaining_stub_group_member = 100004
+    statuses = [
+        process_mod._ProcessStatus(command, "S", command, command),
+        process_mod._ProcessStatus(child, "S", child, command),
+        process_mod._ProcessStatus(remaining_stub_group_member, "S", stub, stub),
+    ]
+    if stub_alive:
+        statuses.append(process_mod._ProcessStatus(stub, "S", stub, stub))
+    delivered = []
+
+    def signal_group(group, signum):
+        assert signum == signal.SIGTERM
+        if group == stub and stub_alive:
+            delivered.append(command)  # The stub forwards SIGTERM to the command group.
+        elif group in {command, child}:
+            delivered.append(group)
+
+    monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", lambda: iter(statuses))
+    monkeypatch.setattr(process_mod.os, "killpg", signal_group)
+    monkeypatch.setattr(process_mod.os, "kill", lambda pid, signum: delivered.append(pid))
+
+    assert process_mod.terminate_process_group(stub)
+    assert sorted(delivered) == [command, child]
+
+
 def _registered_windows_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[ManagedStdioProcess, asyncio.Future[bool], list[int], list[int]]:

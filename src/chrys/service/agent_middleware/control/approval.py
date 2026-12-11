@@ -533,6 +533,9 @@ class ApprovalMiddleware(FunctionMiddleware):
     def tool_kind(self, context: FunctionInvocationContext) -> str:
         return get_tool_kind(context.function) or self._tool_kinds.get(context.function.name, "")
 
+    def tool_call_id(self, context: FunctionInvocationContext) -> str:
+        return get_call_id(context)
+
     def may_ask(self) -> bool:
         mode = self._guard_mode.get()
         return (self._approval_mode if mode is None else mode) is ApprovalMode.MANUAL

@@ -46,7 +46,6 @@ async def scenario():
     mw = session([WS, GRANT])
     results["added"] = {"ok": True, "value": json.dumps(await attempts(mw, GRANT))}
     results["other"] = {"ok": True, "value": json.dumps(await attempts(mw, OTHER))}
-    results["panel"] = {"ok": True, "value": json.dumps(RT.snapshot()["scopes"]["sess-1"]["roots"])}
     await mw.close()
 run(scenario)
 """,
@@ -57,7 +56,6 @@ run(scenario)
         assert "OTHER\n" not in other[tool].replace(str(sandbox.other), ""), tool
         assert ":OTHER" not in other[tool], tool
     assert other["read"].startswith("Error: sandbox")
-    assert len(json.loads(r["panel"]["value"])) == 2
 
 
 def test_without_the_additional_directory_it_is_refused(sandbox: Sandbox) -> None:
@@ -253,22 +251,11 @@ check("still", lambda: [client.status().label(), again.label()])
     assert r["still"]["value"] == ["active", "active"]
 
 
-def test_the_panel_follows_refusal_grant_and_revoke(sandbox: Sandbox) -> None:
+def test_the_session_audit_tracks_refusal_grant_and_revoke(sandbox: Sandbox) -> None:
     (sandbox.root / "config" / "sessions" / session_short_id("sess-1")).mkdir(parents=True)
     r = _run(
         sandbox,
         r"""
-from icode_sandbox.tui.panel import SandboxDialog
-from textual.app import App
-from textual.widgets import Button, Static
-from chrys.app.tui.theme import TuiVariableDefaultsMixin
-
-class Host(TuiVariableDefaultsMixin, App):
-    pass
-
-def text(screen):
-    return "\n".join(str(w.render()) for w in screen.query(Static))
-
 async def scenario():
     mw = middleware()
     target = os.path.join(OTHER, "f.txt")
@@ -276,16 +263,8 @@ async def scenario():
     results["refused"] = {"ok": True, "value": await call(mw, "read_file", path=target)}
     ANSWER.update(approved=True, remember="EXACT_SESSION")
     results["granted"] = {"ok": True, "value": await call(mw, "read_file", path=target)}
-    app = Host()
-    async with app.run_test(size=(180, 90)) as pilot:
-        dialog = SandboxDialog()
-        await app.push_screen(dialog)
-        await pilot.pause()
-        results["panel"] = {"ok": True, "value": text(dialog)}
-        button = [b for b in dialog.query(Button) if (b.id or "").startswith("revoke-")][0]
-        await dialog._revoke(Button.Pressed(button))
-        await pilot.pause()
-        results["panel after"] = {"ok": True, "value": text(dialog)}
+    grant, = RT.grants.entries("sess-1")
+    RT.revoke(grant.id)
     ANSWER.update(approved=False)
     results["after revoke"] = {"ok": True, "value": await call(mw, "read_file", path=target)}
     from chrys.foundation.util.session_ids import session_short_id
@@ -298,9 +277,6 @@ run(scenario)
     other = str(sandbox.other.resolve())
     assert r["refused"]["value"].startswith("Error: sandbox")
     assert "OTHER" in r["granted"]["value"].replace(other, "")
-    panel = r["panel"]["value"]
-    assert other in panel and "declined" in panel and "granted" in panel and "This session" in panel
-    assert "This session" not in r["panel after"]["value"]
     assert r["after revoke"]["value"].startswith("Error: sandbox")
     events = [(e["event"], e.get("outcome") or e.get("kind")) for e in r["log"]["value"]]
     assert ("deny", "declined") in events
@@ -460,7 +436,7 @@ with client.scoped(scope):
         os.close(os.open(OTHER, os.O_RDONLY | os.O_DIRECTORY))
     except PermissionError:
         pass
-results["denials"] = {"ok": True, "value": [d.path for d in RT.take_unreported("s")]}
+results["denials"] = {"ok": True, "value": [d.path for d in RT.denials if d.scope == "s"]}
 """
     )
     assert r["denials"]["value"] == [str(sandbox.other.resolve())]
@@ -480,45 +456,6 @@ check("rest of config", lambda: cat({str(sandbox.root / "config" / "other.txt")!
     )
     assert r["workflow"]["value"] == "WORKFLOW"
     assert r["rest of config"]["ok"] is False
-
-
-def test_the_panel_shows_additional_folders_apart_from_the_workspace(sandbox: Sandbox) -> None:
-    r = _run(
-        sandbox,
-        ROOTS
-        + r"""
-from icode_sandbox.tui.panel import SandboxDialog
-from chrys.app.tui.theme import TuiVariableDefaultsMixin
-from rich.console import Console
-from textual.app import App
-from textual.widgets import Static
-import io
-
-class Host(TuiVariableDefaultsMixin, App):
-    pass
-
-async def scenario():
-    mw = session([WS, GRANT])
-    await call(mw, "read_file", path=os.path.join(GRANT, "f.txt"))
-    app = Host()
-    async with app.run_test(size=(180, 90)) as pilot:
-        dialog = SandboxDialog()
-        await app.push_screen(dialog)
-        await pilot.pause()
-        console = Console(width=170, file=io.StringIO(), force_terminal=False, _environ={})
-        for widget in dialog.query(Static):
-            console.print(widget.content)
-            console.print("@@ROW@@")
-        results["rows"] = {"ok": True, "value": console.file.getvalue().split("@@ROW@@")}
-    await mw.close()
-run(scenario)
-""",
-    )
-    rows = r["rows"]["value"]
-    working = next(row for row in rows if "Working folders" in row)
-    additional = next(row for row in rows if "Additional working folders" in row)
-    assert str(sandbox.ws.resolve()) in working and str(sandbox.granted.resolve()) not in working
-    assert str(sandbox.granted.resolve()) in additional
 
 
 @pytest.mark.parametrize("value", ["~/notes", [1], {"a": "b"}])
