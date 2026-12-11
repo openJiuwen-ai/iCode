@@ -727,7 +727,7 @@ Default text mode writes output nodes' `text` to stdout in declaration order (se
 | `node_id` | String: failed node ID, or `""` |
 | `error` | String: error message, or `""` |
 | `duration` | Number: elapsed seconds |
-| `diagnostics` | Object or `null`: captured load/non-node diagnostics (excludes per-node `print()`); contains `load` (`text`, `truncated`) and `native` (`text`, `dropped_bytes`), or `{"error": "..."}` if reading diagnostics fails |
+| `diagnostics` | Object or `null`: captured load/non-node diagnostics (excludes per-node `print()`); may contain optional `load` (`text`, `truncated`), `native` (`text`, `dropped_bytes`), and `error` (included when collecting or reading diagnostics fails; `error` can appear alongside `load` while omitting `native`) |
 | `outputs` | Array of objects: final outputs in declaration order, or `[]` |
 
 Each entry in `outputs` contains:

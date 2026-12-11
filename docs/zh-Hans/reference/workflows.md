@@ -727,7 +727,7 @@ icode workflow run demo-workflow --input "interactive: false`ndepth: deep`nhow a
 | `node_id` | 字符串：相关失败节点 ID，无则为空 |
 | `error` | 字符串：错误描述，无错误时为 `""` |
 | `duration` | 数值：总耗时秒数 |
-| `diagnostics` | 对象或 `null`：加载期与节点外诊断，不包含节点内部 `print()`；含 `load`（`text`、`truncated`）与 `native`（`text`、`dropped_bytes`），读取失败时返回 `{"error": "..."}` |
+| `diagnostics` | 对象或 `null`：加载期与节点外诊断，不包含节点内部 `print()`；可包含可选的 `load`（`text`、`truncated`）、`native`（`text`、`dropped_bytes`）与 `error`（采集或读取诊断失败时附带，`error` 可与 `load` 同时出现并省略 `native`） |
 | `outputs` | 对象数组：按声明顺序排列的最终输出，无结果时为空数组 |
 
 `outputs` 数组每项的结构如下：
