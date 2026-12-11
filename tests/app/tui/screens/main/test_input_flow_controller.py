@@ -81,6 +81,9 @@ class _FakeInputFlowView:
     def start_run_status(self, label: MessageRef | str) -> None:
         self.calls.append(f"status:{status_text(label)}")
 
+    async def start_resume_status(self) -> None:
+        self.start_run_status("Resuming")
+
     async def render_user_message(self, text: str, *, created_at: object, contents: object) -> None:
         self.calls.append(f"user:{text}")
         self.user_contents.append(contents)
@@ -681,7 +684,9 @@ async def test_rejected_retry_keeps_mounted_action_until_next_retry_is_accepted(
             if cls.__name__ == "InputBar":
                 return input_bar
             if cls.__name__ == "StatusBar":
-                return SimpleNamespace(flash=lambda *_args, **_kwargs: None)
+                return SimpleNamespace(
+                    flash=lambda *_args, **_kwargs: None, set_retry_admission_waiting=lambda _waiting: None
+                )
             raise AssertionError(f"Unexpected widget: {cls}")
 
         screen = SimpleNamespace(

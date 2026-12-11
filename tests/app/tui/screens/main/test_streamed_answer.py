@@ -292,6 +292,128 @@ async def test_an_injection_during_a_streamed_segment_keeps_the_complete_reply_t
         )
 
 
+@pytest.mark.parametrize("ending", ["complete", "tool", "interrupt"])
+async def test_a_late_injection_keeps_a_folded_reply_streaming_below_it(tmp_path: Path, ending: str) -> None:
+    bus = EventBus()
+    app = make_chrys_app(tmp_path, engine=SessionGenerationEngine(), event_bus=bus)
+    async with app.run_test(size=(120, 36)):
+        main = app._main_screen
+        assert main is not None
+        panel = main.query_one(ChatPanel)
+        main._set_agent_running(True)
+        await panel.add_user_message("Check the changes.")
+        await bus.publish(
+            InvocationContentDelta(
+                origin=_ORIGIN, session_id="s1", segment_id="thought", channel="reasoning", text="Check the tests."
+            ),
+            raise_handler_errors=True,
+        )
+        await bus.publish(_delta("answer", "I found two issues."), raise_handler_errors=True)
+        row = panel.query_one(LiveProcessRow)
+        preview = panel.query_one(AgentMessage)
+        assert "Replying" in row.render().plain and not preview.display
+
+        await bus.publish(
+            UserInjectResult(session_id="s1", text="Only check tests.", consumed=True), raise_handler_errors=True
+        )
+        note = panel.mounted_user_messages()[-1]
+        await bus.publish(_delta("answer", " "), raise_handler_errors=True)
+        assert not preview.display
+        await bus.publish(_delta("answer", "The first is missing coverage."), raise_handler_errors=True)
+        assert panel.query_one(AgentMessage) is preview and preview.display
+        assert preview.text == "I found two issues. The first is missing coverage."
+        children = panel.current_turn_children()
+        assert children.index(row) < children.index(note) < children.index(preview)
+        assert row.render().plain.strip() == "▸ Activity"
+
+        if ending == "tool":
+            await _read(panel, "read-tests", "tests/test_example.py")
+            await bus.publish(_delta("final", "Done."), raise_handler_errors=True)
+            await bus.publish(
+                InvocationMessage(origin=_ORIGIN, session_id="s1", text="Done.", segment_id="final", is_final=True),
+                raise_handler_errors=True,
+            )
+            owner = panel._process_controller.owner_of(preview)
+            assert isinstance(owner, ProcessBlock) and owner.segment_index == 1
+        elif ending == "interrupt":
+            await panel.add_interrupted()
+            assert preview.display and not preview.is_provisional
+        else:
+            await bus.publish(
+                InvocationMessage(
+                    origin=_ORIGIN, session_id="s1", text=preview.text, segment_id="answer", is_final=True
+                ),
+                raise_handler_errors=True,
+            )
+            (preview,) = panel.query(AgentMessage)
+            assert preview.display and not preview.is_provisional
+        children = panel.current_turn_children()
+        assert children.index(note) < children.index(preview)
+
+
+@pytest.mark.parametrize("steer", [False, True], ids=["queued", "send-now"])
+async def test_a_consumed_injection_summarizes_previous_activity_before_an_interrupt(
+    tmp_path: Path, steer: bool
+) -> None:
+    bus = EventBus()
+    app = make_chrys_app(tmp_path, engine=SessionGenerationEngine(), event_bus=bus)
+    async with app.run_test(size=(120, 36)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        panel = main.query_one(ChatPanel)
+        main._set_agent_running(True)
+        await panel.add_user_message("Check the changes.")
+        await _read(panel, "first", "src/a.py")
+        await _read(panel, "second", "src/b.py")
+        row = panel.query_one(LiveProcessRow)
+        await wait_for(lambda: "src/b.py" in _painted(row), pilot=pilot, description="latest activity paints")
+
+        await bus.publish(
+            UserInjectResult(session_id="s1", text="Unused note.", consumed=False),
+            raise_handler_errors=True,
+        )
+        assert "src/b.py" in _painted(row)
+        assert len(panel.query(TranscriptUserMessage)) == 1
+
+        if steer:
+            await bus.publish(InvocationSteered(origin=_ORIGIN, session_id="s1"), raise_handler_errors=True)
+            assert "src/b.py" in _painted(row)
+
+        await bus.publish(
+            UserInjectResult(session_id="s1", text="Just check src.", consumed=True),
+            raise_handler_errors=True,
+        )
+        note = panel.mounted_user_messages()[-1]
+        summary = "▸ 2 tool calls: 2 reads"
+        await wait_for(
+            lambda: note.display and row.region.y < note.region.y and _painted(row) == summary,
+            pilot=pilot,
+            description="the completed section is summarized as the consumed note appears",
+        )
+        assert len(panel.query(LiveProcessRow)) == 1
+
+        await click_when_settled(pilot, row)
+        await wait_for(
+            lambda: all(group.display for group in panel.query(ToolGroup)),
+            pilot=pilot,
+            description="the previous calls remain available above the note",
+        )
+        await click_when_settled(pilot, row)
+        await pilot.press("escape")
+        await click_when_settled(pilot, "#confirm-yes")
+        await wait_for(
+            lambda: bool(panel.query(InterruptedMessage)) and bool(panel.query(ProcessBlock)),
+            pilot=pilot,
+            description="the interruption and previous summary are shown",
+        )
+        block = panel.query_one(ProcessBlock)
+        await wait_for(
+            lambda: block.region.y < note.region.y and _painted(block) == summary,
+            pilot=pilot,
+            description="interrupt keeps the title above the note",
+        )
+
+
 async def test_an_injection_delivered_after_completion_still_goes_above_the_final_reply(tmp_path: Path) -> None:
     bus = EventBus()
     release = asyncio.Event()
