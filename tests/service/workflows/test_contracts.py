@@ -109,8 +109,8 @@ def test_manifest_warning_messages_are_validated(warnings: object) -> None:
         manifest_warnings({"warnings": warnings})
 
 
-@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
-def test_manifest_rejects_non_finite_backoff_and_timeout(bad_value: float) -> None:
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), -(10**400), 10**400])
+def test_manifest_rejects_non_finite_backoff_and_timeout(bad_value: int | float) -> None:
     from chrys.service.workflows.graph import GraphSpec, ManifestError
     from chrys.service.workflows.sdk import WorkflowBuilder
 
@@ -123,7 +123,7 @@ def test_manifest_rejects_non_finite_backoff_and_timeout(bad_value: float) -> No
 
     manifest_backoff = workflow.manifest()
     manifest_backoff["nodes"][0]["retry"]["backoff"] = bad_value
-    with pytest.raises(ManifestError, match="retry.backoff"):
+    with pytest.raises(ManifestError, match=r"retry\.backoff"):
         GraphSpec.from_manifest(manifest_backoff)
 
     manifest_timeout = workflow.manifest()
