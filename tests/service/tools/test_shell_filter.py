@@ -836,3 +836,10 @@ def test_safe_readonly_rejects_empty() -> None:
 
 def test_safe_readonly_rejects_whitespace() -> None:
     assert not is_safe_readonly_command("   ")
+
+
+def test_safe_readonly_requires_global_no_optional_locks_for_git_status() -> None:
+    assert is_safe_readonly_command("git --no-optional-locks status")
+    assert is_safe_readonly_command("git -C repo --no-optional-locks status")
+    assert not is_safe_readonly_command("git status -- --no-optional-locks")
+    assert not is_safe_readonly_command("git -C --no-optional-locks status")
