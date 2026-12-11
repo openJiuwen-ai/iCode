@@ -998,6 +998,8 @@ class _DaemonExecCall:
     sandbox_id: str
     command: list[str]
     env: dict[str, str] | None
+    env_remove: tuple[str, ...]
+    env_remove_prefixes: tuple[str, ...]
     workdir: str | None
     stdin_bytes: bytes | None
     timeout: float | None
@@ -3589,10 +3591,16 @@ class ProcessRuntime(RuntimeAdapter):
         # fast path has no preexec hook, so it cannot take that fd.
         if call.cgroup_fds:
             request_payload["cgroup_fd_count"] = len(call.cgroup_fds)
-        elif self._use_python_fastpath(list(call.command), call.sandbox_id):
+        elif self._use_python_fastpath(list(call.command), call.sandbox_id) and not (
+            call.env_remove or call.env_remove_prefixes
+        ):
             request_payload["python_fastpath"] = True
         if call.env:
             request_payload["env"] = dict(call.env)
+        if call.env_remove:
+            request_payload["env_remove"] = list(call.env_remove)
+        if call.env_remove_prefixes:
+            request_payload["env_remove_prefixes"] = list(call.env_remove_prefixes)
         if call.workdir:
             request_payload["workdir"] = call.workdir
         if call.timeout is not None:
@@ -3795,6 +3803,8 @@ class ProcessRuntime(RuntimeAdapter):
             sandbox_id=sandbox_id,
             command=list(request.command),
             env=dict(request.env) if request.env else None,
+            env_remove=tuple(request.env_remove or ()),
+            env_remove_prefixes=tuple(request.env_remove_prefixes or ()),
             workdir=request.workdir,
             stdin_bytes=request.stdin_data,
             timeout=request.timeout,

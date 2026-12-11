@@ -68,6 +68,9 @@ class _ShellCall:
         linux: bool,
         workspace_root: str | None = None,
         workspace_dirs: tuple[str, ...] = (),
+        env: dict[str, str] | None = None,
+        env_remove: tuple[str, ...] = (),
+        env_remove_prefixes: tuple[str, ...] = (),
     ) -> None:
         self.settings = settings
         self.argv = argv
@@ -76,6 +79,9 @@ class _ShellCall:
         self.linux = linux
         self.workspace_root = workspace_root
         self.workspace_dirs = workspace_dirs
+        self.env = env
+        self.env_remove = env_remove
+        self.env_remove_prefixes = env_remove_prefixes
 
 
 @pytest.fixture
@@ -110,6 +116,9 @@ def _forbid_host(monkeypatch: pytest.MonkeyPatch) -> None:
         cwd: str,
         timeout: int | float,
         reason: str = "",
+        *,
+        argv: Sequence[str] | None = None,
+        sanitized: bool = False,
     ) -> tuple[CapturedOutput, int, CapturedOutput]:
         raise AssertionError(f"host execute called: {command}")
 
@@ -120,6 +129,9 @@ def _forbid_host(monkeypatch: pytest.MonkeyPatch) -> None:
         cwd: str,
         timeout: int | float,
         reason: str = "",
+        *,
+        argv: Sequence[str] | None = None,
+        sanitized: bool = False,
     ) -> tuple[CapturedOutput, int]:
         raise AssertionError(f"host execute called: {command}")
 
@@ -146,6 +158,9 @@ def _spy_host(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         cwd: str,
         timeout: int | float,
         reason: str = "",
+        *,
+        argv: Sequence[str] | None = None,
+        sanitized: bool = False,
     ) -> tuple[CapturedOutput, int, CapturedOutput]:
         counts["_execute_pipe"] += 1
         raise AssertionError(f"host execute called: {command}")
@@ -157,6 +172,9 @@ def _spy_host(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         cwd: str,
         timeout: int | float,
         reason: str = "",
+        *,
+        argv: Sequence[str] | None = None,
+        sanitized: bool = False,
     ) -> tuple[CapturedOutput, int]:
         counts["_execute_pty"] += 1
         raise AssertionError(f"host execute called: {command}")
@@ -326,6 +344,9 @@ def _stub_host_executor(monkeypatch: pytest.MonkeyPatch, host_calls: list[str]) 
         cwd: str,
         timeout: int | float,
         reason: str = "",
+        *,
+        argv: Sequence[str] | None = None,
+        sanitized: bool = False,
     ) -> tuple[CapturedOutput, int, CapturedOutput]:
         host_calls.append("pipe")
         return stdout, 0, stderr
@@ -337,6 +358,9 @@ def _stub_host_executor(monkeypatch: pytest.MonkeyPatch, host_calls: list[str]) 
         cwd: str,
         timeout: int | float,
         reason: str = "",
+        *,
+        argv: Sequence[str] | None = None,
+        sanitized: bool = False,
     ) -> tuple[CapturedOutput, int]:
         host_calls.append("pty")
         return stdout, 0
@@ -357,6 +381,9 @@ def _patch_run_shell(
         linux: bool,
         workspace_root: str | None = None,
         workspace_dirs: Sequence[str] = (),
+        env: dict[str, str] | None = None,
+        env_remove: Sequence[str] = (),
+        env_remove_prefixes: Sequence[str] = (),
     ) -> SandboxExec:
         calls.append(
             _ShellCall(
@@ -367,6 +394,9 @@ def _patch_run_shell(
                 linux,
                 workspace_root,
                 tuple(workspace_dirs),
+                env,
+                tuple(env_remove),
+                tuple(env_remove_prefixes),
             )
         )
         if isinstance(result, SandboxError):
@@ -646,6 +676,58 @@ async def test_sandbox_argv_follows_selected_shell(
     assert calls[0].argv[: len(prefix)] != prefix
     assert prefix[0] not in calls[0].argv
     assert result.endswith("[exit_code: 0]")
+    _assert_host_idle(counts)
+
+
+async def test_sandbox_receives_the_validated_argv_and_approval_pins(
+    runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An approval-safe exec keeps its exact argv and sanitized environment."""
+    counts = _spy_host(monkeypatch)
+    calls: list[_ShellCall] = []
+    _patch_run_shell(monkeypatch, calls, SandboxExec(0, "ok", ""))
+    shell = ShellTools(
+        runtime,
+        shell=ShellInfo(name="bash", path="/bin/bash", args=["-c"], version="5.2"),
+        settings=Settings(sandbox_enabled=True),
+    )
+
+    result = await shell.execute("ls -la src", reason="test")
+
+    assert result.endswith("[exit_code: 0]")
+    assert len(calls) == 1
+    assert calls[0].argv == ("ls", "-la", "src")
+    assert calls[0].env is not None
+    assert calls[0].env["GIT_CONFIG_COUNT"] == "7"
+    assert calls[0].env["GIT_CONFIG_KEY_2"] == "core.hooksPath"
+    assert calls[0].env["GIT_CONFIG_VALUE_2"] == os.devnull
+    assert "BASH_ENV" in calls[0].env_remove
+    assert "GIT_CONFIG_PARAMETERS" in calls[0].env_remove
+    assert "GIT_CONFIG_KEY_" in calls[0].env_remove_prefixes
+    _assert_host_idle(counts)
+
+
+async def test_sandbox_command_outside_the_boundary_keeps_shell_argv_and_env(
+    runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command that needs approval still runs through the sandbox shell as before."""
+    counts = _spy_host(monkeypatch)
+    calls: list[_ShellCall] = []
+    _patch_run_shell(monkeypatch, calls, SandboxExec(0, "ok", ""))
+    shell = ShellTools(
+        runtime,
+        shell=ShellInfo(name="bash", path="/bin/bash", args=["-c"], version="5.2"),
+        settings=Settings(sandbox_enabled=True),
+    )
+
+    result = await shell.execute("git status --short", reason="test")
+
+    assert result.endswith("[exit_code: 0]")
+    assert len(calls) == 1
+    assert calls[0].argv == _pipe_argv(shell.shell, "git status --short")
+    assert calls[0].env is None
+    assert calls[0].env_remove == ()
+    assert calls[0].env_remove_prefixes == ()
     _assert_host_idle(counts)
 
 

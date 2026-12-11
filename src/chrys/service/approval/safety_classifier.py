@@ -15,10 +15,11 @@ from chrys.service.tools.builtins.shell_filter import approval_shell_words
 
 _SENSITIVE_TARGET_RE = re.compile(
     r"""(?ix)
-    (^|[\s'"`=:/\\])
+    (^|[\s'"`=:/\\*?])
     (
         \.env(?:\.(?!example|sample|template)\w[\w.-]*)?
         | \.envrc
+        | proc[/\\](?:self|thread-self|\d+)[/\\]environ
         | \.git[/\\](?:config(?:\.worktree)?|hooks)
         | \.git-credentials
         | \.config[/\\]git[/\\]credentials
@@ -38,7 +39,7 @@ _SENSITIVE_TARGET_RE = re.compile(
         | bank[_-]?account|credit[_-]?card|card[_-]?number|payment[_-]?method
         | crypto[_-]?wallet|wallet\.dat
     )
-    (?=$|[\s'"`;|&<>/\\])
+    (?=$|[\s'"`;|&<>/\\*?])
     """
 )
 _ENV_DUMP_RE = re.compile(
@@ -47,8 +48,8 @@ _ENV_DUMP_RE = re.compile(
     (
         printenv(?:$|[\s;&|])
         | env(?:$|[\s;&|](?![A-Za-z_][A-Za-z0-9_]*=))
-        | env(?:\s+[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:\\.|[^\s;&|])+))+\s*(?:$|[;&|])
-        | env(?:\s+[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:\\.|[^\s;&|])+))+\s+(?:env|printenv)(?:$|[\s;&|])
+        | env(?:\s+[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:\\.|[^\s;&|])*))+\s*(?:$|[;&|])
+        | env(?:\s+[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:\\.|[^\s;&|])*))+\s+(?:env|printenv)(?:$|[\s;&|])
     )
     """
 )
@@ -88,6 +89,7 @@ _WINDOWS_ENV_REFERENCE_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
 _POSIX_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _POSIX_COMMAND_OPERATORS = frozenset({";", "&", "&&", "|", "|&", "||", "\n"})
 _POSIX_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "tcsh", "csh"})
+_KNOWN_SHELL_NAMES = _POSIX_SHELL_NAMES | frozenset({"", "git_bash", "cmd", "powershell", "pwsh"})
 _POSIX_SHELL_LONG_OPTIONS_WITH_VALUES = frozenset({"--init-file", "--rcfile"})
 _POSIX_SHELL_SHORT_OPTIONS_WITH_VALUES = frozenset({"-O", "-o", "+O", "+o"})
 _SUDO_OPTIONS_WITH_VALUES = frozenset(
@@ -514,9 +516,25 @@ def _dynamic_words_need_review(command: str, shell_name: str) -> bool:
 
 
 def _shell_review_reason(command: str, *, shell_name: str, depth: int) -> ShellReviewReason | None:
-    powershell_env_access = shell_name in ("pwsh", "powershell") and _POWERSHELL_ENV_ACCESS_RE.search(command)
-    posix_env_access = shell_name in ("", "bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "git_bash")
-    windows_env_access = shell_name in ("", "cmd")
+    # An executor whose dialect is unknown (for example an extension's custom
+    # KIND_SHELL tool) still gets every dialect's sensitive-access checks.
+    unknown_shell = shell_name not in _KNOWN_SHELL_NAMES
+    powershell_env_access = (unknown_shell or shell_name in ("pwsh", "powershell")) and (
+        _POWERSHELL_ENV_ACCESS_RE.search(command)
+    )
+    posix_env_access = unknown_shell or shell_name in (
+        "",
+        "bash",
+        "zsh",
+        "fish",
+        "sh",
+        "dash",
+        "ksh",
+        "tcsh",
+        "csh",
+        "git_bash",
+    )
+    windows_env_access = unknown_shell or shell_name in ("", "cmd")
     if (
         _ENV_DUMP_RE.search(command)
         or powershell_env_access
@@ -530,8 +548,20 @@ def _shell_review_reason(command: str, *, shell_name: str, depth: int) -> ShellR
         return ShellReviewReason.UNRESOLVED_SYNTAX
 
     words = approval_shell_words(command, shell_name=shell_name)
-    if words is not None and any(target_may_access_sensitive_data(word) for word, _ in words):
-        return ShellReviewReason.SENSITIVE_TARGET
+    if words is not None:
+        if any(target_may_access_sensitive_data(word) for word, _ in words):
+            return ShellReviewReason.SENSITIVE_TARGET
+        if not any(dynamic for _, dynamic in words):
+            # Quote concatenation hides wrappers and assignments from the raw
+            # text (``en''v``), so classify the words the shell would pass too.
+            normalized = shlex.join(word for word, _ in words)
+            if (
+                _ENV_DUMP_RE.search(normalized)
+                or (posix_env_access and _posix_command_references_sensitive_env(normalized))
+                or (windows_env_access and _windows_command_references_sensitive_env(normalized))
+                or target_may_access_sensitive_data(normalized)
+            ):
+                return ShellReviewReason.SENSITIVE_TARGET
 
     nested_reason = (
         _posix_indirection_review_reason(command, shell_name=shell_name, depth=depth) if posix_env_access else None

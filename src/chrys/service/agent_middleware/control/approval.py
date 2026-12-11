@@ -442,9 +442,20 @@ class ApprovalMiddleware(FunctionMiddleware):
 
         tool_kind = get_tool_kind(context.function) or self._tool_kinds.get(tool_name, "")
         dev_sub_agent_review = self._dev_mode and tool_kind == KIND_SUB_AGENT and mode != ApprovalMode.BYPASS
-        shell_review = (
-            shell_arg_review_reason(context.arguments, shell_name=tool_name) if tool_kind == KIND_SHELL else None
-        )
+        shell_name = ""
+        shell_command = ""
+        approval_safe = None
+        shell_review = None
+        if tool_kind == KIND_SHELL:
+            from chrys.service.tools.builtins.shell import shell_name_for_tool
+            from chrys.service.tools.builtins.shell_filter import classify_shell_for_approval
+
+            raw = context.arguments
+            shell_command = raw.get("command", "") if isinstance(raw, dict) else ""
+            if shell_command:
+                shell_name = shell_name_for_tool(context.function, fallback=tool_name)
+                approval_safe = classify_shell_for_approval(shell_command, shell_name=shell_name)
+            shell_review = shell_arg_review_reason(context.arguments, shell_name=shell_name)
         sensitive_filesystem_read = tool_kind == KIND_FILESYSTEM_READ and path_arg_may_access_sensitive_data(
             context.arguments
         )
@@ -498,26 +509,26 @@ class ApprovalMiddleware(FunctionMiddleware):
                 await call_next()
             return
 
-        # Auto-approve safe read-only shell commands (e.g. ls, cat, grep)
-        # without showing the approval dialog.
-        if tool_kind == KIND_SHELL and shell_review is None:
-            cmd = parsed_args.get("command")
-            if isinstance(cmd, str) and cmd:
-                from chrys.service.tools.builtins.shell_filter import is_safe_readonly_command
-
-                if is_safe_readonly_command(cmd, shell_name=tool_name):
-                    validity.require_valid()
-                    self._decisions.append(
-                        _decision(
-                            request_id="",
-                            tool_name=tool_name,
-                            status="auto_approved",
-                            call_id=call_id,
-                            tool_order=tool_order,
-                        )
+        # Auto-approve only commands the approval-safe classifier can turn into
+        # an exact argv; anything with shell expansion or sensitive access goes
+        # through the normal approval/judge path. This is deliberately separate
+        # from the best-effort ``read_only`` shell filter.
+        if tool_kind == KIND_SHELL and shell_command:
+            if approval_safe is not None and approval_safe.safe and shell_review is None:
+                validity.require_valid()
+                self._decisions.append(
+                    _decision(
+                        request_id="",
+                        tool_name=tool_name,
+                        status="auto_approved",
+                        call_id=call_id,
+                        tool_order=tool_order,
                     )
-                    await call_next()
-                    return
+                )
+                await call_next()
+                return
+            if approval_safe is not None and not approval_safe.safe:
+                _log.debug("Shell command requires approval (%s)", approval_safe.reason)
 
         # Auto-approve file writes inside workspace git repos.
         if (

@@ -208,9 +208,14 @@ _HIDDEN_WORKDIR = (
 )
 _ROOT_MOUNT = "The sandbox cannot mount the filesystem root (/). Use a project directory as the workspace instead."
 _HIDDEN_HOST_PATHS_FEATURE = "hidden_host_paths"
+_CAPABILITIES_PATH = "/api/v1/capabilities"
 _SERVER_CANNOT_HIDE = (
     "The sandbox service at sandbox.url cannot hide the iCode config and session directories, and this "
     "workspace contains one of them. Update the sandbox service, or use a workspace that does not contain them."
+)
+_SERVER_CANNOT_CLEAN_ENV = (
+    "The sandbox service at sandbox.url does not support approval-safe environment cleanup. Update the sandbox "
+    "service, or disable the sandbox for this command."
 )
 # Host trees that must not be bind-mounted merely because the process cwd
 # is there. The account home is added at the call. Comparison is realpath
@@ -401,6 +406,9 @@ async def run_shell(
     linux: bool,
     workspace_root: str | None = None,
     workspace_dirs: Sequence[str] = (),
+    env: dict[str, str] | None = None,
+    env_remove: Sequence[str] = (),
+    env_remove_prefixes: Sequence[str] = (),
 ) -> SandboxExec:
     """Run ``argv`` in the sandbox and return its exit code and output.
 
@@ -419,6 +427,11 @@ async def run_shell(
     When ``workspace_root`` is provided, the read-write mount is that
     session workspace (plus ``workspace_dirs`` outside it), not ``cwd``.
     When it is omitted, the first command cwd remains the writable root.
+    ``env`` overrides only the listed variables for this exec; the sandbox
+    keeps its own base environment for everything else. ``env_remove`` and
+    ``env_remove_prefixes`` drop inherited variables before the overrides are
+    applied, so shell startup hooks and stale Git command-line configuration
+    cannot reach an approval-safe command.
     """
     if not linux:
         raise SandboxError("Sandbox execution is supported only on Linux.")
@@ -437,6 +450,9 @@ async def run_shell(
         timeout_seconds=timeout_seconds,
         workspace_root=workspace_root,
         workspace_dirs=workspace_dirs,
+        env=env,
+        env_remove=env_remove,
+        env_remove_prefixes=env_remove_prefixes,
     )
     if settings.sandbox_url:
         _external_servers[settings.sandbox_url] = settings.sandbox_token
@@ -460,6 +476,9 @@ async def _run_on_server(
     timeout_seconds: int,
     workspace_root: str | None,
     workspace_dirs: Sequence[str],
+    env: dict[str, str] | None,
+    env_remove: Sequence[str],
+    env_remove_prefixes: Sequence[str],
 ) -> SandboxExec:
     from chrys.service.sandbox.client import connect
 
@@ -468,9 +487,14 @@ async def _run_on_server(
     # for a configured URL and is off for the bundled server this process started.
     http_timeout = float(timeout_seconds) + _HTTP_TIMEOUT_SLACK_SECONDS
     async with connect(base_url, token, http_timeout, trust_env=trust_env) as client:
-        hides = await _require_health(client)
+        features = await _require_health(client)
+        hides = _HIDDEN_HOST_PATHS_FEATURE in features
         if not hides and server_key != _BUNDLED_SERVER_KEY:
             _reject_unhidden_private_dirs(cwd, workspace_root, workspace_dirs)
+        if (env_remove or env_remove_prefixes) and not await _supports_env_remove(client):
+            # An older service ignores the removal fields, which would run an
+            # approval-safe command with the inherited startup hooks intact.
+            raise SandboxError(_SERVER_CANNOT_CLEAN_ENV)
         sandbox_id, workdir, remaining = await _sandbox_for_command(
             client,
             cwd,
@@ -483,7 +507,17 @@ async def _run_on_server(
         # with no await before the release.
         try:
             try:
-                return await _exec(client, sandbox_id, argv, workdir, timeout_seconds, remaining)
+                return await _exec(
+                    client,
+                    sandbox_id,
+                    argv,
+                    workdir,
+                    timeout_seconds,
+                    remaining,
+                    env=env,
+                    env_remove=env_remove,
+                    env_remove_prefixes=env_remove_prefixes,
+                )
             except asyncio.CancelledError:
                 await _stop_on_cancel(sandbox_id)
                 raise
@@ -492,13 +526,33 @@ async def _run_on_server(
                 await _delete_sandbox(client, sandbox_id)
 
 
-async def _require_health(client: httpx.AsyncClient) -> bool:
-    """Raise unless the server is healthy; return whether it hides ``hidden_host_paths``."""
+async def _require_health(client: httpx.AsyncClient) -> frozenset[str]:
+    """Raise unless the server is healthy; return the feature names it advertises."""
     payload = _json_object(await client.get("/health"))
     if payload.get("status") != "ok":
         raise SandboxError("Sandbox server health is not ok.")
     features = payload.get("features")
-    return isinstance(features, list) and _HIDDEN_HOST_PATHS_FEATURE in features
+    if not isinstance(features, list):
+        return frozenset()
+    return frozenset(feature for feature in features if isinstance(feature, str))
+
+
+async def _supports_env_remove(client: httpx.AsyncClient) -> bool:
+    """Whether the server's default runtime implements both removal fields.
+
+    Older services answered 404 or 405 and ignored the fields in an exec
+    request, which would run an approval-safe command without cleanup.
+    """
+    response = await client.get(_CAPABILITIES_PATH)
+    if response.status_code in {404, 405}:
+        return False
+    payload = _json_object(response)
+    runtime = payload.get("default_runtime")
+    capabilities = payload.get("exec_env_remove")
+    if not isinstance(runtime, str) or not isinstance(capabilities, dict):
+        return False
+    fields = capabilities.get(runtime)
+    return isinstance(fields, list) and {"env_remove", "env_remove_prefixes"} <= set(fields)
 
 
 def _reject_unhidden_private_dirs(cwd: str, workspace_root: str | None, workspace_dirs: Sequence[str]) -> None:
@@ -839,17 +893,28 @@ async def _exec(
     workdir: str,
     timeout_seconds: int,
     remaining: float,
+    *,
+    env: dict[str, str] | None = None,
+    env_remove: Sequence[str] = (),
+    env_remove_prefixes: Sequence[str] = (),
 ) -> SandboxExec:
     command_timeout = _exec_timeout_seconds(timeout_seconds, remaining)
+    body: dict[str, object] = {
+        "command": list(argv),
+        "workdir": workdir,
+        "timeout_seconds": command_timeout,
+    }
+    if env:
+        body["env"] = dict(env)
+    if env_remove:
+        body["env_remove"] = list(env_remove)
+    if env_remove_prefixes:
+        body["env_remove_prefixes"] = list(env_remove_prefixes)
     payload = _json_object(
         await _post_json(
             client,
             f"{_sandbox_path(sandbox_id)}/exec",
-            {
-                "command": list(argv),
-                "workdir": workdir,
-                "timeout_seconds": command_timeout,
-            },
+            body,
             timeout=remaining + _HTTP_TIMEOUT_SLACK_SECONDS,
         )
     )
