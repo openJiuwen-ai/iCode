@@ -392,7 +392,10 @@ def _is_safe_awk(args: list[str]) -> bool:
     return (
         _AWK_FIELD_PRINT_SCRIPT_RE.fullmatch(script) is not None
         and not script.startswith("-")
-        and all(not file_arg.startswith("-") for file_arg in args[1:])
+        and all(
+            not file_arg.startswith("-") and _ENV_ASSIGNMENT_RE.fullmatch(file_arg) is None
+            for file_arg in args[1:]
+        )
     )
 
 
