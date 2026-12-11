@@ -362,6 +362,13 @@ class LiveTranscriptRenderer:
         if current is None and self._streamed_answer is not None and self._streamed_answer.is_provisional:
             current = self._streamed_answer
         if current is not None and segment_id in current.segment_ids:
+            if (
+                self._current_agent_msg is None
+                and self._process is not None
+                and text.strip()
+                and await self._process.resume_answer_after_injection(current)
+            ):
+                self._current_agent_msg = current
             current.append_text(text)
             self._ui.schedule_anchor_sync()
             return

@@ -46,6 +46,8 @@ class ProcessHost(Protocol):
 
     async def place_transcript_entry(self, widget: Widget, anchor: Widget, *, before: bool = False) -> bool: ...
 
+    async def move_transcript_entry_to_turn_end(self, widget: Widget) -> bool: ...
+
     def transcript_occurrence(self, widget: Widget) -> int | None: ...
 
     def record_transcript_occurrences(self, widgets: Iterable[Widget]) -> None: ...
@@ -805,6 +807,22 @@ class ProcessController:
         elif row is not None and self._active_row is row:
             self._host.process_members_changed()
         return mounted
+
+    async def resume_answer_after_injection(self, answer: AgentMessage) -> bool:
+        """Move continuing text below the instruction that arrived while it was streaming."""
+        start = self._segment_start
+        owner = self.owner_of(answer)
+        if (
+            not isinstance(start, UserMessage)
+            or not start.is_injection
+            or start.parent is not self._host
+            or not isinstance(owner, LiveProcessRow)
+            or not owner.sealed_before_injection
+            or owner.answering is not answer
+        ):
+            return False
+        self.clear_answer_preview(answer)
+        return await self._host.move_transcript_entry_to_turn_end(answer)
 
     def clear_answer_preview(self, answer: AgentMessage, *, reveal: bool = True) -> None:
         """Detach *answer* from the row that still shows it as a preview."""

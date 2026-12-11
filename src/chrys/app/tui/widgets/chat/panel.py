@@ -735,6 +735,18 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
             await self.mount(widget, before=anchor if before else None, after=None if before else anchor)
         return widget.parent is self and not widget._pruning
 
+    async def move_transcript_entry_to_turn_end(self, widget: Widget) -> bool:
+        """Move resumed activity to the end in both live display and later fold planning."""
+        entries = self.current_turn_children()
+        if widget not in entries:
+            return False
+        last = entries[-1]
+        if widget is not last and not await self.place_transcript_entry(widget, last):
+            return False
+        self._transcript_occurrences[widget] = next(_transcript_seq_counter)
+        self._sync_waiting_row()
+        return True
+
     def on_tool_group_process_state_changed(self, event: ToolGroup.ProcessStateChanged) -> None:
         event.stop()
         if self._process_controller.owner_of(event.group) is None:
