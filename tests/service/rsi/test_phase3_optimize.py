@@ -442,6 +442,16 @@ def test_synthesize_passing_case_keeps_regexes_valid(tmp_path: Path) -> None:
             ),
             "foo bar status details result format",
         ),
+        # The mirrored declaration also passes: the reversed regex-first
+        # candidate puts the unanchored literal before its anchored counterpart,
+        # which would otherwise swallow ``foo`` as a substring of ``^foo``.
+        (
+            ScriptExpect(
+                response_contains=("bar", "status", "details", "result", "format"),
+                response_regex=("^foo", "foo"),
+            ),
+            "foo bar status details result format",
+        ),
     ],
 )
 def test_synthesize_passing_case_reorders_segments(

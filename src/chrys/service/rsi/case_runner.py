@@ -303,5 +303,9 @@ def _candidate_orderings(contains: list[str], patterns: list[str]) -> Iterator[s
         yield _compose_segments([*reversed(contains_segments), *regex_segments], fallback=fallback)
         yield _compose_segments([*reversed(contains_segments), *reversed(regex_segments)], fallback=fallback)
         # An anchored regex can only pass when its literal precedes the contains
-        # text; emit one regex-first composition per fallback for that ordering.
+        # text; emit one regex-first composition per fallback. The declaration
+        # order suffices when the unanchored literal comes first, but the
+        # mirrored declaration (e.g. ("^foo", "foo")) needs the reversal so the
+        # anchored pattern does not swallow its plain counterpart as a substring.
         yield _compose_ordered([*regex_segments, *contains_segments], fallback=fallback)
+        yield _compose_ordered([*reversed(regex_segments), *contains_segments], fallback=fallback)
