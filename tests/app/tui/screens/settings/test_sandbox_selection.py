@@ -43,7 +43,9 @@ async def test_common_selection_hides_legacy_switch_and_remains_startable(backen
     app = Host()
     async with app.run_test(size=(100, 46)) as pilot:
         dialog = await _open(pilot, ports, initial_tab="safety")
-        row = _rows(dialog)["sandbox.files.enabled"]
+        rows = _rows(dialog)
+        assert "sandbox.enabled" not in rows
+        row = rows["sandbox.files.enabled"]
         checkbox = row.query_one(Checkbox)
         assert row.display is False
         assert checkbox.disabled is True

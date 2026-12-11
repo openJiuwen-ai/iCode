@@ -241,8 +241,9 @@ def route_restart_settings(
     the freeze gives.
 
     Also returns the dotted keys whose newly loaded value was deferred — the
-    list a frontend needs to say "saved, takes effect after restart". A no-op
-    before bootstrap, like the freeze it composes.
+    list a frontend needs to say "saved, takes effect after restart". For the
+    sandbox backend, deferral tracks the resolved selection across current and
+    legacy spellings. A no-op before bootstrap, like the freeze it composes.
     """
     if _installed is None:
         return candidate, ()
@@ -275,8 +276,10 @@ def route_restart_settings(
     )
     # A pending backend change is one transaction: do not feed the old backend
     # the new backend's URL, network policy, enable bit or rejection seals.
+    requested_backend = candidate.requested_sandbox_backend
     backend_change = (
         candidate_selection.backend != running_selection.backend
+        or (requested_backend is not None and requested_backend != running_selection.backend)
         or bool(candidate_selection.problem)
         or "sandbox.backend" in candidate.sealed_keys
     )
@@ -307,8 +310,12 @@ def route_restart_settings(
     deferred = tuple(
         entry.key
         for name, entry in specs.items()
-        if (entry.apply is Apply.RESTART or name in conditional_names) and routed_values[name] != candidate_values[name]
+        if entry.key != "sandbox.backend"
+        and (entry.apply is Apply.RESTART or name in conditional_names)
+        and routed_values[name] != candidate_values[name]
     )
+    if backend_change:
+        deferred = ("sandbox.backend", *deferred)
     return routed, deferred
 
 

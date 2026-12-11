@@ -124,9 +124,8 @@ async def test_failed_settings_reload_keeps_workspace_baseline(
     assert tracker.baseline == baseline
 
 
-@pytest.mark.parametrize("manual", [False, True])
 async def test_fork_selection_survives_rejected_reload_until_settings_are_installed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from chrys.foundation import guard
     from chrys.foundation.config.process_env import freeze_process_env
@@ -150,7 +149,7 @@ async def test_fork_selection_survives_rejected_reload_until_settings_are_instal
         raise RuntimeError("rebuild failed before install")
 
     monkeypatch.setattr(engine.lifecycle, "start", reject_rebuild)
-    event = SettingsReload(manual=manual, reload_sandbox=not manual)
+    event = SettingsReload(manual=True, session_id=engine.session_id)
     with pytest.raises(RuntimeError, match="rebuild failed before install"):
         await engine._on_settings_reload(event)
 
@@ -162,6 +161,42 @@ async def test_fork_selection_survives_rejected_reload_until_settings_are_instal
 
     assert engine.settings.sandbox_enabled is False
     assert load_settings(workdir=tmp_path).settings.sandbox_enabled is False
+
+
+@pytest.mark.parametrize("backend", ["process", "invalid"])
+async def test_settings_only_reload_keeps_fork_selection_if_backend_cannot_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = user_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plant_owner_only_bytes(path, b"sandbox.enabled: false\nsandbox.url: http://127.0.0.1:9876\n")
+    inherited = SandboxSelection("jiuwenbox", True)
+    monkeypatch.setattr(guard, "_fork_selection", inherited)
+    freeze_process_env()
+    loaded = load_settings()
+    install_process_settings(loaded)
+    bus = EventBus()
+    warnings = await capture_events(bus, Warning)
+    engine = assemble_agent_engine(bus, loaded_settings=loaded)
+    path.write_text(f"sandbox.backend: {backend}\nsandbox.enabled: true\n", encoding="utf-8")
+    event = SettingsReload(manual=True, session_id=engine.session_id)
+
+    await engine._on_settings_reload(event)
+
+    assert engine.settings.sandbox_enabled is True
+    assert engine.settings.sandbox_url == "http://127.0.0.1:9876"
+    assert guard.startup_fork_selection() == inherited
+    assert load_settings(workdir=tmp_path).settings.sandbox_enabled is True
+    if backend == "invalid":
+        rejected = [event for event in warnings if event.code == "setting_rejected"]
+        assert len(rejected) == 1
+        assert all(text in rejected[0].message for text in ("sandbox.backend", "jiuwenbox", "process"))
 
 
 async def test_settings_reload_with_missing_registry_entry_reuses_active_profile(

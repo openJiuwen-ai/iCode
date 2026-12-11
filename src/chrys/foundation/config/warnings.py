@@ -203,7 +203,9 @@ def warning_display_message(warning: SettingsWarning) -> MessageRef:
     definition = _REASON_MESSAGES[reason]
     source = setting_source_label(warning.key, warning.origin)
     if reason is CoerceReason.NOT_A_CHOICE:
-        return definition.bind(source=source, raw=outcome.raw, choices=DisplaySequence(outcome.choices))
+        # Some selectors accept an empty value as unset.
+        choices = DisplaySequence(choice if choice.strip() else repr(choice) for choice in outcome.choices)
+        return definition.bind(source=source, raw=outcome.raw, choices=choices)
     if reason in (CoerceReason.BELOW_MINIMUM, CoerceReason.ABOVE_MAXIMUM):
         return definition.bind(source=source, raw=outcome.raw, limit=_render_limit(outcome.limit))
     if reason in (CoerceReason.NOT_ALLOWED_IN_WORKDIR, CoerceReason.DUPLICATE_YAML_KEY):

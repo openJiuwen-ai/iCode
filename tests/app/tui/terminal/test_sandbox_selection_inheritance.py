@@ -503,9 +503,9 @@ fake_lifecycle = SimpleNamespace(
 )
 staged = asyncio.run(SessionLifecycle.stage_workspace_settings(fake_lifecycle, str(other_ws)))
 handle.install(staged)
-# Staging a Settings panel reload reads YAML while ordinary loads still inherit.
-candidate_panel = load_settings(workdir=other_ws, apply_fork_selection=False)
-panel_reloaded, panel_deferred = route_restart_settings(candidate_panel, handle.base)
+# Preparing an explicit reload reads YAML while ordinary loads still inherit.
+candidate_reload = load_settings(workdir=other_ws, manual_reload=True)
+reloaded, deferred = route_restart_settings(candidate_reload, handle.base)
 after_candidate_switch = load_settings(workdir=third_ws)
 print(json.dumps({
     "startup_enabled": bootstrap.loaded.settings.sandbox_enabled,
@@ -513,10 +513,10 @@ print(json.dumps({
     "direct_switch_layer": direct_switch.source_for("sandbox.enabled").layer.name,
     "after_restore_enabled": staged.settings.sandbox_enabled,
     "after_restore_layer": staged.source_for("sandbox.enabled").layer.name,
-    "after_panel_reload_enabled": panel_reloaded.settings.sandbox_enabled,
-    "after_panel_reload_layer": panel_reloaded.source_for("sandbox.enabled").layer.name,
+    "after_explicit_reload_enabled": reloaded.settings.sandbox_enabled,
+    "after_explicit_reload_layer": reloaded.source_for("sandbox.enabled").layer.name,
     "after_candidate_switch_enabled": after_candidate_switch.settings.sandbox_enabled,
-    "panel_deferred": list(panel_deferred),
+    "deferred": list(deferred),
 }))
 """
 
@@ -555,7 +555,7 @@ def test_forked_jiuwenbox_window_keeps_inherited_value_across_initial_restore_un
     assert result["direct_switch_layer"] == "CLI"
     assert result["after_restore_enabled"] is True
     assert result["after_restore_layer"] == "CLI"
-    assert result["after_panel_reload_enabled"] is False
-    assert result["after_panel_reload_layer"] == "USER"
+    assert result["after_explicit_reload_enabled"] is False
+    assert result["after_explicit_reload_layer"] == "USER"
     assert result["after_candidate_switch_enabled"] is True
-    assert result["panel_deferred"] == []
+    assert result["deferred"] == []

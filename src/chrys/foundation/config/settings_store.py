@@ -83,6 +83,7 @@ from chrys.foundation.config.yaml_store import (
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef
 from chrys.foundation.models.workspace import path_identity
 from chrys.foundation.platform.runtime_paths import same_path
+from chrys.foundation.sandbox.selection import SandboxBackend, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +208,12 @@ class LoadedSettings:
 
     Set only on a manual reload's candidate. These are the choices the load may
     have overtaken: see :meth:`SettingsHandle.confirmed_overrides`.
+    """
+
+    requested_sandbox_backend: str | None = None
+    """When a fork snapshot masks the configuration, the backend requested before that overlay.
+
+    An empty string marks a rejected or conflicting backend request.
     """
 
     def overlay(self, layer: Source, **values: Any) -> LoadedSettings:
@@ -551,13 +558,31 @@ class SettingsHandle:
         self._effective = self._compose(self._base, self._session)
 
 
+def _apply_legacy_process_file_flag(
+    values: dict[str, Any], provenance: dict[str, SettingOrigin], sealed: set[str], pins: Mapping[str, Any]
+) -> None:
+    # With an explicit process backend, the legacy startup switch controls
+    # that backend's common enable bit too (the same precedence as decide()).
+    # Rejection seals remain intact: an invalid common selector is never healed
+    # by a legacy override.
+    file_origin = provenance.get("sandbox.files.enabled")
+    if (
+        values.get("sandbox_backend") == "process"
+        and file_origin is not None
+        and file_origin.layer in {Source.CLI, Source.ENV}
+        and "sandbox_enabled" not in pins
+        and "sandbox.enabled" not in sealed
+    ):
+        values["sandbox_enabled"] = values["sandbox_files_enabled"]
+        provenance["sandbox.enabled"] = file_origin
+
+
 def load_settings(
     *,
     workdir: Path | None = None,
     eval_context: EvalContext = DEFAULT_EVAL_CONTEXT,
     env: Mapping[str, str] | None = None,
     manual_reload: bool = False,
-    apply_fork_selection: bool = True,
     session_scoped_model: bool = False,
     session_default_model: SessionDefaultModel | None = None,
     **pins: Any,
@@ -576,9 +601,8 @@ def load_settings(
             it afterwards would arrive after the verdicts it informs.
         env: Environment to read instead of ``os.environ``. Tests inject here;
             production passes nothing.
-        manual_reload: Read the files strictly and judge an external model edit.
-        apply_fork_selection: Use the inherited startup snapshot on ordinary loads.
-            A reload can read YAML without consuming the snapshot until it commits.
+        manual_reload: Read the files strictly, judge an external model edit and
+            read the sandbox selection without the inherited fork overlay.
         session_scoped_model: With ``manual_reload``, decide the default model
             for this session from the launch and the file, without reading or
             racing the process pointer.
@@ -690,12 +714,20 @@ def load_settings(
                         )
                     )
 
+    requested_sandbox_backend = None
     if real_process:
         from chrys.foundation import guard
-        from chrys.foundation.sandbox.selection import SandboxBackend
 
         fork_selection = guard.startup_fork_selection()
-        if fork_selection is not None and not manual_reload and apply_fork_selection:
+        if fork_selection is not None and not manual_reload:
+            # Restart routing needs the request before the inherited selector masks it.
+            _apply_legacy_process_file_flag(values, provenance, sealed, pins)
+            requested = select_backend(
+                backend=values.get("sandbox_backend", ""),
+                enabled=values.get("sandbox_enabled", False),
+                files_enabled=values.get("sandbox_files_enabled", False),
+            )
+            requested_sandbox_backend = "" if requested.problem or "sandbox.backend" in sealed else requested.backend
             # Apply the forked window's inherited startup snapshot across
             # startup and ordinary workspace switches without exporting
             # CHRYS_SANDBOX_* env vars, while letting explicit reloads read YAML.
@@ -718,20 +750,7 @@ def load_settings(
                 values["sandbox_files_enabled"] = flag
                 provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
 
-    # With an explicit process backend, the legacy startup switch controls
-    # that backend's common enable bit too (the same precedence as decide()).
-    # Rejection seals remain intact: an invalid common selector is never healed
-    # by a legacy override.
-    file_origin = provenance.get("sandbox.files.enabled")
-    if (
-        values.get("sandbox_backend") == "process"
-        and file_origin is not None
-        and file_origin.layer in {Source.CLI, Source.ENV}
-        and "sandbox_enabled" not in pins
-        and "sandbox.enabled" not in sealed
-    ):
-        values["sandbox_enabled"] = values["sandbox_files_enabled"]
-        provenance["sandbox.enabled"] = file_origin
+    _apply_legacy_process_file_flag(values, provenance, sealed, pins)
 
     # The frontend's retry policy is a property of how Chrys was launched, not
     # a configured value, so it never appears in any file and is never saved.
@@ -780,6 +799,7 @@ def load_settings(
     return LoadedSettings(
         settings=settings,
         workdir_identity=workdir_identity,
+        requested_sandbox_backend=requested_sandbox_backend,
         file_values=file_values,
         file_model=file_model,
         model_edit=edit,

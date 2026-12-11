@@ -711,7 +711,6 @@ class RuntimeControls:
         release_pin = False
         old_effective = self._settings_handle.loaded
         old_loaded = self._settings_handle.base
-        reload_sandbox = event.manual or event.reload_sandbox
         session = (
             self._settings_handle.session_values
             if event.manual
@@ -741,7 +740,6 @@ class RuntimeControls:
                     load_settings,
                     workdir=self._session_workdir(),
                     eval_context=self._reload_eval_context(),
-                    apply_fork_selection=not reload_sandbox,
                     **pins,
                 )
                 if event.manual:
@@ -769,7 +767,6 @@ class RuntimeControls:
                                 load_settings,
                                 workdir=self._session_workdir(),
                                 eval_context=self._reload_eval_context(),
-                                apply_fork_selection=False,
                                 **unpinned,
                             ),
                             confirmed_overrides=confirmed,
@@ -789,6 +786,11 @@ class RuntimeControls:
                     reattribute_command_line(candidate, old_loaded),
                     old_loaded,
                 )
+                consume_fork_selection = event.manual and not {
+                    "sandbox.backend",
+                    "sandbox.enabled",
+                    "sandbox.files.enabled",
+                }.intersection(deferred_keys)
                 # A reload is the moment a user finds out their edit did not take.
                 # Startup already reports these; dropping them here would make the
                 # same bad value silent from the second read onwards.
@@ -905,7 +907,7 @@ class RuntimeControls:
                     if self._settings_handle.base is not old_loaded:
                         # Retire an inherited selection only when the explicit change lands,
                         # including a rebuild that fails after installing it.
-                        if reload_sandbox:
+                        if consume_fork_selection:
                             guard.clear_fork_selection()
                         if release_pin:
                             self._session.model_profile_pinned = False
@@ -924,7 +926,7 @@ class RuntimeControls:
                         await finish_close(asyncio.create_task(asyncio.to_thread(profiles.normalize)))
                         profiles.check_versions()
                     self._settings_handle.install_prepared(self._settings_handle.prepare(loaded, session=session))
-                    if reload_sandbox:
+                    if consume_fork_selection:
                         guard.clear_fork_selection()
                     if release_pin:
                         self._session.model_profile_pinned = False

@@ -424,8 +424,12 @@ async def test_no_file_edit_preserves_the_model_used_by_the_next_request(agent_e
         assert get_model_pointer()[0] == session.builds.profiles[-1] == expected
 
 
-@pytest.mark.parametrize("explicit_reload", ["command", "sandbox-panel"])
-async def test_forked_window_keeps_sandbox_until_explicit_change(agent_engine, tmp_path, monkeypatch, explicit_reload):
+@pytest.mark.parametrize(
+    "document",
+    [b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n", b"sandbox.enabled: false\n"],
+    ids=["named-backend", "legacy-switch"],
+)
+async def test_forked_window_keeps_sandbox_until_explicit_reload(agent_engine, tmp_path, monkeypatch, document):
     from chrys.foundation import guard
     from chrys.foundation.config.process_settings import install_process_settings
     from chrys.foundation.config.settings_store import load_settings
@@ -433,7 +437,7 @@ async def test_forked_window_keeps_sandbox_until_explicit_change(agent_engine, t
     from tests.support.secure_files import plant_owner_only_bytes
 
     path = settings_path()
-    plant_owner_only_bytes(path, b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n")
+    plant_owner_only_bytes(path, document)
     monkeypatch.setattr(guard, "_fork_selection", SandboxSelection("jiuwenbox", True))
     activate_model_profile(MAIN_MODEL)
     loaded = load_settings()
@@ -455,15 +459,91 @@ async def test_forked_window_keeps_sandbox_until_explicit_change(agent_engine, t
         assert session.engine.settings.session_title_auto is False
         assert session.engine.settings.sandbox_enabled is True
 
-        if explicit_reload == "command":
-            await reload_report(session)
-        else:
-            coordinator.schedule_persist({"sandbox.enabled": False})
-            coordinator.on_dialog_closed()
-            assert await coordinator.wait_for_finalize(coordinator.finalize_failures) is None
+        await reload_report(session)
 
         assert session.engine.settings.sandbox_enabled is False
         assert load_settings(workdir=tmp_path).settings.sandbox_enabled is False
+
+
+@pytest.fixture
+def forked_remote_sandbox(monkeypatch):
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = settings_path()
+    plant_owner_only_bytes(
+        path,
+        b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\nsandbox.url: http://127.0.0.1:9876\n"
+        b"sandbox.token: fixture-token\nsandbox.network: offline\n",
+    )
+    monkeypatch.setattr(guard, "_fork_selection", SandboxSelection("jiuwenbox", True))
+    activate_model_profile(MAIN_MODEL)
+    loaded = load_settings()
+    install_process_settings(loaded)
+    return path, loaded.settings
+
+
+@pytest.mark.parametrize("entrypoint", ["model-picker", "workspace", "unrelated-setting"])
+async def test_forked_window_keeps_remote_sandbox_during_pending_backend_change(
+    agent_engine, tmp_path, monkeypatch, forked_remote_sandbox, entrypoint
+):
+    path, initial = forked_remote_sandbox
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial) as session:
+        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: true\n")
+        if entrypoint == "model-picker":
+            await session.main._config_actions.on_model_picked(FAST_MODEL)
+            assert get_model_pointer()[0] == session.builds.profiles[-1] == FAST_MODEL
+            current = session.engine.settings
+        elif entrypoint == "workspace":
+            staged = await session.engine.lifecycle.stage_workspace_settings(str(tmp_path))
+            current = staged.settings
+        else:
+            coordinator = session.main._settings_coordinator()
+            coordinator.schedule_persist({"session.title.auto": False})
+            coordinator.on_dialog_closed()
+            assert await coordinator.wait_for_finalize(coordinator.finalize_failures) is None
+            assert session.engine.settings.session_title_auto is False
+            current = session.engine.settings
+
+        assert (current.sandbox_backend, current.sandbox_enabled) == ("jiuwenbox", True)
+        assert (current.sandbox_url, current.sandbox_token, current.sandbox_network) == (
+            initial.sandbox_url,
+            initial.sandbox_token,
+            initial.sandbox_network,
+        )
+
+
+async def test_deferred_backend_reload_keeps_the_fork_selection(
+    agent_engine, tmp_path, monkeypatch, forked_remote_sandbox
+):
+    from chrys.foundation import guard
+
+    path, initial = forked_remote_sandbox
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial) as session:
+        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: true\n")
+        report = await reload_report(session)
+        assert "sandbox.backend" in report["controls.settings_restart_required"]
+        assert session.engine.settings.sandbox_url == initial.sandbox_url
+        assert session.engine.settings.sandbox_enabled is True
+
+        path.write_bytes(
+            b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\nsandbox.url: http://127.0.0.1:9877\n"
+            b"sandbox.token: next-token\nsandbox.network: guarded\n"
+        )
+        await session.main._config_actions.on_model_picked(FAST_MODEL)
+        assert get_model_pointer()[0] == session.builds.profiles[-1] == FAST_MODEL
+        assert session.engine.settings.sandbox_enabled is True
+        assert guard.startup_fork_selection() is not None
+
+        await reload_report(session)
+        assert session.engine.settings.sandbox_enabled is False
+        assert guard.startup_fork_selection() is None
+        assert session.engine.settings.sandbox_url == "http://127.0.0.1:9877"
+        assert session.engine.settings.sandbox_token == "next-token"
+        assert session.engine.settings.sandbox_network == "guarded"
 
 
 @pytest.mark.parametrize("during_flush", [False, True], ids=["awaiting-finalizer", "flushing-writes"])
