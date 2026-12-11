@@ -198,6 +198,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         # the transcript after a new interrupt card has mounted.
         self._retry_settled_status: ReferenceType[Widget] | None = None
         self._retry_settled_status_captured = False
+        self._continuing_interrupted_turn = False
         self._tool_registry = ToolGroupRegistry(
             self,
             self,
@@ -564,6 +565,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         self._sync_waiting_row()
 
     def set_retry_admission_status(self, status: MessageRef | None) -> None:
+        if status is not None:
+            captured = self._retry_settled_status
+            self._continuing_interrupted_turn = captured is not None and isinstance(captured(), InterruptedMessage)
         self._process_controller.set_retry_admission_status(status)
         self._sync_waiting_row()
 
@@ -579,7 +583,10 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         resuming = process.retry_admission_status is not None or (
             self.agent_running and process.resume_status is not None
         )
-        if not resuming and self._turn_waits():
+        if not resuming:
+            self._continuing_interrupted_turn = False
+        expanded_continue = self._continuing_interrupted_turn and process.expanded_resume_title
+        if (not resuming or expanded_continue) and self._turn_waits():
             if not row.display and self._waiting_row_timer is None:
                 self._waiting_row_moment += 1
                 self._waiting_row_timer = self.set_timer(
@@ -589,7 +596,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         if self._waiting_row_timer is not None:
             self._waiting_row_timer.stop()
             self._waiting_row_timer = None
-        if resuming and not process.has_active_title:
+        if resuming and not expanded_continue and not process.has_active_title:
             row.display = True
         elif row.display:
             # The rows it gives up go in the layout that hides it, as a fold's do.
@@ -612,7 +619,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
             return False
         last: Widget | None = None
         latest = 0
-        if (row := self._process_controller.waiting_live_row()) is not None:
+        process = self._process_controller
+        expanded_continue = self._continuing_interrupted_turn and process.expanded_resume_title
+        if (row := process.waiting_live_row(expanded_continue=expanded_continue)) is not None:
             last, latest = row, self._waiting_occurrence(row)
 
         # Completed segments can reorder an answer after their activity. Check the last two candidates.
@@ -777,6 +786,8 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
             block.requested_collapsed = not block.requested_collapsed
             block.try_finalize_fold()
         self.process_members_changed()
+        if self._continuing_interrupted_turn:
+            self._sync_waiting_row()
 
     def pause_following(self) -> None:
         """Hold the view while the user opens transcript content to read it."""

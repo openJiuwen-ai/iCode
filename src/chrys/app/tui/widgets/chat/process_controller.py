@@ -146,7 +146,7 @@ class ProcessController:
         self._host = host
         self.resume_status: MessageRef | None = None
         self.retry_admission_status: MessageRef | None = None
-        self._pending_resume_title: ProcessBlock | ThinkingMessage | AgentMessage | None = None
+        self._retry_admission_section: _StoppedSection | None = None
         self._completed: WeakSet[Widget] = WeakSet()
         self._blocks: WeakSet[ProcessBlock] = WeakSet()
         self._standalone_steps: WeakSet[Widget] = WeakSet()
@@ -189,14 +189,19 @@ class ProcessController:
     def new_members_collapsed(self) -> bool:
         return self._active_row is None or self._active_row.collapsed
 
-    def waiting_live_row(self) -> LiveProcessRow | None:
+    def waiting_live_row(self, *, expanded_continue: bool) -> LiveProcessRow | None:
         """Only the last section can cover the wait at the end of the turn."""
         if not self._live_rows:
             return None
         row = self._live_rows[-1]
-        if (row.collapsed or row.resumed) and row.display and row.parent is self._host:
+        if row.parent is not self._host or not row.display:
+            return None
+        if row.collapsed:
             return row
-        return None
+        # An expanded lone thought or intermediate reply can wait on its own.
+        if expanded_continue and len(row.members) == 1 and folds_with_turn(row.members[0]):
+            return None
+        return row if row.resumed else None
 
     def set_resume_status(self, status: MessageRef | None) -> None:
         if self.resume_status != status:
@@ -207,23 +212,43 @@ class ProcessController:
     def set_retry_admission_status(self, status: MessageRef | None) -> None:
         """Show the resume status on the stopped title while Continue is awaiting admission."""
         self.retry_admission_status = status
-        if self._pending_resume_title is not None:
-            self._pending_resume_title.set_resume_status(None)
-            self._pending_resume_title = None
+        if (previous := self._retry_admission_section) is not None:
+            self._set_stopped_resume_status(previous, None)
+        self._retry_admission_section = None
         if status is None:
             return
         widgets = self._turn_occurrences()
         section = self._find_stopped_section(widgets, self._stopped_reply(widgets))
-        if section is not None and section.retained_reply is None:
+        if section is not None:
+            self._retry_admission_section = section
+            self._set_stopped_resume_status(section, status)
+
+    @staticmethod
+    def _set_stopped_resume_status(section: _StoppedSection, status: MessageRef | None) -> None:
+        title = section.title
+        if section.retained_reply is None and (isinstance(title, ProcessBlock) or folds_with_turn(title)):
+            title.set_resume_status(status)
+
+    @property
+    def expanded_resume_title(self) -> bool:
+        """Whether the visible section being continued is open, including above a kept reply."""
+        if (row := self._active_row) is not None and row.parent is self._host and row.display:
+            return not row.collapsed
+        if (section := self._retry_admission_section) is not None:
             title = section.title
-            if isinstance(title, ProcessBlock) or folds_with_turn(title):
-                self._pending_resume_title = title
-                title.set_resume_status(status)
+            return title.parent is self._host and title.display and not title.collapsed
+        return False
 
     @property
     def has_active_title(self) -> bool:
-        if (title := self._pending_resume_title) is not None and title.parent is self._host and title.display:
-            return True
+        if (section := self._retry_admission_section) is not None and section.retained_reply is None:
+            title = section.title
+            if (
+                title.parent is self._host
+                and title.display
+                and (isinstance(title, ProcessBlock) or folds_with_turn(title))
+            ):
+                return True
         row = self._active_row
         return row is not None and row.parent is self._host and row.display and self._retained_reply_after(row) is None
 
@@ -454,8 +479,8 @@ class ProcessController:
     async def resume_replayed_title(self) -> None:
         """Project a late title while admission waits, or merge it into the accepted continuation."""
         if (status := self.retry_admission_status) is not None:
-            title = self._pending_resume_title
-            if title is None or not title.is_attached:
+            section = self._retry_admission_section
+            if section is None or section.retained_reply is not None or not section.title.is_attached:
                 self.set_retry_admission_status(status)
             return
         if not self._live_rows or not (row := self._live_rows[0]).settled:

@@ -313,9 +313,24 @@ async def test_continue_shows_waiting_feedback_until_new_activity(tmp_path: Path
             # An open section keeps its own title; only the folded line shows the resume label.
             assert row.render().plain.strip().startswith("▾ ")
             assert ("tool call" if previous == "stopped-process" else "Activity") in row.render().plain
-            assert panel.query_one(ThinkingMessage).display
+            thought = panel.query_one(ThinkingMessage)
+            assert thought.display
+            if previous == "thinking-only":
+                await wait_for(
+                    lambda: waiting.display and waiting.region.y >= thought.region.bottom,
+                    pilot=pilot,
+                    description="the continued lone thought waits on an ordinary line below its details",
+                )
+                assert waiting.styles.border_left[0] == "solid"
+            else:
+                assert not waiting.display
+
             await click_when_settled(pilot, row)
             assert row.render().plain.strip() == "▸ Resuming"
+            assert not waiting.display
+            if previous == "thinking-only":
+                await click_when_settled(pilot, row)
+                await wait_for(lambda: waiting.display, pilot=pilot, description="the reopened section shows the dot")
         else:
             assert waiting.display and waiting.render().plain.strip(" │\n") == "•"
             assert waiting.styles.border_left[0] == "solid"
