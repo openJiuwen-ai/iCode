@@ -85,3 +85,47 @@ def test_delete_model_profile_removes_real_yml_file_with_mismatched_filename(
     reloaded = ModelProfileRegistry()
     reloaded.load_all()
     assert reloaded.get("model") is None
+
+
+def test_delete_model_profile_after_edit_save_removes_all_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Editing a ``.yml`` profile writes the canonical ``<id>.yaml`` beside it;
+    deleting must remove both files so a reload cannot resurrect the profile."""
+    monkeypatch.setattr(
+        "chrys.foundation.platform.get_platform",
+        lambda: platform_with_config_dir(tmp_path),
+    )
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True)
+    yml_path = models_dir / "custom-name.yml"
+    yml_path.write_text("id: model\nname: Mock\n", encoding="utf-8")
+
+    model_registry = ModelProfileRegistry()
+    model_registry.load_all()
+    assert model_registry.get("model") is not None
+    yaml_path = models_dir / "model.yaml"
+    assert not yaml_path.exists()
+
+    agent_registry = AgentProfileRegistry()
+    agent_registry.register(AgentProfile(name="Code"))
+    manager = _profile_manager("Code", agent_registry, model_registry)
+
+    # Edit-save persists the canonical ``<id>.yaml`` and records a second source,
+    # mirroring the "load .yml → edit save" flow that produced two files.
+    manager.write_model_profile({"id": "model", "name": "Mock"})
+    assert yml_path.exists()
+    assert yaml_path.exists()
+    assert set(model_registry.source_paths("model")) == {yml_path, yaml_path}
+
+    result = manager.delete_model_profile("model")
+
+    assert result == {"id": "model", "deleted": True}
+    assert not yml_path.exists()
+    assert not yaml_path.exists()
+    assert model_registry.get("model") is None
+
+    # A fresh reload must not resurrect the profile from either file.
+    reloaded = ModelProfileRegistry()
+    reloaded.load_all()
+    assert reloaded.get("model") is None
