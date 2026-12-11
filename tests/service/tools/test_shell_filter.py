@@ -850,3 +850,5 @@ def test_safe_readonly_rejects_uniq_output_after_double_dash() -> None:
     assert is_safe_readonly_command("uniq -c -- input.txt")
     assert not is_safe_readonly_command("uniq -- input.txt output.txt")
     assert not is_safe_readonly_command("uniq input.txt -- output.txt")
+    assert not is_safe_readonly_command("uniq input.txt --")
+    assert not is_safe_readonly_command("uniq input.txt -c")
