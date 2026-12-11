@@ -37,9 +37,11 @@ from chrys.foundation.trajectory_timing import build_trajectory_timing, stamp_tr
 from chrys.kernel._result_ceiling import preview_result_ceiling
 from chrys.kernel.exceptions import tool_error_result_text
 from chrys.kernel.middleware import FunctionMiddleware, MiddlewareTermination
+from chrys.kernel.tools import SyncToolCancelledAfterCompletion
 from chrys.service.agent_middleware._metadata_keys import (
     _APPROVAL_MODIFIED_ARGS_KEY,
     _APPROVAL_REJECTED_KEY,
+    _SHELL_CAPTURE_KEY,
     _SHORT_ID_LEN,
     _SLEEP_INTERRUPTED_KEY,
     _SLEEP_SKIPPED_KEY,
@@ -78,10 +80,11 @@ from chrys.service.mutations.pipeline import (
     abort_mutation_tracking,
     finalize_mutation_tracking,
     prepare_mutation_tracking,
+    settle_cancelled_tool,
 )
 from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
 from chrys.service.tools.builtins.web.progress import web_progress_callback
-from chrys.service.tools.result_metadata import tool_result_metadata
+from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
 from chrys.service.trajectory.preparation import (
     PreparationOutcome,
     PreparationScope,
@@ -364,6 +367,8 @@ class ToolEventMiddleware(FunctionMiddleware):
                 coordinator=self._mutation_coordinator,
                 tool_operation_id=tool_operation_id(_meta),
             )
+            if mut_ctx.shell_capture is not None:
+                _meta[_SHELL_CAPTURE_KEY] = mut_ctx.shell_capture
 
         tool_kind = get_tool_kind(context.function) or ""
         try:
@@ -440,6 +445,8 @@ class ToolEventMiddleware(FunctionMiddleware):
         move_to_background: Callable[[ShellToBackground], Awaitable[None]] | None = None
         generic_metadata: dict[str, object] = {}
         generic_metadata_token = tool_result_metadata.set(generic_metadata)
+        process_completion = asyncio.Event()
+        process_completion_token = process_effects_completed.set(process_completion)
         payload_observation: dict[str, object] = {}
         payload_observation_token = tool_payload_observation.set(payload_observation)
         if is_shell:
@@ -490,6 +497,7 @@ class ToolEventMiddleware(FunctionMiddleware):
         raised_error_kind: str | None = None
         terminated = False
         cancelled = False
+        completed_before_cancel = False
         tool_operation_token = bind_tool_operation(
             trajectory.operation_id if trajectory is not None else tool_operation_id(_meta)
         )
@@ -531,11 +539,12 @@ class ToolEventMiddleware(FunctionMiddleware):
             raised_text = tool_error_result_text(exc)
             error_text = tool_card_error_text(exc)
             raise
-        except BaseException:
+        except BaseException as exc:
             # CancelledError (BaseException) — the agent task was cancelled by
             # interrupt().  Don't publish InvocationToolCallResult; the TUI's
             # cancel_running_tools() already marks all running widgets.
             cancelled = True
+            completed_before_cancel = process_completion.is_set() or isinstance(exc, SyncToolCancelledAfterCompletion)
             raise
         finally:
             reset_tool_operation(tool_operation_token)
@@ -556,6 +565,7 @@ class ToolEventMiddleware(FunctionMiddleware):
             if move_to_background is not None:
                 await self._bus.unsubscribe(ShellToBackground, move_to_background)
             tool_result_metadata.reset(generic_metadata_token)
+            process_effects_completed.reset(process_completion_token)
             tool_payload_observation.reset(payload_observation_token)
 
             if sub_agent_token is not None:
@@ -591,17 +601,12 @@ class ToolEventMiddleware(FunctionMiddleware):
                 # await is safe, so the operation closes without its ack.
                 trajectory.finished_soon(outcome=ToolOutcome.INTERRUPTED, duration_ms=elapsed_ms)
             if cancelled and mut_ctx is not None:
-                # Cancelled tasks raise CancelledError at their next await,
-                # so the async finalize below is unreachable — release the
-                # trace wrapper and close the coordination window
-                # synchronously or the registry advertises a live command
-                # to peers until shutdown. Interrupted before the commit step
-                # (e.g. at approval), the tool never ran; after it, the command
-                # may have written, so implicit detection is truncated.
-                abort_mutation_tracking(
+                await settle_cancelled_tool(
+                    self._mutation_tracker,
                     mut_ctx,
+                    call_id,
                     self._mutation_coordinator,
-                    tracker=self._mutation_tracker,
+                    completed=completed_before_cancel,
                     may_have_run=tool_may_have_run(context),
                 )
             if not cancelled:
@@ -610,7 +615,11 @@ class ToolEventMiddleware(FunctionMiddleware):
                     _meta = context.metadata
                     args = final_tool_args(context, args)
                     writes_file = mut_ctx is not None and mut_ctx.file_mutation is not None
-                    skipped = rejected or ((terminated or writes_file) and not tool_may_have_run(context))
+                    capture = mut_ctx.shell_capture if mut_ctx is not None else None
+                    unexecuted_shell = capture is not None and not capture.accepted
+                    skipped = (
+                        rejected or unexecuted_shell or ((terminated or writes_file) and not tool_may_have_run(context))
+                    )
                     if skipped and mut_ctx is not None:
                         # Ended post-prepare, before the tool ran: finalize is
                         # deliberately skipped (the tool never executed), so

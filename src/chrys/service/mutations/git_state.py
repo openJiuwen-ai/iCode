@@ -14,12 +14,15 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from io import BufferedReader
-from pathlib import PurePath
+from itertools import batched
+from pathlib import PurePath, PurePosixPath
 
 logger = logging.getLogger(__name__)
 
 GIT_TIMEOUT_SECONDS = 10.0
 GIT_PATH_LIMIT = 500
+_OLD_BLOB_BATCH_SIZE = 64
+_MAX_BLOB_BATCH_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +373,116 @@ class GitEntryMeta:
     symlink: bool
 
 
+def _blob_meta(fields: list[bytes]) -> GitEntryMeta | None:
+    if len(fields) < 4 or fields[1] != b"blob":
+        return None
+    size_field = fields[3]
+    size = int(size_field) if size_field.isdigit() else None
+    return GitEntryMeta(size=size, symlink=fields[0] == b"120000")
+
+
+@dataclass(frozen=True, slots=True)
+class GitBlobAtPath:
+    meta: GitEntryMeta
+    data: bytes | None
+
+
+def read_git_blobs_at_paths(
+    root: str, head: str, paths: Iterable[str], *, max_blob_bytes: int
+) -> dict[str, GitBlobAtPath | None]:
+    """Read old tree entries in batches. Missing keys use the per-entry probe.
+
+    A value of None means Git confirmed the path is absent. Larger blobs
+    use the ordinary probe so one buffered Git response stays bounded.
+    """
+    result: dict[str, GitBlobAtPath | None] = {}
+    for group in batched((path for path in paths if path != "."), _OLD_BLOB_BATCH_SIZE, strict=False):
+        tree = _run_git(root, ["ls-tree", "-l", "-z", head, "--", *group], timeout=GIT_TIMEOUT_SECONDS)
+        if tree is None or tree.returncode != 0 or (tree.stdout and not tree.stdout.endswith(b"\0")):
+            continue
+        requested = {os.fsencode(path): path for path in group}
+        entries: dict[str, tuple[bytes, GitEntryMeta]] = {}
+        unmatched_output = False
+        for record in tree.stdout.split(b"\0")[:-1]:
+            raw_meta, separator, raw_path = record.partition(b"\t")
+            if not separator:
+                break
+            # A directory query can return unrequested names that the local
+            # filesystem cannot decode. Match the raw Git paths first.
+            path = requested.pop(raw_path, None)
+            if path is None:
+                unmatched_output = True
+                continue
+            fields = raw_meta.split()
+            meta = _blob_meta(fields)
+            if meta is not None and meta.size is not None:
+                entries[path] = (fields[2], meta)
+        else:
+            if not unmatched_output:
+                # With both "dir" and "dir/file" requested, ls-tree can
+                # omit the directory row even when it exists at this HEAD.
+                parents = {str(parent) for path in group for parent in PurePosixPath(path).parents}
+                result.update(dict.fromkeys(set(requested.values()) - parents))
+            result.update(_read_batched_entries(root, entries, max_blob_bytes))
+    return result
+
+
+def _read_batched_entries(
+    root: str, entries: dict[str, tuple[bytes, GitEntryMeta]], max_blob_bytes: int
+) -> dict[str, GitBlobAtPath]:
+    results: dict[str, GitBlobAtPath] = {}
+    objects: dict[bytes, int] = {}
+    readable: dict[str, bytes] = {}
+    for path, (oid, meta) in entries.items():
+        if meta.size is None:
+            continue
+        if max_blob_bytes > 0 and meta.size > max_blob_bytes:
+            results[path] = GitBlobAtPath(meta, None)
+        elif meta.size <= _MAX_BLOB_BATCH_BYTES:
+            if len(oid) not in (40, 64) or any(byte not in b"0123456789abcdef" for byte in oid):
+                continue
+            objects[oid] = meta.size
+            readable[path] = oid
+    data: dict[bytes, bytes] = {}
+    batch: dict[bytes, int] = {}
+    remaining = _MAX_BLOB_BATCH_BYTES
+    for oid, size in objects.items():
+        if size > remaining:
+            data.update(_read_git_blob_batch(root, batch))
+            batch = {}
+            remaining = _MAX_BLOB_BATCH_BYTES
+        batch[oid] = size
+        remaining -= size
+    if batch:
+        data.update(_read_git_blob_batch(root, batch))
+
+    results.update({path: GitBlobAtPath(entries[path][1], data[oid]) for path, oid in readable.items() if oid in data})
+    return results
+
+
+def _read_git_blob_batch(root: str, objects: dict[bytes, int]) -> dict[bytes, bytes]:
+    payload = _run_git(root, ["cat-file", "--batch"], timeout=GIT_TIMEOUT_SECONDS, request=b"\n".join(objects) + b"\n")
+    if payload is None or payload.returncode != 0:
+        return {}
+    return _parse_batched_blobs(payload.stdout, objects) or {}
+
+
+def _parse_batched_blobs(output: bytes, objects: dict[bytes, int]) -> dict[bytes, bytes] | None:
+    data: dict[bytes, bytes] = {}
+    offset = 0
+    for oid, size in objects.items():
+        header = oid + b" blob " + str(size).encode("ascii") + b"\n"
+        if not output.startswith(header, offset):
+            return None
+        start = offset + len(header)
+        end = start + size
+        if output[end : end + 1] != b"\n":
+            return None
+        data[oid] = output[start:end]
+        offset = end + 1
+    return data if offset == len(output) else None
+
+
 def read_git_entry_meta(
     root: str,
     head: str,
@@ -391,12 +504,7 @@ def read_git_entry_meta(
     record = result.stdout.split(b"\0", 1)[0]
     if not record:
         return None
-    fields = record.split(b"\t", 1)[0].split()
-    if len(fields) < 4 or fields[1] != b"blob":
-        return None
-    size_field = fields[3]
-    size = int(size_field) if size_field.isdigit() else None
-    return GitEntryMeta(size=size, symlink=fields[0] == b"120000")
+    return _blob_meta(record.split(b"\t", 1)[0].split())
 
 
 def read_git_target_kind(
@@ -521,7 +629,9 @@ def _read_unborn_delta(
     )
 
 
-def _run_git(root: str, args: list[str], *, timeout: float) -> subprocess.CompletedProcess[bytes] | None:
+def _run_git(
+    root: str, args: list[str], *, timeout: float, request: bytes | None = None
+) -> subprocess.CompletedProcess[bytes] | None:
     from chrys.foundation.platform.process import windows_hidden_subprocess_kwargs
 
     if timeout <= 0:
@@ -537,7 +647,8 @@ def _run_git(root: str, args: list[str], *, timeout: float) -> subprocess.Comple
             # Non-interactive probe: never hand the child the process stdin.
             # Under ACP that stream is the JSON-RPC pipe — a child that reads
             # it stalls on the protocol traffic (and swallows what it reads).
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if request is None else None,
+            input=request,
             capture_output=True,
             timeout=timeout,
             check=False,

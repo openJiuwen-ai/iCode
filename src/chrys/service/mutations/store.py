@@ -34,6 +34,8 @@ from chrys.foundation.text.encoding import EncodingDetector
 from chrys.service.mutations.types import FileSnapshot, RestoreOutcome, RestoreResult, SnapshotSkipReason
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from chrys.foundation.config.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -219,7 +221,34 @@ class SnapshotStore:
         except OSError:
             return FileProbe(True, skip_reason=SnapshotSkipReason.UNREADABLE)
 
-    def save(self, path: str, period_index: int) -> FileSnapshot:
+    def _save_content(
+        self,
+        data: bytes,
+        note_created: Callable[[str], None] | None = None,
+    ) -> str:
+        digest = self.content_hash(data)
+        blob_path = self._dir / digest
+
+        if not blob_path.exists():
+            self._dir.mkdir(parents=True, exist_ok=True)
+            temporary = self._dir / f".{digest}.{uuid.uuid4().hex}.tmp"
+            try:
+                temporary.write_bytes(data)
+                temporary.replace(blob_path)
+            finally:
+                with contextlib.suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+            if note_created is not None:
+                note_created(digest)
+        return digest
+
+    def save(
+        self,
+        path: str,
+        period_index: int,
+        *,
+        note_created: Callable[[str], None] | None = None,
+    ) -> FileSnapshot:
         """Snapshot a file's current content before mutation.
 
         Reads the file, stores its content as a blob, and returns
@@ -254,11 +283,7 @@ class SnapshotStore:
             except OSError as exc:
                 logger.warning("Failed to read symlink for snapshot: %s — %s", norm, exc)
                 return self._skipped_snapshot(norm, period_index, entry.st_size, SnapshotSkipReason.UNREADABLE)
-            h = self.content_hash(data)
-            blob_path = self._dir / h
-            if not blob_path.exists():
-                self._dir.mkdir(parents=True, exist_ok=True)
-                blob_path.write_bytes(data)
+            h = self._save_content(data, note_created)
             return FileSnapshot(
                 path=norm,
                 period_index=period_index,
@@ -286,11 +311,7 @@ class SnapshotStore:
         if skip is not None:
             return self._skipped_snapshot(norm, period_index, len(data), skip)
 
-        h = self.content_hash(data)
-        blob_path = self._dir / h
-        if not blob_path.exists():
-            self._dir.mkdir(parents=True, exist_ok=True)
-            blob_path.write_bytes(data)
+        h = self._save_content(data, note_created)
 
         return FileSnapshot(
             path=norm,
@@ -518,7 +539,12 @@ class SnapshotStore:
             return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=str(exc))
         return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.APPLIED)
 
-    def save_blob(self, path: str) -> BlobSaveResult:
+    def save_blob(
+        self,
+        path: str,
+        *,
+        note_created: Callable[[str], None] | None = None,
+    ) -> BlobSaveResult:
         """Read a file and save its content as a blob.
 
         Returns a :class:`BlobSaveResult` — ``content_hash=None`` if the
@@ -545,7 +571,7 @@ class SnapshotStore:
             return BlobSaveResult(content_hash=None, skip_reason=SnapshotSkipReason.UNREADABLE)
         if stat.S_ISLNK(entry.st_mode):
             try:
-                return self.save_data_as_blob(os.fsencode(os.readlink(norm)))
+                return self.save_data_as_blob(os.fsencode(os.readlink(norm)), note_created=note_created)
             except OSError as exc:
                 logger.warning("Failed to read symlink for blob: %s — %s", norm, exc)
                 return BlobSaveResult(content_hash=None, skip_reason=SnapshotSkipReason.UNREADABLE)
@@ -565,14 +591,15 @@ class SnapshotStore:
         if skip is not None:
             logger.debug("Blob content withheld for %s (%s, %d bytes)", norm, skip.value, len(data))
             return BlobSaveResult(content_hash=None, skip_reason=skip)
-        h = self.content_hash(data)
-        blob_path = self._dir / h
-        if not blob_path.exists():
-            self._dir.mkdir(parents=True, exist_ok=True)
-            blob_path.write_bytes(data)
+        h = self._save_content(data, note_created)
         return BlobSaveResult(content_hash=h)
 
-    def save_data_as_blob(self, data: bytes) -> BlobSaveResult:
+    def save_data_as_blob(
+        self,
+        data: bytes,
+        *,
+        note_created: Callable[[str], None] | None = None,
+    ) -> BlobSaveResult:
         """Store arbitrary bytes as a blob, subject to :class:`SnapshotPolicy`.
 
         Used by git calibration to store HEAD content for files that
@@ -582,11 +609,7 @@ class SnapshotStore:
         if skip is not None:
             logger.debug("Blob content withheld for in-memory data (%s, %d bytes)", skip.value, len(data))
             return BlobSaveResult(content_hash=None, skip_reason=skip)
-        h = self.content_hash(data)
-        blob_path = self._dir / h
-        if not blob_path.exists():
-            self._dir.mkdir(parents=True, exist_ok=True)
-            blob_path.write_bytes(data)
+        h = self._save_content(data, note_created)
         return BlobSaveResult(content_hash=h)
 
     def blob_exists(self, content_hash: str) -> bool:

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from asyncio import Event
 from collections.abc import Mapping
 from contextvars import ContextVar
 
@@ -23,6 +24,15 @@ from chrys.kernel._serialization import make_json_safe
 
 tool_result_metadata: ContextVar[dict[str, object] | None] = ContextVar("tool_result_metadata", default=None)
 """Mutable metadata buffer set by tool event middleware for the active tool call."""
+
+process_effects_completed: ContextVar[Event | None] = ContextVar("process_effects_completed", default=None)
+"""Per-call signal that the process finished its work, even if its tool result is still pending."""
+
+
+def mark_process_effects_completed() -> None:
+    completion = process_effects_completed.get()
+    if completion is not None:
+        completion.set()
 
 
 def record_tool_failure(
