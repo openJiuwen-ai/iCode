@@ -74,6 +74,7 @@ from chrys.foundation.tool_result_metadata import (
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import OnceClose
 from chrys.kernel.tools import SyncToolCancelledAfterCompletion
+from chrys.service.approval.prejudge_v2.execution import ApprovalInvalidatedError, isolated_shell_call
 from chrys.service.mutations.trace import discard_trace_file, prefix_trace_file, shell_trace_argv
 from chrys.service.tools.approval_targets import (
     CHANGED_AFTER_APPROVAL,
@@ -102,6 +103,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.platform import ShellInfo
     from chrys.foundation.platform.output_capture import CapturedOutput
+    from chrys.foundation.sandbox.selection import SandboxSelection
     from chrys.service.tools.background import BackgroundTask, BackgroundTasks
     from chrys.service.tools.builtins.shell_filter import ShellCommandFilter
 
@@ -290,13 +292,13 @@ def _pipefail_args(shell: ShellInfo) -> tuple[str, ...]:
     return ("-o", "pipefail") if shell.name in _PIPEFAIL_SHELLS else ()
 
 
-def _bare_shell_argv(shell: ShellInfo, command: str) -> tuple[str, ...]:
+def _bare_shell_argv(shell: ShellInfo, command: str, *, startup_args: tuple[str, ...] = ()) -> tuple[str, ...]:
     """Shell argv with confinement-safe startup flags and no tracer prefix."""
     # Keep default tool commands independent of protected personal startup
     # files/history, without removing environment variables the command needs.
     # Explicit startup modes and interactive terminals retain their own policy.
-    startup: tuple[str, ...] = ()
-    if guard.confined() and shell.args == ["-c"]:
+    startup = startup_args
+    if not startup and guard.confined() and shell.args == ["-c"]:
         if shell.name in {"bash", "git_bash"}:
             startup = ("--norc",)
         elif shell.name == "fish":
@@ -304,7 +306,9 @@ def _bare_shell_argv(shell: ShellInfo, command: str) -> tuple[str, ...]:
     return (shell.path, *startup, *_pipefail_args(shell), *shell.args, command)
 
 
-def _shell_argv_variants(shell: ShellInfo, command: str) -> list[tuple[str, ...]]:
+def _shell_argv_variants(
+    shell: ShellInfo, command: str, *, startup_args: tuple[str, ...] = ()
+) -> list[tuple[str, ...]]:
     """Launch argvs to try in order: traced first (when armed), then bare.
 
     The mutation pipeline hands an fsatrace wrapper prefix over via
@@ -313,7 +317,7 @@ def _shell_argv_variants(shell: ShellInfo, command: str) -> list[tuple[str, ...]
     variant must degrade to the bare one: tracing may never change
     user-visible shell behavior.
     """
-    base = _bare_shell_argv(shell, command)
+    base = _bare_shell_argv(shell, command, startup_args=startup_args)
     prefix = shell_trace_argv.get()
     if prefix:
         return [(*prefix, *base), base]
@@ -337,6 +341,17 @@ def _prepare_pipe_command(command: str, shell: ShellInfo) -> str:
     if shell.name not in ("pwsh", "powershell"):
         return command
     return f"{_POWERSHELL_UTF8_PREAMBLE}\n{command}"
+
+
+def _shell_launch(
+    shell: ShellInfo, command: str, *, pipe: bool = False
+) -> tuple[list[tuple[str, ...]], dict[str, str]]:
+    approved = isolated_shell_call.get()
+    if approved is None:
+        payload = _prepare_pipe_command(command, shell) if pipe else command
+        return _shell_argv_variants(shell, payload), build_shell_subprocess_env()
+    approved.require_launch(shell, command)
+    return _shell_argv_variants(shell, command, startup_args=("--noprofile", "--norc")), approved.environment
 
 
 _READ_CHUNK_BYTES = 64 * 1024
@@ -631,8 +646,6 @@ async def _spawn_pty(command: str, shell: ShellInfo, cwd: str) -> _Command:
         flags = fcntl.fcntl(master, fcntl.F_GETFL)
         fcntl.fcntl(master, fcntl.F_SETFL, flags | posix_os.O_NONBLOCK)
 
-        env = build_shell_subprocess_env()
-
         def _setup_pty() -> None:
             posix_os.setsid()
 
@@ -640,7 +653,7 @@ async def _spawn_pty(command: str, shell: ShellInfo, cwd: str) -> _Command:
         # stdio fds are inherited, ``setsid`` applies to fsatrace, and
         # the shell inherits its process group — draining and
         # group-kill behave exactly as untraced.
-        argv_variants = _shell_argv_variants(shell, command)
+        argv_variants, env = _shell_launch(shell, command)
         proc: asyncio.subprocess.Process | None = None
         for index, argv in enumerate(argv_variants):
             try:
@@ -730,8 +743,7 @@ async def _spawn_pipe(command: str, shell: ShellInfo, cwd: str) -> _Command:
     of its own elsewhere: every process the command starts can be listed and
     stopped with it.
     """
-    env = build_shell_subprocess_env()
-    argv_variants = _shell_argv_variants(shell, _prepare_pipe_command(command, shell))
+    argv_variants, env = _shell_launch(shell, command, pipe=True)
     proc: ManagedStdioProcess | None = None
     for index, argv in enumerate(argv_variants):
         try:
@@ -854,6 +866,17 @@ class ShellTools:
     def shell(self) -> ShellInfo:
         """Return the shell configuration used by this tool instance."""
         return self._shell
+
+    def _sandbox_selection(self) -> SandboxSelection | None:
+        if self._settings is None:
+            return None
+        return guard.runtime_selection(self._settings.sandbox_selection())
+
+    @property
+    def uses_host_shell(self) -> bool:
+        """Whether the effective execution path is eligible for host Shell pre-judgment."""
+        selection = self._sandbox_selection()
+        return not guard.confined() and (selection is None or not (selection.enabled or selection.problem))
 
     def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
         """The directory a command will run in; an unresolvable one is left to ``execute``."""
@@ -989,6 +1012,12 @@ class ShellTools:
         """Execute a shell command on the current platform."""
         budget = max(100, max_output_tokens)
         tasks = self._tasks
+        approved_shell = isolated_shell_call.get()
+        if approved_shell is not None and not approved_shell.claim(self._shell, command):
+            _record_shell_error()
+            return tool_error(
+                "approval_invalidated", "Shell command or launch configuration changed after structured approval."
+            )
         # Validate command against filter policy (if configured); the command
         # this shell is given to stop a background task always passes.
         if self._filter is not None and not (tasks is not None and tasks.is_stop_command(command, self._shell.name)):
@@ -1035,19 +1064,19 @@ class ShellTools:
         return _with_stop_notes(result, stopped)
 
     async def _run(self, command: str, reason: str, cwd: str, timeout: int, budget: int, workdir: str | None) -> str:
-        shell = self._shell
-        if self._settings is not None:
-            from chrys.foundation import guard
-
-            selection = guard.runtime_selection(self._settings.sandbox_selection())
+        if isolated_shell_call.get() is not None and not self.uses_host_shell:
+            _record_shell_error()
+            return tool_error("approval_invalidated", "Shell execution path changed after structured approval.")
+        if (selection := self._sandbox_selection()) is not None:
             problem = selection.problem
-            if selection.enabled and selection.backend == "process":
+            if selection.enabled and selection.backend == SandboxBackend.PROCESS:
                 problem = problem or guard.process_selection_problem()
             if problem:
                 _record_shell_error()
                 return tool_error("sandbox_unavailable", problem)
             if selection.enabled and selection.backend == SandboxBackend.JIUWENBOX:
-                return await self._run_sandboxed(command, shell, cwd, timeout, budget)
+                return await self._run_sandboxed(command, self._shell, cwd, timeout, budget)
+        shell = self._shell
         if self._settings is not None:
             # A session that turned the sandbox off stops the bundled server it used.
             from chrys.service.sandbox.runtime_hold import retire_bundled_server
@@ -1093,6 +1122,9 @@ class ShellTools:
         except SubprocessStoppedError:
             _record_shell_error()
             return tool_error("process_stopped", "command entered stopped state and was terminated.")
+        except ApprovalInvalidatedError as exc:
+            _record_shell_error()
+            return tool_error("approval_invalidated", str(exc))
         except MissingWorkingDirectoryError as exc:
             _record_shell_error()
             if workdir:

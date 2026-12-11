@@ -1223,7 +1223,7 @@ async def test_model_config_delete_does_not_warn_on_success(monkeypatch: pytest.
     registry.register(keep)
     monkeypatch.setattr(
         "chrys.service.profiles.models.serializer.delete_profile",
-        lambda _profile_id: True,
+        lambda _profile_id, path=None: True,
     )
 
     async with open_model_config(registry, global_default_profile_id=keep.id) as (screen, _pilot):

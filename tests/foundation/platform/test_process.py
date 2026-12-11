@@ -17,6 +17,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
+from chrys.foundation.models.execution_validity import ExecutionValidityLatch, current_execution_validity
 from chrys.foundation.platform import process as process_mod
 from chrys.foundation.platform.process import (
     ManagedStdioProcess,
@@ -651,8 +652,9 @@ async def test_windows_spawn_denial_that_outlives_the_fallback_is_retried(
     await _assert_job_ends_the_sleeper(process, kernel32)
 
 
+@pytest.mark.parametrize("expired", [False, True], ids=["valid", "expired"])
 async def test_windows_spawn_denial_retries_run_out_with_every_handle_closed(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, expired: bool
 ) -> None:
     api = SimpleNamespace(kernel32=SimpleNamespace(SetHandleInformation=lambda handle, mask, flags: 1))
     sequences = 1 + len(process_mod._WINDOWS_SPAWN_DENIAL_BACKOFF_SECONDS)
@@ -661,11 +663,14 @@ async def test_windows_spawn_denial_retries_run_out_with_every_handle_closed(
     )
     create_job = create_autospec(process_mod._windows_create_job, side_effect=[101, 102, 103, 104])
     sleeps: list[float] = []
+    latch = ExecutionValidityLatch()
     shadow = ModuleType("asyncio")
     shadow.__dict__.update(vars(asyncio))
 
     async def sleep(delay: float) -> None:
         sleeps.append(delay)
+        if expired:
+            latch.invalidate("before retry")
 
     shadow.sleep = sleep
     closed: list[int | None] = []
@@ -676,7 +681,7 @@ async def test_windows_spawn_denial_retries_run_out_with_every_handle_closed(
     monkeypatch.setattr(process_mod, "_windows_create_process", create)
     monkeypatch.setattr(process_mod, "_close_windows_handle", closed.append)
 
-    with pytest.raises(OSError) as raised:
+    async def spawn() -> None:
         await process_mod._spawn_windows_managed_stdio_process(
             r"C:\Program Files\WindowsApps\Microsoft.PowerShell\pwsh.exe",
             ("-NoProfile", "-Command", "Write-Output ok"),
@@ -685,6 +690,20 @@ async def test_windows_spawn_denial_retries_run_out_with_every_handle_closed(
             limit=64 * 1024,
             parent_env=None,
         )
+
+    token = current_execution_validity.set(latch.validity)
+    try:
+        if expired:
+            with pytest.raises(asyncio.CancelledError, match="before retry"):
+                await spawn()
+            assert create.call_count == 2
+            assert sleeps == [process_mod._WINDOWS_SPAWN_DENIAL_BACKOFF_SECONDS[0]]
+            assert set(closed) == {None, 11, 12, 21, 22, 31, 32, 101, 102}
+            return
+        with pytest.raises(OSError) as raised:
+            await spawn()
+    finally:
+        current_execution_validity.reset(token)
 
     assert sleeps == list(process_mod._WINDOWS_SPAWN_DENIAL_BACKOFF_SECONDS)
     assert raised.value.strerror == "Unable to create the Windows subprocess even without the Job Object attribute."

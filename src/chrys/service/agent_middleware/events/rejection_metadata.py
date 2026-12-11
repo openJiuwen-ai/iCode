@@ -20,7 +20,7 @@ from chrys.service.agent_middleware.events.result_persistence import RESULT_APPR
 
 
 def rejection_result_metadata(metadata: Any) -> dict[str, Any]:
-    """Return public tool-result metadata for a user, hook or sandbox rejection."""
+    """Return public metadata for rejected tools and invalidated approvals."""
     source = rejection_source(metadata) or "user"
     message = rejection_message(metadata, source)
     result: dict[str, Any] = {
@@ -29,6 +29,8 @@ def rejection_result_metadata(metadata: Any) -> dict[str, Any]:
     }
     if source in {"hook", "sandbox"}:
         result[TOOL_ERROR_KIND_METADATA_KEY] = f"{source}_denied"
+    elif source == "approval_invalidated":
+        result[TOOL_ERROR_KIND_METADATA_KEY] = "approval_invalidated"
     else:
         result[RESULT_APPROVAL_METADATA_KEY] = "user_rejected"
         result[TOOL_ERROR_KIND_METADATA_KEY] = "approval_rejected"
@@ -40,7 +42,7 @@ def rejection_source(metadata: Any) -> str:
     if not isinstance(metadata, dict):
         return ""
     source = metadata.get(_REJECTION_SOURCE_KEY)
-    return source if source in {"user", "hook", "sandbox"} else ""
+    return source if source in {"user", "hook", "sandbox", "approval_invalidated"} else ""
 
 
 def hook_confirmation(metadata: Any) -> str:
@@ -62,4 +64,6 @@ def rejection_message(metadata: Any, source: str) -> str:
         return "Tool execution was blocked by hook."
     if source == "sandbox":
         return "Tool execution was blocked by sandbox."
+    if source == "approval_invalidated":
+        return "Tool arguments changed after approval."
     return "Tool execution was rejected by user."
