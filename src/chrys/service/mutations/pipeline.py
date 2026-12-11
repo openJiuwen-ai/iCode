@@ -82,9 +82,8 @@ class MutationContext:
     window_opened_at: float | None = None
     workspace_cwd: str | None = None
     # Layer 3: per-call fsatrace artifacts.  ``trace_token`` restores the
-    # shell wrapper contextvar and must be reset in the context that set
-    # it — the async finalize on the normal path, the sync abort on the
-    # cancel/reject paths (all three run in the middleware's context).
+    # shell wrapper contextvar and must be reset in the middleware context
+    # that set it, before settlement is handed to a child task.
     trace_file: str | None = None
     trace_token: Token[tuple[str, ...] | None] | None = None
 
@@ -706,7 +705,11 @@ async def settle_cancelled_tool(
     completed: bool,
     may_have_run: bool,
 ) -> None:
-    """Close a cancelled call, first recording effects if execution already ended."""
+    """Drain completed, accepted Shell captures before synchronous cleanup.
+
+    Shell settlement resists repeated cancellation. File-tool endpoints and
+    calls that did not complete are handled by the final abort instead.
+    """
     try:
         capture = ctx.shell_capture
         if completed and tracker is not None and capture is not None and capture.accepted:
@@ -906,28 +909,23 @@ def abort_mutation_tracking(
     tracker: MutationTracker | None = None,
     may_have_run: bool = True,
 ) -> None:
-    """Sync cleanup for calls that skip the async finalize (cancel/reject).
+    """Synchronously release resources after rejection or a finalization exit.
 
-    When the agent task is cancelled (interrupt), the middleware cannot
-    run the async finalize — a cancelled task raises ``CancelledError``
-    at its next ``await``; a tool rejected at approval never executed and
-    deliberately skips finalize — so this must stay synchronous.  It
-    releases the Layer-3 trace wrapper (contextvar + trace file) and
-    closes the observation window; without the latter, a window opened
-    in prepare keeps advertising a live command in the registry until
-    shutdown, causing false peer-active warnings.  The window end stamps
-    at the abort instant, which is exactly the upper bound of when an
-    interrupted tool could still have written.  No claims publish
-    (authorship of any delta is unknowable here) and errors never
-    propagate.
+    On cancellation, ``settle_cancelled_tool`` drains completed, accepted Shell
+    and implicit-write calls before invoking this helper. This helper releases
+    any remaining trace resources and closes the observation window.
+    It does not publish claims; completed settlement may already have done so.
 
-    ``may_have_run=False`` is only for exits known to precede execution:
-    file rows retain their replay slot with after equal to before. Otherwise
-    file rows capture the current disk endpoint, including partial writes;
-    an interrupted sync writer may still change it, so that endpoint never
-    proves no change. Neither case removes the row. Implicit detection is marked truncated
-    only when the call may have run: even a shell with no detection artifacts
-    may have written before the interrupt.
+    With a Shell capture, its acceptance state determines whether execution
+    may have begun. Unaccepted captures are discarded. Implicit detection is
+    marked truncated only if execution may have begun and recording did not
+    finish; a completed record remains intact after cancellation.
+
+    Without a Shell capture, ``may_have_run=False`` denotes a pre-execution
+    exit: file rows retain their replay slot with after equal to before.
+    Otherwise file rows capture the current disk endpoint, including partial
+    writes. An interrupted sync writer may still change that endpoint, so it
+    never proves no change. Neither case removes the row.
     """
     if ctx.shell_capture is not None:
         may_have_run = ctx.shell_capture.accepted
@@ -949,7 +947,7 @@ def abort_mutation_tracking(
         except Exception:
             logger.debug("Detection-truncated marking failed during abort", exc_info=True)
     _release_trace_wrapper(ctx)
-    # Claim-then-discard, mirroring _apply_trace_upgrades: whichever side
+    # Claim-then-discard, mirroring _trace_write_keys: whichever side
     # claims the path first owns its deletion; the other sees None.
     trace_file = ctx.trace_file
     ctx.trace_file = None

@@ -747,7 +747,8 @@ class SubAgentEventMiddleware(FunctionMiddleware):
             )
 
             if cancelled and trajectory is not None:
-                # Unwinding from CancelledError: close without awaiting the ack.
+                # Queue the interrupted trajectory close without waiting for its ack.
+                # Mutation settlement below has a separate cancellation-safe drain.
                 trajectory.finished_soon(outcome=ToolOutcome.INTERRUPTED, duration_ms=elapsed_ms)
             if cancelled and mut_ctx is not None:
                 await settle_cancelled_tool(
@@ -805,13 +806,9 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                                 tool_errored=tool_failed,
                             )
                         except BaseException:
-                            # An interrupt landing DURING finalize (git
-                            # calibration, scans, and trace parsing are executor
-                            # hops) bypasses both the cancel-path abort above
-                            # (``cancelled`` only covers call_next) and
-                            # finalize's own release — clean up synchronously.
-                            # Idempotent after a partial finalize. The command
-                            # ran; its aborted detection is truncated.
+                            # Finalization can fail or re-raise cancellation after
+                            # completed Shell records have drained. Release remaining
+                            # resources; abort marks only unfinished detection truncated.
                             abort_mutation_tracking(mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker)
                             raise
                         if mut_result.file_snapshot is not None:
