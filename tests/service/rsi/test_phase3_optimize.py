@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -432,6 +433,15 @@ def test_synthesize_passing_case_keeps_regexes_valid(tmp_path: Path) -> None:
             ),
             "g f e d c b a",
         ),
+        # Beyond the permutation cap, an anchored regex still needs to precede
+        # the contains text; the long branch emits one regex-first composition.
+        (
+            ScriptExpect(
+                response_contains=("bar", "status", "details", "result", "format"),
+                response_regex=("foo", "^foo"),
+            ),
+            "foo bar status details result format",
+        ),
     ],
 )
 def test_synthesize_passing_case_reorders_segments(
@@ -443,6 +453,15 @@ def test_synthesize_passing_case_reorders_segments(
     assert result.response_text == expected_response
     judged = judge_case(case, response_text=result.response_text, workdir=tmp_path, dataset_dir=tmp_path)
     assert judged.passed, judged.findings
+
+
+def test_candidate_orderings_skips_duplicate_pass_for_pure_regex() -> None:
+    """Pure-regex cases skip the redundant order-respecting pass."""
+    patterns = ["^ready$", "r", "e", "a", "d", "y"]
+    candidates = list(case_runner._candidate_orderings([], patterns))
+    # One empty-string candidate plus 6! permutations x 2 fallbacks; the
+    # order-respecting pass is skipped because it would duplicate those.
+    assert len(candidates) == 1 + 2 * math.factorial(len(patterns))
 
 
 def test_synthesize_response_skips_orderings_when_preferred_passes(monkeypatch: pytest.MonkeyPatch) -> None:

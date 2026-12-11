@@ -283,9 +283,12 @@ def _candidate_orderings(contains: list[str], patterns: list[str]) -> Iterator[s
         # The fixed-base construction always puts contain texts first, which
         # cannot satisfy an anchored regex when a contain text must follow it.
         # Fall back to order-respecting compositions (regex may precede text).
-        for order in itertools.permutations(segments):
-            for fallback in fallbacks:
-                yield _compose_ordered(order, fallback=fallback)
+        # Without contain texts the order-respecting pass reproduces the
+        # fixed-base pass exactly, so it is skipped for pure-regex cases.
+        if contains:
+            for order in itertools.permutations(segments):
+                for fallback in fallbacks:
+                    yield _compose_ordered(order, fallback=fallback)
         return
     # Too many segments for every permutation.  Yield the declaration order and
     # its reversals (regex and contain text independently): contain order rarely
@@ -299,3 +302,6 @@ def _candidate_orderings(contains: list[str], patterns: list[str]) -> Iterator[s
         yield _compose_segments([*contains_segments, *reversed(regex_segments)], fallback=fallback)
         yield _compose_segments([*reversed(contains_segments), *regex_segments], fallback=fallback)
         yield _compose_segments([*reversed(contains_segments), *reversed(regex_segments)], fallback=fallback)
+        # An anchored regex can only pass when its literal precedes the contains
+        # text; emit one regex-first composition per fallback for that ordering.
+        yield _compose_ordered([*regex_segments, *contains_segments], fallback=fallback)
