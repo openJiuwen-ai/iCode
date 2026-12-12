@@ -1000,7 +1000,7 @@ def test_ignored_wait_until_guard_honors_lexical_shadowing(source: str) -> None:
 def test_screen_wait_guard_rejects_a_type_only_wait(body: str) -> None:
     source = f"from tests.support.waiting import wait_for, wait_until\nasync def test_bad(app, pilot, task):\n{body}"
 
-    with pytest.raises(AssertionError, match=r"tests/test_bad\.py:\d+: a wait met by .*is_mounted"):
+    with pytest.raises(AssertionError, match=r"tests[/\\]test_bad\.py:\d+: a wait met by .*is_mounted"):
         _assert_screen_waits_require_a_mounted_screen({Path("tests/test_bad.py"): source})
 
 

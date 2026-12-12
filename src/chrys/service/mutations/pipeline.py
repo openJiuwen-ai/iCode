@@ -19,6 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from chrys.foundation.platform.paths import resolve_workspace_path
+from chrys.foundation.util.once_close import finish_close
 from chrys.service.mutations.coordination import canonical_key, fold_case
 from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
 from chrys.service.mutations.trace import (
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.git_calibrator import GitDiffCalibrator
-    from chrys.service.mutations.tracker import MutationTracker
+    from chrys.service.mutations.tracker import MutationTracker, ShellBackup, ShellCapture
     from chrys.service.mutations.types import FileMutation
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,8 @@ class MutationContext:
     # have started keys "detection died with the call" off this flag,
     # not off which artifacts happened to arm.
     implicit_detection: bool = False
+    shell_capture: ShellCapture | None = None
+    shell_recorded: bool = False
     shell_scan_before: dict | None = None
     git_calibrator: GitDiffCalibrator | None = None
     # Cross-session coordination: the observation window advertised for
@@ -79,9 +82,8 @@ class MutationContext:
     window_opened_at: float | None = None
     workspace_cwd: str | None = None
     # Layer 3: per-call fsatrace artifacts.  ``trace_token`` restores the
-    # shell wrapper contextvar and must be reset in the context that set
-    # it — the async finalize on the normal path, the sync abort on the
-    # cancel/reject paths (all three run in the middleware's context).
+    # shell wrapper contextvar and must be reset in the middleware context
+    # that set it, before settlement is handed to a child task.
     trace_file: str | None = None
     trace_token: Token[tuple[str, ...] | None] | None = None
 
@@ -91,6 +93,8 @@ class MutationResult:
     """Post-execution mutation snapshots produced by ``finalize_mutation_tracking``."""
 
     file_snapshot: tuple[str, str] | None = None
+    file_before_missing: bool = False
+    file_after_missing: bool = False
     # Set only when ``file_snapshot`` was captured; consumers use both
     # fields together to preserve create/modify/delete semantics.
     file_operation: str | None = None
@@ -154,7 +158,9 @@ def _track_file_mutation_before(
     return tracker.record(resolved, op, source, call_id, tool_operation_id=tool_operation_id)
 
 
-def _track_shell_scan_before(tracker: MutationTracker, args: dict, workspace_cwd: str | None = None) -> dict | None:
+def _track_shell_scan_before(
+    tracker: MutationTracker, args: dict, workspace_cwd: str | None, capture: ShellCapture | None
+) -> dict | None:
     """Pre-snapshot likely mutation targets before shell command execution."""
     from chrys.service.mutations.detector import ShellMutationDetector
     from chrys.service.mutations.git_state import entry_display_path
@@ -179,7 +185,7 @@ def _track_shell_scan_before(tracker: MutationTracker, args: dict, workspace_cwd
         scan = scanner.scan_paths(scan_targets)
     except OSError:
         logger.debug("Shell before-scan failed", exc_info=True)
-        tracker.mark_detection_truncated()
+        tracker.note_shell_detection_truncated(capture)
         return None
     # Explicit file/missing/link targets refresh the hash chain independently
     # of the child budget. save() validates their existence; directory links
@@ -194,21 +200,22 @@ def _track_shell_scan_before(tracker: MutationTracker, args: dict, workspace_cwd
         # Never replace a skipped before backup with a post-command read.
         # Drop directory observations at both endpoints; Git calibration can
         # still supply independently verified changes within its own limits.
-        tracker.mark_detection_truncated()
+        tracker.note_shell_detection_truncated(capture)
         scan_targets = [path for path in scan_targets if path in probe_targets]
         scan = {path: entry for path, entry in scan.items() if path in scan_targets}
-    tracker.pre_snapshot(list(dict.fromkeys([*pre_snapshot_targets, *scan])))
+    if capture is not None:
+        tracker.pre_snapshot(list(dict.fromkeys([*pre_snapshot_targets, *scan])), capture=capture)
     # Same-size rewrites can leave mtime_ns untouched on filesystems with
     # coarse timestamps, so a stat-only diff misses them. Keep bounded content
     # probes for explicit file targets (never directories) to catch that case;
     # the store's snapshot policy still withholds oversized content.
     probes = {path: tracker.store.probe(path) for path in probe_targets}
     if any(probe.skip_reason is SnapshotSkipReason.UNREADABLE for probe in probes.values()):
-        tracker.mark_detection_truncated()
+        tracker.note_shell_detection_truncated(capture)
     return {"scan": scan, "targets": scan_targets, "cwd": cwd, "probes": probes}
 
 
-def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> list[_ShellObservation]:
+def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tuple[list[_ShellObservation], bool]:
     """Collect targeted file changes after shell command execution."""
     from chrys.service.mutations.scanner import WorkspaceScanner
 
@@ -225,16 +232,17 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> list
     # rewrites into MODIFY observations. Unreadable endpoints make detection
     # incomplete; policy-skipped endpoints stay unclaimed without a warning.
     changed_paths = {path for path, _ in changes}
+    truncated = False
     for path, before_probe in before_info["probes"].items():
         if path in changed_paths or not before_probe.content_hash:
             continue
         after_probe = tracker.store.probe(path)
         if after_probe.skip_reason is SnapshotSkipReason.UNREADABLE:
-            tracker.mark_detection_truncated()
+            truncated = True
         if after_probe.content_hash and after_probe.content_hash != before_probe.content_hash:
             changes.append((path, MutationOp.MODIFY))
 
-    return [_ShellObservation(path=path, operation=operation) for path, operation in changes]
+    return [_ShellObservation(path=path, operation=operation) for path, operation in changes], truncated
 
 
 def _git_calibration_scope_paths(cwd: str, workspace_cwd: str | None) -> list[str]:
@@ -256,6 +264,7 @@ async def _track_git_capture_before(
     tracker: MutationTracker,
     args: dict,
     workspace_cwd: str | None = None,
+    capture: ShellCapture | None = None,
 ) -> GitDiffCalibrator | None:
     """Capture git state before a shell command for implicit change detection."""
     from chrys.service.mutations.git_calibrator import GitDiffCalibrator
@@ -271,17 +280,18 @@ async def _track_git_capture_before(
             repo_root,
             scope_paths=_git_calibration_scope_paths(cwd, workspace_cwd),
             max_snapshot_file_bytes=tracker.store.policy.max_file_bytes,
+            backup_dir=str(tracker.store.mutations_dir),
         )
         dirty_files = cal.capture_before()
-        if dirty_files:
-            tracker.pre_snapshot(dirty_files)
+        if capture is not None and dirty_files:
+            tracker.pre_snapshot(dirty_files, capture=capture)
         return cal
 
     try:
         return await asyncio.get_running_loop().run_in_executor(None, _capture)
     except Exception:
         logger.debug("Git calibration capture_before failed", exc_info=True)
-        tracker.mark_detection_truncated()
+        tracker.note_shell_detection_truncated(capture)
         return None
 
 
@@ -331,23 +341,31 @@ def _observation_key(path: str) -> str:
     return fold_case(os.path.join(resolved, name))
 
 
-def _record_shell_observations(
-    tracker: MutationTracker,
-    observations: list[_ShellObservation],
-    call_id: str,
-    tool_operation_id: str | None = None,
-) -> list[FileMutation]:
-    """Merge one command's observations and record every resulting endpoint."""
-    from chrys.service.mutations.types import MutationSource
-
+def _merge_shell_observations(observations: list[_ShellObservation]) -> list[_ShellObservation]:
     merged: dict[str, _ShellObservation] = {}
     for observation in observations:
         key = _observation_key(observation.path)
         if key not in merged or (not observation.calibrated and merged[key].calibrated):
             merged[key] = observation
+    return list(merged.values())
 
+
+def _record_shell_observations(
+    tracker: MutationTracker,
+    observations: list[_ShellObservation],
+    call_id: str,
+    tool_operation_id: str | None = None,
+    *,
+    backups: dict[str, ShellBackup] | None = None,
+) -> list[FileMutation]:
+    """Record each endpoint with the corresponding prepared backup when given."""
+    from chrys.service.mutations.types import MutationSource
+
+    if backups is None:
+        observations = _merge_shell_observations(observations)
     mutations: list[FileMutation] = []
-    for observation in merged.values():
+    for observation in observations:
+        backup = backups[observation.path] if backups is not None else None
         if observation.calibrated:
             mutation = tracker.record_calibrated(
                 observation.path,
@@ -359,6 +377,7 @@ def _record_shell_observations(
                 before_size=observation.before_size,
                 before_symlink=observation.before_symlink,
                 before_symlink_dir=observation.before_symlink_dir,
+                shell_backup=backup,
             )
         else:
             mutation = tracker.record(
@@ -367,25 +386,31 @@ def _record_shell_observations(
                 MutationSource.SHELL,
                 call_id,
                 tool_operation_id=tool_operation_id,
+                shell_backup=backup,
             )
         if mutation is not None:
             mutations.append(mutation)
     return mutations
 
 
-def _read_file_snapshot(tracker: MutationTracker, mutation: FileMutation) -> tuple[str, str]:
-    """Read before/after blob content for a file mutation.
+def _read_file_snapshot_with_status(tracker: MutationTracker, mutation: FileMutation) -> tuple[str, str, bool, bool]:
+    """Read before/after blob content and report per-side missing status.
 
-    Returns ``(before_text, after_text)``.  Called in an executor thread.
+    Returns ``(before_text, after_text, before_missing, after_missing)``.
+    Each side is decoded independently so multi-edit merging can preserve
+    readable start/end endpoints even when an intermediate blob is missing.
+    Called in an executor thread.
     """
     from chrys.foundation.text.encoding import decode_bytes
 
     store = tracker.store
     before_bytes = store.read_blob(mutation.before_hash) if mutation.before_hash else None
     after_bytes = store.read_blob(mutation.after_hash) if mutation.after_hash else None
+    before_missing = mutation.before_hash is not None and before_bytes is None
+    after_missing = mutation.after_hash is not None and after_bytes is None
     before_text = decode_bytes(before_bytes) if before_bytes else ""
     after_text = decode_bytes(after_bytes) if after_bytes else ""
-    return (before_text, after_text)
+    return (before_text, after_text, before_missing, after_missing)
 
 
 def _content_changed(
@@ -435,7 +460,7 @@ def _read_shell_snapshots(
             continue
         provenance = m.provenance.value if m.provenance else ""
         contested = m.contested or m.path in foreign_touched
-        before_text, after_text = _read_file_snapshot(tracker, m)
+        before_text, after_text, before_missing, after_missing = _read_file_snapshot_with_status(tracker, m)
         # Preserve the first before_text per path (collapse multi-mutations)
         if m.path in result:
             original = result[m.path]
@@ -456,6 +481,8 @@ def _read_shell_snapshots(
                 after_hash=m.after_hash,
                 before_skip=original.before_skip,
                 after_skip=m.after_skip,
+                before_missing=original.before_missing,
+                after_missing=after_missing,
                 provenance=provenance,
                 contested=original.contested or contested,
                 last_changed_at=max(original.last_changed_at, m.changed_at or 0.0),
@@ -471,6 +498,8 @@ def _read_shell_snapshots(
                 after_hash=m.after_hash,
                 before_skip=m.before_skip,
                 after_skip=m.after_skip,
+                before_missing=before_missing,
+                after_missing=after_missing,
                 provenance=provenance,
                 contested=contested,
                 last_changed_at=m.changed_at or 0.0,
@@ -502,6 +531,8 @@ async def prepare_mutation_tracking(
         return ctx
 
     ctx.implicit_detection = is_shell or tool_name in _IMPLICIT_WRITE_TOOLS
+    if ctx.implicit_detection:
+        ctx.shell_capture = tracker.begin_shell_capture()
     loop = asyncio.get_running_loop()
 
     # Advertise the observation window FIRST — before git capture, shell
@@ -573,13 +604,13 @@ async def prepare_mutation_tracking(
 
         # Git calibration + shell heuristic scan
         if is_shell or tool_name in _IMPLICIT_WRITE_TOOLS:
-            ctx.git_calibrator = await _track_git_capture_before(tracker, args, workspace_cwd)
+            ctx.git_calibrator = await _track_git_capture_before(tracker, args, workspace_cwd, ctx.shell_capture)
             if is_shell:
                 ctx.shell_scan_before = await loop.run_in_executor(
-                    None, _track_shell_scan_before, tracker, args, workspace_cwd
+                    None, _track_shell_scan_before, tracker, args, workspace_cwd, ctx.shell_capture
                 )
     except BaseException:
-        abort_mutation_tracking(ctx, coordinator)
+        abort_mutation_tracking(ctx, coordinator, tracker=tracker, may_have_run=False)
         raise
 
     return ctx
@@ -616,8 +647,12 @@ async def finalize_mutation_tracking(
         # during tool execution, strictly before this stamp.
         ctx.file_mutation.t_end = time.time()
         result.file_changed_at = ctx.file_mutation.changed_at
-        snapshot = await loop.run_in_executor(None, _read_file_snapshot, tracker, ctx.file_mutation)
-        result.file_snapshot = snapshot
+        before_text, after_text, before_missing, after_missing = await loop.run_in_executor(
+            None, _read_file_snapshot_with_status, tracker, ctx.file_mutation
+        )
+        result.file_snapshot = (before_text, after_text)
+        result.file_before_missing = before_missing
+        result.file_after_missing = after_missing
         result.file_operation = ctx.file_mutation.operation.value
         result.file_bytes_changed = _content_changed(
             ctx.file_mutation.before_hash,
@@ -632,53 +667,153 @@ async def finalize_mutation_tracking(
             after_skip=ctx.file_mutation.after_skip,
         )
 
+    if ctx.implicit_detection:
+        shell_mutations = await _finish_shell_capture(tracker, ctx, call_id, coordinator, tool_errored)
+        if shell_mutations:
+            result.shell_snapshots = await loop.run_in_executor(None, _read_shell_snapshots, tracker, shell_mutations)
+    elif coordinator is not None:
+        await loop.run_in_executor(None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, [])
+
+    return result
+
+
+async def _finish_shell_capture(
+    tracker: MutationTracker,
+    ctx: MutationContext,
+    call_id: str,
+    coordinator: MutationCoordinator | None,
+    tool_errored: bool,
+) -> list[FileMutation]:
+    _release_trace_wrapper(ctx)
+    if ctx.shell_capture is not None:
+        ctx.shell_capture.accept()
+    # The tool has returned. Cancellation can abandon its presentation,
+    # but the turn stays owned until both detectors and the shared ledger
+    # have settled. An older row may otherwise remove the only surviving
+    # copy of content that moved before the tool returned.
+    return await finish_close(
+        asyncio.create_task(_record_completed_shell(tracker, ctx, call_id, coordinator, tool_errored))
+    )
+
+
+async def settle_cancelled_tool(
+    tracker: MutationTracker | None,
+    ctx: MutationContext,
+    call_id: str,
+    coordinator: MutationCoordinator | None,
+    *,
+    completed: bool,
+    may_have_run: bool,
+) -> None:
+    """Drain completed, accepted Shell captures before synchronous cleanup.
+
+    Shell settlement resists repeated cancellation. File-tool endpoints and
+    calls that did not complete are handled by the final abort instead.
+    """
+    try:
+        capture = ctx.shell_capture
+        if completed and tracker is not None and capture is not None and capture.accepted:
+            await _finish_shell_capture(tracker, ctx, call_id, coordinator, False)
+    except Exception:
+        logger.debug("Failed to record effects of a completed tool during cancellation", exc_info=True)
+    finally:
+        abort_mutation_tracking(ctx, coordinator, tracker=tracker, may_have_run=may_have_run)
+
+
+async def _record_completed_shell(
+    tracker: MutationTracker,
+    ctx: MutationContext,
+    call_id: str,
+    coordinator: MutationCoordinator | None,
+    tool_errored: bool,
+) -> list[FileMutation]:
+    loop = asyncio.get_running_loop()
     # Collect per-command observations before recording. Targeted scan rows
     # own the worktree endpoint; Git fills only paths that scan did not see.
     observations: list[_ShellObservation] = []
+    truncated = False
     if ctx.shell_scan_before is not None:
         try:
-            observations = await loop.run_in_executor(None, _track_shell_scan_after, ctx.shell_scan_before, tracker)
+            observations, truncated = await loop.run_in_executor(
+                None, _track_shell_scan_after, ctx.shell_scan_before, tracker
+            )
         except OSError:
             logger.debug("Shell after-scan failed", exc_info=True)
-            tracker.mark_detection_truncated()
+            truncated = True
 
     if ctx.git_calibrator is not None:
         same_call_paths = {observation.path for observation in observations}
         observations.extend(await _track_git_calibrate_after(ctx.git_calibrator, same_call_paths))
-        if ctx.git_calibrator.detection_truncated:
-            tracker.mark_detection_truncated()
+        truncated |= ctx.git_calibrator.detection_truncated
 
-    shell_mutations = await loop.run_in_executor(
-        None, _record_shell_observations, tracker, observations, call_id, ctx.tool_operation_id
+    mutations, proven = await loop.run_in_executor(
+        None, _settle_shell_observations, tracker, ctx, observations, call_id, truncated
     )
-    if shell_mutations:
-        logger.debug("Mutation detection: %d file changes from shell command", len(shell_mutations))
-
-    # Window-detected mutations get the full observation window as their
-    # write interval — the point timestamp sits post-window and must not
-    # be used for overlap matching.
-    if shell_mutations and ctx.window_opened_at is not None:
-        stamp = time.time()
-        for m in shell_mutations:
-            m.t_start = ctx.window_opened_at
-            m.t_end = stamp
-
-    # Layer 3: positive trace evidence upgrades this call's window
-    # inferences to PROVEN — before persistence, display, or claims.
-    proven_shell: list[FileMutation] = []
-    if ctx.trace_file is not None:
-        proven_shell = await loop.run_in_executor(None, _apply_trace_upgrades, ctx, shell_mutations)
-    _release_trace_wrapper(ctx)
-
     if coordinator is not None:
-        await loop.run_in_executor(
-            None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, proven_shell
-        )
+        await loop.run_in_executor(None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, proven)
+    return mutations
 
-    if shell_mutations:
-        result.shell_snapshots = await loop.run_in_executor(None, _read_shell_snapshots, tracker, shell_mutations)
 
-    return result
+def _settle_shell_observations(
+    tracker: MutationTracker,
+    ctx: MutationContext,
+    observations: list[_ShellObservation],
+    call_id: str,
+    truncated: bool,
+) -> tuple[list[FileMutation], list[FileMutation]]:
+    capture = ctx.shell_capture
+    observations = _merge_shell_observations(observations)
+    backups: dict[str, ShellBackup] | None = None
+    try:
+        if capture is not None:
+            backups = {}
+            for observation in observations:
+                backup = tracker.stage_shell_backup(
+                    capture,
+                    observation.path,
+                    observation.operation,
+                    calibrated=observation.calibrated,
+                    before_data=observation.before_data,
+                )
+                if backup is None:
+                    tracker.note_shell_detection_truncated(capture)
+                    return [], []
+                backups[observation.path] = backup
+        trace_paths = {}
+        if ctx.trace_file is not None:
+            from chrys.service.mutations.git_state import entry_display_path
+
+            paths = (
+                [backup.path for backup in backups.values()]
+                if backups is not None
+                else [entry_display_path(observation.path) for observation in observations]
+            )
+            trace_paths = {path: canonical_key(path) for path in paths}
+        trace_hits = _trace_write_keys(ctx, set(trace_paths.values()))
+        with tracker.shell_recording(capture) as owns_period:
+            if not owns_period:
+                tracker.note_shell_detection_truncated(capture)
+                return [], []
+            if truncated:
+                tracker.mark_detection_truncated()
+            mutations = _record_shell_observations(
+                tracker, observations, call_id, ctx.tool_operation_id, backups=backups
+            )
+            if mutations:
+                logger.debug("Mutation detection: %d file changes from shell command", len(mutations))
+            if ctx.window_opened_at is not None:
+                stamp = time.time()
+                for mutation in mutations:
+                    mutation.t_start = ctx.window_opened_at
+                    mutation.t_end = stamp
+            proven = _apply_trace_upgrades(ctx, mutations, trace_paths=trace_paths, hits=trace_hits)
+            ctx.shell_recorded = True
+            return mutations, proven
+    finally:
+        if ctx.trace_file is not None:
+            _trace_write_keys(ctx, set())
+        if capture is not None:
+            tracker.finish_shell_backups(capture)
 
 
 def _coordinate_after_detection(
@@ -712,49 +847,46 @@ def _coordinate_after_detection(
         logger.debug("Mutation coordination failed in finalize", exc_info=True)
 
 
-def _apply_trace_upgrades(ctx: MutationContext, shell_mutations: list[FileMutation]) -> list[FileMutation]:
-    """Upgrade window inferences positively observed in this call's trace.
-
-    Evidence-only: matches against the rows detection already produced
-    and never adds mutations — out-of-scope writes (gitignored build
-    output) stay untracked by policy.  A MOVE row matches on either
-    side.  The trace file is deleted afterwards regardless of outcome,
-    and any failure degrades to "no upgrades".  Returns the upgraded
-    rows (they become Layer-2 claims).
-
-    Claims ``ctx.trace_file`` (nulls it) at entry: a cancellation can
-    leave this executor call racing the middleware's sync abort, and on
-    Windows the abort's unlink can lose to our open handle — claiming
-    first means the abort skips the discard entirely and this
-    ``finally`` keeps a path to delete after the handle closes.
-    """
+def _trace_write_keys(ctx: MutationContext, candidates: set[str]) -> set[str]:
+    """Read positive evidence for detected paths, closing this call's trace."""
     trace_file = ctx.trace_file
     ctx.trace_file = None
-    upgraded: list[FileMutation] = []
     if not trace_file:
-        # The abort claimed (and discarded) it first.
-        return upgraded
+        return set()
     try:
-        candidates: dict[str, list[FileMutation]] = {}
-        for m in shell_mutations:
-            candidates.setdefault(canonical_key(m.path), []).append(m)
-            if m.old_path:
-                candidates.setdefault(canonical_key(m.old_path), []).append(m)
-        if candidates:
-            hit_keys = parse_trace_write_keys(trace_file, candidates.keys())
-            seen: set[int] = set()
-            for key in hit_keys:
-                for m in candidates[key]:
-                    if id(m) in seen:
-                        continue
-                    seen.add(id(m))
-                    m.provenance = MutationProvenance.PROVEN
-                    upgraded.append(m)
+        return parse_trace_write_keys(trace_file, candidates) if candidates else set()
     except Exception:
         logger.debug("Trace upgrade failed", exc_info=True)
+        return set()
     finally:
         discard_trace_file(trace_file)
-    return upgraded
+
+
+def _apply_trace_upgrades(
+    ctx: MutationContext,
+    shell_mutations: list[FileMutation],
+    *,
+    trace_paths: dict[str, str] | None = None,
+    hits: set[str] | None = None,
+) -> list[FileMutation]:
+    """Upgrade only recorded rows, including a move detected at either endpoint."""
+    if trace_paths is None:
+        trace_paths = {
+            path: canonical_key(path)
+            for mutation in shell_mutations
+            for path in (mutation.path, mutation.old_path)
+            if path is not None
+        }
+    if hits is None:
+        hits = _trace_write_keys(ctx, set(trace_paths.values()))
+    if not hits:
+        return []
+    proven = []
+    for mutation in shell_mutations:
+        if trace_paths.get(mutation.path) in hits or (mutation.old_path and trace_paths.get(mutation.old_path) in hits):
+            mutation.provenance = MutationProvenance.PROVEN
+            proven.append(mutation)
+    return proven
 
 
 def _release_trace_wrapper(ctx: MutationContext) -> None:
@@ -777,29 +909,28 @@ def abort_mutation_tracking(
     tracker: MutationTracker | None = None,
     may_have_run: bool = True,
 ) -> None:
-    """Sync cleanup for calls that skip the async finalize (cancel/reject).
+    """Synchronously release resources after rejection or a finalization exit.
 
-    When the agent task is cancelled (interrupt), the middleware cannot
-    run the async finalize — a cancelled task raises ``CancelledError``
-    at its next ``await``; a tool rejected at approval never executed and
-    deliberately skips finalize — so this must stay synchronous.  It
-    releases the Layer-3 trace wrapper (contextvar + trace file) and
-    closes the observation window; without the latter, a window opened
-    in prepare keeps advertising a live command in the registry until
-    shutdown, causing false peer-active warnings.  The window end stamps
-    at the abort instant, which is exactly the upper bound of when an
-    interrupted tool could still have written.  No claims publish
-    (authorship of any delta is unknowable here) and errors never
-    propagate.
+    On cancellation, ``settle_cancelled_tool`` drains completed, accepted Shell
+    and implicit-write calls before invoking this helper. This helper releases
+    any remaining trace resources and closes the observation window.
+    It does not publish claims; completed settlement may already have done so.
 
-    ``may_have_run=False`` is only for exits known to precede execution:
-    file rows retain their replay slot with after equal to before. Otherwise
-    file rows capture the current disk endpoint, including partial writes;
-    an interrupted sync writer may still change it, so that endpoint never
-    proves no change. Neither case removes the row. Implicit detection is marked truncated
-    only when the call may have run: even a shell with no detection artifacts
-    may have written before the interrupt.
+    With a Shell capture, its acceptance state determines whether execution
+    may have begun. Unaccepted captures are discarded. Implicit detection is
+    marked truncated only if execution may have begun and recording did not
+    finish; a completed record remains intact after cancellation.
+
+    Without a Shell capture, ``may_have_run=False`` denotes a pre-execution
+    exit: file rows retain their replay slot with after equal to before.
+    Otherwise file rows capture the current disk endpoint, including partial
+    writes. An interrupted sync writer may still change that endpoint, so it
+    never proves no change. Neither case removes the row.
     """
+    if ctx.shell_capture is not None:
+        may_have_run = ctx.shell_capture.accepted
+        if not may_have_run:
+            ctx.shell_capture.discarded = True
     if tracker is not None and ctx.file_mutation is not None:
         try:
             if may_have_run:
@@ -808,13 +939,15 @@ def abort_mutation_tracking(
                 tracker.settle_unexecuted(ctx.file_mutation)
         except Exception:
             logger.debug("File mutation settle failed during abort", exc_info=True)
-    if tracker is not None and may_have_run and ctx.implicit_detection:
+    if tracker is not None and may_have_run and ctx.implicit_detection and not ctx.shell_recorded:
         try:
-            tracker.mark_detection_truncated()
+            tracker.note_shell_detection_truncated(ctx.shell_capture)
+            if ctx.shell_capture is not None:
+                tracker.finish_shell_backups(ctx.shell_capture)
         except Exception:
             logger.debug("Detection-truncated marking failed during abort", exc_info=True)
     _release_trace_wrapper(ctx)
-    # Claim-then-discard, mirroring _apply_trace_upgrades: whichever side
+    # Claim-then-discard, mirroring _trace_write_keys: whichever side
     # claims the path first owns its deletion; the other sees None.
     trace_file = ctx.trace_file
     ctx.trace_file = None

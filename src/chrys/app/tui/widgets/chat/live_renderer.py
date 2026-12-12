@@ -149,7 +149,10 @@ class LiveTranscriptRenderer:
         if message is None and preview is not None and preview.is_provisional:
             message = preview
         if message is not None and (not message.is_provisional or message.is_attached):
+            was_provisional = message.is_provisional
             message.stream_update(message.text, is_final=True)
+            if was_provisional and self._process is not None:
+                self._process.clear_answer_preview(message)
 
     def _pause_answer_at_boundary(self) -> None:
         """Keep the preview pending while ending its delta cursor at a transcript boundary."""
@@ -180,6 +183,8 @@ class LiveTranscriptRenderer:
             if preview is not None and preview.is_attached and preview.is_provisional:
                 # This text belongs above a boundary that already sealed its live process.
                 preview.settle_intermediate(folded=self._fold_passed_text)
+                if self._process is not None and self._process.owner_of(preview) is not None:
+                    return preview
             return None
         # What follows it starts now: it folds at once, as what it went past does.
         message.settle_intermediate(folded=self._fold_passed_text)
@@ -357,6 +362,13 @@ class LiveTranscriptRenderer:
         if current is None and self._streamed_answer is not None and self._streamed_answer.is_provisional:
             current = self._streamed_answer
         if current is not None and segment_id in current.segment_ids:
+            if (
+                self._current_agent_msg is None
+                and self._process is not None
+                and text.strip()
+                and await self._process.resume_answer_after_injection(current)
+            ):
+                self._current_agent_msg = current
             current.append_text(text)
             self._ui.schedule_anchor_sync()
             return
@@ -382,9 +394,21 @@ class LiveTranscriptRenderer:
         )
         self._current_agent_msg = message
         self._streamed_answer = message
-        await self._mount.mount_transcript_widget(message)
-        if self._process is not None:
-            self._process.set_answer_preview(message, summarize=intermediate is None)
+        mounted = False
+        try:
+            if self._process is not None:
+                mounted = await self._process.mount_answer_preview(message)
+            else:
+                mounted = await self._mount.mount_transcript_widget(message)
+        finally:
+            if not mounted and not message.is_attached:
+                if self._current_agent_msg is message:
+                    self._current_agent_msg = None
+                if self._streamed_answer is message:
+                    self._streamed_answer = None
+                self._answer_streamed = False
+            elif self._process is not None and self._streamed_answer is not message:
+                self._process.clear_answer_preview(message)
         self._ui.schedule_anchor_sync()
 
     def fold_before_tools(self) -> AgentMessage | None:
@@ -574,7 +598,7 @@ class LiveTranscriptRenderer:
                 # Mount the answer chrome first. Parsing the actual text must not hold up the turn's completion.
                 if await self._mount.mount_transcript_widget(answer):
                     answer.stream_update(candidate.text, is_final=True)
-                    self._process.set_answer_preview(None)
+                    self._process.clear_answer_preview(candidate, reveal=False)
                     await self._mount.remove_transcript_widget(candidate)
             else:
                 candidate.stream_update(candidate.text, is_final=True, timestamp=timestamp, duration_ms=duration_ms)
@@ -693,7 +717,14 @@ class LiveTranscriptRenderer:
         msg = SystemMessage(text, warning=warning)
         if key is not None:
             msg.id = key
-        await self._mount.mount_transcript_widget(msg)
+        process = self._process if key is None and not warning else None
+        if process is not None:
+            process.add_live_notice(msg)
+        try:
+            await self._mount.mount_transcript_widget(msg)
+        finally:
+            if process is not None and not msg.is_attached:
+                process.forget_live_notice(msg)
 
     async def update_system(self, key: str, new_text: str) -> None:
         """Update the first system message matching ``key``."""

@@ -137,7 +137,7 @@ from chrys.app.tui.widgets.chrome.input_bar import (
 )
 from chrys.app.tui.widgets.chrome.prompt_card import PromptCard
 from chrys.app.tui.widgets.chrome.prompt_draft import ExpandedDraft, expand_draft
-from chrys.app.tui.widgets.chrome.status_bar import StatusBar
+from chrys.app.tui.widgets.chrome.status_bar import STATUS_RESUMING, StatusBar
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.app.tui.widgets.editor import MESSAGE_EDITOR_MAX_CHARACTERS, EditorBufferSnapshot, EditorMode
 from chrys.app.tui.widgets.sidebar.background_tasks import BackgroundTaskList
@@ -164,7 +164,7 @@ from chrys.foundation.events.types import (
     ApprovalModeUpdated,
     Error,
     ExecutionChanged,
-    SessionRestored,
+    SessionTransitionResult,
 )
 from chrys.foundation.i18n import DisplaySequence, Localizer, MessageRef, msg
 from chrys.foundation.models.approval_reuse import ReuseChoice
@@ -355,6 +355,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     agent_running_state: reactive[bool] = reactive(False, init=False, always_update=True)
     agent_loading_state: reactive[bool] = reactive(False, init=False, always_update=True)
+    transition_busy_state: reactive[bool] = reactive(False, init=False)
     has_messages_state: reactive[bool] = reactive(False, init=False, always_update=True)
     header_subtitle_parts: reactive[tuple[str, ...]] = reactive(())
     header_approval_mode: reactive[ApprovalMode] = reactive(ApprovalMode.MANUAL, always_update=True)
@@ -389,8 +390,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         approval_mode: ApprovalMode = ApprovalMode.MANUAL,
         reset_program_status: Callable[[], None] | None = None,
     ) -> None:
-        self._startup_restore_target: str | None = None
-        self._startup_restore_error: Error | None = None
         self._services = MainScreenServices(
             bus=event_bus,
             settings_handle=settings_handle,
@@ -403,6 +402,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             workspace_mru_max_entries=workspace_mru_max_entries,
         )
         self._state = MainScreenState()
+        self._state.session.on_transition_change = self._on_foreground_transition_changed
         self._reset_program_status = reset_program_status or (lambda: None)
         self._editor_mode = EditorMode.parse(editor_keymap)
         self._trajectory_verify_commands = trajectory_verify_commands
@@ -498,6 +498,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 is_topmost=lambda: self.app.screen is self,
                 apply_workflow_cwd=self._apply_workflow_cwd,
                 workflow_mode=lambda: self._workflow.workflow_mode,
+                finish_transition=lambda result: self._events.finish_transition(result),  # noqa: PLW0108 — constructed later
                 start_new_session=lambda event, check: self._sessions.create_new_session(
                     event, confirmation_is_current=check
                 ),
@@ -520,6 +521,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             workflow_mode=lambda: self._workflow.workflow_mode,
             is_topmost=lambda: self.app.screen is self,
             wait_after_edit=self._wait_after_workspace_edit,
+            finish_transition=lambda result: self._events.finish_transition(result),  # noqa: PLW0108 — constructed later
             locale_controller=self._locale_controller,
         )
         self._copy_actions = CopyActionController(view=self._view_adapter, debug=self._debug)
@@ -571,10 +573,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                     message=message,
                     severity=severity,
                 ),
-                on_session_clear_error=lambda event, message: self._sessions.on_session_clear_error(
-                    event,
-                    message=message,
-                ),
                 handle_approval_response=self._handle_approval_response,
                 handle_ask_user_response=self._handle_ask_user_response,
                 publish_hook_confirmation_answer=self._publish_hook_confirmation_answer,
@@ -620,6 +618,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 refresh_diff_preview=self._refresh_diff_preview,
                 reset_rollback_request=self._rollback_controller.reset_pending,
                 refresh_workspace=self._refresh_session_workspace,
+                finish_transition=self._events.finish_transition,
                 session_saved=self._workspace_session_saved,
                 session_loaded=self._workspace_session_loaded,
                 session_list_changed=self._workspace_sessions_changed,
@@ -684,7 +683,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             bus=self._services.bus,
             events=self._events,
             sessions=self._sessions,
-            rollback_result_handler=self._rollback_controller.on_result,
             execution_handler=self._on_execution_changed,
             prompt_commands_running_handler=self._input_flow.on_prompt_commands_running,
             prompt_commands_ended_handler=self._input_flow.on_prompt_commands_ended,
@@ -848,7 +846,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._report_settings_save_failure(config_error_display(exc))
 
     def _notify_settings_rejected(self, result: PersistResult) -> None:
-        self._report_settings_save_failure(_SETTINGS_REJECTED.bind(keys=DisplaySequence(tuple(result.rejected))))
+        self._report_settings_save_failure(
+            result.cleanup_confirmation_message()
+            or _SETTINGS_REJECTED.bind(keys=DisplaySequence(tuple(result.rejected)))
+        )
 
     def _report_settings_save_failure(self, reason: str | MessageRef) -> None:
         seconds = _SETTINGS_FAILURE_SECONDS
@@ -1031,7 +1032,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     def action_btw(self, question: str) -> None:
         """Ask a side question, or reopen this session's completed questions."""
-        if self._workflow.workflow_mode or self._state.run.agent_loading:
+        if self._workflow.workflow_mode or self._state.transition_busy:
             return
         if not question.strip():
             self._btw.open_history(self.query_one(ChatPanel).session_id)
@@ -1049,7 +1050,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_btw_follow_up_submitted(self, event: BtwPanel.FollowUpSubmitted) -> None:
         """The card's composer submitted a follow-up on the thread it shows."""
         event.stop()
-        if self._workflow.workflow_mode or self._state.run.agent_loading:
+        if self._workflow.workflow_mode or self._state.transition_busy:
             self._btw.panel.finish_follow_up_submit()
             return
         if self._model_unconfigured():
@@ -1081,13 +1082,15 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._withdraw_quote_offer_from(event.page)
 
     def _diff_preview_visible(self) -> bool:
-        if not self.is_mounted:
+        if not composed_live(self):
             return False
-        panel = self.query_one(SidebarChatPanel)
-        return is_widget_shown_on_active_screen(panel) and preview_rows(1, panel.content_size.height) > 0
+        with contextlib.suppress(NoMatches):
+            panel = self.query_one(SidebarChatPanel)
+            return is_widget_shown_on_active_screen(panel) and preview_rows(1, panel.content_size.height) > 0
+        return False
 
     def _refresh_diff_preview(self, reread: bool = True) -> None:
-        if self.is_mounted:
+        if composed_live(self):
             self._diff_preview.request_refresh(reread=reread)
 
     def watch_chat_session_id(self) -> None:
@@ -1127,9 +1130,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             view=self._view_adapter,
             workspace_cwd=self._workspace_cwd,
             is_agent_busy=lambda: (
-                self._state.run.agent_running or self._state.run.agent_loading or self._services.execution_busy()
+                self._state.run.agent_running
+                or self._state.transition_busy
+                or self._state.submit.active
+                or self._services.execution_busy()
             ),
-            is_agent_running=lambda: self._state.run.agent_running or self._state.run.agent_loading,
+            is_agent_running=lambda: self._state.run.agent_running or self._state.transition_busy,
             current_session_id=self._view_adapter.current_chat_session_id,
             session_generation=self._services.session_generation,
             turn_lifecycle_task=self._services.turn_lifecycle_task,
@@ -1141,6 +1147,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             debug=self._debug,
             invalidate_file_index=self._mark_suggestion_file_index_stale,
             locale_controller=self._locale_controller,
+            finish_transition=lambda result: self._events.finish_transition(result),  # noqa: PLW0108 — constructed later
+            try_claim_transition=self._state.session.try_claim_transition,
             confirm_stopping_background_tasks=lambda turn: self._confirm_stopping_background_tasks(after_turn=turn),
         )
 
@@ -1172,6 +1180,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             services=self._services,
             view=self._view_adapter,
             is_agent_loading=lambda: self._state.run.agent_loading,
+            is_transition_busy=lambda: self._state.transition_busy,
             is_agent_running=lambda: self._state.run.agent_running or self._services.execution_busy(),
             is_submit_pending=lambda: self._state.submit.active or bool(self._workflow.awaiting_engine),
             is_workflow_mode=lambda: self._workflow.workflow_mode,
@@ -1279,37 +1288,36 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         workspace_snapshot: RegistrySnapshot | None = None,
         primary_cwd: str = "",
     ) -> StartupRestore:
-        """Restore at startup and confirm the matching backend success event."""
-        restored = False
-
-        async def observe_restored(event: SessionRestored) -> None:
-            nonlocal restored
-            if event.session_id == session_id:
-                restored = True
-
-        self._startup_restore_target = session_id
-        self._startup_restore_error = None
-        await self._services.bus.subscribe(SessionRestored, observe_restored)
-        try:
-            request = (
-                await self._sessions.do_session_restore(
-                    session_id,
-                    allow_while_loading=True,
-                    saved_cwd=saved_cwd,
-                    workspace_id=workspace_id,
-                    workspace_snapshot=workspace_snapshot,
-                    primary_cwd=primary_cwd,
-                )
-                if workspace_id is not None
-                else await self._sessions.do_session_restore(session_id, allow_while_loading=True, saved_cwd=saved_cwd)
+        """Restore at startup and read the original request's terminal result."""
+        request = (
+            await self._sessions.do_session_restore(
+                session_id,
+                allow_while_loading=True,
+                saved_cwd=saved_cwd,
+                workspace_id=workspace_id,
+                workspace_snapshot=workspace_snapshot,
+                primary_cwd=primary_cwd,
             )
-        finally:
-            self._startup_restore_target = None
-            await self._services.bus.unsubscribe(SessionRestored, observe_restored)
-        if restored:
+            if workspace_id is not None
+            else await self._sessions.do_session_restore(session_id, allow_while_loading=True, saved_cwd=saved_cwd)
+        )
+        if isinstance(request, SessionTransitionResult):
+            if request.error is not None:
+                error = request.error
+                return Error(
+                    code=error.code,
+                    message=error.message,
+                    display_message=error.display_message,
+                    display_hint=error.display_hint,
+                    session_id=request.session_id,
+                )
+            if request.runtime_session_id is None:
+                return Error(
+                    code="session_restore_failed",
+                    message="Session history was restored, but no live runtime is available.",
+                    session_id=request.session_id,
+                )
             return "restored"
-        if self._startup_restore_error is not None:
-            return self._startup_restore_error
         return "declined" if request is RestoreRequest.DECLINED else "failed"
 
     def cancel_startup_session_restore(self) -> None:
@@ -1406,7 +1414,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             )
         yield StatusBar(locale_controller=self._locale_controller).data_bind(
             agent_running=MainScreen.agent_running_state,
-            agent_loading=MainScreen.agent_loading_state,
+            agent_loading=MainScreen.transition_busy_state,
             shell_mode=MainScreen.shell_mode_state,
         )
         # Anchor the screen overlay at InputBar: its upward offset keeps the
@@ -1419,7 +1427,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         input_bar.draft_place = self._input_flow.place
         yield input_bar.data_bind(
             agent_running=MainScreen.agent_running_state,
-            agent_loading=MainScreen.agent_loading_state,
+            agent_loading=MainScreen.transition_busy_state,
             has_messages=MainScreen.has_messages_state,
             shell_mode=MainScreen.shell_mode_state,
         )
@@ -1895,6 +1903,14 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.app.screen_change_signal.subscribe(self, self._on_picker_screen_change, immediate=True)
         chat_panel = self.query_one(ChatPanel)
         chat_panel.set_replay_progress_callback(self._events.update_session_history_progress)
+        status_bar = self.query_one(StatusBar)
+        resume_status = STATUS_RESUMING.bind()
+
+        def project_resume_status(previous: StatusMessage, status: StatusMessage) -> None:
+            if status == resume_status or previous == resume_status:
+                chat_panel.set_resume_status(status_bar.resume_label)
+
+        self.watch(status_bar, "status", project_resume_status, init=False)
         self._gc_freeze_participants = (
             chat_panel,
             self._btw.panel,
@@ -1993,7 +2009,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
         # Dispatch slash commands (the router already sent a shortcut's prompt with work here as a message).
         if is_slash_command_candidate(text):
-            if self._state.run.agent_loading:
+            if self._state.transition_busy:
                 self.query_one(InputBar).restore_draft(draft)
                 return
             if self._suggestions.dispatch_slash_command(text, draft=draft):
@@ -2003,7 +2019,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             # or a load began since: it waits in the composer again, never joining that turn.
             self.query_one(InputBar).restore_draft(draft)
             return
-        if self._state.run.agent_loading:
+        if self._state.transition_busy:
             self.query_one(InputBar).restore_draft(draft)
             return
         self._submit_user_text(text, draft)
@@ -2346,6 +2362,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     @on(InputBar.ShellModeRequested)
     def _on_shell_mode_requested(self, _event: InputBar.ShellModeRequested) -> None:
+        if self._state.transition_busy:
+            return
         if self.theme_editor is not None:
             self.theme_editor.request_close(after_close=self._enter_shell_after_editor)
         else:
@@ -2360,7 +2378,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # MainScreen to resume before changing the terminal layout or focus.
         if self._shell_requested_after_editor and self.is_mounted and self.app.screen is self:
             self._shell_requested_after_editor = False
-            if self.theme_editor is None:
+            if self.theme_editor is None and not self._state.transition_busy:
                 self.shell_mode_state = True
 
     def _set_shell_mode_state(self, active: bool) -> None:
@@ -2578,7 +2596,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """
         event.stop()
         input_bar = self.query_one(InputBar)
-        if self._state.run.agent_loading or not input_bar.retry_mode:
+        if self._state.transition_busy or not input_bar.retry_mode:
             return
         if self._model_unconfigured():
             self._show_model_unconfigured_dialog()
@@ -2619,7 +2637,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     @on(InputBar.NewSessionRequested)
     def _on_new_session_requested(self, _event: InputBar.NewSessionRequested) -> None:
         """New button clicked — start a fresh session."""
-        if self._state.run.agent_running or self._state.run.agent_loading or self._services.execution_busy():
+        if self._state.run.agent_running or self._state.transition_busy or self._services.execution_busy():
             return
         self._create_new_session()
 
@@ -2866,9 +2884,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._workspace_page().refresh_sessions()
 
     async def _start_workspace_session(self, event: SessionNew, is_current: Callable[[], bool]) -> bool:
-        previous = self.chat_session_id
         await self._sessions.create_new_session(event, confirmation_is_current=is_current)
-        return bool(self.chat_session_id and self.chat_session_id != previous)
+        return event.result is not None and event.result.error is None
 
     def _on_picker_screen_change(self, _screen: Screen) -> None:
         self._workspace_picker.screen_changed()
@@ -2980,7 +2997,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         whatever id it is handed, so the last word has to be taken here rather
         than trusted from a row that may have gone stale on screen.
         """
-        if self._state.run.agent_running or self._state.run.agent_loading or self._services.execution_busy():
+        if self._state.run.agent_running or self._state.transition_busy or self._services.execution_busy():
             return False
         if is_model_selection_locked(
             self._state.runtime.details.model,
@@ -3284,6 +3301,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     def _apply_agent_loading_state(self, loading: bool) -> None:
         self._state.run.agent_loading = loading
+        if MainScreen._reactive_state_ready(self):
+            self.transition_busy_state = self._state.transition_busy
         input_bar = self.query_one(InputBar)
         if not loading and input_bar.locked and not self._state.run.agent_running:
             self._state.pending_injection.clear()
@@ -3291,6 +3310,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # Loading hides the trajectory key; nothing else refreshes the footer when it ends.
         self._sync_main_bindings()
         self._sync_btw_composer()
+        self._sync_trailing_status_action()
+        self._suggestions.refresh_command_availability()
 
     def _set_has_messages(self, has: bool) -> None:
         if MainScreen._reactive_state_ready(self):
@@ -3855,7 +3876,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._workflow.awaiting_engine or self._services.execution().kind == "workflow":
             return workflow_text.MODE_WORKFLOW_BUSY.bind()
         if (
-            self._state.run.agent_loading
+            self._state.transition_busy
             or self._state.run.agent_running
             or self._state.submit.active
             or self._services.execution_busy()
@@ -3902,13 +3923,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         return event.session_id is None or event.session_id == self.chat_session_id
 
     def _route_session_error(self, event: Error) -> bool:
-        if self._sessions.capture_missing_explicit_session(event) or self._sessions.capture_restore_missing_cwd(event):
-            return True
-        if event.session_id and event.session_id == self._startup_restore_target:
-            self._startup_restore_error = event
-            return True
-        if self._sessions.capture_takeover_conflict(event):
-            return True
         if not event.session_id or event.session_id != self._workflow.session_id:
             return False
         self._workflow.feedback.notify(event.display_message or event.message)
@@ -3921,10 +3935,32 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._sync_main_bindings()
         self._sync_btw_composer()
 
+    def _on_foreground_transition_changed(self) -> None:
+        if MainScreen._reactive_state_ready(self):
+            self.transition_busy_state = self._state.transition_busy
+        if composed_live(self):
+            self._sync_main_bindings()
+            self._sync_btw_composer()
+            self._sync_trailing_status_action()
+            self._suggestions.refresh_command_availability()
+
+    def _sync_trailing_status_action(self) -> None:
+        try:
+            input_bar = self.query_one(InputBar)
+            if not input_bar.retry_mode:
+                return
+            self.query_one(ChatPanel).set_trailing_status_action_disabled(
+                input_bar.retry_pending or self._state.transition_busy
+            )
+        except NoMatches:
+            return
+        except Exception:
+            logger.exception("Failed to sync trailing status action")
+
     def _sync_btw_composer(self) -> None:
         """The card's composer follows the chat's usability: no follow-ups in workflow mode
         or while the agent is rebuilding (their submits are refused; this says so visually)."""
-        self._btw.panel.set_composer_enabled(not self._workflow.workflow_mode and not self._state.run.agent_loading)
+        self._btw.panel.set_composer_enabled(not self._workflow.workflow_mode and not self._state.transition_busy)
 
     async def _on_execution_changed(self, _event: ExecutionChanged) -> None:
         if not composed_live(self):

@@ -211,12 +211,16 @@ class _FakeMutationTracker:
     def get_rollback_plan_for_turns(self, turn_ids: set[int]) -> RollbackPlan:
         return RollbackPlan(entries=[])
 
+    def prepare_rollback(self, plan: RollbackPlan, only_paths: set[str] | None = None) -> dict[str, bytes] | None:
+        return None if plan.blocked_by_missing_backup else {}
+
     def rollback_turns(
         self,
         turn_ids: set[int],
         *,
         only_paths: set[str] | None = None,
         plan: RollbackPlan | None = None,
+        blob_contents: dict[str, bytes] | None = None,
     ) -> list[RestoreResult]:
         self.rollback_calls.append((turn_ids, only_paths))
         return [RestoreResult("changed", RestoreOutcome.APPLIED), RestoreResult("matched", RestoreOutcome.NOOP)]

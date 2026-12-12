@@ -13,7 +13,9 @@ import httpx
 import pytest
 import yaml
 
+from chrys.foundation.config.errors import ConfigValueError
 from chrys.foundation.config.runtime_pointer import get_model_pointer
+from chrys.foundation.config.settings_store import load_settings, persist, trusted_idle_cleanup_days
 from chrys.foundation.config.spec import Source
 from chrys.service.llm.clients import _build_profile_http_client
 from chrys.service.profiles.models.env_bridge import (
@@ -116,6 +118,42 @@ def test_set_global_default_profile_id_empty_removes_the_stored_pointer(tmp_path
 
     assert _read_stored_pointer(tmp_path) is None
     assert get_global_default_profile_id() == ""
+
+
+@pytest.mark.parametrize(
+    ("write", "profile_id"),
+    [
+        (activate_model_profile, "new-id"),
+        (set_global_default_profile_id, "new-id"),
+        (set_global_default_profile_id, ""),
+    ],
+    ids=["activate", "set-default", "clear-default"],
+)
+def test_rejected_profile_pointer_write_preserves_file_and_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: Callable[[str], None], profile_id: str
+) -> None:
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", "old-id")
+    path = tmp_path / "settings.yaml"
+    original = b"model: {profile: {active: old-id}}\nmutations: {snapshot: {max_idle_days: 0, max_idle_days: 1}}\n"
+    path.write_bytes(original)
+
+    rejected = persist({"mutations.snapshot.max_idle_days": 7})
+    assert not rejected.ok
+    with monkeypatch.context() as patch:
+        patch.setattr("chrys.service.profiles.models.env_bridge.persist", lambda *_args, **_kwargs: rejected)
+        with pytest.raises(ConfigValueError, match=r"mutations\.snapshot\.max_idle_days"):
+            write(profile_id)
+
+    assert path.read_bytes() == original
+    assert get_global_default_profile_id() == get_active_profile_id() == "old-id"
+    write(profile_id)
+    assert get_global_default_profile_id() == profile_id
+    assert get_active_profile_id() == (profile_id if write is activate_model_profile else "old-id")
+    text = path.read_text(encoding="utf-8")
+    assert text.count("max_idle_days:") == 2
+    assert "max_idle_days: 0" in text
+    assert "max_idle_days: 1" in text
+    assert trusted_idle_cleanup_days(load_settings()) == 0
 
 
 def test_get_global_default_profile_id_reads_file_instead_of_process_env(

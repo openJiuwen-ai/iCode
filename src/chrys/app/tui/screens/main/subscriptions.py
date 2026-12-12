@@ -59,7 +59,6 @@ from chrys.foundation.events.types import (
     PromptCommandsEnded,
     PromptCommandsRunning,
     QuestionToUser,
-    RollbackResult,
     RollbackSnapshotsChanged,
     SessionDeleted,
     SessionForked,
@@ -109,7 +108,6 @@ class MainScreenSubscriptions:
         bus: EventBus,
         events: BackendEventHandler,
         sessions: SessionHandler,
-        rollback_result_handler: EventHandler[RollbackResult],
         execution_handler: EventHandler[ExecutionChanged],
         prompt_commands_running_handler: EventHandler[PromptCommandsRunning],
         prompt_commands_ended_handler: EventHandler[PromptCommandsEnded],
@@ -181,7 +179,6 @@ class MainScreenSubscriptions:
             _sub(SessionForked, sessions.on_session_forked),
             _sub(ProfileSwitched, sessions.on_profile_switched),
             _sub(WorkspaceUpdated, sessions.on_workspace_updated),
-            _sub(RollbackResult, rollback_result_handler),
         )
         self._subscribed = False
 

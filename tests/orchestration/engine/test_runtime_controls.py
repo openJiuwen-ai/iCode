@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
@@ -22,6 +23,8 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentProfileSwitch,
     ApprovalModeUpdated,
+    ApprovalRequest,
+    ApprovalResponse,
     Error,
     ModelProfileSwitched,
     ProfileSwitched,
@@ -29,11 +32,16 @@ from chrys.foundation.events.types import (
     SetModelProfile,
     SettingsReload,
     SettingsReloaded,
+    Warning,
     WorkspaceChange,
     WorkspaceUpdated,
 )
 from chrys.foundation.i18n import DisplayPath
 from chrys.foundation.models.workspace import Workspace
+from chrys.foundation.platform import get_platform
+from chrys.foundation.tool_kinds import KIND_SHELL, set_tool_kind
+from chrys.kernel.middleware import FunctionInvocationContext
+from chrys.kernel.tools import FunctionTool
 from chrys.orchestration.engine.assembly import assemble_agent_engine
 from chrys.orchestration.engine.state import lifecycle_permits
 from chrys.orchestration.engine.workspaces import MembershipWrite, WorkspacePlan
@@ -258,8 +266,10 @@ async def test_failed_workspace_change_without_executor_keeps_the_old_root(
     )
     monkeypatch.setattr(engine.loader, "build", failing_build)
 
-    with pytest.raises(RuntimeError, match="build failed"):
-        await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(new_root)))
+    await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=str(new_root)))
+    assert transition_command.result is not None
+    assert transition_command.result.error is not None
+    assert re.search("build failed", transition_command.result.error.message)
 
     assert engine.workspace is not None
     assert engine.workspace.primary_cwd == Workspace.from_cwd(str(old_root)).primary_cwd
@@ -290,15 +300,20 @@ async def test_failed_workspace_change_load_publishes_a_terminal_error(
     monkeypatch.setattr("chrys.orchestration.engine.state.controls.load_settings", failing_load)
 
     request = WorkspaceChange(primary_cwd=str(new_root))
-    with pytest.raises(RuntimeError, match="unreadable config"):
-        await engine._on_workspace_change(request)
+    await engine._on_workspace_change(transition_command := request)
+    assert transition_command.result is not None
+    assert transition_command.result.error is not None
+    assert re.search("unreadable config", transition_command.result.error.message)
 
     assert not engine.turns.turn_state.lease.prompt_admission_closed
 
     assert engine.settings is old_settings
-    assert [(error.code, error.message, error.session_id) for error in errors] == [
-        ("workspace_change_failed", "unreadable config", "sid")
-    ]
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        (error.code, error.message, error.session_id)
+        for error in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == [("workspace_change_failed", "unreadable config", "sid")]
 
 
 async def test_workspace_change_soft_restarts_live_executor(
@@ -391,6 +406,99 @@ async def test_set_approval_mode_updates_runtime_targets_and_persists_bypass(
     assert persisted == ["bypass"]
     assert engine.settings.default_approval_mode == "bypass"
     assert [(event.mode, event.session_id, event.saved_as_default) for event in events] == [("bypass", "sid", True)]
+
+
+@pytest.mark.parametrize("mode", [ApprovalMode.MANUAL, ApprovalMode.AUTO])
+@pytest.mark.parametrize("failure", ["yaml", "rule", "grammar"])
+@pytest.mark.parametrize("persist", [False, True, "frontend"])
+async def test_failed_prejudge_load_does_not_interrupt_approval_mode_propagation(
+    monkeypatch: pytest.MonkeyPatch, mode: ApprovalMode, failure: str, persist: bool | Literal["frontend"]
+) -> None:
+    from chrys.service.approval import prejudge_v2
+
+    def missing_grammar() -> None:
+        raise RuntimeError("Missing Tree-sitter grammar")
+
+    config = get_platform().config_dir / "prejudge.yaml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    content = "schema_version: 1\nmode: enforce\npolicy_id: sample\n"
+    if failure == "grammar":
+        monkeypatch.setattr(prejudge_v2, "_ensure_bash_parser", missing_grammar)
+    config.write_text(
+        content + {"yaml": "rules: [", "rule": "rules: [{id: incomplete}]", "grammar": "rules: []"}[failure],
+        encoding="utf-8",
+    )
+    bus = EventBus()
+    engine = assemble_agent_engine(bus, settings=Settings(), initial_approval_mode=ApprovalMode.BYPASS)
+    engine.session.session_id = "sid"
+    persist_mode = create_autospec(engine_module.persist_approval_mode, return_value=None)
+    monkeypatch.setattr(engine_module, "persist_approval_mode", persist_mode)
+    tool = FunctionTool(name="bash")
+    set_tool_kind(tool, KIND_SHELL)
+    policy = ApprovalPolicy(ApprovalConfig(default="require"), tools=[tool])
+    main = ApprovalMiddleware(policy, bus, approval_mode=ApprovalMode.BYPASS)
+    child = ApprovalMiddleware(policy, bus, approval_mode=ApprovalMode.BYPASS)
+    sub_agents = SubAgentTools(event_bus=bus, approval_mode=ApprovalMode.BYPASS)
+    sub_agents._live_approvals.append(child)
+    install_loaded_agent(engine, sub_agent_tools=sub_agents)
+    engine.current.require_loaded().bindings.approval = main
+    workflow_nodes = create_autospec(engine.workflows.set_approval_mode)
+    monkeypatch.setattr(engine.workflows, "set_approval_mode", workflow_nodes)
+    updates: list[ApprovalModeUpdated] = []
+    warnings: list[Warning] = []
+    requests: list[ApprovalRequest] = []
+
+    async def updated(event: ApprovalModeUpdated) -> None:
+        updates.append(event)
+
+    async def warned(event: Warning) -> None:
+        warnings.append(event)
+
+    async def reject(request: ApprovalRequest) -> None:
+        requests.append(request)
+        await bus.publish(ApprovalResponse(request_id=request.request_id, approved=False))
+
+    async def execute() -> None:
+        pytest.fail("A failed policy load must not retain BYPASS")
+
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    await bus.subscribe(ApprovalModeUpdated, updated)
+    await bus.subscribe(Warning, warned)
+    await bus.subscribe(ApprovalRequest, reject)
+    try:
+        # EventBus swallows handler errors: verify every target and a real
+        # approval request, rather than just that publish() returned.
+        await bus.publish(SetApprovalMode(mode=mode.value, persist=persist))
+        assert engine.session.approval_mode is mode
+        assert main.approval_mode is mode
+        assert child.approval_mode is mode
+        assert sub_agents._approval_mode is mode
+        workflow_nodes.assert_called_once_with(mode)
+        assert [event.mode for event in updates] == [mode.value]
+        assert updates[0].saved_as_default is (persist is True)
+        assert updates[0].save_in_frontend is (persist == "frontend")
+        if persist is True:
+            persist_mode.assert_called_once_with(mode.value)
+            assert engine.settings.default_approval_mode == mode.value
+        else:
+            persist_mode.assert_not_called()
+            assert engine.settings.default_approval_mode == "manual"
+        warning = updates[0].prejudge_warning
+        assert warning is not None
+        assert warnings == [warning]
+        assert warning.session_id == "sid"
+        assert warning.code == "prejudge_unavailable"
+        assert str(config) in warning.message and "restart iCode" in warning.message
+        for middleware in (main, child):
+            await middleware.process(FunctionInvocationContext(tool, {"command": "unconfigured_tool"}), execute)
+        assert len(requests) == 2
+    finally:
+        await main.close()
+        await child.close()
+        await bus.unsubscribe(SetApprovalMode, engine._on_set_approval_mode)
+        await bus.unsubscribe(ApprovalModeUpdated, updated)
+        await bus.unsubscribe(Warning, warned)
+        await bus.unsubscribe(ApprovalRequest, reject)
 
 
 async def test_setting_the_approval_mode_moves_its_provenance_with_the_value(
@@ -549,15 +657,15 @@ async def test_runtime_control_denials_publish_captured_session_id(
     engine.session.session_id = "old-session"
     await engine._on_settings_reload(SettingsReload())
     engine.session.session_id = "old-session"
-    await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(tmp_path)))
+    await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=str(tmp_path)))
 
-    assert [event.code for event in errors] == [
-        "runtime_mutation_session_changed",
-        "runtime_mutation_session_changed",
-        "runtime_mutation_session_changed",
-        "runtime_mutation_session_changed",
-    ]
-    assert {event.session_id for event in errors} == {"old-session"}
+    assert transition_command.result is not None
+    assert [(event.code, event.session_id) for event in errors] == [
+        ("runtime_mutation_session_changed", "old-session")
+    ] * 3
+    error = transition_command.result.error
+    assert isinstance(error, Error)
+    assert (error.code, error.session_id) == ("runtime_mutation_session_changed", "old-session")
 
 
 async def test_workspace_change_to_a_missing_directory_is_refused_before_any_rebuild(
@@ -582,11 +690,26 @@ async def test_workspace_change_to_a_missing_directory_is_refused_before_any_reb
     missing = tmp_path / "missing"
     loaded = engine.current.loaded
 
-    await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(missing)))
+    await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=str(missing)))
 
-    assert [(event.code, event.session_id) for event in errors] == [("workspace_change_failed", "sid")]
-    assert errors[0].message == f"Working directory does not exist: {missing}"
-    assert_display_message(errors[0], "controls.workspace_missing", {"path": DisplayPath(str(missing))})
+    assert transition_command.result is not None
+    assert errors == []
+    assert [
+        (event.code, event.session_id)
+        for event in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+    ] == [("workspace_change_failed", "sid")]
+    assert transition_command.result is not None
+    assert errors == []
+    assert ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[
+        0
+    ].message == f"Working directory does not exist: {missing}"
+    assert transition_command.result is not None
+    assert errors == []
+    assert_display_message(
+        ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[0],
+        "controls.workspace_missing",
+        {"path": DisplayPath(str(missing))},
+    )
     assert acquire_calls == []
     assert engine.current.loaded is loaded
     assert engine.session.workspace.primary_cwd == str(tmp_path)
@@ -696,13 +819,13 @@ async def test_terminal_denials_are_not_masked_by_live_satisfied_state(
     engine.session.session_id = "old-session"
     await engine._on_set_model_profile(SetModelProfile(profile_id="model-1"))
     engine.session.session_id = "old-session"
-    await engine._on_workspace_change(WorkspaceChange(primary_cwd=current))
+    await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=current))
 
-    assert [(event.code, event.session_id) for event in errors] == [
-        (code, "old-session"),
-        (code, "old-session"),
-        (code, "old-session"),
-    ]
+    assert transition_command.result is not None
+    assert [(event.code, event.session_id) for event in errors] == [(code, "old-session")] * 2
+    error = transition_command.result.error
+    assert isinstance(error, Error)
+    assert (error.code, error.session_id) == (code, "old-session")
     assert profile_events == []
     assert model_events == []
     assert workspace_events == []
@@ -765,7 +888,7 @@ async def test_runtime_mutation_without_agent_publishes_not_ready_error(mutation
     engine.session.session_id = "sid"
 
     if mutation == "workspace_change":
-        await engine._on_workspace_change(WorkspaceChange(primary_cwd=str(tmp_path)))
+        await engine._on_workspace_change(transition_command := WorkspaceChange(primary_cwd=str(tmp_path)))
         message, key = (
             "No active agent — cannot change the working directory or workspace",
             "controls.workspace_switch_not_ready",
@@ -774,10 +897,18 @@ async def test_runtime_mutation_without_agent_publishes_not_ready_error(mutation
         await engine._on_set_model_profile(SetModelProfile(profile_id="model-1"))
         message, key = "No active agent — cannot switch model", "controls.model_switch_not_ready"
 
-    assert [(event.code, event.message, event.session_id) for event in errors] == [
+    if mutation == "workspace_change":
+        assert transition_command.result is not None
+        assert errors == []
+    outcomes = (
+        ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])
+        if mutation == "workspace_change"
+        else errors
+    )
+    assert [(event.code, event.message, event.session_id) for event in outcomes] == [
         ("runtime_mutation_not_ready", message, "sid")
     ]
-    assert_display_message(errors[0], key)
+    assert_display_message(outcomes[0], key)
 
 
 @pytest.mark.parametrize("mutation", ["model_switch", "settings_reload"])

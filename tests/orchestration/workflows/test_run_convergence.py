@@ -28,6 +28,7 @@ from tests.orchestration.workflows._hosting import (
     run,
     write_workflow,
 )
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 from tests.support.workflow_workers import python_workflow
 
 pytestmark = pytest.mark.asyncio
@@ -72,6 +73,7 @@ workflow = wf.build()
 """
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 @pytest.mark.parametrize(
     "owner,method,source",
     [
@@ -103,7 +105,7 @@ async def test_unexpected_task_failure_commits_one_terminal_and_releases_the_lea
     host = make_host(tmp_path, project=project)
     try:
         await confirm(host, "wf")
-        result, events = await asyncio.wait_for(run(host, "wf"), timeout=10)
+        result, events = await asyncio.wait_for(run(host, "wf"), timeout=ENGINE_TURN_TIMEOUT)
         assert result.reason == "internal_error"
         assert "injected task defect" in result.error
         assert len([e for e in events if isinstance(e, WorkflowRunFinished)]) == 1
@@ -115,6 +117,7 @@ async def test_unexpected_task_failure_commits_one_terminal_and_releases_the_lea
         await host.shutdown()
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 @pytest.mark.parametrize("storage", [False, True], ids=["unexpected-cancel", "required-record-failure"])
 async def test_agent_cancel_and_storage_failure_settle_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, storage: bool
@@ -132,7 +135,7 @@ async def test_agent_cancel_and_storage_failure_settle_the_run(
     host = make_host(tmp_path, project=project)
     try:
         await confirm(host, "wf")
-        result, _events = await asyncio.wait_for(run(host, "wf"), timeout=10)
+        result, _events = await asyncio.wait_for(run(host, "wf"), timeout=ENGINE_TURN_TIMEOUT)
         assert result.outcome.value == ("storage_failed" if storage else "node_failed")
         assert result.error == ("archive failed" if storage else "agent pass was cancelled")
         assert host.engine.execution() == ExecutionSnapshot("idle")

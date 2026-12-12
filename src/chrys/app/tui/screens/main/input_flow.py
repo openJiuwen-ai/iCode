@@ -25,7 +25,7 @@ from chrys.app.tui.support.gc_freeze import GcAbsorbReason, GcAbsorbRequested
 from chrys.app.tui.widgets.chat.replay import contents_text
 from chrys.app.tui.widgets.chrome.input_bar import INPUT_CONTINUE
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
-from chrys.app.tui.widgets.chrome.status_bar import STATUS_RESUMING, STATUS_THINKING
+from chrys.app.tui.widgets.chrome.status_bar import STATUS_THINKING
 from chrys.foundation.events.types import (
     Error,
     InvocationAnswerWithdrawn,
@@ -227,8 +227,8 @@ class InputFlowController:
         session. One whose text holds ``!`command``` placeholders carries its
         shortcut, so the engine runs them while it admits the message.
         """
-        if self._state.run.agent_loading:
-            # A load began after the keypress, before this worker ran: the draft waits in the composer.
+        if self._state.transition_busy:
+            # A load or foreground transition began after the keypress, before this worker ran: keep the draft.
             self._view.restore_input_draft(draft if draft is not None else text)
             return
         if not self._claim_submit(text, kind="turn", draft=draft):
@@ -499,7 +499,7 @@ class InputFlowController:
 
     def _begin_retry(self, text: str, draft: ChatDraft | None = None) -> UserRetry | None:
         """Reserve admission before scheduling, including same-tick clicks."""
-        if self._state.run.agent_running or self._state.submit.active:
+        if self._state.run.agent_running or self._state.submit.active or self._state.transition_busy:
             return None
 
         # Guidance shows as a note the retry's TurnStarted names by this id.
@@ -516,20 +516,21 @@ class InputFlowController:
     async def _publish_retry(self, event: UserRetry) -> None:
         text = event.text
         try:
-            if await self._publish_submit(event):
-                await self._finish_unrendered()
-                return
+            try:
+                if await self._publish_submit(event):
+                    await self._finish_unrendered()
+                    return
+            finally:
+                self._state.submit.clear()
+            self._view.hide_trailing_status_action()
+            self._state.run.started_at = event.timestamp
+            self._set_agent_running(True)
+            await self._view.start_resume_status()
         except BaseException:
             self._state.render_gate.finish(rendered=False)
             raise
         finally:
-            self._state.submit.clear()
             self._view.set_retry_pending(False)
-
-        self._view.hide_trailing_status_action()
-        self._state.run.started_at = event.timestamp
-        self._set_agent_running(True)
-        self._view.start_run_status(STATUS_RESUMING.bind())
 
         if text:
             self._view.set_terminal_title_for_user_message(text)

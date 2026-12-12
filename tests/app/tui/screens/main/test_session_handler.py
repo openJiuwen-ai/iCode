@@ -13,7 +13,6 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from chrys.app.tui.screens.dialogs.agent_load import AgentLoadDialog
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.screens.main.session_handlers import RestoreRequest
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, RunState
@@ -24,10 +23,12 @@ from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     Error,
+    SessionClear,
     SessionFork,
     SessionForked,
-    SessionReady,
-    SessionRestored,
+    SessionNew,
+    SessionRestore,
+    UserRollback,
 )
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.session_surface import SessionSurface
@@ -39,8 +40,8 @@ from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
 from chrys.service.state.store import JsonFileStateStore
-from chrys.service.workspaces.registry import RegistrySnapshot, WorkspaceRegistryError
-from tests.support.event_capture import capture_event_sequence
+from chrys.service.workspaces.registry import RegistrySnapshot
+from tests.support.event_capture import capture_event_sequence, capture_events
 from tests.support.rollback_spec import SpecClient, answer, ask, start_engine
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import (
@@ -82,15 +83,24 @@ async def test_failed_session_load_after_close_clears_the_transcript_and_shows_t
             await store.save_session("another-session", {"messages": [Message("user", ["resume target"])]})
 
         build_failure = RuntimeError("build failed")
-        async with capture_event_sequence(engine.event_bus, Error, SessionReady, SessionRestored) as events:
+        broadcasts = await capture_events(engine.event_bus, Error)
+        command_type = (
+            UserRollback
+            if action == "rollback"
+            else SessionNew
+            if action == "new"
+            else SessionClear
+            if action == "clear"
+            else SessionRestore
+        )
+        async with capture_event_sequence(engine.event_bus, command_type) as requests:
             with monkeypatch.context() as patch:
                 if action == "restore-workspace":
                     workspace = store.workspace_registry.create("Team", str(tmp_path))
                     patch.setattr(
                         engine.loader, "install", create_autospec(engine.loader.install, side_effect=build_failure)
                     )
-                    with pytest.raises(WorkspaceRegistryError, match="build failed"):
-                        await screen._sessions.do_session_restore("another-session", workspace_id=workspace.id)
+                    await screen._sessions.do_session_restore("another-session", workspace_id=workspace.id)
                     assert (
                         store.workspace_registry.snapshot().workspace_id_for_session("another-session") == workspace.id
                     )
@@ -105,32 +115,38 @@ async def test_failed_session_load_after_close_clears_the_transcript_and_shows_t
                     else:
                         await screen._sessions.delete_current_and_new(sid)
                 await wait_for(
-                    lambda: any(isinstance(event, Error) for event in events),
+                    lambda: any(
+                        request.result is not None and request.result.error is not None for request in requests
+                    ),
                     pilot=pilot,
                     description="terminal session load error",
                 )
-            (failure,) = events
+            (request,) = requests
+            result = request.result
+            assert result is not None
+            failure = result.error
             assert isinstance(failure, Error)
+            assert result.committed and result.runtime_session_id is None
+            assert broadcasts == []
             assert (failure.code, failure.session_id) == (
-                "workspace_membership_saved_open_failed" if action == "restore-workspace" else "session_restore_failed",
+                "workspace_membership_saved_open_failed"
+                if action == "restore-workspace"
+                else "session_new_failed"
+                if action == "new"
+                else "session_clear_failed"
+                if action == "clear"
+                else "session_restore_failed",
                 "another-session" if action in {"resume", "restore-workspace"} else sid,
             )
 
-        assert isinstance(app.screen, AgentLoadDialog)
-        await pilot.press("escape")
-        await wait_for(lambda: app.screen is screen, pilot=pilot, description="load failure dialog dismissed")
+        await wait_for(lambda: app.screen is screen, pilot=pilot, description="load failure closes its dialog")
         assert engine.session_id is None
         assert screen.chat_session_id == ""
         assert not screen.query(UserMessage)
-        error = screen.query_one(ErrorMessage)
-        if action == "restore-workspace":
-            expected = failure.message
-        elif action in {"new", "clear"}:
-            expected = "Could not start a new session: build failed"
-        else:
-            expected = "Failed to reopen the session: build failed"
-        assert error._text == expected
-        assert not error.query(".status-action-btn")
+        assert list(screen.query(ErrorMessage))
+        await wait_for(lambda: any("build failed" in n.message for n in app._notifications), pilot=pilot)
+        failures = [notice for notice in app._notifications if "build failed" in notice.message]
+        assert len(failures) == 1
         assert not screen.query_one(InputBar).retry_mode
 
         if action == "clear":
@@ -168,6 +184,7 @@ def test_do_session_restore_ignores_running_agent() -> None:
     restoring: list[bool] = []
     state = MainScreenState(run=RunState(agent_running=True))
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _services=MainScreenServices(bus=SimpleNamespace(publish=publish)),
         _events=SimpleNamespace(begin_session_restore_load=begin_session_restore_load),
@@ -196,6 +213,7 @@ def test_do_session_restore_can_bypass_loading_guard_for_startup_restore() -> No
     restoring: list[bool] = []
     state = MainScreenState(run=RunState(agent_loading=True))
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _services=MainScreenServices(bus=SimpleNamespace(publish=publish)),
         _events=SimpleNamespace(begin_session_restore_load=begin_session_restore_load),
@@ -234,6 +252,7 @@ async def test_declining_startup_workspace_keeps_the_legacy_checkpoint_in_place(
         pytest.fail(f"Restore was published after the workspace prompt was declined: {event!r}")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(),
         _services=MainScreenServices(bus=SimpleNamespace(publish=unexpected_publish), state_store=store),
     )
@@ -254,6 +273,7 @@ def test_do_session_restore_disables_saved_model_when_startup_model_is_explicit(
         published.append(event)
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_loading=True)),
         _services=MainScreenServices(bus=SimpleNamespace(publish=publish), apply_saved_model_on_restore=False),
         _events=SimpleNamespace(begin_session_restore_load=begin_session_restore_load),
@@ -280,6 +300,7 @@ def test_do_session_restore_cleans_up_if_loading_ui_fails() -> None:
     restoring: list[bool] = []
     state = MainScreenState()
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _services=MainScreenServices(bus=SimpleNamespace(publish=publish)),
         _events=SimpleNamespace(
@@ -332,6 +353,7 @@ def _resume_screen(
         published.append(event)
 
     return SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(),
         _services=MainScreenServices(bus=SimpleNamespace(publish=publish), state_store=_FakeStateStore()),
         _events=SimpleNamespace(
@@ -442,6 +464,7 @@ def test_fork_current_session_rejects_missing_session_identity() -> None:
         published.append(event)
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _services=MainScreenServices(bus=SimpleNamespace(publish=publish)),
         notify=lambda message, **_kwargs: notifications.append(message),
         query_one=lambda _type: SimpleNamespace(session_id=""),
@@ -480,6 +503,7 @@ def test_fork_current_session_publishes_session_fork_and_opens_loading_modal(mon
 
     state = MainScreenState(run=RunState(has_messages=True))
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _services=MainScreenServices(bus=SimpleNamespace(publish=publish)),
         app=SimpleNamespace(push_screen=push_screen),
@@ -511,6 +535,7 @@ def test_session_fork_dialog_hides_new_window_over_ssh(monkeypatch: pytest.Monke
         pushed.append(dialog)
 
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=push_screen),
         _set_agent_loading=loading.append,
     )
@@ -554,6 +579,7 @@ def test_on_session_forked_routes_dialog_results() -> None:
 
         started_workers: list[Coroutine[object, object, None]] = []
         screen = SimpleNamespace(
+            is_mounted=True,
             app=SimpleNamespace(push_screen=push_screen),
             query_one=query_one,
             _started_workers=started_workers,
@@ -647,6 +673,7 @@ def test_session_fork_error_updates_pending_dialog() -> None:
         loading.append(value)
 
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=push_screen),
         query_one=query_one,
         notify=lambda message, *, title, severity, **_kwargs: notifications.append((title, severity, message)),
@@ -701,7 +728,7 @@ def test_load_file_edit_snapshots_uses_loaded_state_not_primary_session_file(tmp
             "contents": [{"type": "function_call", "name": "edit_file", "call_id": "fw-call"}],
         }
     ]
-    screen = SimpleNamespace(_services=MainScreenServices(bus=EventBus(), state_store=store))
+    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
     snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
 
@@ -726,7 +753,7 @@ def test_load_file_edit_snapshots_skips_marker_carried_file_calls(tmp_path: Path
             "contents": [{"type": "function_call", "name": "edit_file", "call_id": "fw-call"}],
         },
     ]
-    screen = SimpleNamespace(_services=MainScreenServices(bus=EventBus(), state_store=store))
+    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
     snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
 
@@ -744,7 +771,7 @@ def test_load_file_edit_snapshots_externalizes_large_snapshot(tmp_path: Path) ->
             "contents": [{"type": "function_call", "name": "edit_file", "call_id": "fw-call"}],
         }
     ]
-    screen = SimpleNamespace(_services=MainScreenServices(bus=EventBus(), state_store=store))
+    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
     snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
 
@@ -769,7 +796,7 @@ def test_load_file_edit_snapshots_truthy_unhashable_id_discards_all_buckets(tmp_
             ],
         }
     ]
-    screen = SimpleNamespace(_services=MainScreenServices(bus=EventBus(), state_store=store))
+    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
     snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
 
@@ -791,7 +818,7 @@ def test_load_file_edit_snapshots_falsy_unhashable_id_skipped_buckets_kept(tmp_p
             ],
         }
     ]
-    screen = SimpleNamespace(_services=MainScreenServices(bus=EventBus(), state_store=store))
+    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
     snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
 

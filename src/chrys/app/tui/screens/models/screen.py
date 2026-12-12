@@ -366,7 +366,7 @@ _HTTP_READ_TIMEOUT_LABEL = msg(
 )
 _FIELD_POSITIVE_NUMBER = msg(
     "tui.model_config.validation.field_positive_number",
-    fallback="{label} must be a positive number.",
+    fallback="{label} must be a finite positive number.",
 )
 _FIELD_VALID_NUMBER = msg(
     "tui.model_config.validation.field_valid_number",
@@ -2080,9 +2080,17 @@ class ModelConfigScreen(BaseDialog[str]):
         # delete_profile. The same id may be registered from multiple files
         # (e.g. work.yaml and work.yml, or different spellings). Only warn
         # when NONE of the registered paths actually exist on disk.
-        matched_paths = [path for path, p in self._registry.sources.items() if p.id == profile_id]
+        matched_paths = self._registry.source_paths(profile_id)
         disk_present = any(path.is_file() for path in matched_paths)
-        deleted = await asyncio.to_thread(delete_profile, profile_id)
+        deleted = False
+        # Remove every recorded file, not just the first — an edit-save writes the
+        # canonical ``<id>.yaml`` alongside the ``.yml`` it was loaded from, and a
+        # reload would resurrect the profile from whichever file is left behind.
+        for path in matched_paths:
+            if await asyncio.to_thread(delete_profile, profile_id, path=path):
+                deleted = True
+        if not matched_paths:
+            deleted = await asyncio.to_thread(delete_profile, profile_id)
         self._registry.remove(profile_id)
         if not deleted and not disk_present:
             # The file was truly absent on disk — the registry row was stale.
@@ -2368,7 +2376,9 @@ class ModelConfigScreen(BaseDialog[str]):
             if val:
                 try:
                     f = float(val)
-                    if f <= 0:
+                    # ``nan`` and ``inf`` compare false against every bound, so
+                    # they need an explicit finiteness test before the range one.
+                    if not math.isfinite(f) or f <= 0:
                         errors.append(self._render_toast(_FIELD_POSITIVE_NUMBER.bind(label=label)))
                 except ValueError:
                     errors.append(self._render_toast(_FIELD_VALID_NUMBER.bind(label=label)))

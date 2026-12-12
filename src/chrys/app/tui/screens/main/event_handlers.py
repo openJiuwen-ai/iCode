@@ -113,6 +113,7 @@ from chrys.foundation.events.types import (
     QuestionToUser,
     RollbackSnapshotsChanged,
     SessionReady,
+    SessionTransitionResult,
     SettingsReloaded,
     TodoListUpdated,
     ToolCompacted,
@@ -177,6 +178,10 @@ _SOFT_AGENT_LOAD_OPERATIONS = {"switch", "settings_reload", "workspace_change", 
 _APPROVAL_TITLE = msg("tui.approval.title", fallback="Approval")
 _APPROVAL_MODE_CHANGED = msg("tui.approval.mode_changed", fallback="Approval mode: {mode}")
 _WARNING_TITLE = msg("tui.warning.title", fallback="Warning")
+_SESSION_RUNTIME_UNAVAILABLE = msg(
+    "tui.session.runtime_unavailable",
+    fallback="The session could not be opened because no agent runtime is available. Choose an agent and try again.",
+)
 _UNKNOWN_ERROR = msg("tui.error.unknown", fallback="Unknown error")
 _RETRY_NOT_STARTED = msg("tui.retry.not_started", fallback="Retry not started")
 _INJECTION_NOT_SENT = msg("tui.injection.not_sent", fallback="Message not sent")
@@ -190,7 +195,6 @@ _NON_TURN_NOTIFICATION_ERROR_CODES = {
     "vision_unsupported",
 }
 _SESSION_FORK_ERROR_PREFIX = "session_fork_"
-_SESSION_CLEAR_FAILED_CODE = "session_clear_failed"
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +241,6 @@ class BackendEventCallbacks:
     update_subtitle: Callable[[], None]
     update_toc: Callable[[], None]
     on_session_fork_error: Callable[[Error, str, NotificationSeverity], None]
-    on_session_clear_error: Callable[[Error, str], None]
     handle_approval_response: Callable[
         [str, bool, str, dict[str, object] | None, ReuseChoice], ApprovalResponseWorker | None
     ]
@@ -287,6 +290,8 @@ def _chat_file_snapshot_payload(
     hashes: FileHashDiff,
     state_store: StateStore | None,
     session_id: str,
+    *,
+    missing: object = None,
 ) -> FileSnapshotPayload | None:
     """Return the snapshot payload retained by chat widgets for a file tool."""
     if not isinstance(snapshot, tuple) or len(snapshot) != 2:
@@ -294,6 +299,8 @@ def _chat_file_snapshot_payload(
     before, after = snapshot
     if not isinstance(before, str) or not isinstance(after, str):
         return None
+    if isinstance(missing, tuple) and len(missing) == 2 and (bool(missing[0]) or bool(missing[1])):
+        return FileSnapshotRef(mutations_dir=None, before_hash=hashes.before, after_hash=hashes.after, missing=True)
     text_snapshot = (before, after)
     if not should_externalize_snapshot(text_snapshot):
         return text_snapshot
@@ -612,9 +619,6 @@ class BackendEventHandler:
     def on_session_fork_error(self, event: Error, *, message: str, severity: NotificationSeverity) -> None:
         self._callbacks.on_session_fork_error(event, message, severity)
 
-    def on_session_clear_error(self, event: Error, *, message: str) -> None:
-        self._callbacks.on_session_clear_error(event, message)
-
     def debug(self, key: str, message: str = "") -> None:
         self._callbacks.debug(key, message)
 
@@ -875,10 +879,19 @@ class BackendEventHandler:
     # -------------------------------------------------------------- #
 
     async def on_agent_load_started(self, event: AgentLoadStarted) -> None:
-        if self._state.session.load_owner is not None and event.operation != "restore":
-            self.restoring_session = False
-        # The backend now owns the dialog, which it may reuse in place.
-        self._state.session.load_owner = object()
+        if event.operation != "restore":
+            if self._state.session.load_owner is not None:
+                self.restoring_session = False
+            if (
+                event.operation in {"new_session", "reset", "workspace_change"}
+                and self._state.session.foreground_transition is not None
+            ):
+                self._state.session.load_owner = self._state.session.foreground_transition
+            else:
+                # The backend now owns the dialog, which it may reuse in place.
+                self._state.session.load_owner = object()
+        elif self._state.session.load_owner is None or not self._state.session.restoring_session:
+            self._state.session.load_owner = self._state.session.foreground_transition or object()
         if event.operation not in _SOFT_AGENT_LOAD_OPERATIONS:
             # Fail-closed for guard/picker reads, but don't repaint the tag
             # yet: that flashes the select label between the old and new
@@ -886,6 +899,7 @@ class BackendEventHandler:
             # confirmation event repaints on success and AgentLoadFailed
             # repaints the unconfirmed action state on failure.
             self._state.runtime.details_confirmed = False
+        self._state.session.clipboard_dir_dirty = True
         await self._agent_load().on_started(event)
 
     async def on_agent_load_progress(self, event: AgentLoadProgress) -> None:
@@ -905,8 +919,6 @@ class BackendEventHandler:
 
     async def on_agent_load_failed(self, event: AgentLoadFailed) -> None:
         s = self
-        if event.operation == "new_session" and s.creating_new_session:
-            self._state.session.failed_new_session_id = event.session_id
         label = event.display_name or event.agent_profile
         if label and not (event.operation == "settings_reload" and self._state.runtime.details_confirmed):
             s.profile = label
@@ -989,6 +1001,7 @@ class BackendEventHandler:
         ui.set_chat_tool_kinds(event.tool_kinds)
         desc = self.get_profile_description(event.agent_profile)
         ui.set_status_profile(s.profile, description=desc)
+        self._state.session.clipboard_dir_dirty = False
         ui.set_input_clipboard_dir(event.session_id)
         trail = self.format_tool_info(
             event.tool_names,
@@ -1150,7 +1163,7 @@ class BackendEventHandler:
         if not s.agent_running:
             return
 
-        self._ui().show_status(STATUS_THINKING.bind())
+        self._ui().show_status(STATUS_THINKING.bind(), unless_resuming=True)
         s.debug("AgentThinking")
 
     async def on_rollback_snapshots_changed(self, event: RollbackSnapshotsChanged) -> None:
@@ -1198,11 +1211,11 @@ class BackendEventHandler:
                 ui.finish_thinking_segment(event.segment_id)
         elif event.channel == "answer":
             ui.note_output_text(event.text)
-            ui.show_status(STATUS_STREAMING.bind())
+            ui.show_status(STATUS_STREAMING.bind(), unless_resuming=not event.text.strip())
             await ui.add_answer_delta(event.segment_id, event.text)
         else:
             ui.note_output_text(event.text)
-            ui.show_status(STATUS_THINKING.bind())
+            ui.show_status(STATUS_THINKING.bind(), unless_resuming=not event.text.strip())
             await ui.add_thinking_delta(event.segment_id, event.channel, event.text)
 
     async def on_agent_message(self, event: InvocationMessage) -> None:
@@ -1369,7 +1382,13 @@ class BackendEventHandler:
         ui = self._ui()
         file_snapshot = event.metadata.get("file_snapshot")
         hashes = _metadata_hashes(event.metadata.get("file_mutation_hashes"))
-        chat_file_snapshot = _chat_file_snapshot_payload(file_snapshot, hashes, s.state_store, ui.chat_session_id())
+        chat_file_snapshot = _chat_file_snapshot_payload(
+            file_snapshot,
+            hashes,
+            s.state_store,
+            ui.chat_session_id(),
+            missing=event.metadata.get("file_snapshot_missing"),
+        )
         approval = event.metadata.get("approval")
         canonical_status = canonical_tool_result_status(event.provider_status, event.metadata)
         await ui.add_tool_result(
@@ -1389,7 +1408,7 @@ class BackendEventHandler:
         if self._live_diff.record_tool_result(event):
             self._callbacks.refresh_diff_preview(False)
         s.refresh_git_branch()
-        ui.show_status(STATUS_THINKING.bind())
+        ui.show_status(STATUS_THINKING.bind(), unless_resuming=True)
         from chrys.app.tui.widgets.chat.tool_call import fmt_duration
 
         s.debug("InvocationToolCallResult", f"{event.tool_name} ({fmt_duration(event.duration_ms)})")
@@ -1956,7 +1975,7 @@ class BackendEventHandler:
             failure_reason=event.failure_reason,
         )
         if s.agent_running and event.outcome != "canceled":
-            self._ui().show_status(STATUS_THINKING.bind())
+            self._ui().show_status(STATUS_THINKING.bind(), unless_resuming=True)
         from chrys.app.tui.widgets.chat.tool_call import fmt_duration
 
         format_warning = f" — {event.format_violation}" if event.format_violation else ""
@@ -2109,6 +2128,84 @@ class BackendEventHandler:
         s.notify(display, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
         s.debug("Warning", f"[{event.code}] {event.message[:80]}")
 
+    async def reset_unavailable_session(self) -> None:
+        """Clear every projection when a committed transition left no runtime."""
+        self._callbacks.reset_rollback_request()
+        self._state.session.load_owner = None
+        self.creating_new_session = False
+        self.main_usage_source_id = ""
+        self._state.runtime.background_tasks = None
+        self._state.runtime.hook_snapshots.clear()
+        if not self._ui().is_mounted:
+            return
+        self._show_background_tasks()
+        self.refresh_hook_indicator()
+        self._state.session.clipboard_dir_dirty = False
+        self._ui().set_input_clipboard_dir(None)
+        await self._reset_chat_for_session_change("")
+        self._callbacks.refresh_workspace()
+
+    async def finish_transition(self, result: SessionTransitionResult) -> None:
+        lost_runtime = result.committed and result.runtime_session_id is None
+        preserves_other_load = (
+            not lost_runtime
+            and self._state.session.load_owner is not None
+            and self._state.session.load_owner is not self._state.session.foreground_transition
+        )
+        try:
+            if lost_runtime:
+                await self.reset_unavailable_session()
+        finally:
+            if not preserves_other_load:
+                self._state.session.load_owner = None
+                self.restoring_session = False
+                self.creating_new_session = False
+                if self.agent_loading:
+                    self.cancel_agent_load()
+                if (
+                    self._state.session.clipboard_dir_dirty
+                    and result.error is not None
+                    and not result.committed
+                    and self._ui().is_mounted
+                ):
+                    self._state.session.clipboard_dir_dirty = False
+                    self._ui().set_input_clipboard_dir(self.main_usage_source_id or None)
+                self._ui().unlock_input_keep_if_locked()
+        if result.error is None:
+            if lost_runtime:
+                message = self._render_display(_SESSION_RUNTIME_UNAVAILABLE.bind())
+                await self._ui().add_error_notice(message)
+                self.notify(message, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
+            return
+        error = result.error
+        if error.code in {"session_workspace_changed", "workspace_registry_unreadable"}:
+            self._callbacks.refresh_workspace()
+        message = (
+            self._render_display_with_hint(error.display_message, error.display_hint)
+            if error.display_message is not None
+            else with_display_hint(
+                error.message,
+                self._render_display(error.display_hint) if error.display_hint is not None else None,
+                render=self._render_display,
+            )
+        )
+        persistent_error = lost_runtime or error.code in {
+            "rollback_backup_removed",
+            "rollback_files_failed",
+            "rollback_swap_failed",
+            "rollback_swap_locked",
+            "rollback_reset_failed",
+            "rollback_failed",
+        }
+        if persistent_error:
+            # Keep a persistent explanation in the chat when the runtime was lost
+            # or a rollback failure left files/state needing user attention.
+            await self._ui().add_error_notice(message)
+        severity: NotificationSeverity = (
+            "error" if persistent_error or error.code == "session_clear_failed" else "warning"
+        )
+        self.notify(message, title=_WARNING_TITLE.bind(), severity=severity, timeout=8)
+
     async def on_error(self, event: Error) -> None:
         if event.code in {"manual_settings_reload_failed", "manual_settings_reload_denied"}:
             self.notify(
@@ -2141,14 +2238,6 @@ class BackendEventHandler:
             s.on_session_fork_error(event, message=display_msg, severity=severity)
             s.debug("Error", f"[{event.code}] {full_msg[:60]}")
             return
-        if event.code == _SESSION_CLEAR_FAILED_CODE:
-            # /clear failed before deleting anything: keep the session, toast,
-            # and skip the generic chat-error/retry-mode surface.
-            full_msg = raw_msg or self._fallback_error_message(event.code)
-            display_msg = full_msg if event.display_message is None else self._render_display(event.display_message)
-            s.on_session_clear_error(event, message=display_msg)
-            s.debug("Error", f"[{event.code}] {full_msg[:60]}")
-            return
         full_msg = raw_msg or (
             self._render_display(_AGENT_FAILED_TO_LOAD.bind())
             if s.agent_loading
@@ -2161,35 +2250,6 @@ class BackendEventHandler:
             if event.display_message is None
             else self._render_display_with_hint(event.display_message, event.display_hint)
         )
-        if event.code == "session_new_failed":
-            shown_session = self._state.session.failed_new_session_id
-            self._state.session.failed_new_session_id = None
-            s.creating_new_session = False
-            if shown_session is not None and shown_session == event.session_id:
-                return
-            if s.agent_loading:
-                self.cancel_agent_load()
-            s.notify(display_full, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
-            return
-        if not s.in_pending_submit_publish and (
-            event.code
-            in {
-                "session_workspace_changed",
-                "workspace_registry_unreadable",
-                "workspace_leave_confirmation_required",
-                "workspace_selection_failed",
-                "workspace_primary_missing",
-            }
-            or (event.code == "workspace_change_failed" and self._state.workspace.workspace_id is not None)
-        ):
-            if s.agent_loading:
-                self.cancel_agent_load()
-            if event.code in {"session_workspace_changed", "workspace_registry_unreadable"}:
-                # A resident sidebar must replace the rejected snapshot before the next selection.
-                self._callbacks.refresh_workspace()
-            s.notify(display_full, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
-            s.debug("Error", f"[{event.code}] {full_msg[:60]}")
-            return
         if event.code == "session_in_use":
             if s.agent_loading:
                 self.cancel_agent_load()
@@ -2246,33 +2306,12 @@ class BackendEventHandler:
             chat_msg = f"{display_full}\n{self._extract_error_detail(raw_msg)}"
         else:
             chat_msg = self._extract_error_detail(display_full)
-        provider = self._services.engine_provider
-        restore_closed_session = (
-            event.code in {"session_restore_failed", "workspace_membership_saved_open_failed"}
-            and provider is not None
-            and provider().session_id is None
-        )
         terminal_owned = not was_live
         try:
-            if restore_closed_session:
-                self._callbacks.reset_rollback_request()
-                self._state.session.load_owner = None
-                self._state.session.failed_new_session_id = None
-                s.creating_new_session = False
-                s.main_usage_source_id = ""
-                self._state.runtime.background_tasks = None
-                self._show_background_tasks()
-                self._state.runtime.hook_snapshots.clear()
-                self.refresh_hook_indicator()
-                ui.set_input_clipboard_dir(None)
-                await self._reset_chat_for_session_change("")
-                self._callbacks.refresh_workspace()
             if s.agent_loading:
                 self._agent_load().fail(f"{display_full}\n{raw_msg}" if with_raw else display_full)
             ui.flash_status(STATUS_ERROR.bind(message=short_msg), error=True)
-            if restore_closed_session:
-                await ui.add_error_notice(chat_msg)
-            elif was_live:
+            if was_live:
                 await ui.add_error(chat_msg)
             else:
                 await ui.add_error_notice(chat_msg, action_label=ERROR_RETRY_ACTION)
@@ -2288,8 +2327,7 @@ class BackendEventHandler:
             return
         if terminal_request is not None:
             self._callbacks.post_gc_message(terminal_request)
-        if not restore_closed_session:
-            ui.set_input_retry(INPUT_RETRY.bind())
+        ui.set_input_retry(INPUT_RETRY.bind())
         if was_live and event.code not in _NON_TURN_NOTIFICATION_ERROR_CODES:
             self._notify(NotificationEvent.TURN_ERROR)
         s.debug("Error", f"[{event.code}] {full_msg[:60]}")

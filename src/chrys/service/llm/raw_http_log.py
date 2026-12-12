@@ -7,8 +7,10 @@ from OpenTelemetry: OTel records semantic GenAI events, while this module
 captures the full HTTP request and response payloads seen by the provider
 SDK's httpx client.
 
-The log is unredacted by design.  It contains API keys, prompts, tool
-arguments, and model responses, so it must remain strictly opt-in.
+Credential headers and sensitive URL query parameters are redacted before
+writing, and the log file is opened owner-only (0600 on POSIX; owner-only DACL
+on Windows).  Because payloads still contain prompts, tool arguments, and model
+responses, this remains strictly opt-in.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,7 +28,19 @@ from uuid import uuid4
 
 import httpx
 
+from chrys.foundation.errors import (
+    REDACTED,
+    format_exception_diagnostic,
+    format_exception_log_summary,
+    redact_http_header_value,
+    redact_http_headers,
+    redact_single_line_log_text,
+    redact_url_for_http_log,
+)
+from chrys.foundation.platform.files import secure_open_owner_only_append, validate_link_free_parent
+from chrys.foundation.trajectory.keys import ensure_owner_only_directory
 from chrys.foundation.util.chrys_headers import SESSION_ID_HEADER, X_SESSION_ID_HEADER
+from chrys.service.state._session_files import RAW_HTTP_LOG_FILE_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -36,7 +51,7 @@ logger = logging.getLogger(__name__)
 
 RAW_HTTP_LOG_ENV: Final[str] = "CHRYS_DEBUG_LLM_RAW_HTTP_LOG"
 """Legacy alias for ``log.raw_http_capture``, kept for the docstring above."""
-RAW_HTTP_LOG_FILE: Final[str] = "llm_raw_http.jsonl"
+RAW_HTTP_LOG_FILE: Final[str] = RAW_HTTP_LOG_FILE_NAME
 _EXCHANGE_ID_EXTENSION: Final[str] = "chrys_raw_http_exchange_id"
 _SESSION_ID_EXTENSION: Final[str] = "chrys_raw_http_session_id"
 _WRITE_LOCK = threading.Lock()
@@ -49,19 +64,30 @@ def raw_http_logging_enabled() -> bool:
     return process_settings().raw_http_capture
 
 
+def _resolve_linked_session_dir(directory: Path) -> Path:
+    """Use the physical path for an existing session directory or archive."""
+    if not directory.is_dir():
+        return directory
+    try:
+        return directory.resolve(strict=True)
+    except OSError:
+        # If the directory disappeared, let the secure writer validate the original path.
+        return directory
+
+
 def raw_http_log_path(session_id: str | None, session_dir: Path | None) -> Path | None:
     """Return the session-scoped raw HTTP log path when logging is enabled."""
     if not raw_http_logging_enabled():
         return None
     if session_dir is not None:
-        return session_dir / RAW_HTTP_LOG_FILE
+        return _resolve_linked_session_dir(session_dir) / RAW_HTTP_LOG_FILE
     if not session_id:
         return None
 
     from chrys.foundation.config.settings import resolve_sessions_dir
     from chrys.foundation.util.session_ids import session_short_id
 
-    return resolve_sessions_dir() / session_short_id(session_id) / RAW_HTTP_LOG_FILE
+    return _resolve_linked_session_dir(resolve_sessions_dir() / session_short_id(session_id)) / RAW_HTTP_LOG_FILE
 
 
 def build_raw_http_event_hooks(
@@ -82,9 +108,9 @@ def build_raw_http_event_hooks(
         request.extensions[_SESSION_ID_EXTENSION] = request_session_id
         try:
             body = await request.aread()
-            body_record = _body_to_record(body)
+            body_record = _redact_request_body_record(_body_to_record(body))
         except Exception as exc:
-            body_record = {"read_error": type(exc).__name__, "message": str(exc)}
+            body_record = {"read_error": type(exc).__name__, "message": format_exception_diagnostic(exc)}
         await _append_record_async(
             log_path,
             {
@@ -95,7 +121,7 @@ def build_raw_http_event_hooks(
                 "model_profile": _profile_record(profile),
                 "request": {
                     "method": request.method,
-                    "url": str(request.url),
+                    "url": redact_url_for_http_log(str(request.url)),
                     "headers": _headers_to_record(request.headers),
                     "body": body_record,
                 },
@@ -168,7 +194,7 @@ class _RawLogAsyncByteStream(httpx.AsyncByteStream):
                 self._chunks.extend(chunk)
                 yield chunk
         except Exception as exc:
-            await self._log_once({"read_error": type(exc).__name__, "message": str(exc)})
+            await self._log_once({"read_error": type(exc).__name__, "message": format_exception_diagnostic(exc)})
             raise
         else:
             await self._log_once(_body_to_record(bytes(self._chunks)))
@@ -221,16 +247,67 @@ async def _append_response_record(
 async def _append_record_async(path: Path, record: dict[str, Any]) -> None:
     try:
         await asyncio.to_thread(_append_record, path, record)
-    except OSError:
-        logger.warning("Failed to write raw LLM HTTP log %s", path, exc_info=True)
+    except (OSError, ValueError, RecursionError) as exc:
+        logger.warning(
+            "Failed to write raw LLM HTTP log %s: %s",
+            redact_single_line_log_text(str(path)),
+            format_exception_log_summary(exc),
+        )
 
 
 def _append_record(path: Path, record: dict[str, Any]) -> None:
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8", errors="backslashreplace"
+    )
     with _WRITE_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(line)
+        validate_link_free_parent(path)
+        if not path.parent.exists():
+            ensure_owner_only_directory(path.parent)
+        fd = secure_open_owner_only_append(path, tighten_legacy_permissions=True, write_only=True).fd
+        try:
+            with os.fdopen(fd, "ab") as f:
+                fd = -1
+                f.write(payload)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+
+def _redact_hosted_mcp_fields(record: dict[str, Any], *, credential_key: str, url_key: str) -> None:
+    credential = record.get(credential_key)
+    if credential is not None and credential != "":
+        record[credential_key] = REDACTED
+    url = record.get(url_key)
+    if isinstance(url, str) and url:
+        record[url_key] = redact_url_for_http_log(url)
+    elif url is not None and not isinstance(url, str):
+        record[url_key] = REDACTED
+    headers = record.get("headers")
+    if isinstance(headers, dict):
+        for name, value in headers.items():
+            headers[name] = redact_http_header_value(name, value)
+    elif isinstance(headers, list):
+        for row in headers:
+            if isinstance(row, dict) and isinstance(name := row.get("name"), str) and "value" in row:
+                row["value"] = redact_http_header_value(name, row["value"])
+
+
+def _redact_request_body_record(body_record: dict[str, Any]) -> dict[str, Any]:
+    """Redact hosted-MCP credential fields embedded in structured JSON request bodies."""
+    parsed = body_record.get("json")
+    if not isinstance(parsed, dict):
+        return body_record
+    mcp_servers = parsed.get("mcp_servers")
+    if isinstance(mcp_servers, list):
+        for entry in mcp_servers:
+            if isinstance(entry, dict):
+                _redact_hosted_mcp_fields(entry, credential_key="authorization_token", url_key="url")
+    tools = parsed.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict) and tool.get("type") == "mcp":
+                _redact_hosted_mcp_fields(tool, credential_key="authorization", url_key="server_url")
+    return body_record
 
 
 def _timestamp() -> str:
@@ -247,7 +324,7 @@ def _profile_record(profile: ModelProfile) -> dict[str, str]:
 
 
 def _headers_to_record(headers: httpx.Headers) -> list[list[str]]:
-    return [[name, value] for name, value in headers.multi_items()]
+    return redact_http_headers(headers.multi_items())
 
 
 def _body_to_record(body: bytes) -> dict[str, Any]:
@@ -260,13 +337,16 @@ def _body_to_record(body: bytes) -> dict[str, Any]:
         record["base64"] = base64.b64encode(body).decode("ascii")
     else:
         try:
-            record["json"] = json.loads(text)
-        except json.JSONDecodeError:
-            sse_events = _parse_sse_events(text)
-            if sse_events is not None:
-                record["sse"] = sse_events
-            else:
-                record["text"] = text
+            try:
+                record["json"] = json.loads(text)
+            except json.JSONDecodeError:
+                sse_events = _parse_sse_events(text)
+                if sse_events is not None:
+                    record["sse"] = sse_events
+                else:
+                    record["text"] = text
+        except (RecursionError, ValueError) as exc:
+            record["parse_error"] = type(exc).__name__
     return record
 
 

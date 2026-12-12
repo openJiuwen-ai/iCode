@@ -1,61 +1,51 @@
 # Customize themes
 
-Use the theme editor to adjust colors in the terminal user interface (TUI) and preview the results directly. This guide covers editing an existing theme, saving your own theme, undoing changes, and deleting themes.
+Use the theme editor to adjust TUI colors with live preview. This guide covers editing an existing theme, saving your own theme, undoing changes, and deleting user themes.
 
-Color changes are previewed live but are not saved automatically. Save your changes through the editor's “Save” dialog to write them to a theme file and keep them for the next launch. To write YAML files directly or look up color fields, see the [Theme file reference](../../reference/themes.md).
+Edits preview live but are not saved automatically—click **Save** to write them to a theme file for future sessions. To author YAML files directly or look up color fields, see the [Theme file reference](../../reference/themes.md).
 
 ## Open the editor
 
 1. Press **F9**, or click `f9 Themes` in the footer, to open the theme list.
-2. Select “Edit themes…” at the bottom of the list to open the theme editor beside the main interface.
-3. Use the dropdown at the top of the editor to choose a theme to edit. This changes the editing target without changing the applied theme selection.
+2. Select "Edit themes…" at the bottom to open the editor beside the main interface.
+3. Pick a theme to edit from the dropdown at the top (this changes the editing target without changing your applied theme).
 
-The current conversation remains visible beside the editor, so you can see how colors affect text, tool cards, and other interface elements.
-
-While the editor is open, switching the applied theme through F9, `/theme`, or the settings window is restricted. Use the editor's dropdown to choose another theme to edit. To change the theme for everyday use, close the editor first.
+The conversation stays visible beside the editor so you can inspect how colors affect text, tool cards, and controls. While the editor is open, switching the applied theme via F9, `/theme`, or Settings is disabled; close the editor first to switch themes.
 
 ## Adjust and preview colors
 
-The editor groups colors under headings such as `Colors`, `Buttons`, and `Borders`. Each color is identified by its field name, such as `primary` (the main color) or `background` (the overall background).
+Colors are grouped under headings such as `Colors`, `Buttons`, and `Borders` and identified by field name (for example `primary` or `background`).
 
 1. Click a color swatch to open the color picker.
-2. For non-ANSI themes, choose or enter a color under `RGB / HSV`, or switch to “256 colors” to select a color. ANSI themes offer `ANSI` and “256 colors” modes. The actual appearance of ANSI colors depends on your terminal palette.
-3. The main interface previews your adjustments live. Click “Confirm” to keep the change in the editor. Click “Cancel” or press **Esc** to discard changes made during this visit to the color picker.
+2. Standard themes offer `RGB / HSV` and "256 colors"; ANSI themes offer `ANSI` (rendered using your terminal palette) and "256 colors".
+3. Click "Confirm" to keep the adjustment, or click "Cancel" / press **Esc** to discard changes made in the color picker.
 
-Background and panel colors (`background`, `surface`, `panel`, and `boost`) must remain opaque, so the color picker does not offer transparency controls for these fields.
+Background and panel fields (`background`, `surface`, `panel`, and `boost`) must remain opaque and do not support transparency.
 
 ## Undo and reset
 
-Choose an action based on how much you want to undo:
-
 | Action | Result |
 | --- | --- |
-| “Restore” in the color picker | Restores the value from when you opened the picker |
-| “Undo” / “Redo” in the editor | Undoes or redoes confirmed edits |
-| The “↺” reset button beside a changed field | Restores that field to its value when the theme was loaded into the editor |
-| “Reset all” | Restores all fields to their values when the theme was loaded into the editor |
+| "Restore" in the color picker | Restores the value from when you opened the picker |
+| "Undo" / "Redo" in the editor | Undoes or redoes confirmed edits |
+| "↺" beside a changed field | Resets that field to its value when loaded into the editor |
+| "Reset all" | Resets all fields to their values when loaded into the editor |
 
 ## Save a theme
 
-1. Click “Save” in the editor.
-2. Enter a theme name in the “Save theme” dialog.
-3. Click “Save”. Once the success notification appears, the theme is applied immediately and the selection is remembered.
+1. Click "Save" in the editor.
+2. Enter a theme name and click "Save". Once saved, the theme is applied immediately and remembered.
 
-Theme names must follow these rules:
+Naming rules:
 
-* Use no more than 100 characters. Start with an ASCII letter or digit, and use only ASCII letters, digits, dots, underscores, and hyphens. Do not end the name with a dot.
-* Do not include a `.yaml` or `.yml` extension.
-* When editing a built-in theme, save under a new name. When editing a user theme, an exact match with the original name (including letter case) overwrites the original file; a new name saves a separate file. Duplicate-name checks are case-insensitive.
-* Do not use Windows device names such as `CON`, `NUL`, `COM1`–`COM9`, or `LPT1`–`LPT9`. Names formed by adding a dot and suffix to these names, such as `CON.dark`, are also prohibited.
+- Up to 100 characters, starting with an ASCII letter or digit, containing only ASCII letters, digits, `.`, `_`, and `-`, and not ending with `.`.
+- Omit `.yaml` / `.yml` extensions.
+- Edits to built-in themes must be saved under a new name. For user themes, an exact match (including case) overwrites the original file; a new name saves a separate file (duplicate checks are case-insensitive).
 
 ## Close the editor or switch editing targets
 
-If there are unsaved changes when you select another theme to edit or click “Close”, you will be asked whether to discard them. Choose “Discard” to discard the changes and continue, or “Cancel” to keep editing.
-
-When the editor closes, the interface returns to the currently applied theme.
+If you have unsaved edits when switching targets or clicking "Close", iCode asks whether to discard them. Closing the editor restores the currently applied theme.
 
 ## Delete a user theme
 
-“Delete” removes the theme file and any unsaved changes to that theme. Built-in themes cannot be deleted.
-
-Select a user theme at the top of the editor and click “Delete”. Check the theme name in the confirmation dialog, then click “Delete” again. Deleting the currently applied theme switches iCode to the default theme, `chrys`.
+Select a user theme at the top of the editor, click "Delete", and confirm to remove the file and any unsaved edits (built-in themes cannot be deleted). Deleting the currently applied theme falls back to the default `chrys` theme.

@@ -549,6 +549,11 @@ def test_safe_readonly_allows_ruff_check_only() -> None:
     assert not is_safe_readonly_command("ruff check --add-noqa src")
     assert not is_safe_readonly_command("ruff check --output-file report.txt src")
     assert not is_safe_readonly_command("ruff format src")
+    assert is_safe_readonly_command("ruff format --check -- src")
+    assert is_safe_readonly_command("ruff format --diff -- src")
+    assert not is_safe_readonly_command("ruff format src -- --check")
+    assert not is_safe_readonly_command("ruff format src -- --diff")
+    assert not is_safe_readonly_command("ruff format -- --check src")
 
 
 def test_safe_readonly_allows_pip_readonly_inspection() -> None:
@@ -804,6 +809,21 @@ def test_safe_readonly_rejects_xargs_with_executing_commands() -> None:
     assert not is_safe_readonly_command("find . -name '*.py' | xargs python3 script.py")
 
 
+def test_safe_readonly_rejects_xargs_optional_arg_long_options_without_equals() -> None:
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --eof=EOF wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --replace={} wc -l {}")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --max-lines=1 wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -E EOF wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -I {} wc -l {}")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -L 1 wc -l")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --eof sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --eof sh cat")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --replace sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --replace sh cat")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --max-lines sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --max-lines python3 cat")
+
+
 def test_safe_readonly_rejects_file_commands() -> None:
     assert not is_safe_readonly_command("file README.md")
     assert not is_safe_readonly_command("file -C -m magic")
@@ -836,3 +856,31 @@ def test_safe_readonly_rejects_empty() -> None:
 
 def test_safe_readonly_rejects_whitespace() -> None:
     assert not is_safe_readonly_command("   ")
+
+
+def test_safe_readonly_requires_global_no_optional_locks_for_git_status() -> None:
+    assert is_safe_readonly_command("git --no-optional-locks status")
+    assert is_safe_readonly_command("git -C repo --no-optional-locks status")
+    assert not is_safe_readonly_command("git status -- --no-optional-locks")
+    assert not is_safe_readonly_command("git -C --no-optional-locks status")
+
+
+def test_safe_readonly_restricts_git_rev_list_options() -> None:
+    assert is_safe_readonly_command("git rev-list --count HEAD")
+    assert is_safe_readonly_command("git rev-list --first-parent -n 10 HEAD")
+    assert is_safe_readonly_command("git rev-list --max-count=5 --reverse HEAD")
+    assert is_safe_readonly_command("git rev-list -5 HEAD -- src")
+    assert not is_safe_readonly_command("git rev-list --output=/tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list --output /tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list --out=/tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list -p --ext-diff HEAD")
+    assert not is_safe_readonly_command("git rev-list --textconv HEAD")
+
+
+def test_safe_readonly_rejects_uniq_output_after_double_dash() -> None:
+    assert is_safe_readonly_command("uniq -- input.txt")
+    assert is_safe_readonly_command("uniq -c -- input.txt")
+    assert not is_safe_readonly_command("uniq -- input.txt output.txt")
+    assert not is_safe_readonly_command("uniq input.txt -- output.txt")
+    assert not is_safe_readonly_command("uniq input.txt --")
+    assert not is_safe_readonly_command("uniq input.txt -c")

@@ -20,6 +20,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentLoadProgress,
     AgentRuntimeDetails,
+    ApprovalModeUpdated,
     CompactionFinished,
     CompactionStarted,
     Error,
@@ -162,7 +163,19 @@ async def test_user_inject_result_is_exposed_as_extension_notification() -> None
 
 
 @pytest.mark.anyio
-async def test_extension_rollback_request_returns_result_and_notifies_client() -> None:
+@pytest.mark.parametrize(
+    ("extra_params", "expected_selected_paths"),
+    [
+        ({}, None),
+        ({"selectedPaths": None}, None),
+        ({"selectedPaths": []}, []),
+        ({"selectedPaths": ["/workspace/a.py"]}, ["/workspace/a.py"]),
+    ],
+)
+async def test_extension_rollback_request_returns_result_and_notifies_client(
+    extra_params: dict[str, object],
+    expected_selected_paths: list[str] | None,
+) -> None:
     host = _FakeHost(event_bus=EventBus())
     manager = _FakeManager(host)
     client = _FakeClient()
@@ -175,7 +188,7 @@ async def test_extension_rollback_request_returns_result_and_notifies_client() -
             "sessionId": "s1",
             "targetTurn": 0,
             "revertChanges": True,
-            "selectedPaths": ["/workspace/a.py"],
+            **extra_params,
         },
     )
 
@@ -184,7 +197,7 @@ async def test_extension_rollback_request_returns_result_and_notifies_client() -
             "session_id": "s1",
             "target_turn": 0,
             "revert_changes": True,
-            "selected_paths": ["/workspace/a.py"],
+            "selected_paths": expected_selected_paths,
         }
     ]
     assert result["targetTurn"] == 0
@@ -575,6 +588,26 @@ async def test_set_session_mode_rejects_unknown_mode() -> None:
 
 
 @pytest.mark.anyio
+async def test_set_session_mode_reports_unavailable_prejudge() -> None:
+    warning = Warning(code="prejudge_unavailable", message="Fix prejudge.yaml and restart iCode", session_id="s1")
+
+    class Manager(_FakeManager):
+        async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeUpdated:
+            return ApprovalModeUpdated(mode=mode, session_id=session_id, prejudge_warning=warning)
+
+    client = _FakeClient()
+    server = ChrysAcpServer(Manager(_FakeHost(event_bus=EventBus())), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+
+    await server.set_session_mode(mode_id="manual", session_id="s1")
+
+    assert client.updates[0].update.current_mode_id == "manual"
+    assert client.ext_notifications == [
+        ("chrys/warning", {"code": warning.code, "message": warning.message, "sessionId": "s1"})
+    ]
+
+
+@pytest.mark.anyio
 async def test_set_session_model_routes_to_manager_and_sends_runtime_update() -> None:
     host = _FakeHost(event_bus=EventBus())
     manager = _FakeManager(host)
@@ -608,8 +641,16 @@ async def test_set_workspace_sends_runtime_update() -> None:
     assert manager.workspace_updates == [("s1", "/tmp/project")]
     assert result["primaryCwd"] == "/tmp/project"
     # A workspace soft-restart can change skills/MCP/memory, so the client must
-    # get a refreshed runtime envelope.
-    method, payload = client.ext_notifications[0]
+    # get the committed workspace snapshot followed by a refreshed runtime envelope.
+    assert [method for method, _ in client.ext_notifications] == [
+        "chrys/workspace_updated",
+        "chrys/runtime_update",
+    ]
+    ws_method, ws_payload = client.ext_notifications[0]
+    assert ws_method == "chrys/workspace_updated"
+    assert ws_payload["sessionId"] == "s1"
+    assert ws_payload["primaryCwd"] == "/tmp/project"
+    method, payload = client.ext_notifications[1]
     assert method == "chrys/runtime_update"
     assert payload["sessionId"] == "s1"
     assert payload["runtime"]["sessionId"] == "s1"

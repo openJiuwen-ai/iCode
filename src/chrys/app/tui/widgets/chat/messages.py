@@ -54,6 +54,7 @@ from chrys.app.tui.widgets.chat.fold_rows import (
     PREVIEW_SOURCE_CHARS,
     THINKING_LABEL,
     THOUGHT_LABEL,
+    render_resume_title,
     text_preview,
 )
 from chrys.app.tui.widgets.chat.guide_fold import GuideFoldMixin, GuideSurfaceMixin
@@ -639,6 +640,7 @@ class _FoldRowHeader(_AgentHeader):
     """
 
     COMPONENT_CLASSES: ClassVar[set[str]] = {"fold-row-header--label", "fold-row-header--preview"}
+    resume_status = reactive[MessageRef | None](None, init=False)
 
     def __init__(
         self,
@@ -670,6 +672,8 @@ class _FoldRowHeader(_AgentHeader):
         Offsets are characters of the row; a selection running on past the row copies the whole preview,
         past where the row cuts it.
         """
+        if self._collapsed and self.resume_status is not None:
+            return None
         label, head, _, preview = self._shown_row()
         if not preview:
             return f"[{label}]", "\n"
@@ -727,6 +731,8 @@ class _FoldRowHeader(_AgentHeader):
         return self._row
 
     def render(self) -> Text:
+        if self._collapsed and self.resume_status is not None:
+            return render_resume_title(self, self.resume_status)
         row = self._shown_row()
         width = self.content_size.width
         text = Text(row.head + row.preview)
@@ -885,6 +891,11 @@ class StreamedMarkdownMessage(GuideFoldMixin, FoldGap, ProcessMember):
 
     def guide_title(self) -> Widget:
         return self.query_one(_AgentHeader)
+
+    def set_resume_status(self, status: MessageRef | None) -> None:
+        """Show the resume status in the collapsed text preview."""
+        with contextlib.suppress(NoMatches):
+            self.query_one(_FoldRowHeader).resume_status = status
 
     def can_toggle_from_guide(self) -> bool:
         return self._is_final or isinstance(self, ThinkingMessage)
@@ -1213,7 +1224,6 @@ class AgentMessage(StreamedMarkdownMessage):
     AgentMessage .fold-row-header > .fold-row-header--preview {
         color: $text;
     }
-    AgentMessage.--provisional .fold-row-header > .fold-row-header--label,
     AgentMessage.--provisional .fold-row-header > .fold-row-header--preview {
         color: $text-muted;
     }
@@ -1325,6 +1335,11 @@ class AgentMessage(StreamedMarkdownMessage):
 
     def can_toggle_from_guide(self) -> bool:
         return self._provisional or super().can_toggle_from_guide()
+
+    def watch_collapsed(self, collapsed: bool) -> None:
+        super().watch_collapsed(collapsed)
+        if self._provisional:
+            self._notify_live_status()
 
     @property
     def profile_name(self) -> str:
@@ -1510,9 +1525,23 @@ class AgentMessage(StreamedMarkdownMessage):
 
     @property
     def live_status_animates(self) -> bool:
-        return False
+        return self._provisional and self._reply_progress is not None
 
     def live_status(self) -> LiveStatus:
+        if self._provisional:
+            progress = self._reply_progress
+
+            def render_reply(title: RunningTitle, _width: int, _animated: bool) -> Text:
+                localizer = widget_localizer(title)
+                label = render_str(localizer, _REPLYING_LABEL.bind())
+                style = title.text_style_of("liveprocessrow--reply")
+                detail = _stream_progress_detail(progress)
+                if detail is not None:
+                    return Text.assemble((label, style), render_str(localizer, detail))
+                return Text(label, style=style)
+
+            return render_reply
+
         preview = text_preview(self._source_text)
 
         def render(title: RunningTitle, _width: int, _animated: bool) -> Text:
@@ -1726,7 +1755,7 @@ async def remove_withdrawn_answer(container: Widget, segment_ids: Iterable[str])
     return removed
 
 
-class SystemMessage(Static):
+class SystemMessage(Static, ProcessMember):
     """System notification — dim, unobtrusive."""
 
     DEFAULT_CSS = """
@@ -1744,6 +1773,7 @@ class SystemMessage(Static):
     def __init__(self, text: str, *, warning: bool = False) -> None:
         super().__init__(Text(f"  ◦ {text}"))
         self.set_class(warning, "-warning")
+        self.fold_with_process = False
 
 
 class ConversationStatusAction:

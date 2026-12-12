@@ -348,6 +348,7 @@ class WorkflowSessionOwner:
             state = self.require_state()
             state.runtime = session.runtime_meta
             if session.mutation_tracker is not None:
+                session.mutation_tracker.cleanup_discarded_shell_captures()
                 state.mutations = session.mutation_tracker.serialize()
             await self._write_state(state)
 

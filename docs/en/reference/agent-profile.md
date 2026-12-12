@@ -1,50 +1,43 @@
 # Agent profile reference
 
-An agent profile is a local YAML file that defines an agent's name, instructions, model, tools, approval policy, skills, memory, context compaction, and sub-agents. This page describes how YAML files are loaded and modified, along with the available fields, defaults, and constraints.
+An agent profile is a local YAML file defining an agent's name, instructions, model, tools, approval policy, skills, memory, compaction, and sub-agents. This page documents loading rules and all public fields, defaults, and constraints.
 
-To configure an agent through the terminal user interface (TUI), see [Configure agents](../guides/configuration/agents.md). Use this page as the reference when editing YAML manually.
+To configure agents in the TUI, see [Configure agents](../guides/configuration/agents.md). Use this reference when editing YAML directly.
 
 ## User agent profile directory
 
-User agent profiles are stored in the following directories:
+User agent profiles live in:
 
 | Platform | Directory |
 | --- | --- |
-| macOS, Linux | `~/.chrys/agents/` |
+| macOS / Linux | `~/.chrys/agents/` |
 | Windows | `%APPDATA%\chrys\agents\` |
 
-iCode loads only non-hidden files with the `.yaml` or `.yml` extension in this directory. Other files are ignored. Invalid profiles do not prevent other profiles from loading, but are skipped with a warning in the startup log.
+iCode loads non-hidden `.yaml` and `.yml` files in this directory. Use UTF-8 encoding. Invalid profiles are skipped with a startup warning without blocking other profiles.
 
-UTF-8 is recommended. iCode also detects common legacy encodings such as GBK/GB18030 and BOM-marked UTF-16/UTF-32. Files that cannot be decoded using the detected encoding are treated as invalid, without replacing bytes with `�`. Profiles saved or rewritten by iCode use UTF-8.
-
-iCode loads these files at startup and again on `/reload`. After manually adding, editing, or deleting a profile, run `/reload` while iCode is idle, or restart iCode, for the change to take effect.
+Files load at startup and on `/reload`. After manual edits, run `/reload` while idle or restart iCode.
 
 ## Profile naming and normalization
 
-Every profile must include `name`. Because `name` is used as the filename, it must be a valid cross-platform filename: it cannot contain path separators, colons, control characters, or any of `* ? " < > |`, and cannot be `.`, `..`, or a reserved Windows device name. Leading and trailing whitespace is removed from `name` during loading.
+Every profile requires `name`. Because `name` becomes the filename, it must be a valid cross-platform filename (no path separators, colons, control characters, or `* ? " < > |`; not `.`, `..`, or a Windows reserved device name).
 
-When loading user profiles, iCode normalizes the files based on their contents:
+On load, iCode normalizes user profile files (back up originals first if you want to keep comments or layout):
 
-- If the filename is not `<name>.yaml`, iCode renames it to `<name>.yaml`. This also changes the `.yml` extension to `.yaml`.
-- If the profile has no `id`, iCode assigns a stable ID and rewrites the entire file. The rewrite does not preserve existing comments, field order, or formatting, and it removes unrecognized keys and fields set to their default values (except `approval`, which is always written).
-- If `sub_agents.agents` references a built-in agent that has been removed from iCode, iCode deletes those entries and rewrites the file in the same way. The references are kept if you have your own profile with that name, and the change waits while any profile file in the directory fails to load.
-- If another profile already occupies the target filename, the profile is not loaded. Where possible, iCode renames the conflicting file with a `.conflict` marker.
+- Files not named `<name>.yaml` are renamed to `<name>.yaml` (converting `.yml` to `.yaml`).
+- Profiles missing `id` receive an auto-generated stable ID and are rewritten (without preserving comments or formatting).
+- If another profile already uses `<name>.yaml`, the conflicting file is skipped and renamed with a `.conflict` suffix.
 
-Normalization can rename or rewrite files. Back up the original files before loading them if you need to preserve them.
-
-If a conflict occurs, inspect `<name>.yaml` and the file marked with `.conflict`, and keep the profile you need. To retain both, turn one file into a separate profile: change its `name`, remove its existing `id`, and restore the `.yaml` extension. iCode assigns the profile a new ID after a restart.
-
-Filesystem restrictions may prevent iCode from adding the `.conflict` marker. In that case, the conflicting file retains its original name but is still not loaded.
+To keep both conflicting profiles, edit one to give it a new `name`, remove its `id`, restore the `.yaml` extension, and restart iCode so it gets a new ID.
 
 ## Override built-in agents
 
-The original profiles for built-in agents are included with the iCode installation. When you edit and save a built-in agent through the TUI, iCode creates a profile with the same name in the [user agent profile directory](#user-agent-profile-directory). For example, editing and saving the built-in agent named `Code` creates `Code.yaml`.
+Built-in agent names are `Code`, `QA`, `Explore`, and `General`. Saving edits to a built-in agent in the TUI—or creating a same-named YAML file in the [user agent profile directory](#user-agent-profile-directory)—overrides that built-in agent.
 
-The built-in agent names are `Code`, `QA`, `Explore`, and `General`. A profile manually created in the user agent profile directory with any of these `name` values also overrides the corresponding built-in agent. The `instructions` and `compaction.last_words_template` fields always come from the installed built-in profile, including when their built-in value is empty. User settings omit these fields when saved. Other fields retain the values from the user profile; they are not merged with built-in defaults. Legacy overrides containing nonempty system or compaction prompts are backed up as independent custom agents before the protected fields are removed. Empty or whitespace-only prompts do not create a backup. To customize prompts, clone the built-in agent and use its new name and ID. Delete the corresponding user profile and restart iCode to restore the built-in profile.
+In a built-in override, `instructions` and `compaction.last_words_template` always come from the installed built-in version; all other fields come from the user file (not merged with built-in defaults). Clone a built-in agent with a new name and ID to customize its prompts. Delete the user file and restart to restore the built-in profile.
 
 ## Basic profile example
 
-A profile must include the `name` field to identify it. Providing `display_name`, `description`, and `instructions` is also recommended to make the profile recognizable and specify the agent's behavior. The following example defines a code review agent:
+`name` is required; setting `display_name`, `description`, and `instructions` is recommended. Example `Reviewer.yaml`:
 
 ```yaml
 name: Reviewer
@@ -59,41 +52,39 @@ tools:
     - search
 ```
 
-This example omits `id`. iCode assigns a stable ID and writes it back to the file when it first loads the profile.
-
-Save the profile as `Reviewer.yaml` in the [user agent profile directory](#user-agent-profile-directory). Run the following command to confirm that it loads:
+Omitting `id` lets iCode generate and write back a stable ID on first load. Save the file in the [user agent profile directory](#user-agent-profile-directory) and verify it loads:
 
 ```bash
 icode agent list
 ```
 
-If "Code review" appears in the list, the profile has loaded. If it does not appear, check the YAML parsing or field validation warnings shown at startup, and confirm that the file is in the user agent profile directory.
-
-`icode agent list` and `icode model list` read your user configuration without requiring a working directory. They also work if the directory you launched them from has been deleted.
+If "Code review" appears, the profile loaded; otherwise check startup logs for parsing or validation warnings.
 
 ## Top-level fields
 
+> **YAML type rules**: Quote purely numeric or boolean values in string fields (e.g. `id: "123"`, `display_name: "2024"`). Use standard YAML `true`/`false` for booleans and YAML lists for list fields. Invalid types or out-of-range values cause the entire profile to be skipped.
+
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `name` | String | Required | Profile name, also used as the base of the normalized filename. Sub-agent references use this value. |
-| `id` | String | Assigned automatically | Stable identifier. If omitted or empty, iCode automatically assigns a 12-character hexadecimal ID: it reuses the built-in agent's ID when the names match, or generates a new ID otherwise. You can also specify a unique ID manually; quote an ID made only of digits, such as `id: "123"`, because an unquoted one is read as a number and the profile fails to load. When copying and modifying an existing profile to create a new one, remove the `id` field so iCode can assign a new ID. |
-| `display_name` | String | Empty | Display name. Must be text: an unquoted number or boolean, such as `display_name: 2024`, makes the whole profile fail to load, so quote it as text instead. Earlier versions read such a value as is and then failed in `agent list` or ACP. |
-| `description` | String | Empty | Describes the agent's purpose. Also used as the default tool description for a sub-agent when none is specified. Must be text: an unquoted number or boolean, such as `description: 42`, makes the whole profile fail to load. |
-| `sub_agent_only` | Boolean | `false` | If `true`, the agent cannot be selected as the main agent and can only be called by other agents. This field also accepts `true`/`false`, `yes`/`no` and `on`/`off` as text, in any case. Forced to `true` for external ACP agents. |
-| `instructions` | String or list of strings | Empty | Main behavioral instructions for agents of the built-in type. A list is joined into one text, one item per line. External ACP profiles ignore this field. |
-| `model` | Object | `{}` | Binds a model profile. See [model](#model). |
-| `tools` | Object | `{}` | Configures built-in tools, MCP, and shell filtering. See [tools](#tools). |
-| `extensions` | List of strings | `[]` | The Python extensions the agent loads. See [extensions](#extensions). |
-| `approval` | Object | See below | Configures which tool calls require approval. See [approval](#approval). |
-| `skills` | Object | See below | Configures skill sources and inline skills. See [skills](#skills). |
-| `memory` | Object | `{}` | Configures reference files to load automatically. See [memory](#memory). |
-| `compaction` | Object | See below | Configures context compaction. See [compaction](#compaction). |
-| `sub_agents` | Object | See below | Configures callable sub-agents. See [sub_agents](#sub_agents). |
-| `acp` | Object | Disabled | The presence of this field makes the profile an external Agent Client Protocol (ACP) agent. See [acp](#acp). An empty object (`acp: {}`) or an empty value (`acp:` or `acp: null`) also enables this type, but the agent cannot start without `command`. |
+| `name` | String | Required | Profile name and canonical filename stem; referenced by sub-agents. |
+| `id` | String | Auto-assigned | Stable 12-hex-character identifier (reuses the built-in ID when matching a built-in name). Remove `id` when copying a profile to create a new one. |
+| `display_name` | String | Empty | Display name. |
+| `description` | String | Empty | Purpose summary; also used as default `tool_description` when referenced as a sub-agent. |
+| `sub_agent_only` | Boolean | `false` | If `true`, cannot be selected as the main agent (callable as sub-agent only). Forced `true` for external ACP agents. |
+| `instructions` | String or list of strings | Empty | Primary instructions for built-in-type agents (lists join one item per line). Ignored by external ACP agents. |
+| `model` | Object | `{}` | Model binding. See [model](#model). |
+| `tools` | Object | `{}` | Built-in tools, MCP, shell filtering, and web tools. See [tools](#tools). |
+| `extensions` | List of strings | `[]` | Python extension IDs to load. See [extensions](#extensions). |
+| `approval` | Object | See below | Initial approval levels for tool calls. See [approval](#approval). |
+| `skills` | Object | See below | Skill sources and inline skills. See [skills](#skills). |
+| `memory` | Object | `{}` | Reference files loaded automatically. See [memory](#memory). |
+| `compaction` | Object | See below | Context compaction settings. See [compaction](#compaction). |
+| `sub_agents` | Object | See below | Callable sub-agents. See [sub_agents](#sub_agents). |
+| `acp` | Object | Disabled | Marks the profile as an external ACP agent (including `acp: {}` or empty value, though `command` is required to start). See [acp](#acp). |
 
 ## model
 
-Use `model` to bind an agent to a specific model profile.
+Bind the agent to a specific model profile:
 
 ```yaml
 model:
@@ -102,11 +93,9 @@ model:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `profile_id` | String | Empty | ID of the model profile to bind. |
+| `profile_id` | String | Empty | Target model profile ID (run `icode model list` to inspect IDs). |
 
-If `profile_id` is omitted, empty, or not found among the loaded model profiles, the main agent uses the model profile currently active in the session, and a sub-agent inherits the model profile actually used by its parent. iCode also logs a warning when the ID cannot be found.
-
-Run `icode model list` to find stable model profile IDs in the `ID` column. For model configuration instructions, see [Configure models](../guides/configuration/models.md).
+If omitted, empty, or not found (logged as a warning), the main agent uses the active session model and a sub-agent inherits its parent's active model. See [Configure models](../guides/configuration/models.md).
 
 ## tools
 
@@ -121,15 +110,15 @@ tools:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `builtins` | List of strings | `[]` | Built-in tool kinds to enable. For available values, see the rows marked "Yes" in the "Built-in" column of the [kinds and names overview](./tool-kinds-and-names.md#overview-of-kinds-and-names). No built-in agent includes `web_search` or `web_fetch`. Every agent has `sleep` without listing it. |
-| `mcp` | List of objects | `[]` | Model Context Protocol (MCP) server configurations. See [tools.mcp](#toolsmcp). |
-| `shell_filter` | String or object | Not set (no shell filtering) | Restricts the commands that shell tools can execute. See [tools.shell_filter](#toolsshell_filter). |
-| `web_search` | Object | Not set (uses user settings) | Mode and search providers for the `web_search` tool. See [tools.web_search](#toolsweb_search). |
-| `web_fetch` | Object | Not set (uses user settings) | Mode and limits for the `web_fetch` tool. See [tools.web_fetch](#toolsweb_fetch). |
+| `builtins` | List of strings | `[]` | Built-in tool kinds to enable (rows marked "Yes" in [Overview of kinds and names](./tool-kinds-and-names.md#overview-of-kinds-and-names)). Built-in agents exclude `web_search` and `web_fetch`; every agent has `sleep` automatically. |
+| `mcp` | List of objects | `[]` | MCP server configurations. See [tools.mcp](#toolsmcp). |
+| `shell_filter` | String or object | Unset (unrestricted) | Restricts executable shell commands. See [tools.shell_filter](#toolsshell_filter). |
+| `web_search` | Object | Unset (user settings) | `web_search` mode and providers. See [tools.web_search](#toolsweb_search). |
+| `web_fetch` | Object | Unset (user settings) | `web_fetch` mode and limits. See [tools.web_fetch](#toolsweb_fetch). |
 
 ### tools.mcp
 
-Each list entry configures one server. `name` and `transport` are required. Server names must be unique within an agent profile, ignoring case. HTTP connections require `url`; STDIO connections require `command`.
+Each entry defines one MCP server. `name` (case-insensitively unique within the profile) and `transport` are required; HTTP needs `url` and STDIO needs `command`.
 
 STDIO example:
 
@@ -157,49 +146,41 @@ tools:
         Authorization: "Bearer {{MCP_API_TOKEN}}"
 ```
 
-Both `env` and `headers` are key-value mappings: enter the variable or header name on the left and its value on the right. You can specify values directly, use `{{ENV_VAR}}` to reference an environment variable set before starting iCode, or use `{{!command}}` to use what a command prints (see [Get an API key from a command](../guides/configuration/models.md#get-an-api-key-from-a-command)). If a variable referenced in `env` is missing or empty, or a command fails the first time, the server connection fails. For `headers`, placeholders are resolved and this rule applies only when `resolve_header_templates` is `true`.
+`env` and `headers` support literal values, `{{ENV_VAR}}`, and `{{!command}}` (see [Get an API key from a command](../guides/configuration/models.md#get-an-api-key-from-a-command)). Missing/empty variables or failed commands fail server connection; for `headers`, placeholders resolve only when `resolve_header_templates` is `true`.
 
 | Field | Type | Default | Applies to | Description |
 | --- | --- | --- | --- | --- |
-| `name` | String | Required | All | Server name within this profile. |
-| `transport` | `http` or `stdio` | Required | All | Connection transport. |
-| `enabled` | Boolean | `true` | All | Whether to connect to the server and provide its capabilities. |
-| `description` | String | Empty | All | A note to help users identify the configuration. It is not sent to the agent as a server description. |
-| `tool_name_prefix` | String | Empty | All | Adds `<prefix>_` to MCP tool names. The prefix can contain only letters, digits, underscores, and hyphens. It must begin and end with a letter or digit and cannot have leading or trailing whitespace. The full tool name with the prefix cannot exceed 64 characters. |
-| `allowed_tools` | List of strings or `null` | `null` | All | `null` allows all server tools; `[]` allows none; a list allows only the specified tools. |
-| `use_progressive_disclosure` | Boolean | `false` | All | If `true`, loads allowed tools on demand. Cannot be `true` when `allowed_tools` is `[]`. |
-| `always_load` | List of strings | `[]` | All | Tools initially visible when loading on demand. If `allowed_tools` is a list, these names must also appear in that list. Must be empty when loading on demand is disabled. |
-| `load_prompts` | Boolean | `true` | All | Whether to load the server's prompt templates as tools. |
-| `expose_instructions` | Boolean | `true` | All | Whether to add the server's usage instructions to the model context. |
-| `timeout` | Positive integer or `null` | `null` | All | Timeout in seconds for a single MCP request, including tool calls. `null` uses the default of 30 seconds. Must be greater than `0`. |
-| `max_tool_result_tokens` | Integer or `null` | `null` | All | Text result limit for a single remote tool call. `null` uses the default limit of `8000` tokens; `0` disables only this limit; a positive integer must be at least `100`. Other values cause the entire agent profile to be skipped. |
-| `command` | String | Empty | STDIO | Executable name or path used to start the server. Do not append arguments to this YAML field. |
-| `args` | List of strings | `[]` | STDIO | Arguments passed to the server process. |
-| `cwd` | String | Empty | STDIO | Folder the server starts in; leading and trailing whitespace is ignored, and an empty value uses the current session's working directory. Relative paths start from that directory and can use `..` to point outside it. Also supports `~/` and absolute paths. Supports `{{ENV_VAR}}` references but not `{{!command}}`. Cannot contain NUL. See [Choose a working directory](../guides/extensions/mcp.md#choose-a-working-directory) for examples and [Test and save](../guides/extensions/mcp.md#test-and-save) for troubleshooting. |
-| `env` | String-valued object | `{}` | STDIO | Environment variables passed to the server process. Ignored for HTTP configurations. |
-| `encoding` | String or `null` | `null` | STDIO | Encoding for the server's standard input and output. Usually left empty. |
-| `url` | String | Empty | HTTP | Server URL beginning with `http://` or `https://`. |
-| `headers` | String-valued object | `{}` | HTTP | HTTP request headers. |
-| `resolve_header_templates` | Boolean | `true` | HTTP | Whether to resolve `{{ENV_VAR}}` and `{{!command}}` in header values. If `false`, sends values literally. |
-| `verify_ssl` | Boolean | `true` | HTTP | Whether to verify HTTPS certificates. Disabling this reduces connection security. |
-| `bypass_proxy` | Boolean | `false` | HTTP | Whether to bypass HTTP/HTTPS proxies configured through environment variables and connect directly to the server. |
-| `terminate_on_close` | Boolean or `null` | `null` | HTTP | Whether to request termination of the remote session when closing the connection. `null` uses the default of `true`. |
+| `name` | String | Required | All | Server name in this profile. |
+| `transport` | `http` or `stdio` | Required | All | Transport type. |
+| `enabled` | Boolean | `true` | All | Whether to connect and expose this server. |
+| `description` | String | Empty | All | User note (not sent to the agent). |
+| `tool_name_prefix` | String | Empty | All | Prepends `<prefix>_` to tool names. Letters, digits, underscores, and hyphens only; must start and end with a letter or digit. Full prefixed tool name max 64 chars (prefix max 49 chars with on-demand loading). |
+| `allowed_tools` | List of strings or `null` | `null` | All | `null` allows all tools; `[]` allows none; a list allows only those tools. |
+| `use_progressive_disclosure` | Boolean | `false` | All | Load allowed tools on demand (cannot be `true` when `allowed_tools` is `[]`). |
+| `always_load` | List of strings | `[]` | All | Initially visible tools when loading on demand (must be subset of `allowed_tools`; must be empty if disabled). |
+| `load_prompts` | Boolean | `true` | All | Expose server prompt templates as tools. |
+| `expose_instructions` | Boolean | `true` | All | Include server instructions in model context. |
+| `timeout` | Positive integer or `null` | `null` | All | Per-request timeout in seconds (`null` = 30s; must be `> 0`). |
+| `max_tool_result_tokens` | Integer or `null` | `null` | All | Max text tokens per tool call (`null` = `8000`, `0` = unlimited, positive integer `>= 100`). |
+| `command` | String | Empty | STDIO | Executable name or path (do not include arguments here). |
+| `args` | List of strings | `[]` | STDIO | Process arguments. |
+| `cwd` | String | Empty | STDIO | Working directory (defaults to session working directory; supports relative paths, `~/`, absolute paths, and `{{ENV_VAR}}`; no `{{!command}}` or NUL). See [Choose a working directory](../guides/extensions/mcp.md#choose-a-working-directory). |
+| `env` | String map | `{}` | STDIO | Process environment variables (ignored for HTTP). |
+| `encoding` | String or `null` | `null` | STDIO | STDIO stream encoding (usually omitted). |
+| `url` | String | Empty | HTTP | Server URL starting with `http://` or `https://`. |
+| `headers` | String map | `{}` | HTTP | HTTP request headers. |
+| `resolve_header_templates` | Boolean | `true` | HTTP | Resolve `{{ENV_VAR}}` and `{{!command}}` in headers (`false` sends verbatim). |
+| `verify_ssl` | Boolean | `true` | HTTP | Verify TLS certificates. |
+| `bypass_proxy` | Boolean | `false` | HTTP | Bypass environment HTTP/HTTPS proxies. |
+| `terminate_on_close` | Boolean or `null` | `null` | HTTP | Request remote session termination on close (`null` = `true`). |
 
-`enabled` and `load_prompts` are read with the usual profile boolean words: `false`, `no`, `off`, and `0` turn them off, in any letter case and quoted or not; any other non-empty text counts as `true`, and empty or whitespace-only text counts as `false`. Leaving the key out, or writing it with no value at all, keeps the default `true`.
-
-Use the server's original tool names in `allowed_tools` and `always_load`. `tool_name_prefix` changes the name the agent uses to call a tool; `approval.overrides` uses that same name. See [MCP tool names](./tool-kinds-and-names.md#mcp-tool-names) for naming rules. If a name you list could mean two tools — for example, with prefix `gh`, a server tool `search` becomes `gh_search`, the original name of another tool — the agent fails to load. The error names that entry and, for each tool it matches, a name that selects only that tool: here `search` for the server's `search` and `gh_gh_search` for the server's `gh_search`. Replace the entry with the names of only the tools you want the agent to use. If the error says no name selects a tool by itself, choose a different `tool_name_prefix`.
-
-When loading on demand is enabled, iCode also adds control tools for listing, loading, and unloading MCP tools. Their naming rules are described in [MCP tool names](./tool-kinds-and-names.md#mcp-tool-names). In this case, `tool_name_prefix` cannot exceed 49 characters.
-
-For configuration instructions, connection tests, and verification of tool calls, see [Connect MCP servers](../guides/extensions/mcp.md).
+Use original server tool names in `allowed_tools` and `always_load`. `tool_name_prefix` changes the names used by the agent and `approval.overrides`; see [MCP tool names](./tool-kinds-and-names.md#mcp-tool-names). See [Connect MCP servers](../guides/extensions/mcp.md) for testing and setup.
 
 ### tools.shell_filter
 
-`shell_filter` applies only to tools in the `shell` kind. If this field is omitted or set to `unrestricted`, iCode does not filter shell commands.
+Applies only to `shell` tools (omitting or setting `unrestricted` disables filtering). Shell calls pass through [approval](#approval) first, then `shell_filter`; blocked commands return a tool error without starting a shell process.
 
-Shell tool calls go through [approval](#approval) first. Once approved, `shell_filter` checks the actual command. The command runs only after both checks pass. If the filter blocks a command, iCode returns a tool error indicating that the command was blocked, without starting a shell process. The filter always allows the command iCode gives the agent for stopping a [background command](../guides/configuration/tools.md#commands-that-keep-running-in-the-background), so a read-only agent can still stop its own.
-
-You can use a preset or define your own allowed or blocked commands. To use a preset, specify its name directly or select it with `preset` in an object. These two forms are equivalent:
+Presets can be written directly or under `preset`:
 
 ```yaml
 tools:
@@ -212,16 +193,14 @@ tools:
     preset: read_only
 ```
 
-Available presets:
-
-| Value | Behavior |
+| Preset | Behavior |
 | --- | --- |
-| `read_only` | Allows only commands in the built-in command list and blocks unquoted redirection and command substitution. Examples include `ls`, `cat`, `rg`, `git`, `python`, `curl`, and PowerShell's `Get-Content`. It does not inspect arguments, subcommands, or script contents, so it does not guarantee read-only execution and is not a security sandbox. |
-| `unrestricted` | Does not filter shell commands. Usually, you can simply omit `shell_filter`. |
+| `read_only` | Allows only commands in the built-in list (e.g. `ls`, `cat`, `rg`, `git`, `python`, `curl`, PowerShell `Get-Content`) and blocks unquoted redirections and command substitutions. Does not inspect arguments, subcommands, or scripts—**not a read-only guarantee or security sandbox**. |
+| `unrestricted` | No shell filtering (same as omitting). |
 
-Only the names in this table are valid. Any other name, in either form, makes the whole profile invalid: iCode skips the file instead of loading it with shell filtering switched off, and names `tools.shell_filter.preset` as the field to fix. To switch filtering off, write `unrestricted` or omit `shell_filter`.
+Only the preset names above are valid; any other value causes the profile to be skipped.
 
-To specify your own allowed or blocked commands, use the object form. For example:
+Custom object form:
 
 ```yaml
 tools:
@@ -232,21 +211,19 @@ tools:
     allow_subshells: false
 ```
 
-The object form supports these fields:
-
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `preset` | `read_only`, `unrestricted`, or empty | Empty | Selects a preset. A recognized preset takes precedence over all custom filtering fields. Any other value is a load error. |
-| `mode` | `whitelist` or `blacklist` | `whitelist` | `whitelist` allows only commands in `commands`; `blacklist` blocks commands in `commands` and allows others. |
-| `commands` | List of strings | `[]` | Command names to allow in `whitelist` mode or block in `blacklist` mode. Must contain at least one command for custom filtering to take effect. An empty list means no shell filtering. |
-| `allow_redirections` | Boolean | `true` | Whether to allow unquoted `>`, `>>`, and `<`. |
-| `allow_subshells` | Boolean | `true` | Whether to allow unquoted `$()` and backtick command substitution. |
+| `preset` | `read_only`, `unrestricted`, or empty | Empty | Selects a preset, overriding custom fields. |
+| `mode` | `whitelist` or `blacklist` | `whitelist` | `whitelist` allows only `commands`; `blacklist` blocks `commands`. |
+| `commands` | List of strings | `[]` | Executable names (case-sensitive; full path if invoking by absolute path). Empty disables filtering. |
+| `allow_redirections` | Boolean | `true` | Allow unquoted `>`, `>>`, and `<`. |
+| `allow_subshells` | Boolean | `true` | Allow unquoted `$()` and backtick substitutions. |
 
-In custom rules, use executable names in `commands`, such as `[git, rg]`. Names are case-sensitive; when using an absolute path, specify the full path. For commands joined by `|`, `&&`, `||`, `;`, or similar operators, iCode checks each segment separately. Execution is allowed only if every command name satisfies the rules. The example above allows `rg foo .`; it blocks `rg foo . | less` because `less`, on the right side of the pipe, is not in the allowlist.
+Compound commands joined by `|`, `&&`, `||`, or `;` are checked segment by segment; every command must pass. For example, the config above allows `rg foo .` and blocks `rg foo . | less`.
 
 ### tools.web_search
 
-`web_search` configures the `web_search` tool and takes effect only when `builtins` includes `web_search`. Omitted fields use the [web tool user settings](./settings.md#web-tools). For setup steps and how providers behave, see [Configure web tools](../guides/configuration/web-tools.md).
+Configures `web_search` (effective only when `builtins` includes `web_search`); omitted fields inherit [web tool user settings](./settings.md#web-tools). See [Configure web tools](../guides/configuration/web-tools.md).
 
 ```yaml
 tools:
@@ -266,36 +243,34 @@ tools:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `mode` | `auto`, `provider`, `off`, or Boolean | The `tools.web_search.mode` user setting (`auto`) | `auto` uses Exa's public endpoint when `provider`, `fallback_chain`, and `providers` are all omitted; with a `providers` map it requires `fallback_chain`. `provider` uses exactly one provider, named in `provider`, and does not allow `fallback_chain`. `off` turns web search off. `true` means `auto`; `false` means `off`. Any other value causes the entire agent profile to be skipped. |
-| `provider` | String | Not set | ID of the provider in `providers` to use in `provider` mode. Cannot be combined with `fallback_chain`. |
-| `fallback_chain` | List of strings | Not set | IDs of providers in `providers` to try in order in `auto` mode. At most 5, without duplicates. |
-| `providers` | Object | Not set | Provider configurations keyed by an ID of your choice. An ID starts with a lowercase letter and contains only lowercase letters, digits, `_`, and `-`, up to 64 characters. |
-| `num_results` | Integer | The `tools.web_search.num_results` user setting (`8`) | Results a search returns when the agent does not ask for a number, from `1` to `20`. |
-| `timeout_seconds` | Integer | The `tools.web_search.timeout_seconds` user setting (`30`) | Deadline in seconds for a whole search call, from `1` to `120`. |
+| `mode` | `auto`, `provider`, `off`, or Boolean | User setting (`auto`) | `auto`: uses Exa public endpoint if no providers are configured, otherwise requires `fallback_chain`; `provider`: uses a single `provider` (disallows `fallback_chain`); `off`: disables search. `true` = `auto`, `false` = `off`. |
+| `provider` | String | Unset | Provider ID from `providers` for `provider` mode. |
+| `fallback_chain` | List of strings | Unset | Ordered provider IDs from `providers` for `auto` mode (max 5, unique). |
+| `providers` | Object | Unset | Provider map keyed by ID (starts with lowercase letter; lowercase letters, digits, `_`, `-`; max 64 chars). |
+| `num_results` | Integer | User setting (`8`) | Default results per search, `1`–`20`. |
+| `timeout_seconds` | Integer | User setting (`30`) | Search deadline in seconds, `1`–`120`. |
 
-An out-of-range number or a malformed `providers` entry also causes the profile to be skipped. A combination that does not fit the mode, such as a `provider` mode without `provider` or a selected provider missing from `providers`, instead leaves the agent without its web tools, and iCode shows a warning with the reason.
+Mode/field mismatches (such as `provider` mode without `provider` or referencing an unknown ID) leave the agent without web tools and show a warning.
 
-Each entry in `providers` supports these fields:
+Fields per `providers` entry:
 
 | Field | Applies to | Description |
 | --- | --- | --- |
-| `type` | All | Required. `exa_mcp`, `bing_html`, `duckduckgo_html`, or `keenable` for services that need no key; `tavily`, `brave`, or `exa` for search APIs with a key; `custom_http` for your own endpoint. |
-| `api_key_env` | `tavily`, `brave`, `exa` | Required. Name of the environment variable that holds the API key. These types accept no other field. |
-| `preset` | `custom_http` | `searxng` or `serpapi`. Fills in the request and response mapping for that service; `serpapi` also sets `endpoint` and `auth`. Fields you set yourself take precedence. |
-| `endpoint` | `custom_http` | URL of the search endpoint. It must also be granted in the `tools.web_search.custom_endpoints` user setting, together with every environment variable the provider reads. |
+| `type` | All | Required. Keyless: `exa_mcp`, `bing_html`, `duckduckgo_html`, `keenable`; API-key: `tavily`, `brave`, `exa`; custom: `custom_http`. |
+| `api_key_env` | `tavily`, `brave`, `exa` | Required environment variable holding the API key (no other fields allowed). |
+| `preset` | `custom_http` | `searxng` or `serpapi` request/response defaults (`serpapi` also sets `endpoint` and `auth`); explicit fields override. |
+| `endpoint` | `custom_http` | Search endpoint URL (must also be authorized with its env vars in `tools.web_search.custom_endpoints`). |
 | `method` | `custom_http` | `GET` (default) or `POST`. |
-| `auth` | `custom_http` | Object with `location` (`header`, `query`, or `none`, the default), `name` (the header or query parameter name), `key_env` (the environment variable holding the key), and an optional `prefix` such as `"Bearer "`. For `header`, `name` must be `Authorization`, `X-API-Key`, or `X-Subscription-Token`. |
-| `headers` | `custom_http` | Only `Accept` and `Content-Type`; the content type must be `application/json`. Send keys through `auth`, not headers. |
-| `request` | `custom_http` | `query_params` and, for `POST`, `json`. A value written as `{$input: query}`, `{$input: limit}`, `{$input: allowed_domains}`, or `{$input: blocked_domains}` is replaced by that search input, and `{$env: NAME}` by an environment variable. |
-| `response` | `custom_http` | JSON Pointers into the response: `results_pointer` and `url_pointer` (required unless a preset provides them), plus optional `title_pointer` and `snippet_pointer`. |
+| `auth` | `custom_http` | `location` (`header`, `query`, or default `none`), `name`, `key_env`, optional `prefix` (e.g. `"Bearer "`). Header `name` must be `Authorization`, `X-API-Key`, or `X-Subscription-Token`. |
+| `headers` | `custom_http` | Only `Accept` and `Content-Type` (`application/json`); pass keys via `auth`. |
+| `request` | `custom_http` | `query_params` and `POST` `json`. Supports `{$input: query}`, `{$input: limit}`, `{$input: allowed_domains}`, `{$input: blocked_domains}`, and `{$env: NAME}`. |
+| `response` | `custom_http` | JSON Pointers: `results_pointer` and `url_pointer` (required without preset), plus optional `title_pointer` and `snippet_pointer`. |
 
-`exa_mcp`, `bing_html`, `duckduckgo_html`, and `keenable` accept only `type`.
-
-A complete `custom_http` example for the DeepSeek Search API is in [Configure web tools](../guides/configuration/web-tools.md#deepseek-search-api). See DeepSeek's documentation for the models and billing that support its server-side `web_search`.
+`exa_mcp`, `bing_html`, `duckduckgo_html`, and `keenable` accept only `type`. See [DeepSeek Search API](../guides/configuration/web-tools.md#deepseek-search-api) for a full `custom_http` example.
 
 ### tools.web_fetch
 
-`web_fetch` configures the `web_fetch` tool and takes effect only when `builtins` includes `web_fetch`. Omitted fields use the [web tool user settings](./settings.md#web-tools).
+Configures `web_fetch` (effective only when `builtins` includes `web_fetch`); omitted fields inherit [web tool user settings](./settings.md#web-tools).
 
 ```yaml
 tools:
@@ -308,11 +283,11 @@ tools:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `mode` | `on`, `off`, or Boolean | The `tools.web_fetch.mode` user setting (`on`) | `on` makes `web_fetch` available; `off` leaves it out. `true` means `on`; `false` means `off`. |
-| `max_tokens` | Integer | The `tools.web_fetch.max_tokens` user setting (`16000`) | Most tokens a fetched page returns, from `1` to `64000`. The agent can ask for less, but not more. |
-| `timeout_seconds` | Integer | The `tools.web_fetch.timeout_seconds` user setting (`60`) | Deadline in seconds for a whole fetch call, from `1` to `120`. |
+| `mode` | `on`, `off`, or Boolean | User setting (`on`) | `on` (`true`) enables; `off` (`false`) disables. |
+| `max_tokens` | Integer | User setting (`16000`) | Max tokens per fetched page, `1`–`64000`. |
+| `timeout_seconds` | Integer | User setting (`60`) | Fetch deadline in seconds, `1`–`120`. |
 
-Network access (the proxy, origin lists, and custom endpoint grants) can be set only in user settings, not in agent profiles. See [Web tools](./settings.md#web-tools) in the settings reference.
+Proxies, origin lists, and custom endpoint grants can only be set in user settings; see [Web tools](./settings.md#web-tools).
 
 ## extensions
 
@@ -321,19 +296,18 @@ extensions:
   - tracker
 ```
 
-Ids of the [Python extensions](../guides/extensions/python-extensions.md) the agent loads, in order. An extension that is not installed stays in the list; the agent starts without it, with a warning.
+Ordered list of [Python extension](../guides/extensions/python-extensions.md) IDs to load. Uninstalled extensions remain in the list and are skipped with a warning at startup.
 
 ## approval
 
-`approval` sets the **initial approval level** for tool calls. This differs from the session's **approval mode**: the approval level determines whether a tool call enters the approval process, while the approval mode determines how it is handled once it enters that process.
+Sets the **initial approval level** for tool calls (whether a call enters approval). Once a call requires approval, the session's **approval mode** decides how it is handled.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `default` | `auto`, `require`, or `skip` | Approval level used when no override rule matches. |
-| `overrides` | Object | Approval levels set by tool kind or tool name. |
-| `user_can_override` | Boolean | Whether a session-level approval override may replace these `default` and `overrides` rules. Defaults to `false`; keep the default. A saved profile may leave the key out, and it then means the same thing. |
+| `default` | `auto`, `require`, or `skip` | Level used when no override matches. |
+| `overrides` | Object | Per-kind or per-tool overrides. |
 
-If `approval` is not configured, iCode uses these defaults:
+Default when `approval` is omitted:
 
 ```yaml
 approval:
@@ -346,42 +320,29 @@ approval:
 
 ### Approval levels
 
-Available approval levels:
-
 | Value | Behavior |
 | --- | --- |
-| `require` | The tool call initially requires approval. |
-| `auto`, `skip` | The tool call initially does not require approval. These values behave identically in the current version. |
+| `require` | Initially requires approval. |
+| `auto`, `skip` | Initially does not require approval (identical behavior). |
 
-A tool call is processed as follows:
+Resolution flow for a tool call:
 
-1. iCode determines the initial approval level from `default` and `overrides`.
-2. iCode adjusts the result using safety rules:
-
-   * Shell commands and file reads or writes that access sensitive targets are changed to require approval.
-   * Operations such as known-safe read-only shell commands and writes to non-sensitive files inside a Git repository in the session's folders can run directly; disable **Allow file edits in Git repositories** in Settings to apply the current approval mode to those writes.
-3. If the call still requires approval, the current session's approval mode determines how to handle it: user confirmation, a decision by the approval judge model, or bypass approval. For details, see [Configure approval modes](../guides/configuration/approval.md).
+1. Determine initial level from `default` and `overrides`.
+2. Apply safety rules: shell commands and file operations touching sensitive targets are upgraded to require approval; known-safe read-only shell commands and non-sensitive writes inside a session Git repository may run directly (disable **Allow file edits in Git repositories** in Settings to apply the approval mode to those writes).
+3. If approval is still required, apply the active session approval mode (manual confirmation, judge model, or bypass). See [Configure approval modes](../guides/configuration/approval.md).
 
 ### Override rules
 
-For the distinction between tool kinds and names, available values, and dynamic naming rules, see [Tool kinds and names](./tool-kinds-and-names.md).
+See [Tool kinds and names](./tool-kinds-and-names.md) for available kinds and names. `overrides` keys match in this order of precedence (independent of YAML order):
 
-Keys in `overrides` can be:
+1. `<tool_kind>.<tool_name>` (e.g. `filesystem.write.write_file`)
+2. `<tool_name>` (e.g. `write_file`)
+3. `<tool_kind>` (e.g. `shell`)
+4. `default`
 
-* A tool kind, such as `shell`.
-* A tool name, such as `write_file`.
-* A tool kind and tool name together, such as `filesystem.write.write_file`.
+A key equal to a tool kind always targets that kind; to target a tool whose name matches a kind (such as an MCP tool named `search`), use `<kind>.<name>` (e.g. `mcp.search`). Exception: `web_search` and `web_fetch` match both the built-in kind and any tool with that name (such as an MCP tool named `web_search`).
 
-A key equal to a tool kind always refers to that kind. To target a tool whose name matches a kind, such as an MCP tool named `search`, use the kind and tool name together, for example `mcp.search`. `web_search` and `web_fetch` are the exception: these keys also match any tool with that name, such as an MCP tool named `web_search`, so an override written for such a tool keeps applying.
-
-When multiple rules match a tool call, iCode selects one in this order of precedence:
-
-1. Tool kind and tool name.
-2. Tool name.
-3. Tool kind.
-4. `default`.
-
-The order of rules in YAML does not affect matching. For example:
+Example:
 
 ```yaml
 approval:
@@ -391,23 +352,17 @@ approval:
     filesystem.write.write_file: auto
 ```
 
-In this example:
+Here `write_file` gets `auto`, other write tools get `require`, and remaining tools get `default` (`auto`).
 
-* `write_file` matches `filesystem.write.write_file` and uses the approval level `auto`.
-* Other file-writing tools match `filesystem.write` and use the approval level `require`.
-* Other tools use the `default` value of `auto`.
+Omitting `overrides` applies the default overrides (`shell: require`, `filesystem.write: require`, `todo: skip`); setting `overrides: {}` clears them.
 
-If `overrides` is omitted, iCode uses the default overrides: `shell: require`, `filesystem.write: require`, and `todo: skip`. Explicitly setting `overrides: {}` clears these defaults, so tools that match no other rule use `default`.
+The following require approval by default even when `default: auto`, unless explicitly overridden:
 
-Skill scripts are an exception: `run_skill_script` requires approval by default. To change this behavior, explicitly set an approval level for `skill`, `run_skill_script`, or `skill.run_skill_script` in `overrides`.
-
-Web tools are also an exception: tools of the `web_search` and `web_fetch` kinds require approval by default, even when `default` is `auto`. This rule applies after the rules in `overrides` and before `default`. To change it, explicitly set an approval level for the kind or tool name in `overrides`, for example `web_search: auto`.
-
-Tools from [Python extensions](../guides/extensions/python-extensions.md) follow the same rule, except those their author marked as safe to run unasked. To change it, set an approval level for the extension's kind or one of its tools, for example `extension.tracker: auto`.
+- `run_skill_script` (override via `skill`, `run_skill_script`, or `skill.run_skill_script`)
+- `web_search` and `web_fetch` tools
+- [Python extension](../guides/extensions/python-extensions.md) tools not marked safe by their author (override via `extension.<id>` or tool name)
 
 ## skills
-
-The fields in the table below treat a key left without a value — for example after commenting out its items — as omitted, so the field keeps its default. A list field must be written as a list; a single value such as `paths: ./team-skills` makes iCode skip the whole profile.
 
 ```yaml
 skills:
@@ -431,37 +386,35 @@ skills:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `paths` | List of strings | `[]` | Additional skill search roots. iCode searches each directory and up to two levels of subdirectories for `SKILL.md`. Once found, it does not search inside that skill directory. Relative paths are resolved against the current [working directory](../guides/daily-use/workspaces.md). iCode expands a leading `~` to the current user's home directory. |
-| `inline` | List of objects | `[]` | Skills written directly in the profile. See below. |
-| `script_timeout` | Positive integer | `300` | Maximum runtime for a skill script, in seconds. Leaving it out, or writing it with no value, keeps the default; a value that is not a positive integer causes the entire agent profile to be skipped. |
-| `script_extensions` | List of strings | `[.py, .sh, .ps1]` | Extensions allowed for skill scripts. The required interpreters must already be installed. |
-| `auto_load_user_agents_skills` | Boolean | `true` | Whether to load the user-level shared Agent Skills directory. |
-| `auto_load_cwd_agents_skills` | Boolean | `true` | Whether to load `.agents/skills` in the current working directory and in each registered reference folder of the session's workspace, in workspace folder order; “Load working directory skills” (`workdir.skills_enabled`) must also be on in settings. Workflow nodes skip the reference-folder skills. Reloaded when the working directory or workspace changes. |
+| `paths` | List of strings | `[]` | Additional skill roots (searched up to 2 subdirectories deep for `SKILL.md`; supports relative working-directory paths and `~`). |
+| `inline` | List of objects | `[]` | Inline skills defined directly in YAML; see below. |
+| `script_timeout` | Positive integer | `300` | Max skill script runtime in seconds. |
+| `script_extensions` | List of strings | `[.py, .sh, .ps1]` | Allowed script extensions (interpreters must be installed). |
+| `auto_load_user_agents_skills` | Boolean | `true` | Load the shared user-level Agent Skills directory. |
+| `auto_load_cwd_agents_skills` | Boolean | `true` | Load `.agents/skills` from the working directory and workspace reference folders (also requires `workdir.skills_enabled` in settings; workflow nodes skip reference folders). |
 
-The iCode user skills directory is always loaded. The user-level shared Agent Skills directory is loaded by default; the current working directory's skills directory, and each reference folder's skills directory, load once “Load working directory skills” is on in settings. Each can be disabled with its corresponding `auto_load_*` field. For user-level directory paths, see [Skill installation locations](../guides/extensions/skills.md#skill-installation-locations).
+The iCode user skills directory always loads; the other auto-loaded directories are controlled by `auto_load_*`. See [Skill installation locations](../guides/extensions/skills.md#skill-installation-locations).
 
-When multiple sources contain skills with the same name, precedence from highest to lowest is: earlier directories in `paths`, the iCode user skills directory, the user-level shared Agent Skills directory, the current working directory's skills directory, each reference folder's skills directory in workspace folder order, and earlier definitions in `inline`. If one search root contains multiple skills with the same name, discovery order is unspecified. Keep only one to ensure that the intended version loads.
+Precedence for duplicate skill names (highest to lowest): `paths` (in order) > iCode user directory > shared user Agent Skills directory > working directory > workspace reference folders (in order) > `inline` (in order). Avoid duplicate names within a single search root.
 
-> **Note**: Skill scripts run as local processes without security sandbox isolation. Before adding a directory to `paths` or enabling an automatically loaded source, inspect its `SKILL.md`, scripts, and other relevant files. Load only trusted skills. Allowing a script extension does not install its interpreter.
+> **Note**: Skill scripts run locally without sandbox isolation. Inspect `SKILL.md` and scripts before enabling any skill source.
 
 ### skills.inline
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `name` | String | Required | 1-64 characters, using lowercase letters, digits, and hyphens. Hyphens cannot be consecutive or appear at the start or end. |
-| `description` | String | Required | Non-empty, up to 1024 characters. Helps the agent decide when to load the skill. |
-| `instructions` | String or list of strings | Empty | Instructions provided to the agent when the skill is loaded. A list is joined into one text, one item per line. |
-| `resources` | List of objects | `[]` | Inline text resources loaded with the skill. See the following table. |
+| `name` | String | Required | 1–64 chars: lowercase letters, digits, and hyphens (no leading, trailing, or consecutive hyphens). |
+| `description` | String | Required | Non-empty, max 1024 chars; tells the agent when to load the skill. |
+| `instructions` | String or list of strings | Empty | Instructions given to the agent on load (lists join one item per line). |
+| `resources` | List of objects | `[]` | Inline text resources; see below. |
 
 | `resources` field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `name` | String | Required | Resource identifier, not a file path. Avoid duplicate names within a skill that differ only in case. |
-| `description` | String | Empty | Describes the resource's purpose. |
-| `content` | String | Empty | Text resource content. Resources with empty content are ignored. |
+| `name` | String | Required | Resource identifier (not a path); keep unique ignoring case within a skill. |
+| `description` | String | Empty | Purpose description. |
+| `content` | String | Empty | Text content; empty entries are ignored. |
 
-Inline skills do not support file resources or scripts. To reference files or run scripts, create a directory skill containing `SKILL.md` and load it through `skills.paths` or one of the automatically loaded skill directories described above.
-
-For installation steps, directory conventions, loading verification, and usage, see [Install and use skills](../guides/extensions/skills.md).
+Inline skills cannot attach files or run scripts; use a directory skill for those. See [Install and use skills](../guides/extensions/skills.md).
 
 ## memory
 
@@ -476,14 +429,14 @@ memory:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `files` | List of strings or `null` | `[]` | Individual `.md` or `.txt` files. `null` loads none; a single string, or a list holding a non-string, causes the entire agent profile to be skipped. |
-| `folders` | List of strings or `null` | `[]` | Directories to scan for `.md` and `.txt` files. `null` loads none; a single string, or a list holding a non-string, causes the entire agent profile to be skipped. |
+| `files` | List of strings or `null` | `[]` | Individual `.md` or `.txt` files (`null` loads none). |
+| `folders` | List of strings or `null` | `[]` | Directories scanned for `.md` and `.txt` files (`null` loads none). |
 
-Paths can be absolute or relative to the current working directory; relative paths cannot point outside the working directory. Memory is loaded by the main agent and by workflow agent nodes; sub-agents load neither their own memory nor their parent's memory. For directory scan depth, file count, and total token limits, see [Configure memory](../guides/configuration/memory.md).
+Paths may be absolute or relative to the working directory (relative paths cannot escape the working directory). Main agents and workflow agent nodes load memory; sub-agents do not. See [Configure memory](../guides/configuration/memory.md) for depth, file count, and token limits.
 
 ## compaction
 
-`compaction` configures the continuation information (Last Words) that iCode generates when compacting the current task. These settings do not affect compaction summaries of earlier tool results or completed conversation turns.
+Configures continuation summaries (Last Words) generated when compacting the current task; does not affect earlier tool-result or turn summaries.
 
 ```yaml
 compaction:
@@ -495,15 +448,11 @@ compaction:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `last_words_template` | String | Empty | Additional instructions appended to iCode's fixed Last Words requirements, emphasizing information to preserve from the current task. Does not replace the fixed format. |
-| `last_words_max_output_tokens` | Integer | `20000` | Maximum output tokens for Last Words. At runtime, this cannot exceed the model profile's output limit. |
-| `phase4_side_call_token_budget` | Integer or `null` | `-1` | Total estimated input token budget for additional model requests that generate Last Words, from the user's message submission until the agent completes its reply. `-1` or `null` means unlimited; `0` disables Last Words requests; a positive integer sets the cumulative limit. Cannot be less than `-1`. |
+| `last_words_template` | String | Empty | Extra instructions appended to iCode's fixed Last Words prompt to highlight task-specific context. |
+| `last_words_max_output_tokens` | Integer | `20000` | Max output tokens for Last Words (capped by the model profile's output limit). |
+| `phase4_side_call_token_budget` | Integer or `null` | `-1` | Cumulative estimated input token budget for Last Words calls within a turn (`-1`/`null` = unlimited, `0` = disabled, positive integer = cap; min `-1`). |
 
-`last_words_max_output_tokens` limits output, while `phase4_side_call_token_budget` limits cumulative input. The latter is mainly intended for strict control of additional model usage and can usually be left at its default. If the budget is insufficient, iCode preserves the current task's content. If the context is still too large, the task may be unable to continue.
-
-`compaction` does not provide a setting for the compaction trigger threshold. iCode automatically determines when to compact based on the current model's context window, maximum output tokens, and safety margin.
-
-For the compaction process and visible behavior, see [Configure context compaction](../guides/configuration/compaction.md).
+Compaction thresholds are calculated automatically from the model's context window, max output tokens, and safety margin. See [Configure context compaction](../guides/configuration/compaction.md).
 
 ## sub_agents
 
@@ -519,26 +468,18 @@ sub_agents:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `max_total_concurrency` | Positive integer | `3` | Maximum total number of concurrent sub-agent calls. |
-| `agents` | List of objects | `[]` | Profiles the current agent can call. |
-| `agents[].profile` | String | Required | `name` of a loaded agent. Cannot reference itself or reference the same profile more than once. Entries without `profile` are ignored. |
-| `agents[].tool_name` | String | Sub-agent's `name` | Tool name exposed to the parent agent. An explicitly set value must begin with a letter or underscore, followed only by letters, digits, or underscores. If omitted, the sub-agent's `name` is used as is. The effective name must be unique within the parent agent. |
-| `agents[].tool_description` | String | Sub-agent's `description` | Helps the parent agent decide when to call this sub-agent. |
-| `agents[].max_concurrency` | Positive integer | `3` | Maximum concurrent calls to this sub-agent. |
+| `max_total_concurrency` | Positive integer | `3` | Maximum concurrent calls across all sub-agents (`<= 0` causes calls to fail). |
+| `agents` | List of objects | `[]` | Callable sub-agent definitions. |
+| `agents[].profile` | String | Required | `name` of a loaded agent (no self-reference or duplicates; entries missing `profile` are ignored). |
+| `agents[].tool_name` | String | Sub-agent `name` | Exposed tool name. Explicit values must start with a letter or underscore and use only letters, digits, and underscores; must be unique within the parent. |
+| `agents[].tool_description` | String | Sub-agent `description` | Helps the parent decide when to invoke this sub-agent. |
+| `agents[].max_concurrency` | Positive integer | `3` | Max concurrent calls to this sub-agent (`<= 0` causes calls to fail). |
 
-The **Agent Configuration** window in the TUI checks the concurrency values and the `tool_name` format when saving; iCode does not check them when loading a YAML file you edited by hand. A concurrency value of `0` or less makes every call to the affected sub-agents fail.
-
-Tool calls within non-ACP sub-agents use the parent agent's `approval` configuration. The sub-agent's own `approval` configuration does not affect these calls.
-
-A non-ACP sub-agent returns its final reply to the parent agent, without the text it wrote between tool calls. If the final reply has no text, it returns all the text it wrote, in order. An ACP sub-agent returns what [`result_mode`](#acp) selects.
-
-For configuration instructions and call verification, see [Configure agents](../guides/configuration/agents.md#configure-sub-agents-for-an-agent).
+Non-ACP sub-agents inherit their parent's `approval` policy (their own `approval` is ignored) and return their final reply (or all emitted text if the final reply is empty). ACP sub-agents return what [`result_mode`](#acp) specifies. See [Configure sub-agents](../guides/configuration/agents.md#configure-sub-agents-for-an-agent).
 
 ## acp
 
-When `acp` appears at the top level, the profile becomes an external ACP agent and is forced to be available only as a sub-agent. The external process determines its task instructions, model, and tools.
-
-External ACP agents do not use `instructions`, `model.profile_id`, `tools`, `extensions`, `skills`, `memory`, `compaction`, `approval`, or `sub_agents` from the current profile. These settings do not affect the external agent's behavior.
+Setting `acp` at the top level makes the profile an external ACP agent (always `sub_agent_only`). Its instructions, model, and tools come from the external process; `instructions`, `model.profile_id`, `tools`, `extensions`, `skills`, `memory`, `compaction`, `approval`, and `sub_agents` are ignored.
 
 ```yaml
 name: ExternalReviewer
@@ -554,19 +495,19 @@ acp:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `command` | String | Empty | Executable name or path. Required to start the external agent. An empty value can be loaded but cannot be started. Cannot contain NUL. Do not append arguments to this field. |
-| `args` | List of strings | `[]` | Arguments passed individually to the process. Cannot contain NUL. |
-| `env` | String-valued object | `{}` | Environment variables passed to the process. Names must follow environment variable naming rules and be unique ignoring case. `CHRYS_ACP_SUBAGENT_DEPTH` is reserved for iCode. |
-| `cwd` | String | Empty | The external agent's working directory. Leading and trailing whitespace in the configured text is ignored. If empty, uses the current iCode session's working directory. Relative paths start from that directory. Supports `{{ENV_VAR}}` references. |
-| `allow_external_cwd` | Boolean | `false` | Whether to allow the external agent to run outside the current session's working directory, its other folders, and their subdirectories. Defaults to `false`: a `cwd` outside the allowed directory scope causes an error and prevents startup; iCode does not fall back to the default directory. This option only controls startup directory validation, not the external agent's file access permissions. |
-| `session_mode` | String | Empty | Session mode ID to request from the external agent. |
-| `model_id` | String | Empty | Model ID to request from the external agent on a best-effort basis. |
-| `config_options` | Object | `{}` | External agent configuration options. Keys must be non-empty strings; values can only be strings or booleans. |
-| `best_effort_options` | Boolean | `false` | Whether to ignore session modes and configuration options that the external agent does not support and continue connecting. |
-| `result_mode` | `last_segment` or `transcript` | `last_segment` | Returns the last message segment or the full transcript to the parent agent. |
-| `handshake_timeout_seconds` | Number | `30.0` | Timeout in seconds for starting, initializing, and opening a session. Must be greater than `0`. Invalid YAML values fall back to the default with a warning. |
-| `idle_timeout_seconds` | Number | `600.0` | Timeout in seconds for inactivity during a call. `0` means no timeout; cannot be negative. Invalid YAML values fall back to the default with a warning. |
+| `command` | String | Empty | Executable name or path (required to start; no NUL; do not append arguments). |
+| `args` | List of strings | `[]` | Process arguments (no NUL). |
+| `env` | String map | `{}` | Process environment variables (case-insensitively unique; `CHRYS_ACP_SUBAGENT_DEPTH` is reserved). |
+| `cwd` | String | Empty | Working directory (defaults to session working directory; relative paths resolve against it; supports `{{ENV_VAR}}`). |
+| `allow_external_cwd` | Boolean | `false` | Allow running outside the session's working directory, additional session folders, and their subdirectories. When `false`, out-of-scope `cwd` prevents startup. Controls startup validation only, not OS file permissions. |
+| `session_mode` | String | Empty | Requested external session mode ID. |
+| `model_id` | String | Empty | Requested external model ID (best-effort). |
+| `config_options` | Object | `{}` | External configuration options (non-empty string keys; string or boolean values). |
+| `best_effort_options` | Boolean | `false` | Ignore unsupported session modes and config options instead of failing. |
+| `result_mode` | `last_segment` or `transcript` | `last_segment` | Return only the final message segment or the full transcript. |
+| `handshake_timeout_seconds` | Number | `30.0` | Startup, init, and session-open timeout in seconds (`> 0`; invalid YAML falls back with warning). |
+| `idle_timeout_seconds` | Number | `600.0` | Inactivity timeout in seconds (`0` = no limit; `>= 0`; invalid YAML falls back with warning). |
 
-**Directory scope for `allow_external_cwd`**: Even when `allow_external_cwd` is `false`, the external agent can run in the session's working directory and its other folders, including their subdirectories. The other folders are the workspace's reference folders or, when an ACP editor supplied its own folder list for the session, the folders in that list.
+When `allow_external_cwd` is `false`, allowed directories include the session working directory, workspace reference folders (or ACP client session folders), and their subdirectories.
 
-`command`, `args`, values in `env`, and `cwd` can use `{{ENV_VAR}}` to reference environment variables from the iCode process. Missing or empty variables cause startup to fail. `args` and values in `env` can also use `{{!command}}`, which runs each time the external agent starts; `command` and `cwd` cannot. For connection tests, working directory security boundaries, and how configuration options are applied, see [Configure external ACP agents](../guides/extensions/external-acp-agents.md).
+`command`, `args`, `env` values, and `cwd` support `{{ENV_VAR}}` (missing or empty fails startup); `args` and `env` values also support `{{!command}}` (runs on each launch; not supported in `command` or `cwd`). See [Configure external ACP agents](../guides/extensions/external-acp-agents.md).

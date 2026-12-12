@@ -154,7 +154,7 @@ async def test_session_closed_while_images_are_prepared_starts_no_turn(monkeypat
     )
     try:
         await wait_for(preparation.started.is_set, description="image preparation started")
-        await manager.begin_close("s1")
+        await server.close_session("s1")
     finally:
         preparation.release.set()
 

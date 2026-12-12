@@ -309,6 +309,8 @@ def test_inline_tool_result_restores_input_focus() -> None:
             calls.append("focus_input")
 
     class _FakeStatusBar:
+        resuming = False
+
         def show(self, value: MessageRef | str) -> None:
             calls.append(f"status:{status_text(value)}")
 

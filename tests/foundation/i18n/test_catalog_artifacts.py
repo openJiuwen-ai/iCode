@@ -87,6 +87,7 @@ def test_extract_records_plural_shape_and_round_trip_metadata_deterministically(
 
     extracted = i18n.extract_catalog(source_root=source_root, pot_path=pot_path, location_root=source_root)
     first_bytes = pot_path.read_bytes()
+    assert first_bytes.endswith(b"\n") and not first_bytes.endswith(b"\n\n")
     i18n.extract_catalog(source_root=source_root, pot_path=pot_path, location_root=source_root)
 
     assert pot_path.read_bytes() == first_bytes
@@ -635,7 +636,11 @@ def test_translated_copy_of_plural_forms_line_cannot_replace_the_header(tmp_path
     text = po_path.read_text(encoding="utf-8")
     assert text.count(header_line) == 1
     text = text.replace(header_line + "\n", "")
-    text = text.replace('msgstr ""\n\n', 'msgstr ""\n"第一行\\n"\n' + header_line + "\n\n", 1)
+    text = text.replace(
+        'msgid "dialog.note"\nmsgstr ""\n',
+        'msgid "dialog.note"\nmsgstr ""\n"第一行\\n"\n' + header_line + "\n",
+        1,
+    )
     po_path.write_text(text, encoding="utf-8")
     assert po_path.read_text(encoding="utf-8").count("Plural-Forms") == 1
 
@@ -1201,6 +1206,8 @@ def test_pseudo_output_guard_uses_real_paths(tmp_path: Path) -> None:
 
 def test_catalog_locations_name_the_file_only_so_line_shifts_stay_fresh(tmp_path: Path) -> None:
     source_root, pot_path, po_path, mo_path = _prepare_translated_catalog(tmp_path)
+    # The fixture edits translations with Babel; establish the updater's canonical layout first.
+    i18n.update_catalog(source_root=source_root, po_path=po_path, location_root=source_root)
     before = {path: path.read_bytes() for path in (pot_path, po_path, mo_path)}
     assert "#: messages.py\n" in pot_path.read_text(encoding="utf-8")
     assert "#: messages.py:" not in po_path.read_text(encoding="utf-8")

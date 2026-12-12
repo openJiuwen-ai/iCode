@@ -20,10 +20,11 @@ import logging
 from typing import TYPE_CHECKING
 
 from chrys.kernel.middleware import FunctionMiddleware
-from chrys.service.agent_middleware._metadata_keys import _APPROVAL_ATTEMPT_KEY, _HOOK_OPERATION_KEY
+from chrys.service.agent_middleware._metadata_keys import _APPROVAL_ATTEMPT_KEY, _HOOK_OPERATION_KEY, _SHELL_CAPTURE_KEY
 from chrys.service.agent_middleware.events.hook_dispatch import is_mutable_tool_args, reject_tool_call
 from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.hooks.operation import HookOperation
+from chrys.service.mutations.tracker import ShellCapture
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -106,6 +107,9 @@ def commit_tool_execution(
             return "committed"
         attempt.finalize_approved_execution()
 
+    capture = metadata.pop(_SHELL_CAPTURE_KEY, None)
+    if isinstance(capture, ShellCapture):
+        capture.accept()
     return None
 
 

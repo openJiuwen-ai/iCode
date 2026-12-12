@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -21,8 +22,8 @@ from chrys.foundation.events.types import (
     SessionRestored,
     SetApprovalMode,
     UserRollback,
+    Warning,
     WorkspaceChange,
-    WorkspaceChangeFinished,
     WorkspaceOperation,
 )
 from chrys.foundation.models.side_questions import SideQuestionEntry
@@ -38,7 +39,7 @@ from chrys.service.profiles.agents.schema import MCPServerConfig, ToolsConfig
 from chrys.service.session.side_questions import SideQuestionSessionSeed, load_side_questions
 from chrys.service.tools.background import crash
 from chrys.service.workspaces import registry as registry_module
-from chrys.service.workspaces.registry import WorkspaceRegistry, WorkspaceRegistryError
+from chrys.service.workspaces.registry import WorkspaceRegistry
 from tests.support import workspace_engine
 from tests.support.background_tasks import HeldProcess
 from tests.support.event_capture import capture_event_sequence, capture_events
@@ -101,13 +102,17 @@ async def test_restore_plans_membership_under_target_lock(workspace_case, tmp_pa
     monkeypatch.setattr(engine.lifecycle.workspaces, "read_snapshot", snapshot_after_lock)
     monkeypatch.setattr(engine.session.guard, "acquire_for_restore", move_then_lock)
     async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
-        await engine.event_bus.publish(request, raise_handler_errors=True)
-    (outcome,) = outcomes
+        await engine.event_bus.publish((transition_command := request), raise_handler_errors=True)
+    assert transition_command.result is not None
     assert reads == [True]
     if supply_preflight:
+        assert outcomes == []
+        outcome = transition_command.result.error
         assert isinstance(outcome, Error) and outcome.code == "session_workspace_changed"
         assert engine.session_id == original_id
     else:
+        assert transition_command.result.error is None
+        (outcome,) = outcomes
         assert isinstance(outcome, SessionRestored)
         assert engine.session.workspace_id == b.id
         assert engine.workspace.primary_cwd == str(second.resolve())
@@ -126,10 +131,16 @@ async def test_restore_refuses_frontend_snapshot_with_previous_primary(workspace
 
     async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
         await engine.event_bus.publish(
-            SessionRestore(session_id="target", workspace_snapshot=preflight, opened_cwd=str(previous)),
+            (
+                transition_command := SessionRestore(
+                    session_id="target", workspace_snapshot=preflight, opened_cwd=str(previous)
+                )
+            ),
             raise_handler_errors=True,
         )
-    (error,) = outcomes
+    assert outcomes == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error) and error.code == "session_workspace_changed"
     assert engine.session_id == original_id
     assert registry.snapshot().session_workspace("target") == workspace
@@ -146,16 +157,20 @@ async def test_restore_refuses_a_selected_workspace_whose_primary_moved_after_se
 
     async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
         await engine.event_bus.publish(
-            SessionRestore(
-                session_id="target",
-                workspace_operation=WorkspaceOperation.SELECT,
-                workspace_id=workspace.id,
-                workspace_snapshot=preflight,
-                opened_cwd=str(previous),
+            (
+                transition_command := SessionRestore(
+                    session_id="target",
+                    workspace_operation=WorkspaceOperation.SELECT,
+                    workspace_id=workspace.id,
+                    workspace_snapshot=preflight,
+                    opened_cwd=str(previous),
+                )
             ),
             raise_handler_errors=True,
         )
-    (error,) = outcomes
+    assert outcomes == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error) and error.code == "session_workspace_changed"
     assert engine.session_id == original_id
     assert registry.snapshot().session_workspace("target") is None
@@ -174,10 +189,16 @@ async def test_restore_reports_a_registry_that_became_unreadable_after_selection
 
     async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
         await engine.event_bus.publish(
-            SessionRestore(session_id="target", workspace_snapshot=preflight, opened_cwd=str(primary)),
+            (
+                transition_command := SessionRestore(
+                    session_id="target", workspace_snapshot=preflight, opened_cwd=str(primary)
+                )
+            ),
             raise_handler_errors=True,
         )
-    (error,) = outcomes
+    assert outcomes == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error) and error.code == "workspace_registry_unreadable"
     assert engine.session_id == original_id
 
@@ -199,8 +220,10 @@ async def test_preflight_directory_removed_before_restore_lock(workspace_case, t
 
     monkeypatch.setattr(engine.session.guard, "acquire_for_restore", remove_then_lock)
     async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
-        await engine.event_bus.publish(request, raise_handler_errors=True)
-    (error,) = outcomes
+        await engine.event_bus.publish((transition_command := request), raise_handler_errors=True)
+    assert outcomes == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error) and error.code == "session_cwd_missing"
     assert engine.session_id == original
 
@@ -223,7 +246,7 @@ async def test_restore_ignores_membership_of_another_session_with_same_prefix(wo
     registry.set_session_workspace(mapped_id, workspace.id)
 
     engine = await workspace_case(tmp_path)
-    await engine.event_bus.publish(SessionRestore(session_id=target_id), raise_handler_errors=True)
+    await engine.event_bus.publish((SessionRestore(session_id=target_id)), raise_handler_errors=True)
 
     assert engine.session_id == target_id
     assert engine.session.workspace_id is None
@@ -243,7 +266,7 @@ async def test_restore_records_membership_with_the_saved_session_id(workspace_ca
     workspace = registry.create("Selected", str(tmp_path))
 
     engine = await workspace_case(tmp_path)
-    await engine.event_bus.publish(SessionRestore(session_id=requested_id), raise_handler_errors=True)
+    await engine.event_bus.publish((SessionRestore(session_id=requested_id)), raise_handler_errors=True)
     assert engine.session_id == requested_id
     await select_workspace(engine.event_bus, workspace.id, require_leave_confirmation=False)
 
@@ -272,7 +295,7 @@ async def test_btw_only_workspace_choice_survives_shutdown_and_recovery_restore(
     with monkeypatch.context() as scoped:
         engine = await start_workspace_engine(agent_engine, scoped, tmp_path, store=store)
         await engine.event_bus.publish(
-            SessionRestore(require_leave_confirmation=False, session_id="target"), raise_handler_errors=True
+            (SessionRestore(require_leave_confirmation=False, session_id="target")), raise_handler_errors=True
         )
         assert engine.session.recovered_from_sidecar
         assert engine.session.workspace_id is None
@@ -282,7 +305,7 @@ async def test_btw_only_workspace_choice_survives_shutdown_and_recovery_restore(
 
     reopened = await workspace_case(tmp_path)
     await reopened.event_bus.publish(
-        SessionRestore(require_leave_confirmation=False, session_id="target"), raise_handler_errors=True
+        (SessionRestore(require_leave_confirmation=False, session_id="target")), raise_handler_errors=True
     )
     assert reopened.session.recovered_from_sidecar
     assert reopened.session.workspace_id == project.id
@@ -308,7 +331,7 @@ async def test_workspace_rollback_pins_install_after_definition_edit(workspace_c
 
     with monkeypatch.context() as patch:
         patch.setattr(WorkspaceRegistry, "snapshot", unexpected_registry_read)
-        await engine.event_bus.publish(UserRollback(target_turn=1), raise_handler_errors=True)
+        await engine.event_bus.publish((UserRollback(target_turn=1)), raise_handler_errors=True)
 
     assert engine.session.turn_number == 1
     assert engine.workspace == workspace
@@ -339,10 +362,33 @@ async def test_workspace_rollback_at_the_commit_boundary(
         registry_bytes = registry.path.read_bytes()
         primary.rmdir()
         errors = await capture_events(engine.event_bus, Error)
-        await engine.event_bus.publish(command, raise_handler_errors=True)
-        assert [error.code for error in errors] == ["workspace_primary_missing"]
-        assert str(primary) in errors[0].message
-        assert dict(errors[0].display_message.args)["name"] == "App"
+        await engine.event_bus.publish((transition_command := command), raise_handler_errors=True)
+        assert transition_command.result is not None
+        assert errors == []
+        assert [
+            error.code
+            for error in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Error) else []
+            )
+        ] == ["workspace_primary_missing"]
+        assert transition_command.result is not None
+        assert errors == []
+        assert (
+            str(primary)
+            in ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[
+                0
+            ].message
+        )
+        assert transition_command.result is not None
+        assert errors == []
+        assert (
+            dict(
+                ([transition_command.result.error] if isinstance(transition_command.result.error, Error) else [])[
+                    0
+                ].display_message.args
+            )["name"]
+            == "App"
+        )
         assert engine.session.turn_number == 2
         assert primary_file.read_bytes() == stored
         assert registry.path.read_bytes() == registry_bytes
@@ -359,9 +405,9 @@ async def test_workspace_rollback_at_the_commit_boundary(
     monkeypatch.setattr(engine_services(engine).trajectory_recorder, "rollback", late_failure_after_swap)
     if failure == "cancel":
         with pytest.raises(asyncio.CancelledError):
-            await engine.event_bus.publish(command, raise_handler_errors=True)
+            await engine.event_bus.publish((transition_command := command), raise_handler_errors=True)
     else:
-        await engine.event_bus.publish(command, raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := command), raise_handler_errors=True)
 
     assert engine.session.turn_number == 1
     assert engine.workspace.primary_cwd == str(primary)
@@ -387,8 +433,10 @@ async def test_cross_session_select_failure_does_not_install_target(workspace_ca
         monkeypatch.setattr(
             engine.loader, "build", create_autospec(engine.loader.build, side_effect=RuntimeError("build failed"))
         )
-        with pytest.raises(WorkspaceRegistryError, match="build failed"):
-            await engine.event_bus.publish(request, raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := request), raise_handler_errors=True)
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("build failed", transition_command.result.error.message)
     else:
         import errno
 
@@ -401,8 +449,10 @@ async def test_cross_session_select_failure_does_not_install_target(workspace_ca
 
         with monkeypatch.context() as patch:
             patch.setattr(os, "replace", disk_full)
-            with pytest.raises(WorkspaceRegistryError, match="registry disk full"):
-                await engine.event_bus.publish(request, raise_handler_errors=True)
+            await engine.event_bus.publish((transition_command := request), raise_handler_errors=True)
+            assert transition_command.result is not None
+            assert transition_command.result.error is not None
+            assert re.search("registry disk full", transition_command.result.error.message)
 
     assert engine.session_id == old_id
     assert engine.history_messages[-1].text == "only in memory"
@@ -428,7 +478,7 @@ async def test_strict_restore_records_use_without_probing_the_installed_primary(
         return isdir(path)
 
     monkeypatch.setattr(os.path, "isdir", check_isdir)
-    await engine.event_bus.publish(workspace_restore("target", target.id), raise_handler_errors=True)
+    await engine.event_bus.publish((workspace_restore("target", target.id)), raise_handler_errors=True)
     assert engine.session.workspace_id == target.id
     assert registry.snapshot().last_used_at[target.id]
 
@@ -448,14 +498,18 @@ async def test_strict_restore_reports_membership_saved_before_open_failed(worksp
     request = workspace_restore("target", after.id)
     with monkeypatch.context() as patch:
         patch.setattr(engine.lifecycle, "close_session", fail_to_close)
-        with pytest.raises(WorkspaceRegistryError, match="Membership was saved for After") as failure:
-            await engine.event_bus.publish(request, raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := request), raise_handler_errors=True)
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("Membership was saved for After", transition_command.result.error.message)
 
-    assert f"This run is at {running}" in str(failure.value)
-    assert "Reopening uses After" in str(failure.value)
+    assert f"This run is at {running}" in request.result.error.message
+    assert "Reopening uses After" in request.result.error.message
     assert registry.snapshot().workspace_id_for_session("target") == after.id
     assert engine.workspace.primary_cwd == str(running)
-    await engine.event_bus.publish(SessionRestore(session_id="target"), raise_handler_errors=True)
+    await engine.event_bus.publish(
+        (transition_command := SessionRestore(session_id="target")), raise_handler_errors=True
+    )
     assert engine.workspace.primary_cwd == str(destination)
     assert [message.text for message in engine.history_messages if message.role == "user"] == ["saved"]
 
@@ -477,7 +531,7 @@ async def test_reopening_uses_the_workspace_primary_validated_by_the_tui(workspa
 
     monkeypatch.setattr(session_lifecycle, "validate_workspace_primary", unexpected_validation)
     await engine.event_bus.publish(
-        SessionRestore(session_id=sid, workspace_snapshot=snapshot, opened_cwd=opened_cwd), raise_handler_errors=True
+        (SessionRestore(session_id=sid, workspace_snapshot=snapshot, opened_cwd=opened_cwd)), raise_handler_errors=True
     )
     assert engine.current.require_loaded().runtime.cwd == str(moved)
     assert registry.snapshot().workspace_id_for_session(sid) == workspace.id
@@ -497,10 +551,12 @@ async def test_in_place_restore_to_replacement_keeps_background_tasks(workspace_
     try:
         primary.rename(tmp_path / "moved")
         await engine.event_bus.publish(
-            SessionRestore(
-                session_id=sid,
-                primary_cwd=str(replacement),
-                confirmation=WorkspaceConfirmation.capture(workspace.id, str(replacement)),
+            (
+                SessionRestore(
+                    session_id=sid,
+                    primary_cwd=str(replacement),
+                    confirmation=WorkspaceConfirmation.capture(workspace.id, str(replacement)),
+                )
             ),
             raise_handler_errors=True,
         )
@@ -566,10 +622,17 @@ async def test_refused_in_place_select_preserves_spill_before_catalog_append(wor
         content = archive.read_bytes()
         errors = await capture_events(engine.event_bus, Error)
         await engine.event_bus.publish(
-            workspace_restore(active_id, target.id),
+            (transition_command := workspace_restore(active_id, target.id)),
             raise_handler_errors=True,
         )
-        assert any("membership write refused" in event.message for event in errors)
+        assert transition_command.result is not None
+        assert errors == []
+        assert any(
+            "membership write refused" in event.message
+            for event in (
+                [transition_command.result.error] if isinstance(transition_command.result.error, Error) else []
+            )
+        )
         assert engine.session_id == active_id
         assert archive.read_bytes() == content
     finally:
@@ -612,8 +675,10 @@ async def test_strict_restore_defers_session_file_repairs_until_membership_is_wr
 
     with monkeypatch.context() as patch:
         patch.setattr(WorkspaceRegistry, "set_session_workspace", _refuse_membership_write)
-        with pytest.raises(WorkspaceRegistryError, match="membership write refused"):
-            await engine.event_bus.publish(request, raise_handler_errors=True)
+        await engine.event_bus.publish((transition_command := request), raise_handler_errors=True)
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("membership write refused", transition_command.result.error.message)
         assert engine.session_id == old_id
         assert primary.read_text(encoding="utf-8") == "broken primary"
         assert recovery.read_text(encoding="utf-8") == "broken recovery"
@@ -621,7 +686,8 @@ async def test_strict_restore_defers_session_file_repairs_until_membership_is_wr
         assert {path.name: path.read_bytes() for path in legacy_path.parent.glob("*.yaml")} == before_agents
         connect.assert_not_awaited()
 
-    await engine.event_bus.publish(request, raise_handler_errors=True)
+    request = replace(request)
+    await engine.event_bus.publish(transition_command := request)
     assert engine.session_id == "target"
     assert engine.workspace.id == workspace.id
     assert json.loads(primary.read_text(encoding="utf-8"))["meta"]["primary_cwd"] == str(tmp_path)
@@ -645,7 +711,7 @@ async def test_selector_and_restore_open_backup_when_primary_is_invalid_utf8(wor
     assert primary.read_bytes() == b"\xff"
 
     engine = await workspace_case(tmp_path)
-    await engine.event_bus.publish(SessionRestore(session_id=selected), raise_handler_errors=True)
+    await engine.event_bus.publish((SessionRestore(session_id=selected)), raise_handler_errors=True)
     assert engine.session_id == selected
     assert any(message.text == "from backup" for message in engine.history_messages)
 
@@ -673,7 +739,8 @@ async def test_workspace_restore_keeps_the_turn_finished_at_the_fence(workspace_
     )
     await ask(engine, "saved before selection")
     sid = engine.session_id
-    results = await capture_events(engine.event_bus, WorkspaceChangeFinished)
+    errors = await capture_events(engine.event_bus, Error)
+    warnings = await capture_events(engine.event_bus, Warning)
 
     save = workspace_case.gate(workspace_case.store, "save_session")
 
@@ -691,12 +758,15 @@ async def test_workspace_restore_keeps_the_turn_finished_at_the_fence(workspace_
             workspace_operation=operation,
             workspace_id=workspace.id if selecting else None,
         )
-        await engine.event_bus.publish(request, raise_handler_errors=True)
+        await engine.event_bus.publish((request), raise_handler_errors=True)
     finally:
         save.open()
         await drain(engine)
 
-    (terminal,) = results
+    assert errors == []
+    assert warnings == []
+    terminal = request.result
+    assert terminal is not None
     assert terminal.request_id == request.event_id
     assert terminal.error is None
     assert engine.session_id == sid
@@ -735,14 +805,18 @@ async def test_tui_restore_rejects_confirmation_after_membership_changes(
     monkeypatch.setattr(engine.session.guard, "acquire_for_restore", acquire_after_move)
     async with capture_event_sequence(engine.event_bus, Error, SessionRestored) as outcomes:
         await engine.event_bus.publish(
-            SessionRestore(
-                session_id=sid,
-                primary_cwd=str(replacement),
-                confirmation=WorkspaceConfirmation.capture(old.id, str(replacement)),
+            (
+                transition_command := SessionRestore(
+                    session_id=sid,
+                    primary_cwd=str(replacement),
+                    confirmation=WorkspaceConfirmation.capture(old.id, str(replacement)),
+                )
             ),
             raise_handler_errors=True,
         )
-    (error,) = outcomes
+    assert outcomes == []
+    assert transition_command.result is not None
+    error = transition_command.result.error
     assert isinstance(error, Error)
     assert error.code == "workspace_leave_confirmation_required"
     assert error.session_id == sid
@@ -773,7 +847,7 @@ async def test_failed_membership_does_not_prevent_workspace_folder_file_rollback
     )
 
     async def roll_back(current) -> None:
-        await current.event_bus.publish(UserRollback(target_turn=0, revert_changes=True), raise_handler_errors=True)
+        await current.event_bus.publish((UserRollback(target_turn=0, revert_changes=True)), raise_handler_errors=True)
         assert current.session_id == session_id
         assert current.session.turn_number == 0
         assert target.read_bytes() == original
@@ -788,7 +862,7 @@ async def test_failed_membership_does_not_prevent_workspace_folder_file_rollback
 
         with runtime.context() as failed_write:
             failed_write.setattr(registry_module, "atomic_write_text", registry_disk_full)
-            await engine.event_bus.publish(SessionNew(), raise_handler_errors=True)
+            await engine.event_bus.publish((SessionNew()), raise_handler_errors=True)
         session_id = engine.session_id
         assert engine.session.session_workspace == live_workspace
         assert registry.snapshot().workspace_id_for_session(session_id) is None
@@ -802,7 +876,7 @@ async def test_failed_membership_does_not_prevent_workspace_folder_file_rollback
 
     if reopened:
         restored = await start_workspace_engine(agent_engine, monkeypatch, primary, store=store, client=client)
-        await restored.event_bus.publish(SessionRestore(session_id=session_id), raise_handler_errors=True)
+        await restored.event_bus.publish((SessionRestore(session_id=session_id)), raise_handler_errors=True)
         assert restored.session.session_workspace is None
         await roll_back(restored)
         await restored.shutdown()
@@ -836,7 +910,8 @@ async def test_only_workspace_selection_rejects_a_baseline_changed_at_install(
         assert engine.workspace.primary_cwd == str(primary)
         return
 
-    (error,) = errors
+    assert errors == []
+    error = request.result.error
     assert error.code == "workspace_membership_saved_open_failed"
     assert "Reopening uses Team" in error.message
     assert engine.workspace.primary_cwd == str(tmp_path)
@@ -882,7 +957,7 @@ async def test_restore_completes_with_old_recent_use_while_another_writer_holds_
                 await holder
             assert entered.is_set()
             async with running_task(
-                engine.event_bus.publish(SessionRestore(session_id="target"), raise_handler_errors=True)
+                engine.event_bus.publish((SessionRestore(session_id="target")), raise_handler_errors=True)
             ) as restore:
                 await wait_for(restore.done, timeout=ENGINE_TURN_TIMEOUT)
                 await restore

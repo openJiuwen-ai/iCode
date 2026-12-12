@@ -56,8 +56,8 @@ class MainScreenPresenter:
     def set_tool_info(self, trail: StatusTrail) -> None:
         self._view.set_tool_info(trail)
 
-    def show_status(self, text: StatusMessage) -> None:
-        self._view.show_status(text)
+    def show_status(self, text: StatusMessage, *, unless_resuming: bool = False) -> None:
+        self._view.show_status(text, unless_resuming=unless_resuming)
 
     def note_output_text(self, text: str) -> None:
         self._view.note_output_text(text)
@@ -162,6 +162,10 @@ class MainScreenPresenter:
         self, restore: InputRestore | None, text: str, *, references: DraftReferences | None = None
     ) -> bool:
         return self._view.rewrite_restored_input(restore, text, references=references)
+
+    @property
+    def is_mounted(self) -> bool:
+        return self._view.is_mounted
 
     def unlock_input_keep_if_locked(self) -> None:
         self._view.unlock_input_keep_if_locked()

@@ -11,9 +11,12 @@ from typing import TYPE_CHECKING, ClassVar
 
 from rich.text import Text
 from textual import events, on
+from textual.actions import SkipAction
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.scalar import Scalar
 from textual.message import Message
+from textual.scrollbar import ScrollDown, ScrollTo, ScrollUp
+from textual.widget import Widget
 from textual.widgets import Button, Static
 
 from chrys.app.tui.i18n import render_str, render_text, widget_localizer
@@ -27,6 +30,7 @@ from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.removal import finish_shielded, remove_all_shielded
 from chrys.app.tui.util.source_text import sanitize_source_text
 from chrys.app.tui.widgets.chat.messages import AgentMessage, UserMessage
+from chrys.app.tui.widgets.chat.scroll_controller import ManualScrollGcGuard
 from chrys.app.tui.widgets.chrome.draft_text_area import DRAFT_COMPONENT_CLASSES, DraftTextArea, draft_text_area_css
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
 from chrys.app.tui.widgets.loading import RunningTitle
@@ -40,7 +44,6 @@ if TYPE_CHECKING:
 
     from textual.app import ComposeResult
     from textual.geometry import Size
-    from textual.widget import Widget
 
     from chrys.app.tui.i18n import LocaleController
     from chrys.foundation.models.side_questions import SideQuestionEntry
@@ -107,12 +110,70 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         self._reveal_row: Widget | None = None
         self._pull_target: Widget | None = None
         self._reveal_scroll_y = 0.0
+        self._scroll_gc_guard = ManualScrollGcGuard(self)
+        self._discard_scroll_to_generation: int | None = None
 
-    def replace_content(self) -> None:
-        """Retire selections and positioning belonging to the previous record."""
-        self.content_generation += 1
+    def on_mount(self) -> None:
+        self.watch(self.vertical_scrollbar, "grabbed", self._on_scrollbar_grabbed_changed, init=False)
+
+    def on_unmount(self) -> None:
+        self._cancel_auto_positioning()
+        self._scroll_gc_guard.stop()
+
+    def _card_displayed(self) -> bool:
+        """Whether this page and every ancestor widget up to the screen are displayed."""
+        return composed_live(self) and all(
+            node.display for node in self.ancestors_with_self if isinstance(node, Widget)
+        )
+
+    def _cancel_auto_positioning(self) -> None:
+        """Drop pending reveal/bottom-pull callbacks once the user scrolls manually."""
         self._reveal_target = self._reveal_row = None
         self._pull_target = None
+
+    def _release_scrollbar_grab(self) -> None:
+        """End any active thumb capture immediately when the card closes or switches records."""
+        scrollbar = self._vertical_scrollbar
+        if scrollbar is not None and scrollbar.grabbed is not None:
+            if scrollbar.is_attached:
+                scrollbar.release_mouse()
+            scrollbar.grabbed = None
+
+    def _arm_stale_scroll_to_fence(self) -> None:
+        """Discard scrollbar messages already queued for the retired page without blocking newer drags."""
+        generation = self.content_generation
+        if self.call_later(self._clear_stale_scroll_to_fence, generation):
+            self._discard_scroll_to_generation = generation
+
+    def _clear_stale_scroll_to_fence(self, generation: int) -> None:
+        if self._discard_scroll_to_generation == generation:
+            self._discard_scroll_to_generation = None
+
+    def stop_manual_scroll(self) -> None:
+        """Release GC pause, thumb capture, and pending auto-positioning when the card closes."""
+        self._cancel_auto_positioning()
+        self._scroll_gc_guard.stop()
+        self._release_scrollbar_grab()
+        self._arm_stale_scroll_to_fence()
+
+    def _on_scrollbar_grabbed_changed(self, grabbed: object) -> None:
+        if grabbed is not None:
+            if not self._card_displayed():
+                self._release_scrollbar_grab()
+                return
+            self._discard_scroll_to_generation = None
+            self._cancel_auto_positioning()
+            self._scroll_gc_guard.set_scrollbar_grabbed(True)
+            return
+        self._scroll_gc_guard.set_scrollbar_grabbed(False)
+
+    def replace_content(self) -> None:
+        """Retire selections, pending scroll targets, and gesture GC holds belonging to the previous record."""
+        self.content_generation += 1
+        self._cancel_auto_positioning()
+        self._scroll_gc_guard.stop()
+        self._release_scrollbar_grab()
+        self._arm_stale_scroll_to_fence()
         self.clear_selection_in([self])
 
     def clear_selection_in(self, roots: list[Widget]) -> None:
@@ -135,17 +196,20 @@ class BtwPage(VerticalScroll, can_focus_children=False):
         # Sync the expected baseline to the current scroll position so a viewport growth clamp
         # (e.g. hiding #btw-queued or clearing a multi-line composer) does not trip watch_scroll_y
         # into mistaking the clamp for a user scroll and aborting this reveal.
+        self._pull_target = None
         self._reveal_scroll_y = self.scroll_y
         self._reveal_target = target
         self._reveal_row = row or target
         self.call_later(self._reveal_output)
 
     def clear_pending_pull(self) -> None:
-        """Retire any prior round's unconsumed bottom pull when a new round begins."""
+        """Retire the prior round's bottom alignment when a new round begins."""
         self._pull_target = None
 
     def on_resize(self) -> None:
         self.call_later(self._reveal_output)
+        if self._pull_target is not None:
+            self.call_later(self._pull_to_bottom)
 
     def watch_virtual_size(self, _old: Size, _new: Size) -> None:
         self.call_later(self._reveal_output)
@@ -175,19 +239,20 @@ class BtwPage(VerticalScroll, can_focus_children=False):
     def pull_to_bottom(self, target: Widget) -> None:
         """Land the page on *target*'s end: terminal content shows its last row at the window's bottom.
 
-        One-shot, unlike ``reveal``: a reader who scrolls up afterwards keeps their place, and the
-        reveal's following is dropped so no later reflow drags the page back. The distance is read
-        once *target* has laid out, the way reveal reads its rows.
+        Keep the end aligned through layout changes until the reader scrolls away or a newer
+        positioning request takes over. The card's initial responsive sizing may change its
+        viewport after the first landing; that adjustment must not consume the request early.
         """
         self._reveal_target = self._reveal_row = None
+        self._reveal_scroll_y = self.scroll_y
         self._pull_target = target
         self.call_later(self._pull_to_bottom)
 
     def _pull_to_bottom(self) -> None:
         target = self._pull_target
         if target is None:
-            # Unarmed between the arming and this callback: the pull already landed, or a newer
-            # record retired it (replace_content). Nothing to bring in.
+            # The reader or a newer positioning request retired this landing
+            # between arming it and this callback. Nothing to bring in.
             return
         if not composed_live(self) or not composed_live(target) or not target.display:
             self._pull_target = None
@@ -199,7 +264,6 @@ class BtwPage(VerticalScroll, can_focus_children=False):
             if self.region.width:
                 self.call_after_refresh(self._pull_to_bottom)
             return
-        self._pull_target = None
         # The target's last row fills the window's bottom, never overshooting into the blank rows a
         # trailing margin leaves below it: a cramped card keeps the newest text in view.
         height = self.scrollable_content_region.height
@@ -209,22 +273,125 @@ class BtwPage(VerticalScroll, can_focus_children=False):
 
     def user_scroll_page(self, direction: int) -> None:
         """Scroll one viewport page in *direction* (-1 up, +1 down), dropping pending auto-positioning."""
-        self._reveal_target = self._reveal_row = None
-        self._pull_target = None
+        self._cancel_auto_positioning()
+        if self._card_displayed() and self.allow_vertical_scroll:
+            self._scroll_gc_guard.pause()
         base = self.scroll_target_y if self.app.animator.is_being_animated(self, "scroll_y") else self.scroll_y
         distance = direction * self.scrollable_content_region.height
         self.scroll_to(y=base + distance, animate=False, immediate=True)
 
     def jump_to_bottom(self) -> None:
         """Jump straight to the bottom of the card's transcript, dropping pending auto-positioning."""
-        self._reveal_target = self._reveal_row = None
-        self._pull_target = None
+        self._cancel_auto_positioning()
+        if self._card_displayed() and self.allow_vertical_scroll:
+            self._scroll_gc_guard.pause()
         self.scroll_to(y=self.max_scroll_y, animate=False, immediate=True)
+
+    def action_scroll_up(self) -> None:
+        """Scroll one line up immediately when the page has focus, dropping pending auto-positioning."""
+        if not self.allow_vertical_scroll:
+            raise SkipAction()
+        self._cancel_auto_positioning()
+        if self._card_displayed():
+            self._scroll_gc_guard.pause()
+        self.scroll_up(animate=False, immediate=True)
+
+    def action_scroll_down(self) -> None:
+        """Scroll one line down immediately when the page has focus, dropping pending auto-positioning."""
+        if not self.allow_vertical_scroll:
+            raise SkipAction()
+        self._cancel_auto_positioning()
+        if self._card_displayed():
+            self._scroll_gc_guard.pause()
+        self.scroll_down(animate=False, immediate=True)
+
+    def action_scroll_home(self) -> None:
+        """Jump to the top immediately when the page has focus, dropping pending auto-positioning."""
+        if not self.allow_vertical_scroll:
+            raise SkipAction()
+        self._cancel_auto_positioning()
+        if self._card_displayed():
+            self._scroll_gc_guard.pause()
+        self.scroll_to(y=0, animate=False, immediate=True)
+
+    def action_scroll_end(self) -> None:
+        """Jump to the bottom immediately when the page has focus, dropping pending auto-positioning."""
+        if not self.allow_vertical_scroll:
+            raise SkipAction()
+        self._cancel_auto_positioning()
+        if self._card_displayed():
+            self._scroll_gc_guard.pause()
+        self.scroll_to(y=self.max_scroll_y, animate=False, immediate=True)
+
+    def action_page_up(self) -> None:
+        """Page up immediately when the page has focus, dropping pending auto-positioning."""
+        if not self.allow_vertical_scroll:
+            raise SkipAction()
+        self.user_scroll_page(-1)
+
+    def action_page_down(self) -> None:
+        """Page down immediately when the page has focus, dropping pending auto-positioning."""
+        if not self.allow_vertical_scroll:
+            raise SkipAction()
+        self.user_scroll_page(1)
+
+    def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        """Pause GC and drop pending auto-positioning before Textual applies vertical wheel scroll."""
+        if not (event.ctrl or event.shift) and self._card_displayed() and self.allow_vertical_scroll:
+            self._cancel_auto_positioning()
+            self._scroll_gc_guard.pause()
+
+    def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        """Pause GC and drop pending auto-positioning before Textual applies vertical wheel scroll."""
+        if not (event.ctrl or event.shift) and self._card_displayed() and self.allow_vertical_scroll:
+            self._cancel_auto_positioning()
+            self._scroll_gc_guard.pause()
+
+    def _on_scroll_to(self, message: ScrollTo) -> None:
+        """Apply vertical scrollbar drags immediately without animation and pause GC for the gesture."""
+        # Do not call super(): Textual dispatches Widget._on_scroll_to later in the MRO walk
+        # unless the handled message is prevented and stopped here.
+        if message.y is None:
+            return
+        if not self._card_displayed() or self._discard_scroll_to_generation is not None:
+            message.prevent_default()
+            message.stop()
+            return
+        if not self.allow_vertical_scroll:
+            return
+        self._cancel_auto_positioning()
+        self._scroll_gc_guard.pause()
+        self.scroll_to(x=message.x, y=message.y, animate=False, immediate=True)
+        message.prevent_default()
+        message.stop()
+
+    def _on_scroll_up(self, event: ScrollUp) -> None:
+        """Page up immediately on scrollbar track clicks instead of scheduling animated base scroll."""
+        if not self._card_displayed() or self._discard_scroll_to_generation is not None:
+            event.prevent_default()
+            event.stop()
+            return
+        if self.allow_vertical_scroll:
+            self.user_scroll_page(-1)
+            event.prevent_default()
+            event.stop()
+
+    def _on_scroll_down(self, event: ScrollDown) -> None:
+        """Page down immediately on scrollbar track clicks instead of scheduling animated base scroll."""
+        if not self._card_displayed() or self._discard_scroll_to_generation is not None:
+            event.prevent_default()
+            event.stop()
+            return
+        if self.allow_vertical_scroll:
+            self.user_scroll_page(1)
+            event.prevent_default()
+            event.stop()
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
         if new_value != min(self._reveal_scroll_y, self.max_scroll_y):
-            self._reveal_target = None
+            self._reveal_target = self._reveal_row = None
+            self._pull_target = None
         self.post_message(BtwPanel.Scrolled(self))
 
 
@@ -366,6 +533,7 @@ class BtwInputRow(Vertical):
         self._sending = False
         self._queued = False
         self._submitting = False
+        self._enabled = True
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="btw-input-box"):
@@ -386,6 +554,8 @@ class BtwInputRow(Vertical):
         button = self.query_one("#btw-follow-up-send", BtwButton)
         button.label = render_str(localizer, (_STOP if self._sending else _SEND_FOLLOW_UP).bind())
         button.set_class(self._sending, "-stop")
+        # Keep the button enabled while it acts as Stop for a running side question.
+        button.disabled = not self._enabled and not self._sending
 
     def _resize_button(self) -> None:
         """One width per locale, at the wider of the two state labels plus the main bar's
@@ -488,8 +658,9 @@ class BtwInputRow(Vertical):
         note.display = queued
 
     def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
         self.query_one(BtwFollowUpInput).disabled = not enabled
-        self.query_one("#btw-follow-up-send", BtwButton).disabled = not enabled
+        self._refresh_button()
 
     def refresh_localization(self) -> None:
         self.query_one(BtwFollowUpInput).placeholder = render_str(widget_localizer(self), _FOLLOW_UP_PLACEHOLDER.bind())
@@ -525,7 +696,7 @@ _ROOMY_HEIGHT = 4
 """Rows a card needs for its border, the controls' row under its title and one row of content."""
 
 _COMPACT_INPUT_HEIGHT = 12
-"""Rows a card needs to fit the full 4-line composer box, its top gap and the queued note (2+2+1+6+1)."""
+"""Below this height, cap the composer to leave room for the thread and queued note."""
 
 _TIGHT_INPUT_HEIGHT = 8
 """Below this height even a 2-line composer box crowds the page; cap the composer to 1 text row."""
@@ -567,7 +738,7 @@ class BtwPanel(Vertical):
     /* The follow-up composer under the thread: one bordered input box like the main bar's,
        its action button inside the same border, the queue note below it. The box frames in
        the card's accent family, at the inner-box opacity. */
-    BtwPanel #btw-input-row { height: auto; margin: 1 0 0 0; }
+    BtwPanel #btw-input-row { height: auto; margin: 0; }
     BtwPanel #btw-input-box {
         height: auto; max-height: 6;
         border: round $tui-border-accent $inner-border-opacity;
@@ -605,10 +776,9 @@ class BtwPanel(Vertical):
         background: $foreground 25%; color: $text-muted;
     }
     BtwPanel #btw-queued { height: 1; margin: 0; padding: 0 1; color: $text-muted; }
-    /* On short cards (e.g. an 80x24 terminal where the card is 8-9 rows tall), drop the
-       input row's top gap and cap its box so multi-line drafts scroll internally instead of
-       clipping the box's bottom border or the queued notice off the card. */
-    BtwPanel.-compact-input #btw-input-row { margin: 0; }
+    /* On short cards (e.g. an 80x24 terminal where the card is 8-9 rows tall), cap the
+       input box so multi-line drafts scroll internally instead of clipping the box's
+       bottom border or the queued notice off the card. */
     BtwPanel.-compact-input #btw-input-box { max-height: 4; }
     BtwPanel.-compact-input #btw-input-box > BtwFollowUpInput,
     BtwPanel.-compact-input #btw-input-box > BtwFollowUpInput:focus { max-height: 2; }
@@ -1118,6 +1288,7 @@ class BtwPanel(Vertical):
     def show_history_notice(self, request_id: str, *, loading: bool = False, reveal: bool = True) -> None:
         self._reset_round_tracking()
         self.request_id = request_id
+        self.thread_id = ""
         self.running = False
         self._stop_thinking()
         self._show("", None, request_id)
@@ -1275,6 +1446,7 @@ class BtwPanel(Vertical):
             self.finish_follow_up_submit()
             self.query_one("#btw-error").display = False
             self.display = False
+            self.query_one(BtwPage).stop_manual_scroll()
             # Before the update that empties the page, which must run.
             self._stop_content_updates()
             self._show("", None, "")

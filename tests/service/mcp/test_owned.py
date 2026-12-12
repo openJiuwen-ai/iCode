@@ -692,7 +692,8 @@ async def test_owned_catalog_reload_exception_is_logged_not_propagated(
         await asyncio.gather(*tasks)
 
     assert "Background MCP reload failed" in caplog.text
-    assert "catalog failed" in caplog.text
+    assert "Background MCP reload failed: RuntimeError" in caplog.text
+    assert "catalog failed" not in caplog.text
 
 
 class _PagedSession:

@@ -1,27 +1,17 @@
 # iCode settings file reference
 
-`settings.yaml` stores iCode interface preferences, the default agent, and session and tool settings. This page lists common settings by purpose and explains file locations and format, how to write values, precedence when multiple sources are present, and which settings working directory files can override.
+`settings.yaml` stores iCode interface preferences, default agent, session, and tool settings. This reference documents all public keys, environment variables, defaults, precedence rules, and working-directory overrides.
 
-For steps to change settings in the terminal user interface (TUI) and when those changes take effect, see [Configure iCode settings](../guides/configuration/settings.md).
+For changing settings through the TUI and when changes take effect, see [Configure iCode settings](../guides/configuration/settings.md).
 
 ## File locations and format
 
 | Configuration source | macOS / Linux | Windows | Purpose |
 | --- | --- | --- | --- |
-| User settings | `~/.chrys/settings.yaml` | `%APPDATA%\chrys\settings.yaml` | Store personal settings; the TUI Settings dialog writes to this file |
-| Working directory settings | `.chrys/settings.yaml` in the working directory | Same as macOS / Linux | Override some settings for that working directory; not loaded by default |
+| User settings | `~/.chrys/settings.yaml` | `%APPDATA%\chrys\settings.yaml` | Personal settings; written by the TUI Settings dialog |
+| Working directory settings | `.chrys/settings.yaml` in the working directory | Same as macOS / Linux | Per-directory overrides; disabled by default |
 
-Quit all running iCode instances before upgrading. iCode rewrites old names in settings, approval files, and workflow records once, keeping the originals in `<config_dir>/backups/<version>/`. Older versions cannot use rewritten data or data saved in the new format, including pending hook jobs and workflows continued after upgrading. To keep the option of going back, back up the entire configuration directory and any session directory stored elsewhere. Restore files from `backups/<version>/` to their original locations. Restore `backups/<version>/sessions/` to your actual session directory, the `sessions/` subdirectory of `storage.session_root_dir` if set. A `.<sha256>` suffix marks another original of the same file, backed up later. Use the copy without a suffix by default.
-
-This backup also keeps the original `settings.yaml` when iCode imports old notification preferences or updates a retired theme or buddy model setting. If the backup cannot be written, iCode leaves the original settings in place.
-
-iCode looks for `.chrys/settings.yaml` only in the current session's working directory. It does not search parent directories or subdirectories.
-
-UTF-8 is recommended for settings files. iCode also detects common legacy encodings such as GBK/GB18030 and BOM-marked UTF-16/UTF-32. Settings are always saved as UTF-8.
-
-Bytes that cannot be decoded using the detected encoding make the file invalid; iCode does not replace them with `�`. Settings use the existing invalid-file recovery rules.
-
-The file uses YAML. Dots in key names represent nesting. For example, write `llm.retry.max_transient` as:
+iCode looks for `.chrys/settings.yaml` only in the current session's working directory (never parent or child directories). Settings files use YAML; use UTF-8 encoding. Dots in key names denote nesting—for example, `llm.retry.max_transient` is written as:
 
 ```yaml
 llm:
@@ -29,211 +19,202 @@ llm:
     max_transient: 3
 ```
 
-After editing settings manually, save the file and run `/reload` while the TUI is idle. Theme, language, notifications and verify commands change right away. The editor keymap applies the next time you open the message editor. Chat display settings are read when iCode starts, so restart iCode to change them. The option to delay the approval dialog during automatic review updates as soon as you save it in the Settings dialog; after editing the settings file by hand, run `/reload` to apply it. The default agent and default approval mode take effect the next time you start iCode. Your edit also replaces a choice you made earlier in the Settings panel, theme picker, language picker or message editor, once that choice has been saved. A choice that could not be saved stays in use for the rest of this session. If the file names a theme that is not in your theme list, the screen keeps its current theme, or the default theme if the current theme's file was deleted, and the file stays as you wrote it. The summary lists conflicting values and settings that require a restart. An invalid settings document stops the command and is left intact. Fix it before saving other settings. Ordinary reads can use the last valid document or a backup until you fix it. Deleting the file removes that layer.
-
-The same reload scans the agent and model profile directories. A newly added model can be selected in the same edit. If an existing profile file is invalid, iCode keeps its last loaded definition and names the file. If you rename an agent, iCode moves its file to match the new name after the replacement builds successfully. It also fills in missing agent IDs and removes references to the retired Plan agent when appropriate. If you add or remove a same-name override for the active built-in agent, `/reload` keeps that agent selected even if the override has its own ID. Removing a custom active agent selects an available launch agent. Removing the selected model selects another available model. If no model can take over, the current runtime stays available. A failed file migration reports which files were already changed so you can correct the problem and retry.
-
-The reload also reads your [hooks](../guides/extensions/hooks.md#apply-edits-with-reload) again and [reconnects MCP servers](../guides/extensions/mcp.md#reconnect-with-reload).
+After editing settings manually, save and run `/reload` while the TUI is idle to apply most changes (this also reloads agent/model profiles, [hooks](../guides/extensions/hooks.md#apply-edits-with-reload), and [MCP servers](../guides/extensions/mcp.md#reconnect-with-reload)). Startup-only settings such as chat display options, default agent, and default approval mode take effect on restart. If the file has a syntax error, `/reload` aborts and leaves the file untouched.
 
 ## Settings keys
 
-In the tables, “None” means there is no corresponding environment variable, and “Unset” means the key has no saved value (it is omitted or left empty). For general rules on writing values and handling invalid values, see [Value syntax and invalid values](#value-syntax-and-invalid-values).
+In the tables below, "None" means no environment variable exists and "Unset" means no default value is stored. See [Value syntax and invalid values](#value-syntax-and-invalid-values) for general parsing rules.
 
 ### Interface and input
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
-| `ui.theme` | `CHRYS_THEME` | `chrys` | String; use a theme name from the TUI theme list (press **F9** to open it). The retired name `chrys-dark` is read as `chrys`; other unknown names fall back to the default theme |
-| `ui.locale` | `CHRYS_LOCALE` | `system` | String; `system` follows the system language. You can also set `en` or `zh-Hans`. Unsupported languages fall back to English; this does not change the language of model responses |
-| `ui.editor.keymap` | `CHRYS_EDITOR_KEYMAP` | `standard` | String; `standard`, `emacs`, or `vim` selects the input editor's key bindings |
-| `ui.chat.image_graphics` | None | `true` | Boolean; ask the terminal what it is at startup, and in Ghostty, kitty, iTerm2 3.7.5 or later, WezTerm, VS Code with terminal images on and Windows Terminal 1.22 or later show conversation images in full color with the terminal's own graphics; when `false` the terminal is not asked and, as in other terminals, images are drawn with colored blocks. Read at startup |
-| `ui.chat.file_snapshot_inline_chars` | `CHRYS_TUI_FILE_SNAPSHOT_INLINE_CHARS` | `131072` | Integer; limits the before-and-after file content loaded directly with a file edit card, measured by their combined byte size. Within the limit, content loads with the card and the header shows the exact numbers of added and deleted lines. Above the limit, if snapshot references are available, content is read only when the diff is expanded, and the header does not show exact line counts. `0` or a negative value sets the limit to zero; inline content may still be retained when no snapshot references are available. This setting controls only how the card loads content; `mutations.snapshot.max_file_mb` and `mutations.snapshot.skip_binary` determine whether file content is backed up |
-| `history.prompt.enabled` | `CHRYS_HISTORY_DISABLE` | `true` | Boolean; save and read input history across sessions. Disabling it does not delete existing records. The environment variable has the opposite meaning: only the exact value `1` disables history; other values do not |
-| `app.update_check` | `CHRYS_UPDATE_CHECK` | `true` | Boolean; once a day, when the TUI starts, look up the newest iCode version and, when it is newer, show it on the welcome screen with the command that upgrades iCode. The request carries none of your personal information or data. `icode run`, `icode acp` and `icode serve` never check |
-| `workspace.mru_max_entries` | `CHRYS_WORKSPACE_MRU_MAX_ENTRIES` | `20` | Integer; maximum number of recently used working directories to retain, capped at `100`. `0` or a negative value disables recording |
+| `ui.theme` | `CHRYS_THEME` | `chrys` | String; theme name from the TUI theme picker (**F9**). Retired `chrys-dark` maps to `chrys`; other unknown names fall back to the default theme |
+| `ui.locale` | `CHRYS_LOCALE` | `system` | String; `system`, `en`, or `zh-Hans`. Unsupported locales fall back to English; does not affect model response language |
+| `ui.editor.keymap` | `CHRYS_EDITOR_KEYMAP` | `standard` | String; `standard`, `emacs`, or `vim` key bindings for the message editor |
+| `ui.chat.image_graphics` | None | `true` | Boolean; detect terminal graphics support to display images in full color on supported terminals (Ghostty, kitty, iTerm2 3.7.5+, WezTerm, VS Code with terminal images enabled, Windows Terminal 1.22+); when `false`, render images as colored blocks. Read at startup |
+| `ui.chat.file_snapshot_inline_chars` | `CHRYS_TUI_FILE_SNAPSHOT_INLINE_CHARS` | `131072` | Integer; maximum combined byte size of before/after file content loaded inline with an edit card (larger diffs load when expanded). `0` or negative disables inline loading |
+| `history.prompt.enabled` | `CHRYS_HISTORY_DISABLE` | `true` | Boolean; persist input history across sessions (disabling keeps existing records). The environment variable is inverted: only exact `1` disables history |
+| `app.update_check` | `CHRYS_UPDATE_CHECK` | `true` | Boolean; check for a newer iCode version at most once per day on TUI startup and display an upgrade hint on the welcome screen (no personal data sent). Disabled in `icode run`, `icode acp`, and `icode serve` |
+| `workspace.mru_max_entries` | `CHRYS_WORKSPACE_MRU_MAX_ENTRIES` | `20` | Integer; maximum recently used working directories to remember, capped at `100` (`0` or negative disables tracking) |
 
 ### Agents, models, and requests
 
-Model role keys take the ID or unique name of an existing model profile. `model.role.buddy` replaces `model.role.buddy_model_id` from earlier versions, which took a model name: when iCode starts, it replaces a saved model name with the model profile that uses that model. If no model profile uses it, or more than one does, the old value is removed and Buddy uses the current model. `CHRYS_PET_MODEL` is no longer read; set `CHRYS_MODEL_PROFILE_BUDDY` to a model profile's ID or name instead.
+Model role keys accept the ID or unique name of an existing model profile.
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
-| `agent.default_profile` | `CHRYS_DEFAULT_AGENT` | `Code` | String; the default agent the next time the TUI starts. Does not switch the current session's agent; an explicit `--agent` takes precedence |
-| `model.profile.active` | `CHRYS_MODEL_PROFILE` | Unset | String; select an existing model profile as the fallback when the agent has no valid `model.profile_id`. An explicit `--model` takes precedence over this key but still serves as a fallback; explicitly switching models in an ACP session takes precedence over the model specified by the agent |
-| `model.role.approval_judge` | `CHRYS_MODEL_PROFILE_APPROVAL_JUDGE` | Unset | String; the model profile used for automatic approval. Uses the current model when unset |
-| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | Unset | String; the model profile used to generate session titles automatically. Uses the current model when unset |
-| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | Unset | String; the model profile used by Buddy, with that profile's own provider, address and model. Uses the current model when unset |
-| `llm.retry.max_transient` | `CHRYS_MAX_TRANSIENT_RETRIES` | `null` | Integer or `null`; `null` uses the default retry count for the launch command: `10` for the TUI (including `icode serve`) and `icode acp`, or `18` for `icode run` and `icode workflow run`. The wait before each retry grows, up to 10 minutes. `0` disables automatic retries for transient errors; negative values are invalid; capped at `50` |
-| `llm.credential_command.ttl_seconds` | `CHRYS_CREDENTIAL_COMMAND_TTL_SECONDS` | `3600` | Integer; how long, in seconds, a value from a `{{!command}}` placeholder is used before the next request runs the command again. Minimum `60`. A value the service refuses is replaced at once. Takes effect after a restart. See [Get an API key from a command](../guides/configuration/models.md#get-an-api-key-from-a-command) |
+| `agent.default_profile` | `CHRYS_DEFAULT_AGENT` | `Code` | String; default agent on next TUI launch (does not switch the active session); explicit `--agent` takes precedence |
+| `model.profile.active` | `CHRYS_MODEL_PROFILE` | Unset | String; fallback model profile when an agent specifies no valid `model.profile_id`. `--model` overrides this key as fallback; explicit model switching in ACP overrides the agent's model |
+| `model.role.approval_judge` | `CHRYS_MODEL_PROFILE_APPROVAL_JUDGE` | Unset | String; model profile for automatic approval review (defaults to current model) |
+| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | Unset | String; model profile for automatic session title generation (defaults to current model) |
+| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | Unset | String; model profile for Buddy (defaults to current model) |
+| `llm.retry.max_transient` | `CHRYS_MAX_TRANSIENT_RETRIES` | `null` | Integer or `null`; `null` uses the launch command's default: `10` for TUI (including `icode serve`) and `icode acp`, `18` for `icode run` and `icode workflow run`. Backoff grows up to 10 minutes. `0` disables retries; negative values are invalid; cap `50` |
+| `llm.credential_command.ttl_seconds` | `CHRYS_CREDENTIAL_COMMAND_TTL_SECONDS` | `3600` | Integer; cache lifetime in seconds for `{{!command}}` credentials (minimum `60`). Re-runs immediately if rejected by the service. Takes effect after restart. See [Get an API key from a command](../guides/configuration/models.md#get-an-api-key-from-a-command) |
 
-Transient error retries handle recoverable errors such as temporary network failures, request timeouts, and rate limits. Raising the count also increases the wait and number of requests before a final failure. This number is not the total number of model requests for the entire task.
+Transient retries cover recoverable errors such as temporary network issues, timeouts, and rate limits. Higher counts increase wait time before final failure; this is not a cap on total requests in a task.
 
 ### Approval and working directory trust
 
-The `approval` keys control approval behavior when an agent requests an operation. For the differences between the three modes and configuration steps, see [Configure approval modes](../guides/configuration/approval.md).
+See [Configure approval modes](../guides/configuration/approval.md) for mode details.
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
-| `approval.default_mode` | `CHRYS_DEFAULT_APPROVAL_MODE` | `manual` | String; `manual` for manual approval, `auto` for automatic approval, or `bypass` to bypass approval. Setting the default mode does not switch the current session's mode |
-| `approval.allow_git_writes` | `CHRYS_APPROVAL_ALLOW_GIT_WRITES` | `true` | Boolean; when off, Git repository file writes and edits use the current approval mode. Applies immediately in Settings; after editing the file directly, run `/reload`. Working directories cannot override it; invalid values fall through to lower-priority sources |
-| `approval.auto_review` | `CHRYS_APPROVAL_AUTO_REVIEW` | `direct` | `direct` selects **Direct review**; `formal` selects **Individual risk checks**, which ask you to confirm detected risks such as file deletion or code publication. See [Choose how automatic review works](../guides/configuration/approval.md#choose-how-automatic-review-works). Used only in `auto` mode. Close Settings to apply changes made there; after editing the file directly, run `/reload`. Set it in your user settings; working directories cannot override it. Invalid values use `direct` |
-| `approval.timeout_seconds` | `CHRYS_APPROVAL_TIMEOUT_SECONDS` | `0` | Integer; seconds to wait for human approval in TUI and ACP. `0` disables the timeout; positive values set a deadline. Negative values are raised to `0`. Timeout rejects the tool call. Restart iCode to apply |
-| `ui.approval.defer_while_judging` | None | `true` | Boolean; in automatic mode, whether the TUI opens the approval dialog only when the approval judge model flags a call or evaluation fails. `false` opens it at once while the call is evaluated. The ACP server and `icode run` ignore it |
-| `workdir.config_enabled` | None | `false` | Boolean; whether to load `.chrys/settings.yaml` from each session's primary working directory. Must be enabled in user settings. A workspace's reference folders are not read |
-| `workdir.hooks_enabled` | None | `false` | Boolean; whether to load working directory hooks from `.chrys/hooks` in the working directory. Must be enabled in user settings. Does not affect user-level hooks |
-| `workdir.skills_enabled` | None | `false` | Boolean; whether to load skills from `.agents/skills` in the session's primary working directory and in each reference folder of its workspace. Must be enabled in user settings. The agent's own “Load from working & reference folders” option must also stay on. Workflow nodes skip the reference-folder skills |
+| `approval.default_mode` | `CHRYS_DEFAULT_APPROVAL_MODE` | `manual` | String; `manual`, `auto`, or `bypass`. Does not switch the active session |
+| `approval.allow_git_writes` | `CHRYS_APPROVAL_ALLOW_GIT_WRITES` | `true` | Boolean; when `false`, file writes and edits inside Git repositories follow the current approval mode. Cannot be overridden by working directories |
+| `approval.auto_review` | `CHRYS_APPROVAL_AUTO_REVIEW` | `direct` | String; `direct` (Direct review) or `formal` (Individual risk checks); applies only in `auto` mode. Cannot be overridden by working directories; invalid values use `direct`. See [Choose how automatic review works](../guides/configuration/approval.md#choose-how-automatic-review-works) |
+| `approval.timeout_seconds` | `CHRYS_APPROVAL_TIMEOUT_SECONDS` | `0` | Integer; seconds to wait for human approval in TUI and ACP (`0` or negative clamped to `0` disables timeout). Timeout rejects the tool call. Takes effect after restart |
+| `ui.approval.defer_while_judging` | None | `true` | Boolean; in `auto` mode, open the TUI approval dialog only if the judge flags a call or fails (`false` opens immediately while judging). Ignored by `icode acp` and `icode run` |
+| `workdir.config_enabled` | None | `false` | Boolean; load `.chrys/settings.yaml` from each session's primary working directory (must be set in user settings) |
+| `workdir.hooks_enabled` | None | `false` | Boolean; load hooks from `.chrys/hooks` in the working directory (must be set in user settings; does not affect user-level hooks) |
+| `workdir.skills_enabled` | None | `false` | Boolean; load skills from `.agents/skills` in the primary working directory and workspace reference folders (must also be enabled on the agent; workflow nodes skip reference-folder skills) |
 
-Use `/approval bypass` to switch to bypass mode and save it as the default. If you set `CHRYS_DEFAULT_APPROVAL_MODE`, its value takes precedence at startup and appears as read-only in Settings. Whenever the TUI starts in bypass mode, it warns that tools can run without approval.
+Running `/approval bypass` switches to bypass mode and saves it as default. When `CHRYS_DEFAULT_APPROVAL_MODE` is set, it overrides the default at startup and appears read-only in Settings; the TUI warns whenever it starts in bypass mode.
 
-Working directory settings, working directory hooks, and working directory skills come from the repository you open, so all three are off by default and each is turned on separately: enabling one does not enable the others. When the working directory has any of them that are off, iCode shows a notice naming the setting to turn on. Hooks are external commands that iCode runs on specific events; for authoring and configuration, see [Configure and write hooks](../guides/extensions/hooks.md). For skills, see [Install and use skills](../guides/extensions/skills.md).
+The three working-directory toggles are independent and off by default; iCode notifies you if a working directory contains disabled items. See [Configure and write hooks](../guides/extensions/hooks.md) and [Install and use skills](../guides/extensions/skills.md).
 
 ### Sessions and file recovery
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
-| `session.title.auto` | `CHRYS_SESSION_TITLE_AUTO` | `true` | Boolean; automatically generate session titles through additional model requests. Once you set a title manually, that session's title is no longer updated automatically |
-| `storage.session_root_dir` | `CHRYS_SESSION_ROOT_DIR` | Unset | Path string; defaults to the user configuration directory. Sessions are stored in a `sessions` subdirectory under this root. Supports `~`; an absolute path is recommended |
-| `rollback.snapshots_keep` | `CHRYS_ROLLBACK_SNAPSHOTS_KEEP` | `20` | Integer; number of rollback snapshots to retain per session, with a minimum of `1`. Older snapshots are deleted when the limit is exceeded |
-| `mutations.snapshot.max_file_mb` | `CHRYS_MUTATION_SNAPSHOT_MAX_FILE_MB` | `50` | Integer; maximum size of an individual file backup, in MiB. `0` or a negative value removes the size limit. Files above the limit are still recorded as changed, but their content is not backed up, so that record cannot be used to display a diff or restore the file |
-| `mutations.snapshot.skip_binary` | `CHRYS_MUTATION_SNAPSHOT_SKIP_BINARY` | `true` | Boolean; whether to skip backing up binary file content. When set to `false`, the per-file size limit still applies |
+| `session.title.auto` | `CHRYS_SESSION_TITLE_AUTO` | `true` | Boolean; automatically generate session titles with extra model requests (stops once a title is set manually) |
+| `storage.session_root_dir` | `CHRYS_SESSION_ROOT_DIR` | Unset | Path string; root directory for session storage (defaults to user config directory; sessions live under its `sessions` subdirectory). Supports `~`; absolute path recommended |
+| `rollback.snapshots_keep` | `CHRYS_ROLLBACK_SNAPSHOTS_KEEP` | `20` | Integer; rollback snapshots retained per session (minimum `1`); older snapshots are pruned |
+| `mutations.snapshot.max_file_mb` | `CHRYS_MUTATION_SNAPSHOT_MAX_FILE_MB` | `50` | Integer; per-file backup size limit in MiB (`0` or negative removes limit). Larger files are still recorded as modified, without content backup for diff or restore |
+| `mutations.snapshot.skip_binary` | `CHRYS_MUTATION_SNAPSHOT_SKIP_BINARY` | `true` | Boolean; skip backing up binary file content (size limit still applies when `false`) |
+| `mutations.snapshot.max_idle_days` | `CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS` | `0` | Integer; `0` disables cleanup. Positive values delete file-change backups for sessions idle longer than the specified days (conversation history and `/rollback` snapshots remain, but file restoration and diff previews become unavailable). Skipped for relative session root paths; deleted backups cannot be recovered. Takes effect after restart |
 
-Changing the session storage root does not automatically move existing sessions. If the specified directory is unavailable, iCode reports it and falls back to the default location. For migration steps, see [Move session storage](../guides/daily-use/sessions.md#migrate-session-storage).
+Changing `storage.session_root_dir` does not move existing sessions; if the path is unavailable, iCode warns and falls back to the default location. See [Move session storage](../guides/daily-use/sessions.md#migrate-session-storage).
 
 ### Tools and working directory changes
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
-| `tools.search.respect_gitignore` | None | `true` | Boolean; apply `.gitignore` rules to grep and glob searches. When `false`, hidden paths are still skipped and other ignore files such as `.ignore` still apply |
-| `tools.image.send_limit_kb` | `CHRYS_IMAGE_SEND_LIMIT_KB` | `256` | Integer from `32` to `3072`; values outside are clamped. The most KB an image's file takes when sent to the model (about a third more in the request, as base64). A larger image is compressed to a JPEG within it when it is attached, viewed, or sent by an ACP client; at the start of each turn and retry, larger images sent earlier in the session are compressed too |
-| `tools.ask_user.inline` | `CHRYS_ASK_USER_INLINE` | `false` | Boolean; show agent questions in the TUI conversation instead of a dialog |
-| `tools.ask_user.timeout_seconds` | `CHRYS_ASK_USER_TIMEOUT_SECONDS` | `900` | Integer or `null`; seconds to wait for an answer. On timeout, a timeout result is returned to the agent. `0`, a negative value, or `null` in user YAML means wait indefinitely |
-| `tools.result.ceiling_tokens` | `CHRYS_TOOL_RESULT_CEILING_TOKENS` | `64000` | Integer; final length limit for a single tool result before it is passed to the model, in tokens. `0` disables this limit; positive values have a minimum of `2000`; negative values are invalid |
-| `workspace.change_notice.enabled` | `CHRYS_WORKSPACE_CHANGE_NOTICE` | `true` | Boolean; when processing a new prompt, give the agent a summary of working directory file changes since the previous prompt was submitted, including changes made by the agent and external changes |
-| `workspace.change_notice.max_entries` | `CHRYS_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES` | `50` | Integer; maximum number of entries in the change summary, from `1` to `100` |
-| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | Boolean; allow tools that may modify files, such as shell commands and skill scripts, to run in parallel within the same session. Setting this to `false` makes it easier to identify which tool call caused a file change |
-| `mutations.coordination.enabled` | `CHRYS_MUTATION_COORDINATION` | `true` | Boolean; help distinguish file changes made by different iCode sessions sharing a working directory |
+| `tools.search.respect_gitignore` | None | `true` | Boolean; apply `.gitignore` rules to `grep` and `glob`. Hidden paths and other ignore files (such as `.ignore`) still apply when `false` |
+| `tools.image.send_limit_kb` | `CHRYS_IMAGE_SEND_LIMIT_KB` | `256` | Integer, `32`–`3072` (clamped); maximum file size in KB per image sent to the model. Larger images—including earlier ones in the session on subsequent turns—are compressed to JPEG within this limit |
+| `tools.ask_user.inline` | `CHRYS_ASK_USER_INLINE` | `false` | Boolean; render agent questions inline in the TUI conversation instead of a modal dialog |
+| `tools.ask_user.timeout_seconds` | `CHRYS_ASK_USER_TIMEOUT_SECONDS` | `900` | Integer or `null`; seconds to wait for an answer before returning a timeout to the agent (`0`, negative, or `null` in user YAML waits indefinitely) |
+| `tools.result.ceiling_tokens` | `CHRYS_TOOL_RESULT_CEILING_TOKENS` | `64000` | Integer; maximum tokens for a single tool result passed to the model (`0` disables limit; positive minimum `2000`; negative invalid) |
+| `workspace.change_notice.enabled` | `CHRYS_WORKSPACE_CHANGE_NOTICE` | `true` | Boolean; give the agent a summary of working-directory file changes (agent and external) since the previous prompt |
+| `workspace.change_notice.max_entries` | `CHRYS_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES` | `50` | Integer, `1`–`100`; maximum entries in the change summary |
+| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | Boolean; allow tools that may modify files (shell commands, skill scripts) to run in parallel within a session; set `false` to attribute changes more easily |
+| `mutations.coordination.enabled` | `CHRYS_MUTATION_COORDINATION` | `true` | Boolean; help distinguish file changes made by separate iCode sessions sharing a working directory |
 
-Tools may also have their own output limits, such as limits on MCP results and skill resources. Setting `tools.result.ceiling_tokens` to `0` does not disable those limits or recover content that a tool has already truncated. Separately from these token limits, shell commands and skill scripts keep at most 32 MiB of each output stream.
+Individual tools may enforce their own output caps (such as MCP results, skill resources, and the 32 MiB per-stream cap for shell commands and skill scripts); setting `tools.result.ceiling_tokens` to `0` does not override those limits.
 
 ### Web tools
 
-These keys configure the `web_search` and `web_fetch` tools, which are off by default and must also be added to an agent. They have no corresponding environment variables and can be set only in user settings; working directory settings cannot set them. The TUI **Settings** dialog shows the common keys on the **Tools** tab; set the others in the user `settings.yaml`. For how the tools use these values, see [Configure web tools](../guides/configuration/web-tools.md).
+These keys configure `web_search` and `web_fetch` (disabled by default and must also be enabled on an agent). They have no environment variables and can only be set in user `settings.yaml` (not in working-directory settings). See [Configure web tools](../guides/configuration/web-tools.md).
 
-Origin lists take exact origins (scheme, host, and optional port, such as `https://docs.example.com`) without paths, queries, credentials, or wildcards. Write a list as a YAML list or as a JSON array string; the TUI saves lists as JSON strings. An empty string is an empty list. In the two mode keys, `true` or an unquoted `on` means `auto` for search and `on` for fetch, and `false` or an unquoted `off` means `off`. Values are checked with the same rules the tools use, and an invalid value is reported, with what is wrong, and ignored.
+Origin lists accept a YAML list or a JSON array string (the format the TUI writes) of exact origins (`scheme://host[:port]`, e.g. `https://docs.example.com`) with no paths, queries, credentials, or wildcards. Invalid values are reported and ignored.
 
 | YAML key | Default | Type, values, and effect |
 | --- | --- | --- |
-| `tools.web_search.mode` | `auto` | String; `auto` or `off`. With `auto`, an agent that includes `web_search` and configures no search provider sends queries to Exa's public endpoint `https://mcp.exa.ai/mcp`. `off` turns web search off. The agent profile's `tools.web_search.mode` takes precedence |
-| `tools.web_search.num_results` | `8` | Integer from `1` to `20`; number of results a search returns when the agent does not ask for a number. The agent profile's value takes precedence |
-| `tools.web_search.timeout_seconds` | `30` | Integer from `1` to `120`; deadline in seconds for a whole search call, including time waiting for a free connection. The agent profile's value takes precedence |
-| `tools.web_search.custom_endpoints` | `[]` | List of objects of the form `{"url": "...", "credential_env_names": ["..."]}`; authorizes a `custom_http` search endpoint and the environment variables it may read. Each URL may appear only once |
-| `tools.web_search.private_origins` | `[]` | Origin list; search endpoints that may be reached even though they resolve to private or other non-public addresses |
-| `tools.web_search.http_origins` | `[]` | Origin list; search endpoints that may be reached over plain `http://` |
-| `tools.web_fetch.mode` | `on` | String; `on` or `off`. In `on` mode, `web_fetch` is available to agents that include it; in `off` mode it is not. The agent profile's `tools.web_fetch.mode` takes precedence |
-| `tools.web_fetch.max_tokens` | `16000` | Integer from `1` to `64000`; most tokens a fetched page returns. The agent can ask for less, but not more. The agent profile's value takes precedence |
-| `tools.web_fetch.timeout_seconds` | `60` | Integer from `1` to `120`; deadline in seconds for a whole fetch call. The agent profile's value takes precedence |
-| `tools.web_fetch.private_origins` | `[]` | Origin list; origins `web_fetch` may read even though they resolve to private or other non-public addresses |
-| `tools.web_fetch.http_origins` | `[]` | Origin list; origins `web_fetch` may read over plain `http://` |
-| `tools.web_fetch.allowed_origins` | `[]` | Origin list; when not empty, `web_fetch` reads only from these origins |
-| `tools.web_fetch.denied_origins` | `[]` | Origin list; origins `web_fetch` never reads. Takes precedence over every other list |
-| `tools.web_egress.proxy_url` | Unset | String; an `http://` or `https://` proxy used only by web tools, written as an origin without credentials or a path, such as `http://proxy.example.com:8080`. Web tools ignore `HTTP_PROXY`, `HTTPS_PROXY`, and similar variables |
-| `tools.web_egress.proxy_dns` | `local` | String; `local` or `remote`. With a proxy set, `local` resolves host names on this device and connects only to checked public addresses; `remote` sends the host name to the proxy, which then decides the final address. Has no effect without `proxy_url`. See [Use a fake-IP proxy](../guides/configuration/web-tools.md#use-a-fake-ip-proxy) |
+| `tools.web_search.mode` | `auto` | String or Boolean; `auto` or `off`. In `auto` mode, agents without a configured search provider use Exa's public endpoint `https://mcp.exa.ai/mcp`. Agent profile takes precedence |
+| `tools.web_search.num_results` | `8` | Integer, `1`–`20`; default number of search results. Agent profile takes precedence |
+| `tools.web_search.timeout_seconds` | `30` | Integer, `1`–`120`; search deadline in seconds. Agent profile takes precedence |
+| `tools.web_search.custom_endpoints` | `[]` | List of `{"url": "...", "credential_env_names": ["..."]}` objects authorizing `custom_http` search endpoints and the environment variables they may read (unique URLs) |
+| `tools.web_search.private_origins` | `[]` | Origin list; search endpoints allowed to resolve to private/non-public addresses |
+| `tools.web_search.http_origins` | `[]` | Origin list; search endpoints allowed over plain `http://` |
+| `tools.web_fetch.mode` | `on` | String or Boolean; `on` or `off`. Agent profile takes precedence |
+| `tools.web_fetch.max_tokens` | `16000` | Integer, `1`–`64000`; maximum tokens returned per fetched page. Agent profile takes precedence |
+| `tools.web_fetch.timeout_seconds` | `60` | Integer, `1`–`120`; fetch deadline in seconds. Agent profile takes precedence |
+| `tools.web_fetch.private_origins` | `[]` | Origin list; non-public origins `web_fetch` may access |
+| `tools.web_fetch.http_origins` | `[]` | Origin list; plain `http://` origins `web_fetch` may access |
+| `tools.web_fetch.allowed_origins` | `[]` | Origin list; when non-empty, `web_fetch` reads only from these origins |
+| `tools.web_fetch.denied_origins` | `[]` | Origin list; origins `web_fetch` never reads (takes precedence over all other lists) |
+| `tools.web_egress.proxy_url` | Unset | String; `http://` or `https://` proxy origin used exclusively by web tools (no credentials or path, e.g. `http://proxy.example.com:8080`). Web tools ignore `HTTP_PROXY` / `HTTPS_PROXY` |
+| `tools.web_egress.proxy_dns` | `local` | String; `local` (resolve locally and connect only to verified public IPs) or `remote` (delegate resolution to the proxy). Effective only when `proxy_url` is set. See [Use a fake-IP proxy](../guides/configuration/web-tools.md#use-a-fake-ip-proxy) |
 
-Host names in these values may contain underscores.
-
-For example, using the DeepSeek Search API requires granting `https://api.deepseek.com/v1/tools/search` and listing `DEEPSEEK_API_KEY` in `credential_env_names`.
+For example, using the DeepSeek Search API requires authorizing `https://api.deepseek.com/v1/tools/search` and listing `DEEPSEEK_API_KEY` in `credential_env_names`.
 
 ### Context and trajectory analysis
 
-The following settings have no corresponding environment variables.
+No environment variables exist for these keys.
 
 | YAML key | Default | Type, values, and effect |
 | --- | --- | --- |
-| `context.warn_threshold_pct` | `0.5` | Number; from `0` to `1`, representing the fraction of the context window in use. When usage reaches the threshold, the agent is told once that context usage is high, and again only after usage has dropped below the threshold and reached it again. The default threshold is 50%; this does not change when automatic compaction is triggered |
-| `trajectory.verify_commands` | Built-in list of common test and check commands | String; comma-separated command terms that trajectory analysis uses to identify verification operations, such as `"pytest,ruff,npm test"`. A custom value replaces the entire list. This affects only analysis categories; it does not run the commands |
+| `context.warn_threshold_pct` | `0.5` | Number, `0`–`1`; fraction of the context window at which the agent receives a high-usage notice (re-triggers only after dropping below and crossing again). Default 50%; does not alter automatic compaction |
+| `trajectory.verify_commands` | Built-in list of common test/check commands | String; comma-separated command terms (e.g. `"pytest,ruff,npm test"`) used to classify verification actions in trajectory analysis. Replaces the entire list; does not execute commands |
 
 ### Notifications
 
-The following keys are all booleans, default to `true`, and have no corresponding environment variables. They control TUI event notifications.
+All keys below are booleans defaulting to `true`, have no environment variables, and control TUI notifications:
 
 | YAML key | Effect |
 | --- | --- |
-| `notifications.enabled` | Master switch for event notifications |
+| `notifications.enabled` | Master switch for notifications |
 | `notifications.delivery.desktop` | Show desktop notifications |
-| `notifications.delivery.sound` | Play a sound |
-| `notifications.suppress_when_focused` | Suppress notifications while iCode has focus |
+| `notifications.delivery.sound` | Play notification sound |
+| `notifications.suppress_when_focused` | Suppress notifications while iCode is focused |
 | `notifications.events.approval_required` | Notify when approval is required |
-| `notifications.events.ask_user` | Notify when the agent needs input |
-| `notifications.events.turn_complete` | Notify when the agent completes a task |
-| `notifications.events.turn_error` | Notify when the agent encounters an error |
+| `notifications.events.ask_user` | Notify when the agent asks a question |
+| `notifications.events.turn_complete` | Notify when a turn completes |
+| `notifications.events.turn_error` | Notify when a turn fails |
 
-To send a notification, the master switch, the corresponding event switch, and at least one delivery method must be enabled, and notifications must not be suppressed because iCode has focus. Turning off the master switch does not clear the other choices.
+A notification fires only when the master switch, the event switch, and at least one delivery method are enabled and iCode is not suppressed by focus. Turning off the master switch preserves individual settings.
 
 ### Diagnostics and telemetry
 
-**Raw HTTP logs may contain plaintext API keys, full prompts, and model responses.** Enable this only after confirming where the data will go and who can access it. After troubleshooting, turn off diagnostic options you no longer need and restart iCode.
+**Raw HTTP logs may contain full conversations and plaintext credentials.** Enable only while troubleshooting. See [Diagnostics settings](../guides/configuration/settings.md#diagnostics).
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
-| `log.raw_http_capture` | `CHRYS_DEBUG_LLM_RAW_HTTP_LOG` | `false` | Boolean; write raw model HTTP requests and responses to `llm_raw_http.jsonl` in the current session directory |
+| `log.raw_http_capture` | `CHRYS_DEBUG_LLM_RAW_HTTP_LOG` | `false` | Boolean; write raw model HTTP requests and responses to `llm_raw_http.jsonl` in the session directory |
 | `otel.enabled` | `CHRYS_OTEL` | `false` | Boolean; enable OpenTelemetry export |
-| `otel.endpoint` | `CHRYS_OTEL_ENDPOINT` | Unset | String; telemetry collector endpoint. With no endpoints configured, only traces and logs are saved locally. Standard OTLP endpoint environment variables take precedence over this setting. Configuring an endpoint stops local storage, with no local fallback if export fails |
-| `otel.sensitive_data` | `CHRYS_OTEL_SENSITIVE_DATA` | `false` | Boolean; additionally record prompts, model responses, tool arguments, and tool results, which may contain private information. Enable this only after confirming where the data will go and who can access it |
+| `otel.endpoint` | `CHRYS_OTEL_ENDPOINT` | Unset | String; telemetry collector endpoint. Without any endpoint, traces and logs save locally; standard `OTEL_*` variables take precedence. Configuring an endpoint disables local storage with no fallback on failure |
+| `otel.sensitive_data` | `CHRYS_OTEL_SENSITIVE_DATA` | `false` | Boolean; include prompts, model responses, tool arguments, and results (may contain private data) |
 
-For data storage locations, collector connections, authentication, and metric queries, see the [OpenTelemetry reference](./opentelemetry.md).
+See the [OpenTelemetry reference](./opentelemetry.md) for full details.
 
 ## Source precedence
 
-Each key is resolved independently in the following order, using the first valid value. Working directory settings must also meet the restrictions under [Working-directory settings](#working-directory-settings).
+Each key resolves independently to the first valid value in this order (working-directory values must also satisfy [Working-directory settings](#working-directory-settings)):
 
 | Priority | Source |
 | --- | --- |
-| 1 | Explicit choices in the current session, command-line arguments, or behavior fixed by the launch command |
-| 2 | Environment variables already present when the process starts |
-| 3 | Working directory settings that are enabled and permitted to apply |
+| 1 | Explicit in-session choice, CLI flags, or entry-point fixed behavior |
+| 2 | Environment variables present at process startup |
+| 3 | Enabled and permitted working-directory settings |
 | 4 | User settings |
 | 5 | Built-in defaults |
 
-iCode does not load or migrate `.env` files from the working directory or user configuration directory. Set any variables you still need from those files in the environment that launches iCode, then restart iCode. This includes provider API keys, proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`), OpenTelemetry variables (`OTEL_*`), and variables referenced by placeholders such as `{{MCP_API_TOKEN}}` in MCP headers or `{{MY_GATEWAY_TOKEN}}` in model `extra_headers`. Write user settings in the user `settings.yaml`, and working directory settings in `.chrys/settings.yaml`.
+iCode does not load `.env` files from the working or configuration directory. Export API keys, proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`), `OTEL_*` variables, and placeholder variables in the launch environment and restart iCode.
 
 ## Value syntax and invalid values
 
-These are the general rules for values in settings files and environment variables. For per-key constraints such as limits and the meaning of `null`, see the “Type, values, and effect” column under [Settings keys](#settings-keys).
-
-- Write booleans as `true` or `false` in YAML. Corresponding environment variables accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`, case-insensitively. Exceptions where an environment variable has the opposite meaning or accepts only a specific spelling are noted in the relevant row.
-- Write integers as numbers. For keys with stated limits, out-of-range values are adjusted to the boundary; keys that explicitly prohibit negative values reject them. Special meanings of `0` or negative values, such as disabling a feature or removing a limit, follow the relevant row.
-- Omitted keys and empty strings generally do not provide an override. To remove a setting from a file, delete the key. A value from another source may still apply afterward (see [Source precedence](#source-precedence)).
-- Keys whose type is “Integer or `null`” accept `null`, with the meaning described in the relevant row. User settings and working directory files handle `null` differently; see [Working-directory settings](#working-directory-settings).
-- Unknown keys are reported and do not take effect. Most invalid values are ignored and reported, and resolution continues with lower-priority sources. For example, if an environment variable is invalid but user settings contain a valid value, the user setting is used. Six keys behave differently: `approval.default_mode`, `approval.auto_review`, `tools.result.ceiling_tokens`, `log.raw_http_capture`, `otel.sensitive_data`, and `mutations.trace.fsatrace_path`. Once resolution encounters an invalid value for one of these keys, it immediately uses the built-in default and stops, without falling back to lower-priority sources. For example, an unrecognized approval mode uses the default `manual`.
+- **Booleans**: write `true` or `false` in YAML. Environment variables accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` (case-insensitive; exceptions are noted per key).
+- **Integers**: out-of-range values on bounded keys are clamped; keys disallowing negatives reject them. Special meanings of `0` or negative values are noted per key.
+- **Omitted/empty values**: omitted keys and empty strings generally do not override. Delete a key from a file to clear that layer (lower-priority sources may still apply).
+- **`null`**: accepted on "Integer or `null`" keys; `null` in a working-directory file does not override.
+- **Unknown and invalid values**: unknown keys are reported and ignored. Most invalid values are ignored so resolution continues to lower-priority sources. However, security-, approval-, and sensitive-logging-related keys (`approval.default_mode`, `approval.auto_review`, `tools.result.ceiling_tokens`, `log.raw_http_capture`, and `otel.sensitive_data`) fall back directly to their built-in safe defaults on an invalid value without checking lower-priority sources.
 
 ## Working-directory settings
 
-Working directory settings are not loaded by default. First enable them in the user `settings.yaml`, or turn on “Load working directory settings” under “Settings → Safety” in the TUI:
+Working-directory settings are disabled by default. Enable them in user `settings.yaml` (or in TUI under "Settings → Safety → Load working directory settings"):
 
 ```yaml
 workdir:
   config_enabled: true
 ```
 
-Once enabled, working directory settings apply to the working directories you open. Working directory files can configure only the keys in the following table.
-
-For keys with restrictions on the direction of an override, working directory values are accepted only in the direction listed in the table. The comparison uses the value in user YAML, or the built-in default if the user has not set one. For `llm.retry.max_transient`, an unset or `null` user value uses the default for the launch command as the comparison baseline. Keys without a direction restriction use the working directory value directly. Environment variables are not part of this comparison, but still take precedence over working directory settings. A `null` value in a working directory file does not provide an override.
+Working-directory files may only set the keys below. Keys with an override direction are checked against user YAML (or the built-in default—or entry-point default for `llm.retry.max_transient`—if unset). Environment variables are excluded from this check and always take precedence.
 
 | Key allowed in working directory settings | Allowed override direction |
 | --- | --- |
-| `llm.retry.max_transient` | Can only reduce or maintain the retry count |
-| `tools.result.ceiling_tokens` | Can only lower or maintain the result length limit. `0` means unlimited and is the least restrictive value; a working directory can use `0` only when the user setting is already `0` |
-| `session.title.auto` | Can disable automatic titles; cannot re-enable them if the user has disabled them |
-| `mutations.parallel_implicit_tools` | Can disable parallel execution; cannot re-enable it if the user has disabled it |
-| `mutations.coordination.enabled` | Can enable distinguishing changes across sessions; cannot disable it if the user has enabled it |
-| `workspace.change_notice.enabled` | Can enable change notices; cannot disable them if the user has enabled them |
-| `workspace.change_notice.max_entries` | Can override within the range `1`–`100` |
-| `context.warn_threshold_pct` | Can override within the range `0`–`1` |
-| `trajectory.verify_commands` | Can replace the verification command list |
+| `llm.retry.max_transient` | Reduce or keep the retry count only |
+| `tools.result.ceiling_tokens` | Lower or keep the limit only (`0` for unlimited is allowed only if user settings already set `0`) |
+| `session.title.auto` | Disable only; cannot re-enable if disabled by user |
+| `mutations.parallel_implicit_tools` | Disable only; cannot re-enable if disabled by user |
+| `mutations.coordination.enabled` | Enable only; cannot disable if enabled by user |
+| `workspace.change_notice.enabled` | Enable only; cannot disable if enabled by user |
+| `workspace.change_notice.max_entries` | Override within `1`–`100` |
+| `context.warn_threshold_pct` | Override within `0`–`1` |
+| `trajectory.verify_commands` | Replace the verification command list |
 
-Web tool keys (`tools.web_search.*`, `tools.web_fetch.*`, and `tools.web_egress.*`) are not in this table, so a working directory cannot turn on web search or widen where web tools may connect.
+Web tool keys (`tools.web_search.*`, `tools.web_fetch.*`, `tools.web_egress.*`) are excluded, so a working directory cannot enable web search or expand network access.
 
-For example, write the following in `.chrys/settings.yaml` in the working directory:
+Example (`.chrys/settings.yaml`):
 
 ```yaml
 llm:
@@ -241,22 +222,20 @@ llm:
     max_transient: 3
 ```
 
-After enabling working directory settings and reloading, if the user has not set a retry count, the working directory’s `3` retries apply. If user YAML already sets `1`, the working directory’s `3` is rejected and `1` still applies. A valid value in the startup environment always takes precedence.
-
-iCode reports and ignores disallowed working directory keys, values that exceed override restrictions, and unknown keys, while continuing to apply other valid settings.
+If user settings omit retries, `3` applies; if user YAML sets `1`, `3` is rejected and `1` remains. Disallowed keys, out-of-policy values, and unknown keys are reported and ignored while other valid keys still apply.
 
 ## Differences between launch commands
 
 | Launch command | Behavior related to settings files |
 | --- | --- |
-| `icode` (TUI) | Uses interface, input, and notification settings; the default agent comes from `agent.default_profile` |
-| `icode run` | Always bypasses approval and does not wait for user answers; the default approval mode and question timeout settings do not change these behaviors |
-| `icode acp` | Agent Client Protocol (ACP) server; the initial agent and approval mode are determined by `--agent` and `--approval`, defaulting to `Code` and `manual`, respectively. Questions wait indefinitely by default; set a timeout with `--ask-user-timeout` |
-| `icode serve` | Hosts the TUI in a browser; configuration files and environment variables come from the machine running the iCode service |
+| `icode` (TUI) | Uses interface, input, and notification settings; default agent from `agent.default_profile` |
+| `icode run` | Always bypasses approval and never waits for user input; ignores default approval mode and question timeout |
+| `icode acp` | Initial agent and approval mode come from `--agent` and `--approval` (default `Code`, `manual`); questions wait indefinitely unless `--ask-user-timeout` is set |
+| `icode serve` | Serves the TUI in a browser; reads config files and environment variables from the host running the service |
 
 ## When a setting does not take effect
 
-1. Confirm that the settings file is in the correct location and that you have saved it and run `/reload` (or restarted iCode for settings the summary says need a restart or the next launch).
-2. Check for a higher-priority source. Deleting a key from YAML does not clear values from other sources.
-3. For working directory settings, confirm that loading is enabled in user settings and that the key and override direction meet the restrictions.
-4. Check the messages iCode reports at startup. For how invalid values and unknown keys are handled, see [Value syntax and invalid values](#value-syntax-and-invalid-values); for directory-related messages, check [File locations and format](#file-locations-and-format).
+1. Verify the file path, save, and run `/reload` (or restart for startup-only settings).
+2. Check for higher-priority sources (environment variables or CLI flags).
+3. For working-directory settings, verify loading is enabled in user settings and the key/direction is allowed.
+4. Check startup or `/reload` warnings against [Value syntax and invalid values](#value-syntax-and-invalid-values).

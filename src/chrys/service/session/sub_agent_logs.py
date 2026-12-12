@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from chrys.foundation.errors import format_exception_log_summary, redact_single_line_log_text
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import (
     SecureFileError,
@@ -53,6 +54,15 @@ _ACP_HMAC_KEY_BYTES = 32
 _ACP_RING_ITEMS = 500
 _ACP_RING_BYTES = 256 * 1024
 _ACP_ATTEMPT_ITEMS = 50
+_AUDIT_ERROR_CODES = {
+    "aborted": "sub_agent_aborted",
+    "cancelled": "cancelled",
+    "cascade_aborted": "cascade_aborted",
+    "failed": "sub_agent_failed",
+    "orphaned": "process_terminated",
+    "paused": "sub_agent_paused",
+    "setup_failed": "setup_failed",
+}
 # Read ceilings for owner-VERIFIED artifacts. Owner verification proves the
 # file is same-uid, but a same-uid ACP child is UNTRUSTED (it may plant a
 # huge/sparse record), so restore/fork reads must be bounded to stop one
@@ -197,7 +207,6 @@ class SubAgentSessionLogWriter:
         state: dict[str, Any] | None = None,
         result: str = "",
         failure_reason: str = "",
-        last_error: str = "",
         ended: bool = False,
         acp_state: dict[str, Any] | None = None,
     ) -> bool:
@@ -214,7 +223,6 @@ class SubAgentSessionLogWriter:
                     state=state,
                     result=result,
                     failure_reason=failure_reason,
-                    last_error=last_error,
                     ended=ended,
                     acp_state=acp_state,
                 )
@@ -230,7 +238,11 @@ class SubAgentSessionLogWriter:
                             cancelled = True
                     write_task.result()
             except Exception as exc:
-                logger.warning("Failed to write sub-agent audit log %s: %s", path.name, exc)
+                logger.warning(
+                    "Failed to write sub-agent audit log %s: %s",
+                    redact_single_line_log_text(path.name),
+                    format_exception_log_summary(exc),
+                )
                 if cancelled:
                     raise asyncio.CancelledError from exc
                 if self._runner == "acp":
@@ -248,12 +260,13 @@ class SubAgentSessionLogWriter:
         state: dict[str, Any] | None,
         result: str,
         failure_reason: str,
-        last_error: str,
         ended: bool,
         acp_state: dict[str, Any] | None,
     ) -> dict[str, Any]:
         serialized_state = serialize_state(state or {}) if self._runner == "kernel" else {}
         now = _utc_now()
+        error_code = failure_reason or _AUDIT_ERROR_CODES.get(status, "")
+        keep_result_preview = status == "completed" and not error_code
         meta = {
             "schema_version": 1,
             "runner": self._runner,
@@ -267,12 +280,13 @@ class SubAgentSessionLogWriter:
             "agent_display_name": self._agent_display_name,
             "status": status,
             "failure_reason": failure_reason,
-            "last_error": last_error,
+            # Keep the audit field for existing readers, with a code in place of error text.
+            "last_error": error_code,
             "created_at": self._created_at,
             "updated_at": now,
             "ended_at": now if ended else "",
             "prompt_preview": self._prompt_preview,
-            "result_preview": preview_text(result),
+            "result_preview": preview_text(result) if keep_result_preview else "",
             "message_count": len(serialized_state.get("messages", [])),
             "tool_call_count": self._stats.tool_call_count,
             "total_tokens": self._stats.total_tokens,
@@ -817,11 +831,12 @@ class SubAgentSessionArtifactService:
             if invocation_id not in pending_ids and (invocation_id in backlink_ids or path.name in backlink_files):
                 return False
             now = _utc_now()
+            reason = _AUDIT_ERROR_CODES["orphaned"]
             meta.update(
                 {
                     "status": "orphaned",
-                    "failure_reason": "process_terminated",
-                    "last_error": "process terminated before sub-agent wrote a terminal audit status",
+                    "failure_reason": reason,
+                    "last_error": reason,
                     "updated_at": now,
                     "ended_at": now,
                 }

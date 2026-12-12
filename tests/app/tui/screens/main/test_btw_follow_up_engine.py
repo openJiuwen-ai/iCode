@@ -11,7 +11,16 @@ import pytest
 from textual import events
 from textual.widgets import Button, Static
 
-from chrys.app.tui.widgets.btw import BtwAnswer, BtwFollowUpInput, BtwInputRow, BtwPanel, BtwQuestion, BtwThinking
+from chrys.app.tui.widgets.btw import (
+    BtwAnswer,
+    BtwFollowUpInput,
+    BtwInputRow,
+    BtwPage,
+    BtwPanel,
+    BtwQuestion,
+    BtwThinking,
+)
+from chrys.foundation.events.types import SideQuestionHistoryRequested
 from chrys.orchestration.engine import side_questions
 from chrys.service.hooks.schema import HookDecision
 from chrys.service.session.side_questions import BTW_FILE_NAME, load_side_questions
@@ -1001,8 +1010,6 @@ async def test_dequeued_follow_up_scrolls_card_to_bottom_after_long_first_answer
 ) -> None:
     """When Q1 completes with a long answer and queued Q2 starts (hiding #btw-queued),
     the card must automatically scroll to bring Q2 and Thinking... into view at the bottom."""
-    from chrys.app.tui.widgets.btw import BtwPage
-
     r1_entered = asyncio.Event()
     r1_release = asyncio.Event()
     r2_entered = asyncio.Event()
@@ -1088,3 +1095,205 @@ async def test_dequeued_follow_up_scrolls_card_to_bottom_after_long_first_answer
             r1_release.set()
             r2_release.set()
             await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()), return_exceptions=True)
+
+
+async def test_bare_btw_is_no_op_when_card_shows_thread(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entering bare /btw while the card already shows a thread leaves page, scroll, draft, DOM, and focus intact."""
+    long_first = "\n\n".join(
+        f"Paragraph {index}: detailed explanation for the first side question." for index in range(25)
+    )
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        return long_first if question == "First?" else f"Answer to {question}"
+
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(100, 32)) as session:
+        panel = session.main.query_one(BtwPanel)
+        page = panel.query_one(BtwPage)
+        composer = panel.query_one(BtwFollowUpInput)
+        position = panel.query_one("#btw-position", Static)
+
+        session.chat.load_text("/btw First?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: not panel.running and str(position.content) == "1/1" and page.max_scroll_y > 0,
+            pilot=session.pilot,
+            description="first thread completed and scrollable",
+        )
+
+        session.chat.load_text("/btw Second?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: not panel.running and str(position.content) == "2/2",
+            pilot=session.pilot,
+            description="second thread completed",
+        )
+
+        await click_when_settled(session.pilot, "#btw-previous")
+        await wait_for(
+            lambda: str(position.content) == "1/2" and page.max_scroll_y > 0,
+            pilot=session.pilot,
+            description="navigated back to first thread",
+        )
+
+        page.scroll_to(y=0, animate=False)
+        await wait_for(lambda: page.scroll_y == 0, pilot=session.pilot, description="scrolled to top of first thread")
+        composer.load_text("unsent follow-up")
+
+        original_request_id = panel.request_id
+        original_questions = [m for m in panel.query(BtwQuestion) if not m._pruning]
+        original_answers = [m for m in panel.query(BtwAnswer) if not m._pruning]
+        assert len(original_questions) == 1
+        assert len(original_answers) == 1
+
+        history_requests: list[SideQuestionHistoryRequested] = []
+
+        async def record_history_request(event: SideQuestionHistoryRequested) -> None:
+            history_requests.append(event)
+
+        await session.bus.subscribe(SideQuestionHistoryRequested, record_history_request)
+        session.chat.focus()
+        await wait_for(lambda: session.chat.has_focus, pilot=session.pilot, description="main input focused")
+
+        session.chat.load_text("/btw")
+        session.bar.submit_input()
+        await wait_for(lambda: session.chat.text == "", pilot=session.pilot, description="bare /btw consumed")
+        await session.pilot.pause()
+
+        assert history_requests == []
+        assert panel.display
+        assert panel.request_id == original_request_id
+        assert str(position.content) == "1/2"
+        assert [m for m in panel.query(BtwQuestion) if not m._pruning] == original_questions
+        assert [m for m in panel.query(BtwAnswer) if not m._pruning] == original_answers
+        assert page.scroll_y == 0
+        assert composer.text == "unsent follow-up"
+        assert session.chat.has_focus
+
+
+async def test_bare_btw_is_no_op_when_card_shows_interrupted_first_question(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entering bare /btw while an interrupted first question (0 saved entries) is open keeps the card intact."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_answer(
+        _profile: ModelProfile,
+        *,
+        session_id: str,
+        session_dir: Path | None,
+        question: str,
+        context: str,
+        reminders: Sequence[str] = (),
+        thread_history: Sequence[SideQuestionEntry] = (),
+    ) -> str:
+        entered.set()
+        await release.wait()
+        return "unreachable"
+
+    monkeypatch.setattr(side_questions, "answer_side_question", fake_answer)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(100, 32)) as session:
+        panel = session.main.query_one(BtwPanel)
+        error = panel.query_one("#btw-error", Static)
+        owner = session.engine._side_questions
+        try:
+            session.chat.load_text("/btw Interrupted first?")
+            session.bar.submit_input()
+            await wait_for(entered.is_set, pilot=session.pilot, description="first question running")
+
+            await click_when_settled(session.pilot, "#btw-follow-up-send")
+            await wait_for(
+                lambda: not panel.running and panel.display and error.display,
+                pilot=session.pilot,
+                description="first question interrupted on open card",
+            )
+
+            original_request_id = panel.request_id
+            original_questions = [m for m in panel.query(BtwQuestion) if not m._pruning]
+            assert len(original_questions) == 1
+
+            history_requests: list[SideQuestionHistoryRequested] = []
+
+            async def record_history_request(event: SideQuestionHistoryRequested) -> None:
+                history_requests.append(event)
+
+            await session.bus.subscribe(SideQuestionHistoryRequested, record_history_request)
+            session.chat.load_text("/btw")
+            session.bar.submit_input()
+            await wait_for(lambda: session.chat.text == "", pilot=session.pilot, description="bare /btw consumed")
+            await session.pilot.pause()
+
+            assert history_requests == []
+            assert panel.display
+            assert panel.request_id == original_request_id
+            assert error.display
+            assert [m for m in panel.query(BtwQuestion) if not m._pruning] == original_questions
+        finally:
+            release.set()
+            await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()), return_exceptions=True)
+
+
+async def test_bare_btw_retries_when_card_shows_history_read_failed_notice(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the card is open only on a history-read-failed notice (no thread), bare /btw still retries loading."""
+    side = SideAnswer(answer="Saved answer.")
+    side.release.set()
+    monkeypatch.setattr(side_questions, "answer_side_question", side)
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, size=(100, 32)) as session:
+        panel = session.main.query_one(BtwPanel)
+        error = panel.query_one("#btw-error", Static)
+        owner = session.engine._side_questions
+
+        session.chat.load_text("/btw Saved?")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: not panel.running and shown_answer(panel) == "Saved answer.",
+            pilot=session.pilot,
+            description="saved question completed",
+        )
+        await asyncio.gather(*tuple(owner._run_tasks | owner._commit_tasks.keys()))
+
+        await click_when_settled(session.pilot, "#btw-close")
+        await wait_for(lambda: not panel.display, pilot=session.pilot, description="card closed")
+
+        # Simulate a cold read failure with no cached memory entries so the card opens on the notice page.
+        owner._memory_entries = ()
+        original_load = side_questions.load_side_questions
+
+        def fail_load(directory: Path, session_id: str) -> tuple[SideQuestionEntry, ...]:
+            raise OSError("disk read failed")
+
+        monkeypatch.setattr(side_questions, "load_side_questions", fail_load)
+        session.chat.load_text("/btw")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: panel.display and error.display and not panel.thread_id,
+            pilot=session.pilot,
+            description="history read failed notice shown",
+        )
+
+        # Once disk reading recovers, bare /btw from the notice card retries and loads the saved thread.
+        monkeypatch.setattr(side_questions, "load_side_questions", original_load)
+        session.chat.load_text("/btw")
+        session.bar.submit_input()
+        await wait_for(
+            lambda: bool(panel.thread_id) and not error.display and shown_answer(panel) == "Saved answer.",
+            pilot=session.pilot,
+            description="bare /btw retried history load from notice card",
+        )

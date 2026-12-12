@@ -269,15 +269,17 @@ class SettingsDialog(BaseDialog[None]):
         self.commit_pending()
         self._ports.on_dialog_closed()
 
-    def commit_pending(self) -> None:
+    def commit_pending(self, *, allow_confirm: bool = False) -> None:
         """Commit edits the controls have not reported yet (text being typed).
 
         Called on close, and by the app before it exits with this dialog on
         top: Ctrl+Q is an app-level priority binding, and by the time the
-        dialog unmounts its rows are already gone.
+        dialog unmounts its rows are already gone. With *allow_confirm* false
+        (the default on close/quit), edits that require confirmation are
+        discarded instead of opening a modal during teardown.
         """
         for row in self.rows():
-            row.commit_pending()
+            row.commit_pending(allow_confirm=allow_confirm)
 
     def action_close(self) -> None:
         self.dismiss(None)

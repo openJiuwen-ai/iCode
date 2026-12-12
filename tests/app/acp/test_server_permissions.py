@@ -649,8 +649,8 @@ async def test_session_teardown_cancelled_during_wait_release_still_clears_cance
 
     assert server._permission_cancel_tombstones == set()
     assert server._input_cancel_tombstones == set()
-    assert manager.closed_sessions == []
-    assert manager.deleted_sessions == []
+    assert manager.closed_sessions == (["s1"] if lifecycle == "close" else [])
+    assert manager.deleted_sessions == ([(None, "s1")] if lifecycle == "delete" else [])
 
 
 @pytest.mark.anyio

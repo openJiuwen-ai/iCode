@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import ClassVar
 
@@ -32,6 +33,7 @@ def _startup_app(
     cls: type[StartupApp] = StartupApp,
     *,
     agent_registry: AgentProfileRegistry | None = None,
+    idle_mutation_cleanup: Callable[[], None] | None = None,
 ) -> StartupApp:
     return cls(
         EventBus(),
@@ -39,6 +41,7 @@ def _startup_app(
         settings=Settings(),
         state_store=JsonFileStateStore(root),
         agent_registry=agent_registry if agent_registry is not None else EmptyAgentRegistry(),  # type: ignore[arg-type]
+        idle_mutation_cleanup=idle_mutation_cleanup,
         show_startup_loading=True,
         gc_freeze_enabled=False,
     )
@@ -157,12 +160,16 @@ async def test_exit_requested_at_startup_refresh_stops_further_startup(tmp_path:
             main_builds.append(self._exit)
             return super()._build_main_screen()
 
-        async def _start_engine(self, profile, screen) -> None:
+        async def _start_engine(self, profile, screen) -> bool:
             engine_starts.append(self._exit)
+            return True
 
     registry = AgentProfileRegistry()
     registry.register(AgentProfile(name="Code"))
-    app = _startup_app(tmp_path, ExitAtRefresh, agent_registry=registry)
+    cleanups: list[str] = []
+    app = _startup_app(
+        tmp_path, ExitAtRefresh, agent_registry=registry, idle_mutation_cleanup=lambda: cleanups.append("cleanup")
+    )
     async with app.run_test():
         task = app._startup_task
         assert task is not None
@@ -178,6 +185,7 @@ async def test_exit_requested_at_startup_refresh_stops_further_startup(tmp_path:
     assert exit_states == [(True, True, False)]
     assert main_builds == ([] if exit_at_refresh == 1 else [False])
     assert engine_starts == []
+    assert cleanups == []
     assert task.done()
     assert not task.cancelled()
 
@@ -194,3 +202,38 @@ async def test_deferred_screen_error_reaches_textual_crash_handling(tmp_path: Pa
             assert task is not None
             await wait_for(task.done, description="failed deferred main screen construction")
             await task
+
+
+@pytest.mark.parametrize("outcome", ["opened", "not-opened", "exit-while-starting"])
+async def test_idle_mutation_cleanup_runs_once_the_startup_session_is_open(tmp_path: Path, outcome: str) -> None:
+    starting = asyncio.Event()
+    opened = asyncio.Event()
+    calls: list[str] = []
+
+    class HeldEngineStart(StartupApp):
+        async def _start_engine(self, profile, screen) -> bool:
+            starting.set()
+            await opened.wait()
+            return outcome == "opened"
+
+    registry = AgentProfileRegistry()
+    registry.register(AgentProfile(name="Code"))
+    app = _startup_app(
+        tmp_path, HeldEngineStart, agent_registry=registry, idle_mutation_cleanup=lambda: calls.append("cleanup")
+    )
+    async with app.run_test():
+        task = app._startup_task
+        assert task is not None
+        await wait_for(
+            lambda: starting.is_set() or task.done(),
+            description="the agent starting",
+            timeout=MAIN_SCREEN_BUILD_TIMEOUT,
+        )
+        assert starting.is_set()
+        assert calls == []
+        if outcome == "exit-while-starting":
+            app.exit()
+        else:
+            opened.set()
+            await task
+    assert calls == (["cleanup"] if outcome == "opened" else [])

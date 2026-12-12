@@ -439,16 +439,24 @@ def create_mcp_client_span(
     with trace.use_span(
         span=span,
         end_on_exit=True,
-        record_exception=True,
-        set_status_on_exception=True,
+        record_exception=False,
+        set_status_on_exception=False,
     ) as current_span:
-        yield current_span
+        try:
+            yield current_span
+        except Exception as exc:
+            # The SDK exposes the recorded attributes. Preserve an explicit
+            # classification when the call site raises a wrapper exception.
+            span_attributes = getattr(current_span, "attributes", None)
+            if not isinstance(span_attributes, Mapping) or OtelAttr.ERROR_TYPE not in span_attributes:
+                set_mcp_span_error(current_span, type(exc).__name__)
+            raise
 
 
-def set_mcp_span_error(span: trace.Span, error_type: str, description: str | None = None) -> None:
-    """Set MCP span error status and ``error.type``."""
+def set_mcp_span_error(span: trace.Span, error_type: str) -> None:
+    """Set MCP span error status and type without exporting the exception message."""
     span.set_attribute(OtelAttr.ERROR_TYPE, error_type)
-    span.set_status(trace.StatusCode.ERROR, description=description)
+    span.set_status(trace.StatusCode.ERROR)
 
 
 def _serialize_tool_definitions(tools: Any) -> str | None:

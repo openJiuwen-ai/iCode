@@ -203,10 +203,10 @@ async def test_range_note_too_long_for_its_line_shows_only_the_discarded_turns(t
     english = locale == "en"
     short = "Discard turns 17–20" if english else "撤回第 17–20 轮"
     full = short + ("; checked files go back to before turn 17" if english else "，勾选的文件改回第 17 轮之前的内容")
-    async with host.run_test(size=(60, 30)) as pilot:
+    async with host.run_test(size=(50, 30)) as pilot:
         await wait_for(lambda: modal._content_ready, pilot=pilot, description="undo dialog ready")
         note = modal.query_one("#rollback-range-note", Static)
-        assert Text(full).cell_len > note.content_region.width
+        assert Text(short).cell_len <= note.content_region.width < Text(full).cell_len
         assert rich_plain(note.render()) == short
         assert note.region.height == 1
         await resize_when_settled(pilot, 120, 30)

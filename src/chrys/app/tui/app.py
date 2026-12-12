@@ -15,6 +15,7 @@ import contextlib
 import inspect
 import logging
 import os
+from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -100,6 +101,7 @@ from chrys.foundation.config.settings import (
 )
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle, load_settings
 from chrys.foundation.config.spec import SettingOrigin, Source
+from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import Error, Warning
 from chrys.foundation.i18n import Localizer, MessageRef, msg
@@ -311,6 +313,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         gc_freeze_enabled: bool | None = None,
         gc_freeze_measure_counts: bool = False,
         update_check: UpdateCheck | None = None,
+        idle_mutation_cleanup: Callable[[], None] | None = None,
         show_startup_loading: bool = False,
         terminal_report: TerminalReport | None = None,
     ) -> None:
@@ -382,6 +385,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         # subsequent crashes append (so cascading teardown errors survive).
         self._crash_log_initialized = False
         self._startup_task: asyncio.Task[None] | None = None
+        self._idle_mutation_cleanup = idle_mutation_cleanup
         self._update_check = update_check
         self._update_check_task: asyncio.Task[None] | None = None
         self._left_behind_task: asyncio.Task[None] | None = None
@@ -1249,8 +1253,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
     async def _start_engine_after_refresh(self, profile: AgentProfile, screen: MainScreen) -> None:
         """Let the main screen paint before agent construction imports its tools."""
         if await self._wait_for_startup_refresh():
-            await self._start_engine(profile, screen)
+            opened = await self._start_engine(profile, screen)
             await self._publish_startup_warnings()
+            # Only once the session asked for is open: cleanup must not prune its file backups.
+            if opened and self._idle_mutation_cleanup is not None:
+                self._idle_mutation_cleanup()
 
     async def _publish_startup_warnings(self, *, defer_migration_notice: bool = False) -> None:
         warnings, self._startup_warnings = self._startup_warnings, []
@@ -1318,8 +1325,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             await self._bus.publish(w)
         self._deferred_settings_warnings.clear()
 
-    async def _start_engine(self, profile: AgentProfile, screen: MainScreen) -> None:
-        """Start the backend without holding Textual's mount path."""
+    async def _start_engine(self, profile: AgentProfile, screen: MainScreen) -> bool:
+        """Start the backend without holding Textual's mount path.
+
+        Returns whether it started, with the session the launch asked for, if any.
+        """
         restoring_session = bool(self._startup_session_id)
         try:
             while self._startup_session_id:
@@ -1328,7 +1338,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 if problem is None:
                     self._startup_session_id = ""
                     self._deferred_settings_warnings.clear()
-                    return
+                    return True
                 screen.cancel_startup_session_restore()
                 screen.set_startup_agent_loading(True)
                 await self._engine.reset_after_failed_startup_restore()
@@ -1347,6 +1357,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                     workspace=Workspace.from_cwd(self._startup_workspace_cwd),
                     workspace_snapshot=self._startup_workspace_snapshot,
                 )
+            return not restoring_session
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1357,17 +1368,20 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 if isinstance(exc, MissingWorkspacePrimary):
                     message = _workspace_restart_message(self.localizer, message, restoring_session=restoring_session)
                 self.exit(return_code=1, message=message)
-                return
+                return False
             if screen.is_startup_agent_loading():
                 screen.set_startup_agent_loading(False)
                 self._show_startup_failure(screen, exc)
             logger.exception("Engine startup failed")
+            return False
 
     async def _restore_startup_session(self, screen: MainScreen, selector: str) -> MessageRef | None:
         workspace_start = self._startup_workspace_id is not None
         screen.set_startup_agent_loading(True)
         meta = await lookup_session(self._state_store, selector, require_inactive=True)
         if isinstance(meta, MessageRef):
+            if workspace_start:
+                raise RuntimeError(render_str(self.localizer, meta))
             return meta
         await self._dismiss_startup_load_dialog_before_restore(screen)
         try:
@@ -1389,14 +1403,18 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=str(exc))
         if outcome == "restored":
             return None
-        if isinstance(outcome, Error) and outcome.code == "session_in_use":
-            return SESSION_IN_USE.bind(session_id=selector)
-        if isinstance(outcome, Error) and outcome.code == "session_not_found":
-            return SESSION_NOT_FOUND.bind(session_id=selector)
+
+        def error_detail(error: Error) -> str:
+            return with_display_hint(
+                error.message if error.display_message is None else render_str(self.localizer, error.display_message),
+                render_str(self.localizer, error.display_hint) if error.display_hint is not None else None,
+                render=lambda message: render_str(self.localizer, message),
+            )
+
         if workspace_start:
             # --workspace never falls back to another folder or workspace: it exits.
-            if isinstance(outcome, Error) and outcome.display_message is not None:
-                raise RuntimeError(render_str(self.localizer, outcome.display_message))
+            if isinstance(outcome, Error):
+                raise RuntimeError(error_detail(outcome))
             if outcome == "declined":
                 status = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_DECLINED.bind())
                 restart = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_RESTART.bind())
@@ -1407,14 +1425,13 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                     _WORKSPACE_SESSION_RESTORE_FAILED.bind(session_id=session_short_id(meta.session_id)),
                 )
             )
+        if isinstance(outcome, Error) and outcome.code == "session_in_use":
+            return SESSION_IN_USE.bind(session_id=selector)
+        if isinstance(outcome, Error) and outcome.code == "session_not_found":
+            return SESSION_NOT_FOUND.bind(session_id=selector)
         if isinstance(outcome, Error):
             # A workspace or settings error carries its own text; the startup message still names the session.
-            error = (
-                outcome.message
-                if outcome.display_message is None
-                else render_str(self.localizer, outcome.display_message)
-            )
-            return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=error)
+            return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=error_detail(outcome))
         return _SESSION_RESTORE_FALLBACK.bind(session_id=selector)
 
     async def _dismiss_startup_load_dialog_before_restore(self, screen: MainScreen) -> None:
@@ -1635,7 +1652,7 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
     from chrys.app.update_check import for_this_copy
     from chrys.foundation.config.warnings import settings_warning_events
     from chrys.orchestration.engine.assembly import assemble_agent_engine
-    from chrys.orchestration.startup import bootstrap_runtime, configure_utf8_stdio
+    from chrys.orchestration.startup import bootstrap_runtime, configure_utf8_stdio, start_idle_mutation_cleanup
     from chrys.service.state.store import JsonFileStateStore
 
     configure_utf8_stdio()
@@ -1755,6 +1772,11 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             apply_saved_model_on_restore=not bool(args.model.strip()),
             session_title_updater=session_title_updater,
             update_check=for_this_copy(enabled=loaded.settings.update_check, served=running_under_textual_web_driver()),
+            idle_mutation_cleanup=lambda: start_idle_mutation_cleanup(
+                loaded,
+                state_store.sessions_root,
+                opened_identity=state_store.sessions_root_identity,
+            ),
             show_startup_loading=True,
             terminal_report=terminal_report,
         )

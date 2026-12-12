@@ -299,16 +299,26 @@ async def test_a_python_exception_fails_the_run_with_its_message(
 ) -> None:
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
     project = make_workdir(tmp_path)
-    write_workflow(project, "raises", RAISES)
+    draft = RAISES.replace(b"'boom'", b"'boom https://example.test/callback?token=fixture-value'")
+    write_workflow(project, "raises", draft)
     host = make_host(tmp_path, project=project)
     try:
         await confirm(host, "raises")
         result, events = await run(host, "raises", input_text="x")
-        assert (result.outcome.value, result.node_id, result.error) == ("node_failed", "fn", "ValueError: boom")
+        error = "ValueError: boom https://example.test/callback?<redacted>"
+        assert (result.outcome.value, result.node_id, result.error) == ("node_failed", "fn", error)
         states = [(e.state, e.error_class) for e in of_type(events, WorkflowNodeStateChanged)]
         assert states == [("running", ""), ("failed", "python_exception")]
         finished = of_type(events, WorkflowRunFinished)[0]
-        assert (finished.outcome, finished.node_id, finished.error) == ("node_failed", "fn", "ValueError: boom")
+        assert (finished.outcome, finished.node_id, finished.error) == ("node_failed", "fn", error)
+        failed = of_type(events, WorkflowNodeStateChanged)[-1]
+        assert failed.error == error
+        assert host.workflow_session_dir is not None
+        directory = run_dir(host.workflow_session_dir, result.run_id)
+        diagnostics = store_module.read_node_diagnostics(directory, failed.activation_id, 1)
+        assert diagnostics is not None and "Traceback" in str(diagnostics)
+        assert "fixture-value" not in str(diagnostics)
+        assert "fixture-value" not in (directory / "events.jsonl").read_text(encoding="utf-8")
     finally:
         await host.shutdown()
 
@@ -482,10 +492,10 @@ async def test_the_session_is_frozen_while_a_run_is_active(tmp_path: Path, monke
 
             await bus.publish(UserMessage(text="hello", session_id=session_id))
             await bus.publish(UserRetry(session_id=session_id))
-            await bus.publish(UserRollback(target_turn=0, session_id=session_id))
-            await bus.publish(SessionNew(session_id=session_id))
+            await bus.publish(rollback_command := UserRollback(target_turn=0, session_id=session_id))
+            await bus.publish(new_command := SessionNew(session_id=session_id))
             await bus.publish(SessionFork(session_id=session_id))
-            await bus.publish(SessionClear(session_id=session_id))
+            await bus.publish(clear_command := SessionClear(session_id=session_id))
             await bus.publish(SessionDelete(session_id=session_id))
             await bus.publish(SessionDelete(session_id=session_short_id(session_id)))  # as the TUI names it
             await bus.publish(SettingsReload(session_id=session_id))
@@ -493,23 +503,17 @@ async def test_the_session_is_frozen_while_a_run_is_active(tmp_path: Path, monke
                 WorkflowRunRequest(target=host.workflow_target("chain", new_session=True), request_id="r2")
             )
 
-            assert_display_message(of_type(events, Error)[2], "engine.rollback.workflow_active")
+            assert_display_message(rollback_command.result.error, "engine.rollback.workflow_active")
+            for command in (rollback_command, new_command, clear_command):
+                assert command.result is not None and command.result.error.code == "workflow_active"
+                assert not command.result.committed and command.result.runtime_session_id == session_id
             errors = [(e.code, e.message) for e in of_type(events, Error)]
             assert errors == [
                 ("workflow_active", "A workflow run is active. Cancel the workflow run first."),
                 ("workflow_active", "A workflow run is active. Cancel the workflow run first."),
-                ("workflow_active", "Cannot roll back while a workflow run is active. Cancel the workflow run first."),
-                (
-                    "workflow_active",
-                    "Cannot start a new session while a workflow run is active. Cancel the workflow run first.",
-                ),
                 (
                     "workflow_active",
                     "Cannot fork the session while a workflow run is active. Cancel the workflow run first.",
-                ),
-                (
-                    "workflow_active",
-                    "Cannot clear the session while a workflow run is active. Cancel the workflow run first.",
                 ),
                 (
                     "workflow_active",

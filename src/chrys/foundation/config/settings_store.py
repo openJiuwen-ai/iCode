@@ -35,7 +35,12 @@ from typing import Any, Final
 
 from chrys.foundation.config.coercion import Coerced, CoerceReason, CoerceStatus, invalid
 from chrys.foundation.config.context import EvalContext
-from chrys.foundation.config.errors import MODEL_ID_EXPECTED, ConfigValueError
+from chrys.foundation.config.errors import (
+    IDLE_CLEANUP_SAVE_REJECTED,
+    INVALID_SETTING,
+    MODEL_ID_EXPECTED,
+    ConfigValueError,
+)
 from chrys.foundation.config.process_env import process_env_snapshot
 from chrys.foundation.config.runtime_pointer import (
     MODEL_POINTER_ENV,
@@ -49,7 +54,7 @@ from chrys.foundation.config.runtime_pointer import (
     remember_file_model,
     session_model_decision,
 )
-from chrys.foundation.config.settings import DEFAULT_MAX_TRANSIENT_RETRIES, Settings
+from chrys.foundation.config.settings import DEFAULT_MAX_TRANSIENT_RETRIES, Settings, absolute_session_root
 from chrys.foundation.config.spec import (
     FILE_SOURCES,
     Apply,
@@ -70,11 +75,12 @@ from chrys.foundation.config.user_settings import (
 )
 from chrys.foundation.config.yaml_store import (
     LOCK_TIMEOUT_SECONDS,
+    project_yaml_write,
     read_yaml_doc_readonly,
     read_yaml_document,
     update_yaml_doc,
 )
-from chrys.foundation.i18n import DisplayPath, MessageRef
+from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef
 from chrys.foundation.models.workspace import path_identity
 from chrys.foundation.platform.runtime_paths import same_path
 
@@ -627,7 +633,9 @@ def load_settings(
     sealed: set[str] = set()
 
     for name, entry in specs.items():
+        checked_user = False
         for coerced, origin in _layers(name, entry, pins, source, real_process, file_layers, directory_layer):
+            checked_user |= origin.layer is Source.USER
             if coerced.status is CoerceStatus.INVALID:
                 # Working directory verdicts were already reported whole in phase one
                 # (shadowed-still-warns); consulting one here only decides.
@@ -646,6 +654,27 @@ def load_settings(
             values[name] = coerced.value
             provenance[entry.key] = origin
             break
+        # Trust-gated cleanup settings must still record an invalid or ambiguous
+        # (duplicate dotted+nested) user YAML leaf even when shadowed by ENV/pin.
+        if file_layers is not None and entry.key in IDLE_CLEANUP_SETTING_KEYS:
+            if entry.key in file_layers.duplicate_keys:
+                warnings.append(
+                    SettingsWarning(
+                        key=entry.key,
+                        origin=SettingOrigin(layer=Source.USER, path=file_layers.user_yaml_path),
+                        outcome=invalid(file_layers.user_yaml.get(entry.key), CoerceReason.DUPLICATE_YAML_KEY),
+                    )
+                )
+            elif not checked_user and entry.key in file_layers.user_yaml:
+                user_verdict = entry.coerce(file_layers.user_yaml[entry.key])
+                if user_verdict.status is CoerceStatus.INVALID:
+                    warnings.append(
+                        SettingsWarning(
+                            key=entry.key,
+                            origin=SettingOrigin(layer=Source.USER, path=file_layers.user_yaml_path),
+                            outcome=user_verdict,
+                        )
+                    )
 
     # The frontend's retry policy is a property of how Chrys was launched, not
     # a configured value, so it never appears in any file and is never saved.
@@ -782,6 +811,7 @@ class _FileLayers:
     user_yaml_path: Path
     unknown_keys: tuple[str, ...]
     trust_conflicts: tuple[str, ...]
+    duplicate_keys: frozenset[str] = frozenset()
 
     error: MessageRef | None = None
     workdir_yaml: Mapping[str, Any] = _EMPTY_MAP
@@ -830,7 +860,8 @@ def _read_file_layers(
     trust_conflicts: list[str] = []
     settings_edit(doc, on_conflict=trust_conflicts.append)
     known_keys = frozenset(entry.key for entry in specs.values())
-    values, unknown = flatten_user_doc(doc, known_keys)
+    duplicate_keys: set[str] = set()
+    values, unknown = flatten_user_doc(doc, known_keys, on_duplicate=duplicate_keys.add)
 
     workdir_yaml: Mapping[str, Any] = _EMPTY_MAP
     workdir_yaml_unknown: tuple[str, ...] = ()
@@ -857,6 +888,7 @@ def _read_file_layers(
         user_yaml_path=yaml_path,
         unknown_keys=unknown,
         trust_conflicts=tuple(trust_conflicts),
+        duplicate_keys=frozenset(duplicate_keys),
         workdir_yaml=workdir_yaml,
         workdir_yaml_unknown=workdir_yaml_unknown,
         workdir_yaml_path=workdir_yaml_path,
@@ -1212,11 +1244,188 @@ class PersistResult:
     """Dotted key → the canonical value actually stored (post-clamp)."""
 
     rejected: Mapping[str, Coerced]
-    """Dotted key → the verdict that kept the whole batch out of the file."""
+    """Dotted key → the verdict that kept the whole batch out of the file.
+
+    A policy rejection can name a key outside the patch when rewriting the
+    document would change that policy.
+    """
+
+    cleanup_confirmation: tuple[IdleCleanupPolicy, ...] = ()
+    """Cleanup scopes the write guard refused, frozen under the document lock.
+
+    An empty path means cleanup cannot run at the proposed location. It can
+    be acknowledged by the panel but cannot authorize deletion anywhere.
+    """
 
     @property
     def ok(self) -> bool:
         return not self.rejected
+
+    def require_saved(self) -> None:
+        """Raise a configuration error before a caller publishes a rejected write."""
+        if self.ok:
+            return
+        raise ConfigValueError(
+            self.cleanup_confirmation_message() or INVALID_SETTING.bind(key=DisplaySequence(tuple(self.rejected)))
+        )
+
+    def cleanup_confirmation_message(self) -> MessageRef | None:
+        if any(verdict.reason is CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED for verdict in self.rejected.values()):
+            return IDLE_CLEANUP_SAVE_REJECTED.bind(keys=DisplaySequence(tuple(self.rejected)))
+        return None
+
+
+_IDLE_CLEANUP_KEY = "mutations.snapshot.max_idle_days"
+_SESSION_ROOT_KEY = "storage.session_root_dir"
+IDLE_CLEANUP_SETTING_KEYS = frozenset({_IDLE_CLEANUP_KEY, _SESSION_ROOT_KEY})
+
+
+type IdleCleanupPolicy = tuple[int, str]
+type ConfirmedIdleCleanup = IdleCleanupPolicy | tuple[IdleCleanupPolicy, ...]
+
+
+def _has_ambiguous_idle_cleanup_keys(keys: Iterable[str]) -> bool:
+    return any(
+        key == invalid_key or key.startswith(f"{invalid_key}.")
+        for invalid_key in keys
+        for key in IDLE_CLEANUP_SETTING_KEYS
+    )
+
+
+def trusted_idle_cleanup_days(loaded: LoadedSettings) -> int:
+    """Return the retention a loaded user configuration can authorize."""
+    days = loaded.settings.mutation_snapshot_max_idle_days
+    if isinstance(days, bool) or days <= 0 or loaded.document_error is not None:
+        return 0
+    if _has_ambiguous_idle_cleanup_keys(loaded.unknown_keys) or any(
+        warning.rejected and warning.key in IDLE_CLEANUP_SETTING_KEYS and warning.origin.layer is not Source.WORKDIR
+        for warning in loaded.warnings
+    ):
+        return 0
+    root = loaded.settings.session_root_dir.strip()
+    return days if not root or absolute_session_root(root) is not None else 0
+
+
+def resolve_cleanup_sessions_target(raw_root: str) -> str:
+    """Resolve the path shown in a cleanup confirmation, even before the directory exists."""
+    from chrys.foundation.config.settings import default_session_root_dir
+    from chrys.foundation.platform.paths import real_path
+
+    root = absolute_session_root(raw_root) if raw_root.strip() else default_session_root_dir()
+    if root is None:
+        return ""
+    try:
+        return str(real_path(root / "sessions"))
+    except OSError, RuntimeError, ValueError:
+        return ""
+
+
+def _cleanup_policy_in_doc(
+    doc: Mapping[str, Any],
+    by_key: Mapping[str, SettingSpec],
+    known_keys: frozenset[str],
+    *,
+    env_source: Mapping[str, str] | None = None,
+) -> IdleCleanupPolicy:
+    """Project the policy a rewrite could enable, before verifying the opened directory."""
+    duplicate_keys: set[str] = set()
+    flat, unknown = flatten_user_doc(doc, known_keys, on_duplicate=duplicate_keys.add)
+    if _has_ambiguous_idle_cleanup_keys(unknown) or IDLE_CLEANUP_SETTING_KEYS.intersection(duplicate_keys):
+        return (0, "")
+    snapshot = process_env_snapshot()
+    if env_source is None:
+        env_source = snapshot.values if snapshot is not None else os.environ
+
+    # Resolve retention first so disabled configurations never probe the root.
+    days_entry = by_key[_IDLE_CLEANUP_KEY]
+    effective_days = 0
+    if _IDLE_CLEANUP_KEY in flat:
+        yaml_days = days_entry.coerce(flat[_IDLE_CLEANUP_KEY])
+        if yaml_days.status is CoerceStatus.INVALID:
+            return (0, "")
+        if yaml_days.usable and isinstance(yaml_days.value, int) and not isinstance(yaml_days.value, bool):
+            effective_days = yaml_days.value
+    if days_entry.env and (raw_env_days := env_source.get(days_entry.env, "")):
+        env_days = (days_entry.env_coerce or days_entry.coerce)(raw_env_days)
+        if env_days.status is CoerceStatus.INVALID:
+            return (0, "")
+        if env_days.usable and isinstance(env_days.value, int) and not isinstance(env_days.value, bool):
+            effective_days = env_days.value
+    if effective_days <= 0:
+        return (0, "")
+
+    # Resolve session root (ENV outranks user YAML, but an invalid user YAML leaf still blocks).
+    root_entry = by_key[_SESSION_ROOT_KEY]
+    effective_root = ""
+    if _SESSION_ROOT_KEY in flat:
+        yaml_root = root_entry.coerce(flat[_SESSION_ROOT_KEY])
+        if yaml_root.status is CoerceStatus.INVALID:
+            return (0, "")
+        if yaml_root.usable and isinstance(yaml_root.value, str):
+            effective_root = yaml_root.value
+    if root_entry.env and (raw_env_root := env_source.get(root_entry.env, "")):
+        env_root = (root_entry.env_coerce or root_entry.coerce)(raw_env_root)
+        if env_root.status is CoerceStatus.INVALID:
+            return (0, "")
+        if env_root.usable and isinstance(env_root.value, str):
+            effective_root = env_root.value
+    if effective_root.strip() and absolute_session_root(effective_root) is None:
+        return effective_days, ""
+    return effective_days, resolve_cleanup_sessions_target(effective_root)
+
+
+def _cleanup_policy_projections(
+    doc: Mapping[str, Any],
+    by_key: Mapping[str, SettingSpec],
+    known_keys: frozenset[str],
+) -> tuple[IdleCleanupPolicy, IdleCleanupPolicy]:
+    # Check both what the file enables on its own and the effects under this process's environment.
+    return (
+        _cleanup_policy_in_doc(doc, by_key, known_keys, env_source={}),
+        _cleanup_policy_in_doc(doc, by_key, known_keys),
+    )
+
+
+def _cleanup_policy_changes(
+    before: tuple[IdleCleanupPolicy, IdleCleanupPolicy],
+    after: tuple[IdleCleanupPolicy, IdleCleanupPolicy],
+) -> Iterator[tuple[str, IdleCleanupPolicy]]:
+    for (old_days, old_target), (days, target) in zip(before, after, strict=True):
+        if days <= 0:
+            continue
+        if not old_days or days < old_days:
+            yield _IDLE_CLEANUP_KEY, (days, target)
+        elif target != old_target:
+            yield _SESSION_ROOT_KEY, (days, target)
+
+
+def _matches_confirmed_target(target_sessions: str, confirmed_path: str) -> bool:
+    if not confirmed_path or not target_sessions:
+        return False
+    # Compare frozen target strings without re-resolving confirmed_path so retargeting
+    # an old path via symlink between confirmation and save cannot authorize the new target.
+    return os.path.normcase(target_sessions) == os.path.normcase(confirmed_path)
+
+
+def _normalize_confirmed_policies(confirmed: ConfirmedIdleCleanup | None) -> tuple[IdleCleanupPolicy, ...]:
+    if confirmed is None:
+        return ()
+    if len(confirmed) == 2 and isinstance(confirmed[0], int) and isinstance(confirmed[1], str):
+        return ((confirmed[0], confirmed[1]),)
+    return tuple(
+        (item[0], item[1])
+        for item in confirmed
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], int) and isinstance(item[1], str)
+    )
+
+
+def _confirmed_cleanup_policy(target: IdleCleanupPolicy, confirmed: ConfirmedIdleCleanup | None) -> bool:
+    if confirmed is None or target[0] <= 0 or not target[1]:
+        return False
+    return any(
+        c_days > 0 and target[0] >= c_days and _matches_confirmed_target(target[1], c_target)
+        for c_days, c_target in _normalize_confirmed_policies(confirmed)
+    )
 
 
 def persist(
@@ -1224,6 +1433,8 @@ def persist(
     *,
     remove: Iterable[str] = (),
     lock_timeout: float = LOCK_TIMEOUT_SECONDS,
+    confirmed_idle_cleanup: ConfirmedIdleCleanup | None = None,
+    review_unavailable_cleanup: bool = False,
 ) -> PersistResult:
     """Write dotted-key values into the user settings document, all or nothing.
 
@@ -1232,7 +1443,8 @@ def persist(
     a partial write would leave the document describing a state no caller ever
     asked for. Clamped values are stored at their clamped canonical — the file
     holds what will be in effect, not what was typed. ``remove`` deletes keys;
-    a batch of only removals is a legal write.
+    a batch of only removals is a legal write. Interactive callers can ask
+    to acknowledge a change even when no usable cleanup target can be resolved.
 
     An unknown key or a runtime-only (``persist=False``) key raises instead of
     rejecting: both are our-code bugs no user input can produce, exactly like
@@ -1274,6 +1486,36 @@ def persist(
     if rejected:
         return PersistResult(written={}, rejected=rejected)
     if written or removals:
+        known_keys = frozenset(by_key)
+        blocked: dict[str, Coerced] = {}
+        confirmation: list[IdleCleanupPolicy] = []
+
+        touches_cleanup = not IDLE_CLEANUP_SETTING_KEYS.isdisjoint(written.keys() | set(removals))
+
+        def policies(doc: dict[str, Any]) -> tuple[IdleCleanupPolicy, IdleCleanupPolicy]:
+            return _cleanup_policy_projections(doc, by_key, known_keys)
+
+        def _apply_guarded(doc: dict[str, Any]) -> dict[str, Any] | None:
+            import copy
+
+            patched = apply_settings_patch(copy.deepcopy(doc), written, removals)
+            before = policies(doc)
+            normalized = project_yaml_write(patched)
+            for reject_key, after in _cleanup_policy_changes(before, policies(normalized)):
+                if after[1]:
+                    if _confirmed_cleanup_policy(after, confirmed_idle_cleanup):
+                        continue
+                elif not review_unavailable_cleanup or after in _normalize_confirmed_policies(confirmed_idle_cleanup):
+                    continue
+                # An unrelated edit can retain the ambiguity that kept cleanup off.
+                # Check exactly what a fresh read will see before allowing that write.
+                if not touches_cleanup:
+                    preserved = project_yaml_write(patched, preserve_duplicates=True)
+                    if policies(preserved) == before:
+                        return preserved
+                blocked[reject_key] = invalid(written.get(reject_key), CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED)
+                confirmation.append(after)
+            return None if blocked else normalized
 
         def record_selection() -> None:
             if MODEL_POINTER_KEY in written or MODEL_POINTER_KEY in removals:
@@ -1281,10 +1523,12 @@ def persist(
 
         update_yaml_doc(
             path,
-            lambda doc: apply_settings_patch(doc, written, removals),
+            _apply_guarded,
             lock_timeout=lock_timeout,
             committed=record_selection,
         )
+        if blocked:
+            return PersistResult(written={}, rejected=blocked, cleanup_confirmation=tuple(dict.fromkeys(confirmation)))
     return PersistResult(written=written, rejected={})
 
 

@@ -1275,7 +1275,7 @@ class InputBar(Widget):
 
     def _request_shell_mode(self) -> bool:
         """Consume the opening exclamation mark only when the composer can open the shell."""
-        if self.agent_running or self.locked:
+        if self.agent_running or self.agent_loading or self.locked:
             return False
         self.post_message(self.ShellModeRequested())
         return True

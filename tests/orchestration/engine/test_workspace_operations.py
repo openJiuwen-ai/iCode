@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from contextlib import asynccontextmanager
 from itertools import pairwise
@@ -24,8 +25,8 @@ from chrys.foundation.events.types import (
     UserInterrupt,
     UserMessage,
     UserRollback,
+    Warning,
     WorkspaceChange,
-    WorkspaceChangeFinished,
     WorkspaceOperation,
     WorkspaceUpdated,
 )
@@ -121,9 +122,11 @@ async def test_membership_alignment_refuses_a_stale_or_unavailable_runtime(
         else:
             patch.setattr(engine.session, "session_id", None)
             request.session_id = None
-        async with capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as events:
-            await engine.event_bus.publish(request, raise_handler_errors=True)
-    (terminal,) = events
+        async with capture_event_sequence(engine.event_bus, Error, Warning) as events:
+            await engine.event_bus.publish((request), raise_handler_errors=True)
+    assert events == []
+    terminal = request.result
+    assert terminal is not None
     assert terminal.error is not None
     assert terminal.workspace_update is None
     assert workspace_case.registry.path.read_bytes() == before
@@ -141,26 +144,26 @@ async def test_reselect_and_new_session_resolve_registry_links_without_changing_
     engine = await workspace_case(primary, workspace_id=workspace.id)
     sid = engine.session_id
     installed = engine.current.require_loaded()
-    await engine.event_bus.publish(workspace_selection(workspace.id), raise_handler_errors=True)
+    await engine.event_bus.publish((workspace_selection(workspace.id)), raise_handler_errors=True)
     assert engine.current.require_loaded() is installed
 
     retarget_workdir_alias(alias, second)
     assert [directory.path for directory in installed.runtime.working_dirs] == [str(first.resolve())]
-    await engine.event_bus.publish(workspace_selection(workspace.id), raise_handler_errors=True)
+    await engine.event_bus.publish((workspace_selection(workspace.id)), raise_handler_errors=True)
     refreshed = engine.current.require_loaded()
     assert refreshed is not installed
     assert engine.session_id == sid
     assert [directory.path for directory in refreshed.runtime.working_dirs] == [str(second.resolve())]
 
     retarget_workdir_alias(alias, first)
-    await engine.event_bus.publish(SessionNew(), raise_handler_errors=True)
+    await engine.event_bus.publish((SessionNew()), raise_handler_errors=True)
     assert engine.session_id != sid
     assert engine.session.workspace_id == workspace.id
     assert engine.workspace.primary_cwd == str(primary.resolve())
     assert [directory.path for directory in engine.workspace.working_dirs] == [str(first.resolve())]
 
     corrupt_workspace_registry(workspace_case.registry)
-    await engine.event_bus.publish(SessionNew(), raise_handler_errors=True)
+    await engine.event_bus.publish((SessionNew()), raise_handler_errors=True)
     runtime = engine.current.require_loaded().runtime
     assert [directory.path for directory in runtime.working_dirs] == [str(first.resolve())]
     assert runtime.missing_working_dirs == (missing,)
@@ -232,7 +235,7 @@ async def test_select_workspace_landing_preserves_history_and_only_clears_extra_
     engine.current.require_loaded().bindings.backend.history_state = before_history
     project = workspace_case.registry.create("App", str(primary), [str(related)])
     event = workspace_selection(project.id, require_leave_confirmation=False)
-    await engine.event_bus.publish(event, raise_handler_errors=True)
+    await engine.event_bus.publish((event), raise_handler_errors=True)
 
     assert engine.session.workspace_id == project.id
     assert engine.session.session_workspace is not None and engine.session.session_workspace.id == project.id
@@ -254,10 +257,12 @@ async def test_tui_leave_requires_matching_confirmation(registry, agent_engine, 
     target.mkdir()
     async with capture_event_sequence(engine.event_bus, Error) as errors:
         await engine.event_bus.publish(
-            WorkspaceChange(primary_cwd=str(target), confirmation=confirmation),
+            (transition_command := WorkspaceChange(primary_cwd=str(target), confirmation=confirmation)),
             raise_handler_errors=True,
         )
-    assert [error.code for error in errors] == ["workspace_leave_confirmation_required"]
+    assert errors == []
+    assert transition_command.result is not None
+    assert [error.code for error in [transition_command.result.error]] == ["workspace_leave_confirmation_required"]
     assert engine.workspace.primary_cwd == str(primary)
     assert registry.snapshot().workspace_id_for_session(engine.session_id) == workspace.id
 
@@ -277,7 +282,7 @@ async def test_tui_leave_runs_in_the_folder_as_named(registry, agent_engine, mon
 
     confirmation = WorkspaceConfirmation.capture(workspace.id, str(target))
     await engine.event_bus.publish(
-        WorkspaceChange(primary_cwd=str(target), confirmation=confirmation), raise_handler_errors=True
+        (WorkspaceChange(primary_cwd=str(target), confirmation=confirmation)), raise_handler_errors=True
     )
 
     assert (engine.workspace.primary_cwd, engine.workspace.id) == (expected, "")
@@ -290,10 +295,12 @@ async def test_change_rejects_a_confirmation_from_a_workspace_already_left(works
     await engine.event_bus.publish(WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY))
 
     request = WorkspaceChange(primary_cwd=str(target), confirmation=confirmation)
-    async with capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as results:
+    async with capture_event_sequence(engine.event_bus, Error, Warning) as notices:
         await engine.event_bus.publish(request)
 
-    (result,) = results
+    assert notices == []
+    result = request.result
+    assert result is not None
     assert result.error is not None
     assert result.error.code == "workspace_leave_confirmation_required"
     assert engine.workspace.primary_cwd == str(primary)
@@ -315,16 +322,22 @@ async def test_selecting_the_installed_workspace_rebuilds_after_restore_build_fa
 
     with monkeypatch.context() as patch:
         patch.setattr(engine.loader, "build", fail_build)
-        with pytest.raises(RuntimeError, match="restore build failed"):
-            await engine.event_bus.publish(SessionRestore(session_id="target"), raise_handler_errors=True)
+        await engine.event_bus.publish(
+            (transition_command := SessionRestore(session_id="target")), raise_handler_errors=True
+        )
+        assert transition_command.result is not None
+        assert transition_command.result.error is not None
+        assert re.search("restore build failed", transition_command.result.error.message)
     # The failed restore must not leave the target's identity behind for a later rebuild to save over.
     assert engine.session.session_id != "target"
     assert engine.current.loaded is None
 
-    async with capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as results:
-        await engine.event_bus.publish(workspace_selection(workspace.id))
+    async with capture_event_sequence(engine.event_bus, Error, Warning) as notices:
+        await engine.event_bus.publish(transition_command := workspace_selection(workspace.id))
 
-    (result,) = results
+    assert notices == []
+    result = transition_command.result
+    assert result is not None
     assert result.error is None
     assert engine.current.loaded is not None
 
@@ -379,13 +392,13 @@ async def test_precommit_workspace_failure_reports_once(workspace_case, tmp_path
     else:
         monkeypatch.setattr(SettingsHandle, "check_prepared", fail)
 
-    async with capture_event_sequence(engine.event_bus, Error, AgentLoadFailed, WorkspaceChangeFinished) as events:
+    async with capture_event_sequence(engine.event_bus, Error, Warning, AgentLoadFailed) as events:
         await engine.event_bus.publish(request)
 
     assert engine.current.require_loaded() is original
     assert registry.snapshot().workspace_id_for_session(sid) == workspace.id
-    terminal = events[-1]
-    assert isinstance(terminal, WorkspaceChangeFinished)
+    terminal = request.result
+    assert terminal is not None
     assert terminal.request_id == request.event_id
     assert terminal.workspace_update is None
     assert terminal.error is not None
@@ -393,16 +406,15 @@ async def test_precommit_workspace_failure_reports_once(workspace_case, tmp_path
     assert terminal.error.message == "settings changed during preparation"
     assert terminal.session_id == sid
 
-    assert len(events) == 2, events
-    reported = events[0]
-    assert reported.message == terminal.error.message
-    assert reported.session_id == sid
     if failure == "move_during_load":
+        assert len(events) == 1
+        reported = events[0]
         assert isinstance(reported, AgentLoadFailed)
         assert reported.operation == "workspace_change"
+        assert reported.report_error is False
+        assert reported.message == terminal.error.message
     else:
-        assert isinstance(reported, Error)
-        assert reported.code == "workspace_change_failed"
+        assert events == []
 
 
 @asynccontextmanager
@@ -471,7 +483,7 @@ async def test_workspace_write_keeps_the_loop_responsive_under_lock_contention(
     }.get(operation, lambda: _rename_workspace(workspace, name))()
     publish = engine.event_bus.publish(request, raise_handler_errors=True)
     async with (
-        capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as events,
+        capture_event_sequence(engine.event_bus, Error, Warning) as events,
         _hold_registry_lock(registry, monkeypatch) as (attempted, release),
         running_task(publish) as task,
     ):
@@ -479,7 +491,9 @@ async def test_workspace_write_keeps_the_loop_responsive_under_lock_contention(
         assert attempted.done() and not task.done()
         release.set()
         await wait_for_completion(task)
-    (terminal,) = events
+    assert events == []
+    terminal = request.result
+    assert terminal is not None
     assert terminal.error is None
     assert (engine.current.require_loaded() is original) == (operation in ("same_name", "align"))
     snapshot = registry.snapshot()
@@ -513,8 +527,9 @@ async def test_editing_the_current_workspace_probes_its_folders_once_off_the_loo
         return probe(*args, **kwargs)
 
     monkeypatch.setattr(registry_module, "_probe_folders", held_probe)
-    async with capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as events:
-        change = asyncio.create_task(engine.event_bus.publish(_rename_workspace(workspace), raise_handler_errors=True))
+    request = _rename_workspace(workspace)
+    async with capture_event_sequence(engine.event_bus, Error, Warning) as events:
+        change = asyncio.create_task(engine.event_bus.publish(request, raise_handler_errors=True))
         await wait_for(held.is_set, timeout=ENGINE_TURN_TIMEOUT)
         # The loop keeps running while a slow mount holds the folder check.
         ticks = []
@@ -525,7 +540,9 @@ async def test_editing_the_current_workspace_probes_its_folders_once_off_the_loo
         assert not change.done()
         release.set()
         await change
-    (terminal,) = events
+    assert events == []
+    terminal = request.result
+    assert terminal is not None
     assert terminal.error is None
     assert probes and loop_thread not in probes
     assert len(probes) == 1
@@ -557,11 +574,11 @@ async def test_membership_alignment_fails_strictly_without_changing_runtime(
 
             patch.setattr(registry_module, "atomic_write_text", fail_write)
         async with (
-            capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as events,
+            capture_event_sequence(engine.event_bus, Error, Warning) as events,
             _hold_registry_lock(registry, monkeypatch) as (attempted, release),
             asyncio.TaskGroup() as group,
         ):
-            task = group.create_task(engine.event_bus.publish(request, raise_handler_errors=True))
+            task = group.create_task(engine.event_bus.publish((request), raise_handler_errors=True))
             await wait_for(lambda: attempted.done() or task.done(), timeout=ENGINE_TURN_TIMEOUT)
             assert attempted.done() and not task.done()
             if outcome == "closing":
@@ -570,7 +587,9 @@ async def test_membership_alignment_fails_strictly_without_changing_runtime(
             elif outcome == "disk-full":
                 release.set()
             await task
-    (terminal,) = events
+    assert events == []
+    terminal = request.result
+    assert terminal is not None
     assert terminal.error is not None
     assert terminal.workspace_update is None
     if outcome == "timeout":
@@ -596,11 +615,12 @@ async def test_current_workspace_rename_refuses_to_commit_after_waiting_on_the_l
     capture_async_results(monkeypatch, engine.loader, "discard_candidate", lambda _, build: discarded.append(build))
     loop = asyncio.get_running_loop()
     async with (
-        capture_event_sequence(engine.event_bus, WorkspaceChangeFinished) as events,
+        capture_event_sequence(engine.event_bus, Error, Warning) as events,
         _hold_registry_lock(registry, monkeypatch) as (attempted, release),
         asyncio.TaskGroup() as group,
     ):
-        task = group.create_task(engine.event_bus.publish(_rename_workspace(workspace)))
+        request = _rename_workspace(workspace)
+        task = group.create_task(engine.event_bus.publish(request))
         await wait_for(lambda: attempted.done() or task.done(), timeout=ENGINE_TURN_TIMEOUT)
         assert attempted.done() and not task.done()
         if outcome == "cancel":
@@ -614,7 +634,9 @@ async def test_current_workspace_rename_refuses_to_commit_after_waiting_on_the_l
             await task
         elapsed = loop.time() - attempted.result()
 
-    (terminal,) = events
+    assert events == []
+    terminal = request.result
+    assert terminal is not None
     assert terminal.workspace_update is None
     assert terminal.error is not None
     if outcome == "timeout":
@@ -734,7 +756,8 @@ async def test_failed_open_after_edit_reports_that_the_definition_was_saved(
     )
     async with capture_event_sequence(engine.event_bus, Error) as errors:
         await engine.event_bus.publish(request)
-    (reported,) = errors
+    assert errors == []
+    reported = request.result.error
     assert reported.code == "workspace_membership_saved_open_failed"
     english, chinese = {
         "rename": (
@@ -775,7 +798,8 @@ async def test_failed_open_reports_that_implicit_departure_was_saved(workspace_c
     )
     async with capture_event_sequence(engine.event_bus, Error) as errors:
         await engine.event_bus.publish(event)
-    (reported,) = errors
+    assert errors == []
+    reported = event.result.error
     assert reported.code == "workspace_membership_saved_open_failed"
     assert "Workspace membership was cleared" in reported.message
     assert "The session reopens as Unspecified in its saved directory" in reported.message
@@ -813,7 +837,7 @@ async def test_a_recorded_workspace_departure_is_not_added_to_the_next_runtime_r
     await ask(engine, "first turn")
     sid = engine.session_id
     await engine.event_bus.publish(
-        WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY), raise_handler_errors=True
+        (WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY)), raise_handler_errors=True
     )
 
     notice = f'left workspace "{name}"'
@@ -821,7 +845,7 @@ async def test_a_recorded_workspace_departure_is_not_added_to_the_next_runtime_r
     assert _last_user_text(client).count(notice) == 1
     await ask(engine, "same directory")
     assert "[Runtime Environment]" not in _last_user_text(client)
-    await engine.event_bus.publish(WorkspaceChange(primary_cwd=str(other)), raise_handler_errors=True)
+    await engine.event_bus.publish((WorkspaceChange(primary_cwd=str(other))), raise_handler_errors=True)
     await ask(engine, "after changing directory")
     assert "[Runtime Environment]" in _last_user_text(client)
     assert notice not in _last_user_text(client)
@@ -830,7 +854,7 @@ async def test_a_recorded_workspace_departure_is_not_added_to_the_next_runtime_r
 
     await engine.shutdown()
     reopened = await workspace_case(other, client=client)
-    await reopened.event_bus.publish(SessionRestore(session_id=sid), raise_handler_errors=True)
+    await reopened.event_bus.publish((SessionRestore(session_id=sid)), raise_handler_errors=True)
     await ask(reopened, "after reopen")
     assert notice not in _last_user_text(client)
 
@@ -847,7 +871,7 @@ async def test_discarding_a_cancelled_turn_allows_the_workspace_departure_to_be_
     engine = await workspace_case(primary, workspace_id=workspace.id, client=client)
     await ask(engine, "first turn")
     await engine.event_bus.publish(
-        WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY), raise_handler_errors=True
+        (WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY)), raise_handler_errors=True
     )
     prepared = asyncio.Event()
     release = asyncio.Event()
@@ -877,7 +901,7 @@ async def test_discarding_a_cancelled_turn_allows_the_workspace_departure_to_be_
     (cancelled,) = [message for message in engine.history_messages if message.text == "cancel this turn"]
     items = cancelled.additional_properties.get(HistoryMarkerKind.SYSTEM_REMINDERS_KEY, [])
     assert any('left workspace "Team"' in item["text"] for item in items) == recorded
-    await engine.event_bus.publish(WorkspaceChange(primary_cwd=str(other)), raise_handler_errors=True)
+    await engine.event_bus.publish((WorkspaceChange(primary_cwd=str(other))), raise_handler_errors=True)
     await ask(engine, "after cancelling")
     assert all(message.text != "cancel this turn" for message in engine.history_messages)
     assert 'left workspace "Team"' in _last_user_text(client)
@@ -892,16 +916,16 @@ async def test_workspace_departure_follows_the_restored_runtime_reminder(workspa
     assert "  Workspace: Team" in _last_user_text(client).splitlines()
 
     leave = WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY)
-    await engine.event_bus.publish(leave, raise_handler_errors=True)
+    await engine.event_bus.publish((leave), raise_handler_errors=True)
     if transition == "reopen":
         session_id = engine.session_id
         await engine.shutdown()
         engine = await workspace_case(tmp_path, client=client)
-        await engine.event_bus.publish(SessionRestore(session_id=session_id), raise_handler_errors=True)
+        await engine.event_bus.publish((SessionRestore(session_id=session_id)), raise_handler_errors=True)
     else:
         await ask(engine, "show the departure")
         assert 'left workspace "Team"' in _last_user_text(client)
-        await engine.event_bus.publish(UserRollback(target_turn=1), raise_handler_errors=True)
+        await engine.event_bus.publish((UserRollback(target_turn=1)), raise_handler_errors=True)
 
     assert engine.session.workspace_id is None
     await ask(engine, "show the departure from the workspace still in view")
@@ -915,10 +939,10 @@ async def test_workspace_departure_is_not_reported_for_a_workspace_the_model_nev
     await ask(engine, "show the unassigned environment")
     assert "  Workspace: Team" not in _last_user_text(client)
 
-    await engine.event_bus.publish(workspace_selection(workspace.id), raise_handler_errors=True)
+    await engine.event_bus.publish((workspace_selection(workspace.id)), raise_handler_errors=True)
     assert engine.session.workspace_id == workspace.id
     await engine.event_bus.publish(
-        WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY), raise_handler_errors=True
+        (WorkspaceChange(workspace_operation=WorkspaceOperation.UNSPECIFY)), raise_handler_errors=True
     )
     await ask(engine, "still unassigned")
     assert "left workspace" not in _last_user_text(client)

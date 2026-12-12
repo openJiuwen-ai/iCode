@@ -336,7 +336,7 @@ def main_screen_parts(screen: object) -> tuple[MainScreenState, MainScreenServic
     if removed:
         raise _removed_main_screen_field_error(removed)
     install_trajectory_dashboard_query(screen)
-    for name, default in (("is_attached", True), ("_pruning", False), ("_closing", False)):
+    for name, default in (("is_mounted", True), ("is_attached", True), ("_pruning", False), ("_closing", False)):
         if not hasattr(screen, name):
             setattr(screen, name, default)
     if not hasattr(screen, "app"):
@@ -470,11 +470,6 @@ def make_backend_handler(
         if sessions is not None:
             sessions.on_session_fork_error(event, message=message, severity=severity)
 
-    def on_session_clear_error(event: object, message: str) -> None:
-        sessions = getattr(screen, "_sessions", None)
-        if sessions is not None:
-            sessions.on_session_clear_error(event, message=message)
-
     def handle_approval_response(
         request_id: str,
         approved: bool,
@@ -517,7 +512,6 @@ def make_backend_handler(
             update_subtitle=lambda: _call_screen_hook(screen, "_update_subtitle"),
             update_toc=lambda: _call_screen_hook(screen, "_update_toc"),
             on_session_fork_error=on_session_fork_error,
-            on_session_clear_error=on_session_clear_error,
             handle_approval_response=handle_approval_response,
             handle_ask_user_response=lambda request_id, answers: _call_screen_hook(
                 screen, "_handle_ask_user_response", request_id, answers
@@ -605,6 +599,7 @@ def make_session_handler(
             post_gc_message=post_gc_message,
             debug=lambda key, message="": _call_screen_hook(screen, "_debug", key, message),
             refresh_model_indicator=lambda: None,
+            finish_transition=make_backend_handler(screen, locale_controller=locale_controller).finish_transition,
         ),
         agent_load=_AgentLoadPort(),
         locale_controller=locale_controller,

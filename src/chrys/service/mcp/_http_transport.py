@@ -15,7 +15,11 @@ from contextvars import ContextVar
 from types import TracebackType
 from typing import Any
 
-from chrys.foundation.errors import clean_error_message
+from chrys.foundation.errors import (
+    clean_error_message,
+    redact_single_line_log_text,
+    safe_exception_text,
+)
 from chrys.foundation.util.env_templates import EnvVarResolutionError, command_handles_in
 from chrys.foundation.util.header_charset import header_value_charset_error
 from chrys.foundation.util.httpx_helpers import BYPASS_PROXY_MOUNTS
@@ -107,7 +111,7 @@ async def _chrys_streamable_http_client(
             return max(0.001, self._request_timeout - margin)
 
         async def _handle_post_request(self, ctx: Any) -> None:
-            from httpx import Timeout, TimeoutException, codes
+            from httpx import LocalProtocolError, Timeout, TimeoutException, codes
             from mcp.client.streamable_http import CONTENT_TYPE, JSON, SSE
 
             headers = self._prepare_headers()
@@ -121,6 +125,7 @@ async def _chrys_streamable_http_client(
             if post_timeout is not None:
                 stream_kwargs["timeout"] = Timeout(post_timeout)
 
+            redirect_blocked = False
             try:
                 async with stream_within_origin(ctx.client, "POST", self.url, **stream_kwargs) as response:
                     if response.status_code == 202:
@@ -131,7 +136,10 @@ async def _chrys_streamable_http_client(
                             await self._send_session_terminated_error(ctx.read_stream_writer, message.root.id)
                         return
 
+                    # Preserve the SDK's redirect remedy from this explicit check.
+                    redirect_blocked = True
                     _raise_for_unfollowed_redirect(response)
+                    redirect_blocked = False
                     response.raise_for_status()
                     if is_initialization:
                         self._maybe_extract_session_id_from_response(response)
@@ -147,7 +155,14 @@ async def _chrys_streamable_http_client(
             except Exception as exc:
                 root = getattr(message, "root", None)
                 if isinstance(root, JSONRPCRequest):
-                    detail = clean_error_message(exc)
+                    if redirect_blocked:
+                        detail = redact_single_line_log_text(clean_error_message(exc))
+                    elif isinstance(exc, LocalProtocolError):
+                        detail = "HTTP local protocol error (invalid header or request framing)"
+                    else:
+                        detail = safe_exception_text(exc)
+                        if not detail or detail == type(exc).__name__:
+                            detail = redact_single_line_log_text(clean_error_message(exc))
                     code = codes.REQUEST_TIMEOUT if isinstance(exc, TimeoutException) else CONNECTION_CLOSED
                     error = JSONRPCError(
                         jsonrpc="2.0",
