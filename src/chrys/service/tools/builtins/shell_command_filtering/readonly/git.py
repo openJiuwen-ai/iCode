@@ -107,6 +107,37 @@ _GIT_GREP_FLAGS = frozenset(
 )
 _GIT_GREP_SHORT_OPTION_CHARS = frozenset({"n", "i", "I", "l", "L", "c"})
 _GIT_CAT_FILE_FLAGS = frozenset({"-e", "-p", "-s", "-t"})
+_GIT_REV_LIST_FLAGS = frozenset(
+    {
+        "--all",
+        "--ancestry-path",
+        "--boundary",
+        "--branches",
+        "--cherry-mark",
+        "--cherry-pick",
+        "--children",
+        "--count",
+        "--date-order",
+        "--first-parent",
+        "--left-only",
+        "--left-right",
+        "--merges",
+        "--no-merges",
+        "--no-walk",
+        "--objects",
+        "--oneline",
+        "--parents",
+        "--quiet",
+        "-q",
+        "--remotes",
+        "--reverse",
+        "--right-only",
+        "--tags",
+        "--topo-order",
+    }
+)
+_GIT_REV_LIST_OPTIONS_WITH_VALUE = frozenset({"-n", "--max-count", "--skip"})
+_GIT_REV_LIST_OPTION_PREFIXES = ("--max-count=", "--skip=")
 _GIT_NO_EXEC_READONLY_SUBCOMMANDS = frozenset(
     {
         "check-attr",
@@ -118,7 +149,6 @@ _GIT_NO_EXEC_READONLY_SUBCOMMANDS = frozenset(
         "ls-tree",
         "merge-base",
         "name-rev",
-        "rev-list",
         "rev-parse",
         "show-branch",
         "show-ref",
@@ -396,6 +426,14 @@ def _is_safe_git(args: list[str]) -> bool:
         )
     if subcommand == "cat-file":
         return _git_args_use_only_allowed_options(sub_args, flags=_GIT_CAT_FILE_FLAGS)
+    if subcommand == "rev-list":
+        return _git_args_use_only_allowed_options(
+            sub_args,
+            flags=_GIT_REV_LIST_FLAGS,
+            options_with_value=_GIT_REV_LIST_OPTIONS_WITH_VALUE,
+            option_prefixes=_GIT_REV_LIST_OPTION_PREFIXES,
+            short_option_patterns=(_GIT_LOG_SHORT_COUNT_RE,),
+        )
     if subcommand in _GIT_NO_EXEC_READONLY_SUBCOMMANDS:
         return True
     if subcommand == "remote":
