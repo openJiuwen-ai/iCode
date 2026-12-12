@@ -127,6 +127,8 @@ In your next message after an edit, you can also say “Ask me before editing `d
 
 If you reject or edit a request in the approval dialog, the next round of learning may withdraw suggestions or rules that match the original request. A timeout, cancellation or failed approval request blocks that call without changing your rules or suggestions.
 
+Older sessions may record both a timeout and a refusal as a user rejection. When the saved call lacks a structured authorization record, learning ignores that rejection. Use `revoke` to withdraw a rule directly.
+
 After you revoke a rule, other rules, [remembered approvals](#manage-remembered-approvals) or [automatic approval for Git repositories](#understand-automatic-approval-and-safety-protections) can still allow the same operation.
 
 ### Turn on automatic learning

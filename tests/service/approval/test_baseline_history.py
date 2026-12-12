@@ -47,10 +47,11 @@ def _call(root, path, oid, status):
     return Message("assistant", [content])
 
 
-def _save(folder, history):
+def _save(folder, history, **meta):
     stamp_history_item_ids(history.state)
     atomic_write_owner_only_text(
-        folder / "session.json", json.dumps({"meta": {"session_id": _SESSION}, "state": serialize_state(history.state)})
+        folder / "session.json",
+        json.dumps({"meta": {"session_id": _SESSION, **meta}, "state": serialize_state(history.state)}),
     )
 
 
@@ -149,9 +150,8 @@ def test_reference_does_not_revoke_another_call_or_cross_an_empty_turn(session, 
 async def test_learner_replays_originals_across_multiple_compressions(session, tmp_path):
     config, folder, history, model = session
     rule = Rule(str(tmp_path), "docs", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "active", ("old",))
-    private = _call(tmp_path, "docs/private.md", "rejected", "user_rejected")
     public = _call(tmp_path, "docs/public.md", "approved", "auto_approved")
-    history.messages.extend([Message("user", ["edit private"]), private])
+    _record_decision(history, tmp_path, [Message("user", ["edit private"])], path="docs/private.md")
     history.insert_turn_marker()
     history.messages.extend([Message("user", ["edit public"]), public])
     history.insert_turn_marker()
@@ -319,11 +319,7 @@ async def test_rejection_after_a_session_pause_stays_local(session, tmp_path):
     rule = Rule(str(tmp_path), "docs", "file.edit", "doc.md", path_pattern("doc.md"), "active", ("old",))
     store.propose([replace(rule, state="candidate")])
     store.activate(rule.id)
-    call = _call(tmp_path, "doc.md", "asked-again", "user_rejected")
-    approval = call.contents[0].additional_properties["_approval"]
-    action = json.loads(approval["baseline_action"])
-    approval["baseline_action"] = json.dumps({**action, "baseline_scope": "session"})
-    history.messages.extend([Message("user", ["edit the guide"]), call])
+    _record_decision(history, tmp_path, [Message("user", ["edit the guide"])], path="doc.md", local=True)
     await _replay(config, folder, history)
     assert not store.matching(rule.root, rule.workspace, rule.operation, rule.selector, _SESSION)
     assert store.matching(rule.root, rule.workspace, rule.operation, rule.selector, "000000000001") == (rule.id,)
@@ -335,10 +331,8 @@ async def test_shared_withdrawal_replay_preserves_later_manual_activation(sessio
     rule = Rule(str(tmp_path), "docs", "file.edit", "*.md", path_pattern("*.md"), "active", ("old",))
     store.propose([replace(rule, state="candidate")])
     store.activate(rule.id)
-    for operation in ("first", "second"):
-        history.messages.extend(
-            [Message("user", ["update the guide"]), _call(tmp_path, "doc.md", operation, "user_rejected")]
-        )
+    for _ in range(2):
+        _record_decision(history, tmp_path, [Message("user", ["update the guide"])], path="doc.md")
         await _replay(config, folder, history)
         assert store.load()[0].state == "revoked"
         store.activate(rule.id)
@@ -387,13 +381,15 @@ async def test_legacy_injected_continuation_preserves_once(session, tmp_path):
     model.assert_not_awaited()
 
 
-def _record_decision(history, root, messages, *, decision="rejected", source="user", resumed=False, local=False):
+def _record_decision(
+    history, root, messages, *, path="guide.md", decision="rejected", source="user", resumed=False, local=False
+):
     from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 
     op = new_analytics_id()
     modified = decision == "modified"
     outcome = "approved" if modified else decision
-    call = _call(root, "guide.md", op, f"{source}_{outcome}")
+    call = _call(root, path, op, f"{source}_{outcome}")
     approval = call.contents[0].additional_properties["_approval"]
     action = json.loads(approval["baseline_action"])
     if local:
@@ -613,7 +609,7 @@ async def test_automatic_learning_coalesces_triggers_and_keeps_candidates_inert(
     _save(folder, history)
     learner.submit(config, folder, _SESSION, profile)
     await asyncio.wait_for(started.wait(), timeout=5)
-    history.messages.append(_call(tmp_path, "private.md", "denied", "user_rejected"))
+    _record_decision(history, tmp_path, [], path="private.md")
     _save(folder, history)
     learner.submit(config, folder, _SESSION, profile)
     history.messages.append(_call(tmp_path, "b.md", "op2", "user_approved"))
@@ -1243,11 +1239,14 @@ async def test_non_user_rejection_with_complete_guidance_does_not_withdraw(sessi
     model.assert_not_awaited()
 
 
-@pytest.mark.parametrize("signal", ["status", "trajectory", "no_decider"])
+@pytest.mark.parametrize("signal", ["status", "trajectory", "no_decider", "trace_only"])
 async def test_legacy_history_does_not_learn_unanswered_calls(session, tmp_path, signal):
     config, folder, history, model = session
     status = "approval_unanswered" if signal == "status" else "user_rejected"
-    history.messages.extend([Message("user", ["Edit the guide"]), _call(tmp_path, "guide.md", "op", status)])
+    call = _call(tmp_path, "guide.md", "op", status)
+    if signal == "trace_only":
+        del call.contents[0].additional_properties["_approval"]["status"]
+    history.messages.extend([Message("user", ["Edit the guide"]), call])
     if signal != "status":
         (folder / "trajectory").mkdir()
         event = {
@@ -1256,12 +1255,85 @@ async def test_legacy_history_does_not_learn_unanswered_calls(session, tmp_path,
             "payload": {
                 "target_tool_operation_id": "op",
                 "decision": "interrupted" if signal == "trajectory" else "rejected",
-                "decider": "none",
+                "decider": "user" if signal == "trace_only" else "none",
             },
         }
         atomic_write_owner_only_text(folder / "trajectory" / "events.jsonl", json.dumps(event) + "\n")
     rows = await _replay(config, folder, history)
-    assert not any(row.can_withdraw or row.can_suggest for row in rows)
-    if signal != "no_decider":
-        assert rows == []
+    assert rows == []
     model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("state", ["candidate", "active"])
+@pytest.mark.parametrize("with_trace", [False, True])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Human approval request timed out.",
+        "ACP permission request timed out.",
+        "ACP permission request was cancelled.",
+        "ACP permission request failed or was cancelled.",
+        "This ACP client must be updated to handle requests that require human approval.",
+        "",
+    ],
+)
+async def test_legacy_rejection_cannot_establish_a_human_decision(session, tmp_path, state, with_trace, reason):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("prior",))
+    store.propose([rule])
+    if state == "active":
+        store.activate(rule.id)
+
+    # Pre-baseline sessions had neither an authorization record nor a baseline_action.
+    op = new_analytics_id()
+    call = Content.from_function_call("call", "edit_file", arguments={"path": "guide.md"})
+    call.additional_properties[OPERATION_ID_KEY] = op
+    history.messages.extend([Message("user", ["Edit the guide"]), Message("assistant", [call])])
+    history.persist_approval_decisions(
+        [
+            {
+                "tool_name": "edit_file",
+                "call_id": "call",
+                "status": "user_rejected",
+                "request_id": "req",
+                "reason": reason,
+            }
+        ]
+    )
+    assert call.additional_properties["_approval"]["status"] == "user_rejected"
+    _save(folder, history, primary_cwd=str(tmp_path), workspace_id="docs")
+    if with_trace:
+        (folder / "trajectory").mkdir()
+        event = {
+            "session_id": _SESSION,
+            "event_type": "approval.resolved",
+            "payload": {
+                "target_tool_operation_id": op,
+                "decision": "rejected",
+                "decider": "user",
+                "reason_code": "user_reason" if reason else "",
+                "arguments_modified": False,
+            },
+        }
+        atomic_write_owner_only_text(folder / "trajectory" / "events.jsonl", json.dumps(event) + "\n")
+
+    assert await _learn(config, store, Namespace(model="review", session=_SESSION, anchors="both")) == 0
+    ((current, conflicts, count),) = store.review()
+    assert current.state == state and not conflicts and count == 0
+    assert read_examples(folder) == []
+    model.assert_not_awaited()
+
+
+def test_ignored_legacy_refusal_does_not_redirect_a_followup(session, tmp_path):
+    _, folder, history, _ = session
+    history.messages.extend(
+        [
+            Message("user", ["Update both files"]),
+            _call(tmp_path, "first.md", "first", "baseline_approved"),
+            _call(tmp_path, "second.md", "second", "user_rejected"),
+            Message("user", ["Ask me before editing that file again."]),
+        ]
+    )
+    _save(folder, history)
+    assert [(row.path, row.kind) for row in read_examples(folder)] == [("first.md", "baseline")]

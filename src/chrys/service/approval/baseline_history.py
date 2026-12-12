@@ -48,22 +48,17 @@ def _local_events(folder: Path, session: str) -> tuple[dict[str, dict], set[str]
     return resolutions, operations
 
 
-def _legacy_decision(approval: dict, resolved: dict) -> tuple[EvidenceKind, DecisionSource]:
+def _legacy_decision(approval: dict, resolved: dict) -> tuple[EvidenceKind, DecisionSource] | None:
     status = approval.get("status")
+    # Old frontends also wrote user_rejected and a user/rejected trace on
+    # timeout or failure. Neither the trace nor free text proves a refusal.
+    if status == "user_rejected" or resolved.get("decision") in ("rejected", "interrupted"):
+        return None
     if status == "baseline_approved":
         return "baseline", "unknown"
-    # Keep explicit legacy rejections and edits only as a fallback. A recorded
-    # decision maker (including "none") takes precedence over the old status.
-    if not resolved and (status == "user_rejected" or approval.get("arguments_modified")):
-        return "negative", "user"
     source = decision_source(resolved.get("decider"))
-    if (
-        approval.get("arguments_modified")
-        or resolved.get("arguments_modified")
-        or resolved.get("decision") == "rejected"
-        or status == "user_rejected"
-    ):
-        return "negative", source
+    if approval.get("arguments_modified") or resolved.get("arguments_modified"):
+        return "negative", source if resolved else "user"
     if resolved.get("decision") == "approved" and source != "unknown":
         return "approval", source
     if status == "auto_approved":
@@ -291,11 +286,7 @@ def read_examples(
             props = content.get("additional_properties", {})
             approval = props.get("_approval", {})
             opid = props.get(OPERATION_ID_KEY, "")
-            if approval.get("status") == "approval_unanswered" or (
-                "authorization" not in approval and resolutions.get(opid, {}).get("decision") == "interrupted"
-            ):
-                # Never reinterpret an unanswered request as a legacy observation.
-                # An ambiguous follow-up must not be redirected to a different call.
+            if approval.get("status") == "approval_unanswered":
                 other_tool_called = True
                 continue
             if approval.get("status") in {"reuse_approved", "bypass_approved"}:
@@ -312,12 +303,17 @@ def read_examples(
                 result.append(recorded.example)
                 turn_calls.append(recorded)
                 continue
+            legacy = _legacy_decision(approval, resolutions.get(opid, {}))
+            if legacy is None:
+                # Do not redirect a subsequent "that file" to an earlier call.
+                other_tool_called = True
+                continue
             # Old baseline hits had no approval.resolved event. A local tool event
             # or a preceding locally authored user message establishes their origin.
             local_baseline = baseline and (opid in local_operations or (refs and origins.get(refs[-1]) == session))
             if meta.get("parent_session_id") and opid not in resolutions and not local_baseline:
                 continue
-            evidence_kind, source = _legacy_decision(approval, resolutions.get(opid, {}))
+            evidence_kind, source = legacy
             observed = approval.get("baseline_action")
             if observed:
                 action = json.loads(observed)

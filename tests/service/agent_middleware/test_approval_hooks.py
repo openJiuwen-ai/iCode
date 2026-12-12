@@ -17,10 +17,12 @@ from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.tool_kinds import KIND_MCP, set_tool_kind
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.event_types import EventType
+from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.kernel.tools import FunctionTool
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
+from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.agent_middleware.events.hook_dispatch import set_call_id
 from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
@@ -215,4 +217,66 @@ async def test_synchronous_approval_response_does_not_claim_a_human_wait() -> No
         hooks.fire.assert_not_awaited()
     finally:
         await bus.unsubscribe(ApprovalRequest, approve)
+        await middleware.close()
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "cancelled", "error", "modified"])
+async def test_only_a_human_answer_resolves_the_hook_wait(outcome: str) -> None:
+    bus = EventBus()
+    hooks = create_autospec(HookManager, instance=True)
+    hooks.has_hooks_for.side_effect = lambda event: event in {HookEvent.APPROVAL_REQUESTED, HookEvent.APPROVAL_RESOLVED}
+    modified = outcome == "modified"
+    events = []
+
+    async def observe(event, payload, **kwargs):
+        events.append(event)
+        if event == HookEvent.APPROVAL_REQUESTED:
+            # Answer only once the middleware has actually entered the human wait.
+            await bus.publish(
+                ApprovalResponse(
+                    request_id=payload["request_id"],
+                    approved=modified,
+                    modified_args={"value": "edited"} if modified else None,
+                    outcome="user" if modified else outcome,
+                )
+            )
+        elif event == HookEvent.APPROVAL_RESOLVED:
+            assert payload["approved"] is modified
+        return HookDecision()
+
+    hooks.fire.side_effect = observe
+    tool = FunctionTool(name="change_test_value")
+    set_tool_kind(tool, KIND_MCP)
+    context = FunctionInvocationContext(tool, {"value": "original"})
+    context.metadata[OPERATION_ID_KEY] = new_analytics_id()
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="require"), tools=[tool]),
+        bus,
+        hook_manager=hooks,
+    )
+    executed = []
+
+    async def execute() -> None:
+        executed.append(context.arguments)
+
+    async def commit() -> None:
+        await HookCommitMiddleware().process(context, execute)
+
+    sink = FakeSink()
+    try:
+        with trajectory_scope(make_context(sink)):
+            await middleware.process(context, commit)
+        (decision,) = middleware.drain_decisions()
+        trace = sink.only(EventType.APPROVAL_RESOLVED).payload
+        if modified:
+            assert events == [HookEvent.APPROVAL_REQUESTED, HookEvent.APPROVAL_RESOLVED]
+            assert executed == [{"value": "edited"}]
+            assert trace["decider"] == "user" and trace["arguments_modified"]
+        else:
+            assert events == [HookEvent.APPROVAL_REQUESTED]
+            assert not executed
+            assert decision["status"] == "approval_unanswered"
+            assert trace["decision"] == "interrupted" and trace["decider"] == "none"
+            assert trace["reason_code"] == outcome
+    finally:
         await middleware.close()

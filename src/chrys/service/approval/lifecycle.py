@@ -23,7 +23,8 @@ class ApprovalAttempt:
     Transitions are strictly synchronous (no ``await`` between checking validity
     and claiming a side-effect permit):
 
-    * ``pending`` → ``decided`` on the first valid human or judge decision.
+    * ``pending`` → ``decided`` on the first valid response, including an
+      unanswered request that denies execution without a human decision.
     * ``pending`` → ``no_preview`` on a valid frontend ``no_preview`` settlement
       (no human or judge decision).
     * ``pending`` → ``expired`` on explicit :meth:`expire` or validity failure.
@@ -168,7 +169,7 @@ class ApprovalAttempt:
             if self._state != "pending":
                 return False
         elif kind == "resolved":
-            if self._state != "decided":
+            if self._state != "decided" or self._decider != ApprovalDecider.USER:
                 return False
         elif kind == "modified_args" and (
             self._state != "decided" or self._response is None or not self._response.approved
