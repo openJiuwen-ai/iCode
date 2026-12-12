@@ -272,8 +272,12 @@ def _searchable_haystack(cells: dict[str, str]) -> str:
 
     These are the cells before the table fits them to the window: the full
     title and workspace name, and the directory name already capped at
-    ``_DIRECTORY_MAX_WIDTH``. Text the window then hides is still found; the
-    row tooltip shows it whole, with the match highlighted.
+    ``_DIRECTORY_MAX_WIDTH`` cells. Text the window then hides is still found;
+    the row tooltip shows it whole, with the match highlighted.
+
+    The directory cap is a budget, not a guarantee: it is cut at grapheme
+    clusters, so a two-cell flag is kept whole or dropped whole and the result
+    can come out one cell short of 24 rather than split a cluster on the cut.
 
     Deliberately NOT the full session UUID or full cwd path — matching text
     the table doesn't display reads as a false positive (a row appears with
