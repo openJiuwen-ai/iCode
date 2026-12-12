@@ -8,7 +8,6 @@ import asyncio
 import logging
 import os
 import signal
-import subprocess
 import sys
 import textwrap
 from types import ModuleType, SimpleNamespace
@@ -36,17 +35,6 @@ from chrys.foundation.platform.process import (
 from tests.support.processes import still_running
 from tests.support.stopped_child import STOPS_ITSELF
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
-
-
-def _process_state(pid: int) -> str | None:
-    result = subprocess.run(
-        ["ps", "-o", "state=", "-p", str(pid)],
-        capture_output=True,
-        check=False,
-        text=True,
-    )
-    state = result.stdout.strip()
-    return state[:1] if state else None
 
 
 def test_process_listing_detects_stopped_member_by_pgid() -> None:
@@ -945,6 +933,14 @@ async def test_managed_subprocess_does_not_kill_group_after_clean_success(
     assert killed_groups == []
 
 
+async def _assert_transport_closed(proc: asyncio.subprocess.Process) -> None:
+    # On POSIX the child watcher can wake wait() before the stream protocol
+    # has processed both pipe closures and closed the subprocess transport.
+    transport = getattr(proc, "_transport", None)
+    assert transport is not None
+    await wait_for(transport.is_closing, description=f"transport for child {proc.pid} to close")
+
+
 @pytest.mark.asyncio
 async def test_normal_exit_closes_transport():
     """Transport is closed after normal subprocess completion."""
@@ -959,54 +955,62 @@ async def test_normal_exit_closes_transport():
 
     assert proc.returncode == 0
     assert b"hello" in stdout
-    # Transport should be closed
-    transport = getattr(proc, "_transport", None)
-    if transport is not None:
-        assert transport.is_closing()
+    await _assert_transport_closed(proc)
+
+
+# Outlive the startup and cleanup deadlines even on a loaded worker.
+_SLEEPING_CHILD = "import time; time.sleep(60)"
 
 
 @pytest.mark.asyncio
 async def test_timeout_kills_and_closes():
     """Process is killed and transport closed on timeout."""
+    import psutil
+
     async with managed_subprocess(
         sys.executable,
         "-c",
-        "import time; time.sleep(5)",
+        _SLEEPING_CHILD,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     ) as proc:
+        child = psutil.Process(proc.pid)
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(proc.communicate(), timeout=0.5)
 
-    # Context manager should have killed and reaped the process
     assert proc.returncode is not None
-    transport = getattr(proc, "_transport", None)
-    if transport is not None:
-        assert transport.is_closing()
+    assert not child.is_running()
+    await _assert_transport_closed(proc)
 
 
 @pytest.mark.asyncio
 async def test_cancellation_kills_and_closes():
     """Process is killed and transport closed when task is cancelled."""
-    started = asyncio.Event()
+    import psutil
 
-    async def _run():
+    started: asyncio.Future[asyncio.subprocess.Process] = asyncio.get_running_loop().create_future()
+
+    async def _run() -> None:
         async with managed_subprocess(
             sys.executable,
             "-c",
-            "import time; time.sleep(5)",
+            _SLEEPING_CHILD,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        ) as p:
-            started.set()
-            await p.communicate()
-        return p
+        ) as proc:
+            started.set_result(proc)
+            await proc.communicate()
 
-    task = asyncio.create_task(_run())
-    await started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    async with asyncio.TaskGroup() as group:
+        task = group.create_task(_run())
+        proc = await asyncio.wait_for(started, ENGINE_TURN_TIMEOUT)
+        child = psutil.Process(proc.pid)
+        task.cancel()
+
+    assert task.cancelled()
+    assert proc.returncode is not None
+    assert not child.is_running()
+    await _assert_transport_closed(proc)
 
 
 @pytest.mark.asyncio
@@ -1022,9 +1026,7 @@ async def test_nonzero_exit_code():
         await proc.communicate()
 
     assert proc.returncode == 42
-    transport = getattr(proc, "_transport", None)
-    if transport is not None:
-        assert transport.is_closing()
+    await _assert_transport_closed(proc)
 
 
 @pytest.mark.asyncio
@@ -1039,6 +1041,8 @@ async def test_file_not_found_propagates():
 @pytest.mark.asyncio
 async def test_timeout_kills_stopped_grandchild_holding_pipe():
     """Cleanup kills the whole process group even after the wrapper exits."""
+    import psutil
+
     child = "import os; print(os.getpid(), flush=True); " + STOPS_ITSELF
     script = textwrap.dedent(
         f"""
@@ -1049,7 +1053,7 @@ async def test_timeout_kills_stopped_grandchild_holding_pipe():
         """
     )
 
-    child_pid = 0
+    grandchild: psutil.Process | None = None
     with pytest.raises(TimeoutError):
         async with managed_subprocess(
             sys.executable,
@@ -1059,17 +1063,13 @@ async def test_timeout_kills_stopped_grandchild_holding_pipe():
             stderr=asyncio.subprocess.PIPE,
         ) as proc:
             assert proc.stdout is not None
-            child_pid = int((await proc.stdout.readline()).decode("ascii").strip())
+            pid_line = await asyncio.wait_for(proc.stdout.readline(), ENGINE_TURN_TIMEOUT)
+            grandchild = psutil.Process(int(pid_line))
             await asyncio.wait_for(proc.communicate(), timeout=0.5)
 
-    assert child_pid > 0
-    for _ in range(20):
-        state = _process_state(child_pid)
-        if state is None or state == "Z":
-            break
-        await asyncio.sleep(0.05)
-    else:
-        pytest.fail(f"stopped grandchild survived managed_subprocess cleanup with state={state!r}")
+    assert grandchild is not None
+    await wait_for(lambda: not still_running(grandchild), description="stopped grandchild to exit")
+    await _assert_transport_closed(proc)
 
 
 def test_terminate_process_group_uses_platform_abstraction(monkeypatch: pytest.MonkeyPatch) -> None:

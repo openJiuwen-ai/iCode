@@ -843,3 +843,12 @@ def test_safe_readonly_requires_global_no_optional_locks_for_git_status() -> Non
     assert is_safe_readonly_command("git -C repo --no-optional-locks status")
     assert not is_safe_readonly_command("git status -- --no-optional-locks")
     assert not is_safe_readonly_command("git -C --no-optional-locks status")
+
+
+def test_safe_readonly_rejects_uniq_output_after_double_dash() -> None:
+    assert is_safe_readonly_command("uniq -- input.txt")
+    assert is_safe_readonly_command("uniq -c -- input.txt")
+    assert not is_safe_readonly_command("uniq -- input.txt output.txt")
+    assert not is_safe_readonly_command("uniq input.txt -- output.txt")
+    assert not is_safe_readonly_command("uniq input.txt --")
+    assert not is_safe_readonly_command("uniq input.txt -c")
