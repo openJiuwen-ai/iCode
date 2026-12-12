@@ -1524,3 +1524,76 @@ def test_shared_withdrawal_follows_actual_volume_case_behavior(tmp_path):
     store, rule = _active_edit_rule(tmp_path)
     store.withdraw((Counterexample(rule.root, "", rule.operation, original.name, "no"),), ())
     assert store.load()[0].state == ("revoked" if same_file else "active")
+
+
+@pytest.mark.parametrize("outcome", ["user", "timeout", "cancelled", "error"])
+async def test_only_explicit_denial_withdraws_a_saved_candidate(tmp_path, outcome):
+    from chrys.service.agent_middleware.events.rejection_metadata import rejection_result_metadata, rejection_source
+    from chrys.service.approval.session_learning import learn_examples
+
+    session = "010203040506"
+    runtime = SessionEnvironment.capture(session, Workspace.from_cwd(str(tmp_path)))
+    runtime = replace(runtime, platform=replace(runtime.platform, config_dir=tmp_path / "config"))
+    tools = FilesystemTools(runtime).tools()
+    tool = next(t for t in tools if t.name == "edit_file")
+    binding = ApprovalReuseBinding(runtime, tools, workspace_id="docs")
+    store = binding.baselines
+    rule = Rule(str(tmp_path), "docs", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("prior",))
+    store.propose([rule])
+    target = tmp_path / "guide.md"
+    target.write_text("old")
+    args = {"path": "guide.md", "old_string": "old", "new_string": "new"}
+    op, turn = new_analytics_id(), new_analytics_id()
+    prompt = Message("user", ["Update the guide"])
+    ref = ensure_analytics_item_id(prompt.additional_properties)
+    call = Content.from_function_call("call", tool.name, arguments=dict(args))
+    call.additional_properties[OPERATION_ID_KEY] = op
+    history = SessionHistoryManager()
+    history.bind({"messages": [prompt, Message("assistant", [call])], "turn_counter": 0})
+    append_turn(history.state, TurnRecord(1, turn, opening_item_id=ref))
+    bus = EventBus()
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="require")),
+        bus,
+        session_id=session,
+        workspace_cwd=str(tmp_path),
+        reuse=binding,
+    )
+    middleware.bind_guidance(turn, approval_guidance(history.state, turn, ref, resumed=False))
+
+    async def respond(event):
+        # Identical text even when a person typed it. Only the structured outcome matters.
+        await bus.publish(
+            ApprovalResponse(request_id=event.request_id, outcome=outcome, reason="Human approval request timed out.")
+        )
+
+    await bus.subscribe(ApprovalRequest, respond)
+    context = FunctionInvocationContext(tool, args, metadata={OPERATION_ID_KEY: op, "call_id": "call"})
+    run = AsyncMock()
+    try:
+        await middleware.process(context, run)
+        history.persist_approval_decisions(middleware.drain_decisions())
+    finally:
+        await middleware.close()
+    run.assert_not_awaited()
+    assert target.read_text() == "old"
+    human = outcome == "user"
+    assert rejection_source(context.metadata) == ("user" if human else "approval_unanswered")
+    assert (rejection_result_metadata(context.metadata).get("approval") == "user_rejected") is human
+    approval = call.additional_properties["_approval"]
+    assert approval["status"] == ("user_rejected" if human else "approval_unanswered")
+    record = json.loads(approval["authorization"])
+    assert record["decision_source"] == outcome
+    assert record["decision"] == ("rejected" if human else "interrupted")
+    sessions = JsonFileStateStore(tmp_path / "sessions")
+    await sessions.save_session(session, history.state)
+    folder = sessions.session_dir(session)
+    # Exercise both manual learning and a subsequent automatic replay.
+    for checkpoint in (None, folder / "approval-learning.json"):
+        rows = read_examples(folder)
+        assert [row.id for row in rows] == ([op] if human else [])
+        await learn_examples(rows, store, AsyncMock(), "both", checkpoint=checkpoint)
+        ((current, conflicts, count),) = store.review()
+        assert current.state == ("revoked" if human else "candidate")
+        assert [item.evidence_id for item in conflicts] == ([op] if human else [])
+        assert count == int(human)

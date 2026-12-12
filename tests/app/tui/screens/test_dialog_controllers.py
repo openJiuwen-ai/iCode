@@ -29,6 +29,7 @@ from chrys.foundation.events.types import (
     AgentLoadProgress,
     ApprovalCancelled,
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     AskUserTimedOut,
     ImageAttachmentCompressionFinished,
@@ -165,16 +166,9 @@ class _ApprovalPort:
     def update_tool_args(self, call_id: str, args: dict[str, Any]) -> None:
         self.updated_args.append((call_id, args))
 
-    def handle_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> None:
-        self.responses.append((request_id, approved, reason, modified_args))
-        self.remember_choices.append(remember_choice)
+    def handle_approval_response(self, response: ApprovalResponse) -> None:
+        self.responses.append((response.request_id, response.approved, response.reason, response.modified_args))
+        self.remember_choices.append(response.remember_choice)
 
     def run_worker(self, _awaitable: object, *, group: str) -> None:
         assert group == "approval-cleanup"

@@ -65,7 +65,7 @@ class Example:
         # proposed action independently of the original prompt.
         return (
             self.kind == "negative"
-            and (self.decision_source == "user" or self._has_guidance)
+            and self.decision_source == "user"
             and (not self.session_only or self.session_id is not None)
         )
 

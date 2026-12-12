@@ -88,6 +88,11 @@ class ApprovalAttempt:
         return self._sync_expiry() and self._state == "decided"
 
     @property
+    def unanswered(self) -> bool:
+        """The frontend ended the wait without a decision by a person or judge."""
+        return self._response is not None and self._response.outcome not in {"user", "judge"}
+
+    @property
     def no_preview(self) -> bool:
         return self._sync_expiry() and self._state == "no_preview"
 
@@ -141,7 +146,10 @@ class ApprovalAttempt:
             return False
         self._state = "decided"
         self._response = response
-        self._decider = ApprovalDecider.USER if by_user else ApprovalDecider.JUDGE
+        if self.unanswered:
+            self._decider = ApprovalDecider.NONE
+        else:
+            self._decider = ApprovalDecider.USER if by_user and response.outcome == "user" else ApprovalDecider.JUDGE
         return True
 
     def try_accept_no_preview(self, response: ApprovalResponse) -> bool:
@@ -254,13 +262,18 @@ class ApprovalAttempt:
             )
 
     def finalize_denied(self, *, reason_code: str | None = None) -> None:
-        """Finalize a valid user/judge denial."""
+        """Deny the call, distinguishing a decision from an unanswered request."""
         if self._finalized:
             return
         if not self._sync_expiry():
             self.finalize_expired()
             return
         self._finalized = True
+        if self._response is not None and self.unanswered:
+            self._update_decision_status("approval_unanswered", reason=self._resolution_reason)
+            if self._trace is not None:
+                self._trace.interrupted_soon(reason_code=self._response.outcome, judge_audit=self._judge_audit)
+            return
         self._update_decision_status("user_rejected", reason=self._resolution_reason)
         if self._trace is not None:
             resolved_reason = (

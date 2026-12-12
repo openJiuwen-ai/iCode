@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import FunctionType, MethodType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 from textual import __version__ as TEXTUAL_VERSION
 from textual import on, work
@@ -162,12 +162,12 @@ from chrys.foundation.config.settings import (
 )
 from chrys.foundation.events.types import (
     ApprovalModeUpdated,
+    ApprovalResponse,
     Error,
     ExecutionChanged,
     SessionTransitionResult,
 )
 from chrys.foundation.i18n import DisplaySequence, Localizer, MessageRef, msg
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.platform import get_platform, safe_getcwd
@@ -3774,15 +3774,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     # ------------------------------------------------------------------ #
 
     @work(thread=False)
-    async def _handle_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str = "",
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> None:
-        await self._tool_actions.publish_approval_response(request_id, approved, reason, modified_args, remember_choice)
+    async def _handle_approval_response(self, response: ApprovalResponse) -> None:
+        await self._tool_actions.publish_approval_response(response)
 
     @work(thread=False)
     async def _publish_hook_confirmation_answer(

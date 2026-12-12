@@ -980,6 +980,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                                     approved_value=ApprovalResponse(
                                         request_id=request_id,
                                         approved=True,
+                                        outcome="judge",
                                         session_id=self._session_id,
                                     ),
                                     log_dir=self._approval_log_dir,
@@ -1038,18 +1039,19 @@ class ApprovalMiddleware(FunctionMiddleware):
             if not attempt.decided:
                 raise asyncio.CancelledError("approval attempt was not validly decided")
 
-            approved = response.approved
-            # Only a person's own answer can remember an approval, never the judge's.
-            remember_choice = response.remember_choice if approved and correlation.resolved_by_event else ""
+            # A frontend event can also close an unanswered wait. It denies this
+            # call without supplying a preference or permission to remember.
+            approved = response.approved and not attempt.unanswered
+            remember_choice = response.remember_choice if approved and response.outcome == "user" else ""
             reason = response.reason.strip()
-            modified_args = response.modified_args
+            modified_args = None if attempt.unanswered else response.modified_args
             attempt.set_resolution_details(reason=reason, arguments_modified=bool(modified_args))
             if modified_args:
                 decision["arguments_modified"] = "true"
             if authorization is not None:
                 authorization.update(
-                    decision_source="user" if correlation.resolved_by_event else "judge",
-                    decision="approved" if approved else "rejected",
+                    decision_source=response.outcome,
+                    decision="interrupted" if attempt.unanswered else "approved" if approved else "rejected",
                     arguments_modified=bool(modified_args),
                     approved_action=authorization["proposed_action"] if approved else None,
                 )
@@ -1191,6 +1193,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                 # Set metadata flag so ToolEventMiddleware can detect rejection
                 # without string matching (decoupled from the user-facing message).
                 context.metadata[_APPROVAL_REJECTED_KEY] = True
+                if attempt.unanswered:
+                    message = reason or "Approval request ended without a decision."
+                    context.metadata[_REJECTION_SOURCE_KEY] = "approval_unanswered"
+                    context.metadata[_REJECTION_MESSAGE_KEY] = message
+                    context.result = f"Error: {message}"
+                    return
                 message = "Tool execution was rejected by user."
                 if reason:
                     message = f"{message} User reason: {reason}"

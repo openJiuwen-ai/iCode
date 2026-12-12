@@ -1018,7 +1018,7 @@ class AcpPermissionBroker:
         chrys_meta = (tool_call.field_meta or {}).get("chrys")
         human_only = isinstance(chrys_meta, Mapping) and chrys_meta.get("humanOnly") is True
         if human_only and not self._allow_user_interaction:
-            return PermissionDecision.deny(reject.option_id) if reject is not None else PermissionDecision.cancelled()
+            return PermissionDecision.cancelled()
         mode = self._mode_getter()
         if mode == ApprovalMode.BYPASS and not human_only:
             if self._aborted or not validity.is_valid:
@@ -1153,6 +1153,7 @@ class AcpPermissionBroker:
                                 decision_future=future,
                                 approved_value=ApprovalResponse(
                                     request_id=request_id,
+                                    outcome="judge",
                                     approved=True,
                                     session_id=self._session_id,
                                 ),
@@ -1200,6 +1201,10 @@ class AcpPermissionBroker:
             # returning PermissionDecision.allow(...).
             if self._aborted or not validity.is_valid or not attempt.decided:
                 attempt.finalize_expired(reason_code="cascade_abort" if self._aborted else "cancelled")
+                return PermissionDecision.cancelled()
+            if attempt.unanswered:
+                # Forward cancellation, never a synthetic selection of the remote reject option.
+                attempt.finalize_denied()
                 return PermissionDecision.cancelled()
             if response.approved:
                 if not attempt.try_commit_execution():

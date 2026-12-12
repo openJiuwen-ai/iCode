@@ -1227,3 +1227,41 @@ async def test_replay_without_original_scope_keeps_denial_in_its_session(session
     await _replay(config, folder, history)
     shared, conflicts, count = next(row for row in store.review() if row[0].id == rule.id)
     assert shared.state == "revoked" and count == 1 and conflicts[0].evidence_id == fresh
+
+
+@pytest.mark.parametrize("source", ["timeout", "cancelled", "error", "judge", "unknown"])
+async def test_non_user_rejection_with_complete_guidance_does_not_withdraw(session, tmp_path, source):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("old",))
+    store.propose([rule])
+    _record_decision(history, tmp_path, [Message("user", ["Update the guide"])], source=source)
+    rows = await _replay(config, folder, history)
+    assert not any(row.can_withdraw or row.can_suggest for row in rows)
+    ((current, conflicts, count),) = store.review()
+    assert current.state == "candidate" and not conflicts and count == 0
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("signal", ["status", "trajectory", "no_decider"])
+async def test_legacy_history_does_not_learn_unanswered_calls(session, tmp_path, signal):
+    config, folder, history, model = session
+    status = "approval_unanswered" if signal == "status" else "user_rejected"
+    history.messages.extend([Message("user", ["Edit the guide"]), _call(tmp_path, "guide.md", "op", status)])
+    if signal != "status":
+        (folder / "trajectory").mkdir()
+        event = {
+            "session_id": _SESSION,
+            "event_type": "approval.resolved",
+            "payload": {
+                "target_tool_operation_id": "op",
+                "decision": "interrupted" if signal == "trajectory" else "rejected",
+                "decider": "none",
+            },
+        }
+        atomic_write_owner_only_text(folder / "trajectory" / "events.jsonl", json.dumps(event) + "\n")
+    rows = await _replay(config, folder, history)
+    assert not any(row.can_withdraw or row.can_suggest for row in rows)
+    if signal != "no_decider":
+        assert rows == []
+    model.assert_not_awaited()

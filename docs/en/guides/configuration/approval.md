@@ -125,7 +125,7 @@ To stop using a shared rule in just one session, append `--session SESSION_ID` t
 
 In your next message after an edit, you can also say “Ask me before editing `docs/guide.md` again.” **A request in chat takes effect only after iCode recognizes and saves it during learning.** By default, you need to run `learn` manually. Even with automatic learning on, the next operation may happen first. Check with `list` and use `revoke` if the rule is still active.
 
-If you reject or edit a request in the approval dialog, the next round of learning may withdraw suggestions or rules that match the original request.
+If you reject or edit a request in the approval dialog, the next round of learning may withdraw suggestions or rules that match the original request. A timeout, cancellation or failed approval request blocks that call without changing your rules or suggestions.
 
 After you revoke a rule, other rules, [remembered approvals](#manage-remembered-approvals) or [automatic approval for Git repositories](#understand-automatic-approval-and-safety-protections) can still allow the same operation.
 

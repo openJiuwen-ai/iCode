@@ -142,10 +142,10 @@ status, so normal tool returns such as validation failures or rejected calls
 can report `failed: true` while keeping `error: false`.
 
 `result.approval_rejected` remains a compatibility flag for calls rejected
-before execution: by the user, a hook, or
-an approval invalidated by a subsequent argument rewrite. Use
-`result.rejection_source` (`user`, `hook`, or `approval_invalidated`)
-to distinguish these cases; `result.hook_denied` is true only for hook denial.
+before execution. Use `result.rejection_source` to distinguish a user refusal
+(`user`), a hook denial (`hook`), an approval invalidated by a subsequent
+argument rewrite (`approval_invalidated`), or a wait that ended without a
+decision (`approval_unanswered`). Only hook denials set `result.hook_denied` to true.
 
 ### `approval_requested` / `approval_resolved`
 

@@ -18,13 +18,13 @@ from chrys.app.tui.widgets.chat.messages import ERROR_RETRY_ACTION
 from chrys.app.tui.widgets.sidebar.context import ContextUsageState
 from chrys.foundation.events.types import (
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     Event,
     HookConfirmationRequest,
     QuestionToUser,
 )
 from chrys.foundation.i18n import MessageRef
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.text.draft_references import DraftReferences
 from chrys.service.approval.policy import ApprovalMode
@@ -488,14 +488,7 @@ class DialogGatewayCallbacks(Protocol):
     """Non-UI dialog effects supplied by the screen owner."""
 
     def debug(self, key: str, message: str = "") -> None: ...
-    def handle_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> ApprovalResponseWorker | None: ...
+    def handle_approval_response(self, response: ApprovalResponse) -> ApprovalResponseWorker | None: ...
     async def publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None: ...
     async def publish_no_preview(self, event: ApprovalRequest) -> None: ...
     def handle_ask_user_response(self, request_id: str, answers: tuple[AskUserAnswer, ...]) -> None: ...

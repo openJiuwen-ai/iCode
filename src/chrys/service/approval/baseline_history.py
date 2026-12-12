@@ -52,6 +52,10 @@ def _legacy_decision(approval: dict, resolved: dict) -> tuple[EvidenceKind, Deci
     status = approval.get("status")
     if status == "baseline_approved":
         return "baseline", "unknown"
+    # Keep explicit legacy rejections and edits only as a fallback. A recorded
+    # decision maker (including "none") takes precedence over the old status.
+    if not resolved and (status == "user_rejected" or approval.get("arguments_modified")):
+        return "negative", "user"
     source = decision_source(resolved.get("decider"))
     if (
         approval.get("arguments_modified")
@@ -287,6 +291,13 @@ def read_examples(
             props = content.get("additional_properties", {})
             approval = props.get("_approval", {})
             opid = props.get(OPERATION_ID_KEY, "")
+            if approval.get("status") == "approval_unanswered" or (
+                "authorization" not in approval and resolutions.get(opid, {}).get("decision") == "interrupted"
+            ):
+                # Never reinterpret an unanswered request as a legacy observation.
+                # An ambiguous follow-up must not be redirected to a different call.
+                other_tool_called = True
+                continue
             if approval.get("status") in {"reuse_approved", "bypass_approved"}:
                 continue
             baseline = approval.get("status") == "baseline_approved"
