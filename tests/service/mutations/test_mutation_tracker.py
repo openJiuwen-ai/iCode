@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,6 +13,7 @@ import pytest
 
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.service.agent_middleware import ToolEventMiddleware
+from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.mutations.scanner import WorkspaceScanner
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
@@ -1272,6 +1274,7 @@ class TestMiddlewareMutationTracking:
         target.write_text("before content", encoding="utf-8")
 
         ctx = MagicMock()
+        ctx.metadata = {}
         ctx.function.name = "zsh"
         ctx.function.chrys_kind = "shell"
         ctx.arguments = {"command": "rm victim.txt", "workdir": str(tmp_path)}
@@ -1280,7 +1283,7 @@ class TestMiddlewareMutationTracking:
         async def fake_shell():
             target.unlink()
 
-        await mw.process(ctx, fake_shell)
+        await mw.process(ctx, partial(HookCommitMiddleware().process, ctx, fake_shell))
 
         # The heuristic scanner should have detected the DELETE
         changed = tracker.get_changed_files()
@@ -1295,12 +1298,15 @@ class TestMiddlewareMutationTracking:
         mw = ToolEventMiddleware(bus, mutation_tracker=tracker, origin=InvocationOrigin("turn", "", "turn-test", None))
 
         ctx = MagicMock()
+        ctx.metadata = {}
         ctx.function.name = "bash"
         ctx.function.chrys_kind = "shell"
         ctx.arguments = {"command": "echo hello"}
         ctx.result = "hello"
 
-        await mw.process(ctx, AsyncMock())
+        execute = AsyncMock()
+        await mw.process(ctx, partial(HookCommitMiddleware().process, ctx, execute))
+        execute.assert_awaited_once()
 
         # "echo hello" has no file targets — no mutations
         assert tracker.get_changed_files() == []
@@ -1317,6 +1323,7 @@ class TestMiddlewareMutationTracking:
         target.write_text("original", encoding="utf-8")
 
         ctx = MagicMock()
+        ctx.metadata = {}
         ctx.function.name = "bash"
         ctx.function.chrys_kind = "shell"
         ctx.arguments = {"command": "echo 'new' > output.txt", "workdir": str(tmp_path)}
@@ -1325,7 +1332,7 @@ class TestMiddlewareMutationTracking:
         async def fake_shell():
             target.write_text("new\n", encoding="utf-8")
 
-        await mw.process(ctx, fake_shell)
+        await mw.process(ctx, partial(HookCommitMiddleware().process, ctx, fake_shell))
 
         changed = tracker.get_changed_files()
         norm = os.path.normpath(os.path.abspath(str(target)))

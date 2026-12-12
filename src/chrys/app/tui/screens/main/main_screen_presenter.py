@@ -56,8 +56,8 @@ class MainScreenPresenter:
     def set_tool_info(self, trail: StatusTrail) -> None:
         self._view.set_tool_info(trail)
 
-    def show_status(self, text: StatusMessage) -> None:
-        self._view.show_status(text)
+    def show_status(self, text: StatusMessage, *, unless_resuming: bool = False) -> None:
+        self._view.show_status(text, unless_resuming=unless_resuming)
 
     def note_output_text(self, text: str) -> None:
         self._view.note_output_text(text)

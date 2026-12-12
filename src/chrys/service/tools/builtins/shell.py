@@ -84,7 +84,12 @@ from chrys.service.tools.approval_targets import (
 )
 from chrys.service.tools.background import MAX_RUNNING_TASKS, current_scope, stop_command
 from chrys.service.tools.kinds import KIND_SHELL, set_tool_kind, tool
-from chrys.service.tools.result_metadata import record_tool_success, tool_error
+from chrys.service.tools.result_metadata import (
+    mark_process_effects_completed,
+    process_effects_completed,
+    record_tool_success,
+    tool_error,
+)
 from chrys.service.tools.spill import bound_process_output
 from chrys.service.tools.workspace_paths import missing_base_cwd_error, working_dir_missing_error
 
@@ -449,7 +454,9 @@ class _Command:
             loop.create_task(self._read(index, stream), context=contextvars.Context())
             for index, stream in enumerate(streams)
         ]
-        self.finished = loop.create_task(self._run_out(after_exit), context=contextvars.Context())
+        self.finished = loop.create_task(
+            self._run_out(after_exit, process_effects_completed.get()), context=contextvars.Context()
+        )
         """Done once the shell exited, no process of the command is left and its output was read."""
         # Closing cancels it, which ends it with an error nobody reads.
         self.finished.add_done_callback(lambda finished: finished.cancelled() or finished.exception())
@@ -553,9 +560,13 @@ class _Command:
         finally:
             await self._cleanup.aclose()
 
-    async def _run_out(self, after_exit: Callable[[], Awaitable[None]] | None) -> None:
+    async def _run_out(
+        self, after_exit: Callable[[], Awaitable[None]] | None, completion: asyncio.Event | None
+    ) -> None:
         await self.proc.wait()
         await self._settle()
+        if completion is not None:
+            completion.set()
         if after_exit is not None:
             await after_exit()
         # A process that left the session or Job may hold the output open: stop reading for it.
@@ -1203,6 +1214,7 @@ class ShellTools:
             if not partial:
                 return message
             return await self._bound_result(partial, budget, captures, lead=f"{message}\n")
+        mark_process_effects_completed()
         _record_shell_exit_code(completed.exit_code)
         parts = [*_output_parts(captures), f"[exit_code: {completed.exit_code}]"]
         return await self._bound_result("\n".join(parts), budget, captures)

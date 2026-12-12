@@ -433,7 +433,8 @@ async def test_text_settled_after_its_tool_group_mounted_is_not_the_latest_membe
         assert "Now the config file." not in _status(_row(panel))
 
 
-async def test_the_row_follows_each_running_call_of_its_group() -> None:
+@pytest.mark.parametrize("short_call_finishes_first", [True, False], ids=["reverse-order", "start-order"])
+async def test_the_row_follows_parallel_tool_results_in_main_order(short_call_finishes_first: bool) -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.add_user_message("prompt")
@@ -441,12 +442,25 @@ async def test_the_row_follows_each_running_call_of_its_group() -> None:
         await _status_shows(pilot, panel, "Reading /tmp/a.py")
         await panel.add_tool_start("c2", "zsh", KIND_SHELL, args={"command": "sleep 5", "reason": "Wait five seconds"})
         await _status_shows(pilot, panel, "Wait five seconds")
-        # The later call ends first: the one still running is the activity again.
-        await panel.add_tool_result("c2", "zsh", "ok")
-        await _status_shows(pilot, panel, "Reading /tmp/a.py")
-        # An approval edits the running call's arguments.
-        panel.update_tool_args("c1", {"path": "/tmp/edited.py"})
-        await _status_shows(pilot, panel, "Reading /tmp/edited.py")
+        row = _row(panel)
+
+        if short_call_finishes_first:
+            await panel.add_tool_result("c2", "zsh", "ok")
+            await _status_shows(pilot, panel, "Reading /tmp/a.py")
+            panel.update_tool_args("c1", {"path": "/tmp/edited.py"})
+            final_title = "Reading /tmp/edited.py"
+        else:
+            await panel.add_tool_result("c1", "read_file", "ok")
+            final_title = "Wait five seconds"
+        await _status_shows(pilot, panel, final_title)
+        assert row._work_running
+
+        if short_call_finishes_first:
+            await panel.add_tool_result("c1", "read_file", "ok")
+        else:
+            await panel.add_tool_result("c2", "zsh", "ok")
+        await wait_for(lambda: not row._work_running, pilot=pilot, description="the final result stops the animation")
+        assert _status(row) == final_title
 
 
 async def test_a_running_sleep_counts_down_in_the_row() -> None:
@@ -565,10 +579,11 @@ async def test_steering_after_the_answer_starts_restores_the_latest_step() -> No
         await panel.add_user_message("Try this instead", is_injection=True)
         await _settled(pilot)
 
-        assert _painted(row) == withdrawn == "▸ Reading original.py"
+        assert withdrawn == "▸ Reading original.py"
+        assert _painted(row) == "▸ 1 tool call: 1 read"
 
 
-async def test_a_boundary_without_withdrawal_also_freezes_the_latest_step() -> None:
+async def test_an_injection_summarizes_even_when_the_reply_preview_is_kept() -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.add_user_message("prompt")
@@ -577,7 +592,7 @@ async def test_a_boundary_without_withdrawal_also_freezes_the_latest_step() -> N
         await _status_shows(pilot, panel, "Replying...")
         await panel.add_user_message("Also check this", is_injection=True)
         await _settled(pilot)
-        assert _painted(_row(panel)) == "▸ Reading original.py"
+        assert _painted(_row(panel)) == "▸ 1 tool call: 1 read"
 
 
 @pytest.mark.parametrize("surface", ["live", "finished", "replayed"])
@@ -616,7 +631,7 @@ async def test_a_process_title_stays_above_the_thinking_and_answer_on_every_surf
         assert len(thoughts) == 2
         if surface == "live":
             assert visible_entries() == [user, title]
-            assert _painted(title).startswith("▸ Replying...")
+            assert _painted(title) == "▸ Thought: Second thought."
         else:
             assert visible_entries() == [user, title, answer]
             assert _painted(title) == "▸ Activity"
@@ -631,7 +646,7 @@ async def test_a_process_title_stays_above_the_thinking_and_answer_on_every_surf
         await _settled(pilot)
         if surface == "live":
             assert visible_entries() == [user, title]
-            assert _painted(title).startswith("▸ Replying...")
+            assert _painted(title) == "▸ Thought: Second thought."
         else:
             assert visible_entries() == [user, title, answer]
             assert _painted(title) == "▸ Activity"
@@ -702,7 +717,7 @@ async def test_text_followed_by_tools_keeps_arrival_order_without_scanning_the_t
         scan.assert_not_called()
 
 
-async def test_finishing_an_open_thought_hides_it_under_its_folded_process() -> None:
+async def test_folding_the_process_immediately_hides_an_open_streaming_thought() -> None:
     async with ChatPanelApp(thinking_expanded=_on).run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.add_user_message("prompt")
@@ -712,13 +727,19 @@ async def test_finishing_an_open_thought_hides_it_under_its_folded_process() -> 
         thought = panel.query_one(ThinkingMessage)
         await click_when_settled(pilot, thought.query_one(".fold-row-header"))
         await click_when_settled(pilot, row)
-        assert row.collapsed and thought.display and not thought.collapsed
+        assert row.collapsed and not thought.display
         panel.finish_thinking_segment("r1")
         await panel.add_answer_delta("a1", "Done.")
         await _settled(pilot)
         assert row.collapsed and not thought.display
         await click_when_settled(pilot, row)
         assert thought.display
+
+        await click_when_settled(pilot, row)
+        assert row.collapsed and not thought.display
+        await panel.add_thinking_delta("r1", "reasoning", " More.")
+        await _settled(pilot)
+        assert row.collapsed and not thought.display
 
 
 async def test_paused_sub_agent_reusing_a_previous_turns_id_has_its_own_card() -> None:
@@ -745,14 +766,18 @@ async def test_the_segment_title_leaves_a_notice_where_it_appeared(finished: boo
         await _say(panel, "a1", "The answer.")
         await panel.add_system("A notice.")
         await _think(panel, "r1", "First thought.")
+        await panel.add_system("A notice inside the process.")
         await _think(panel, "r2", "Second thought.")
         if finished:
             await panel.add_agent_message("The answer.")
         await _settled(pilot)
         title = panel.query_one(ProcessBlock if finished else LiveProcessRow)
+        first_notice, second_notice = panel.query(SystemMessage)
+        assert first_notice.display and not second_notice.display
         await click_when_settled(pilot, title)
         await _settled(pilot)
-        activity = [panel.query_one(SystemMessage), *panel.query(ThinkingMessage)]
+        first_thought, second_thought = panel.query(ThinkingMessage)
+        activity = [first_notice, first_thought, second_notice, second_thought]
         answer = panel.query_one(AgentMessage)
         expected = [*activity, answer] if finished else [answer, *activity]
         assert [
@@ -849,76 +874,6 @@ async def test_new_reply_and_late_result_do_not_rescan_previous_steps(monkeypatc
         assert visits == 0
 
 
-@pytest.mark.parametrize("read_still_running", [False, True], ids=["tools-finished", "last-tool-finishes-under-answer"])
-async def test_the_row_shows_replying_while_an_answer_streams_once_the_tools_finish(
-    monkeypatch: pytest.MonkeyPatch,
-    read_still_running: bool,
-) -> None:
-    async with ChatPanelApp().run_test() as pilot:
-        panel = pilot.app.query_one(ChatPanel)
-        await panel.add_user_message("prompt")
-        await _read(panel, "c1", "/tmp/a.py", done=not read_still_running)
-        if not read_still_running:
-            await _read(panel, "c2", "/tmp/b.py")
-        await _settled(pilot)
-        row = _row(panel)
-        repaint = create_autospec(row.refresh, side_effect=row.refresh)
-        monkeypatch.setattr(row, "refresh", repaint)
-        if read_still_running:
-            await panel.add_answer_delta("final", "Answering while the read runs.")
-            await _settled(pilot)
-            assert not _painted(row).startswith("▸ Replying...")
-            await panel.add_tool_result("c1", "read_file", "ok")
-            await panel.add_answer_delta("final", " Still answering.")
-            await wait_for(
-                lambda: _painted(row).startswith("▸ Replying..."),
-                pilot=pilot,
-                description="the idle row to show replying",
-            )
-        else:
-            await panel.add_answer_delta("final", " ")
-            assert not _painted(row).startswith("▸ Replying...")
-            await panel.add_answer_delta("final", "Both files agree.")
-        await _settled(pilot)
-        assert _painted(row).startswith("▸ Replying...")
-        assert row._work_running
-        rendered = row.render()
-        reply_style = row.text_style_of("liveprocessrow--reply")
-        assert any(span.style == reply_style for span in rendered.spans)
-        if read_still_running:
-            return
-
-        assert row.region.height == 2 and not row.gap_above and row._tail_padding
-        answer = panel.query(AgentMessage).last()
-        assert not answer.display and answer.text == "Both files agree."
-        children = chat_content_children(panel)
-        assert children.index(row) < children.index(answer)
-
-        def _reply_token_count() -> int:
-            shown = _painted(row)
-            if not shown.startswith("▸ Replying... ("):
-                return 0
-            count_text = shown.split("(", 1)[1].split(" ", 1)[0]
-            return int(count_text) if count_text.isdigit() else 0
-
-        before_tokens = _reply_token_count()
-        assert before_tokens > 0
-        await panel.add_answer_delta("final", " Here is why it matters.")
-        await wait_for(
-            lambda: _reply_token_count() > before_tokens,
-            pilot=pilot,
-            description="the folded replying token count grows",
-        )
-        panel.finish_answer_segment("final", completed=True)
-        await _read(panel, "c3", "/tmp/c.py", done=False)
-        await _status_shows(pilot, panel, "Reading /tmp/c.py")
-        await wait_for(lambda: row._work_running, pilot=pilot, description="the new tool resumes activity animation")
-        assert row._work_running and row.latest is panel.query(ToolGroup).last()
-        assert not answer.display and answer.collapsed
-        assert repaint.call_count > 0
-        assert all(not call.kwargs.get("layout", False) for call in repaint.call_args_list)
-
-
 async def test_a_streaming_answer_joins_the_process_only_when_a_tool_call_follows_it() -> None:
     async with ChatPanelApp(
         thinking_expanded=_on,
@@ -998,7 +953,7 @@ async def test_a_new_intermediate_member_keeps_replying_on_the_folded_row() -> N
         await _settled(pilot)
         assert _painted(row).startswith("▸ Replying...")
         assert row.latest is panel.query(AgentMessage).first()
-        assert not row.summarized and row._work_running
+        assert row._work_running
 
 
 @pytest.mark.parametrize("locale, expected", [("en", "▸ Replying..."), ("zh-Hans", "▸ 正在回复…")])
@@ -1035,7 +990,7 @@ async def test_thinking_only_shows_replying_in_the_current_language_and_new_thin
 
 
 @pytest.mark.parametrize("running", ["tool", "thinking", "earlier-tool"])
-async def test_an_answer_does_not_summarize_a_segment_with_running_members(running: str) -> None:
+async def test_streaming_a_reply_keeps_the_latest_activity_title(running: str) -> None:
     async with ChatPanelApp(
         thinking_expanded=_on,
     ).run_test() as pilot:
@@ -1051,8 +1006,8 @@ async def test_an_answer_does_not_summarize_a_segment_with_running_members(runni
         row = _row(panel)
         await panel.add_answer_delta("a1", "Answering while the work runs.")
         await _settled(pilot)
-        assert not row.summarized
-        assert "tool call" not in _painted(row) and _painted(row) != "▸ Activity"
+        expected = "▸ Thinking" if running == "thinking" else "▸ Replying..."
+        assert _painted(row).startswith(expected)
 
 
 async def test_reply_stream_keeps_an_open_row_and_sealed_segments_as_they_are() -> None:
@@ -1070,8 +1025,8 @@ async def test_reply_stream_keeps_an_open_row_and_sealed_segments_as_they_are() 
         await panel.add_answer_delta("a1", "Done.")
         await _settled(pilot)
         assert (first.render().plain, second.render().plain) == before
-        assert first.settled and not first.summarized
-        assert not second.collapsed and not second.summarized
+        assert _painted(first) == "▸ 1 tool call: 1 read"
+        assert not second.collapsed
 
 
 async def test_a_member_taken_away_leaves_the_one_before_it_and_the_last_one_takes_the_row() -> None:
@@ -1582,7 +1537,7 @@ async def test_the_turn_folds_at_its_end_even_after_the_user_opened_the_row() ->
         assert not any(_shown(block.members))
 
 
-async def test_a_lone_thinking_turn_ends_as_that_thinking_s_row_in_the_row_s_place() -> None:
+async def test_a_lone_thought_finishes_under_activity_in_the_rows_place() -> None:
     async with ChatPanelApp(
         thinking_expanded=_on,
     ).run_test() as pilot:
@@ -1594,10 +1549,11 @@ async def test_a_lone_thinking_turn_ends_as_that_thinking_s_row_in_the_row_s_pla
         await panel.add_agent_message("Yes.")
         await _settled(pilot)
         assert not _rows(panel)
-        assert not panel.query(ProcessBlock)
+        block = panel.query_one(ProcessBlock)
         thinking = panel.query_one(ThinkingMessage)
-        assert thinking.display and thinking.collapsed
-        assert thinking.region.y == place
+        assert _painted(block) == "▸ Activity" and block.region.y == place
+        assert block.members == [thinking] and not thinking.display
+        assert panel.query_one(AgentMessage).display
 
 
 async def test_a_structured_output_success_shows_its_steps_row_by_row() -> None:
@@ -1616,8 +1572,8 @@ async def test_a_structured_output_success_shows_its_steps_row_by_row() -> None:
 
 
 @pytest.mark.parametrize("ending", ["error", "interrupted"])
-async def test_thinking_ended_by_a_failure_shows_as_its_folded_row(ending: str) -> None:
-    """The cost Q4 accepts: with thinking shown open by default, it was folded behind the row and stays folded."""
+async def test_thinking_ended_by_a_failure_folds_under_activity(ending: str) -> None:
+    """A thought that was hidden while running stays behind the title when the turn stops."""
     async with ChatPanelApp(
         thinking_expanded=_on,
     ).run_test() as pilot:
@@ -1633,12 +1589,15 @@ async def test_thinking_ended_by_a_failure_shows_as_its_folded_row(ending: str) 
             await panel.add_interrupted()
         await _settled(pilot)
         assert not _rows(panel)
+        block = panel.query_one(ProcessBlock)
         thinking = panel.query_one(ThinkingMessage)
-        assert thinking.display and thinking.collapsed
+        assert _painted(block) == "▸ Activity"
+        assert block.members == [thinking] and not thinking.display
         assert not thinking.query(VirtualizedMarkdown)
-        # It opens on a click, as any folded thinking does.
-        thinking.collapsed = False
-        await wait_for(lambda: bool(thinking.query(VirtualizedMarkdown)), pilot=pilot, description="it opens")
+        await click_when_settled(pilot, block)
+        await wait_for(lambda: thinking.display, pilot=pilot, description="the thought is inside Activity")
+        await click_when_settled(pilot, thinking.query_one(_FoldRowHeader))
+        await wait_for(lambda: bool(thinking.query(VirtualizedMarkdown)), pilot=pilot, description="the thought opens")
 
 
 async def test_continuing_a_recovered_turn_folds_only_new_steps_until_it_succeeds() -> None:
@@ -1680,7 +1639,7 @@ async def test_continuing_a_recovered_turn_folds_only_new_steps_until_it_succeed
 # ---------------------------------------------------------------------------
 
 
-async def test_a_message_sent_mid_turn_freezes_the_row_before_it_and_starts_a_new_one() -> None:
+async def test_a_mid_turn_message_summarizes_the_previous_row_and_starts_a_new_one() -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.add_user_message("prompt")
@@ -1696,7 +1655,7 @@ async def test_a_message_sent_mid_turn_freezes_the_row_before_it_and_starts_a_ne
         assert second.collapsed
         assert not first.gap_above and not second.gap_above
         await wait_for(lambda: "Reading /tmp/b.py" in _status(second), pilot=pilot, description="the new row's status")
-        assert "Reading /tmp/a.py" in _status(first), "the earlier row stays as it ended"
+        assert _painted(first) == "▸ 1 tool call: 1 read"
         injection = panel.query(UserMessage).last()
         children = chat_content_children(panel)
         assert children.index(first) < children.index(injection) < children.index(second)
@@ -1711,7 +1670,7 @@ async def test_a_message_sent_mid_turn_freezes_the_row_before_it_and_starts_a_ne
         assert all(block.collapsed for block in panel.query(ProcessBlock))
 
 
-async def test_open_sealed_activity_counts_a_failed_result_that_arrived_after_sealing() -> None:
+async def test_the_summary_counts_a_late_failed_result() -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.add_user_message("Prompt")
@@ -1719,12 +1678,11 @@ async def test_open_sealed_activity_counts_a_failed_result_that_arrived_after_se
         row = _row(panel)
         await panel.add_user_message("Also check this.", is_injection=True)
         await _settled(pilot)
-        preview = _painted(row)
-        assert "Reading original.py" in preview
+        assert _painted(row) == "▸ 1 tool call: 1 read"
 
         await panel.add_tool_result("c1", "read_file", "Error: cannot read", canonical_status="failed")
         await _settled(pilot)
-        assert _painted(row) == preview
+        assert _painted(row) == "▸ 1 tool call: 1 read · 1 failed"
         await click_when_settled(pilot, row)
         await _settled(pilot)
         assert "1 failed" in _painted(row)
@@ -1749,7 +1707,8 @@ async def test_sealed_sleep_keeps_its_remaining_time_when_both_rows_change_local
         await panel.add_user_message("prompt")
         await panel.add_tool_start("sleep", "sleep", KIND_SLEEP, args={"seconds": 20, "reason": "CI"})
         await _status_shows(pilot, panel, "Sleeping: CI · 20s left")
-        await panel.add_user_message("also this", is_injection=True)
+        await panel.add_compaction_start("compact-1")
+        panel.complete_compaction("compact-1", outcome="ok", duration_ms=1000, last_words="## Progress")
         await _read(panel, "c2", "/tmp/b.py", done=False)
         await _settled(pilot)
         first, second = _rows(panel)
@@ -1790,25 +1749,48 @@ async def test_a_compaction_mid_turn_starts_a_new_row_below_its_card() -> None:
 
 
 async def test_text_written_before_a_mid_turn_message_stays_with_the_segment_before_it() -> None:
-    async with ChatPanelApp().run_test() as pilot:
+    async with ChatPanelApp().run_test(size=(100, 40)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
+        panel.agent_running = True
         await panel.add_user_message("prompt")
         await _read(panel, "c1", "/tmp/a.py")
-        await _say(panel, "a1", "Half of an answer.")
-        await panel.add_user_message("also this", is_injection=True)
+        await _say(panel, "a1", "First intermediate reply.")
         await _read(panel, "c2", "/tmp/b.py")
+        await _say(panel, "a2", "Second intermediate reply.")
+        first, second = panel.query(AgentMessage)
+        assert not first.display and not second.display
+        await panel.add_user_message("also this", is_injection=True)
+        injection = panel.query(UserMessage).last()
         await _settled(pilot)
-        text = next(message for message in panel.query(AgentMessage) if message.text == "Half of an answer.")
-        assert text.display
-        assert all(text not in row.members for row in _rows(panel))
+        assert _row(panel).answering is second and not second.display
+
+        await _read(panel, "c3", "/tmp/c.py")
+        await _settled(pilot)
+        before, after = _rows(panel)
+        before_first, before_second, after_tool = panel.query(ToolGroup)
+        assert before.members == [before_first, first, before_second, second]
+        assert after.members == [after_tool]
+        assert injection.display and before.region.y < injection.region.y < after.region.y
+        assert not first.display and not second.display
+        await click_when_settled(pilot, before)
+        await wait_for(
+            lambda: first.display and second.display, pilot=pilot, description="both replies show above the note"
+        )
+        assert before_first.region.y < first.region.y < before_second.region.y < second.region.y < injection.region.y
+
         await _finish(panel)
         await _settled(pilot)
         blocks = list(panel.query(ProcessBlock))
         assert [block.segment_index for block in blocks] == [0, 1]
-        assert text in blocks[0].members and not text.display
+        assert blocks[0].members == [before_first, first, before_second, second]
+        assert not first.display and not second.display
+        final = panel.query(AgentMessage).last()
+        assert final.display and final.region.y > injection.region.y
         await click_when_settled(pilot, blocks[0])
-        await wait_for(lambda: text.display, pilot=pilot, description="the half answer is visible in the first block")
-        assert ("Agent", "Half of an answer.") in panel.get_agent_responses()
+        await wait_for(
+            lambda: first.display and second.display, pilot=pilot, description="both replies remain available"
+        )
+        assert panel.get_agent_responses() == [("Agent", message.text) for message in (first, second, final)]
 
 
 # ---------------------------------------------------------------------------

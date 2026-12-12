@@ -137,7 +137,7 @@ from chrys.app.tui.widgets.chrome.input_bar import (
 )
 from chrys.app.tui.widgets.chrome.prompt_card import PromptCard
 from chrys.app.tui.widgets.chrome.prompt_draft import ExpandedDraft, expand_draft
-from chrys.app.tui.widgets.chrome.status_bar import StatusBar
+from chrys.app.tui.widgets.chrome.status_bar import STATUS_RESUMING, StatusBar
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.app.tui.widgets.editor import MESSAGE_EDITOR_MAX_CHARACTERS, EditorBufferSnapshot, EditorMode
 from chrys.app.tui.widgets.sidebar.background_tasks import BackgroundTaskList
@@ -1911,6 +1911,14 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.app.screen_change_signal.subscribe(self, self._on_picker_screen_change, immediate=True)
         chat_panel = self.query_one(ChatPanel)
         chat_panel.set_replay_progress_callback(self._events.update_session_history_progress)
+        status_bar = self.query_one(StatusBar)
+        resume_status = STATUS_RESUMING.bind()
+
+        def project_resume_status(previous: StatusMessage, status: StatusMessage) -> None:
+            if status == resume_status or previous == resume_status:
+                chat_panel.set_resume_status(status_bar.resume_label)
+
+        self.watch(status_bar, "status", project_resume_status, init=False)
         self._gc_freeze_participants = (
             chat_panel,
             self._btw.panel,

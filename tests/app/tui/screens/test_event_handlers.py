@@ -309,6 +309,8 @@ def _make_compaction_handler(agent_running: bool) -> tuple[BackendEventHandler, 
     calls: list[tuple] = []
 
     class _FakeWidget:
+        resuming = False
+
         async def add_compaction_start(self, compaction_id: str) -> None:
             calls.append(("add", compaction_id))
 

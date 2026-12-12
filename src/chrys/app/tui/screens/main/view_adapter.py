@@ -59,6 +59,7 @@ from chrys.app.tui.widgets.chrome.status_bar import (
     STATUS_AGENT_LOAD_FAILED,
     STATUS_INTERACTIVE_MODE,
     STATUS_INTERRUPTED,
+    STATUS_RESUMING,
     STATUS_RETRYING,
     STATUS_RUNNING_TOOL,
     STATUS_SHELL_MODE,
@@ -347,6 +348,11 @@ class MainScreenViewAdapter:
     def capture_settled_status(self) -> None:
         self._screen.query_one(ChatPanel).capture_settled_status()
 
+    async def start_resume_status(self) -> None:
+        # Paint the status while an earlier transcript update can still hold the lock.
+        self.start_run_status(STATUS_RESUMING.bind())
+        await self._screen.query_one(ChatPanel).resume_stopped_activity()
+
     async def clear_settled_status(self) -> None:
         await self._screen.query_one(ChatPanel).clear_settled_status()
 
@@ -358,7 +364,10 @@ class MainScreenViewAdapter:
 
     def set_retry_pending(self, pending: bool) -> None:
         self._screen.query_one(InputBar).retry_pending = pending
-        self._screen.query_one(ChatPanel).set_trailing_status_action_disabled(pending or self._state.transition_busy)
+        panel = self._screen.query_one(ChatPanel)
+        panel.set_trailing_status_action_disabled(pending or self._state.transition_busy)
+        panel.set_retry_admission_status(STATUS_RESUMING.bind() if pending else None)
+        self._screen.query_one(StatusBar).set_retry_admission_waiting(pending)
 
     def clear_ask_user_inline_prompts(self) -> None:
         self._screen.query_one(ChatPanel).clear_ask_user_inline_prompts()
@@ -412,8 +421,10 @@ class MainScreenViewAdapter:
         with contextlib.suppress(NoMatches):
             self._screen.query_one(StatusBar).set_tool_info(with_background_count(trail, self._background_running))
 
-    def show_status(self, text: StatusMessage) -> None:
-        self._screen.query_one(StatusBar).show(text)
+    def show_status(self, text: StatusMessage, *, unless_resuming: bool = False) -> None:
+        status_bar = self._screen.query_one(StatusBar)
+        if not unless_resuming or not status_bar.resuming:
+            status_bar.show(text)
 
     def note_output_text(self, text: str) -> None:
         self._screen.query_one(StatusBar).note_output_text(text)

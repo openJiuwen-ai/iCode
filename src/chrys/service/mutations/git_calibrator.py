@@ -8,16 +8,20 @@ import errno
 import logging
 import os
 import stat
+from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cache
 from pathlib import PurePath
 
 from chrys.service.mutations.git_state import (
     GIT_TIMEOUT_SECONDS,
+    GitBlobAtPath,
     GitDeltaEntry,
     _run_git_nul_stream,
     canonical_git_pathspecs,
     git_path_exists,
     read_git_blob,
+    read_git_blobs_at_paths,
     read_git_entry_meta,
     read_git_head_delta,
     read_git_head_oid,
@@ -75,10 +79,12 @@ class GitDiffCalibrator:
         *,
         scope_paths: list[str] | None = None,
         max_snapshot_file_bytes: int = DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
+        backup_dir: str | None = None,
     ) -> None:
         self._root = os.path.normpath(os.path.abspath(repo_root))
         self._scope_pathspecs = self._normalize_scope_pathspecs(scope_paths)
         self._max_snapshot_file_bytes = max_snapshot_file_bytes
+        self._backup_dir = os.path.realpath(backup_dir) if backup_dir is not None else None
         self._before_stats: dict[str, _FileStat] = {}
         self._before_paths: set[str] = set()
         self._old_head: str | None = None
@@ -185,13 +191,17 @@ class GitDiffCalibrator:
         changes: dict[str, ImplicitChange],
     ) -> None:
         after_stats = {path: file_stat for path in after_paths if (file_stat := self._stat(path)) is not None}
+        created_or_first_dirty = (after_stats.keys() - self._before_stats.keys()) | (
+            after_paths - after_stats.keys() - self._before_paths
+        )
+        old_blobs = self._read_old_blobs({os.path.normpath(path) for path in created_or_first_dirty} - same_call_paths)
         for path, after_stat in after_stats.items():
             norm = os.path.normpath(path)
             if norm in same_call_paths:
                 continue
             before_stat = self._before_stats.get(path)
             if before_stat is None:
-                candidate = self._candidate_from_old_head(norm, present_after=True)
+                candidate = self._candidate_from_old_head(norm, old_blobs, present_after=True)
                 if candidate is not None:
                     changes[norm] = candidate
             elif before_stat != after_stat:
@@ -204,7 +214,7 @@ class GitDiffCalibrator:
             if path in self._before_stats:
                 changes[norm] = ImplicitChange(norm, MutationOp.DELETE, None)
             elif path not in self._before_paths:
-                candidate = self._candidate_from_old_head(norm, present_after=False)
+                candidate = self._candidate_from_old_head(norm, old_blobs, present_after=False)
                 if candidate is not None and candidate.operation is not MutationOp.CREATE:
                     changes[norm] = replace_operation(candidate, MutationOp.DELETE)
 
@@ -224,27 +234,35 @@ class GitDiffCalibrator:
         same_call_paths: set[str],
         changes: dict[str, ImplicitChange],
     ) -> None:
+        candidates = {os.path.normpath(os.path.join(self._root, entry.path)) for entry in entries}
+        candidates.update(
+            os.path.normpath(os.path.join(self._root, entry.old_path))
+            for entry in entries
+            if entry.status.startswith("R") and entry.old_path is not None
+        )
+        old_blobs = self._read_old_blobs(candidates - same_call_paths - changes.keys())
         for entry in entries:
             status = entry.status[:1]
             destination = os.path.normpath(os.path.join(self._root, entry.path))
             if status == "R" and entry.old_path is not None:
                 source = os.path.normpath(os.path.join(self._root, entry.old_path))
-                self._add_delta_candidate(source, MutationOp.DELETE, same_call_paths, changes)
-                self._add_old_endpoint_destination(destination, same_call_paths, changes)
+                self._add_delta_candidate(source, MutationOp.DELETE, same_call_paths, changes, old_blobs)
+                self._add_old_endpoint_destination(destination, same_call_paths, changes, old_blobs)
             elif status == "C":
-                self._add_old_endpoint_destination(destination, same_call_paths, changes)
+                self._add_old_endpoint_destination(destination, same_call_paths, changes, old_blobs)
             elif status == "D":
-                self._add_delta_candidate(destination, MutationOp.DELETE, same_call_paths, changes)
+                self._add_delta_candidate(destination, MutationOp.DELETE, same_call_paths, changes, old_blobs)
             elif status == "A":
-                self._add_old_endpoint_destination(destination, same_call_paths, changes)
+                self._add_old_endpoint_destination(destination, same_call_paths, changes, old_blobs)
             else:
-                self._add_delta_candidate(destination, MutationOp.MODIFY, same_call_paths, changes)
+                self._add_delta_candidate(destination, MutationOp.MODIFY, same_call_paths, changes, old_blobs)
 
     def _add_old_endpoint_destination(
         self,
         path: str,
         same_call_paths: set[str],
         changes: dict[str, ImplicitChange],
+        old_blobs: dict[str, GitBlobAtPath | None],
     ) -> None:
         # A path another detector already covered wins outright — probing the
         # old HEAD for it wastes subprocesses and can flag truncation for a
@@ -252,7 +270,7 @@ class GitDiffCalibrator:
         norm = os.path.normpath(path)
         if norm in same_call_paths or norm in changes:
             return
-        candidate = self._candidate_from_old_head(norm, present_after=True)
+        candidate = self._candidate_from_old_head(norm, old_blobs, present_after=True)
         if candidate is not None:
             changes[norm] = candidate
 
@@ -262,15 +280,28 @@ class GitDiffCalibrator:
         operation: MutationOp,
         same_call_paths: set[str],
         changes: dict[str, ImplicitChange],
+        old_blobs: dict[str, GitBlobAtPath | None],
     ) -> None:
         norm = os.path.normpath(path)
         if norm in same_call_paths or norm in changes:
             return
-        candidate = self._candidate_from_old_head(norm, present_after=operation is not MutationOp.DELETE)
+        candidate = self._candidate_from_old_head(norm, old_blobs, present_after=operation is not MutationOp.DELETE)
         if candidate is not None:
             changes[norm] = replace_operation(candidate, operation)
 
-    def _candidate_from_old_head(self, path: str, *, present_after: bool) -> ImplicitChange | None:
+    def _read_old_blobs(self, paths: Iterable[str]) -> dict[str, GitBlobAtPath | None]:
+        if self._old_head is None:
+            return {}
+        relative = {part for path in paths if (part := repo_relative_git_path(self._root, path)) is not None}
+        if len(relative) < 2:
+            return {}
+        return read_git_blobs_at_paths(
+            self._root, self._old_head, sorted(relative), max_blob_bytes=self._max_snapshot_file_bytes
+        )
+
+    def _candidate_from_old_head(
+        self, path: str, old_blobs: dict[str, GitBlobAtPath | None], *, present_after: bool
+    ) -> ImplicitChange | None:
         if not self._old_head_known:
             self._detection_truncated = True
             return None
@@ -280,13 +311,19 @@ class GitDiffCalibrator:
         if rel is None:
             self._detection_truncated = True
             return None
-        existed = git_path_exists(self._root, self._old_head, rel)
-        if existed is False:
-            return ImplicitChange(path, MutationOp.CREATE, None)
-        if existed is None:
-            self._detection_truncated = True
-            return None
-        meta = read_git_entry_meta(self._root, self._old_head, rel)
+        blob = old_blobs.get(rel)
+        if rel in old_blobs:
+            if blob is None:
+                return ImplicitChange(path, MutationOp.CREATE, None)
+            meta = blob.meta
+        else:
+            existed = git_path_exists(self._root, self._old_head, rel)
+            if existed is False:
+                return ImplicitChange(path, MutationOp.CREATE, None)
+            if existed is None:
+                self._detection_truncated = True
+                return None
+            meta = read_git_entry_meta(self._root, self._old_head, rel)
         if meta is None or meta.size is None:
             self._detection_truncated = True
             return None
@@ -303,7 +340,7 @@ class GitDiffCalibrator:
                 before_size=meta.size,
                 before_symlink=meta.symlink,
             )
-        before_data = read_git_blob(self._root, self._old_head, rel)
+        before_data = blob.data if blob is not None else read_git_blob(self._root, self._old_head, rel)
         if before_data is None:
             self._detection_truncated = True
             return None
@@ -361,9 +398,25 @@ class GitDiffCalibrator:
     def _run_git_namelist(self, args: list[str], out: set[str]) -> bool:
         """Add the paths *args* lists to *out*, stopping Git once *out* holds more than ``MAX_DIRTY_FILES``."""
 
+        backup_dir = self._backup_dir
+        backup_name = os.path.basename(backup_dir).casefold() if backup_dir is not None else None
+
+        @cache
+        def is_backup_directory(parent: str) -> bool:
+            if backup_dir is None or os.path.basename(parent).casefold() != backup_name:
+                return False
+            try:
+                return os.path.samefile(parent, backup_dir)
+            except OSError:
+                return False
+
         def _consume(field: bytes) -> bool:
             if field:
-                out.add(os.path.normpath(os.path.join(self._root, os.fsdecode(field))))
+                path = os.path.normpath(os.path.join(self._root, os.fsdecode(field)))
+                # The targeted detector may have written these backups
+                # before Git runs. They belong to the ledger, not the tool.
+                if not is_backup_directory(os.path.dirname(path)):
+                    out.add(path)
             return len(out) <= MAX_DIRTY_FILES
 
         try:

@@ -183,6 +183,8 @@ class LiveTranscriptRenderer:
             if preview is not None and preview.is_attached and preview.is_provisional:
                 # This text belongs above a boundary that already sealed its live process.
                 preview.settle_intermediate(folded=self._fold_passed_text)
+                if self._process is not None and self._process.owner_of(preview) is not None:
+                    return preview
             return None
         # What follows it starts now: it folds at once, as what it went past does.
         message.settle_intermediate(folded=self._fold_passed_text)
@@ -360,6 +362,13 @@ class LiveTranscriptRenderer:
         if current is None and self._streamed_answer is not None and self._streamed_answer.is_provisional:
             current = self._streamed_answer
         if current is not None and segment_id in current.segment_ids:
+            if (
+                self._current_agent_msg is None
+                and self._process is not None
+                and text.strip()
+                and await self._process.resume_answer_after_injection(current)
+            ):
+                self._current_agent_msg = current
             current.append_text(text)
             self._ui.schedule_anchor_sync()
             return
@@ -708,7 +717,14 @@ class LiveTranscriptRenderer:
         msg = SystemMessage(text, warning=warning)
         if key is not None:
             msg.id = key
-        await self._mount.mount_transcript_widget(msg)
+        process = self._process if key is None and not warning else None
+        if process is not None:
+            process.add_live_notice(msg)
+        try:
+            await self._mount.mount_transcript_widget(msg)
+        finally:
+            if process is not None and not msg.is_attached:
+                process.forget_live_notice(msg)
 
     async def update_system(self, key: str, new_text: str) -> None:
         """Update the first system message matching ``key``."""

@@ -2,6 +2,9 @@
 
 """Workflow file rollback uses Run IDs and preserves execution history."""
 
+import asyncio
+import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from unittest.mock import create_autospec
 from uuid import uuid4
@@ -9,11 +12,15 @@ from uuid import uuid4
 import pytest
 
 from chrys.foundation.events.types import WorkflowRollbackRequest, WorkflowRollbackResult
+from chrys.foundation.platform import script_commands
+from chrys.foundation.platform.output_capture import CapturedOutput
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.mutations.coordination import MutationCoordinator
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationProvenance, MutationSource, SnapshotSkipReason
+from chrys.service.profiles.agents.schema import SkillsConfig
+from chrys.service.skills import runner as skill_runner
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.state.workflow import WorkflowSessionState
 from chrys.service.workflows.artifacts import session_runs
@@ -27,7 +34,102 @@ from tests.orchestration.workflows._hosting import (
     write_workflow,
 )
 from tests.support.event_capture import capture_event_sequence
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 from tests.support.workflow_history import workflow_state
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_cancelled_workflow_can_restore_a_move_completed_by_a_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    project = await asyncio.to_thread(git_repo_factory, tmp_path / "workdir")
+    source = project / "README.md"
+    destination = project / "moved.txt"
+    original = b"local changes to the original"
+
+    def setup_files() -> None:
+        source.write_bytes(original)
+        skills = tmp_path / "skills" / "move"
+        scripts = skills / "scripts"
+        scripts.mkdir(parents=True)
+        (skills / "SKILL.md").write_text(
+            "---\nname: move\ndescription: Move the original file.\n---\n", encoding="utf-8"
+        )
+        (scripts / "move.py").write_text(
+            'from pathlib import Path\nPath("README.md").replace("moved.txt")\nprint("Moved original.")\n',
+            encoding="utf-8",
+        )
+        write_workflow(
+            project,
+            "move",
+            b"from chrys.workflows import WorkflowBuilder\n"
+            b"wf = WorkflowBuilder('move')\n"
+            b"node = wf.agent('mover', profile='Headless')\n"
+            b"wf.start(node)\nwf.output(node)\nworkflow = wf.build()\n",
+        )
+
+    await asyncio.to_thread(setup_files)
+    monkeypatch.setattr(script_commands, "_find_python_runner", lambda: [sys.executable])
+    output_pending = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_output(
+        dir_path: Path | None,
+        prefix: str,
+        text: str,
+        budget: int,
+        captures: Sequence[CapturedOutput] = (),
+        *,
+        lead: str = "",
+    ) -> str:
+        assert prefix == "skill" and text == "Moved original."
+        output_pending.set()
+        await release.wait()
+        return text
+
+    monkeypatch.setattr(skill_runner, "bound_process_output", hold_output)
+    args = {"skill_name": "move", "script_name": "scripts/move.py", "cwd": str(project)}
+    client = MockChatClient(responses=[MockResponse(tool_calls=[("run_skill_script", "move", args)])])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), client])
+    profile = make_profile()
+    profile.skills = SkillsConfig(paths=[str(tmp_path / "skills")], auto_load_user_agents_skills=False)
+    host = make_host(tmp_path, project=project, profiles=[profile])
+    task = None
+    try:
+        await confirm(host, "move")
+        task = asyncio.create_task(host.run_workflow_until_final(host.workflow_target("move"), input_text="Move it."))
+        await wait_for(lambda: output_pending.is_set() or task.done(), timeout=ENGINE_TURN_TIMEOUT)
+        if task.done():
+            await task
+        assert output_pending.is_set()
+        assert await asyncio.to_thread(destination.read_bytes) == original
+        await host.cancel_workflow()
+        result = await task
+        assert result.outcome.value == "cancelled"
+        requests: list[WorkflowRollbackResult] = []
+
+        async def record_result(event: WorkflowRollbackResult) -> None:
+            requests.append(event)
+
+        await host.event_bus.subscribe(WorkflowRollbackResult, record_result)
+        await host.event_bus.publish(
+            WorkflowRollbackRequest(session_id=host.workflow_session_id, run_id=result.run_id, request_id="preview")
+        )
+        (preview,) = requests
+        assert preview.token and not preview.error
+        await host.event_bus.publish(
+            WorkflowRollbackRequest(
+                session_id=host.workflow_session_id, run_id=result.run_id, request_id="apply", token=preview.token
+            )
+        )
+        assert requests[-1].applied and not requests[-1].error
+        assert await asyncio.to_thread(source.read_bytes) == original
+        assert not await asyncio.to_thread(destination.exists)
+    finally:
+        release.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await host.shutdown()
 
 
 @pytest.mark.parametrize("checkpoint_fails", [False, True])
