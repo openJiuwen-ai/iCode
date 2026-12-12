@@ -553,12 +553,25 @@ def test_safe_readonly_allows_ruff_check_only() -> None:
 
 def test_safe_readonly_allows_pip_readonly_inspection() -> None:
     assert is_safe_readonly_command("pip list")
+    assert is_safe_readonly_command("pip list --local")
+    assert is_safe_readonly_command("pip list -l")
     assert is_safe_readonly_command("pip list --format=json")
     assert is_safe_readonly_command("pip show chrys")
     assert is_safe_readonly_command("pip freeze")
+    assert is_safe_readonly_command("pip freeze --local")
     assert not is_safe_readonly_command("pip list --outdated")
     assert not is_safe_readonly_command("pip list --out")
     assert not is_safe_readonly_command("pip list --upt")
+    assert not is_safe_readonly_command("pip list -lo")
+    assert not is_safe_readonly_command("pip list -lu")
+    assert not is_safe_readonly_command("pip list -vo")
+    assert not is_safe_readonly_command("pip list --log /tmp/pip.log")
+    assert not is_safe_readonly_command("pip list --log=/tmp/pip.log")
+    assert not is_safe_readonly_command("pip list --log-file=/tmp/pip.log")
+    assert not is_safe_readonly_command("pip list --log-f=/tmp/pip.log")
+    assert not is_safe_readonly_command("pip list --local-log=/tmp/pip.log")
+    assert not is_safe_readonly_command("pip freeze --log /tmp/pip.log")
+    assert not is_safe_readonly_command("pip show --log-file /tmp/pip.log chrys")
     assert not is_safe_readonly_command("pip install chrys")
 
 
