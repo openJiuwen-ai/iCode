@@ -845,6 +845,18 @@ def test_safe_readonly_requires_global_no_optional_locks_for_git_status() -> Non
     assert not is_safe_readonly_command("git -C --no-optional-locks status")
 
 
+def test_safe_readonly_restricts_git_rev_list_options() -> None:
+    assert is_safe_readonly_command("git rev-list --count HEAD")
+    assert is_safe_readonly_command("git rev-list --first-parent -n 10 HEAD")
+    assert is_safe_readonly_command("git rev-list --max-count=5 --reverse HEAD")
+    assert is_safe_readonly_command("git rev-list -5 HEAD -- src")
+    assert not is_safe_readonly_command("git rev-list --output=/tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list --output /tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list --out=/tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list -p --ext-diff HEAD")
+    assert not is_safe_readonly_command("git rev-list --textconv HEAD")
+
+
 def test_safe_readonly_rejects_uniq_output_after_double_dash() -> None:
     assert is_safe_readonly_command("uniq -- input.txt")
     assert is_safe_readonly_command("uniq -c -- input.txt")
