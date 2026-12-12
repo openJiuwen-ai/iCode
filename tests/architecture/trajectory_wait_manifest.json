@@ -4372,7 +4372,7 @@
     },
     "chrys.service.approval.auto_learning": {
       "AutoBaselineLearner._extract_pending": [
-        ["thread_pool", "await asyncio.to_thread(saved_examples, config_dir, folder, session_id)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(saved_examples, config_dir, folder, session_id, content_hash)", "unresolved"],
         ["wrapper", "await learn_examples(examples, BaselineStore(config_dir), profile, 'both', checkpoint=folder / 'approval-learning.json')", "unresolved", "chrys.service.approval.session_learning.learn_examples"]
       ],
       "AutoBaselineLearner.close": [

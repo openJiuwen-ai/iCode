@@ -726,7 +726,10 @@ async def test_disabled_workspace_notice_invalidates_before_save() -> None:
         (2, [True, False, True, True, True, True], [True, True, False, True, True, True], [4, 6]),
     ],
 )
-async def test_baseline_learning_only_counts_saved_successes(tmp_path, interval, completed, saved, expected):
+@pytest.mark.parametrize("has_checkpoint", [True, False])
+async def test_baseline_learning_only_counts_saved_successes(
+    tmp_path, interval, completed, saved, expected, has_checkpoint
+):
     from unittest.mock import Mock
 
     from chrys.service.profiles.models.schema import ModelProfile
@@ -755,9 +758,116 @@ async def test_baseline_learning_only_counts_saved_successes(tmp_path, interval,
     triggered = []
     for n, (success, persisted) in enumerate(zip(completed, saved, strict=True), 1):
         host.save_result = persisted
+        revision = SimpleNamespace(content_hash=f"{n:064x}")
+        host._persistence.checkpoint_for = lambda sid, rev=revision: (
+            rev if has_checkpoint and sid == host.session.session_id else None
+        )
         await finalizer._save_and_drain_hooks(failed=not success, drained_scopes=[], waited_hook_operation_ids=[])
         if submit.call_count:
             assert submit.call_args.args[1:] == (tmp_path, host.session.session_id, profile)
+            assert submit.call_args.kwargs == {"content_hash": revision.content_hash}
             triggered.append(n)
             submit.reset_mock()
-    assert triggered == expected
+    assert triggered == (expected if has_checkpoint else [])
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["paused", "coalesced-to-new-model"])
+async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkeypatch, resume):
+    import json
+    from contextlib import asynccontextmanager
+
+    from chrys.kernel import Message
+    from chrys.service.approval.baseline_history import read_examples
+    from chrys.service.approval.baseline_rules import Rule, path_pattern
+    from chrys.service.approval.baselines import BaselineStore
+    from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.session.history import stamp_history_item_ids
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.support.waiting import wait_for
+
+    host = _Host([])
+    sid = host.session.session_id = "0123456789ab"
+    sessions = JsonFileStateStore(tmp_path / "sessions")
+    host._persistence.state_store = sessions
+    host._history.state = {"messages": [], "turn_counter": 0}
+    checkpoint = None
+
+    async def save():
+        nonlocal checkpoint
+        stamp_history_item_ids(host._history.state)
+        checkpoint = await sessions.save_session(sid, host._history.state, primary_cwd=str(tmp_path))
+        return True
+
+    host.writer.save_current_session = save
+    host._persistence.checkpoint_for = lambda session_id: checkpoint if session_id == sid else None
+    monkeypatch.setattr(
+        "chrys.orchestration.engine.run.finalizer.get_platform", lambda: SimpleNamespace(config_dir=tmp_path)
+    )
+    settings = SimpleNamespace(settings=Settings(approval_baseline_learning_interval_replies=1))
+    finalizer = make_turn_finalizer(
+        current=host.current,
+        session=host.session,
+        turn_state=host._turn_state,
+        writer=host.writer,
+        history=host._history,
+        trajectory_recorder=host._trajectory_recorder,
+        persistence=host._persistence,
+        settings_handle=settings,
+    )
+    learner = host._turn_state.baseline_learner
+    store = BaselineStore(tmp_path)
+    rule = Rule(str(tmp_path), "", "file.edit", "queued.md", path_pattern("queued.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    started, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    @asynccontextmanager
+    async def client(profile):
+        yield profile.id
+
+    async def extract(model, messages, **kwargs):
+        requests.append((model, json.loads(messages[-1].text)))
+        started.set()
+        await release.wait()
+        return SimpleNamespace(text="[]")
+
+    monkeypatch.setattr("chrys.service.llm.clients.scoped_client", client)
+    monkeypatch.setattr("chrys.service.llm.one_shot.get_final_response", extract)
+
+    async def reply(query, path):
+        call = Content.from_function_call(path, "edit_file", arguments={"path": path})
+        call.additional_properties["_approval"] = {"status": "user_approved"}
+        host._history.state["messages"].extend([Message("user", [query]), Message("assistant", [call])])
+        await finalizer._save_and_drain_hooks(failed=False, drained_scopes=[], waited_hook_operation_ids=[])
+
+    try:
+        install_loaded_agent(host, active_profile=ModelProfile(id="A", name="A", provider="mock"))
+        await reply("Edit first", "first.md")
+        await wait_for(started.is_set)
+        await reply("Edit second", "queued.md")
+        settings.settings = Settings(approval_baseline_learning_interval_replies=0)
+        install_loaded_agent(host, active_profile=ModelProfile(id="B", name="B", provider="mock"))
+        await reply("Ask me before editing queued.md.", "private.md")
+        # Both a withdrawal and new evidence exist in the later save.
+        rows = read_examples(sessions.session_dir(sid))
+        assert any(row.can_withdraw and row.path == "queued.md" for row in rows)
+        assert any(row.can_suggest and row.path == "private.md" for row in rows)
+        if resume:
+            settings.settings = Settings(approval_baseline_learning_interval_replies=1)
+            await reply("Edit fourth", "fourth.md")
+        release.set()
+        await learner.drain()
+        sent = [(model, row["path"]) for model, payload in requests for row in payload["calls"]]
+        ((current, _, conflicts),) = store.review()
+        if resume:
+            assert ("B", "private.md") in sent and ("B", "fourth.md") in sent
+            assert current.state == "revoked" and conflicts == 1
+        else:
+            assert current.state == "active" and conflicts == 0
+            assert len(requests) == 1
+        assert [path for model, path in sent if model == "A"] == ["first.md"]
+        assert all("queued.md" not in str(payload) for model, payload in requests if model == "A")
+    finally:
+        release.set()
+        await learner.close()

@@ -391,14 +391,20 @@ class TurnFinalizer:
             saved = await self._writer.save_current_session()
         if saved:
             self._turn_state.lease.record_current_run_final_save()
+        # Capture the triggering save before yielding, then let trajectory events flush as usual.
+        checkpoint = self._persistence.checkpoint_for(session_id) if due else None
+        profile = self._current.manifest.active_profile if due else None
         await self._record_trajectory_after_save()
-        if due and session_id is not None:
+        if session_id is not None and checkpoint is not None and profile is not None:
             store = self._persistence.state_store
-            profile = self._current.manifest.active_profile
-            if store is not None and profile is not None:
+            if store is not None:
                 try:
                     self._turn_state.baseline_learner.submit(
-                        get_platform().config_dir, store.session_dir(session_id), session_id, profile
+                        get_platform().config_dir,
+                        store.session_dir(session_id),
+                        session_id,
+                        profile,
+                        content_hash=checkpoint.content_hash,
                     )
                 except Exception:
                     logger.exception("Could not schedule baseline learning for session %s", session_id)

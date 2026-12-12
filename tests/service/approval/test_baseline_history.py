@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from argparse import Namespace
 from dataclasses import replace
@@ -53,6 +54,7 @@ def _save(folder, history, **meta):
         folder / "session.json",
         json.dumps({"meta": {"session_id": _SESSION, **meta}, "state": serialize_state(history.state)}),
     )
+    return hashlib.sha256((folder / "session.json").read_bytes()).hexdigest()
 
 
 @pytest.fixture
@@ -382,7 +384,16 @@ async def test_legacy_injected_continuation_preserves_once(session, tmp_path):
 
 
 def _record_decision(
-    history, root, messages, *, path="guide.md", decision="rejected", source="user", resumed=False, local=False
+    history,
+    root,
+    messages,
+    *,
+    path="guide.md",
+    decision="rejected",
+    source="user",
+    resumed=False,
+    local=False,
+    session_id=_SESSION,
 ):
     from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 
@@ -400,7 +411,7 @@ def _record_decision(
         {
             "schema_version": 1,
             "origin_evidence_id": op,
-            "origin_session_id": _SESSION,
+            "origin_session_id": session_id,
             "turn_id": new_analytics_id(),
             "call_id": op,
             "decision_source": source,
@@ -537,7 +548,7 @@ async def test_automatic_learning_logs_only_safe_error_summary(session, tmp_path
 
     config, folder, history, model = session
     history.messages.extend([Message("user", ["edit"]), _call(tmp_path, "guide.md", "one", "user_approved")])
-    _save(folder, history)
+    digest = _save(folder, history)
 
     async def fail(*args, **kwargs):
         request = httpx.Request("POST", "https://gateway.invalid/")
@@ -551,7 +562,7 @@ async def test_automatic_learning_logs_only_safe_error_summary(session, tmp_path
     learner = auto_learning.AutoBaselineLearner()
     profile = ModelProfile(id="review", name="Review", provider="mock")
     with caplog.at_level("DEBUG", logger=auto_learning.__name__):
-        learner.submit(config, folder, _SESSION, profile)
+        learner.submit(config, folder, _SESSION, profile, content_hash=digest)
         await learner.drain()
         await learner.close()
 
@@ -575,9 +586,9 @@ async def test_automatic_learning_coalesces_triggers_and_keeps_candidates_inert(
     reads = []
     original = session_learning.saved_examples
 
-    def observe_read(config_dir, path, selected):
+    def observe_read(config_dir, path, selected, expected_hash):
         reads.append(selected)
-        return original(config_dir, path, selected)
+        return original(config_dir, path, selected, expected_hash)
 
     monkeypatch.setattr(session_learning, "saved_examples", observe_read)
     store = BaselineStore(config)
@@ -600,23 +611,23 @@ async def test_automatic_learning_coalesces_triggers_and_keeps_candidates_inert(
 
     model.side_effect = suggest
     history.messages.append(Message("user", ["update the files"]))
-    _save(folder, history)
-    learner.submit(config, folder, _SESSION, profile)
+    digest = _save(folder, history)
+    learner.submit(config, folder, _SESSION, profile, content_hash=digest)
     await learner.drain()
     model.assert_not_awaited()
 
     history.messages.append(_call(tmp_path, "a.md", "op1", "user_approved"))
-    _save(folder, history)
-    learner.submit(config, folder, _SESSION, profile)
+    digest = _save(folder, history)
+    learner.submit(config, folder, _SESSION, profile, content_hash=digest)
     await asyncio.wait_for(started.wait(), timeout=5)
     _record_decision(history, tmp_path, [], path="private.md")
-    _save(folder, history)
-    learner.submit(config, folder, _SESSION, profile)
+    digest = _save(folder, history)
+    learner.submit(config, folder, _SESSION, profile, content_hash=digest)
     history.messages.append(_call(tmp_path, "b.md", "op2", "user_approved"))
-    _save(folder, history)
+    digest = _save(folder, history)
     try:
         for _ in range(10):
-            learner.submit(config, folder, _SESSION, profile)
+            learner.submit(config, folder, _SESSION, profile, content_hash=digest)
         assert inputs == [["a.md"]]
     finally:
         release.set()
@@ -801,11 +812,11 @@ async def test_learner_honors_close_deadline_during_model_cleanup(session, tmp_p
 
     model.side_effect = slow_cleanup
     history.messages.extend([Message("user", ["update"]), _call(tmp_path, "doc.md", "op", "user_approved")])
-    _save(folder, history)
+    digest = _save(folder, history)
     learner = auto_learning.AutoBaselineLearner()
     profile = ModelProfile(id="review", name="Review", provider="mock")
     monkeypatch.setattr(auto_learning, "_CLOSE_TIMEOUT_SECONDS", 0)
-    learner.submit(config, folder, _SESSION, profile)
+    learner.submit(config, folder, _SESSION, profile, content_hash=digest)
     try:
         await wait_for(entered.is_set)
         await asyncio.wait_for(learner.close(), timeout=2)
@@ -869,9 +880,9 @@ async def test_auto_replay_skips_processed_evidence_but_applies_new_withdrawals(
         if iteration:
             history.insert_turn_marker()
             history.messages.append(Message("user", ["Ask me before editing guide.md."]))
-        _save(folder, history)
+        digest = _save(folder, history)
         learner = AutoBaselineLearner()
-        learner.submit(config, folder, _SESSION, profile)
+        learner.submit(config, folder, _SESSION, profile, content_hash=digest)
         await learner.drain()
         await learner.close()
         assert store.load()[0].state == ("revoked" if iteration else "active")
@@ -1337,3 +1348,79 @@ def test_ignored_legacy_refusal_does_not_redirect_a_followup(session, tmp_path):
     )
     _save(folder, history)
     assert [(row.path, row.kind) for row in read_examples(folder)] == [("first.md", "baseline")]
+
+
+async def test_automatic_learning_pins_the_model_and_requires_the_exact_saved_bytes(session, tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from chrys.service.approval.auto_learning import AutoBaselineLearner
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, history, model = session
+    profile = ModelProfile(id="original", name="Original", provider="mock")
+    clients = []
+
+    @asynccontextmanager
+    async def client(selected):
+        clients.append(selected.id)
+        yield selected
+
+    monkeypatch.setattr("chrys.service.llm.clients.scoped_client", client)
+    _record_decision(history, tmp_path, [Message("user", ["Edit A"])], path="a.md", decision="approved")
+    digest = _save(folder, history)
+    learner = AutoBaselineLearner()
+    try:
+        learner.submit(config, folder, _SESSION, profile, content_hash=digest)
+        profile.id = "changed"
+        await learner.drain()
+        assert clients == ["original"]
+
+        # Same length, same session, changed before the worker even starts.
+        learner.submit(config, folder, _SESSION, profile, content_hash=digest)
+        history.messages[0].contents[0].text = "Edit B"
+        changed = _save(folder, history)
+        assert changed != digest
+        await learner.drain()
+        assert clients == ["original"]
+        model.assert_awaited_once()
+    finally:
+        await learner.close()
+
+
+async def test_fork_keeps_completed_fingerprints_and_learns_new_calls(session, tmp_path):
+    from chrys.service.approval.auto_learning import AutoBaselineLearner
+    from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.state.store import JsonFileStateStore
+
+    config, _, history, model = session
+    sessions = JsonFileStateStore(tmp_path / "histories")
+    learner = AutoBaselineLearner()
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+
+    async def save_and_learn(sid):
+        stamp_history_item_ids(history.state)
+        saved = await sessions.save_session(sid, history.state)
+        learner.submit(config, sessions.session_dir(sid), sid, profile, content_hash=saved.content_hash)
+        await learner.drain()
+
+    try:
+        _record_decision(history, tmp_path, [Message("user", ["Edit parent"])], path="parent.md", decision="approved")
+        await save_and_learn(_SESSION)
+        child = sessions.fork_session(_SESSION)
+        child_state = await sessions.load_session(child)
+        assert child_state is not None
+        history.bind(child_state)
+        history.insert_turn_marker()
+        _record_decision(
+            history, tmp_path, [Message("user", ["Edit child"])], path="child.md", decision="approved", session_id=child
+        )
+        await save_and_learn(child)
+        await save_and_learn(child)
+        assert [
+            item["path"] for call in model.await_args_list for item in json.loads(call.args[1][-1].text)["calls"]
+        ] == [
+            "parent.md",
+            "child.md",
+        ]
+    finally:
+        await learner.close()

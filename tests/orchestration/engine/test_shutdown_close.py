@@ -869,13 +869,13 @@ async def test_engine_shutdown_cancels_pending_baseline_learning(monkeypatch, tm
 
     monkeypatch.setattr(session_learning, "saved_examples", snapshot)
     profile = ModelProfile(id="review", name="Review", provider="mock")
-    learner.submit(tmp_path, tmp_path, "0123456789ab", profile)
+    learner.submit(tmp_path, tmp_path, "0123456789ab", profile, content_hash="a" * 64)
     try:
         await wait_for(started.is_set)
         await asyncio.wait_for(engine.shutdown(), timeout=5)
         assert cleaned.is_set() and model_tasks[0].cancelled()
         await learner.close()
-        learner.submit(tmp_path, tmp_path, "0123456789ab", profile)
+        learner.submit(tmp_path, tmp_path, "0123456789ab", profile, content_hash="a" * 64)
         assert len(reads) == len(model_tasks) == 1
     finally:
         release.set()

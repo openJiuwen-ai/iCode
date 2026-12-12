@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -206,10 +207,20 @@ def _recorded_example(
 
 
 def read_examples(
-    folder: Path, *, selected: str | None = None, registry: RegistrySnapshot | None = None
+    folder: Path,
+    *,
+    selected: str | None = None,
+    registry: RegistrySnapshot | None = None,
+    expected_hash: str | None = None,
 ) -> list[Example]:
     with secure_open_owner_verified_binary(folder / "session.json") as handle:
-        envelope = json.load(handle)
+        data = handle.read()
+    # Check and parse the same bytes. A later save must not supply either
+    # model input or withdrawals to a job queued for an earlier reply.
+    if expected_hash is not None and hashlib.sha256(data).hexdigest() != expected_hash:
+        return []
+    envelope = json.loads(data)
+    del data
     meta = envelope["meta"]
     session = meta["session_id"]
     if selected is not None and selected not in {session_id_key(session), session_short_id(session)}:

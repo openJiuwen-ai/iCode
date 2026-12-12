@@ -159,9 +159,13 @@ Run `icode approval baseline list` in a terminal. Learning can revoke existing r
 **Counting replies and pausing learning**
 
 - A reply counts once even if it uses several tools. Failed or interrupted replies do not count. A retry counts once if iCode saves the successful reply.
-- Resuming a session keeps its count. A session created with `/fork` starts at zero.
+- Resuming a session keeps its count. A session created with `/fork` starts its reply count at zero. It inherits the identifiers of evidence already processed and tracks its own learning progress from then on.
 - Changing the interval keeps the count. iCode checks the new interval the next time it saves a successful reply.
 - Set the interval back to `0` to pause counting and automatic learning. Enabled rules stay active, and you can still run `learn` manually.
+
+Each trigger records the current model and the saved session version. If multiple triggers for a session are waiting, iCode keeps only the latest one. If the saved version has changed when the task reads it, iCode skips the task. Requests already sent may finish, but earlier tasks cannot send later messages to the previous model or apply later withdrawals.
+
+Pausing keeps your history. Content saved during the pause may still be used when you run `learn` manually or when automatic learning next triggers after you resume it.
 
 ## Understand automatic approval and safety protections
 

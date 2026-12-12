@@ -37,12 +37,12 @@ class LearningResult:
     suggestions: int
 
 
-def saved_examples(config_dir: Path, folder: Path, selected: str) -> list[Example]:
-    """Take the evidence snapshot for a particular saved session."""
+def saved_examples(config_dir: Path, folder: Path, selected: str, expected_hash: str | None = None) -> list[Example]:
+    """Read the selected save. Only manual learning may request the latest revision."""
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError("Unknown session")
     registry = WorkspaceRegistry(config_dir / "workspaces.json").snapshot()
-    return read_examples(folder, selected=selected, registry=registry)
+    return read_examples(folder, selected=selected, registry=registry, expected_hash=expected_hash)
 
 
 def _fingerprint(item: Example, profile: ModelProfile) -> str:

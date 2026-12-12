@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextvars import Context
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.errors import format_exception_log_summary
@@ -47,17 +48,20 @@ async def save_counted_reply(
 
 
 class AutoBaselineLearner:
-    """Run one extraction per engine. Coalesce triggers by session before reading history."""
+    """Run one extraction per engine, keeping only the latest model and save per pending session."""
 
     def __init__(self) -> None:
         self._closed = False
         self._task: asyncio.Task[None] | None = None
-        self._pending: dict[tuple[Path, str], tuple[Path, ModelProfile]] = {}
+        self._pending: dict[tuple[Path, str], tuple[Path, ModelProfile, str]] = {}
 
-    def submit(self, config_dir: Path, folder: Path, session_id: str, profile: ModelProfile) -> None:
-        if self._closed:
+    def submit(
+        self, config_dir: Path, folder: Path, session_id: str, profile: ModelProfile, *, content_hash: str
+    ) -> None:
+        if self._closed or not content_hash:
             return
-        self._pending[folder, session_id_key(session_id)] = config_dir, profile
+        # ModelProfile is mutable. Replace the entire pending request together.
+        self._pending[folder, session_id_key(session_id)] = config_dir, replace(profile), content_hash
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._extract_pending(), name="chrys.approval.learn", context=Context())
 
@@ -67,9 +71,11 @@ class AutoBaselineLearner:
 
         while self._pending:
             folder, session_id = next(iter(self._pending))
-            config_dir, profile = self._pending.pop((folder, session_id))
+            config_dir, profile, content_hash = self._pending.pop((folder, session_id))
             try:
-                examples = await asyncio.to_thread(saved_examples, config_dir, folder, session_id)
+                examples = await asyncio.to_thread(saved_examples, config_dir, folder, session_id, content_hash)
+                if not examples:
+                    continue
                 result = await learn_examples(
                     examples, BaselineStore(config_dir), profile, "both", checkpoint=folder / "approval-learning.json"
                 )
