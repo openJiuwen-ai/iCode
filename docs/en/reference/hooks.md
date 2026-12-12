@@ -430,8 +430,8 @@ Example (`before_tool_call` base fields):
 | --- | --- |
 | `error` | `true` if the tool raised an exception; `false` on normal failure results or rejection. |
 | `failed` | `true` on exception, failure result (e.g. nonzero exit code), or rejection. |
-| `approval_rejected` | `true` if rejected by user, hook, or an invalidated approval; otherwise `false`. |
-| `rejection_source` | Present only when rejected: `user`, `hook`, or `approval_invalidated` (a post-approval rewrite invalidated the approved arguments). |
+| `approval_rejected` | Always present. It is `true` when the user, a hook, the sandbox, or an invalidated approval prevents execution. |
+| `rejection_source` | Present on rejected calls. The value is `user`, `hook`, `sandbox`, or `approval_invalidated`. The last value indicates that the call changed after approval. |
 | `hook_denied` | Present only when rejected: `true` only for hook rejection, `false` for all other rejection sources. |
 | `hook_confirmation` | Present only when a hook [asked you to confirm](#asking-you-to-confirm) and the call did not proceed: `declined`, `timed_out`, or `unavailable` (`rejection_source` is `hook`). |
 | `outcome` | Final state: `rejected`, `errored`, `failed`, or `ok`. Deduplicate per-call counts on `tool.call_id` or listen only to `after_tool_call`. |

@@ -11,9 +11,15 @@ Otherwise, a missing cwd stops the command with a single error message.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from chrys.service.workspaces.paths import MissingWorkspacePrimary, resolve_workspace_directory
+from chrys.service.workspaces.paths import (
+    MissingWorkspacePrimary,
+    keeps_workspace_primary,
+    resolve_reference_dirs,
+    resolve_workspace_directory,
+)
 from chrys.service.workspaces.registry import (
     WORKSPACE_ID_PREFIX,
     RegistrySnapshot,
@@ -24,6 +30,7 @@ from chrys.service.workspaces.registry import (
 
 if TYPE_CHECKING:
     from chrys.foundation.models.workspace import Workspace
+    from chrys.service.state.store import SessionMeta
 
 LAUNCH_CWD_MISSING_CODE = "working_dir_missing"
 
@@ -94,3 +101,59 @@ def open_launch_workspace(selector: str) -> tuple[Workspace, RegistrySnapshot, s
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise MissingWorkspacePrimary(selected.primary_cwd, workspace_name=selected.name) from exc
     return selected, snapshot, os.getcwd()
+
+
+def resolve_restored_workspace(meta: SessionMeta) -> tuple[Workspace | None, str]:
+    """Resolve the current registered workspace and primary for a saved session."""
+    workspace = WorkspaceRegistry().snapshot().session_workspace(meta.session_id)
+    if workspace is None:
+        return None, meta.primary_cwd
+    return workspace, resolve_workspace_directory(workspace.primary_cwd) or workspace.primary_cwd
+
+
+def restored_launch_roots(selector: str, *, workdir: str | None = None) -> list[str]:
+    """Resolve saved settings/grant roots synchronously, before guard activation.
+
+    Use the same selector lookup as runtime restore, including short-ID
+    ambiguity and recovery metadata. Live workspace membership takes priority
+    over stale saved roots. Do not start an event loop or executor before the
+    process guard. Normal command handling reports invalid/unreadable sessions.
+    """
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings import resolve_sessions_dir
+    from chrys.service.state.store import JsonFileStateStore
+
+    # This policy lookup precedes runtime bootstrap. Opt into the same file
+    # layers now, or the shared resolver sees only env/default storage.
+    # Bootstrap reuses this snapshot; no runtime or threads are started here.
+    freeze_process_env()
+    try:
+        directory = resolve_sessions_dir(create=False)
+        if not directory.is_dir():
+            return []
+        store = JsonFileStateStore(directory)
+        meta = store.resolve_startup_session_sync(selector)
+        if meta is None:
+            return []
+        target = None
+        if workdir:
+            target = resolve_workspace_directory(os.path.expanduser(workdir)) or str(
+                Path(workdir).expanduser().absolute()
+            )
+        workspace, primary = resolve_restored_workspace(meta)
+        if workspace is not None:
+            if target is not None and not keeps_workspace_primary(
+                workspace.primary_cwd,
+                target,
+                resolved_primary=primary,
+            ):
+                return [target]
+            workspace, _missing = resolve_reference_dirs(workspace)
+            return list(dict.fromkeys((target or primary, *(item.path for item in workspace.working_dirs))))
+        primary = primary or os.getcwd()
+        if target is not None and target != primary:
+            return [target]
+        return list(dict.fromkeys((target or primary, *meta.working_dirs)))
+    except OSError, ValueError:
+        # No guessed terminal-cwd policy for a session we could not resolve.
+        return []

@@ -153,6 +153,7 @@ from chrys.app.tui.widgets.trajectory import TrajectoryDashboard
 from chrys.app.tui.widgets.workflow import text as workflow_text
 from chrys.app.tui.widgets.workflow.graph import WorkflowGraph
 from chrys.app.tui.widgets.workflow.panel import WorkflowPanel
+from chrys.foundation import guard
 from chrys.foundation.config.errors import RELOAD_SESSION_CHANGED, config_error_display
 from chrys.foundation.config.settings import (
     DEFAULT_LOCALE,
@@ -335,6 +336,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         localized_binding("f9", "pick_theme", _THEMES_BINDING, priority=True),
         localized_binding("f10", "settings", _SETTINGS_BINDING, priority=True),
         localized_binding("f12", "toggle_trajectory_dashboard", _TRAJECTORY_BINDING, show=True, priority=True),
+        # Hidden from the footer keys: the sandbox indicator in the same row shows the state.
         localized_binding("ctrl+g", "toggle_sidebar", _SIDEBAR_BINDING, priority=True),
         localized_binding("pageup", "chat_page_up", _CHAT_PAGE_UP_BINDING, show=False, priority=True),
         localized_binding("pagedown", "chat_page_down", _CHAT_PAGE_DOWN_BINDING, show=False, priority=True),
@@ -1439,6 +1441,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # while a hook it shows runs.
         with Horizontal(id="footer-row"):
             yield footer
+            if (indicator := guard.current().indicator()) is not None:
+                yield indicator
+            elif guard.status().requested and guard.status().state == "inactive":
+                from chrys.app.tui.widgets.chrome.sandbox_warning import SandboxWarning
+
+                yield SandboxWarning(locale_controller=self._locale_controller)
             yield HookIndicator(locale_controller=self._locale_controller)
 
     async def _load_sub_agent_transcript(self, log_file: str) -> PersistedSubAgentTranscript | None:

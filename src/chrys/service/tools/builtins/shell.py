@@ -35,6 +35,7 @@ from contextlib import AsyncExitStack, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 
+from chrys.foundation import guard
 from chrys.foundation.models.workspace import control_chars_as_spaces
 from chrys.foundation.platform.output_capture import BoundedCapture
 from chrys.foundation.platform.paths import resolve_workspace_path
@@ -52,6 +53,7 @@ from chrys.foundation.platform.process import (
 from chrys.foundation.platform.pty_output import PtyOutputProtocol
 from chrys.foundation.platform.runtime_paths import build_shell_subprocess_env
 from chrys.foundation.platform.win_console import preserve_console_mode
+from chrys.foundation.sandbox.selection import SandboxBackend
 from chrys.foundation.text.model_json import model_path
 from chrys.foundation.text.tool_output import (
     process_carriage_returns as _process_carriage_returns,
@@ -106,6 +108,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.platform import ShellInfo
     from chrys.foundation.platform.output_capture import CapturedOutput
+    from chrys.foundation.sandbox.selection import SandboxSelection
     from chrys.service.tools.background import BackgroundTask, BackgroundTasks
     from chrys.service.tools.builtins.shell_filter import ShellCommandFilter
 
@@ -295,8 +298,17 @@ def _pipefail_args(shell: ShellInfo) -> tuple[str, ...]:
 
 
 def _bare_shell_argv(shell: ShellInfo, command: str, *, startup_args: tuple[str, ...] = ()) -> tuple[str, ...]:
-    """Shell path, pipefail args, shell args, and *command*, with no tracer prefix."""
-    return (shell.path, *startup_args, *_pipefail_args(shell), *shell.args, command)
+    """Shell argv with confinement-safe startup flags and no tracer prefix."""
+    # Keep default tool commands independent of protected personal startup
+    # files/history, without removing environment variables the command needs.
+    # Explicit startup modes and interactive terminals retain their own policy.
+    startup = startup_args
+    if not startup and guard.confined() and shell.args == ["-c"]:
+        if shell.name in {"bash", "git_bash"}:
+            startup = ("--norc",)
+        elif shell.name == "fish":
+            startup = ("--no-config", "--private")
+    return (shell.path, *startup, *_pipefail_args(shell), *shell.args, command)
 
 
 def _shell_argv_variants(
@@ -866,12 +878,16 @@ class ShellTools:
         """Return the shell configuration used by this tool instance."""
         return self._shell
 
+    def _sandbox_selection(self) -> SandboxSelection | None:
+        if self._settings is None:
+            return None
+        return guard.runtime_selection(self._settings.sandbox_selection())
+
     @property
     def uses_host_shell(self) -> bool:
-        """Whether the configured execution path can reach the host shell."""
-        return self._settings is None or not (
-            self._settings.sandbox_enabled or self._settings.sandbox_enabled_was_rejected()
-        )
+        """Whether the effective execution path is eligible for host Shell pre-judgment."""
+        selection = self._sandbox_selection()
+        return not guard.confined() and (selection is None or not (selection.enabled or selection.problem))
 
     def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
         """The directory a command will run in; an unresolvable one is left to ``execute``."""
@@ -1059,16 +1075,19 @@ class ShellTools:
         return _with_stop_notes(result, stopped)
 
     async def _run(self, command: str, reason: str, cwd: str, timeout: int, budget: int, workdir: str | None) -> str:
-        shell = self._shell
-        if self._settings is not None and self._settings.sandbox_enabled:
-            if isolated_shell_call.get() is not None:
-                _record_shell_error()
-                return tool_error("approval_invalidated", "Shell execution path changed after structured approval.")
-            return await self._run_sandboxed(command, shell, cwd, timeout, budget)
-        # A rejected sandbox.enabled is sealed to False, which is the host path below.
-        if self._settings is not None and self._settings.sandbox_enabled_was_rejected():
+        if isolated_shell_call.get() is not None and not self.uses_host_shell:
             _record_shell_error()
-            return tool_error("sandbox_unavailable", "sandbox.enabled is invalid, so the command was not run.")
+            return tool_error("approval_invalidated", "Shell execution path changed after structured approval.")
+        if (selection := self._sandbox_selection()) is not None:
+            problem = selection.problem
+            if selection.enabled and selection.backend == SandboxBackend.PROCESS:
+                problem = problem or guard.process_selection_problem()
+            if problem:
+                _record_shell_error()
+                return tool_error("sandbox_unavailable", problem)
+            if selection.enabled and selection.backend == SandboxBackend.JIUWENBOX:
+                return await self._run_sandboxed(command, self._shell, cwd, timeout, budget)
+        shell = self._shell
         if self._settings is not None:
             # A session that turned the sandbox off stops the bundled server it used.
             from chrys.service.sandbox.runtime_hold import retire_bundled_server

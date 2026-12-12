@@ -532,7 +532,7 @@ async def test_post_run_clears_in_memory_service_session_after_failed_turn() -> 
     executor = SimpleNamespace(
         state=SimpleNamespace(run_failed=True, was_interrupted=False, last_error="network failed", partial_answer=()),
         backend=SimpleNamespace(service_session_id="resp_incomplete"),
-        approval=SimpleNamespace(drain_decisions=list),
+        approval=SimpleNamespace(drain_decisions=list, end_turn=lambda: None),
         tool_events=SimpleNamespace(drain_batch_records=list),
     )
     saved_service_ids: list[str] = []
@@ -590,6 +590,7 @@ async def test_post_run_uses_phase3_pre_output_floor_for_metadata_and_backfill()
     executor = SimpleNamespace(
         state=SimpleNamespace(run_failed=False, was_interrupted=False, partial_answer=()),
         approval=SimpleNamespace(
+            end_turn=lambda: None,
             drain_decisions=lambda: [
                 {
                     "request_id": "req-1",
@@ -597,7 +598,7 @@ async def test_post_run_uses_phase3_pre_output_floor_for_metadata_and_backfill()
                     "tool_name": "zsh",
                     "status": "auto_approved",
                 }
-            ]
+            ],
         ),
         tool_events=SimpleNamespace(drain_batch_records=list),
         backend=SimpleNamespace(history_state=history_state),
@@ -674,6 +675,7 @@ async def test_post_run_uses_refreshed_floor_after_force_compress_rewrites_phase
     executor = SimpleNamespace(
         state=SimpleNamespace(run_failed=False, was_interrupted=False, partial_answer=()),
         approval=SimpleNamespace(
+            end_turn=lambda: None,
             drain_decisions=lambda: [
                 {
                     "request_id": "req-1",
@@ -681,7 +683,7 @@ async def test_post_run_uses_refreshed_floor_after_force_compress_rewrites_phase
                     "tool_name": "zsh",
                     "status": "auto_approved",
                 }
-            ]
+            ],
         ),
         tool_events=SimpleNamespace(drain_batch_records=list),
         backend=SimpleNamespace(history_state=history_state),

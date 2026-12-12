@@ -35,8 +35,8 @@ jobs:
           python-version-file: .python-version
           allow-prereleases: true
       - run: uv sync
-      - run: uv run ruff check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
-      - run: uv run ruff format --check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
+      - run: uv run ruff check src/ packages/icode-sandbox/src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
+      - run: uv run ruff format --check src/ packages/icode-sandbox/src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
 
   test_linux:
     name: Unix shard (${{ matrix.label }})
@@ -131,7 +131,7 @@ jobs:
         # even if they failed, but stop when the workflow is cancelled. A
         # platform's extra core shards opt out, so the check runs once.
         if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
-        run: uv run ty check --error-on-warning src/chrys
+        run: uv run ty check --error-on-warning src/chrys packages/icode-sandbox/src
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -150,7 +150,16 @@ jobs:
             artifact: macos
             os: macos
             workers: 6
-            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
+            pytest_args: >-
+              tests --ignore=tests/architecture --ignore=tests/app/tui
+              --ignore=tests/foundation/sandbox --ignore=tests/service/sandbox
+          # Native sandbox tests spend much of this shard's time in subprocesses.
+          - label: macos/sandbox
+            artifact: macos-sandbox
+            os: macos
+            workers: 6
+            skip_typecheck: true
+            pytest_args: tests/foundation/sandbox tests/service/sandbox
           # The same TUI cut as Linux and Windows (see test_linux).
           - label: macos/1/tui
             artifact: macos-tui-1
@@ -219,7 +228,7 @@ jobs:
         # even if they failed, but stop when the workflow is cancelled. A
         # platform's extra core shards opt out, so the check runs once.
         if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
-        run: uv run ty check --error-on-warning src/chrys
+        run: uv run ty check --error-on-warning src/chrys packages/icode-sandbox/src
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -332,7 +341,7 @@ jobs:
         # even if they failed, but stop when the workflow is cancelled. A
         # platform's extra core shards opt out, so the check runs once.
         if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
-        run: uv run ty check --error-on-warning src/chrys
+        run: uv run ty check --error-on-warning src/chrys packages/icode-sandbox/src
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

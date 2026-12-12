@@ -314,6 +314,9 @@ async def test_post_run_backfills_interrupt_recovery_messages(*, engine_services
         def drain_batch_records(self) -> list[object]:
             return []
 
+        def end_turn(self) -> None:
+            pass
+
         def drain_decisions(self) -> list[dict[str, str]]:
             return []
 

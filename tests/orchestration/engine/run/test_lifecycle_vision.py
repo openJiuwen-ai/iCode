@@ -233,6 +233,9 @@ class _Executor:
     def running(self) -> bool:
         return False
 
+    def end_turn(self) -> None:
+        pass
+
     def drain_decisions(self) -> list[object]:
         return []
 

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import RuntimeExtensionDetails, Warning
 from chrys.foundation.i18n import MessageDef, msg
+from chrys.foundation.sandbox.selection import SandboxBackend
 from chrys.foundation.tool_kinds import KIND_ASK_USER, get_tool_kind
 from chrys.service.profiles.agents.schema import ALWAYS_LOADED_TOOL_CATEGORIES
 
@@ -208,8 +209,12 @@ def _create_shell(build: ToolBuild) -> list[FunctionTool]:
     # A sandboxed command never moves to the background, so the description must not promise a log
     # or a stop file. Sandbox off keeps the session's real background tasks.
     background_tasks = build.background_tasks
-    if build.settings is not None and build.settings.sandbox_enabled:
-        background_tasks = None
+    if build.settings is not None:
+        from chrys.foundation import guard
+
+        selection = guard.runtime_selection(build.settings.sandbox_selection())
+        if selection.enabled and selection.backend == SandboxBackend.JIUWENBOX:
+            background_tasks = None
     # The platform shell first, then any extra one (e.g. Git Bash on Windows). Every shell offers
     # list_workspace_dirs, which lists the same folders whatever the shell, so a name comes once.
     tools: dict[str, FunctionTool] = {}

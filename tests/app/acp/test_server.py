@@ -484,6 +484,26 @@ async def test_settings_reload_tells_the_client_which_values_were_dropped() -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("call_id", ["", "tool-23"])
+async def test_sandbox_denial_notification_preserves_optional_tool_call_id(call_id: str) -> None:
+    from chrys.app.acp.bridge import AcpEventBridge
+    from chrys.foundation.events.types import SandboxAccessDenied
+
+    client = _FakeClient()
+    server = ChrysAcpServer(_FakeManager(_FakeHost(event_bus=EventBus())), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    bridge = AcpEventBridge()
+    event = SandboxAccessDenied(session_id="s1", path="/sample.txt", tool="read_file", tool_call_id=call_id)
+
+    await server._handle_event("s1", event, bridge, {})
+
+    expected = {"sessionId": "s1", "path": "/sample.txt", "tool": "read_file", "outcome": "refused", "access": "read"}
+    if call_id:
+        expected["toolCallId"] = call_id
+    assert client.ext_notifications == [("chrys/sandbox_denied", expected)]
+
+
+@pytest.mark.anyio
 async def test_startup_migration_notifies_once_without_a_session() -> None:
     client = _FakeClient()
     warning = Warning(code="workdir_data_migrated", message="Migrated working directory data.")

@@ -10,7 +10,6 @@ import os
 import re
 import threading
 from contextlib import asynccontextmanager
-from itertools import pairwise
 from unittest.mock import create_autospec
 
 import pytest
@@ -40,6 +39,7 @@ from chrys.orchestration.engine import workspaces as engine_workspaces
 from chrys.service.llm import side_question
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.state.store import JsonFileStateStore
+from chrys.service.workspaces import paths as workspace_paths
 from chrys.service.workspaces import registry as registry_module
 from chrys.service.workspaces.paths import MissingWorkspacePrimary
 from tests.support.async_tasks import running_task, wait_for_completion, wait_for_started
@@ -522,24 +522,33 @@ async def test_editing_the_current_workspace_probes_its_folders_once_off_the_loo
 
     def held_probe(*args, **kwargs):
         probes.append(threading.get_ident())
+        assert probes[-1] != loop_thread, "folder probing must run off the event loop"
         held.set()
-        release.wait(ENGINE_TURN_TIMEOUT)
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise TimeoutError("test did not release the folder probe")
         return probe(*args, **kwargs)
 
     monkeypatch.setattr(registry_module, "_probe_folders", held_probe)
     request = _rename_workspace(workspace)
-    async with capture_event_sequence(engine.event_bus, Error, Warning) as events:
-        change = asyncio.create_task(engine.event_bus.publish(request, raise_handler_errors=True))
-        await wait_for(held.is_set, timeout=ENGINE_TURN_TIMEOUT)
-        # The loop keeps running while a slow mount holds the folder check.
-        ticks = []
-        for _ in range(5):
-            ticks.append(loop.time())
-            await asyncio.sleep(0.005)
-        assert max(after - before for before, after in pairwise(ticks)) < 0.05
-        assert not change.done()
-        release.set()
-        await change
+    async with (
+        capture_event_sequence(engine.event_bus, Error, Warning) as events,
+        running_task(engine.event_bus.publish(request, raise_handler_errors=True)) as change,
+    ):
+        try:
+            await wait_for(lambda: held.is_set() or change.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if change.done():
+                await change
+            assert held.is_set(), "workspace change ended before probing its folders"
+            assert not change.done()
+            # Prove loop progress while the worker is held, without imposing a
+            # wall-clock latency bound on the machine scheduling this test.
+            tick = asyncio.Event()
+            loop.call_soon(tick.set)
+            await wait_for_started(tick, change, description="loop callback while the folder probe is held")
+            assert not change.done()
+        finally:
+            release.set()
+        await wait_for_completion(change)
     assert events == []
     terminal = request.result
     assert terminal is not None
@@ -709,7 +718,7 @@ async def test_switch_plans_reference_folders_off_the_event_loop(workspace_case,
     loop_thread = threading.get_ident()
     entered, release = threading.Event(), threading.Event()
     on_loop: list[bool] = []
-    resolve = engine_workspaces.resolve_workspace_directory
+    resolve = workspace_paths.resolve_workspace_directory
 
     def held_resolve(path):
         if path == str(reference):
@@ -718,7 +727,7 @@ async def test_switch_plans_reference_folders_off_the_event_loop(workspace_case,
             release.wait(ENGINE_TURN_TIMEOUT)
         return resolve(path)
 
-    monkeypatch.setattr(engine_workspaces, "resolve_workspace_directory", held_resolve)
+    monkeypatch.setattr(workspace_paths, "resolve_workspace_directory", held_resolve)
     try:
         task = asyncio.create_task(engine.event_bus.publish(workspace_selection(target.id)))
         await wait_for(lambda: entered.is_set() or task.done())

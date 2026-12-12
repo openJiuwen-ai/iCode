@@ -394,8 +394,8 @@ def _enabled_shell(
 
 @pytest.mark.parametrize(
     "settings",
-    [None, Settings(sandbox_enabled=False)],
-    ids=["unset", "disabled"],
+    [None, Settings(sandbox_enabled=False), Settings(sandbox_backend="process", sandbox_enabled=False)],
+    ids=["unset", "disabled", "process-disabled"],
 )
 async def test_disabled_sandbox_uses_host_executor(
     runtime: SessionEnvironment, settings: Settings | None, monkeypatch: pytest.MonkeyPatch
@@ -442,11 +442,12 @@ async def test_a_disabled_sandbox_retires_the_bundled_server(
 # ───────────────────────── enabled uses the sandbox ─────────────────────────
 
 
+@pytest.mark.parametrize("backend", ["", "jiuwenbox"])
 async def test_sandbox_exec_returns_output_without_host(
-    runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch
+    runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     calls: list[_ShellCall] = []
-    settings = Settings(sandbox_enabled=True)
+    settings = Settings(sandbox_enabled=True, sandbox_backend=backend)
     _forbid_host(monkeypatch)
     _patch_run_shell(monkeypatch, calls, SandboxExec(3, "from-sandbox", "sandbox-err"))
     shell = ShellTools(runtime, settings=settings)
@@ -620,13 +621,19 @@ async def test_sandbox_long_output_is_truncated_without_host(
     _assert_host_idle(counts)
 
 
-@pytest.mark.parametrize("shell_info", _CHOSEN_SHELLS, ids=[item.name for item in _CHOSEN_SHELLS])
+@pytest.mark.parametrize("confined", [False, True], ids=["host", "process-confined"])
+@pytest.mark.parametrize(
+    "shell_info",
+    [*_CHOSEN_SHELLS, ShellInfo(name="fish", path="/bin/fish", args=["-c"])],
+    ids=[*[item.name for item in _CHOSEN_SHELLS], "fish"],
+)
 async def test_sandbox_argv_follows_selected_shell(
-    runtime: SessionEnvironment, shell_info: ShellInfo, monkeypatch: pytest.MonkeyPatch
+    runtime: SessionEnvironment, shell_info: ShellInfo, monkeypatch: pytest.MonkeyPatch, confined: bool
 ) -> None:
     """The sandbox argv stays the bare shell launch when an fsatrace prefix is armed."""
     from chrys.service.mutations.trace import shell_trace_argv
 
+    monkeypatch.setattr(shell_mod.guard, "confined", lambda: confined)
     counts = _spy_host(monkeypatch)
     calls: list[_ShellCall] = []
     _patch_run_shell(monkeypatch, calls, SandboxExec(0, "ok", ""))
@@ -643,6 +650,17 @@ async def test_sandbox_argv_follows_selected_shell(
     assert len(calls) == 1
     assert variants[0][: len(prefix)] == prefix
     assert calls[0].argv == variants[-1]
+    startup = ("--norc",) if confined and shell_info.name == "bash" else ()
+    if confined and shell_info.name == "fish":
+        startup = ("--no-config", "--private")
+    pipefail = ("-o", "pipefail") if shell_info.name == "bash" else ()
+    assert calls[0].argv == (
+        shell_info.path,
+        *startup,
+        *pipefail,
+        *shell_info.args,
+        _prepare_pipe_command("echo hello", shell_info),
+    )
     assert calls[0].argv[: len(prefix)] != prefix
     assert prefix[0] not in calls[0].argv
     assert result.endswith("[exit_code: 0]")
@@ -899,3 +917,46 @@ async def test_valid_sandbox_enabled_false_still_uses_the_host(
     assert sandbox_calls == []
     assert "host-executor-output" in result
     assert "sandbox-out" not in result
+
+
+@pytest.mark.parametrize("active", [True, False])
+async def test_common_process_selection_never_uses_the_other_backend(
+    runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch, active: bool
+) -> None:
+    from chrys.foundation import guard
+
+    host_calls: list[str] = []
+    sandbox_calls: list[_ShellCall] = []
+    _stub_host_executor(monkeypatch, host_calls)
+    _patch_run_shell(monkeypatch, sandbox_calls, SandboxExec(0, "wrong-backend", ""))
+    st = guard.GuardStatus(state="active" if active else "inactive", requested=True)
+
+    class TestGuard(guard._NoGuard):
+        @property
+        def active(self) -> bool:
+            return active
+
+    monkeypatch.setattr(guard, "_current", TestGuard(st))
+    monkeypatch.setattr(guard, "_launch_decision", None)
+    shell = ShellTools(runtime, settings=Settings(sandbox_backend="process", sandbox_enabled=True))
+    result = await shell.execute("echo hello", reason="test")
+    assert sandbox_calls == []
+    if active:
+        assert host_calls == ["pipe" if sys.platform == "win32" else "pty"]
+        assert "[exit_code: 0]" in result
+    else:
+        assert host_calls == []
+        assert "process sandbox is not active" in result
+
+
+async def test_invalid_common_backend_refuses_both_executors(
+    runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_host(monkeypatch)
+    sandbox_calls: list[_ShellCall] = []
+    _patch_run_shell(monkeypatch, sandbox_calls, SandboxExec(0, "wrong-backend", ""))
+    settings = load_settings(env={"CHRYS_SANDBOX_BACKEND": "typo", "CHRYS_SANDBOX_ENABLED": "true"}).settings
+    shell = ShellTools(runtime, settings=settings)
+    result = await shell.execute("echo hello", reason="test")
+    assert "sandbox.backend is invalid" in result
+    assert sandbox_calls == []

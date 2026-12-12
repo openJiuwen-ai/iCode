@@ -143,6 +143,7 @@ class ApprovalInputs(TypedDict):
     ask_user_registry: NotRequired[AskUserEvidenceRegistry | None]
     workspace_roots: NotRequired[list[str] | None]
     session_archive_read_roots: NotRequired[list[Path] | None]
+    sandbox_can_request: NotRequired[bool]
 
 
 class AskUserInputs(TypedDict):

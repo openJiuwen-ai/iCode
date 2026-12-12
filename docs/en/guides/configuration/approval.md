@@ -122,3 +122,7 @@ Use the Shell tool to run icode --version
 Open **F10 → Settings → Safety → Approval** and set **Human approval timeout (seconds)** (applies to both TUI and ACP). The default is **0 (no timeout)**; positive values set a limit in seconds. Restart iCode after saving.
 
 When a timeout is set, unanswered requests are automatically declined once it expires. Without a timeout, requests wait until answered, cancelled, the session closes, or the ACP server stops.
+
+### Sandbox access requests
+
+An optional sandbox's access request belongs to the execution that raised it. Stopping or replacing that execution invalidates its pending access requests, including those of its children. Late replies and unavailable previews cannot grant new access. A valid access grant still leaves ordinary tool approval and the final execution check in place.

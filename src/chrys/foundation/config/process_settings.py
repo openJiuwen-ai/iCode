@@ -209,14 +209,19 @@ def _hold(
     a value typed wrong is worth reporting whether or not this process was
     ever going to act on it.
     """
+    from chrys.foundation.config.settings import apply_sandbox_rejection_seals
+
+    effective_seals = (loaded.sealed_keys - keys) | sealed
+    effective_settings = replace(loaded.settings, **values)
+    apply_sandbox_rejection_seals(effective_settings, effective_seals)
     return replace(
         loaded,
-        settings=replace(loaded.settings, **values),
+        settings=effective_settings,
         provenance={
             **{key: origin for key, origin in loaded.provenance.items() if key not in keys},
             **provenance,
         },
-        sealed_keys=(loaded.sealed_keys - keys) | sealed,
+        sealed_keys=effective_seals,
     )
 
 
@@ -236,8 +241,9 @@ def route_restart_settings(
     the freeze gives.
 
     Also returns the dotted keys whose newly loaded value was deferred — the
-    list a frontend needs to say "saved, takes effect after restart". A no-op
-    before bootstrap, like the freeze it composes.
+    list a frontend needs to say "saved, takes effect after restart". For the
+    sandbox backend, deferral tracks the resolved selection across current and
+    legacy spellings. A no-op before bootstrap, like the freeze it composes.
     """
     if _installed is None:
         return candidate, ()
@@ -247,8 +253,47 @@ def route_restart_settings(
 
     specs = specs_by_field(Settings)
     snapshot_names = set(_snapshot_field_names())
+    # The process backend cannot be enabled/disabled after confinement. A
+    # deferred backend switch must also hold its enable bit, or it could
+    # accidentally enable the old backend. jiuwenbox-only changes still reload.
+    from chrys.foundation import guard
+    from chrys.foundation.sandbox.selection import SandboxBackend, select_backend
+
+    # Routing needs the installed backend even while a reloadable enable value
+    # is rejected. Execution still consults the rejection on Settings; ignoring
+    # it here lets a later valid reload recover instead of holding it forever.
+    running_selection = guard.runtime_selection(
+        select_backend(
+            backend=in_force.settings.sandbox_backend,
+            enabled=in_force.settings.sandbox_enabled,
+            files_enabled=in_force.settings.sandbox_files_enabled,
+        )
+    )
+    candidate_selection = select_backend(
+        backend=candidate.settings.sandbox_backend,
+        enabled=candidate.settings.sandbox_enabled,
+        files_enabled=candidate.settings.sandbox_files_enabled,
+    )
+    # A pending backend change is one transaction: do not feed the old backend
+    # the new backend's URL, network policy, enable bit or rejection seals.
+    requested_backend = candidate.requested_sandbox_backend
+    backend_change = (
+        candidate_selection.backend != running_selection.backend
+        or (requested_backend is not None and requested_backend != running_selection.backend)
+        or bool(candidate_selection.problem)
+        or "sandbox.backend" in candidate.sealed_keys
+    )
+    conditional_names = (
+        {name for name, entry in specs.items() if entry.key.startswith("sandbox.")}
+        if backend_change
+        else {"sandbox_enabled"}
+        if running_selection.backend == SandboxBackend.PROCESS
+        else set()
+    )
     held_names = tuple(
-        name for name, entry in specs.items() if entry.apply is Apply.RESTART and name not in snapshot_names
+        name
+        for name, entry in specs.items()
+        if (entry.apply is Apply.RESTART or name in conditional_names) and name not in snapshot_names
     )
     held_keys = {specs[name].key for name in held_names}
     in_force_values = asdict(in_force.settings)
@@ -265,8 +310,12 @@ def route_restart_settings(
     deferred = tuple(
         entry.key
         for name, entry in specs.items()
-        if entry.apply is Apply.RESTART and routed_values[name] != candidate_values[name]
+        if entry.key != "sandbox.backend"
+        and (entry.apply is Apply.RESTART or name in conditional_names)
+        and routed_values[name] != candidate_values[name]
     )
+    if backend_change:
+        deferred = ("sandbox.backend", *deferred)
     return routed, deferred
 
 

@@ -581,7 +581,15 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "mutations.coordination.enabled",
         "mutations.parallel_implicit_tools",
         "workspace.change_notice.max_entries",
-        # Sandbox controls are not in the panel yet.
+        # Sandbox selection and policy are configured in user YAML.
+        "sandbox.backend",
+        "sandbox.files.enabled",
+        "sandbox.files.on_unavailable",
+        "sandbox.files.audit.redact_paths",
+        "sandbox.files.main.allow_paths",
+        "sandbox.files.commands.allow_paths",
+        "sandbox.files.floor.extra",
+        "sandbox.files.commands.write_paths",
         "sandbox.enabled",
         "sandbox.url",
         "sandbox.token",

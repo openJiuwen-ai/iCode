@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import weakref
 from typing import Any
 
 import pytest
@@ -38,4 +39,21 @@ def test_a_full_collection_in_the_block_skips_what_was_alive_before_it() -> None
 def test_the_block_unfreezes_when_its_body_raises() -> None:
     with pytest.raises(RuntimeError, match="boom"), earlier_tests_heap_frozen():
         raise RuntimeError("boom")
+    assert gc.get_freeze_count() == 0
+
+
+def test_current_test_cycles_are_collected_without_disabling_gc() -> None:
+    class Cycle:
+        pass
+
+    enabled, thresholds = gc.isenabled(), gc.get_threshold()
+    with earlier_tests_heap_frozen(collect_first=True):
+        current = Cycle()
+        current.self = current
+        ref = weakref.ref(current)
+        del current
+        gc.collect()
+        assert ref() is None
+        assert gc.isenabled() is enabled
+        assert gc.get_threshold() == thresholds
     assert gc.get_freeze_count() == 0

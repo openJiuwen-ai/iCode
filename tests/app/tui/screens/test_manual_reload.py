@@ -424,6 +424,181 @@ async def test_no_file_edit_preserves_the_model_used_by_the_next_request(agent_e
         assert get_model_pointer()[0] == session.builds.profiles[-1] == expected
 
 
+@pytest.mark.parametrize(
+    "document",
+    [b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n", b"sandbox.enabled: false\n"],
+    ids=["named-backend", "legacy-switch"],
+)
+async def test_forked_window_keeps_sandbox_until_explicit_reload(agent_engine, tmp_path, monkeypatch, document):
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = settings_path()
+    plant_owner_only_bytes(path, document)
+    monkeypatch.setattr(guard, "_fork_selection", SandboxSelection("jiuwenbox", True))
+    activate_model_profile(MAIN_MODEL)
+    loaded = load_settings()
+    install_process_settings(loaded)
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=loaded.settings) as session:
+        assert session.engine.settings.sandbox_enabled is True
+
+        await session.main._config_actions.on_model_picked(FAST_MODEL)
+
+        assert get_model_pointer()[0] == session.builds.profiles[-1] == FAST_MODEL
+        assert session.engine.settings.sandbox_backend == "jiuwenbox"
+        assert session.engine.settings.sandbox_enabled is True
+        assert load_settings(workdir=tmp_path).settings.sandbox_enabled is True
+
+        coordinator = session.main._settings_coordinator()
+        coordinator.schedule_persist({"session.title.auto": False})
+        coordinator.on_dialog_closed()
+        assert await coordinator.wait_for_finalize(coordinator.finalize_failures) is None
+        assert session.engine.settings.session_title_auto is False
+        assert session.engine.settings.sandbox_enabled is True
+
+        await reload_report(session)
+
+        assert session.engine.settings.sandbox_enabled is False
+        assert load_settings(workdir=tmp_path).settings.sandbox_enabled is False
+
+
+@pytest.mark.parametrize(
+    "document,restart_required",
+    [
+        pytest.param(None, False, id="missing-settings"),
+        pytest.param(b"session.title.auto: false\n", False, id="unrelated-settings"),
+        pytest.param(b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\n", True, id="explicit-backend"),
+        pytest.param(b"sandbox.enabled: true\n", True, id="legacy-jiuwenbox-enable"),
+        pytest.param(b"sandbox.enabled: false\n", True, id="legacy-jiuwenbox-disable"),
+    ],
+)
+async def test_forked_process_model_pick_only_warns_for_configured_backend(
+    agent_engine, tmp_path, monkeypatch, document, restart_required
+):
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from tests.support.event_capture import capture_events
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = settings_path()
+    _, launch = guard.decide(["--sandbox"], path.parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", launch)
+    selection = SandboxSelection("process", True)
+    monkeypatch.setattr(guard, "_fork_selection", selection)
+    loaded = load_settings(model_profile=MAIN_MODEL)
+    install_process_settings(loaded)
+    if document is not None:
+        plant_owner_only_bytes(path, document)
+    else:
+        assert not path.exists()
+
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=loaded.settings) as session:
+        warnings = await capture_events(session.bus, ev.Warning)
+
+        await session.main._config_actions.on_model_picked(FAST_MODEL)
+
+        assert get_model_pointer()[0] == session.builds.profiles[-1] == FAST_MODEL
+        assert session.engine.settings.sandbox_selection() == selection
+        assert guard.startup_fork_selection() == selection
+        assert any(w.code == "settings_restart_required" and "sandbox.backend" in w.message for w in warnings) is (
+            restart_required
+        )
+
+
+@pytest.fixture
+def forked_remote_sandbox(monkeypatch):
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = settings_path()
+    plant_owner_only_bytes(
+        path,
+        b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\nsandbox.url: http://127.0.0.1:9876\n"
+        b"sandbox.token: fixture-token\nsandbox.network: offline\n",
+    )
+    monkeypatch.setattr(guard, "_fork_selection", None)
+    _, parent = guard.decide([], path.parent, env={"CHRYS_SANDBOX_BACKEND": "jiuwenbox", "CHRYS_SANDBOX_ENABLED": "1"})
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    _, child = guard.decide(guard.restore_fork_selection(guard.fork_flags()), path.parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", child)
+    activate_model_profile(MAIN_MODEL)
+    loaded = load_settings()
+    install_process_settings(loaded)
+    return path, loaded.settings
+
+
+@pytest.mark.parametrize("entrypoint", ["model-picker", "workspace", "unrelated-setting"])
+async def test_forked_window_keeps_remote_sandbox_during_pending_backend_change(
+    agent_engine, tmp_path, monkeypatch, forked_remote_sandbox, entrypoint
+):
+    path, initial = forked_remote_sandbox
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial) as session:
+        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: true\n")
+        if entrypoint == "model-picker":
+            await session.main._config_actions.on_model_picked(FAST_MODEL)
+            assert get_model_pointer()[0] == session.builds.profiles[-1] == FAST_MODEL
+            current = session.engine.settings
+        elif entrypoint == "workspace":
+            staged = await session.engine.lifecycle.stage_workspace_settings(str(tmp_path))
+            current = staged.settings
+        else:
+            coordinator = session.main._settings_coordinator()
+            coordinator.schedule_persist({"session.title.auto": False})
+            coordinator.on_dialog_closed()
+            assert await coordinator.wait_for_finalize(coordinator.finalize_failures) is None
+            assert session.engine.settings.session_title_auto is False
+            current = session.engine.settings
+
+        assert (current.sandbox_backend, current.sandbox_enabled) == ("jiuwenbox", True)
+        assert (current.sandbox_url, current.sandbox_token, current.sandbox_network) == (
+            initial.sandbox_url,
+            initial.sandbox_token,
+            initial.sandbox_network,
+        )
+
+
+@pytest.mark.parametrize(
+    "requested",
+    [b"sandbox.backend: process\nsandbox.enabled: true\n", b"sandbox.files.enabled: true\n"],
+    ids=["explicit-backend", "legacy-switch"],
+)
+async def test_deferred_backend_reload_keeps_the_fork_selection(
+    agent_engine, tmp_path, monkeypatch, forked_remote_sandbox, requested
+):
+    from chrys.foundation import guard
+
+    path, initial = forked_remote_sandbox
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial) as session:
+        path.write_bytes(requested)
+        report = await reload_report(session)
+        assert "sandbox.backend" in report["controls.settings_restart_required"]
+        assert session.engine.settings.sandbox_url == initial.sandbox_url
+        assert session.engine.settings.sandbox_enabled is True
+
+        path.write_bytes(
+            b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\nsandbox.url: http://127.0.0.1:9877\n"
+            b"sandbox.token: next-token\nsandbox.network: guarded\n"
+        )
+        await session.main._config_actions.on_model_picked(FAST_MODEL)
+        assert get_model_pointer()[0] == session.builds.profiles[-1] == FAST_MODEL
+        assert session.engine.settings.sandbox_enabled is True
+        assert guard.startup_fork_selection() is not None
+
+        await reload_report(session)
+        assert session.engine.settings.sandbox_enabled is False
+        assert guard.startup_fork_selection() is None
+        assert session.engine.settings.sandbox_url == "http://127.0.0.1:9877"
+        assert session.engine.settings.sandbox_token == "next-token"
+        assert session.engine.settings.sandbox_network == "guarded"
+
+
 @pytest.mark.parametrize("during_flush", [False, True], ids=["awaiting-finalizer", "flushing-writes"])
 async def test_panel_finalize_failure_stops_only_this_reload(agent_engine, tmp_path, monkeypatch, during_flush):
     settings_path()

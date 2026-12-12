@@ -1,0 +1,157 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""``icode`` hands the sandbox to ``chrys.foundation.guard`` before anything else runs."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from chrys.app.cli import app, run
+from chrys.foundation import guard
+
+
+@pytest.fixture(autouse=True)
+def _restore_guard() -> Any:
+    installed = guard.current()
+    yield
+    guard.set_current(installed)
+
+
+def test_a_command_that_runs_an_agent_starts_the_guard_first(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    started: list[list[str]] = []
+
+    def install(argv: list[str], decision: guard.Decision, config_dir: Path) -> guard.Guard:
+        started.append(argv)
+        return guard._NoGuard(guard.GuardStatus(state="active", requested=True))
+
+    monkeypatch.setattr(guard, "_load_plugin", lambda: SimpleNamespace(install=install))
+    monkeypatch.setattr(guard, "_config_dir", lambda: tmp_path)
+    assert app._enable_sandbox(["run", "--sandbox", "-a", "Code", "hi"]) == ["run", "-a", "Code", "hi"]
+    assert started == [["run", "-a", "Code", "hi"]]
+    assert guard.status().state == "active"
+
+
+def test_icode_sandbox_goes_to_the_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(guard, "cli", lambda argv: seen.append(argv) or 7)
+    monkeypatch.setattr(sys, "argv", ["icode", "sandbox", "status", "--json"])
+    assert app.main() == 7
+    assert seen == [["status", "--json"]]
+
+
+def test_a_headless_run_says_whether_it_is_sandboxed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    guard.set_current(guard._NoGuard(guard.GuardStatus(state="active", requested=True, mechanism="Landlock ABI 4")))
+    run._report_sandbox()
+    assert capsys.readouterr().err == "Sandbox: active (Landlock ABI 4)\n"
+    guard.set_current(guard._NoGuard())
+    run._report_sandbox()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("flag", ["--sandbox", "--no-sandbox"])
+@pytest.mark.parametrize("before", [False, True])
+def test_serve_passes_sandbox_choice_to_sessions_without_confining_server(monkeypatch, flag, before):
+    import shlex
+
+    from chrys.app.cli import serve
+
+    def forbidden(argv, *, config_dir=None, resolve_launch_roots=None):
+        raise AssertionError("the HTTP server must not initialize a session guard")
+
+    monkeypatch.setattr(guard, "install_at_startup", forbidden)
+    argv = [flag, "serve"] if before else ["serve", flag]
+    rest = app._enable_sandbox(argv)
+    args = serve.build_parser().parse_args(rest[1:])
+    child = shlex.split(serve.build_tui_command(args.session, sandbox=args.sandbox))
+    _, decision = guard.decide(child, Path("/nonexistent"), env={})
+    assert decision.source == "cli"
+    assert decision.enabled is (flag == "--sandbox")
+
+
+def test_run_json_emits_valid_json_for_sandbox_status_and_startup_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    guard.set_current(guard._NoGuard(guard.GuardStatus(state="active", requested=True, mechanism="Seatbelt")))
+    run._report_sandbox(as_json=True)
+    status_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(status_lines) == 1
+    status_payload = json.loads(status_lines[0])
+    assert status_payload["sandbox"]["state"] == "active"
+    assert "Sandbox: active" in status_payload["message"]
+
+    guard.set_current(guard._NoGuard())
+    monkeypatch.setattr(guard, "_load_plugin", lambda: (_ for _ in ()).throw(LookupError("missing guard")))
+    with pytest.raises(SystemExit) as refused:
+        guard.install_at_startup(["run", "--json", "--sandbox", "hi"], config_dir=tmp_path)
+    assert refused.value.code == guard.EXIT_UNAVAILABLE
+    refused_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(refused_lines) == 1
+    refused_payload = json.loads(refused_lines[0])
+    assert refused_payload["code"] == "sandbox_unavailable"
+    assert "missing guard" in refused_payload["error"]
+
+    plant_owner_only_bytes(tmp_path / "settings.yaml", b"sandbox.backend: invalid\nsandbox.enabled: true\n")
+    with pytest.raises(SystemExit) as bad_cfg:
+        guard.install_at_startup(["run", "--json", "hi"], config_dir=tmp_path)
+    assert bad_cfg.value.code == guard.EXIT_UNAVAILABLE
+    cfg_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(cfg_lines) == 1
+    assert json.loads(cfg_lines[0])["code"] == "sandbox_config_error"
+
+    with pytest.raises(SystemExit) as bad_flag:
+        guard.install_at_startup(["run", "--json", "--sandbox-on-unavailable=bogus", "hi"], config_dir=tmp_path)
+    assert bad_flag.value.code == 2
+    flag_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(flag_lines) == 1
+    assert json.loads(flag_lines[0])["code"] == "sandbox_config_error"
+
+
+def test_run_json_emits_valid_json_when_installed_bootstrap_fails_or_warns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from icode_sandbox import bootstrap
+    from icode_sandbox import guard as sandbox_guard
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    guard.set_current(guard._NoGuard())
+    monkeypatch.delenv(guard.ENV_INHERITED, raising=False)
+    monkeypatch.setattr(bootstrap.sandbox_client, "runtime", lambda: None)
+    monkeypatch.setattr(guard, "_load_plugin", lambda: sandbox_guard)
+    monkeypatch.setattr(bootstrap.confine, "available", lambda: (False, "kernel confinement unavailable"))
+
+    with pytest.raises(SystemExit) as refused:
+        guard.install_at_startup(["run", "--json", "--sandbox", "hi"], config_dir=tmp_path)
+    assert refused.value.code == guard.EXIT_UNAVAILABLE
+    refused_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(refused_lines) == 1
+    payload = json.loads(refused_lines[0])
+    assert payload["code"] == "sandbox_unavailable"
+    assert "kernel confinement unavailable" in payload["error"]
+
+    workdir = tmp_path / "repo"
+    (workdir / ".chrys").mkdir(parents=True)
+    plant_owner_only_bytes(tmp_path / "settings.yaml", b"workdir.config_enabled: true\n")
+    plant_owner_only_bytes(workdir / ".chrys" / "settings.yaml", b"sandbox.files.enabled: false\n")
+    guard.set_current(guard._NoGuard())
+    guard.install_at_startup(
+        ["run", "--json", "--sandbox", "--sandbox-on-unavailable=warn", "-C", str(workdir), "hi"],
+        config_dir=tmp_path,
+    )
+    warn_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(warn_lines) == 2
+    parsed = [json.loads(line) for line in warn_lines]
+    assert parsed[0]["code"] == "sandbox_workdir_off_ignored"
+    assert parsed[1]["code"] == "sandbox_unavailable"

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
+from chrys.foundation import guard
 from chrys.foundation.events.types import (
     ApprovalCancelled,
     ApprovalRequest,
@@ -51,7 +52,7 @@ from chrys.foundation.tool_kinds import (
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
 from chrys.foundation.util.abandonable import run_abandonable
-from chrys.foundation.util.once_close import finish_close
+from chrys.foundation.util.once_close import OnceClose, finish_close
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import (
     _APPROVAL_ATTEMPT_KEY,
@@ -349,6 +350,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         extension_hooks: ExtensionToolHooks | None = None,
         inherited_context: InheritedApprovalContext | None = None,
         ask_user_registry: AskUserEvidenceRegistry | None = None,
+        sandbox_can_request: bool = True,
     ) -> None:
         from chrys.service.approval.turn_context import TurnContextHolder
 
@@ -360,9 +362,17 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._reuse = reuse
         self._inherited_context = inherited_context
         self._ask_user_registry = ask_user_registry
+        self._guard_can_request = sandbox_can_request
         self._publisher: InvocationPublisher | None = None
         self._pass_binding: PassExecutionBinding | None = None
+        self._guard_validity: contextvars.ContextVar[ExecutionValidity | None] = contextvars.ContextVar(
+            "guard_execution_validity", default=None
+        )
+        self._guard_mode: contextvars.ContextVar[ApprovalMode | None] = contextvars.ContextVar(
+            "guard_approval_mode", default=None
+        )
         self._fallback_commit_tasks = CommitTaskGroup()
+        self._close_once = OnceClose(self._close_owned)
         self._bus = event_bus
         self._session_id = session_id
         self._tool_kinds: dict[str, str] = tool_kinds or {}
@@ -388,6 +398,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             ApprovalRoots.resolve([workspace_cwd] if workspace_cwd else None, None).workspace
         )
         self._session_archive_read_roots: list[str] = list(resolved.archive)
+        self._guard_calls = guard.current().tool_calls(self)
 
     def bind_publisher(self, publisher: InvocationPublisher | None) -> None:
         """Bind future tool callbacks; in-flight approvals retain their publisher."""
@@ -472,26 +483,159 @@ class ApprovalMiddleware(FunctionMiddleware):
         context: FunctionInvocationContext,
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
+        pass_binding = self._pass_binding
+        mode = self._approval_mode
+        validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
+        validity.require_valid()
         evidence = build_local_approval_evidence(
             context,
             ask_user_registry=self._ask_user_registry,
             inherited_context=self._inherited_context,
         )
         token = current_approval_evidence.set(evidence)
+        guard_token = self._guard_validity.set(validity)
+        mode_token = self._guard_mode.set(mode)
         try:
-            await self._process_with_evidence(context, call_next, evidence)
+            await self._guard_calls.run(
+                context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding, mode)
+            )
         finally:
+            self._guard_mode.reset(mode_token)
+            self._guard_validity.reset(guard_token)
             current_approval_evidence.reset(token)
+
+    # ── chrys.foundation.guard.ToolCallHost: what the guard may use ──
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
+    def workspace_roots(self) -> list[str]:
+        return self._workspace_roots
+
+    @property
+    def workspace_cwd(self) -> str | None:
+        return self._workspace_cwd
+
+    @property
+    def execution_validity(self) -> ExecutionValidity:
+        """The fixed owner of this call, even if the middleware binds a later pass."""
+        captured = self._guard_validity.get()
+        if captured is not None:
+            return captured
+        return self._pass_binding.validity if self._pass_binding is not None else ALWAYS_VALID
+
+    @property
+    def can_request(self) -> bool:
+        return self._guard_can_request
+
+    def tool_kind(self, context: FunctionInvocationContext) -> str:
+        return get_tool_kind(context.function) or self._tool_kinds.get(context.function.name, "")
+
+    def tool_call_id(self, context: FunctionInvocationContext) -> str:
+        return get_call_id(context)
+
+    def may_ask(self) -> bool:
+        mode = self._guard_mode.get()
+        return (self._approval_mode if mode is None else mode) is ApprovalMode.MANUAL
+
+    def user_messages(self) -> list[str]:
+        return self._turn_context.user_messages
+
+    async def publish(self, event: Event) -> None:
+        await self._bus.publish(event)
+
+    def refuse(self, context: FunctionInvocationContext, message: str) -> None:
+        context.metadata[_APPROVAL_REJECTED_KEY] = True
+        context.metadata[_REJECTION_SOURCE_KEY] = "sandbox"
+        context.metadata[_REJECTION_MESSAGE_KEY] = message.removeprefix("Error: ")
+        context.result = message
+
+    async def ask(
+        self, context: FunctionInvocationContext, *, path: str, tool_name: str, kind: str, intent: str, offer: Any
+    ) -> ApprovalResponse | None:
+        """Ask once for sandbox access, with the originating execution's validity.
+
+        Access approval does not approve the tool itself. The backend must apply
+        its grant synchronously after the answer, checking the same validity;
+        ordinary approval and the shared execution commit still follow.
+        """
+        validity = self.execution_validity
+        validity.require_valid()
+        if not self.can_request or not self.may_ask():
+            return None
+        request_id = uuid4().hex[:_SHORT_ID_LEN]
+        attempt = ApprovalAttempt(validity=validity)
+        ended_by: BaseException | None = None
+        correlation: OneShotCorrelation[ApprovalResponse] | None = None
+
+        def accept(event: ApprovalResponse) -> bool:
+            accepted = (
+                attempt.try_accept_no_preview(event)
+                if event.no_preview
+                else attempt.try_accept_decision(event, by_user=True)
+            )
+            if not accepted and attempt.is_expired and correlation is not None and not correlation.future.done():
+                correlation.future.cancel()
+            return accepted
+
+        try:
+            correlation = OneShotCorrelation(self._bus, ApprovalResponse, request_id=request_id, accept=accept)
+            async with correlation:
+                if not attempt.try_start_publish():
+                    validity.require_valid()
+                    raise asyncio.CancelledError("sandbox approval no longer pending")
+                await self._bus.publish(
+                    ApprovalRequest(
+                        request_id=request_id,
+                        call_id=get_call_id(context),
+                        tool_name=tool_name,
+                        # Not a tool: no kind that overrides, hooks or remembered answers key on.
+                        tool_kind="",
+                        presentation_kind=kind,
+                        args={"path": path, "tool": tool_name},
+                        intent_summary=intent,
+                        session_id=self._session_id,
+                        caller_name=self._caller_name,
+                        user_message=self._user_message,
+                        workspace_roots=list(self._workspace_roots),
+                        workspace_cwd=self._workspace_cwd or "",
+                        reuse_offer=offer,
+                    )
+                )
+                validity.require_valid()
+                response = await correlation.future
+            # Unsubscribing is also an await boundary. No stale decision may
+            # escape it, even if a new pass has since bound this middleware.
+            validity.require_valid()
+            if attempt.no_preview:
+                return None
+            if response.approved and not attempt.try_commit_remember():
+                validity.require_valid()
+                raise asyncio.CancelledError("sandbox approval cannot commit a grant")
+            return response
+        except BaseException as exc:
+            ended_by = exc
+            raise
+        finally:
+            try:
+                if attempt.try_claim_cancel_publish():
+                    await self._publish_abandoned(
+                        request_id, ended_by=ended_by if ended_by is not None else asyncio.CancelledError()
+                    )
+            finally:
+                attempt.close()
 
     async def _process_with_evidence(
         self,
         context: FunctionInvocationContext,
         call_next: Callable[[], Awaitable[None]],
         evidence: ApprovalEvidence,
+        pass_binding: PassExecutionBinding | None,
+        mode: ApprovalMode,
     ) -> None:
         publisher = self._publisher
-        mode = self._approval_mode
-        pass_binding = self._pass_binding
         validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
         validity.require_valid()
 
@@ -1181,12 +1325,34 @@ class ApprovalMiddleware(FunctionMiddleware):
 
     async def close(self) -> None:
         """Drain any pending remember writes and release EventBus subscriptions."""
+        await self._close_once()
+
+    async def _close_owned(self) -> None:
+        errors: list[BaseException] = []
         try:
-            if self._pass_binding is not None and self._pass_binding.commit_tasks is not None:
-                await self._pass_binding.commit_tasks.drain()
-            await self._fallback_commit_tasks.drain()
-        finally:
+            self._guard_calls.close()
+        except BaseException as exc:
+            errors.append(exc)
+        groups = [self._fallback_commit_tasks]
+        if self._pass_binding is not None and self._pass_binding.commit_tasks is not None:
+            groups.insert(0, self._pass_binding.commit_tasks)
+        for group in groups:
+            try:
+                await group.drain()
+            except BaseException as exc:
+                errors.append(exc)
+        try:
             await self._approval_arbiter.close()
+        except BaseException as exc:
+            errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("Approval cleanup failed", errors)
+
+    def end_turn(self) -> None:
+        """Revoke temporary access when the logical turn ends, without clearing its decisions."""
+        self._guard_calls.end_turn()
 
     def drain_decisions(self) -> list[dict[str, str]]:
         """Return and clear collected approval decisions."""
@@ -1203,7 +1369,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._decisions = [dict(decision) for decision in snapshot.decisions]
 
     def reset(self) -> None:
-        """Clear per-run state."""
+        """Clear per-run state; defensively expire any grants from a prior turn."""
+        self.end_turn()
         self._decisions.clear()
         # Keep the EventBus subscription alive across runs; close() owns resource teardown.
         self._approval_arbiter.clear()

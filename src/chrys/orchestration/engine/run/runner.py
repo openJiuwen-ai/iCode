@@ -429,8 +429,15 @@ class TurnRunner:
 
     async def finalize_current_run(self) -> PostRunOutcome:
         """Finalize the just-ended executor pass and close the terminal boundary."""
+        loaded = self._current.loaded
         try:
-            outcome = await self._finalizer.finalize()
+            try:
+                outcome = await self._finalizer.finalize()
+            finally:
+                # Steer settlement never enters this terminal boundary. Revoke
+                # before a queued retry/new turn can acquire the execution lease.
+                if loaded is not None:
+                    loaded.bindings.approval.end_turn()
             dropped_retry_cwd = self._complete_finalized_run(outcome)
         except BaseException:
             self._clear_current_input()

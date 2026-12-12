@@ -83,6 +83,7 @@ from chrys.foundation.config.yaml_store import (
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef
 from chrys.foundation.models.workspace import path_identity
 from chrys.foundation.platform.runtime_paths import same_path
+from chrys.foundation.sandbox.selection import SandboxBackend, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +208,12 @@ class LoadedSettings:
 
     Set only on a manual reload's candidate. These are the choices the load may
     have overtaken: see :meth:`SettingsHandle.confirmed_overrides`.
+    """
+
+    requested_sandbox_backend: str | None = None
+    """When a fork snapshot masks the configuration, the backend requested before that overlay.
+
+    None means no request. An empty string marks a rejected or conflicting backend request.
     """
 
     def overlay(self, layer: Source, **values: Any) -> LoadedSettings:
@@ -551,6 +558,28 @@ class SettingsHandle:
         self._effective = self._compose(self._base, self._session)
 
 
+def _apply_legacy_process_file_flag(
+    values: dict[str, Any], provenance: dict[str, SettingOrigin], sealed: set[str], pins: Mapping[str, Any]
+) -> None:
+    # Attribute the shared selector's legacy override to the flag that supplied it.
+    # An invalid common value or a caller pin still owns the enable setting.
+    file_origin = provenance.get("sandbox.files.enabled")
+    if (
+        values.get("sandbox_backend") == "process"
+        and file_origin is not None
+        and file_origin.layer in {Source.CLI, Source.ENV}
+        and "sandbox_enabled" not in pins
+        and "sandbox.enabled" not in sealed
+    ):
+        selection = select_backend(
+            backend=values["sandbox_backend"],
+            enabled=values.get("sandbox_enabled", False),
+            legacy_process_flag=values["sandbox_files_enabled"],
+        )
+        values["sandbox_enabled"] = selection.enabled
+        provenance["sandbox.enabled"] = file_origin
+
+
 def load_settings(
     *,
     workdir: Path | None = None,
@@ -575,7 +604,8 @@ def load_settings(
             it afterwards would arrive after the verdicts it informs.
         env: Environment to read instead of ``os.environ``. Tests inject here;
             production passes nothing.
-        manual_reload: Read the files strictly and judge an external model edit.
+        manual_reload: Read the files strictly, judge an external model edit and
+            read the sandbox selection without the inherited fork overlay.
         session_scoped_model: With ``manual_reload``, decide the default model
             for this session from the launch and the file, without reading or
             racing the process pointer.
@@ -629,12 +659,23 @@ def load_settings(
         _workdir_layers(specs, file_layers, eval_context) if file_layers is not None else _NO_WORKDIR_LAYERS
     )
 
+    # A trusted common selector owns the backend, even when explicitly off.
+    # The project may request legacy process protection only without one.
+    common_sandbox_selection = any(
+        name == "sandbox_enabled" or not coerced.usable or bool(coerced.value)
+        for name in ("sandbox_backend", "sandbox_enabled")
+        for coerced, origin in _layers(name, specs[name], pins, source, real_process, file_layers, directory_layer)
+        if origin.layer is not Source.WORKDIR
+    )
+
     warnings: list[SettingsWarning] = list(directory_layer.warnings)
     sealed: set[str] = set()
 
     for name, entry in specs.items():
         checked_user = False
         for coerced, origin in _layers(name, entry, pins, source, real_process, file_layers, directory_layer):
+            if name == "sandbox_files_enabled" and common_sandbox_selection and origin.layer is Source.WORKDIR:
+                continue
             checked_user |= origin.layer is Source.USER
             if coerced.status is CoerceStatus.INVALID:
                 # Working directory verdicts were already reported whole in phase one
@@ -676,6 +717,50 @@ def load_settings(
                         )
                     )
 
+    requested_sandbox_backend = None
+    if real_process:
+        from chrys.foundation import guard
+
+        fork_selection = guard.startup_fork_selection()
+        if fork_selection is not None and not manual_reload:
+            # Restart routing needs the request before the inherited selector masks it.
+            _apply_legacy_process_file_flag(values, provenance, sealed, pins)
+            backend = values.get("sandbox_backend", "")
+            files_enabled = values.get("sandbox_files_enabled", False)
+            if "sandbox.backend" in sealed:
+                requested_sandbox_backend = ""
+            elif backend or "sandbox.enabled" in provenance or files_enabled:
+                # The selector's default is not a backend change in a forked window.
+                requested = select_backend(
+                    backend=backend,
+                    enabled=values.get("sandbox_enabled", False),
+                    files_enabled=files_enabled,
+                )
+                requested_sandbox_backend = "" if requested.problem else requested.backend
+            # Apply the forked window's inherited startup snapshot across
+            # startup and ordinary workspace switches without exporting
+            # CHRYS_SANDBOX_* env vars, while letting explicit reloads read YAML.
+            if "sandbox_backend" not in pins:
+                values["sandbox_backend"] = fork_selection.backend
+                provenance["sandbox.backend"] = SettingOrigin(layer=Source.CLI)
+                sealed.discard("sandbox.backend")
+            if "sandbox_enabled" not in pins:
+                values["sandbox_enabled"] = fork_selection.enabled
+                provenance["sandbox.enabled"] = SettingOrigin(layer=Source.CLI)
+                sealed.discard("sandbox.enabled")
+            if "sandbox_files_enabled" not in pins:
+                values["sandbox_files_enabled"] = (
+                    fork_selection.backend == SandboxBackend.PROCESS and fork_selection.enabled
+                )
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+        elif "sandbox_files_enabled" not in pins:
+            flag = guard.startup_file_flag()
+            if flag is not None:
+                values["sandbox_files_enabled"] = flag
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+
+    _apply_legacy_process_file_flag(values, provenance, sealed, pins)
+
     # The frontend's retry policy is a property of how Chrys was launched, not
     # a configured value, so it never appears in any file and is never saved.
     values[_FRONTEND_DEFAULT_FIELD] = eval_context.frontend_default_max_transient_retries
@@ -711,7 +796,7 @@ def load_settings(
         for name, entry in specs.items():
             if not entry.persist:
                 continue
-            if name in directory_layer.values:
+            if name in directory_layer.values and not (name == "sandbox_files_enabled" and common_sandbox_selection):
                 file_values[name] = directory_layer.values[name]
             elif entry.key in file_layers.user_yaml:
                 verdict = _user_doc_verdict(entry, file_layers.user_yaml[entry.key])
@@ -723,6 +808,7 @@ def load_settings(
     return LoadedSettings(
         settings=settings,
         workdir_identity=workdir_identity,
+        requested_sandbox_backend=requested_sandbox_backend,
         file_values=file_values,
         file_model=file_model,
         model_edit=edit,
@@ -878,7 +964,12 @@ def _read_file_layers(
             # lock, backup or repair — the file lives in someone's working tree.
             gate = specs["workdir_config_enabled"]
             trusted = _user_doc_verdict(gate, values.get(gate.key)).value is True
-            workdir_doc = read_yaml_doc_readonly(candidate, strict=strict and trusted, shown_as=workdir_yaml_path) or {}
+            from chrys.foundation import guard
+
+            with guard.current().workdir_config_reads(candidate):
+                workdir_doc = (
+                    read_yaml_doc_readonly(candidate, strict=strict and trusted, shown_as=workdir_yaml_path) or {}
+                )
             settings_edit(workdir_doc)
             workdir_yaml, workdir_yaml_unknown = flatten_user_doc(workdir_doc, known_keys)
 

@@ -12,9 +12,9 @@ uv run icode acp                     # ACP stdio server; `icode --help` lists th
 uv run python scripts/chrys_test.py --smart --paths <changed files...>   # default verification
 uv run python scripts/chrys_test.py --full        # complete non-integration suite; only when asked
 uv run pytest tests/x/test_y.py::test_fn -n0      # debugging only
-uv run ruff check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py   # EDITS files (pyproject fix = true; --no-fix only reports); CI fails only on unfixable errors
-uv run ruff format --check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
-uv run ty check --error-on-warning --python-platform linux src/chrys   # repeat for darwin and win32; the src/chrys argument is required
+uv run ruff check src/ packages/icode-sandbox/src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py   # EDITS files (pyproject fix = true; --no-fix only reports); CI fails only on unfixable errors
+uv run ruff format --check src/ packages/icode-sandbox/src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
+uv run ty check --error-on-warning --python-platform linux src/chrys packages/icode-sandbox/src   # repeat for darwin and win32; the src/chrys argument is required
 ```
 - Run every project tool through `uv run`; global installs are other versions than the pins.
 - Direct pytest collects `integration` tests and deselects only `gc_calibration` (addopts `-m`); a command-line `-m` replaces that one, so directory runs pass `-m "not integration and not gc_calibration"` and `-m gc_calibration` runs the probes. Under the default `-n 8` a mistyped path exits 5 "no tests ran" instead of erroring: `ls` it first.

@@ -16,6 +16,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -65,6 +66,19 @@ from tests.support.network_guard import (
 from tests.support.quarantine import apply_quarantine_markers, enforce_quarantine_problem
 from tests.support.stall_diagnostics import StallSampler, TestPhase, start_stall_sampler_from_environment
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+
+def _sandbox_package_installed() -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec("icode_sandbox") is not None
+
+
+if not _sandbox_package_installed() or sys.platform == "win32":
+    # Source snapshots without the bundled backend cannot run its native tests.
+    # Standard editable and wheel installs both include it.
+    # It has no Windows backend: there its runtime (fcntl, symlinks, Seatbelt/Landlock) isn't there either.
+    collect_ignore_glob = ["foundation/sandbox", "app/tui/screens/main/test_sandbox_indicator_flow.py"]
 
 if TYPE_CHECKING:
     from tests.support.notifications import RecordingNotificationDriver
@@ -193,6 +207,21 @@ def _isolated_textual_dispatch_plans() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_process_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate launch policy while retaining real test-runner confinement."""
+    from chrys.foundation import guard
+    from tests.support import sandbox_harness
+
+    monkeypatch.setattr(guard, "_current", guard._NoGuard())
+    monkeypatch.setattr(guard, "_launch_decision", None)
+    monkeypatch.setattr(guard, "_fork_selection", None)
+    # Policy starts fresh; the sandboxed runner cannot undo its kernel state.
+    monkeypatch.setattr(guard, "_process_confined", sandbox_harness.is_confined())
+    if sandbox_harness.is_confined():
+        monkeypatch.setattr(guard._current, "controlling_terminal", sandbox_harness.controlling_terminal)
+
+
+@pytest.fixture(autouse=True)
 def _settled_pilot_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Pilot wait also drains what its handlers posted, and a timeout names the widgets holding it.
 
@@ -311,6 +340,10 @@ def pytest_configure(config: pytest.Config) -> None:
     leak guard above snapshots the environment before the first fixture runs
     and would restore whatever a fixture removed.
     """
+    from tests.support import sandbox_harness
+
+    if sandbox_harness.wanted(config):
+        sandbox_harness.confine_this_process()
     _arm_config_dir_redirect()
 
     from chrys.foundation.config.process_env import canonical_env_name

@@ -22,7 +22,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Iterable, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Never, cast
@@ -517,6 +517,62 @@ async def spawn_managed_stdio_process(
     )
 
 
+# Under the file-access sandbox (``icode-sandbox``) a command runs in a
+# session of its own, started by the broker, behind a stub process that iCode
+# spawned and holds. The stub's session (and group: it leads both) is *linked*
+# to the command's, so everything below — liveness, CPU, stopped members,
+# signals — sees and reaches the real command.
+_linked_sessions: dict[int, Callable[[], int]] = {}
+_linked_registrations = 0
+
+
+def link_process_session(stub_session_id: int, resolve: Callable[[], int]) -> None:
+    """Treat the session *resolve()* returns as part of *stub_session_id*.
+
+    *resolve* answers 0 while that session isn't known yet, and a negative
+    number once it is gone for good: the link is then dropped.
+    """
+    global _linked_registrations
+    _linked_sessions[stub_session_id] = resolve
+    _linked_registrations += 1
+    if _linked_registrations % 64 == 0:
+        # Resolve outside any lock: a resolver may perform IPC or register a new link.
+        # A finished leader can still have live descendants; only the resolver knows.
+        for session_id in tuple(_linked_sessions):
+            _linked_session(session_id)
+
+
+def _linked_session(session_id: int) -> int:
+    resolve = _linked_sessions.get(session_id)
+    if resolve is None:
+        return 0
+    try:
+        found = resolve()
+    except Exception:
+        return 0
+    if found < 0:
+        if _linked_sessions.get(session_id) is resolve:
+            _linked_sessions.pop(session_id, None)
+        return 0
+    return found
+
+
+def process_group_alive(process_group_id: int) -> bool:
+    """True while the POSIX group (or the command behind a sandbox stub leading it) has a member.
+
+    A member that is exiting but not yet reaped answers EPERM on macOS: it counts.
+    """
+    for group in {process_group_id, _linked_session(process_group_id)} - {0}:
+        try:
+            cast(Any, os).killpg(group, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            return True
+        return True
+    return False
+
+
 def terminate_process_group(process_group_id: int) -> bool:
     """Send SIGTERM to a POSIX process group without signaling Chrys's own group."""
     from chrys.foundation.platform import get_platform
@@ -527,9 +583,13 @@ def terminate_process_group(process_group_id: int) -> bool:
     with contextlib.suppress(OSError):
         if process_group_id == posix_os.getpgrp():
             return False
+    if _linked_session(process_group_id) > 0 and signal_process_session(process_group_id, signal.SIGTERM):
+        return True
+    # If enumeration sent nothing, signal the owned group so a live stub can
+    # still forward SIGTERM to its command.
     try:
         posix_os.killpg(process_group_id, signal.SIGTERM)
-    except ProcessLookupError, PermissionError, OSError:
+    except OSError:
         return False
     return True
 
@@ -1185,6 +1245,8 @@ def kill_process_group(process_group_id: int) -> bool:
     with contextlib.suppress(OSError):
         if process_group_id == os.getpgrp():
             return False
+    if (linked := _linked_session(process_group_id)) > 0:
+        signal_process_session(linked, signal.SIGKILL)
     try:
         os.killpg(process_group_id, signal.SIGKILL)
     except ProcessLookupError:
@@ -1207,13 +1269,15 @@ def signal_process_session(process_session_id: int, signum: int) -> bool:
     with contextlib.suppress(OSError):
         if process_session_id == os.getsid(0):
             return False
-    members = [
-        status
-        for status in _iter_posix_process_statuses()
-        if status.session_id == process_session_id and status.pgid > 0
-    ]
+    statuses = list(_iter_posix_process_statuses())
+    members = [status for status in statuses if status.session_id == process_session_id and status.pgid > 0]
+    linked = _linked_session(process_session_id)
+    stub_group = next(
+        (status.pgid for status in members if status.pid == process_session_id and status.state[:1] not in {"Z", ""}),
+        None,
+    )
     own_group = os.getpgrp()
-    sent = False
+    sent = relayed = False
     for process_group_id in sorted({status.pgid for status in members} - {own_group}):
         try:
             os.killpg(process_group_id, signum)
@@ -1223,9 +1287,38 @@ def signal_process_session(process_session_id: int, signum: int) -> bool:
                     with contextlib.suppress(OSError):
                         os.kill(status.pid, signum)
                         sent = True
+                        relayed |= status.pid == process_session_id and process_group_id == stub_group
         except OSError:
             continue
         else:
+            sent = True
+            relayed |= process_group_id == stub_group
+    if linked <= 0:
+        return sent
+    # Let the notified stub relay to the command's own group. Reach the rest
+    # of the linked session directly, including the command if the stub is gone.
+    skip = {linked} if relayed and signum in STUB_RELAYED_SIGNALS else set()
+    return _signal_session_members(statuses, linked, signum, skip_groups=skip) or sent
+
+
+STUB_RELAYED_SIGNALS = frozenset(
+    getattr(signal, name)
+    for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGWINCH", "SIGALRM", "SIGCONT")
+    if hasattr(signal, name)
+)
+"""Kept in step with the signals the sandbox's command stub forwards (``runtime/stub.py::_FORWARDED``)."""
+
+
+def _signal_session_members(
+    statuses: list[_ProcessStatus], session_id: int, signum: int, *, skip_groups: set[int]
+) -> bool:
+    sent = False
+    own_group = cast(Any, os).getpgrp()
+    for status in statuses:
+        if status.session_id != session_id or status.pgid in skip_groups or status.pgid == own_group:
+            continue
+        with contextlib.suppress(OSError):
+            os.kill(status.pid, signum)
             sent = True
     return sent
 
@@ -1241,6 +1334,8 @@ def session_processes(session_id: int) -> dict[int, float]:
     import psutil
 
     found: dict[int, float] = {}
+    if (linked := _linked_session(session_id)) > 0:
+        found.update(session_processes(linked))
     for pid in psutil.pids():
         try:
             if os.getsid(pid) != session_id:
@@ -1446,7 +1541,7 @@ def _infer_process_group_id(proc: asyncio.subprocess.Process, kwargs: dict[str, 
 async def _monitor_process_group_stopped(process_group_id: int) -> Never:
     while True:
         await asyncio.sleep(_STOPPED_PROCESS_POLL_INTERVAL)
-        if await asyncio.to_thread(_process_group_has_stopped_member, process_group_id):
+        if await asyncio.to_thread(_processes_have_stopped_member, process_group_id, 0):
             msg = f"Subprocess process group {process_group_id} entered stopped state."
             raise SubprocessStoppedError(msg)
 
@@ -1461,6 +1556,12 @@ async def _monitor_processes_stopped(process_group_id: int | None, process_sessi
 
 def _processes_have_stopped_member(process_group_id: int | None, process_session_id: int) -> bool:
     if _process_session_has_stopped_member(process_session_id):
+        return True
+    if (
+        process_group_id is not None
+        and (linked := _linked_session(process_group_id)) > 0
+        and _process_session_has_stopped_member(linked)
+    ):
         return True
     return process_group_id is not None and _process_group_has_stopped_member(process_group_id)
 
@@ -1505,7 +1606,9 @@ def _process_listing_has_stopped_group_member(raw: bytes, process_group_id: int)
 def _process_session_has_stopped_member(process_session_id: int) -> bool:
     if sys.platform == "win32" or process_session_id <= 0:
         return False
-    return _process_statuses_have_stopped_session_member(_iter_posix_process_statuses(), process_session_id)
+    sessions = {process_session_id, _linked_session(process_session_id)} - {0}
+    statuses = list(_iter_posix_process_statuses())
+    return any(_process_statuses_have_stopped_session_member(statuses, session) for session in sessions)
 
 
 def _process_statuses_have_stopped_session_member(statuses: Iterable[_ProcessStatus], process_session_id: int) -> bool:

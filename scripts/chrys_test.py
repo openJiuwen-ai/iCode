@@ -143,6 +143,7 @@ ARCHITECTURE_RULES = (
     TestRule("tests/architecture/test_copy_freshness.py"),
     TestRule("tests/architecture/test_engine_fixture.py"),
     TestRule("tests/architecture/test_event_declaration_guard.py", ("src/chrys/foundation/events/**",)),
+    TestRule("tests/architecture/test_guard_boundary.py", ("src/chrys/**",)),
     TestRule(
         "tests/architecture/test_entrypoint_bootstrap.py",
         ("src/chrys/app/cli/**", "src/chrys/app/installer.py", "src/chrys/app/tui/app.py"),
@@ -310,6 +311,96 @@ REGULAR_RULES = (
             "src/chrys/app/tui/screens/dialogs/editor.py",
         ),
     ),
+    # Sandbox guards that scan the source rather than import it.
+    TestRule("tests/foundation/sandbox/test_tool_coverage.py", ("src/chrys/**",)),
+    TestRule("tests/foundation/sandbox/test_rollback_entry_points.py", ("src/chrys/**",)),
+    TestRule("tests/foundation/sandbox/test_spawn_sites.py", ("src/chrys/**", "packages/icode-sandbox/src/**")),
+    TestRule("tests/foundation/sandbox/test_settings_reload.py", ("packages/icode-sandbox/src/**",)),
+    TestRule(
+        "tests/foundation/sandbox/test_workspace_startup.py",
+        ("src/chrys/app/cli/**", "src/chrys/foundation/guard.py", "src/chrys/service/workspaces/**"),
+    ),
+    TestRule("tests/foundation/sandbox/test_no_fallback.py", ("packages/icode-sandbox/src/**",)),
+    # This regression imports the real CLI and Shell in a fresh subprocess.
+    TestRule(
+        "tests/foundation/sandbox/test_shell_startup.py",
+        (
+            "src/chrys/app/cli/**",
+            "src/chrys/foundation/guard.py",
+            "src/chrys/foundation/models/session_env.py",
+            "src/chrys/foundation/platform/**",
+            "src/chrys/service/tools/builtins/shell.py",
+            "packages/icode-sandbox/src/**",
+        ),
+    ),
+    # A fresh `icode run` turn, checked for what the sandbox would touch: the CLI, the tools and approval it drives.
+    TestRule(
+        "tests/foundation/test_guard.py",
+        ("src/chrys/app/cli/**", "src/chrys/service/agent_middleware/control/**", "src/chrys/service/tools/**"),
+    ),
+    TestRule(
+        "tests/foundation/sandbox/test_unified_entry.py",
+        (
+            "src/chrys/foundation/config/**",
+            "src/chrys/foundation/guard.py",
+            "src/chrys/foundation/sandbox/**",
+            "src/chrys/service/tools/builtins/shell.py",
+            "packages/icode-sandbox/src/**",
+        ),
+    ),
+    # Real tools and sandbox approval run inside fresh confined subprocesses.
+    TestRule(
+        "tests/foundation/sandbox/test_startup_configuration_runtime.py",
+        ("src/chrys/foundation/**", "src/chrys/service/tools/builtins/shell.py", "packages/icode-sandbox/src/**"),
+    ),
+    TestRule(
+        "tests/foundation/sandbox/test_configuration_boundaries.py",
+        ("src/chrys/foundation/**", "src/chrys/service/agent_middleware/control/**", "packages/icode-sandbox/src/**"),
+    ),
+    TestRule(
+        "tests/app/tui/terminal/test_sandbox_selection_inheritance.py",
+        ("src/chrys/app/cli/**", "src/chrys/foundation/config/**", "src/chrys/foundation/guard.py"),
+    ),
+    TestRule(
+        "tests/foundation/sandbox/test_tools_and_attacks.py",
+        (
+            "src/chrys/foundation/guard.py",
+            "src/chrys/foundation/models/execution_validity.py",
+            "src/chrys/service/agent_middleware/control/**",
+            "src/chrys/service/approval/**",
+            "src/chrys/service/tools/**",
+            "packages/icode-sandbox/src/**",
+        ),
+    ),
+    TestRule(
+        "tests/foundation/sandbox/test_storage_startup.py",
+        (
+            "src/chrys/app/cli/**",
+            "src/chrys/foundation/config/**",
+            "src/chrys/service/state/**",
+            "src/chrys/orchestration/**",
+            "src/chrys/service/tools/**",
+            "packages/icode-sandbox/src/**",
+            "tests/foundation/sandbox/_storage_startup_child.py",
+        ),
+    ),
+    TestRule(
+        "tests/foundation/sandbox/test_workflow_grants.py",
+        (
+            "src/chrys/orchestration/**",
+            "src/chrys/service/agent_middleware/**",
+            "packages/icode-sandbox/src/**",
+            "tests/orchestration/workflows/_hosting.py",
+            "tests/orchestration/workflows/test_agent_node_retry.py",
+        ),
+    ),
+    # Nested process probes import the guard and Shell inside a fresh interpreter.
+    TestRule(
+        "tests/foundation/sandbox/test_process_boundaries.py",
+        ("src/chrys/foundation/**", "src/chrys/service/tools/builtins/shell.py", "packages/icode-sandbox/src/**"),
+    ),
+    # The sandbox package lives outside src/: its tests are selected by path, not through the import graph.
+    TestRule("tests/foundation/sandbox", ("packages/icode-sandbox/src/**",)),
     # Reads vendored engine sources and sandbox package files by path.
     TestRule(
         "tests/service/sandbox/test_backend.py",

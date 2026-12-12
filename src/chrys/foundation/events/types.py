@@ -1022,6 +1022,21 @@ class ApprovalRequest(Event):
     """Resolved target read through a file symlink during an external write."""
 
 
+@dataclass(kw_only=True)
+class SandboxAccessDenied(Event):
+    """The file-access sandbox refused a read iCode itself attempted for a tool.
+
+    A command's own refused ``open`` is not reported: the kernel answers the
+    command directly and iCode never sees it.
+    """
+
+    path: str
+    tool: str = ""
+    outcome: str = "refused"
+    access: str = "read"
+    tool_call_id: str = ""
+
+
 @dataclass
 class ApprovalReviewed(Event):
     """Automated reviewer has finished evaluating a pending ``ApprovalRequest``.

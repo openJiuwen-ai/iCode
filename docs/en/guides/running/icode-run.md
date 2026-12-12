@@ -167,3 +167,17 @@ Sessions created or continued with `icode run` appear in the TUI's **Chat Sessio
 | `2` | Invalid CLI arguments (usage text is written as plain text to `stderr`, even with `--json`) |
 | `124` | An operation timed out (`icode run` has no overall task timeout) |
 | `130` | Interrupted |
+
+## Sandbox startup policy
+
+`--sandbox` requests the optional file-access sandbox; `--no-sandbox` turns it off for this start. `--sandbox-on-unavailable=refuse` stops startup if a requested sandbox cannot start; `--sandbox-on-unavailable=warn` permits startup with an explicit warning. This option overrides `CHRYS_FILE_SANDBOX_ON_UNAVAILABLE` and the user's `sandbox.files.on_unavailable` setting.
+
+A working-directory setting can request the sandbox only when you enable working-directory configuration. If that is the only request, an unavailable sandbox warns instead of stopping startup. It cannot weaken a sandbox request in your own settings or your failure policy. A forked TUI window keeps its parent's sandbox choice and effective failure policy.
+
+When restoring a session with `icode run -s`, startup reads the saved session's working directory (or its current registered workspace) before deciding sandbox policy. The lookup uses the same session storage settings as runtime restoration, including `storage.session_root_dir` in your settings file and the higher-priority `CHRYS_SESSION_ROOT_DIR` environment override. A nonempty explicit `-C` overrides the saved directory for `run`; an empty `-C ""` is treated as omitted by both startup and restoration; `--workspace` selects its own primary directory. A TUI session restore follows the saved session/workspace even when its launch directory differs.
+
+Help, version, read-only workflow listing and workspace management (`workspace` / `workspaces`) do not require the sandbox package. Workspace management edits saved definitions; agent runs in those workspaces still follow the sandbox policy. `workflow validate` executes workflow top-level code and remains protected, as does `workflow run`. A literal `--help` after the argument separator `--` does not bypass protection.
+
+The failure policy uses the settings loader's whitespace and case normalization, so `" warn "` means `warn`. Invalid sandbox environment values produce a diagnostic naming the variable, without echoing its value, and retain the lower-priority policy; they cannot silently turn off an enabled user request.
+
+When resuming with -s and -C, naming the registered workspace’s current primary directory retains its reference directories, including equivalent relative or symbolic-link paths. Choosing another directory leaves that workspace. Temporary sandbox grants end when the logical answer completes or is stopped; steering the same answer does not start a new turn.
