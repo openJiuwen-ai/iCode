@@ -101,6 +101,10 @@ pub struct WindowInfo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UiElement {
+    #[serde(skip)]
+    pub previous_ref: String,
+    #[serde(default)]
+    pub source_ref: String,
     pub ref_id: String,
     pub role: String,
     pub name: String,
@@ -114,26 +118,47 @@ pub struct UiElement {
 }
 
 impl UiElement {
+    // Reuse display data only. Every element still has a fresh native object and ref.
+    pub fn same_content(&self, old: &Self) -> bool {
+        self.window_id == old.window_id
+            && self.role == old.role
+            && self.name == old.name
+            && self.value == old.value
+            && self.states == old.states
+            && self.patterns == old.patterns
+            && self.bounds == old.bounds
+    }
+
     pub fn to_wire_json(&self) -> Value {
-        serde_json::json!({
-            "ref": self.ref_id,
-            "role": self.role,
-            "name": self.name,
-            "value": self.value,
-            "states": self.states,
-            "bounds": self.bounds,
-            "window_id": self.window_id,
-            "changed": self.changed,
-            "patterns": self.patterns,
-        })
+        let mut row = if !self.previous_ref.is_empty() {
+            serde_json::json!({"ref":self.ref_id,"from":self.previous_ref})
+        } else {
+            serde_json::json!({
+                "ref": self.ref_id,
+                "role": self.role,
+                "name": self.name,
+                "value": self.value,
+                "states": self.states,
+                "bounds": self.bounds,
+                "window_id": self.window_id,
+                "changed": self.changed,
+                "patterns": self.patterns,
+            })
+        };
+        if !self.source_ref.is_empty() {
+            row["source_ref"] = Value::String(self.source_ref.clone());
+        }
+        row
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct DesktopState {
+    pub refresh: String,
     pub platform: String,
     pub display: DisplayInfo,
     pub active_window: Option<WindowInfo>,
+    pub target_window_id: String,
     pub windows: Vec<WindowInfo>,
     pub elements: Vec<UiElement>,
     pub truncated_elements: usize,
@@ -146,8 +171,10 @@ impl DesktopState {
     pub fn to_wire_json(&self) -> Value {
         serde_json::json!({
             "platform": self.platform,
+            "refresh":self.refresh,
             "display": self.display,
             "active_window": self.active_window,
+            "target_window_id": self.target_window_id,
             "windows": self.windows,
             "elements": self.elements.iter().map(UiElement::to_wire_json).collect::<Vec<_>>(),
             "truncated_elements": self.truncated_elements,
@@ -171,6 +198,8 @@ pub struct ScreenshotPayload {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct HelloParams {
+    #[serde(default)]
+    pub local_refresh: bool,
     #[serde(default)]
     pub allow_elevated: bool,
     #[serde(default)]
@@ -211,7 +240,27 @@ fn default_max_elements() -> usize {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct LiveGuard {
+    pub name: Option<String>,
+    pub reference: String,
+    pub value: Option<String>,
+    pub checked: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StepInput {
+    #[serde(default)]
+    pub new_role: String,
+    #[serde(default)]
+    pub new_name: String,
+    #[serde(default)]
+    pub checkpoint: bool,
+    #[serde(default)]
+    pub guards: Vec<LiveGuard>,
+    #[serde(default)]
+    pub expected_name: String,
+    #[serde(default)]
+    pub match_role: String,
     pub op: String,
     #[serde(default, rename = "ref")]
     pub ref_id: String,
@@ -229,6 +278,7 @@ pub struct StepInput {
     pub amount: i32,
     #[serde(default)]
     pub clear: bool,
+    pub checked: Option<bool>,
     #[serde(default)]
     pub app_id: String,
     #[serde(default)]
@@ -249,9 +299,15 @@ fn default_timeout_ms() -> u64 {
 
 #[derive(Debug, Deserialize)]
 pub struct ActParams {
+    #[serde(default)]
+    pub track_refs: Vec<String>,
+    #[serde(default)]
+    pub delta_base: String,
     pub steps: Vec<StepInput>,
     #[serde(default)]
     pub block_system_input: bool,
+    #[serde(default)]
+    pub semantic_continuation: bool,
     #[serde(default)]
     pub allow_elevated: bool,
 }
@@ -288,6 +344,8 @@ pub struct ClipboardParams {
 
 #[derive(Debug, Deserialize)]
 pub struct WaitParams {
+    #[serde(default)]
+    pub match_role: String,
     #[serde(default = "default_wait_until")]
     pub until: String,
     #[serde(default)]
@@ -305,4 +363,37 @@ fn default_wait_until() -> String {
 }
 fn default_wait_timeout() -> u64 {
     5000
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    #[test]
+    fn display_reuse_checks_state_bounds_and_patterns_and_keeps_new_ref() {
+        let old = UiElement {
+            ref_id: "e1".into(),
+            window_id: "w".into(),
+            ..Default::default()
+        };
+        let mut next = UiElement {
+            ref_id: "e2".into(),
+            ..old.clone()
+        };
+        assert!(next.same_content(&old));
+        next.states.push("checked=false".into());
+        assert!(!next.same_content(&old));
+        next.states.clear();
+        next.bounds = Some(Bounds::default());
+        assert!(!next.same_content(&old));
+        next.bounds = None;
+        next.patterns.push("value".into());
+        assert!(!next.same_content(&old));
+        next.patterns.clear();
+        next.previous_ref = old.ref_id;
+        assert_eq!(
+            next.to_wire_json(),
+            serde_json::json!({"ref":"e2","from":"e1"})
+        );
+    }
 }

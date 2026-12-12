@@ -8,7 +8,7 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, Required, TypedDict
+from typing import Literal, Protocol, Required, TypedDict, TypeGuard, get_args
 
 ErrorCode = Literal[
     "bad_request",
@@ -40,6 +40,7 @@ StepOp = Literal[
     "hotkey",
     "wait",
     "wait_text",
+    "set_checked",
     "focus",
 ]
 ScrollDirection = Literal["up", "down", "left", "right"]
@@ -68,10 +69,21 @@ _REF_RE = re.compile(r"^@?e?(\d+)$", re.IGNORECASE)
 _KEY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+.-]{1,48}$")
 
 
+class Expectation(TypedDict, total=False):
+    ref: str
+    role: Required[str]
+    name: str
+    value: str
+    checked: bool
+    new_text: str
+
+
 class ActionStep(TypedDict, total=False):
     """Pure scalar action step (0 ``anyOf``) for ``computer_act`` micro-batches."""
 
     op: Required[StepOp]
+    new_role: str
+    new_name: str
     ref: str
     x: float
     y: float
@@ -82,6 +94,9 @@ class ActionStep(TypedDict, total=False):
     direction: ScrollDirection
     amount: int
     clear: bool
+    checked: bool
+    view_id: str
+    match_role: str
     app_id: str
     window_id: str
     timeout_ms: int
@@ -140,6 +155,7 @@ class UiElement:
     window_id: str = ""
     changed: bool = False
     patterns: tuple[str, ...] = ()
+    source_ref: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +169,15 @@ class DesktopState:
     observation_notes: tuple[str, ...] = ()
     permission_ok: bool = True
     permission_hint: str = ""
+    target_window_id: str = ""
+    view_id: str = ""
+    input_mode: str = ""
+    capabilities: tuple[str, ...] = ()
+    refresh: str = ""
+    guarded_actions: frozenset[str] = frozenset()
+    required_checks: frozenset[str] = frozenset()
+    delta_from: str = ""
+    reused: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +210,14 @@ class ObserveOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class Guard:
+    reference: str
+    value: str | None = None
+    checked: bool | None = None
+    name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class NormalizedStep:
     op: StepOp
     ref: str = ""
@@ -200,6 +233,14 @@ class NormalizedStep:
     app_id: str = ""
     window_id: str = ""
     timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS
+    checked: bool | None = None
+    view_id: str = ""
+    match_role: str = ""
+    guards: tuple[Guard, ...] = ()
+    expected_name: str = ""
+    checkpoint: bool = False
+    new_role: str = ""
+    new_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +260,24 @@ class ActionOutcome:
     stop_reason: StopReason = ""
     warning: str = ""
     total_steps: int = 0
+    wait_status: Literal["", "matched", "timeout", "elapsed"] = ""
+
+    checks: tuple[str, ...] = ()
+
+    @property
+    def preflight_failure(self) -> StepReport | None:
+        if len(self.steps) != 1:
+            return None
+        first = self.steps[0]
+        if first.status == "error" and first.error_code in {"bad_request", "stale_ref", "blocked", "elevated_target"}:
+            return first
+        return None
+
+    @property
+    def batch_complete(self) -> bool:
+        return (
+            not self.stop_reason and len(self.steps) == self.total_steps and all(s.status == "ok" for s in self.steps)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +300,7 @@ class WaitRequest:
     window_id: str = ""
     text: str = ""
     timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS
+    match_role: str = ""
 
 
 class ComputerDriver(Protocol):
@@ -275,7 +335,9 @@ class ComputerDriver(Protocol):
 
     async def observe(self, request: ObserveRequest) -> ObserveOutcome: ...
 
-    async def act(self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False) -> ActionOutcome: ...
+    async def act(
+        self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False, track_refs: tuple[str, ...] = ()
+    ) -> ActionOutcome: ...
 
     async def app(
         self,
@@ -360,7 +422,15 @@ def validate_observe_request(
     )
 
 
-def validate_wait_request(until: WaitUntil, app_id: str, window_id: str, text: str, timeout_ms: int) -> WaitRequest:
+def _match_role(value: object, *, text_wait: bool) -> str:
+    if not isinstance(value, str) or (value and (not text_wait or not re.fullmatch(r"[A-Za-z_]{1,32}", value))):
+        raise ComputerError("bad_request", "match_role must be a UI role on a text wait.")
+    return value.lower()
+
+
+def validate_wait_request(
+    until: WaitUntil, app_id: str, window_id: str, text: str, timeout_ms: int, match_role: str = ""
+) -> WaitRequest:
     if until not in {"delay", "window", "text"}:
         raise ComputerError("bad_request", f"Invalid wait condition {until!r}; use delay, window, or text.")
     if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int):
@@ -377,42 +447,51 @@ def validate_wait_request(until: WaitUntil, app_id: str, window_id: str, text: s
         app_id=clean_app,
         window_id=clean_win,
         text=clean_text,
+        match_role=_match_role(match_role, text_wait=until == "text"),
         timeout_ms=max(100, min(MAX_WAIT_TIMEOUT_MS, timeout_ms)),
     )
 
 
-def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
+def _is_step_op(raw: str) -> TypeGuard[StepOp]:
+    return raw in get_args(StepOp)
+
+
+def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[NormalizedStep, ...]:
+    """A batch can consume refs from exactly one published view."""
+    if not isinstance(view_id, str):
+        raise ComputerError("bad_request", "view_id must be a string.")
     if not 1 <= len(steps) <= MAX_BATCH_STEPS:
         raise ComputerError("bad_request", f"steps must contain 1 to {MAX_BATCH_STEPS} steps (got {len(steps)}).")
     out: list[NormalizedStep] = []
     for idx, raw in enumerate(steps, 1):
         if not isinstance(raw, Mapping):
             raise ComputerError("bad_request", f"step[{idx}] must be an action object.")
-        match str(raw.get("op") or "").strip().lower():
-            case (
-                "click"
-                | "double_click"
-                | "right_click"
-                | "move"
-                | "drag"
-                | "scroll"
-                | "type"
-                | "key"
-                | "press"
-                | "hotkey"
-                | "wait"
-                | "wait_text"
-                | "focus"
-            ) as op:
-                pass
-            case _:
-                raise ComputerError("bad_request", f"step[{idx}] has unsupported op {raw.get('op')!r}.")
+        op = str(raw.get("op") or "").strip().lower()
+        if not _is_step_op(op):
+            raise ComputerError("bad_request", f"step[{idx}] has unsupported op {raw.get('op')!r}.")
         match str(raw.get("direction") or "down").strip().lower():
             case "up" | "down" | "left" | "right" as direction:
                 pass
             case _:
                 raise ComputerError("bad_request", f"step[{idx}] has invalid direction {raw.get('direction')!r}.")
         ref = normalize_ref(str(raw.get("ref") or ""))
+        role = raw.get("new_role", "")
+        name = raw.get("new_name", "")
+        if not isinstance(role, str) or not isinstance(name, str) or (name and not role):
+            raise ComputerError("bad_request", "new_name requires new_role.")
+        if role:
+            if (
+                ref
+                or op not in {"type", "set_checked"}
+                or role not in {"edit", "checkbox"}
+                or (role == "edit") != (op == "type")
+                or len(name) > 256
+                or any(k in raw for k in ("x", "y", "app_id", "window_id"))
+            ):
+                raise ComputerError(
+                    "blocked", "Use new_role only for new edit or checkbox fields without a ref or coordinates."
+                )
+            ref = f"$new{idx}"
         x = _finite_coord(raw.get("x"), "x", idx)
         y = _finite_coord(raw.get("y"), "y", idx)
         to_x = _finite_coord(raw.get("to_x"), "to_x", idx)
@@ -420,12 +499,16 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
         text = str(raw.get("text") or "")
         key_raw = str(raw.get("key") or "").strip()
         key = normalize_hotkey(key_raw) if key_raw else ""
+        if "amount" in raw and op != "scroll":
+            raise ComputerError("bad_request", f"step[{idx}] amount is for scroll only. Use timeout_ms for waits.")
         amount = _int_field(raw.get("amount"), "amount", idx, default=3, lo=1, hi=50)
         default_wait = DEFAULT_WAIT_TIMEOUT_MS if op == "wait_text" else 500
         timeout_ms = _int_field(
             raw.get("timeout_ms"), "timeout_ms", idx, default=default_wait, lo=50, hi=MAX_WAIT_TIMEOUT_MS
         )
-        clear = bool(raw.get("clear", False))
+        clear = raw.get("clear", False)
+        if not isinstance(clear, bool):
+            raise ComputerError("bad_request", f"step[{idx}] clear must be a boolean.")
         app_id = str(raw.get("app_id") or "").strip()
         window_id = str(raw.get("window_id") or "").strip()
 
@@ -447,6 +530,18 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
             raise ComputerError("bad_request", f"step[{idx}] (move) requires ref or (x, y).")
         if op == "drag" and not (has_xy and to_x is not None and to_y is not None):
             raise ComputerError("bad_request", f"step[{idx}] (drag) requires x, y, to_x, and to_y.")
+        checked = raw.get("checked")
+        if op == "set_checked":
+            if not ref or not isinstance(checked, bool):
+                raise ComputerError("bad_request", f"step[{idx}] (set_checked) requires ref and boolean checked.")
+        elif "checked" in raw:
+            raise ComputerError("bad_request", f"step[{idx}] checked is only valid for set_checked.")
+        step_view = raw.get("view_id", "")
+        if not isinstance(step_view, str) or (step_view and not ref):
+            raise ComputerError("bad_request", f"step[{idx}] view_id must identify a view for a ref.")
+        if step_view and view_id and step_view != view_id:
+            raise ComputerError("bad_request", "All refs in a batch must use the same view_id.")
+        view_id = view_id or step_view
         if op == "type":
             if raw.get("text") is None:
                 raise ComputerError("bad_request", f"step[{idx}] (type) requires text.")
@@ -472,6 +567,8 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
         out.append(
             NormalizedStep(
                 op=op,
+                new_role=role,
+                new_name=name,
                 ref=ref,
                 x=x,
                 y=y,
@@ -482,9 +579,14 @@ def validate_steps(steps: Sequence[ActionStep]) -> tuple[NormalizedStep, ...]:
                 direction=direction,
                 amount=amount,
                 clear=clear,
+                checked=checked,
+                view_id=view_id if ref else "",
+                match_role=_match_role(raw.get("match_role", ""), text_wait=op == "wait_text"),
                 app_id=app_id,
                 window_id=window_id,
                 timeout_ms=timeout_ms,
             )
         )
+    if view_id and not any(s.ref for s in out):
+        raise ComputerError("bad_request", "view_id requires at least one referenced step.")
     return tuple(out)

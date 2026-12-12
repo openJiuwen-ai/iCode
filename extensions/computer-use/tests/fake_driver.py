@@ -150,7 +150,9 @@ class FakeDriver:
         )
         return ObserveOutcome(state=self._state, mode=request.mode, screenshot=shot, max_chars=request.max_chars)
 
-    async def act(self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False) -> ActionOutcome:
+    async def act(
+        self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False, track_refs: tuple[str, ...] = ()
+    ) -> ActionOutcome:
         self._require_open()
         self.act_calls.append((tuple(steps), block_system_input))
         reports: list[StepReport] = []

@@ -172,6 +172,11 @@ class ComputerConfig:
     screenshot_keep: int = 50
     helper_path: str = ""
     block_system_input: bool = False
+    semantic_continuation: bool = False
+    incremental: bool = False
+    local_refresh: bool = False
+    guarded_actions: frozenset[str] = frozenset()
+    required_checks: frozenset[str] = frozenset()
     allow_elevated: bool = False
     allow_agent_host: bool = False
     allowed_apps: frozenset[str] = frozenset()
@@ -228,6 +233,11 @@ class ComputerConfig:
             close_timeout=number("CLOSE_TIMEOUT", defaults.close_timeout),
             screenshot_keep=max(0, int(number("SCREENSHOT_KEEP", defaults.screenshot_keep))),
             helper_path=source.get(_ENV_PREFIX + "HELPER", "").strip(),
+            required_checks=_split_csv(source.get(_ENV_PREFIX + "REQUIRED_CHECKS", "")),
+            guarded_actions=_split_csv(source.get(_ENV_PREFIX + "GUARDED_ACTIONS", "")),
+            local_refresh=flag("LOCAL_REFRESH", False, fail_closed=False),
+            incremental=flag("INCREMENTAL", False, fail_closed=False),
+            semantic_continuation=flag("SEMANTIC_CONTINUATION", False, fail_closed=False),
             block_system_input=flag("BLOCK_SYSTEM_INPUT", defaults.block_system_input, fail_closed=True),
             allow_elevated=flag("ALLOW_ELEVATED", defaults.allow_elevated, fail_closed=False),
             allow_agent_host=flag("ALLOW_AGENT_HOST", defaults.allow_agent_host, fail_closed=False),
@@ -333,7 +343,7 @@ def check_steps_policy(steps: Sequence[NormalizedStep], config: ComputerConfig) 
                 "blocked",
                 f"step[{idx}] ({step.op} {step.key!r}) matches or contains a blocked hotkey combination.",
             )
-        if config.block_system_input:
+        if config.block_system_input or config.guarded_actions:
             # Honest routing: scroll, move, drag, raw coordinate clicks, and global keyboard HID are all system input.
             if step.op in {"move", "drag", "scroll", "key", "press", "hotkey"}:
                 raise ComputerError(

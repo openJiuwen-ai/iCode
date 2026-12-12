@@ -391,6 +391,28 @@ dev = ["iCode-TUI", "pytest"]
 
 “工具”标签页中显示的是包的 `description`。iCode 运行在 Python 3.14 或更高版本上。在 `dependencies` 中列出扩展需要的库，但不要列出 `iCode-TUI`：扩展运行在已经安装好的 iCode 中，因此只把 `iCode-TUI` 作为开发依赖。`uv build` 会把包构建到 `dist/` 中，供发布使用；在你自己的代码目录中，`uv sync` 会安装这个包及其 `dev` 依赖组，测试因此可以导入它。包安装到 iCode 的运行环境后，该扩展就会在“工具”标签页中列出。
 
+## 在 Windows 上使用 Computer Use 扩展
+
+如果智能体已启用 `computer`，先用 `computer_list_apps` 查找窗口，再按 `window_id` 观察。前台应用可能与操作目标不同，请核对 `[STATE]` 里的 `target`，使用最新 `[VIEW]` 的控件引用和对应的 `view_id`。对于可编辑的 `uia=value` 输入框，用 `type` 加 `clear=true` 直接替换文本。默认行为是追加。
+
+当 `caps` 包含 `set_checked` 时，可用 `checked=true` 或 `false` 指定勾选状态。支持 `match_role` 时，可用 `match_role="text"` 等待状态标签。提交后请核对回执。批次中断时，先看 `[RESULT]` 和新视图再决定剩余操作。出现 `human_takeover` 后，智能体会在本次调用期间停止发送输入，交还控制权。
+
+可用 `computer_act` 的 `expect` 核验操作后的视图。每项用 `role` 和可选的精确 `name` 选择控件，并指定 `value`、`checked` 或 `new_text` 其中之一。例如，提交前可先用 `[{"role":"edit","value":"A12"},{"role":"checkbox","name":"Confirm","checked":true}]` 核对两个控件。对 `text` 标签使用 `new_text` 时，会检查匹配的完整标签是否在前一视图中缺席。批次执行完毕仍可能有未验证的条件，请先核实再继续，避免重复提交。
+
+启动 iCode 前设置 `ICODE_CUA_INCREMENTAL=true`，兼容的 helper 可在动作后省略未变化的静态标签。要查看完整视图，使用 `computer_observe`。始终使用最新控件引用。
+
+Windows 下可再设置 `ICODE_CUA_LOCAL_REFRESH=true`，动作后尝试复用未变化的静态标签。`[SAMPLE] local` 表示局部读取，`full` 表示全量采样。如果应用漏报变化，请重新观察窗口。
+
+如需保护提交操作，启动前把 `ICODE_CUA_GUARDED_ACTIONS=Submit Order` 中的按钮名换成实际的无障碍名称。启用后会禁用系统输入，每次点击只能操作一个有名称的控件。再设置 `ICODE_CUA_REQUIRED_CHECKS=edit.value,checkbox.checked` 可强制核对两类字段。支持 `live_guard` 时，将上例的两项检查作为 `require`，和最新 `view_id` 及单次 `click` 一起传入。助手会在点击前再次读取控件。提交后仍需用 `expect` 核对回执。保护范围仅限配置的名称。
+
+如果 `caps` 包含 `checkpoint` 和 `ref_check`，可以在一次 `computer_act` 中先点击准备按钮，再填写当前视图里已有的字段。传入最新 `view_id`，把 `checkpoint` 设为点击后应新出现的完整状态文字，例如 `Ready`。`steps` 里先写一个 `click`，可以停下查看新界面，也可以继续写一到六个 `type`（`clear=true`）或 `set_checked`。省略 `expect` 会自动核验所有赋值。显式提供时须覆盖每个字段。提交前置条件仍须单独提供。工具会在填写前核对状态和控件身份。中断后先查看已执行的步骤，避免重复点击。表单只填写了一部分时，可只补写缺少的字段，并用最新引用核验所有字段。
+
+字段重名或名称会变化时，用 `{"role":"edit","ref":"e2","value":"A12"}` 核验本次写入的原控件，省略 `name`。提交仍须单独调用，`require` 中请换用刷新后的引用。回执用 `role=text` 和 `new_text` 核对，不传旧引用。
+
+你可以直接描述任务和期望的结果。智能体能预判准备操作后的状态时，可以自行合并准备和填写。视图会提示受保护的按钮和必查字段，提交仍需单独执行。
+
+Windows 上的 `new_field` 支持等待准备操作后新出现的输入框或复选框，已有控件仍使用当前引用。支持 `event_wait` 时，助手会在收到变化通知后重新读取窗口，核验通过才继续。多个控件匹配时，先观察表单并指定唯一名称，避免重复执行已完成的准备操作。
+
 ## 排查问题
 
 | 现象 | 检查什么 |

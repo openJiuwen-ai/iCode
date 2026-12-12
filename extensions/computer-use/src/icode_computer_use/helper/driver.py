@@ -20,10 +20,12 @@ import asyncio
 import contextlib
 import json
 import logging
+import secrets
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -41,18 +43,19 @@ from ..protocol import (
     ObserveOutcome,
     ObserveRequest,
     ScreenshotOutcome,
-    StopReason,
     WaitRequest,
 )
 from ._wire import (
     MAX_SCREENSHOT_BYTES,
     VALID_ERROR_CODES,
-    VALID_STOP_REASONS,
     decode_screenshot_sync,
+    delta_base,
+    parse_batch,
+    parse_capabilities,
     parse_state,
-    parse_step_report,
     parse_window,
-    serialize_step,
+    prepare_batch,
+    require_role_support,
 )
 from .process import ChildProcess, discover_helper, spawn_helper
 
@@ -69,11 +72,8 @@ __all__ = ["MAX_RPC_LINE_BYTES", "MAX_SCREENSHOT_BYTES", "HelperDriver"]
 
 _parse_state = parse_state
 _parse_window = parse_window
-_parse_step_report = parse_step_report
-_serialize_step = serialize_step
 _decode_screenshot_sync = decode_screenshot_sync
 _VALID_ERROR_CODES = VALID_ERROR_CODES
-_VALID_STOP_REASONS = VALID_STOP_REASONS
 
 
 class HelperDriver:
@@ -94,6 +94,8 @@ class HelperDriver:
         self._disconnect_notified = False
         self._closing = False
         self._state: DesktopState | None = None
+        self._capabilities: tuple[str, ...] = ()
+        self._view_id = ""
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._unsettled_rpcs: set[int] = set()
@@ -204,13 +206,15 @@ class HelperDriver:
                 "hello",
                 {
                     "allow_elevated": self._config.allow_elevated,
+                    "local_refresh": self._config.local_refresh and self._config.incremental,
                     "allow_agent_host": self._config.allow_agent_host,
                     "blocked_apps": sorted(self._config.blocked_apps),
                     "allowed_apps": sorted(self._config.allowed_apps),
                     "blocked_hotkeys": sorted(self._config.blocked_hotkeys),
                 },
             )
-            self._state = _parse_state(hello.get("state"))
+            self._capabilities = parse_capabilities(hello)
+            self._publish(hello)
         except BaseException:
             with self._proc_lock:
                 self._closing = True
@@ -357,10 +361,27 @@ class HelperDriver:
         result = reply.get("result")
         return dict(result) if isinstance(result, Mapping) else {}
 
+    def _publish(
+        self, reply: Mapping[str, Any], *, listing: bool = False, baseline: DesktopState | None = None
+    ) -> DesktopState:
+        state = _parse_state(reply.get("state"), baseline=baseline)
+        if not listing:
+            self._view_id = secrets.token_hex(6) if state.elements else ""
+        published = replace(
+            state,
+            view_id="" if listing else self._view_id,
+            input_mode="uia_only" if self._config.block_system_input or self._config.guarded_actions else "uia+hid",
+            capabilities=self._capabilities,
+            guarded_actions=self._config.guarded_actions,
+            required_checks=self._config.required_checks,
+        )
+        if not listing or not self._view_id:
+            self._state = published
+        return published
+
     async def list_apps(self) -> AppListOutcome:
         res = await self._rpc("list_apps", {})
-        state = _parse_state(res.get("state"))
-        self._state = state
+        state = self._publish(res, listing=True)
         windows = tuple(_parse_window(w) for w in res.get("windows", ()) if isinstance(w, Mapping)) or state.windows
         return AppListOutcome(state=state, windows=windows)
 
@@ -375,39 +396,32 @@ class HelperDriver:
                 "max_elements": request.max_elements,
             },
         )
-        state = _parse_state(res.get("state"))
-        self._state = state
+        state = self._publish(res)
         shot: ScreenshotOutcome | None = None
         shot_raw = res.get("screenshot")
         if isinstance(shot_raw, Mapping) and shot_raw.get("data_base64"):
             shot = await asyncio.to_thread(_decode_screenshot_sync, shot_raw)
         return ObserveOutcome(state=state, mode=request.mode, screenshot=shot, max_chars=request.max_chars)
 
-    async def act(self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False) -> ActionOutcome:
+    async def act(
+        self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False, track_refs: tuple[str, ...] = ()
+    ) -> ActionOutcome:
+        baseline = self._state if self._config.incremental else None
         res = await self._rpc(
             "act",
             {
-                "steps": [_serialize_step(s) for s in steps],
-                "block_system_input": block_system_input,
+                "delta_base": delta_base(baseline),
+                "steps": prepare_batch(steps, self._view_id, self._capabilities, track_refs=track_refs),
+                "track_refs": track_refs,
+                "block_system_input": block_system_input
+                or self._config.block_system_input
+                or bool(self._config.guarded_actions),
+                "semantic_continuation": self._config.semantic_continuation,
                 "allow_elevated": self._config.allow_elevated,
             },
         )
-        state = _parse_state(res.get("state"))
-        self._state = state
-        reports = tuple(
-            _parse_step_report(r, steps[min(i, len(steps) - 1)].op)
-            for i, r in enumerate(res.get("steps", ()))
-            if isinstance(r, Mapping)
-        )
-        stop_raw = str(res.get("stop_reason", ""))
-        stop_reason: StopReason = cast(StopReason, stop_raw if stop_raw in _VALID_STOP_REASONS else "step_failed")
-        return ActionOutcome(
-            state=state,
-            steps=reports,
-            stop_reason=stop_reason,
-            warning=str(res.get("warning", "")),
-            total_steps=int(res.get("total_steps", len(steps))),
-        )
+        state = self._publish(res, baseline=baseline)
+        return parse_batch(res, state, steps)
 
     async def app(
         self,
@@ -427,8 +441,7 @@ class HelperDriver:
                 "allow_elevated": self._config.allow_elevated,
             },
         )
-        state = _parse_state(res.get("state"))
-        self._state = state
+        state = self._publish(res)
         return ActionOutcome(state=state, warning=str(res.get("warning", "")))
 
     async def clipboard(self, *, action: ClipboardAction, text: str = "") -> ClipboardOutcome:
@@ -440,19 +453,25 @@ class HelperDriver:
         )
 
     async def wait(self, request: WaitRequest) -> ActionOutcome:
+        require_role_support(request.match_role, self._capabilities)
         res = await self._rpc(
             "wait",
             {
                 "until": request.until,
+                "match_role": request.match_role,
                 "app_id": request.app_id,
                 "window_id": request.window_id,
                 "text": request.text,
                 "timeout_ms": request.timeout_ms,
             },
         )
-        state = _parse_state(res.get("state"))
-        self._state = state
-        return ActionOutcome(state=state, warning=str(res.get("warning", "")))
+        state = self._publish(res)
+        warning = str(res.get("warning", ""))
+        return ActionOutcome(
+            state=state,
+            warning=warning,
+            wait_status="timeout" if warning else "elapsed" if request.until == "delay" else "matched",
+        )
 
     async def cancel_inflight(self) -> None:
         """Send cooperative ``cancel`` signal to the helper's IO control thread."""

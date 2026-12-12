@@ -116,6 +116,20 @@ async def test_adapter_maps_policy_and_driver_errors_to_tool_error(tmp_path: Pat
     res = await computer_act(ctx, steps=[{"op": "click", "ref": "e2"}, {"op": "click", "ref": "e2"}])
     assert "1/2 ok click e2" in res
     assert "[stopped:human_takeover]" in res
+    assert "batch_complete=false" in res
+    assert "[RECOVERY]" in res
+    with pytest.raises(ToolError) as takeover:
+        await computer_act(ctx, steps=[{"op": "click", "ref": "e2"}])
+    assert takeover.value.code == "human_takeover"
+    assert "[APPS]" in await computer_list_apps(ctx)
+    await computer_close(ctx)
+    with pytest.raises(ToolError) as blocked:
+        await computer_clipboard(ctx, action="write", text="x")
+    assert blocked.value.code == "human_takeover"
+    next_turn = ToolContext.for_testing(tmp_path, session_id="s2", invocation_type="turn", invocation_id="next")
+    with pytest.raises(ToolError) as stale:
+        await computer_act(next_turn, steps=[{"op": "click", "ref": "e999"}])
+    assert stale.value.code == "stale_ref"
 
     await computer_close(ctx)
 

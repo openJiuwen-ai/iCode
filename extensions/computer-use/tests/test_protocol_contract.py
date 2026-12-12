@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import typing
+from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
@@ -179,3 +180,40 @@ def test_wait_text_step_validation_and_default_timeout() -> None:
     with pytest.raises(ComputerError) as ref_exc:
         validate_steps([{"op": "wait_text", "text": "Done", "ref": "e1"}])
     assert ref_exc.value.code == "bad_request"
+
+
+def test_extension_imports_follow_one_way_layers() -> None:
+    # Include lazy imports inside functions. The package facade alone may load the adapter.
+    layers = [
+        {"protocol", "helper._win32"},
+        {"verification", "policy", "lease", "egress", "screenshots", "helper._wire"},
+        {"helper.process", "stages"},
+        {"helper.driver", "setup_cli"},
+        {"helper"},
+        {"runtime"},
+        {"adapter"},
+        {""},
+    ]
+    rank = {name: index for index, layer in enumerate(layers) for name in layer}
+    for file in SRC_DIR.rglob("*.py"):
+        path = file.relative_to(SRC_DIR).with_suffix("")
+        source = ".".join(path.parent.parts if path.name == "__init__" else path.parts)
+        assert source in rank, f"Assign {source} to a layer"
+        package = ".".join((SRC_DIR.name, *path.parent.parts))
+        for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                targets = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = resolve_name("." * node.level + (node.module or ""), package)
+                targets = [
+                    base + "." + alias.name
+                    if (base + "." + alias.name).removeprefix(SRC_DIR.name + ".") in rank
+                    else base
+                    for alias in node.names
+                ]
+            else:
+                continue
+            for target in targets:
+                if target == SRC_DIR.name or target.startswith(SRC_DIR.name + "."):
+                    dest = target[len(SRC_DIR.name) :].lstrip(".")
+                    assert rank[source] > rank[dest], f"Forbidden dependency {source} -> {dest}"

@@ -35,6 +35,8 @@ from .policy import (
 )
 from .runtime import DriverFactory, registry
 from .screenshots import save_screenshot
+from .stages import prepare_actions
+from .verification import validate_expectations, verify_outcome
 
 extension = Extension()
 
@@ -75,20 +77,33 @@ async def _gate[T](
     render: Callable[[T, int], str],
     *,
     release_inputs_after: bool = False,
+    sends_input: bool = False,
 ) -> str:
     spec = TOOL_SPECS[name]
     with _tool_errors():
         owner = _owner(ctx)
 
-        async def _run(driver: p.ComputerDriver) -> str:
-            return render(await op(driver), spec.max_tokens)
+        async def _run(driver: p.ComputerDriver) -> T:
+            if sends_input:
+                registry.require_input(owner.key, ctx.invocation_id)
+            result = await op(driver)
+            if isinstance(result, p.ActionOutcome) and result.stop_reason == "human_takeover":
+                registry.yield_input(owner.key, ctx.invocation_id)
+            return result
 
-        return await registry.run(
-            owner,
-            _run,
-            lazy_start=spec.lazy_start,
-            release_inputs_after=release_inputs_after,
-        )
+        try:
+            result = await registry.run(
+                owner, _run, lazy_start=spec.lazy_start, release_inputs_after=release_inputs_after
+            )
+        except p.ComputerError as exc:
+            if sends_input and exc.code in {"timeout", "unavailable"}:
+                raise p.ComputerError(
+                    exc.code, "Effects may be unknown. Inspect before continuing. Never replay. " + exc.message
+                ) from exc
+            raise
+        if isinstance(result, p.ActionOutcome) and (failed := result.preflight_failure) and failed.error_code:
+            raise p.ComputerError(failed.error_code, f"{failed.op} rejected. {failed.detail} Observe before retrying.")
+        return render(result, spec.max_tokens)
 
 
 @extension.context(name="computer_state")
@@ -111,7 +126,7 @@ async def computer_observe(
     ctx: ToolContext,
     mode: Annotated[
         p.ObserveMode,
-        "'both' (default) for screenshot + UI tree, 'ui_tree' (use when view_image is unavailable), or 'screenshot'",
+        "'both' (default) for screenshot + UI tree, 'ui_tree' (prefer for native forms), or 'screenshot'",
     ] = "both",
     app_id: Annotated[str, "Optional app_id or process name to scope the UI tree snapshot"] = "",
     window_id: Annotated[str, "Optional window_id from computer_list_apps to scope observation"] = "",
@@ -123,6 +138,7 @@ async def computer_observe(
 ) -> str:
     """Observe the desktop: capture a compact UI accessibility tree ([VIEW] refs with screen coords) and/or a saved screenshot.
 
+    For accessible forms prefer ui_tree. The latest [VIEW] and verified checks usually suffice without a screenshot.
     Reuse [VIEW] already returned by computer_app/computer_act when sufficient; only capture screenshots when view_image is available (never call read_file on PNG files).
     """
     with _tool_errors():
@@ -149,28 +165,66 @@ async def computer_observe(
     return await _gate(ctx, "computer_observe", _observe, _render)
 
 
+_NO_CHECKS: list[p.Expectation] = []
+
+
 @_tool("computer_act")
 async def computer_act(
     ctx: ToolContext,
     steps: Annotated[
         list[p.ActionStep],
         "1-8 ordered desktop steps. Prefer UI refs from [VIEW] (e.g. ref='e12') over raw (x, y) coordinates. "
-        "Supported op: click, double_click, right_click, move, drag, scroll, type, key, press, hotkey, wait, wait_text, focus. "
-        "'focus' automatically restores minimized windows; 'wait_text' polls the window UI tree for substring text (up to timeout_ms). "
+        "Pass view_id once for the batch. Use type(ref,text,clear=true) directly for value controls "
+        "(default appends). Use set_checked(ref,checked=true/false) when caps includes set_checked. "
+        "Supported op: set_checked, click, double_click, right_click, move, drag, scroll, type, key, press, hotkey, wait, wait_text, focus. "
+        "Use timeout_ms for wait and wait_text. Reserve amount for scroll. Prefer wait_text with match_role='text' "
+        "for status labels when supported. Focus restores minimized windows. "
         "Stops immediately on human_takeover, elevated_target, occluded, dialog_opened, or step_failed without losing earlier progress.",
     ],
+    checkpoint: Annotated[
+        str,
+        "Optional exact new status label to await after one unprotected click. Pass view_id. "
+        "Stop there to inspect the result, or append up to six known assignments (type clear=true, set_checked). "
+        "Writes are auto-verified unless you supply all checks. For a field created by the click, use new_role "
+        "(edit or checkbox) instead of ref, optionally new_name. Submit separately.",
+    ] = "",
+    require: Annotated[
+        list[p.Expectation],
+        "Live preconditions for one named click. Pass view_id. Use role and value or checked. If disambiguating by ref, use the CURRENT view, never copy old refs.",
+    ] = _NO_CHECKS,
+    expect: Annotated[
+        list[p.Expectation],
+        "Check fields by role and value or checked. Use original ref for duplicate fields with ref_check. After partial completion write only missing fields, verify all. "
+        "Avoid dynamic names. For a fresh receipt use only role=text and new_text substring, no ref or name.",
+    ] = _NO_CHECKS,
+    view_id: Annotated[str, "Optional view_id from STATE shared by all refs in this batch."] = "",
 ) -> str:
-    """Execute 1-8 desktop actions in a micro-batch (e.g. click + type + press Return + wait) with HID takeover detection, UIPI checks, automatic key release, and refreshed [VIEW]."""
+    """Execute 1-8 actions on current refs. UIA needs no focus click. Inspect the returned [VIEW] before retrying partial work. Protected actions require a separate click with live checks. Stop on human_takeover."""
     with _tool_errors():
-        validated = p.validate_steps(steps)
+        validate_expectations(require)
+        validate_expectations(expect)
+        validated = p.validate_steps(steps, view_id=view_id)
         check_steps_policy(validated, registry.config)
-    block_sys = registry.config.block_system_input
+
+    async def _act(driver: p.ComputerDriver) -> p.ActionOutcome:
+        before = driver.peek_state()
+        if expect and (before is None or not before.target_window_id or not before.elements):
+            raise p.ComputerError("bad_request", "Observe the target tree before requesting postconditions.")
+        plan = prepare_actions(validated, before, registry.config, require, expect, checkpoint)
+        result = await driver.act(
+            plan.steps,
+            track_refs=plan.track_refs,
+            block_system_input=registry.config.block_system_input or bool(checkpoint),
+        )
+        return verify_outcome(plan.checks, before, result)
+
     return await _gate(
         ctx,
         "computer_act",
-        lambda d: d.act(validated, block_system_input=block_sys),
+        _act,
         render_action_outcome,
         release_inputs_after=True,
+        sends_input=True,
     )
 
 
@@ -199,6 +253,7 @@ async def computer_app(
         "computer_app",
         lambda d: d.app(action=action, app_id=clean_app, window_id=clean_win, app_name=clean_name),
         render_action_outcome,
+        sends_input=True,
     )
 
 
@@ -219,6 +274,7 @@ async def computer_clipboard(
         "computer_clipboard",
         lambda d: d.clipboard(action=action, text=text),
         render_clipboard_outcome,
+        sends_input=action == "write",
     )
 
 
@@ -230,10 +286,11 @@ async def computer_wait(
     window_id: Annotated[str, "Target window_id when until='window'"] = "",
     text: Annotated[str, "Substring to wait for in UI tree when until='text'"] = "",
     timeout_ms: Annotated[int, "Wait timeout in milliseconds (100-15000)"] = p.DEFAULT_WAIT_TIMEOUT_MS,
+    match_role: Annotated[str, "Optional role from VIEW for text matches, e.g. text for status labels."] = "",
 ) -> str:
     """Wait for a bounded delay, window appearance, or UI text, then return refreshed [STATE] + [VIEW]."""
     with _tool_errors():
-        request = p.validate_wait_request(until, app_id, window_id, text, timeout_ms)
+        request = p.validate_wait_request(until, app_id, window_id, text, timeout_ms, match_role)
         if request.app_id:
             check_app_allowed(request.app_id, registry.config)
     return await _gate(ctx, "computer_wait", lambda d: d.wait(request), render_action_outcome)

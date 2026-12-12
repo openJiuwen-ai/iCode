@@ -120,7 +120,7 @@ fn dispatch<B: DesktopPlatform>(
         "hello" => serde_json::from_value::<HelloParams>(req.params.clone())
             .map_err(|e| HelperError::new("bad_request", format!("Invalid hello params: {e}")))
             .and_then(|params| backend.hello(&params))
-            .map(|state| json!({"version": env!("CARGO_PKG_VERSION"), "state": state.to_wire_json()})),
+            .map(|state| json!({"version": env!("CARGO_PKG_VERSION"), "protocol_version": 2, "capabilities": ["set_checked", "isolated_probe", "match_role", "delta_view", "live_guard", "local_refresh", "checkpoint", "ref_check", "new_field", "event_wait"], "state": state.to_wire_json()})),
         "list_apps" => backend.list_apps().map(|(state, windows)| {
             json!({
                 "state": state.to_wire_json(),

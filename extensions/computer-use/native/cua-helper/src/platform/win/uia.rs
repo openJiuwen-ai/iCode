@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{HWND, S_FALSE, S_OK};
@@ -17,10 +17,11 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
     UIA_IsValuePatternAvailablePropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId,
-    UIA_SliderControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
-    UIA_WindowControlTypeId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_RadioButtonControlTypeId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_TreeItemControlTypeId, UIA_ValueIsReadOnlyPropertyId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
 };
 use windows::core::BSTR;
 
@@ -63,14 +64,74 @@ pub struct StoredRef {
     pub element: IUIAutomationElement,
 }
 
-pub type UiTreeSnapshot = (Vec<UiElement>, HashMap<String, StoredRef>, usize);
+/// An unpublished sample cannot invalidate a caller's refs or advance its diff baseline.
+#[derive(Default)]
+pub struct Sample {
+    pub entries: Vec<(UiElement, StoredRef)>,
+    pub truncated: usize,
+}
+
+#[derive(Default)]
+pub struct PublishedView {
+    pub refs: HashMap<String, StoredRef>,
+    next_ref_num: u64,
+    previous: Vec<UiElement>,
+}
+
+impl PublishedView {
+    pub fn invalidate(&mut self) {
+        self.refs.clear();
+        self.previous.clear();
+    }
+
+    pub fn publish(&mut self, sample: Sample) -> Vec<UiElement> {
+        let mut elements = Vec::with_capacity(sample.entries.len());
+        self.refs.clear();
+        for (mut el, stored) in sample.entries {
+            el.source_ref.clear();
+            self.next_ref_num += 1;
+            el.ref_id = format!("e{}", self.next_ref_num);
+            el.changed = !self.previous.is_empty()
+                && !self
+                    .previous
+                    .get(elements.len())
+                    .is_some_and(|old| el.same_content(old));
+            self.refs.insert(el.ref_id.clone(), stored);
+            elements.push(el);
+        }
+        self.previous.clone_from(&elements);
+        elements
+    }
+
+    pub fn track(&self, ids: &[String]) -> Result<Vec<(String, StoredRef)>, HelperError> {
+        if ids.len() > 8 {
+            return Err(HelperError::new("bad_request", "Too many identity checks."));
+        }
+        ids.iter()
+            .map(|id| {
+                self.refs
+                    .get(id)
+                    .map(|r| (id.clone(), r.clone()))
+                    .ok_or_else(|| {
+                        HelperError::new("stale_ref", "Check target is no longer current.")
+                    })
+            })
+            .collect()
+    }
+
+    pub fn baseline(&self, requested: &str) -> Vec<UiElement> {
+        if self.previous.first().is_some_and(|e| e.ref_id == requested) {
+            self.previous.clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
 
 pub struct UiaContext {
     // Field order matters: COM interfaces MUST drop BEFORE ``_com`` calls CoUninitialize!
     automation: IUIAutomation,
     cache_req: IUIAutomationCacheRequest,
-    next_ref_num: usize,
-    prev_fingerprints: HashSet<String>,
     _com: ComGuard,
 }
 
@@ -98,6 +159,7 @@ impl UiaContext {
                     )
                 })?;
             for prop in [
+                windows::Win32::UI::Accessibility::UIA_NativeWindowHandlePropertyId,
                 UIA_ControlTypePropertyId,
                 UIA_NamePropertyId,
                 UIA_BoundingRectanglePropertyId,
@@ -105,6 +167,9 @@ impl UiaContext {
                 UIA_IsEnabledPropertyId,
                 UIA_HasKeyboardFocusPropertyId,
                 UIA_ValueValuePropertyId,
+                UIA_ToggleToggleStatePropertyId,
+                UIA_SelectionItemIsSelectedPropertyId,
+                UIA_ValueIsReadOnlyPropertyId,
                 UIA_IsInvokePatternAvailablePropertyId,
                 UIA_IsValuePatternAvailablePropertyId,
                 UIA_IsTogglePatternAvailablePropertyId,
@@ -115,21 +180,81 @@ impl UiaContext {
             Ok(Self {
                 automation,
                 cache_req,
-                next_ref_num: 1,
-                prev_fingerprints: HashSet::new(),
                 _com: com,
             })
         }
     }
 
-    pub fn snapshot_window(
-        &mut self,
+    pub(super) fn refresh(
+        &self,
+        stored: &StoredRef,
+        target: &WindowInfo,
+    ) -> Option<(UiElement, StoredRef)> {
+        unsafe {
+            let fresh = stored.element.BuildUpdatedCache(&self.cache_req).ok()?;
+            self.extract_cached_element(&fresh, stored.hwnd, target)
+        }
+    }
+
+    /// One-hop evidence only. Never grant an old reference access to the new view.
+    pub fn link_sources(
+        &self,
+        tracked: &[(String, StoredRef)],
+        view: &PublishedView,
+        elements: &mut [UiElement],
+    ) {
+        if tracked.is_empty() {
+            return;
+        }
+        for el in elements {
+            if !el.patterns.iter().any(|p| p == "value" || p == "toggle") {
+                continue;
+            }
+            let Some(current) = view.refs.get(&el.ref_id) else {
+                continue;
+            };
+            let mut matches = tracked
+                .iter()
+                .filter(|(_, old)| self.same_control(old, current));
+            if let Some((id, _)) = matches.next()
+                && matches.next().is_none()
+            {
+                el.source_ref.clone_from(id);
+            }
+        }
+    }
+
+    pub fn same_control(&self, old: &StoredRef, current: &StoredRef) -> bool {
+        old.hwnd == current.hwnd
+            && old.pid == current.pid
+            && old.process_create_time == current.process_create_time
+            && unsafe {
+                self.automation
+                    .CompareElements(&old.element, &current.element)
+            }
+            .is_ok_and(|v| v.as_bool())
+    }
+
+    pub fn contains(&self, sample: &Sample, stored: &StoredRef, target: &WindowInfo) -> bool {
+        stored.pid == target.pid
+            && stored.process_create_time == target.process_create_time
+            && sample
+                .entries
+                .iter()
+                .filter(|(_, current)| self.same_control(stored, current))
+                .take(2)
+                .count()
+                == 1
+    }
+
+    pub fn sample_window(
+        &self,
         hwnd: HWND,
         win_info: &WindowInfo,
         max_depth: usize,
         max_elements: usize,
         cancel: &AtomicBool,
-    ) -> Result<UiTreeSnapshot, HelperError> {
+    ) -> Result<Sample, HelperError> {
         const MAX_VISITED_NODES: usize = 3000;
         const MAX_RAW_DEPTH: usize = 36;
         unsafe {
@@ -154,10 +279,7 @@ impl UiaContext {
             let mut queue: VecDeque<(IUIAutomationElement, usize, usize)> = VecDeque::new();
             queue.push_back((root, 0, 0));
 
-            let mut elements = Vec::new();
-            let mut refs = HashMap::new();
-            let mut new_fingerprints = HashSet::new();
-            let mut truncated = 0usize;
+            let mut sample = Sample::default();
             let mut visited = 0usize;
 
             while let Some((el, sem_depth, raw_depth)) = queue.pop_front() {
@@ -169,7 +291,7 @@ impl UiaContext {
                 }
                 visited += 1;
                 if visited > MAX_VISITED_NODES {
-                    truncated += queue.len() + 1;
+                    sample.truncated += queue.len() + 1;
                     break;
                 }
 
@@ -190,17 +312,13 @@ impl UiaContext {
 
                 if raw_depth > 0
                     && !is_wrapper
-                    && let Some((ui_el, fp, stored)) =
-                        self.extract_cached_element(&el, hwnd, win_info)
+                    && let Some(entry) = self.extract_cached_element(&el, hwnd, win_info)
                 {
-                    if elements.len() < max_elements {
-                        let ref_id = ui_el.ref_id.clone();
-                        new_fingerprints.insert(fp);
-                        refs.insert(ref_id, stored);
-                        elements.push(ui_el);
+                    if sample.entries.len() < max_elements {
+                        sample.entries.push(entry);
                     } else {
-                        truncated += 1;
-                        if truncated >= 500 {
+                        sample.truncated += 1;
+                        if sample.truncated >= 500 {
                             break;
                         }
                         continue;
@@ -241,8 +359,7 @@ impl UiaContext {
                 }
             }
 
-            self.prev_fingerprints = new_fingerprints;
-            Ok((elements, refs, truncated))
+            Ok(sample)
         }
     }
 
@@ -284,11 +401,11 @@ impl UiaContext {
     }
 
     unsafe fn extract_cached_element(
-        &mut self,
+        &self,
         el: &IUIAutomationElement,
         hwnd: HWND,
         win_info: &WindowInfo,
-    ) -> Option<(UiElement, String, StoredRef)> {
+    ) -> Option<(UiElement, StoredRef)> {
         unsafe {
             if el
                 .CachedIsOffscreen()
@@ -370,19 +487,36 @@ impl UiaContext {
             }
             if has_value {
                 patterns.push("value".to_string());
+                if Self::cached_bool(el, UIA_ValueIsReadOnlyPropertyId) {
+                    states.push("readonly".into());
+                }
             }
             if Self::cached_bool(el, UIA_IsTogglePatternAvailablePropertyId) {
                 patterns.push("toggle".to_string());
+                let toggle = el
+                    .GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId)
+                    .ok()
+                    .and_then(|v| i32::try_from(&v).ok());
+                states.push(
+                    match toggle {
+                        Some(0) => "checked=false",
+                        Some(1) => "checked=true",
+                        Some(2) => "checked=mixed",
+                        _ => "checked=unknown",
+                    }
+                    .into(),
+                );
             }
             if Self::cached_bool(el, UIA_IsSelectionItemPatternAvailablePropertyId) {
                 patterns.push("select".to_string());
+                if let Some(selected) = el
+                    .GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId)
+                    .ok()
+                    .and_then(|v| bool::try_from(&v).ok())
+                {
+                    states.push(format!("selected={selected}"));
+                }
             }
-
-            let ref_id = format!("e{}", self.next_ref_num);
-            self.next_ref_num += 1;
-            let fp = format!("{}:{}:{}:{}", win_info.window_id, role, name, value);
-            let changed =
-                !self.prev_fingerprints.is_empty() && !self.prev_fingerprints.contains(&fp);
 
             let stored = StoredRef {
                 hwnd,
@@ -391,24 +525,26 @@ impl UiaContext {
                 element: el.clone(),
             };
             let ui_el = UiElement {
-                ref_id,
+                previous_ref: String::new(),
+                source_ref: String::new(),
+                ref_id: String::new(),
                 role: role.to_string(),
                 name,
                 value,
                 states,
                 bounds,
                 window_id: win_info.window_id.clone(),
-                changed,
+                changed: false,
                 patterns,
             };
-            Some((ui_el, fp, stored))
+            Some((ui_el, stored))
         }
     }
 }
 
 /// Re-query live visibility, enabled state, and bounding rectangle right before HID interaction.
 /// Fail-closed: unknown/unreadable offscreen or enabled properties reject HID interaction.
-pub fn query_live_bounds(stored: &StoredRef) -> Result<Bounds, HelperError> {
+pub fn verify_control(stored: &StoredRef) -> Result<(), HelperError> {
     unsafe {
         let is_offscreen = stored.element.CurrentIsOffscreen().map_err(|_| {
             HelperError::new(
@@ -434,6 +570,13 @@ pub fn query_live_bounds(stored: &StoredRef) -> Result<Bounds, HelperError> {
                 "UI element is currently disabled.",
             ));
         }
+        Ok(())
+    }
+}
+
+pub fn query_live_bounds(stored: &StoredRef) -> Result<Bounds, HelperError> {
+    verify_control(stored)?;
+    unsafe {
         let rect = stored
             .element
             .CurrentBoundingRectangle()
@@ -460,30 +603,86 @@ pub fn has_keyboard_focus(stored: &StoredRef) -> bool {
     unsafe { matches!(stored.element.CurrentHasKeyboardFocus(), Ok(b) if b.as_bool()) }
 }
 
-pub fn try_uia_invoke(stored: &StoredRef) -> bool {
+fn uncertain_action() -> HelperError {
+    HelperError::new(
+        "uncertain",
+        "UIA action was attempted. Verify the result before any further input.",
+    )
+}
+
+/// A missing pattern permits fallback. Once called, a provider may have acted even on error.
+pub fn try_uia_invoke(stored: &StoredRef) -> Result<Option<&'static str>, HelperError> {
     unsafe {
         if let Ok(inv) = stored
             .element
             .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            && inv.Invoke().is_ok()
         {
-            return true;
+            inv.Invoke().map_err(|_| uncertain_action())?;
+            return Ok(Some("uia_invoke"));
         }
         if let Ok(tog) = stored
             .element
             .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-            && tog.Toggle().is_ok()
         {
-            return true;
+            tog.Toggle().map_err(|_| uncertain_action())?;
+            return Ok(Some("uia_toggle"));
         }
         if let Ok(sel) = stored
             .element
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-            && sel.Select().is_ok()
         {
-            return true;
+            sel.Select().map_err(|_| uncertain_action())?;
+            return Ok(Some("uia_select"));
         }
-        false
+        Ok(None)
+    }
+}
+
+pub fn set_checked(
+    stored: &StoredRef,
+    desired: bool,
+    cancel: &AtomicBool,
+) -> Result<&'static str, HelperError> {
+    unsafe {
+        let toggle = stored
+            .element
+            .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            .map_err(|_| {
+                HelperError::new("bad_request", "Control does not support TogglePattern.")
+            })?;
+        let read = || {
+            toggle
+                .CurrentToggleState()
+                .ok()
+                .and_then(|state| match state.0 {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                })
+        };
+        let current = read().ok_or_else(|| {
+            HelperError::new(
+                "blocked",
+                "Cannot safely toggle an unreadable or mixed state.",
+            )
+        })?;
+        if current == desired {
+            return Ok("already_checked_state");
+        }
+        let native = activate_button(stored, None, cancel)?;
+        if !native {
+            toggle.Toggle().map_err(|_| uncertain_action())?;
+        }
+        if !super::polling::confirm(cancel, std::time::Duration::from_millis(500), || {
+            read() == Some(desired)
+        }) {
+            return Err(uncertain_action());
+        }
+        Ok(if native {
+            "native_toggle_verified"
+        } else {
+            "uia_toggle_verified"
+        })
     }
 }
 
@@ -512,7 +711,11 @@ pub fn try_uia_set_value(stored: &StoredRef, text: &str, clear: bool) -> Result<
             format!("{existing}{text}")
         };
         let bstr = BSTR::from(target_text.as_str());
-        Ok(vp.SetValue(&bstr).is_ok())
+        if vp.CurrentIsReadOnly().is_ok_and(|v| v.as_bool()) {
+            return Err(HelperError::new("blocked", "The target is read-only."));
+        }
+        vp.SetValue(&bstr).map_err(|_| uncertain_action())?;
+        Ok(true)
     }
 }
 
@@ -569,6 +772,90 @@ fn control_type_label(id: i32) -> &'static str {
         x if x == UIA_TextControlTypeId.0 => "text",
         x if x == UIA_WindowControlTypeId.0 => "window",
         _ => "control",
+    }
+}
+
+pub(super) fn focused_child(field: &StoredRef, target: &WindowInfo) -> Option<HWND> {
+    use super::windows_util::{
+        foreground_hwnd, foreground_root_matches, parse_window_token, verify_window_identity,
+    };
+    let (root, pid, created) = parse_window_token(&target.window_id)?;
+    let child = unsafe { field.element.CurrentNativeWindowHandle() }.ok()?;
+    (field.hwnd == root
+        && child != root
+        && foreground_hwnd() == Some(child)
+        && foreground_root_matches(root)
+        && has_keyboard_focus(field)
+        && verify_window_identity(root, pid, created)
+        && verify_window_identity(child, pid, created)
+        && verify_control(field).is_ok())
+    .then_some(child)
+}
+
+/// Some Win32 UIA proxies synthesize desktop input for Invoke. Use the native
+/// button message for standard push buttons or automatic checkboxes only.
+pub(super) fn activate_button(
+    stored: &StoredRef,
+    push_name: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<bool, HelperError> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_CLICK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, GA_ROOT,
+        GWL_STYLE, GetAncestor, GetClassNameW, GetWindowLongW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+        SendMessageTimeoutW,
+    };
+    unsafe {
+        let el = &stored.element;
+        let Ok(hwnd) = el.CachedNativeWindowHandle() else {
+            return Ok(false);
+        };
+        if hwnd.0.is_null() || hwnd == stored.hwnd {
+            return Ok(false);
+        }
+        let mut buf = [0u16; 32];
+        let len = GetClassNameW(hwnd, &mut buf);
+        let kind = GetWindowLongW(hwnd, GWL_STYLE) & BS_TYPEMASK;
+        if len <= 0
+            || !String::from_utf16_lossy(&buf[..len as usize]).eq_ignore_ascii_case("button")
+            || match push_name {
+                Some(_) => !matches!(kind, BS_PUSHBUTTON | BS_DEFPUSHBUTTON),
+                None => kind != BS_AUTOCHECKBOX,
+            }
+        {
+            return Ok(false);
+        }
+        if push_name
+            .is_some_and(|name| name.is_empty() || !el.CurrentName().is_ok_and(|n| n == name))
+            || !el.CurrentNativeWindowHandle().is_ok_and(|id| id == hwnd)
+            || GetAncestor(hwnd, GA_ROOT) != stored.hwnd
+            || !super::windows_util::verify_window_identity(
+                hwnd,
+                stored.pid,
+                stored.process_create_time,
+            )
+            || cancel.load(Ordering::SeqCst)
+        {
+            return Err(HelperError::new(
+                "blocked",
+                "Cannot verify the native button before activation.",
+            ));
+        }
+        verify_control(stored)?;
+        if SendMessageTimeoutW(
+            hwnd,
+            BM_CLICK,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            1000,
+            None,
+        )
+        .0 == 0
+        {
+            return Err(uncertain_action());
+        }
+        Ok(true)
     }
 }
 

@@ -16,7 +16,9 @@ from pathlib import Path
 from . import protocol as p
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u200e\u200f\u202a-\u202e\u2066-\u2069]")
-_SPOOF_SECTION_RE = re.compile(r"(?m)^(\s*)\[(STATE|STEPS|VIEW|APPS|CLIPBOARD|WARNING|SCREENSHOT)\]")
+_SPOOF_SECTION_RE = re.compile(
+    r"(?m)^(\s*)\[(STATE|STEPS|VIEW|APPS|CLIPBOARD|WARNING|SAMPLE|RESULT|RECOVERY|SCREENSHOT)\]"
+)
 _SECRET_INLINE_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])("
     r"bearer\s+[A-Za-z0-9._~+/=-]{8,}"
@@ -106,6 +108,16 @@ def _fmt_bounds(bounds: p.Bounds | None) -> str:
     return f" @({bounds.x},{bounds.y},{bounds.width}x{bounds.height})"
 
 
+def _constraints(state: p.DesktopState) -> str:
+    if not state.view_id or not state.guarded_actions:
+        return ""
+    refs = [_one(el.ref, 16) for el in state.elements if el.name.strip().lower() in state.guarded_actions]
+    if not refs:
+        return ""
+    checks = _one(", ".join(sorted(state.required_checks)), 120) or "field values"
+    return f" Protected {', '.join(refs[:8])}: separate click, current view_id, require ({checks})."
+
+
 def render_state_header(state: p.DesktopState) -> str:
     plat = _one(state.platform or "desktop", 16)
     disp = state.display
@@ -121,7 +133,16 @@ def render_state_header(state: p.DesktopState) -> str:
     else:
         active_str = "active=none"
     perm = "" if state.permission_ok else f' permission=MISSING("{_one(state.permission_hint, 80, quote=True)}")'
-    return f"[STATE] platform={plat} screen={screen} windows={len(state.windows)} {active_str}{perm}"
+    mode = f" mode={state.input_mode}" if state.input_mode else ""
+    if state.input_mode == "uia_only" and state.elements:
+        mode += " (use UIA refs directly, skip focus)"
+    target = _one(state.target_window_id, 64) or "none"
+    view = _one(state.view_id, 24) or "none"
+    caps = ",".join(state.capabilities) or "base"
+    return (
+        f"[STATE] platform={plat} target={target} view_id={view}{mode} caps={caps} "
+        f"screen={screen} windows={len(state.windows)} {active_str}{perm}{_constraints(state)}"
+    )
 
 
 def _render_element(el: p.UiElement) -> str:
@@ -131,13 +152,37 @@ def _render_element(el: p.UiElement) -> str:
         parts.append(f'= "{_one(el.value, 80, quote=True)}"')
     if states := [_one(s, 20) for s in el.states if s]:
         parts.append(" ".join(states))
+    patterns = [name for name in ("invoke", "toggle", "select", "value") if name in el.patterns]
+    if patterns:
+        parts.append("uia=" + ",".join(patterns))
+        if "value" in patterns and not {"readonly", "disabled"}.intersection(el.states):
+            parts.append("type(clear=true)")
     if bounds := _fmt_bounds(el.bounds):
         parts.append(bounds.strip())
     return " ".join(parts)
 
 
 def render_view_section(state: p.DesktopState, *, max_chars: int = p.DEFAULT_VIEW_CHARS) -> str:
+    if state.delta_from and not state.truncated_elements and not state.observation_notes:
+        # Always expose fresh action refs. Static labels can be requested via a full observe.
+        visible = [
+            el for el in state.elements if el.changed or el.patterns or "focused" in el.states or el.role != "text"
+        ]
+        omitted = len(state.elements) - len(visible)
+        if omitted:
+            header = f"[VIEW] delta base={state.delta_from} reused={state.reused} hidden={omitted} unchanged labels. New refs only."
+            return (
+                header
+                + "\n"
+                + truncate_head_tail([_render_element(el) for el in visible], max(120, max_chars - len(header) - 1))
+            )
     lines = [_render_element(el) for el in state.elements]
+    if sum(map(len, lines)) + len(lines) > max_chars:
+        priority = sorted(
+            zip(state.elements, lines, strict=True),
+            key=lambda pair: not (pair[0].changed or "focused" in pair[0].states),
+        )
+        lines = [line for _, line in priority]
     trunc = f", {state.truncated_elements} truncated" if state.truncated_elements > 0 else ""
     notes = "; " + "; ".join(_one(n, 80) for n in state.observation_notes if n) if state.observation_notes else ""
     header = f"[VIEW] ({len(state.elements)} elements{trunc}, screen coords, * = new/changed{notes})"
@@ -216,8 +261,30 @@ def render_action_outcome(
     outcome: p.ActionOutcome, max_tokens: int, *, max_view_chars: int = p.DEFAULT_VIEW_CHARS
 ) -> str:
     sections = [render_state_header(outcome.state)]
-    if outcome.steps:
+    if outcome.wait_status:
+        sections.append(f"[RESULT] wait={outcome.wait_status}")
+    if outcome.steps or outcome.total_steps:
         n = max(outcome.total_steps, len(outcome.steps))
+        ok = sum(s.status == "ok" for s in outcome.steps)
+        complete = str(outcome.batch_complete).lower()
+        result = f"[RESULT] batch_complete={complete} ok={ok}/{n} unreported={n - len(outcome.steps)}"
+        if outcome.stop_reason:
+            result += f" stop={outcome.stop_reason}"
+        if outcome.checks:
+            result += " checks=" + ",".join(outcome.checks)
+        if outcome.state.refresh:
+            sections.append("[SAMPLE] " + _one(outcome.state.refresh, 70))
+        sections.append(result)
+        if outcome.batch_complete and any(check != "verified" for check in outcome.checks):
+            sections.append("[RECOVERY] Postconditions unconfirmed. Observe or wait. Do not replay or submit.")
+        if outcome.stop_reason == "human_takeover":
+            sections.append("[RECOVERY] Stop. Yield to the user. No more input this invocation.")
+        elif any(s.status == "uncertain" for s in outcome.steps):
+            sections.append("[RECOVERY] Effects unknown. Inspect the target. Never replay the batch.")
+        elif not outcome.batch_complete:
+            sections.append(
+                "[RECOVERY] Inspect the current view. Preserve completed steps. Verify any submission before continuing."
+            )
         items = [
             f"{s.index}/{n} {s.status} {s.op}"
             + (f" {_one(s.target, 64)}" if s.target else "")

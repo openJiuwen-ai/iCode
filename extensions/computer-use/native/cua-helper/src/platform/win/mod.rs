@@ -1,11 +1,18 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 mod capture;
+mod conditions;
+mod events;
+mod guards;
 mod input;
+mod polling;
+mod refresh;
+use polling::sleep_cancellable;
+mod transitions;
 mod uia;
 mod windows_util;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -24,8 +31,8 @@ use crate::protocol::{
 use self::capture::capture_png;
 use self::input::InputController;
 use self::uia::{
-    StoredRef, UiaContext, has_keyboard_focus, query_live_bounds, try_uia_focus, try_uia_invoke,
-    try_uia_set_value,
+    PublishedView, Sample, StoredRef, UiaContext, has_keyboard_focus, query_live_bounds,
+    try_uia_focus, try_uia_invoke, try_uia_set_value,
 };
 use self::windows_util::{
     detect_host_ancestor_pids, enable_dpi_awareness, enumerate_windows, enumerate_windows_checked,
@@ -322,60 +329,12 @@ fn focus_element_strict(stored: &StoredRef, ref_id: &str) -> Result<(), HelperEr
     Ok(())
 }
 
-/// Evaluate the inter-step foreground window stop gate.
-///
-/// Any foreground window change, loss, or sudden appearance stops the batch with ``app_changed``.
-/// When foreground is unreadable both before and after (``(None, None)``), fail-closed whenever
-/// HID is already engaged OR the next step is not strictly UIA ref-bound (e.g., untargeted ``type``,
-/// ``hotkey``/``key``/``scroll``, raw coordinates, ``wait``/``move``). Only when no HID has been
-/// engaged and the next step is strictly ref-bound (carrying its own ``(HWND, PID, create_time)``
-/// and ``PolicyGuard`` verification, with ``dialog_opened`` still enforced) may execution continue in
-/// non-interactive/background desktop sessions where ``GetForegroundWindow()`` is NULL.
-fn evaluate_foreground_gate(
-    idx: usize,
-    step_op: &str,
-    requires_foreground_proof: bool,
-    pre_fg_token: Option<&str>,
-    after_fg: Option<&WindowInfo>,
-) -> Option<String> {
-    if step_op == "focus" {
-        return None;
-    }
-    match (pre_fg_token, after_fg) {
-        (Some(before_token), Some(after)) if after.window_id != before_token => Some(format!(
-            "Stopped batch after step {idx} because foreground window switched to {:?}.",
-            after.title
-        )),
-        (Some(_), None) => Some(format!(
-            "Stopped batch after step {idx} because foreground window could not be verified (fail-closed)."
-        )),
-        (None, Some(after)) => Some(format!(
-            "Stopped batch after step {idx} because foreground window appeared ({:?}).",
-            after.title
-        )),
-        (None, None) if requires_foreground_proof => Some(format!(
-            "Stopped batch after step {idx} because foreground window could not be verified before or after step (fail-closed)."
-        )),
-        _ => None,
-    }
-}
-
-fn sleep_cancellable(ms: u64, cancel: &Arc<AtomicBool>) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(ms);
-    while Instant::now() < deadline {
-        if cancel.load(Ordering::SeqCst) {
-            return true;
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        thread::sleep(rem.min(Duration::from_millis(20)));
-    }
-    cancel.load(Ordering::SeqCst)
-}
-
 pub struct PlatformBackend {
     // Field drop order invariant: ``refs`` holds COM ``IUIAutomationElement`` pointers and MUST drop
     // BEFORE ``uia`` drops ``ComGuard`` (CoUninitialize)!
-    refs: HashMap<String, StoredRef>,
+    local_refresh: bool,
+    watch: Option<events::Watch>,
+    view: PublishedView,
     input: InputController,
     last_target_window: Option<WindowInfo>,
     policy: PolicyGuard,
@@ -384,7 +343,7 @@ pub struct PlatformBackend {
 
 impl Drop for PlatformBackend {
     fn drop(&mut self) {
-        self.refs.clear();
+        self.view.invalidate();
         let _ = self.input.release_held_inputs();
     }
 }
@@ -394,7 +353,9 @@ impl PlatformBackend {
         enable_dpi_awareness();
         let uia = UiaContext::new()?;
         Ok(Self {
-            refs: HashMap::new(),
+            local_refresh: false,
+            watch: None,
+            view: PublishedView::default(),
             input: InputController::new(),
             last_target_window: None,
             policy: PolicyGuard::with_host_ancestors(detect_host_ancestor_pids()),
@@ -436,6 +397,8 @@ impl PlatformBackend {
             platform: "windows".to_string(),
             display: get_display_info(),
             active_window,
+            refresh: String::new(),
+            target_window_id: String::new(),
             windows,
             elements: Vec::new(),
             truncated_elements: 0,
@@ -495,7 +458,11 @@ impl PlatformBackend {
         cancel: &AtomicBool,
     ) -> Result<(DesktopState, Option<HWND>), HelperError> {
         let all_windows = enumerate_windows();
-        let visible = self.visible_windows();
+        let visible = all_windows
+            .iter()
+            .filter(|w| !self.policy.is_window_disallowed(w))
+            .cloned()
+            .collect();
         let mut state = self.base_state(visible);
         let explicit = !app_id.is_empty() || !window_id.is_empty();
 
@@ -509,8 +476,9 @@ impl PlatformBackend {
             })
         };
 
+        self.last_target_window = None;
         let Some((hwnd, win_info)) = resolved else {
-            self.refs.clear();
+            self.view.invalidate();
             if strict_target && explicit {
                 return Err(HelperError::new(
                     "not_found",
@@ -523,7 +491,7 @@ impl PlatformBackend {
         };
 
         if let Err(err) = self.policy.check_window_allowed(&win_info) {
-            self.refs.clear();
+            self.view.invalidate();
             if strict_target {
                 return Err(err);
             }
@@ -531,18 +499,22 @@ impl PlatformBackend {
             return Ok((state, None));
         }
 
+        state.target_window_id = win_info.window_id.clone();
         self.last_target_window = Some(win_info.clone());
+        self.watch = None;
+        if self.local_refresh {
+            self.watch = events::Watch::start(win_info.pid, &win_info.window_id);
+        }
         match self
             .uia
-            .snapshot_window(hwnd, &win_info, max_depth, max_elements, cancel)
+            .sample_window(hwnd, &win_info, max_depth, max_elements, cancel)
         {
-            Ok((elements, refs, truncated)) => {
-                state.elements = elements;
-                state.truncated_elements = truncated;
-                self.refs = refs;
+            Ok(sample) => {
+                state.truncated_elements = sample.truncated;
+                state.elements = self.view.publish(sample);
             }
             Err(err) => {
-                self.refs.clear();
+                self.view.invalidate();
                 state
                     .observation_notes
                     .push(format!("UIA tree unavailable: {}", err.message));
@@ -551,14 +523,86 @@ impl PlatformBackend {
         Ok((state, Some(hwnd)))
     }
 
+    /// Poll without publishing. Resolve the target once so a different window cannot
+    /// satisfy the condition while the caller waits.
+    fn wait_for_text(
+        &self,
+        app: &str,
+        window: &str,
+        condition: conditions::Condition<'_>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(WindowInfo, Sample, usize), HelperError> {
+        let deadline = Instant::now() + timeout;
+        let target = if app.is_empty() && window.is_empty() {
+            foreground_window_info()
+        } else {
+            self.resolve_target_window(app, window, "", &enumerate_windows())
+                .map(|(_, w)| w)
+        }
+        .ok_or_else(|| HelperError::new("not_found", "Text wait target is unavailable."))?;
+        self.policy.check_window_allowed(&target)?;
+        let (hwnd, pid, created) = parse_window_token(&target.window_id)
+            .ok_or_else(|| HelperError::new("not_found", "Invalid text wait target."))?;
+        if condition.text.trim().is_empty() {
+            return Err(HelperError::new(
+                "bad_request",
+                "Text wait requires nonempty text.",
+            ));
+        }
+        let existing = self
+            .watch
+            .as_ref()
+            .filter(|w| w.window_id == target.window_id);
+        let temporary = if self.watch.is_none() {
+            events::Watch::start(pid, &target.window_id)
+        } else {
+            None
+        };
+        let watch = existing.or(temporary.as_ref());
+        let mut wakes = 0;
+        loop {
+            let version = watch.map(events::Watch::version);
+            if !verify_window_identity(hwnd, pid, created) {
+                return Err(HelperError::new("not_found", "Text wait target changed."));
+            }
+            let sample = self
+                .uia
+                .sample_window(hwnd, &target, DEFAULT_UIA_DEPTH, 150, cancel)?;
+            if condition.ready(&sample)? {
+                return Ok((target, sample, wakes));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(HelperError::new(
+                    "timeout",
+                    format!(
+                        "Text wait timed out after {}ms ({} truncated).",
+                        timeout.as_millis(),
+                        sample.truncated
+                    ),
+                ));
+            }
+            if let (Some(w), Some(v)) = (watch, version) {
+                wakes += usize::from(w.wait_change(v, remaining, cancel));
+            } else {
+                sleep_cancellable(remaining.as_millis().clamp(1, 120) as u64, cancel);
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(HelperError::new("unavailable", "Text wait cancelled."));
+            }
+        }
+    }
+
     fn execute_one_step(
         &mut self,
         idx: usize,
-        step: &StepInput,
+        remaining: &[StepInput],
         block_system_input: bool,
         allow_elevated: bool,
         cancel: &Arc<AtomicBool>,
     ) -> StepExecResult {
+        let step = &remaining[0];
         let target_label = if !step.ref_id.is_empty() {
             step.ref_id.clone()
         } else if !step.window_id.is_empty() {
@@ -649,11 +693,51 @@ impl PlatformBackend {
             let Some(info) = window_info_for_hwnd(stored.hwnd, stored.hwnd, false) else {
                 return Err(make_err("stale_ref", "Target window is no longer visible."));
             };
+            if (!step.window_id.is_empty() && !step.window_id.eq_ignore_ascii_case(&info.window_id))
+                || (!step.app_id.is_empty() && normalize_app_token(&step.app_id) != info.app_id)
+            {
+                return Err(make_err(
+                    "stale_ref",
+                    "The reference belongs to a different target. Use the current VIEW target.",
+                ));
+            }
             self.policy
                 .enforce_window(&info, allow_elevated)
-                .map_err(map_err)
+                .map_err(map_err)?;
+            if !unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(stored.hwnd) }
+                .as_bool()
+            {
+                return Err(make_err(
+                    "blocked",
+                    "Target window is disabled. Check for a modal dialog.",
+                ));
+            }
+            uia::verify_control(stored).map_err(map_err)
         };
 
+        let resolve_ref = || {
+            let stored = self.view.refs.get(&step.ref_id).ok_or_else(|| {
+                make_err(
+                    "stale_ref",
+                    "UI ref not in the current view. Observe the target again.",
+                )
+            })?;
+            check_ref_target(stored)?;
+            Ok::<_, Box<(StepReport, &'static str)>>(stored)
+        };
+        let success = |route: &str| {
+            (
+                StepReport {
+                    index: idx,
+                    op: step.op.clone(),
+                    status: "ok".into(),
+                    target: target_label.clone(),
+                    detail: route.into(),
+                    error_code: String::new(),
+                },
+                None,
+            )
+        };
         let mut focused_target_hwnd: Option<HWND> = None;
         match step.op.as_str() {
             "wait" => {
@@ -662,13 +746,6 @@ impl PlatformBackend {
                 }
             }
             "wait_text" => {
-                let needle = step.text.trim().to_lowercase();
-                if needle.is_empty() {
-                    return Err(make_err(
-                        "bad_request",
-                        "wait_text step requires non-empty text.",
-                    ));
-                }
                 let (target_app, target_win) =
                     if !step.app_id.is_empty() || !step.window_id.is_empty() {
                         (step.app_id.clone(), step.window_id.clone())
@@ -679,50 +756,53 @@ impl PlatformBackend {
                             .unwrap_or_default()
                     };
                 let timeout_ms = step.timeout_ms.clamp(50, 15000);
-                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-                let mut matched = false;
-                while Instant::now() < deadline {
-                    if cancel.load(Ordering::SeqCst) {
-                        return Err(make_err("unavailable", "wait_text cancelled in flight."));
-                    }
-                    if let Ok((state, _)) = self.observe_state(
+                let (target, sample, wakes) = self
+                    .wait_for_text(
                         &target_app,
                         &target_win,
-                        DEFAULT_UIA_DEPTH,
-                        150,
-                        false,
+                        conditions::Condition {
+                            text: &step.text,
+                            role: &step.match_role,
+                            continuation: step.checkpoint.then_some(&remaining[1..]),
+                        },
+                        Duration::from_millis(timeout_ms),
                         cancel,
-                    ) && state.elements.iter().any(|e| {
-                        e.name.to_lowercase().contains(&needle)
-                            || e.value.to_lowercase().contains(&needle)
-                    }) {
-                        matched = true;
-                        break;
+                    )
+                    .map_err(map_err)?;
+                let resolved = if step.checkpoint {
+                    conditions::resolve(&remaining[1..], &sample, &self.view, &self.uia, &target)
+                        .map_err(map_err)?
+                } else {
+                    Vec::new()
+                };
+                // Keep the original objects only if the same controls still exist.
+                // Never transfer an existing ref to a replacement matching by label or position.
+                self.view.refs.retain(|id, stored| {
+                    remaining[1..].iter().any(|s| s.ref_id == *id)
+                        && self.uia.contains(&sample, stored, &target)
+                });
+                if step.checkpoint {
+                    let count = resolved.len();
+                    self.view.refs.extend(resolved);
+                    if remaining[1..]
+                        .iter()
+                        .any(|s| !self.view.refs.contains_key(&s.ref_id))
+                    {
+                        return Err(make_err(
+                            "stale_ref",
+                            "A continuation control was replaced. No following input sent.",
+                        ));
                     }
-                    if sleep_cancellable(120, cancel) {
-                        return Err(make_err("unavailable", "wait_text cancelled in flight."));
-                    }
+                    return Ok(success(&format!(
+                        "checkpoint_verified;new={count};wakes={wakes}"
+                    )));
                 }
-                if !matched {
-                    return Err(make_err(
-                        "timeout",
-                        &format!(
-                            "wait_text did not find {:?} within {timeout_ms}ms.",
-                            step.text
-                        ),
-                    ));
-                }
+                return Ok(success("matched_text"));
             }
             "focus" => {
                 if !step.ref_id.is_empty() {
-                    let stored = self.refs.get(&step.ref_id).cloned().ok_or_else(|| {
-                        make_err(
-                            "stale_ref",
-                            &format!("UI ref {} not found in current observation.", step.ref_id),
-                        )
-                    })?;
-                    check_ref_target(&stored)?;
-                    focus_element_strict(&stored, &step.ref_id).map_err(map_err)?;
+                    let stored = resolve_ref()?;
+                    focus_element_strict(stored, &step.ref_id).map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
                 } else {
                     let windows = enumerate_windows();
@@ -739,29 +819,41 @@ impl PlatformBackend {
                     focused_target_hwnd = Some(hwnd);
                 }
             }
+            "set_checked" => {
+                let desired = step
+                    .checked
+                    .ok_or_else(|| make_err("bad_request", "set_checked requires checked."))?;
+                return Ok(success(
+                    uia::set_checked(resolve_ref()?, desired, cancel).map_err(map_err)?,
+                ));
+            }
             "click" | "double_click" | "right_click" => {
                 let right = step.op == "right_click";
                 let double = step.op == "double_click";
                 if !step.ref_id.is_empty() {
-                    let stored = self.refs.get(&step.ref_id).cloned().ok_or_else(|| {
-                        make_err(
-                            "stale_ref",
-                            &format!("UI ref {} not found; re-observe first.", step.ref_id),
-                        )
-                    })?;
-                    check_ref_target(&stored)?;
-                    if !right && !double && try_uia_invoke(&stored) {
-                        return Ok((
-                            StepReport {
-                                index: idx,
-                                op: step.op.clone(),
-                                status: "ok".to_string(),
-                                target: target_label,
-                                detail: "uia_invoke".to_string(),
-                                error_code: String::new(),
-                            },
-                            None,
-                        ));
+                    let stored = resolve_ref()?;
+                    if !step.expected_name.is_empty()
+                        && !unsafe { stored.element.CurrentName() }
+                            .is_ok_and(|n| n == step.expected_name.as_str())
+                    {
+                        return Err(make_err("blocked", "Action name changed before dispatch."));
+                    }
+                    if !step.guards.is_empty() {
+                        guards::invoke(&self.view, stored, step, cancel).map_err(map_err)?;
+                        return Ok(success("guarded_invoke"));
+                    }
+                    if step.op == "click"
+                        && remaining.get(1).is_some_and(|next| next.checkpoint)
+                        && uia::activate_button(stored, Some(&step.expected_name), cancel)
+                            .map_err(map_err)?
+                    {
+                        return Ok(success("native_button"));
+                    }
+                    if !right
+                        && !double
+                        && let Some(route) = try_uia_invoke(stored).map_err(map_err)?
+                    {
+                        return Ok(success(route));
                     }
                     if block_system_input {
                         return Err(make_err(
@@ -770,7 +862,7 @@ impl PlatformBackend {
                         ));
                     }
                     // Live re-query bounds + strict focus + occlusion hit-test before HID fallback.
-                    let bounds = query_live_bounds(&stored).map_err(map_err)?;
+                    let bounds = query_live_bounds(stored).map_err(map_err)?;
                     let cx = bounds.x + bounds.width / 2;
                     let cy = bounds.y + bounds.height / 2;
                     focus_hwnd_strict(stored.hwnd).map_err(map_err)?;
@@ -808,11 +900,8 @@ impl PlatformBackend {
                     ));
                 }
                 let (x, y) = if !step.ref_id.is_empty() {
-                    let stored = self.refs.get(&step.ref_id).cloned().ok_or_else(|| {
-                        make_err("stale_ref", &format!("UI ref {} not found.", step.ref_id))
-                    })?;
-                    check_ref_target(&stored)?;
-                    let b = query_live_bounds(&stored).map_err(map_err)?;
+                    let stored = resolve_ref()?;
+                    let b = query_live_bounds(stored).map_err(map_err)?;
                     (b.x + b.width / 2, b.y + b.height / 2)
                 } else {
                     let (x, y) = (
@@ -860,22 +949,9 @@ impl PlatformBackend {
             }
             "type" => {
                 if !step.ref_id.is_empty() {
-                    let stored = self.refs.get(&step.ref_id).cloned().ok_or_else(|| {
-                        make_err("stale_ref", &format!("UI ref {} not found.", step.ref_id))
-                    })?;
-                    check_ref_target(&stored)?;
-                    if try_uia_set_value(&stored, &step.text, step.clear).map_err(map_err)? {
-                        return Ok((
-                            StepReport {
-                                index: idx,
-                                op: step.op.clone(),
-                                status: "ok".to_string(),
-                                target: target_label,
-                                detail: "uia_value".to_string(),
-                                error_code: String::new(),
-                            },
-                            None,
-                        ));
+                    let stored = resolve_ref()?;
+                    if try_uia_set_value(stored, &step.text, step.clear).map_err(map_err)? {
+                        return Ok(success("uia_value"));
                     }
                     if block_system_input {
                         return Err(make_err(
@@ -884,7 +960,7 @@ impl PlatformBackend {
                         ));
                     }
                     // Live re-verification before HID typing/clearing (prevents wiping wrong control).
-                    let b = query_live_bounds(&stored).map_err(map_err)?;
+                    let b = query_live_bounds(stored).map_err(map_err)?;
                     let cx = b.x + b.width / 2;
                     let cy = b.y + b.height / 2;
                     focus_hwnd_strict(stored.hwnd).map_err(map_err)?;
@@ -899,7 +975,7 @@ impl PlatformBackend {
                         ));
                     }
                     self.input.click(cx, cy, false, false).map_err(map_err)?;
-                    focus_element_strict(&stored, &step.ref_id).map_err(map_err)?;
+                    focus_element_strict(stored, &step.ref_id).map_err(map_err)?;
                 } else if block_system_input {
                     return Err(make_err(
                         "blocked",
@@ -948,6 +1024,7 @@ impl PlatformBackend {
 
 impl DesktopPlatform for PlatformBackend {
     fn hello(&mut self, params: &HelloParams) -> Result<DesktopState, HelperError> {
+        self.local_refresh = params.local_refresh;
         self.policy.update(params);
         let windows = self.visible_windows();
         Ok(self.base_state(windows))
@@ -979,7 +1056,11 @@ impl DesktopPlatform for PlatformBackend {
             )?
         } else {
             let all_windows = enumerate_windows();
-            let visible = self.visible_windows();
+            let visible = all_windows
+                .iter()
+                .filter(|w| !self.policy.is_window_disallowed(w))
+                .cloned()
+                .collect();
             if explicit {
                 let Some((hwnd, info)) =
                     self.resolve_target_window(&params.app_id, &params.window_id, "", &all_windows)
@@ -990,7 +1071,9 @@ impl DesktopPlatform for PlatformBackend {
                     ));
                 };
                 self.policy.check_window_allowed(&info)?;
-                (self.base_state(visible), Some(hwnd))
+                let mut state = self.base_state(visible);
+                state.target_window_id = info.window_id;
+                (state, Some(hwnd))
             } else {
                 if let Some(fg) = foreground_window_info() {
                     self.policy.check_window_allowed(&fg)?;
@@ -999,6 +1082,10 @@ impl DesktopPlatform for PlatformBackend {
             }
         };
 
+        if !need_tree {
+            self.view.invalidate();
+            self.last_target_window = None;
+        }
         let screenshot = if need_shot {
             let capture_hwnd = if explicit { target_hwnd } else { None };
             let mask_rects = if capture_hwnd.is_none() {
@@ -1025,6 +1112,18 @@ impl DesktopPlatform for PlatformBackend {
         params: &ActParams,
         cancel: &Arc<AtomicBool>,
     ) -> Result<ActResult, HelperError> {
+        if params.steps.iter().any(|s| !s.guards.is_empty())
+            && (params.steps.len() != 1
+                || params.steps[0].op != "click"
+                || params.steps[0].ref_id.is_empty())
+        {
+            return Err(HelperError::new(
+                "bad_request",
+                "Guarded actions must be one ref click.",
+            ));
+        }
+        let mut tracked = self.view.track(&params.track_refs)?;
+        let baseline = self.view.baseline(&params.delta_base);
         let total_steps = params.steps.len();
         let allow_elevated = params.allow_elevated || self.policy.allow_elevated;
         let mut reports = Vec::with_capacity(total_steps);
@@ -1032,7 +1131,11 @@ impl DesktopPlatform for PlatformBackend {
         let mut warning = String::new();
 
         self.input.begin_batch();
-        let mut foreground_mutated = false;
+        // Monitor human input across the entire checked continuation, including
+        // a background preparation control that can activate its own root.
+        let checked_batch = params.steps.iter().any(|s| s.checkpoint);
+        let mut foreground_mutated = checked_batch;
+        let mut restricted = false;
 
         for (i, step) in params.steps.iter().enumerate() {
             let idx = i + 1;
@@ -1068,10 +1171,23 @@ impl DesktopPlatform for PlatformBackend {
                 break;
             }
 
+            if restricted
+                && !matches!(
+                    step.op.as_str(),
+                    "wait" | "wait_text" | "click" | "set_checked" | "type"
+                )
+            {
+                stop_reason = "step_failed".into();
+                warning =
+                    "After a window transition only verified UIA actions and waits can continue."
+                        .into();
+                break;
+            }
             let has_more = i + 1 < total_steps;
-            let pre_fg_token = foreground_window_info().map(|w| w.window_id);
+            let before = transitions::Foreground::capture();
             let step_targets_foreground = if !step.ref_id.is_empty() {
-                self.refs
+                self.view
+                    .refs
                     .get(&step.ref_id)
                     .is_some_and(|s| foreground_root_matches(s.hwnd))
             } else {
@@ -1106,8 +1222,8 @@ impl DesktopPlatform for PlatformBackend {
 
             let focused_hwnd = match self.execute_one_step(
                 idx,
-                step,
-                params.block_system_input,
+                &params.steps[i..],
+                params.block_system_input || restricted,
                 allow_elevated,
                 cancel,
             ) {
@@ -1143,47 +1259,68 @@ impl DesktopPlatform for PlatformBackend {
                     );
                     break;
                 }
-                let new_windows: Vec<&WindowInfo> = post_enum
-                    .windows
-                    .iter()
-                    .filter(|w| {
-                        !w.is_minimized && w.bounds.is_some() && !pre_win_ids.contains(&w.window_id)
-                    })
-                    .collect();
-                if !new_windows.is_empty() {
-                    stop_reason = "dialog_opened".to_string();
-                    warning = format!(
-                        "Stopped batch after step {idx} because a new window/dialog appeared ({:?}).",
-                        new_windows[0].title
-                    );
-                    break;
-                }
-                if step.op == "focus" {
-                    // After ``focus``, verify the intended window STILL holds foreground (catches preemption by window B!).
-                    if let Some(expected_hwnd) = focused_hwnd
-                        && !foreground_root_matches(expected_hwnd)
-                    {
-                        stop_reason = "app_changed".to_string();
-                        warning = format!(
-                            "Stopped batch after step {idx} because another window preempted focus after focus()."
-                        );
-                        break;
+                let next = &params.steps[i + 1];
+                let target = self.last_target_window.as_ref();
+                let semantic_target = target.filter(|w| {
+                    if self.input.is_hid_engaged() {
+                        return false;
                     }
+                    if next.op == "wait_text" {
+                        return next.app_id.is_empty()
+                            && (next.window_id.is_empty() || next.window_id == w.window_id);
+                    }
+                    !next.ref_id.is_empty()
+                        && matches!(next.op.as_str(), "click" | "set_checked" | "type")
+                        && self.view.refs.get(&next.ref_id).is_some_and(|r| {
+                            windows_util::format_window_token(r.hwnd, r.pid, r.process_create_time)
+                                == w.window_id
+                        })
+                });
+                let after = transitions::Foreground::capture();
+                let require_foreground = self.input.is_hid_engaged()
+                    || (next.ref_id.is_empty() && semantic_target.is_none());
+                // Some providers focus the exact edit during SetValue. Only a verified
+                // child of the pinned target can count as that expected focus change.
+                let field_focus = if checked_batch
+                    && params.semantic_continuation
+                    && params.block_system_input
+                    && !self.input.check_user_input_activity()
+                    && step.op == "type"
+                    && reports.last().is_some_and(|r| r.detail == "uia_value")
+                {
+                    semantic_target.and_then(|target| {
+                        self.view
+                            .refs
+                            .get(&step.ref_id)
+                            .and_then(|field| uia::focused_child(field, target))
+                    })
                 } else {
-                    let next_step = &params.steps[i + 1];
-                    let requires_fg_proof = self.input.is_hid_engaged()
-                        || (next_step.ref_id.is_empty()
-                            && !matches!(next_step.op.as_str(), "wait" | "wait_text"));
-                    let after_fg = foreground_window_info();
-                    if let Some(msg) = evaluate_foreground_gate(
-                        idx,
-                        &step.op,
-                        requires_fg_proof,
-                        pre_fg_token.as_deref(),
-                        after_fg.as_ref(),
-                    ) {
-                        stop_reason = "app_changed".to_string();
-                        warning = msg;
+                    None
+                };
+                let decision = transitions::evaluate(
+                    &before,
+                    &after,
+                    &pre_win_ids,
+                    &post_enum.windows,
+                    semantic_target,
+                    focused_hwnd.or(field_focus),
+                    require_foreground,
+                );
+                match decision {
+                    transitions::Decision::Continue => {}
+                    transitions::Decision::SemanticOnly(reason) => {
+                        if !params.semantic_continuation {
+                            stop_reason = reason.into();
+                            warning = format!(
+                                "After step {idx}: verified same-root or passive transition. Semantic continuation disabled."
+                            );
+                            break;
+                        }
+                        restricted = true;
+                    }
+                    transitions::Decision::Stop(reason, detail) => {
+                        stop_reason = reason.into();
+                        warning = format!("After step {idx}: {detail}");
                         break;
                     }
                 }
@@ -1197,9 +1334,36 @@ impl DesktopPlatform for PlatformBackend {
             warning.push_str(&rel_err.message);
         }
 
+        for step in params.steps.iter().filter(|s| !s.new_role.is_empty()) {
+            if let Some(field) = self.view.refs.get(&step.ref_id) {
+                tracked.push((step.ref_id.clone(), field.clone()));
+            }
+        }
+        let local = if stop_reason.is_empty()
+            && warning.is_empty()
+            && !baseline.is_empty()
+            && !self.input.is_hid_engaged()
+            && let Some(watch) = self.watch.as_mut()
+            && let Some(target) = self.last_target_window.as_ref()
+            && let Some((hwnd, pid, created)) = parse_window_token(&target.window_id)
+            && verify_window_identity(hwnd, pid, created)
+            && let Some(current) = window_info_for_hwnd(hwnd, hwnd, false)
+            && current.bounds == target.bounds
+            && self.policy.check_window_allowed(&current).is_ok()
+        {
+            refresh::local(watch, &self.view, &self.uia, &current, &baseline, cancel)
+        } else {
+            None
+        };
         // Skip expensive post-act UIA walk when cancelled so shutdown settles promptly!
-        let state = if cancel.load(Ordering::SeqCst) {
+        let mut state = if cancel.load(Ordering::SeqCst) {
             self.base_state(Vec::new())
+        } else if let Some((sample, reads, hits)) = local {
+            let mut state = self.base_state(self.visible_windows());
+            state.target_window_id = baseline[0].window_id.clone();
+            state.elements = self.view.publish(sample);
+            state.refresh = format!("local:{reads}/{} events={hits}", baseline.len());
+            state
         } else {
             let (target_app, target_win) = self
                 .last_target_window
@@ -1218,6 +1382,22 @@ impl DesktopPlatform for PlatformBackend {
             .unwrap_or_else(|_| self.base_state(self.visible_windows()))
         };
 
+        self.uia
+            .link_sources(&tracked, &self.view, &mut state.elements);
+        if state.refresh.is_empty() {
+            state.refresh = format!("full:{}", state.elements.len());
+        }
+        if stop_reason.is_empty()
+            && warning.is_empty()
+            && state.truncated_elements == 0
+            && state.elements.len() == baseline.len()
+        {
+            for (now, old) in state.elements.iter_mut().zip(baseline) {
+                if now.same_content(&old) {
+                    now.previous_ref = old.ref_id;
+                }
+            }
+        }
         Ok(ActResult {
             state,
             steps: reports,
@@ -1316,6 +1496,7 @@ impl DesktopPlatform for PlatformBackend {
         let timeout = Duration::from_millis(timeout_ms);
         let start = Instant::now();
         let mut matched = true;
+        let mut timeout_detail = None;
         match params.until.as_str() {
             "delay" => {
                 if sleep_cancellable(timeout_ms, cancel) {
@@ -1342,34 +1523,34 @@ impl DesktopPlatform for PlatformBackend {
                 }
             }
             "text" => {
-                matched = false;
-                let needle = params.text.to_lowercase();
-                while start.elapsed() < timeout {
-                    if cancel.load(Ordering::SeqCst) {
-                        return Err(HelperError::new("unavailable", "Wait cancelled in flight."));
-                    }
-                    if let Ok((state, _)) = self.observe_state(
-                        &params.app_id,
-                        &params.window_id,
-                        DEFAULT_UIA_DEPTH,
-                        150,
-                        false,
-                        cancel,
-                    ) {
-                        let found = state.elements.iter().any(|e| {
-                            e.name.to_lowercase().contains(&needle)
-                                || e.value.to_lowercase().contains(&needle)
+                match self.wait_for_text(
+                    &params.app_id,
+                    &params.window_id,
+                    conditions::Condition {
+                        text: &params.text,
+                        role: &params.match_role,
+                        continuation: None,
+                    },
+                    timeout,
+                    cancel,
+                ) {
+                    Ok((target, sample, _)) => {
+                        let mut state = self.base_state(self.visible_windows());
+                        state.target_window_id = target.window_id.clone();
+                        self.last_target_window = Some(target);
+                        state.truncated_elements = sample.truncated;
+                        self.watch = None;
+                        state.elements = self.view.publish(sample);
+                        return Ok(AppActionResult {
+                            state,
+                            warning: String::new(),
                         });
-                        if found {
-                            return Ok(AppActionResult {
-                                state,
-                                warning: String::new(),
-                            });
-                        }
                     }
-                    if sleep_cancellable(120, cancel) {
-                        return Err(HelperError::new("unavailable", "Wait cancelled in flight."));
+                    Err(err) if err.code == "timeout" => {
+                        matched = false;
+                        timeout_detail = Some(err.message);
                     }
+                    Err(err) => return Err(err),
                 }
             }
             other => {
@@ -1379,7 +1560,9 @@ impl DesktopPlatform for PlatformBackend {
                 ));
             }
         }
-        let warning = if matched {
+        let warning = if let Some(message) = timeout_detail {
+            message
+        } else if matched {
             String::new()
         } else {
             format!(
@@ -1413,6 +1596,7 @@ mod tests {
     fn policy_guard_fails_closed_on_empty_token_and_enforces_exact_allowlist() {
         let mut guard = PolicyGuard::default();
         guard.update(&HelloParams {
+            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: false,
             blocked_apps: vec!["1password".into(), "sh".into(), "cmd".into()],
@@ -1452,6 +1636,7 @@ mod tests {
 
         let mut block_only = PolicyGuard::default();
         block_only.update(&HelloParams {
+            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: false,
             blocked_apps: vec!["sh".into()],
@@ -1511,47 +1696,12 @@ mod tests {
     }
 
     #[test]
-    fn foreground_gate_fails_closed_when_both_none_for_hid_or_untargeted_steps() {
-        // Both None with untargeted/HID step (e.g. wait -> type, move -> click, or HID engaged) MUST stop fail-closed!
-        let msg = evaluate_foreground_gate(1, "wait", true, None, None);
-        assert!(
-            msg.as_deref().unwrap_or("").contains("fail-closed"),
-            "expected fail-closed stop on (None, None) when foreground proof required, got {msg:?}"
-        );
-
-        // Consecutive pure ref-bound UIA steps with zero HID in non-interactive session may continue.
-        assert!(evaluate_foreground_gate(1, "click", false, None, None).is_none());
-
-        // Same foreground token continues; changed/lost foreground stops.
-        let win_a = WindowInfo {
-            window_id: "w:10:100:999".to_string(),
-            title: "WinA".to_string(),
-            ..Default::default()
-        };
-        let win_b = WindowInfo {
-            window_id: "w:20:100:999".to_string(),
-            title: "WinB".to_string(),
-            ..Default::default()
-        };
-        assert!(
-            evaluate_foreground_gate(1, "click", true, Some("w:10:100:999"), Some(&win_a))
-                .is_none()
-        );
-        assert!(
-            evaluate_foreground_gate(1, "click", true, Some("w:10:100:999"), Some(&win_b))
-                .is_some()
-        );
-        assert!(evaluate_foreground_gate(1, "click", false, Some("w:10:100:999"), None).is_some());
-        assert!(evaluate_foreground_gate(1, "click", false, None, Some(&win_b)).is_some());
-        assert!(evaluate_foreground_gate(1, "focus", true, None, None).is_none());
-    }
-
-    #[test]
     fn host_ancestor_self_guard_refuses_even_when_app_is_allowlisted() {
         let mut ancestors = HashSet::new();
         ancestors.insert(7777);
         let mut guard = PolicyGuard::with_host_ancestors(ancestors);
         guard.update(&HelloParams {
+            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: false,
             blocked_apps: vec![],
@@ -1588,6 +1738,7 @@ mod tests {
 
         // Explicit test override allow_agent_host=true unlocks host window.
         guard.update(&HelloParams {
+            local_refresh: false,
             allow_elevated: false,
             allow_agent_host: true,
             blocked_apps: vec![],

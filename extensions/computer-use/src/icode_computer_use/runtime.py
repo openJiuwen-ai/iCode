@@ -95,6 +95,8 @@ class ComputerRegistry:
         self._factory = factory
         self.config = config if config is not None else ComputerConfig.from_env()
         self._slots: dict[OwnerKey, _Slot] = {}
+        # A takeover ends input for the host invocation, even across helper restarts.
+        self._takeovers: dict[OwnerKey, str | None] = {}
         self._quota: set[_Instance] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lease: DesktopLease | None = None
@@ -106,6 +108,16 @@ class ComputerRegistry:
             self.config = config
             if not self._quota and self._lease is not None and not self._lease.held:
                 self._lease = None
+
+    def require_input(self, key: OwnerKey, invocation_id: str | None) -> None:
+        if key not in self._takeovers:
+            return
+        if not invocation_id or invocation_id == self._takeovers[key]:
+            raise ComputerError("human_takeover", "User took control. Stop sending input for this invocation.")
+        del self._takeovers[key]
+
+    def yield_input(self, key: OwnerKey, invocation_id: str | None) -> None:
+        self._takeovers[key] = invocation_id
 
     def _lease_obj(self) -> DesktopLease:
         if self._lease is None:
@@ -217,6 +229,7 @@ class ComputerRegistry:
         return bool(tasks)
 
     def terminate_all_sync(self) -> None:
+        self._takeovers.clear()
         instances = set(self._quota) | {slot.current for slot in self._slots.values() if slot.current is not None}
         for slot in self._slots.values():
             self._cancel_idle(slot)

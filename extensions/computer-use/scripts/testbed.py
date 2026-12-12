@@ -27,7 +27,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float) -> int:
+def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenario: str) -> int:
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -81,6 +81,7 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float) -> int
     user32.SetTimer.restype = ctypes.c_size_t
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
     user32.DestroyWindow.argtypes = [wintypes.HWND]
     user32.PostQuitMessage.argtypes = [ctypes.c_int]
     user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
@@ -122,6 +123,9 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float) -> int
         "clicks": 0,
         "scroll_events": 0,
         "checkbox": False,
+        "toggles": 0,
+        "changes": 0,
+        "scenario": scenario,
         "submissions": [],
     }
     handles: dict[str, int] = {}
@@ -142,33 +146,111 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float) -> int
         user32.GetWindowTextW(handles["edit"], buf, 1024)
         return buf.value
 
+    def create_edit(hwnd: int) -> int:
+        return user32.CreateWindowExW(
+            0,
+            "EDIT",
+            "",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+            20,
+            54,
+            360,
+            28,
+            hwnd,
+            ID_EDIT,
+            hinst,
+            None,
+        )
+
+    def inject_transition(hwnd: int) -> None:
+        if scenario == "replace":
+            user32.DestroyWindow(handles["edit"])
+            handles["edit"] = create_edit(hwnd)
+            state["replaced"] = True
+        elif scenario in {"passive", "modal"}:
+            passive = scenario == "passive"
+            if not passive:
+                user32.EnableWindow(hwnd, False)
+            # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW and disjoint bounds for the passive case.
+            handles["extra"] = user32.CreateWindowExW(
+                0x08000080 if passive else 0,
+                "STATIC",
+                "",
+                WS_POPUP | WS_BORDER,
+                5 if passive else 220,
+                5 if passive else 260,
+                64,
+                40,
+                hwnd,
+                None,
+                hinst,
+                None,
+            )
+            # SW_SHOWNOACTIVATE matters even with WS_EX_NOACTIVATE during creation.
+            user32.ShowWindow(handles["extra"], 4 if passive else 5)
+            state["extra_window"] = bool(handles["extra"])
+
+    def reveal_field(hwnd: int) -> None:
+        if not handles.get("edit"):
+            handles["edit"] = create_edit(hwnd)
+            if scenario == "ambiguous":
+                handles["other"] = create_edit(hwnd)
+        user32.SetWindowTextW(handles["status"], f"Counter={state['clicks']}")
+        persist(hwnd)
+
     def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         if msg == WM_COMMAND:
             ctrl_id = wparam & 0xFFFF
+            # Controls can also notify about focus and redraw. Count BN_CLICKED only.
+            if ctrl_id in {ID_INC, ID_CHECK, ID_SUBMIT} and wparam >> 16:
+                return 0
             if ctrl_id == ID_INC:
                 state["clicks"] += 1
-                user32.SetWindowTextW(handles["status"], f"Counter={state['clicks']}")
+                if state["clicks"] == 1:
+                    inject_transition(hwnd)
+                if scenario in {"dynamic", "ambiguous"}:
+                    user32.SetTimer(hwnd, 42, 350, None)
+                else:
+                    reveal_field(hwnd)
+                return 0
+            if ctrl_id == ID_EDIT and (wparam >> 16) == 0x0300:
+                state["changes"] += 1
                 persist(hwnd)
                 return 0
             if ctrl_id == ID_CHECK:
+                state["toggles"] += 1
                 checked = user32.SendMessageW(handles["check"], BM_GETCHECK, 0, 0) == BST_CHECKED
                 state["checkbox"] = bool(checked)
                 user32.SetWindowTextW(handles["status"], f"Confirmed={state['checkbox']}")
                 persist(hwnd)
                 return 0
             if ctrl_id == ID_SUBMIT:
+                if not handles.get("edit"):
+                    return 0
                 val = read_edit()
                 digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:12]
                 receipt = f"RCPT-{digest}"
                 state["submissions"].append(
-                    {"text": val, "checkbox": state["checkbox"], "receipt": receipt, "ts": time.time()}
+                    {
+                        "text": val,
+                        "clicks": state["clicks"],
+                        "checkbox": state["checkbox"],
+                        "receipt": receipt,
+                        "ts": time.time(),
+                    }
                 )
+                if scenario in {"dynamic", "ambiguous"}:
+                    user32.DestroyWindow(handles.pop("edit"))
                 user32.SetWindowTextW(handles["status"], f"Submitted {receipt}")
                 persist(hwnd)
                 return 0
         elif msg == WM_MOUSEWHEEL:
             state["scroll_events"] += 1
             persist(hwnd)
+            return 0
+        elif msg == WM_TIMER and wparam == 42:
+            user32.KillTimer(hwnd, 42)
+            reveal_field(hwnd)
             return 0
         elif msg == WM_TIMER and wparam == TIMER_TIMEOUT:
             user32.DestroyWindow(hwnd)
@@ -213,20 +295,8 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float) -> int
     handles["status"] = user32.CreateWindowExW(
         0, "STATIC", "Ready for automation", WS_CHILD | WS_VISIBLE, 20, 18, 440, 24, hwnd, ID_STATUS, hinst, None
     )
-    handles["edit"] = user32.CreateWindowExW(
-        0,
-        "EDIT",
-        "",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-        20,
-        54,
-        360,
-        28,
-        hwnd,
-        ID_EDIT,
-        hinst,
-        None,
-    )
+    if scenario not in {"dynamic", "ambiguous"}:
+        handles["edit"] = create_edit(hwnd)
     handles["check"] = user32.CreateWindowExW(
         0,
         "BUTTON",
@@ -270,6 +340,49 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float) -> int
         None,
     )
 
+    if scenario in {"natural", "dynamic"}:
+        user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+        user32.SetWindowTextW(handles["status"], "Counter=0")
+        if scenario in {"dynamic", "ambiguous"}:
+            user32.CreateWindowExW(
+                0,
+                "STATIC",
+                "Order text field appears after increment",
+                WS_CHILD | WS_VISIBLE,
+                20,
+                185,
+                430,
+                20,
+                hwnd,
+                199,
+                hinst,
+                None,
+            )
+    if scenario in {"orders", "natural", "dynamic"}:
+        user32.MoveWindow.argtypes = [
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.BOOL,
+        ]
+        user32.MoveWindow(hwnd, 120, 60, 610, 590, True)
+        for i in range(20):
+            user32.CreateWindowExW(
+                0,
+                "STATIC",
+                f"Warehouse {i + 1:02d} - ready",
+                WS_CHILD | WS_VISIBLE,
+                20 + 260 * (i % 2),
+                205 + 30 * (i // 2),
+                235,
+                25,
+                hwnd,
+                200 + i,
+                hinst,
+                None,
+            )
     user32.ShowWindow(hwnd, 5)
     user32.UpdateWindow(hwnd)
     if timeout_s > 0:
@@ -284,9 +397,9 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float) -> int
     return 0
 
 
-def run_testbed(state_file: Path, *, title: str, timeout_s: float = 60.0) -> int:
+def run_testbed(state_file: Path, *, title: str, timeout_s: float = 60.0, scenario: str = "normal") -> int:
     if sys.platform == "win32":
-        return _run_win32_testbed(state_file, title=title, timeout_s=timeout_s)
+        return _run_win32_testbed(state_file, title=title, timeout_s=timeout_s, scenario=scenario)
     raise RuntimeError("Non-Windows Tier-1 desktop testbed is not implemented yet.")
 
 
@@ -294,9 +407,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run local desktop GUI Oracle testbed.")
     parser.add_argument("--state-file", required=True, type=Path)
     parser.add_argument("--title", default="iCode CUA Testbed")
+    parser.add_argument(
+        "--scenario",
+        choices=["normal", "modal", "passive", "replace", "orders", "natural", "dynamic", "ambiguous"],
+        default="normal",
+    )
     parser.add_argument("--timeout", type=float, default=60.0)
     args = parser.parse_args()
-    return run_testbed(args.state_file, title=args.title, timeout_s=args.timeout)
+    return run_testbed(args.state_file, title=args.title, timeout_s=args.timeout, scenario=args.scenario)
 
 
 if __name__ == "__main__":

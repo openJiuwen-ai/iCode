@@ -85,16 +85,30 @@ def harness(request: pytest.FixtureRequest) -> DriverHarness:
     return _harnesses()[str(request.param)]
 
 
-async def test_start_list_observe_close_and_terminate(harness: DriverHarness) -> None:
+async def test_start_list_observe_close_and_terminate(harness: DriverHarness, tmp_path: Path) -> None:
     driver = harness.make()
     await driver.start(on_disconnect=lambda: None)
     assert driver.is_open
-    apps = await driver.list_apps()
-    assert apps.state.platform
-    obs = await driver.observe(ObserveRequest(mode="ui_tree", max_depth=3, max_elements=30))
-    assert obs.state.display.width >= 0
-    await driver.release_held_inputs()
-    await driver.close()
+    try:
+        if isinstance(driver, HelperDriver):
+            from desktop_fixture import desktop_fixture
+
+            async with desktop_fixture(tmp_path) as (title, _):
+                apps = await driver.list_apps()
+                (target,) = [w for w in apps.windows if w.title == title]
+                obs = await driver.observe(
+                    ObserveRequest(mode="ui_tree", window_id=target.window_id, max_depth=3, max_elements=30)
+                )
+                assert obs.state.target_window_id == target.window_id
+                assert obs.state.elements
+        else:
+            apps = await driver.list_apps()
+            obs = await driver.observe(ObserveRequest(mode="ui_tree", max_depth=3, max_elements=30))
+        assert apps.state.platform
+        assert obs.state.display.width >= 0
+        await driver.release_held_inputs()
+    finally:
+        await driver.close()
     assert not driver.is_open
     driver.terminate_sync()
     driver.terminate_sync()
@@ -201,3 +215,167 @@ async def test_real_helper_leaves_zero_orphan_processes_on_close_and_kill() -> N
     drv2.terminate_sync()
     assert not drv2.is_open
     assert not pid_alive(pid2), f"Helper process {pid2} survived terminate_sync()"
+
+
+async def test_real_helper_rejects_wrong_live_value_before_invoke(tmp_path: Path) -> None:
+    import json
+
+    from desktop_fixture import desktop_fixture
+
+    from icode_computer_use.protocol import Guard
+
+    cfg = ComputerConfig(helper_path=str(_require_real_helper()), block_system_input=True)
+    drv = HelperDriver(Owner(("guard", "session", ""), "session", 0.0), cfg)
+    await drv.start()
+    try:
+        async with desktop_fixture(tmp_path, "orders") as (title, path):
+            (target,) = [w for w in (await drv.list_apps()).windows if w.title == title]
+            state = (await drv.observe(ObserveRequest(mode="ui_tree", window_id=target.window_id))).state
+            (button,) = [e for e in state.elements if e.name == "Submit Order"]
+            (edit,) = [e for e in state.elements if e.role == "edit"]
+            step = NormalizedStep(
+                "click", ref=button.ref, expected_name=button.name, guards=(Guard(edit.ref, value="not in form"),)
+            )
+            result = await drv.act([step])
+            assert result.steps[0].error_code == "blocked"
+            assert not json.loads(path.read_text(encoding="utf-8"))["submissions"]
+    finally:
+        await drv.close()
+
+
+@pytest.mark.parametrize("scenario", ["normal", "replace", "modal", "prefix", "single"])
+async def test_real_helper_checkpoint_verifies_continuation_identity(tmp_path: Path, scenario: str) -> None:
+    import json
+
+    from desktop_fixture import desktop_fixture
+
+    from icode_computer_use.protocol import validate_steps
+    from icode_computer_use.stages import prepare_actions
+    from icode_computer_use.verification import verify_outcome
+
+    cfg = ComputerConfig(
+        helper_path=str(_require_real_helper()),
+        block_system_input=True,
+        semantic_continuation=True,
+        guarded_actions=frozenset({"submit order"}),
+    )
+    driver = HelperDriver(Owner(("checkpoint", "session", ""), "session", 0.0), cfg)
+    await driver.start()
+    try:
+        async with desktop_fixture(tmp_path, "normal" if scenario in {"prefix", "single"} else scenario) as (
+            title,
+            path,
+        ):
+            (target,) = [w for w in (await driver.list_apps()).windows if w.title == title]
+            state = (await driver.observe(ObserveRequest(mode="ui_tree", window_id=target.window_id))).state
+            (button,) = [e for e in state.elements if e.name == "Increment Counter"]
+            (edit,) = [e for e in state.elements if e.role == "edit"]
+            (box,) = [e for e in state.elements if e.role == "checkbox"]
+            steps = validate_steps(
+                [
+                    {"op": "click", "ref": button.ref},
+                    {"op": "set_checked", "ref": box.ref, "checked": True},
+                    {"op": "type", "ref": edit.ref, "text": "after checkpoint", "clear": True},
+                ],
+                view_id=state.view_id,
+            )
+            plan = prepare_actions(
+                steps[:1] if scenario == "single" else steps,
+                state,
+                cfg,
+                [],
+                [{"role": "text", "new_text": "Counter=1"}]
+                if scenario == "single"
+                else [{"role": "checkbox", "checked": True}, {"role": "edit", "value": "after checkpoint"}],
+                "Counter=" if scenario == "prefix" else "Counter=1",
+            )
+            result = verify_outcome(plan.checks, state, await driver.act(plan.steps, track_refs=plan.track_refs))
+            oracle = json.loads(path.read_text(encoding="utf-8"))
+            assert oracle["clicks"] == 1 and not oracle["submissions"]
+            if scenario == "single":
+                assert result.batch_complete and result.checks == ("verified",), result.steps
+                assert oracle["changes"] == oracle["toggles"] == 0
+                assert result.steps[-1].detail.startswith("checkpoint_verified;")
+            elif scenario == "normal":
+                assert result.checks == ("verified", "verified"), (result.steps, result.warning)
+                assert result.steps[1].detail.startswith("checkpoint_verified;new=0;wakes=")
+                assert oracle["toggles"] == 1 and oracle["changes"] == 1
+                # Resume with just the remaining field while checking both original objects.
+                state = result.state
+                (new_edit,) = [e for e in state.elements if e.role == "edit"]
+                (new_box,) = [e for e in state.elements if e.role == "checkbox"]
+                recovery = prepare_actions(
+                    validate_steps(
+                        [{"op": "set_checked", "ref": new_box.ref, "checked": False}], view_id=state.view_id
+                    ),
+                    state,
+                    cfg,
+                    [],
+                    [
+                        {"role": "edit", "ref": new_edit.ref, "value": "after checkpoint"},
+                        {"role": "checkbox", "ref": new_box.ref, "checked": False},
+                    ],
+                    "",
+                )
+                resumed = await driver.act(recovery.steps, track_refs=recovery.track_refs)
+                assert verify_outcome(recovery.checks, state, resumed).checks == ("verified", "verified")
+                final = json.loads(path.read_text(encoding="utf-8"))
+                assert final["changes"] == 1 and final["toggles"] == 2 and final["clicks"] == 1
+            else:
+                assert not result.batch_complete
+                assert oracle["toggles"] == oracle["changes"] == 0
+                if scenario == "prefix":
+                    assert result.steps[-1].error_code == "blocked"
+                elif scenario == "replace":
+                    assert oracle["replaced"] and result.steps[-1].error_code == "stale_ref", result.steps
+                else:
+                    assert result.stop_reason == "dialog_opened"
+    finally:
+        await driver.close()
+
+
+@pytest.mark.parametrize("scenario", ["dynamic", "ambiguous"])
+async def test_real_helper_delayed_creation_and_verified_identity(tmp_path: Path, scenario: str) -> None:
+    from desktop_fixture import desktop_fixture
+
+    from icode_computer_use.protocol import validate_steps
+    from icode_computer_use.stages import prepare_actions
+    from icode_computer_use.verification import verify_outcome
+
+    cfg = ComputerConfig(
+        helper_path=str(_require_real_helper()),
+        block_system_input=True,
+        semantic_continuation=True,
+        local_refresh=True,
+        incremental=True,
+    )
+    driver = HelperDriver(Owner(("new-field", "session", ""), "session", 0.0), cfg)
+    await driver.start()
+    try:
+        async with desktop_fixture(tmp_path, scenario) as (title, _):
+            (target,) = [w for w in (await driver.list_apps()).windows if w.title == title]
+            state = (await driver.observe(ObserveRequest(mode="ui_tree", window_id=target.window_id))).state
+            (button,) = [e for e in state.elements if e.name == "Increment Counter"]
+            assert all(e.role != "edit" for e in state.elements)
+            steps = validate_steps(
+                [
+                    {"op": "click", "ref": button.ref},
+                    {"op": "type", "new_role": "edit", "text": "fresh", "clear": True},
+                ],
+                view_id=state.view_id,
+            )
+            plan = prepare_actions(steps, state, cfg, [], [{"role": "edit", "value": "fresh"}], "Counter=1")
+            result = verify_outcome(plan.checks, state, await driver.act(plan.steps, track_refs=plan.track_refs))
+            if scenario == "ambiguous":
+                assert len(result.steps) == 2 and result.steps[1].status != "ok", result.steps
+                edits = [e.value for e in result.state.elements if e.role == "edit"]
+                assert edits == ["", ""]
+                return
+            assert result.checks == ("verified",), (result.steps, result.warning)
+            assert result.steps[1].detail.startswith("checkpoint_verified;new=1;wakes=")
+            assert any(
+                e.role == "edit" and e.source_ref == steps[-1].ref and e.ref != e.source_ref
+                for e in result.state.elements
+            )
+    finally:
+        await driver.close()
