@@ -114,7 +114,7 @@ async def browser_act(
         "case-sensitive substring in value. Wait requires a condition, not just timeout_ms.",
     ],
 ) -> str:
-    """Batch page actions. Fill text, dates (ISO format), and sliders (numeric string) with fill. Use select for native selects and click to open custom comboboxes. Press sends a key to the focused element. Stops on navigation, dialog, popup, or error."""
+    """Batch same-page actions. Fill text, dates (ISO), and sliders (numeric string). Use select for native selects and click for custom comboboxes. Press sends a key to the focused element. Stops on navigation, dialog, popup, or error. Check [STEPS] before continuing from the new [VIEW]. Never replay a submission without checking its outcome."""
     with _tool_errors():
         validated = p.validate_steps(steps)
     return await _gate(ctx, "browser_act", lambda d: d.act(validated), render_action_outcome)

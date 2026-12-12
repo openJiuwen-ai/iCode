@@ -202,7 +202,8 @@ def win_handle_alive(handle: int) -> bool:
     """Return True while the process referenced by *handle* has not finished kernel exit rundown."""
     if sys.platform != "win32" or not handle:
         return False
-    return int(_kernel32().WaitForSingleObject(handle, 0)) == _WAIT_TIMEOUT
+    # Only WAIT_OBJECT_0 confirms rundown. A failed probe cannot release quota.
+    return int(_kernel32().WaitForSingleObject(handle, 0)) != 0
 
 
 def win_job_pids(job: int | None) -> tuple[int, ...]:
@@ -250,8 +251,13 @@ def win_job_alive(job: int | None) -> bool | None:
 
 def terminate_windows(pid: int, job: int | None) -> None:
     """Kill the tree via Job object, else ``taskkill /F /T`` with ``TerminateProcess`` fallback."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows process termination requires Win32")
     dll = _kernel32()
-    if job is not None and dll.TerminateJobObject(job, 1):
+    if job is not None:
+        # A failed job operation must not downgrade to killing a possibly reused PID.
+        if not dll.TerminateJobObject(job, 1):
+            logger.error("TerminateJobObject failed for pid=%d (err=%d)", pid, ctypes.get_last_error())
         return
     try:
         result = subprocess.run(

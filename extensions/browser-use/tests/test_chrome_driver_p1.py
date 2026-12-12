@@ -276,6 +276,35 @@ def test_p1_windows_job_exit_ignores_reused_historical_pid(monkeypatch: pytest.M
     assert child.alive is False
 
 
+async def test_empty_job_waits_for_last_handle_and_survives_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from icode_browser_use.cdp import process
+
+    popen = _RefusesExitPopen()
+    popen.allow_exit = True
+    pending = {702}
+    closed: list[int] = []
+    sampled = asyncio.Event()
+
+    def alive(handle: int) -> bool:
+        sampled.set()
+        return handle in pending
+
+    monkeypatch.setattr(process.sys, "platform", "win32")
+    monkeypatch.setattr(process, "_win_job_alive", lambda job: False)
+    monkeypatch.setattr(process, "_win_handle_alive", alive)
+    monkeypatch.setattr(process, "_win_close_handle", closed.append)
+    child = ChildProcess(pid=popen.pid, start_time=time.time(), _popen=popen, _job=700, _win_rundown_handles=[701, 702])
+    waiter = asyncio.create_task(child.wait_for_exit(timeout=5))
+    await asyncio.wait_for(sampled.wait(), 2)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert closed == [701] and child.alive
+    pending.clear()
+    assert await child.wait_for_exit(timeout=0)
+    assert not child.alive and closed == [701, 702, 700]
+
+
 def test_p2_windows_job_query_failure_fails_closed_as_alive(monkeypatch: pytest.MonkeyPatch) -> None:
     """When QueryInformationJobObject fails (None), ChildProcess keeps ownership instead of claiming exited."""
     monkeypatch.setattr("icode_browser_use.cdp.process.sys.platform", "win32")

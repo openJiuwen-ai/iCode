@@ -52,6 +52,7 @@ from icode_browser_use.protocol import (
     ScreenshotOutcome,
     StepReport,
     TabInfo,
+    ViewBaseline,
     ViewElement,
     normalize_ref,
     normalize_tab_id,
@@ -145,6 +146,46 @@ def _find_inline_js_violations(source: str) -> list[int]:
         if span > 10 and any(marker in text for marker in _JS_SNIPPET_MARKERS):
             hits.append(node.lineno)
     return hits
+
+
+def test_plugin_dependencies_are_directed_and_acyclic() -> None:
+    from graphlib import TopologicalSorter
+    from importlib.util import resolve_name
+
+    def module_name(path: Path) -> str:
+        parts = path.relative_to(SRC_ROOT).with_suffix("").parts
+        return ".".join((SRC_ROOT.name, *(parts[:-1] if path.stem == "__init__" else parts)))
+
+    modules = {module_name(path): path for path in SRC_ROOT.rglob("*.py")}
+    allowed = {
+        "protocol": set(),
+        "policy": {"protocol"},
+        "cdp": {"protocol"},
+        "driver": {"protocol", "policy", "cdp"},
+        "runtime": {"protocol", "policy", "driver"},
+        "screenshots": {"protocol"},
+        "egress": {"protocol"},
+        "adapter": {"protocol", "policy", "runtime", "screenshots", "egress"},
+        "": {"adapter"},
+    }
+    graph: TopologicalSorter[str] = TopologicalSorter()
+    for name, path in modules.items():
+        package = name if path.stem == "__init__" else name.rpartition(".")[0]
+        imports = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name for alias in node.names)
+            if isinstance(node, ast.ImportFrom):
+                source = resolve_name("." * node.level + (node.module or ""), package)
+                for alias in node.names:
+                    member = f"{source}.{alias.name}"
+                    imports.add(member if member in modules else source)
+        layer = name.partition(".")[2].partition(".")[0]
+        for dependency in imports & modules.keys():
+            target = dependency.partition(".")[2].partition(".")[0]
+            assert target == layer or target in allowed[layer], f"{name} → {dependency}"
+            graph.add(name, dependency)
+    graph.prepare()  # CycleError includes the complete import cycle, including function-local imports.
 
 
 def test_architecture_circuit_breakers_and_chrys_isolation() -> None:
@@ -465,6 +506,46 @@ def test_80_20_head_tail_truncation_preserves_bottom_submit_button() -> None:
     assert len(rendered) <= 900
     assert '[e1] link "Item 1' in rendered and "lines omitted" in rendered
     assert '[e999] button "Place Order"' in rendered
+
+
+def test_changed_rows_follow_published_views_per_document() -> None:
+    from icode_browser_use.driver.tabs import TabState
+
+    tab = TabState("t1", "target", "session")
+
+    def page(label: str, baseline: ViewBaseline) -> PageState:
+        return PageState(
+            "https://example.test",
+            elements=(
+                ViewElement("e1", "button", label),
+                ViewElement("e2", "textbox", "Password", value="[REDACTED]"),
+            ),
+            baseline=baseline,
+        )
+
+    first = page("Next", tab.baseline)
+    assert "*[e" not in render_action_outcome(ActionOutcome(first), 4000)
+    changed = page("Submit", tab.baseline)
+    render_read_outcome(ReadOutcome(changed, mode="text", text="Submit"), 4000)
+    other = page("Submit", ViewBaseline())
+    assert "*[e" not in render_read_outcome(ReadOutcome(other), 4000)
+    out = render_action_outcome(ActionOutcome(changed), 4000)
+    assert '*[e1] button "Submit"' in out and "*[e2]" not in out
+    assert "*[e" not in render_read_outcome(ReadOutcome(changed), 4000)
+    tab.apply_main_frame_nav({"url": "https://example.test/new"})
+    assert "*[e" not in render_action_outcome(ActionOutcome(page("Next", tab.baseline)), 4000)
+
+
+def test_omitted_rows_are_new_when_first_shown() -> None:
+    page = PageState(
+        "https://example.test",
+        baseline=ViewBaseline(),
+        elements=tuple(ViewElement(f"e{i}", "button", "See details") for i in range(1, 51)),
+    )
+    short = render_read_outcome(ReadOutcome(page, max_chars=300), 4000)
+    assert "[e25]" not in short
+    expanded = render_read_outcome(ReadOutcome(page, max_chars=3500), 4000)
+    assert "*[e25]" in expanded and "*[e1]" not in expanded
 
 
 def test_three_section_envelope_inline_tabs_and_query_json_pagination() -> None:
@@ -1210,6 +1291,36 @@ async def test_driver_factory_receives_the_registry_config_as_the_only_settings_
     [(owner, config)] = seen
     assert owner.scope == "session" and config is runtime_mod.registry.config
     assert config.allowed_origins == {"http://127.0.0.1:8765"}
+
+
+async def test_late_exit_retries_cleanup_without_releasing_a_new_owner() -> None:
+    class LateExit(FakeDriver):
+        def terminate_sync(self) -> None:
+            # The OS has accepted termination but can still hold the profile.
+            self.terminated_sync += 1
+
+    old = LateExit()
+    new = FakeDriver()
+    instances = iter([old, new])
+    registry = BrowserRegistry(lambda owner, config: next(instances), BrowserConfig(max_instances=1))
+    owner = Owner(("late", "session", ""), "session", 0)
+    await registry.run(owner, lambda driver: driver.goto(url="https://example.com"), lazy_start=True)
+    old.close_errors.append(RuntimeError("pending exit"))
+    with pytest.raises(BrowserError, match="slot remains reserved"):
+        await registry.close(owner.key)
+    (inst,) = registry._quota
+    assert inst.exit_check is not None
+    # Drive the same callback without sleeping or depending on scheduler latency.
+    inst.exit_check.cancel()
+    old._open = False
+    registry._check_late_exit(inst, asyncio.get_running_loop().time() + 1)
+    assert inst.close_task is not None
+    await inst.close_task
+    assert old.closed_async == 2 and not registry._quota
+    await registry.run(owner, lambda driver: driver.goto(url="https://example.com"), lazy_start=True)
+    registry._check_late_exit(inst, asyncio.get_running_loop().time() + 1)
+    assert new.is_open and len(registry._quota) == 1
+    await registry.close(owner.key)
 
 
 async def test_escalations_and_kill_failures_retain_quota_until_confirmed(

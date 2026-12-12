@@ -154,7 +154,7 @@ def render_state_header(state: p.PageState) -> str:
 
 
 def _render_element(el: p.ViewElement) -> str:
-    head = f'{"*" if el.changed else ""}[{_one(el.ref, 16)}] {_one(el.role, 24) or "node"} "{_one(el.name, 120, quote=True)}"'
+    head = f'[{_one(el.ref, 16)}] {_one(el.role, 24) or "node"} "{_one(el.name, 120, quote=True)}"'
     parts = [head]
     if el.control:
         parts.append(f"({_one(el.control, 24)})")
@@ -169,9 +169,29 @@ def _render_element(el: p.ViewElement) -> str:
     return " ".join(parts)
 
 
-def render_view_section(state: p.PageState, *, max_chars: int = p.DEFAULT_VIEW_CHARS) -> str:
+def _view_rows(state: p.PageState) -> list[str]:
+    previous = state.baseline.rows if state.baseline and not state.observation_notes else None
+    rows = []
+    for el in state.elements:
+        row = _render_element(el)
+        changed = el.changed or (previous is not None and row not in previous)
+        rows.append(("*" if changed else "") + row)
+    return rows
+
+
+def _publish_view(state: p.PageState, rows: list[str], rendered: str) -> str:
+    # _fit may render several candidates. Only the final envelope advances this document.
+    if state.baseline is not None and state.dialog is None and not state.observation_notes:
+        shown = set(rendered.splitlines())
+        state.baseline.rows = frozenset(row.removeprefix("*") for row in rows if row in shown)
+    return rendered
+
+
+def render_view_section(
+    state: p.PageState, *, max_chars: int = p.DEFAULT_VIEW_CHARS, rows: list[str] | None = None
+) -> str:
     lines = [f"## {_one(h, 100)}" for h in state.headings[:12] if h.strip()]
-    lines.extend(_render_element(el) for el in state.elements)
+    lines.extend(_view_rows(state) if rows is None else rows)
     off = f", {state.offscreen_count} offscreen" if state.offscreen_count > 0 else ""
     notes = "; " + "; ".join(_one(n, 80) for n in state.observation_notes if n) if state.observation_notes else ""
     header = f"[VIEW] ({len(state.elements)} elements{off}, * = new/changed{notes})"
@@ -197,13 +217,19 @@ def render_action_outcome(
         sections.append("[STEPS] " + " | ".join(items) + stop)
     if outcome.warning:
         sections.append(f"[WARNING] {_one(outcome.warning, 200)}")
+    if outcome.steps and outcome.steps[-1].status == "uncertain":
+        sections.append("[WARNING] Input may have taken effect. Verify the result before retrying.")
+    if outcome.stop_reason == "step_failed" and outcome.steps and outcome.steps[-1].error_code == "stale_ref":
+        sections.append("[WARNING] Use a fresh ref below. Continue from the failed step only after checking progress.")
     prefix = "\n".join(sections)
-    return _fit(
-        lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=chars)}",
+    rows = _view_rows(outcome.state)
+    rendered = _fit(
+        lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=chars, rows=rows)}",
         max_view_chars,
         max_tokens,
         floor=120,
     )
+    return _publish_view(outcome.state, rows, rendered)
 
 
 def _raw_prefix_for_clean_limit(raw: str, limit: int) -> int:
@@ -224,14 +250,15 @@ def _raw_prefix_for_clean_limit(raw: str, limit: int) -> int:
 def render_read_outcome(outcome: p.ReadOutcome, max_tokens: int) -> str:
     full_header = render_state_header(outcome.state)
     if outcome.mode == "snapshot":
+        rows = _view_rows(outcome.state)
 
         def _snap(chars: int) -> str:
             hdr = full_header if len(full_header) <= chars - 60 else full_header[: max(24, chars - 61)] + "…"
-            view = render_view_section(outcome.state, max_chars=max(40, chars - len(hdr) - 1))
+            view = render_view_section(outcome.state, max_chars=max(40, chars - len(hdr) - 1), rows=rows)
             out = f"{hdr}\n{view}"
             return out[: max(1, chars - 1)] + "…" if len(out) > chars else out
 
-        return _fit(_snap, outcome.max_chars, max_tokens, floor=200)
+        return _publish_view(outcome.state, rows, _fit(_snap, outcome.max_chars, max_tokens, floor=200))
 
     raw = outcome.text
     total = max(outcome.total_chars, outcome.offset + len(raw))

@@ -33,6 +33,44 @@ def _run_node(script: str) -> dict[str, object]:
 
 
 @pytest.mark.skipif(NODE_EXE is None, reason="Node.js is not installed")
+def test_query_window_across_roots_and_stable_after_dom_mutation() -> None:
+    result = _run_node("""
+let now = 0, changed;
+globalThis.performance = { now: () => now };
+globalThis.MutationObserver = class {
+  constructor(cb) { changed = cb; }
+  observe() {}
+};
+globalThis.window = {location: {href: 'https://example.test'}};
+function root(start, count, children) {
+  const rows = Array.from({length:count}, (_,i) => ({
+    nodeType:1, tagName:'DIV', getAttribute: key => key==='id' ? String(start+i) : null,
+  }));
+  return {readyState:'interactive',querySelectorAll(sel) { return sel==='*' ? children : rows; }};
+}
+const frame = root(10000, 2, []);
+const shadow = root(9999, 1, []);
+globalThis.document = root(0, 9999, [{shadowRoot:shadow}, {tagName:'IFRAME',contentDocument:frame}]);
+require(process.argv[1]);
+const rt=globalThis.__icodeBrowserV2;
+const page=rt.queryDom('div',[{key:'id',mode:'attr',attr:'id'}],'',false,9998,3);
+const quiet=()=>rt.checkWait('stable','','');
+const stable=[quiet()];
+now=81; stable.push(quiet()); changed(); stable.push(quiet());
+now=162; stable.push(quiet());
+console.log(JSON.stringify({page,stable}));
+""")
+    assert result["stable"] == [False, True, False, True]
+    assert result["page"] == {
+        "ok": True,
+        "url": "https://example.test",
+        "totalMatched": 10002,
+        "scanCapped": True,
+        "items": [{"index": i, "id": str(i)} for i in (9998, 9999, 10000)],
+    }
+
+
+@pytest.mark.skipif(NODE_EXE is None, reason="Node.js is not installed")
 def test_dom_runtime_js_parity_sensitive_autocomplete_and_controls() -> None:
     """JS and Python sensitive autocomplete rules must stay in 1:1 parity across multi-token values."""
     samples = [

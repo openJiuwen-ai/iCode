@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, Required, TypedDict
 
 ErrorCode = Literal[
@@ -116,6 +116,13 @@ class ViewElement:
     control: str = ""
 
 
+@dataclass(slots=True)
+class ViewBaseline:
+    """Document-scoped feedback from egress. Only complete, sanitized rows actually returned."""
+
+    rows: frozenset[str] | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class PageState:
     url: str
@@ -127,6 +134,7 @@ class PageState:
     offscreen_count: int = 0
     http_status: int | None = None
     observation_notes: tuple[str, ...] = ()
+    baseline: ViewBaseline | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

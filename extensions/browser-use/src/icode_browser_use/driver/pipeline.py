@@ -4,8 +4,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -146,8 +146,15 @@ async def _call_target(
 
 
 async def _wait_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) -> None:
-    deadline = time.monotonic() + step.timeout_ms / 1000.0
     until = step.until or ("visible" if step.ref or step.selector else "text")
+    try:
+        async with asyncio.timeout(step.timeout_ms / 1000.0):
+            await _poll_condition(host, tab, step, until)
+    except TimeoutError as exc:
+        raise BrowserError("timeout", f"Timed out after {step.timeout_ms}ms waiting for {until}.") from exc
+
+
+async def _poll_condition(host: PipelineHost, tab: PipelineTab, step: NormalizedStep, until: str) -> None:
     while True:
         if not host.is_open:
             raise CDPConnectionClosed("Browser closed while waiting.")
@@ -164,9 +171,7 @@ async def _wait_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep)
             matched = await host.call_runtime(tab, "checkWait", until, step.selector, step.value, timeout=3.0)
         if host.has_open_dialog() or matched:
             return
-        if time.monotonic() >= deadline:
-            raise BrowserError("timeout", f"Timed out after {step.timeout_ms}ms waiting for {until}.")
-        await host.sleep_interruptible(min(0.05, max(0.01, deadline - time.monotonic())))
+        await host.sleep_interruptible(0.05)
 
 
 async def _run_step(host: PipelineHost, tab: PipelineTab, step: NormalizedStep) -> None:
@@ -298,8 +303,22 @@ async def execute_batch(
             except BrowserError as exc:
                 if exc.code == "unavailable" and not host.is_open:
                     raise
-                reports.append(StepReport(idx, step.op, "error", target, exc.message, error_code=exc.code))
-                stop_reason = "step_failed"
+                # A lost input acknowledgement does not undo an observed popup or dialog.
+                # Preserve the timeout and the physical stop signal without repeating the action.
+                uncertain = exc.code == "timeout" and step.op in {"click", "click_xy", "press", "fill", "select"}
+                if uncertain and not host.has_open_dialog():
+                    await host.wait_pending_attaches()
+                reports.append(
+                    StepReport(
+                        idx, step.op, "uncertain" if uncertain else "error", target, exc.message, error_code=exc.code
+                    )
+                )
+                if host.has_open_dialog():
+                    stop_reason = "dialog_opened"
+                elif host.popup_opened():
+                    stop_reason = "popup_opened"
+                else:
+                    stop_reason = "step_failed"
                 break
             if host.has_open_dialog():
                 stop_reason = "dialog_opened"

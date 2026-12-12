@@ -162,27 +162,25 @@
     return { roots, capped };
   }
 
-  function queryAllDeepTracked(selector, rootEl) {
-    const out = [];
-    const seen = new Set();
-    const collected = collectRoots(rootEl || document);
-    for (const root of collected.roots) {
+  function* matchesInRoots(selector, roots) {
+    // The light trees of distinct Document, ShadowRoot and element roots are disjoint.
+    // collectRoots deduplicates roots. Keep only one root's NodeList at a time.
+    for (const root of roots) {
       let matches;
       try { matches = root.querySelectorAll(selector); } catch (err) {
         throw new Error("Invalid CSS selector: " + String(err && err.message ? err.message : err));
       }
-      for (const el of matches) {
-        if (!seen.has(el)) { seen.add(el); out.push(el); }
-      }
+      yield* matches;
     }
-    return { nodes: out, rootsCapped: collected.capped };
   }
 
-  function queryAllDeep(selector, rootEl) { return queryAllDeepTracked(selector, rootEl).nodes; }
-
   function findFirst(selector, predicate = isVisible) {
-    const all = queryAllDeep(selector, document);
-    return all.find(predicate) || (all.length > 0 ? all[0] : null);
+    let first = null;
+    for (const node of matchesInRoots(selector, collectRoots(document).roots)) {
+      first ||= node;
+      if (predicate(node)) return node;
+    }
+    return first;
   }
 
   function describeElement(el) {
@@ -416,19 +414,31 @@
     return target ? readTextOn(target, offset, maxChars) : fail("not_found", "No element matches selector: " + selector);
   }
 
+  // One observer per isolated document. Attribute churn from animations cannot starve a wait.
+  let lastEdit;
+  function quietDocument() {
+    if (document.readyState === "loading") return false;
+    if (lastEdit === undefined) {
+      lastEdit = performance.now();
+      new MutationObserver(() => { lastEdit = performance.now(); })
+        .observe(document, { subtree: true, childList: true, characterData: true });
+    }
+    return performance.now() - lastEdit >= 80;
+  }
+
   function checkWaitOn(el, until, value) {
     if (until === "gone") return !el || !el.isConnected || !isVisibleForQuery(el);
     if (!el || !el.isConnected) return false;
     if (until === "visible") return isVisibleForQuery(el);
     if (until === "editable") return isVisible(el) && Boolean(inspectElement(el).editable);
     if (until === "text") return String((el.innerText || el.textContent) || "").includes(String(value || ""));
-    if (until === "stable") return document.readyState === "interactive" || document.readyState === "complete";
+    if (until === "stable") return quietDocument();
     return false;
   }
 
   function checkWait(until, selector, value) {
     if (until === "url") return window.location.href.includes(String(value || ""));
-    if (until === "stable") return document.readyState === "interactive" || document.readyState === "complete";
+    if (until === "stable") return quietDocument();
     if (selector) return checkWaitOn(findFirst(selector, until === "editable" ? isVisible : isVisibleForQuery), until, value);
     if (until === "text") return checkWaitOn(document.body, "text", value);
     if (until === "gone") return !checkWaitOn(document.body, "text", value);
@@ -514,7 +524,7 @@
   }
 
   function extractField(itemEl, spec) {
-    const targets = spec.selector ? queryAllDeep(spec.selector, itemEl) : [itemEl];
+    const targets = spec.selector ? matchesInRoots(spec.selector, collectRoots(itemEl).roots) : [itemEl];
     const readOne = (node) => {
       if (spec.mode === "exact") return readSafeText(node, true);
       if (spec.mode === "attr") {
@@ -531,21 +541,24 @@
       }
       return readSafeText(node, false);
     };
-    if (spec.multi) return targets.map(readOne);
-    return targets.length > 0 ? readOne(targets[0]) : "";
+    if (spec.multi) return Array.from(targets, readOne);
+    for (const node of targets) return readOne(node);
+    return "";
   }
 
   function queryDomOn(rootEl, selector, fields, visibleOnly, offset, limit) {
     if (!rootEl || (rootEl !== document && !rootEl.isConnected)) {
       return { ok: false, error: "not_found", message: "Root element is no longer connected." };
     }
-    const tracked = queryAllDeepTracked(selector, rootEl);
-    let matched = tracked.nodes;
-    if (visibleOnly) matched = matched.filter(isVisibleForQuery);
-    const total = matched.length;
-    const scanCap = 2000;
-    const scanCapped = total > scanCap || tracked.rootsCapped;
-    const slice = matched.slice(offset, offset + limit);
+    const { roots, capped } = collectRoots(rootEl);
+    let total = 0;
+    const slice = [];
+    for (const node of matchesInRoots(selector, roots)) {
+      if (visibleOnly && !isVisibleForQuery(node)) continue;
+      if (total >= offset && slice.length < limit) slice.push(node);
+      total++;
+    }
+    const scanCapped = total > 2000 || capped;
     const items = slice.map((el, idx) => {
       const row = { index: offset + idx };
       if (!fields || fields.length === 0) { row.text = readSafeText(el, false); return row; }
@@ -564,10 +577,10 @@
     const domReady = document.readyState === "interactive" || document.readyState === "complete";
     if (!domReady) return { ready: false, resources: 0, url: window.location.href, title: document.title };
     const interactive = document.querySelector("a,button,input,select,textarea,[role='button'],[role='link'],canvas");
-    const hasText = String((document.body && (document.body.innerText || document.body.textContent)) || "").trim().length > 0;
+    const hasText = !interactive && Boolean(document.body?.innerText.trim()) && !document.querySelector('[aria-busy="true"],[role="progressbar"]');
     let resources = 0;
     try { resources = performance.getEntriesByType("resource").length; } catch (_e) { resources = 0; }
-    return { ready: Boolean(interactive || hasText), resources, url: window.location.href, title: document.title };
+    return { ready: Boolean(interactive || hasText), interactive: Boolean(interactive), quiet: quietDocument(), resources };
   }
 
   function pageMeta() { return { url: window.location.href, title: document.title }; }

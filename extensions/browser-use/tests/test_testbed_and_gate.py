@@ -68,13 +68,13 @@ def _write_trajectory(sessions_dir: Path, session_id: str, browser_calls: int, *
                 "payload": {"tool_name": "browser_act", "tool_kind": "extension.browser"},
             }
         )
-        fin: dict[str, Any] = {"outcome": "error" if error_kind else "ok", "duration_ms": 10}
+        fin: dict[str, Any] = {"outcome": "failed" if error_kind else "success", "duration_ms": 10}
         if error_kind:
             fin["error_kind"] = error_kind
         rows.append({"event_type": "tool.operation.finished", "operation_id": op_id, "payload": fin})
     if not rows:
         rows.append({"event_type": "turn.finished", "payload": {}})
-    events_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    events_path.write_text("\n".join(json.dumps(dict(r, session_id=session_id)) for r in rows) + "\n", encoding="utf-8")
     return events_path
 
 
@@ -153,6 +153,67 @@ def test_testbed_shutdown_interrupts_slow_asset_handler_and_client() -> None:
     assert tb.slow_exited.wait(timeout=2.0), "slow asset handler did not exit on stop()"
     assert client_done.wait(timeout=2.0), "slow asset client remained blocked after stop()"
     assert time.monotonic() - t0 < 2.0
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "empty",
+        "unrelated",
+        "duplicate",
+        "unfinished",
+        "orphan",
+        "abandoned",
+        "wrong_kind",
+        "wrong_session",
+        "close_only",
+        "corrupt",
+        "failed",
+    ],
+)
+def test_gate_requires_completed_browser_work(tmp_path: Path, fault: str) -> None:
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(json.dumps([{"id": tid, "prompt": tid} for tid in gate_mod.BU_SUBSET_IDS]), encoding="utf-8")
+
+    def runner(prompt: str, agent: str, model: str | None, deadline: float, env: dict[str, str] | None):
+        path = _write_trajectory(tmp_path, prompt, 1, error_kind="timeout" if fault == "failed" else "")
+        start, finish = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        rows = [start, finish]
+        match fault:
+            case "empty":
+                rows = [{}]
+            case "unrelated":
+                rows = [{"session_id": prompt, "event_type": "turn.finished"}]
+            case "duplicate":
+                rows.insert(0, start)
+            case "unfinished":
+                rows.pop()
+            case "orphan":
+                finish["operation_id"] = "unrelated"
+            case "abandoned":
+                finish["payload"]["abandoned"] = True
+            case "wrong_kind":
+                start["payload"]["tool_kind"] = "other"
+            case "wrong_session":
+                finish["session_id"] = "other"
+            case "close_only":
+                start["payload"]["tool_name"] = "browser_close"
+        path.write_text("\n".join(map(json.dumps, rows)) + ("\n{" if fault == "corrupt" else ""), encoding="utf-8")
+        return True, {"session_id": prompt, "result": "fixture"}, ""
+
+    report = gate_mod.run_bu_benchmark(
+        tasks,
+        subset_only=True,
+        agent="a",
+        model=None,
+        deadline=5,
+        runner=runner,
+        judge=lambda task, run: 100,
+        sessions_dir=tmp_path,
+        skip_preflight=True,
+    )
+    assert not report.passed and report.summary["mean_steps"] is None
+    assert not report.summary["evidence_complete"] and report.summary["judged"] == 0
 
 
 def test_trajectory_evidence_reader_uses_short_id_and_fails_closed_when_missing(tmp_path: Path) -> None:
@@ -299,6 +360,32 @@ def test_ground_truth_verifiers_and_local_task_definitions() -> None:
         assert all(tb.origin in t["prompt"] for t in tasks)
 
 
+@pytest.mark.parametrize("task_ok", [True, False])
+async def test_gate_keeps_task_truth_when_cleanup_is_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch, task_ok: bool
+) -> None:
+    from icode_browser_use.protocol import BrowserError
+    from icode_browser_use.runtime import registry
+
+    detail = "receipt verified" if task_ok else "incorrect receipt"
+
+    async def check(ctx, tb):
+        return task_ok, detail, 2
+
+    async def failed_close(key):
+        raise BrowserError("unavailable", "exit unconfirmed")
+
+    monkeypatch.setitem(gate_mod._TIER1_CHECKS, "l1", check)
+    monkeypatch.setattr(registry, "close", failed_close)
+    report = await gate_mod.run_tier1_async(["l1", "l2"])
+    assert not report.passed
+    first, second = report.cases
+    assert first.steps == 2 and first.metrics["cleanup_status"] == "failed"
+    assert first.metrics["task_status"] == ("passed" if task_ok else "failed")
+    assert detail in first.detail and "exit unconfirmed" in first.detail
+    assert second.status == "blocked"
+
+
 async def test_gate_tier1_async_reports_unwired_driver_cleanly_with_isolated_origins() -> None:
     from icode_browser_use import runtime as runtime_mod
 
@@ -352,7 +439,9 @@ def test_icode_cli_entrypoint_and_judge_cmd_validation(tmp_path: Path) -> None:
     assert gate_mod._run_judge_cmd(cmd, {"task_id": "t1"}, {"result": '{"score": Infinity}'}) is None
 
 
-def test_gate_tracks_step_error_codes_isolates_judge_timeout_and_preserves_timeout_evidence(tmp_path: Path) -> None:
+def test_gate_tracks_step_error_codes_isolates_judge_timeout_and_preserves_timeout_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 1. Step-level error codes from browser_act [STEPS] are aggregated separately from tool-level errors.
     sid = "beef12345678"
     _write_trajectory(tmp_path, sid, browser_calls=3, error_kind="bad_request")
@@ -430,6 +519,13 @@ def test_gate_tracks_step_error_codes_isolates_judge_timeout_and_preserves_timeo
             return False, {"session_id": case_sid, "result": ""}, "icode run timed out after 30s"
         return True, {"session_id": case_sid, "result": "final answer"}, ""
 
+    # Real subprocess timeout is covered above. Exercise aggregation independently of interpreter startup latency.
+    def _judge_result(command: str, task: dict[str, Any], run: dict[str, Any], *, timeout: float):
+        if task["task_id"] == "bu2-007":
+            return gate_mod.JudgeOutcome("judge_timeout")
+        return gate_mod.JudgeOutcome("judged", 60.0)
+
+    monkeypatch.setattr(gate_mod, "_invoke_judge_cmd", _judge_result)
     rep = gate_mod.run_bu_benchmark(
         subset_file,
         subset_only=True,
@@ -628,6 +724,26 @@ def test_gate_judge_only_never_runs_executor_and_reuses_delivery_window_trajecto
     assert by_id["bu2-002"].score == 88.0
     assert by_id["bu2-002"].metrics["used_delivery_window"] is True
     assert second.summary["judged"] == 8 and second.summary["evidence_complete"] is True
+
+    # A different answer with identical step counts must not inherit the cached score.
+    saved = artifacts / "bu2-002.json"
+    changed = json.loads(saved.read_text(encoding="utf-8"))
+    changed["metrics"]["result"] += "-changed"
+    saved.write_text(json.dumps(changed), encoding="utf-8")
+    modified = gate_mod.run_bu_benchmark(
+        subset_file,
+        subset_only=True,
+        agent="BrowserExtV2Tune",
+        model="dsv4.1",
+        deadline=60.0,
+        judge=_rescore,
+        artifacts_dir=artifacts,
+        judge_only=True,
+        skip_preflight=True,
+    )
+    rejected = next(case for case in modified.cases if case.name == "bu2-002")
+    assert not modified.passed and rejected.score is None and "changed" in rejected.detail
+    assert rescored == ["bu2-002"]
 
     # 3. Legacy artifact without sessions_rel_dir: resolves legacy per-task dir, AND if trajectory is missing,
     #    judge_only reports missing in the returned report WITHOUT overwriting the original artifact's saved result.

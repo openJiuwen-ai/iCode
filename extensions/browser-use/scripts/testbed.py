@@ -557,8 +557,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            # Navigation and browser teardown routinely cancel pending asset requests.
+            self.close_connection = True
 
     def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
         self._send(json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", status)

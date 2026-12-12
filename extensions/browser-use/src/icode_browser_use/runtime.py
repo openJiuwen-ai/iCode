@@ -81,6 +81,8 @@ class _Instance:
     state: _State = "STARTING"
     last_used: float = field(default_factory=time.monotonic)
     close_task: asyncio.Task[None] | None = None
+    exit_check: asyncio.TimerHandle | None = None
+    exit_check_started: bool = False
     pending_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
@@ -182,6 +184,7 @@ class BrowserRegistry:
             self._cancel_idle(slot)
         survivors: set[_Instance] = set()
         for inst in instances:
+            self._cancel_exit_check(inst)
             for pending in list(inst.pending_tasks):
                 with contextlib.suppress(RuntimeError):
                     pending.cancel()
@@ -216,14 +219,15 @@ class BrowserRegistry:
         except Exception:
             logger.exception("terminate_sync failed for browser %s; its process may be orphaned", inst.owner.key)
             return False
-        if inst.driver.is_open:
+        if BrowserRegistry._usable(inst, require_ready=False):
             logger.error("terminate_sync returned for browser %s but driver still reports open", inst.owner.key)
             return False
         return True
 
     @staticmethod
-    def _usable(inst: _Instance) -> bool:
-        return inst.state == "READY" and inst.driver.is_open
+    def _usable(inst: _Instance, *, require_ready: bool = True) -> bool:
+        """Only teardown may probe the underlying process independently of admission state."""
+        return (not require_ready or inst.state == "READY") and inst.driver.is_open
 
     async def _await_bounded[T](
         self, coro: Awaitable[T], seconds: float, inst: _Instance, slot: _Slot | None = None
@@ -393,15 +397,33 @@ class BrowserRegistry:
             slot.current = None
             self._maybe_drop_slot(inst.owner.key, slot)
         if inst.close_task is None or inst.close_task.done():
+            self._cancel_exit_check(inst)
             inst.close_task = loop.create_task(self._run_close(inst))
             inst.close_task.add_done_callback(_consume_task_exception)
         return inst.close_task
+
+    @staticmethod
+    def _cancel_exit_check(inst: _Instance) -> None:
+        if inst.exit_check is not None:
+            inst.exit_check.cancel()
+            inst.exit_check = None
+
+    def _check_late_exit(self, inst: _Instance, deadline: float) -> None:
+        """Retry cleanup on observed late exit. A timer alone can never return quota."""
+        inst.exit_check = None
+        if inst not in self._quota or inst.state != "CLOSING" or inst.close_task is not None:
+            return
+        loop = asyncio.get_running_loop()
+        if not self._usable(inst, require_ready=False):
+            self._begin_close(None, inst)
+        elif loop.time() < deadline:
+            inst.exit_check = loop.call_later(0.5, self._check_late_exit, inst, deadline)
 
     async def _run_close(self, inst: _Instance) -> None:
         reason: str | None = None
         try:
             await self._await_bounded(inst.driver.close(), self.config.close_timeout, inst)
-            if inst.driver.is_open:
+            if self._usable(inst, require_ready=False):
                 reason = "close() returned with driver still open"
         except _DeadlineExceeded:
             reason = f"timed out after {self.config.close_timeout:g}s"
@@ -431,12 +453,17 @@ class BrowserRegistry:
 
         # Keep inst in CLOSING and in _quota until exit is confirmed; allow retry via browser_close or atexit.
         inst.close_task = None
+        if not inst.exit_check_started:
+            inst.exit_check_started = True
+            loop = asyncio.get_running_loop()
+            inst.exit_check = loop.call_later(0.5, self._check_late_exit, inst, loop.time() + 10.0)
         raise BrowserError(
             "unavailable",
             f"Browser for {inst.owner.key} could not be terminated; slot remains reserved until exit is confirmed.",
         )
 
     def _finish(self, inst: _Instance) -> None:
+        self._cancel_exit_check(inst)
         inst.state = "CLOSED"
         inst.close_task = None
         self._quota.discard(inst)

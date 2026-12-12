@@ -218,6 +218,69 @@ class _RecordingHost:
         return None
 
 
+@pytest.mark.parametrize("change", ["metadata", "body", "ref", "dialog", "continual"])
+async def test_text_read_never_pairs_different_documents(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    from icode_browser_use.driver import reading
+    from icode_browser_use.driver.tabs import TabState
+
+    tab = TabState("t1", "target", "session")
+    tab.url = "https://example.test/old"
+    dialog = asyncio.Event()
+    new_url = "https://example.test/new"
+
+    async def read(_cdp: Any, current: TabState, fn: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        url = current.url
+        if fn == "pageMeta":
+            if change == "metadata" and url != new_url:
+                current.apply_main_frame_nav({"url": new_url})
+            return {"url": url, "title": url}
+        if change == "dialog":
+            dialog.set()
+        elif change == "continual" or (change == "body" and url != new_url):
+            current.apply_main_frame_nav({"url": new_url})
+        return {"ok": True, "text": url}
+
+    async def read_ref(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        tab.apply_main_frame_nav({"url": new_url})
+        return {"ok": True, "text": "old"}
+
+    monkeypatch.setattr(reading, "call_runtime", read)
+    monkeypatch.setattr(reading, "call_on_ref", read_ref)
+    request = ReadRequest(mode="text", ref="e1" if change == "ref" else "")
+    result = reading.read_tab_text(None, tab, None, request, tuple, dialog)
+    expected = {"ref": "stale_ref", "dialog": "dialog_open", "continual": "unavailable"}
+    if change in expected:
+        with pytest.raises(BrowserError) as failure:
+            await result
+        assert failure.value.code == expected[change]
+    else:
+        outcome = await result
+        assert outcome.text == outcome.state.url == outcome.state.title == new_url
+
+
+async def test_lost_click_ack_preserves_popup_and_stops_subsequent_input() -> None:
+    class PopupHost(_RecordingHost):
+        opened = False
+
+        def popup_opened(self) -> bool:
+            return self.opened
+
+    tab = _FakeTab()
+    host = PopupHost(tab)
+    submissions = []
+
+    def open_then_timeout(current: _FakeTab) -> None:
+        submissions.append(current.url)
+        host.opened = True
+        raise BrowserError("timeout", "Input acknowledgement timed out")
+
+    host.on_click = open_then_timeout
+    outcome = await execute_batch(host, tab, [NormalizedStep("click", ref="e1"), NormalizedStep("click", ref="e2")])
+    assert submissions == [tab.url]
+    assert outcome.stop_reason == "popup_opened" and len(outcome.steps) == 1
+    assert outcome.steps[0].status == "uncertain" and outcome.steps[0].error_code == "timeout"
+
+
 async def test_navigation_stop_gate_handles_hash_routes_doc_epoch_and_query_passthrough() -> None:
     assert url_route_key("https://a.test/p?x=1#/a") == url_route_key("https://a.test/p?x=2#/a")
     assert url_route_key("https://a.test/p#/a") != url_route_key("https://a.test/p#/b")
@@ -1207,7 +1270,8 @@ async def test_real_chrome_codex_password_iframe_shadow_fieldset_and_emoji_pagin
                 ("cc-note", "SYNTH-CC-HOLDER"),
             ):
                 assert by_id[sensitive_id] == "[REDACTED]"
-                assert sentinel not in str(q_vals)
+                # A random test-server port may itself contain a short value such as "09".
+                assert sentinel not in str(q_vals.items)
                 if sensitive_id != "cc-exp":
                     assert sentinel not in str(out.state.elements)
             assert "09-SYNTH-MONTH" not in str(out.state.elements)

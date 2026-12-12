@@ -255,23 +255,20 @@ class ChildProcess:
     _win_rundown_handles: list[int] = field(default_factory=list, compare=False, repr=False)
     _win_rundown_captured: bool = field(default=False, compare=False, repr=False)
     _win_job_query_failures: int = field(default=0, compare=False, repr=False)
-    _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, compare=False, repr=False)
 
     def _poll_win_rundown_handles(self) -> bool:
-        with self._lock:
-            handles = list(self._win_rundown_handles)
-            self._win_rundown_handles.clear()
+        # Called under the tree lock. A concurrent close must never see a temporarily empty list.
         still_open: list[int] = []
-        for handle in handles:
+        for handle in self._win_rundown_handles:
             if _win_handle_alive(handle):
                 still_open.append(handle)
             else:
                 _win_close_handle(handle)
-        if still_open:
-            with self._lock:
-                self._win_rundown_handles.extend(still_open)
-            return True
-        return False
+        if len(still_open) != len(self._win_rundown_handles):
+            logger.debug("Chrome pid=%d root exited, Job inactive, pending handles=%d", self.pid, len(still_open))
+        self._win_rundown_handles = still_open
+        return bool(still_open)
 
     def _close_win_rundown_handles(self) -> None:
         with self._lock:
@@ -281,6 +278,10 @@ class ChildProcess:
             _win_close_handle(handle)
 
     def _tree_alive(self) -> bool:
+        with self._lock:
+            return not self._exited and self._probe_tree()
+
+    def _probe_tree(self) -> bool:
         if sys.platform == "win32":
             if self._popen.poll() is None:
                 return True
@@ -347,19 +348,23 @@ class ChildProcess:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=0.5)
 
+    def root_exited(self) -> bool:
+        """Root death invalidates the transport even while descendants are still exiting."""
+        return self._popen.poll() is not None
+
     async def wait_for_exit(self, *, timeout: float = _GRACEFUL_CLOSE_TIMEOUT) -> bool:
         """Wait up to *timeout* seconds for the browser process tree to exit; True only on confirmed exit."""
         if not self.alive:
             return True
         deadline = time.monotonic() + max(0.0, timeout)
-        if timeout > 0 and self._popen.poll() is None:
-            try:
-                await asyncio.to_thread(_wait_popen_bounded, self._popen, timeout)
-            except RuntimeError:
-                _wait_popen_bounded(self._popen, min(timeout, 0.5))
-        while self.alive and time.monotonic() < deadline:
-            await asyncio.sleep(0.03)
-        return not self.alive
+        # A tree can outlive its root. Sample all three signals without registering a wait on
+        # handles also owned by synchronous shutdown. No worker survives cancellation.
+        while self.alive:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.03, remaining))
+        return True
 
     def _wait_tree_bounded(self, timeout: float) -> bool:
         if not self._tree_alive():
@@ -373,15 +378,22 @@ class ChildProcess:
 
     def _kill_once(self) -> None:
         if sys.platform == "win32":
-            job = self._take_job()
-            # Open SYNCHRONIZE handles to current Job members before TerminateJobObject so post-kill
-            # rundown is tracked by kernel object identity (immune to Windows PID reuse).
-            handles = _win_open_sync_handles(_win_job_pids(job))
-            if handles:
-                with self._lock:
-                    self._win_rundown_handles.extend(handles)
-                    self._win_rundown_captured = True
-            _terminate_windows(self.pid, job)
+            with self._lock:
+                if self._exited:
+                    return
+                job = self._job
+                # Capture before termination. Job accounting can reach zero before handle rundown.
+                members = _win_job_pids(job)
+                if not members and self.root_exited() and _win_job_alive(job) is False:
+                    return
+                handles = _win_open_sync_handles(members)
+                logger.debug(
+                    "Chrome pid=%d terminating Job members=%d handles=%d", self.pid, len(members), len(handles)
+                )
+                self._win_rundown_handles.extend(handles)
+                if members:
+                    self._win_rundown_captured = len(handles) == len(members)
+                _terminate_windows(self.pid, job)
         else:
             _posix_kill_group(self.pid)
 
@@ -390,14 +402,16 @@ class ChildProcess:
         if not self.alive:
             return
         try:
+            deadline = time.monotonic() + max(0.0, timeout)
             self._kill_once()
-            if not _wait_popen_bounded(self._popen, timeout):
+            if self._wait_tree_bounded(min(1.0, deadline - time.monotonic())):
+                return
+            if not self.root_exited():
                 with contextlib.suppress(OSError):
                     self._popen.kill()
-                _wait_popen_bounded(self._popen, 0.5)
-            if not self._wait_tree_bounded(min(timeout, 2.0)):
+            if time.monotonic() < deadline:
                 self._kill_once()
-                self._wait_tree_bounded(0.5)
+                self._wait_tree_bounded(deadline - time.monotonic())
         except Exception:
             logger.exception("Failed to terminate browser process tree (pid=%d)", self.pid)
         finally:
@@ -409,14 +423,16 @@ class ChildProcess:
         if not self.alive:
             return
         try:
+            deadline = time.monotonic() + max(0.0, timeout)
             await asyncio.to_thread(self._kill_once)
-            if not await asyncio.to_thread(_wait_popen_bounded, self._popen, timeout):
+            if await self.wait_for_exit(timeout=min(1.0, deadline - time.monotonic())):
+                return
+            if not self.root_exited():
                 with contextlib.suppress(OSError):
                     self._popen.kill()
-                await asyncio.to_thread(_wait_popen_bounded, self._popen, 0.5)
-            if not await asyncio.to_thread(self._wait_tree_bounded, min(timeout, 2.0)):
+            if time.monotonic() < deadline:
                 await asyncio.to_thread(self._kill_once)
-                await asyncio.to_thread(self._wait_tree_bounded, 0.5)
+                await self.wait_for_exit(timeout=deadline - time.monotonic())
         except RuntimeError:
             self.terminate_tree_sync(timeout=min(timeout, 1.5))
             return

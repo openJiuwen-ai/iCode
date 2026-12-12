@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..cdp import CDPClient, LaunchResult, cleanup_profile
-from ..protocol import BrowserError, DialogInfo, ErrorCode
-from .observe import RefTable
+from ..cdp import CDPClient
+from ..protocol import BrowserError, DialogInfo, ErrorCode, ViewBaseline
+from .observe_ax import RefTable
 
 logger = logging.getLogger(__name__)
 _DOM_RUNTIME_JS = (Path(__file__).resolve().parent.parent / "dom_runtime.js").read_text(encoding="utf-8")
@@ -32,6 +32,7 @@ class TabState:
     url: str = "about:blank"
     title: str = ""
     doc_epoch: int = 1
+    baseline: ViewBaseline = field(default_factory=ViewBaseline)
     isolated_context_id: int | None = None
     dom_ready: asyncio.Event = field(default_factory=asyncio.Event)
     nav_error: tuple[ErrorCode, str] | None = None
@@ -73,6 +74,7 @@ class TabState:
         if frame.get("url"):
             self.url = str(frame["url"])
         self.doc_epoch += 1
+        self.baseline = ViewBaseline()
         self.invalidate_context()
 
     def mark_crashed(self, reason: str) -> None:
@@ -175,22 +177,6 @@ def signal_event_threadsafe(loop: asyncio.AbstractEventLoop | None, event: async
     else:
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(event.set)
-
-
-async def cleanup_cdp_and_launch(cdp: CDPClient | None, launch: LaunchResult | None) -> bool:
-    """Gracefully close CDP, wait/kill the browser process tree, and delete its temp profile. Returns True if exited."""
-    if cdp is not None and not cdp.closed:
-        with contextlib.suppress(Exception):
-            await cdp.send("Browser.close", timeout=1.5)
-            await cdp.aclose()
-    if launch is None:
-        return True
-    if not await launch.child.wait_for_exit(timeout=2.0):
-        await launch.child.terminate_tree(timeout=2.0)
-    if not launch.child.alive:
-        await asyncio.to_thread(cleanup_profile, launch.profile_dir)
-        return True
-    return False
 
 
 async def await_dialog_interruptible(tab: TabState, coro: Any, *, dialog_event: asyncio.Event | None = None) -> Any:
@@ -327,29 +313,30 @@ async def settle_after_nav(
             return
     if nav_err := tab.consume_nav_error():
         raise BrowserError(nav_err[0], nav_err[1])
-    deadline = time.monotonic() + (1.2 if wait_dom_event else 0.8)
-    last_res = -1
-    quiet_ticks = 0
+    # Hydration is separate from the DOMContentLoaded deadline. Give placeholders longer
+    # to acquire controls, but never wait for every asset on an interactive page.
+    started = time.monotonic()
+    deadline = started + (1.5 if wait_dom_event else 0.8)
+    last_res = None
+    earliest = started + (0.15 if wait_dom_event else 0.05)
     while time.monotonic() < deadline and not is_closing() and tab.dialog is None and not ev.is_set():
         try:
-            probe = await call_runtime(cdp, tab, "navReadiness", timeout=2.0, dialog_event=ev)
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                probe = await call_runtime(cdp, tab, "navReadiness", timeout=2.0, dialog_event=ev)
+        except TimeoutError:
+            break
         except BrowserError:
             probe = None
         if tab.dialog is not None or ev.is_set():
             return
         if isinstance(probe, dict) and probe.get("ready"):
-            if not wait_dom_event:
-                await sleep(0.05)
-                return
+            if probe.get("interactive"):
+                deadline = min(deadline, started + 0.25)
             res_count = int(probe.get("resources") or 0)
-            if res_count == last_res:
-                quiet_ticks += 1
-                if quiet_ticks >= 3:
-                    return
-            else:
-                last_res = res_count
-                quiet_ticks = 0
-        await sleep(0.06)
+            if probe.get("quiet") and res_count == last_res and time.monotonic() >= earliest:
+                return
+            last_res = res_count
+        await sleep(min(0.05, max(0, deadline - time.monotonic())))
 
 
 _IFRAME_AUTO_ATTACH_PARAMS: dict[str, Any] = {

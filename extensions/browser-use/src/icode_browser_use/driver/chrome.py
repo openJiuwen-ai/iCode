@@ -29,16 +29,17 @@ from ..protocol import (
     TabAction,
     TabInfo,
 )
+from .lifetime import DisconnectMonitor, cleanup_cdp_and_launch, initialize_owned_browser
 from .navigation import handle_dialog, manage_tabs, navigate_tab
-from .observe import RefTable, capture_page_state, capture_screenshot, query_dom_outcome, read_text_outcome
+from .observe import RefTable, capture_page_state, capture_screenshot, query_dom_outcome
 from .pipeline import execute_batch
+from .reading import read_tab_text
 from .security import handle_fetch_paused
 from .tabs import (
     TabState,
     await_dialog_interruptible,
     call_on_ref,
     call_runtime,
-    cleanup_cdp_and_launch,
     enable_iframe_session,
     enable_page_session,
     install_navigation_fetch_guard,
@@ -58,6 +59,7 @@ class ChromeDriver:
         self._launch: LaunchResult | None = None
         self._cdp: CDPClient | None = None
         self._on_disconnect: Callable[[], None] | None = None
+        self._monitor: DisconnectMonitor | None = None
         self._refs = RefTable()
         self._tabs: dict[str, TabState] = {}
         self._session_to_tab: dict[str, TabState] = {}
@@ -157,6 +159,7 @@ class ChromeDriver:
                 on_disconnect=self._handle_cdp_disconnect,
             )
             self._cdp = cdp
+            self._monitor = DisconnectMonitor(self._launch.child, self._handle_cdp_disconnect)
             cdp.on("Target.attachedToTarget", self._on_target_attached)
             cdp.on("Target.detachedFromTarget", self._on_target_detached)
             cdp.on("Target.targetInfoChanged", self._on_target_info_changed)
@@ -170,21 +173,7 @@ class ChromeDriver:
             cdp.on("Inspector.targetCrashed", self._on_target_crashed)
             cdp.on("Target.targetCrashed", self._on_target_crashed)
 
-            await cdp.send("Browser.setDownloadBehavior", {"behavior": "deny"}, timeout=5.0)
-            await cdp.send(
-                "Target.setAutoAttach",
-                {
-                    "autoAttach": True,
-                    "waitForDebuggerOnStart": True,
-                    "flatten": True,
-                    "filter": [{"type": "page"}, {"type": "iframe"}],
-                },
-            )
-            try:
-                await asyncio.wait_for(self._first_tab_event.wait(), timeout=3.0)
-            except TimeoutError:
-                await cdp.send("Target.createTarget", {"url": "about:blank"})
-                await asyncio.wait_for(self._first_tab_event.wait(), timeout=3.0)
+            await initialize_owned_browser(cdp, self._first_tab_event)
             if self._attach_error:
                 raise BrowserError("unavailable", self._attach_error)
             if self._closing:
@@ -198,6 +187,10 @@ class ChromeDriver:
             self._start_task = None
 
     def _handle_cdp_disconnect(self) -> None:
+        if self._closed:
+            return
+        if self._monitor:
+            self._monitor.stop()
         self._closed = True
         self._close_event.set()
         if not self._closing and self._on_disconnect is not None:
@@ -214,8 +207,12 @@ class ChromeDriver:
         await self._cleanup_async()
 
     async def _cleanup_async(self) -> None:
+        if self._monitor:
+            self._monitor.stop()
         cdp, self._cdp = self._cdp, None
-        if await cleanup_cdp_and_launch(cdp, self._launch):
+        limit = self._config.close_timeout
+        budget = min(9.0, limit * 0.9) if limit > 0 else 9.0
+        if await cleanup_cdp_and_launch(cdp, self._launch, budget):
             self._closed = True
 
     def terminate_sync(self) -> None:
@@ -224,7 +221,7 @@ class ChromeDriver:
         if (launch := self._launch) is None:
             self._closed = True
             return
-        launch.child.terminate_tree_sync(timeout=1.5)
+        launch.child.terminate_tree_sync(timeout=4.0)
         if not launch.child.alive:
             cleanup_profile(launch.profile_dir)
             self._closed = True
@@ -469,11 +466,14 @@ class ChromeDriver:
     async def capture_state(self, tab: TabState) -> PageState:
         if self.has_open_dialog():
             return self.dialog_state(tab)
+        baseline = tab.baseline
         state = await await_dialog_interruptible(
             tab, self._capture_state_unlocked(tab), dialog_event=self._any_dialog_event
         )
         if state is None:
             return self.dialog_state(tab)
+        if tab.baseline is baseline:
+            state = replace(state, baseline=baseline)
         self._last_state = state
         return state
 
@@ -528,13 +528,13 @@ class ChromeDriver:
 
     async def read(self, request: ReadRequest) -> ReadOutcome:
         tab = self._require_active_tab()
-        state = await self.capture_state(tab)
-        return await read_text_outcome(
-            state,
-            request,
-            lambda fn, *a: self.call_runtime(tab, fn, *a),
-            lambda ref, fn, *a: self.call_on_ref(tab, ref, fn, *a),
+        if request.mode == "snapshot":
+            return ReadOutcome(await self.capture_state(tab), max_chars=request.max_chars)
+        result = await read_tab_text(
+            self.require_cdp(), tab, self._refs, request, self._tab_infos, self._any_dialog_event
         )
+        self._last_state = result.state
+        return result
 
     async def query(self, request: QueryRequest) -> QueryOutcome:
         tab = self._require_active_tab()
