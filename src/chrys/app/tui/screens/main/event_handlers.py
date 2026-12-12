@@ -126,7 +126,6 @@ from chrys.foundation.events.types import (
 from chrys.foundation.hosted_tools import HostedToolStatus, normalize_hosted_tool_status
 from chrys.foundation.i18n import DisplayBlock, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.text.draft_references import image_labels_to_paths
@@ -241,9 +240,7 @@ class BackendEventCallbacks:
     update_subtitle: Callable[[], None]
     update_toc: Callable[[], None]
     on_session_fork_error: Callable[[Error, str, NotificationSeverity], None]
-    handle_approval_response: Callable[
-        [str, bool, str, dict[str, object] | None, ReuseChoice], ApprovalResponseWorker | None
-    ]
+    handle_approval_response: Callable[[ApprovalResponse], ApprovalResponseWorker | None]
     handle_ask_user_response: Callable[[str, tuple[AskUserAnswer, ...]], object]
     publish_hook_confirmation_answer: Callable[[str | None, str, HookConfirmationAnswer], object]
     question_inline_preferred: Callable[[], bool]

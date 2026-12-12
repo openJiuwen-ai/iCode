@@ -19,8 +19,13 @@ from chrys.app.tui.screens.main.dialog_controllers import (
 )
 from chrys.app.tui.screens.main.ports import DialogGatewayView, StatusMessage
 from chrys.app.tui.widgets import PromptDraft
-from chrys.foundation.events.types import ApprovalRequest, ApprovalReviewed, HookConfirmationRequest, QuestionToUser
-from chrys.foundation.models.approval_reuse import ReuseChoice
+from chrys.foundation.events.types import (
+    ApprovalRequest,
+    ApprovalResponse,
+    ApprovalReviewed,
+    HookConfirmationRequest,
+    QuestionToUser,
+)
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 
@@ -30,9 +35,7 @@ class UiGatewayCallbacks:
     """Non-UI dialog effects supplied by the screen owner."""
 
     debug: Callable[[str, str], None]
-    handle_approval_response: Callable[
-        [str, bool, str, dict[str, Any] | None, ReuseChoice], ApprovalResponseWorker | None
-    ]
+    handle_approval_response: Callable[[ApprovalResponse], ApprovalResponseWorker | None]
     publish_auto_fulfill_blocked: Callable[[ApprovalReviewed], Awaitable[None]]
     publish_no_preview: Callable[[ApprovalRequest], Awaitable[None]]
     handle_ask_user_response: Callable[[str, tuple[AskUserAnswer, ...]], object]
@@ -102,15 +105,8 @@ class UiGateway:
     def update_tool_args(self, call_id: str, args: dict[str, Any]) -> None:
         self._view.update_tool_args(call_id, args)
 
-    def handle_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> ApprovalResponseWorker | None:
-        return self._callbacks.handle_approval_response(request_id, approved, reason, modified_args, remember_choice)
+    def handle_approval_response(self, response: ApprovalResponse) -> ApprovalResponseWorker | None:
+        return self._callbacks.handle_approval_response(response)
 
     def run_worker(self, awaitable: Awaitable[Any], *, group: str) -> None:
         self._view.run_worker(awaitable, group=group)

@@ -279,6 +279,9 @@ class SettingsCoordinator:
         elif key == "trajectory.verify_commands":
             self._queue.schedule({key: str(value)})
             self._callbacks.apply_trajectory_verify_commands(str(value))
+        elif key == "approval.baseline_learning_interval_replies":
+            self._queue.schedule({key: value})
+            self._settings_handle.override(approval_baseline_learning_interval_replies=value)
         elif key == "ui.approval.defer_while_judging":
             self._queue.schedule({key: bool(value)})
             self._callbacks.apply_approval_defer_while_judging(bool(value))

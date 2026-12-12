@@ -16,6 +16,7 @@ import chrys.service.mutations.snapshot_files as snapshot_files_module
 from chrys.foundation.config.settings import DEFAULT_ROLLBACK_SNAPSHOTS_KEEP, Settings
 from chrys.foundation.events.types import UserRollback, Warning
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.kernel import Message
 from chrys.orchestration.engine.rollback import capture_snapshot_writer
 from chrys.service.mutations.store import SnapshotStore
@@ -413,7 +414,8 @@ class TestSnapshotGapTolerance:
         # turn_4.json is absent (no target=3); turn_5.json exists (target=4).
         await engine._on_user_rollback(UserRollback(target_turn=2, revert_changes=False))
 
-        restored = json.loads(session_file.read_text(encoding="utf-8"))
+        with secure_open_owner_verified_binary(session_file) as handle:
+            restored = json.load(handle)
         messages = restored["state"]["messages"]
         assert messages[:-1] == [kept_message]
         assert messages[-1]["additional_properties"]["_turn"] == 2

@@ -39,6 +39,7 @@ from chrys.service.trajectory.preparation import PreparationOutcome, Preparation
 from chrys.service.trajectory.state import (
     TurnRecord,
     append_turn,
+    approval_guidance,
     confirm_resumed_turn,
     legacy_turn_records,
     turn_records,
@@ -599,7 +600,11 @@ class TurnRunner:
                     model_profile_fingerprint=self._current.manifest.model_profile_fingerprint,
                 )
             )
-        self._current.require_loaded().bindings.trajectory_context = context
+        bindings = self._current.require_loaded().bindings
+        bindings.approval.bind_guidance(
+            turn_id, approval_guidance(history_state, turn_id, self._opening_item_id, resumed=is_retry)
+        )
+        bindings.trajectory_context = context
         self._current.require_loaded().bindings.inputs.set_opening_item_id(self._opening_item_id)
         return turn_id, turn_number, user_message_id
 

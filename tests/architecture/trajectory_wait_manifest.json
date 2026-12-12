@@ -758,6 +758,7 @@
         ["shield", "await asyncio.shield(task)", "unresolved"]
       ],
       "AgentEngine._release_resources": [
+        ["awaitable", "await self._turns.turn_state.baseline_learner.close()", "unresolved"],
         ["awaitable", "await self._side_questions.close()", "unresolved"],
         ["awaitable", "await self._lifecycle.shutdown()", "unresolved"],
         ["awaitable", "await self._hook_confirmations.close()", "unresolved"],
@@ -1318,6 +1319,7 @@
         ["awaitable", "await self._trajectory_recorder.turn_finished(end_reason=end_reason)", "unresolved"]
       ],
       "TurnFinalizer._save_and_drain_hooks": [
+        ["wrapper", "await save_counted_reply(self._history.state, session_id, interval, self._writer.save_current_session)", "unresolved", "chrys.service.approval.auto_learning.save_counted_reply"],
         ["awaitable", "await self._writer.save_current_session()", "unresolved"],
         ["wrapper", "await self._record_trajectory_after_save()", "unresolved", "chrys.orchestration.engine.run.finalizer.TurnFinalizer._record_trajectory_after_save"],
         ["awaitable", "await self._hooks.fire_after_turn(failed=failed)", "unresolved"],
@@ -3993,6 +3995,7 @@
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["wrapper", "await run_abandonable('icode-write-git-check', _targets_in_workspace_git, file_targets, self._workspace_roots)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["wrapper", "await run_abandonable('icode-write-observation', self._reuse.action, context)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
@@ -4367,6 +4370,32 @@
         ["awaitable", "await judge.evaluate(user_message=judge_input.user_message, user_messages=list(judge_input.user_messages), tool_name=judge_input.tool_name, tool_kind=judge_input.tool_kind, args=judge_input.args, workspace_roots=list(judge_input.workspace_roots), request_id=request_id, log_dir=log_dir)", "unresolved"]
       ]
     },
+    "chrys.service.approval.auto_learning": {
+      "AutoBaselineLearner._extract_pending": [
+        ["thread_pool", "await asyncio.to_thread(saved_examples, config_dir, folder, session_id, content_hash)", "unresolved"],
+        ["wrapper", "await learn_examples(examples, BaselineStore(config_dir), profile, 'both', checkpoint=folder / 'approval-learning.json')", "unresolved", "chrys.service.approval.session_learning.learn_examples"]
+      ],
+      "AutoBaselineLearner.close": [
+        ["multi_wait", "await asyncio.wait({task}, timeout=_CLOSE_TIMEOUT_SECONDS)", "unresolved"]
+      ],
+      "AutoBaselineLearner.drain": [
+        ["multi_wait", "await asyncio.wait({task})", "unresolved"]
+      ],
+      "save_counted_reply": [
+        ["awaitable", "await save()", "unresolved"]
+      ]
+    },
+    "chrys.service.approval.baseline_learning": {
+      "learn": [
+        ["wrapper", "await extract_batch(batch, extract)", "unresolved", "chrys.service.approval.baseline_model.extract_batch"],
+        ["thread_pool", "await asyncio.to_thread(_validate_scope, suggestions, negatives, previous)", "unresolved"]
+      ]
+    },
+    "chrys.service.approval.baseline_model": {
+      "extract_batch": [
+        ["awaitable", "await extract(json.dumps(payload, ensure_ascii=False))", "unresolved"]
+      ]
+    },
     "chrys.service.approval.correlation": {
       "OneShotCorrelation.__aenter__": [
         ["awaitable", "await self._bus.subscribe(self._event_type, self._on_event)", "unresolved"]
@@ -4416,6 +4445,20 @@
     "chrys.service.approval.review_types": {
       "CallMeter.get_final_response": [
         ["awaitable", "await call(client, messages, stream=stream, options=options, timeout=self.deadline - time.monotonic())", "unresolved"]
+      ]
+    },
+    "chrys.service.approval.session_learning": {
+      "learn_examples": [
+        ["thread_pool", "await asyncio.to_thread(store.withdraw, conflicts, withdrawals)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(_pending_evidence, checkpoint, eligible, profile)", "unresolved"],
+        ["wrapper", "async with scoped_client(profile)", "unresolved", "chrys.service.llm.clients.scoped_client"],
+        ["wrapper", "await learn([*batch, *negatives], anchors, extract, previous=await asyncio.to_thread(store.load))", "unresolved", "chrys.service.approval.baseline_learning.learn"],
+        ["thread_pool", "await asyncio.to_thread(store.load)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(store.propose, rules)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(_save_progress, checkpoint, completed)", "unresolved"]
+      ],
+      "learn_examples.extract": [
+        ["wrapper", "await get_final_response(client, [Message('system', [PROMPT]), Message('user', [payload])], stream=profile.stream, options=effective_chat_options(profile), timeout=profile.http_read_timeout)", "unresolved", "chrys.service.llm.one_shot.get_final_response"]
       ]
     },
     "chrys.service.command_credentials": {

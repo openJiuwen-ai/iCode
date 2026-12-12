@@ -19,10 +19,10 @@ from chrys.foundation.events.types import (
     ApprovalAutoFulfillBlocked,
     ApprovalCancelled,
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     InvocationToolCallArgsUpdated,
 )
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, KIND_MCP
 from tests.support.tui_helpers import (
@@ -154,14 +154,8 @@ def _make_approval_handler(
     def _debug(event_type: str, detail: str = "") -> None:
         debug_log.append((event_type, detail))
 
-    def _handle_approval_response(
-        request_id: str,
-        approved: bool,
-        reason: str = "",
-        _modified_args: dict[str, object] | None = None,
-        _remember_choice: ReuseChoice = "",
-    ) -> None:
-        response_log.append((request_id, approved, reason))
+    def _handle_approval_response(response: ApprovalResponse) -> None:
+        response_log.append((response.request_id, response.approved, response.reason))
 
     def _run_worker(work, **_kwargs) -> SimpleNamespace:
         try:
@@ -475,14 +469,8 @@ def test_auto_user_decision_marker_clears_when_response_worker_finishes(monkeypa
 
         response_worker = _Worker()
 
-        def _handle_approval_response(
-            request_id: str,
-            approved: bool,
-            reason: str = "",
-            _modified_args: dict[str, object] | None = None,
-            _remember_choice: ReuseChoice = "",
-        ) -> _Worker:
-            response_log.append((request_id, approved, reason))
+        def _handle_approval_response(response: ApprovalResponse) -> _Worker:
+            response_log.append((response.request_id, response.approved, response.reason))
             return response_worker
 
         app.screen._handle_approval_response = _handle_approval_response

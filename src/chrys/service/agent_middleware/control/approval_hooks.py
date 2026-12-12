@@ -81,7 +81,7 @@ async def await_approval_with_hooks(
         if attempt.no_preview or not attempt.try_start_hook("resolved"):
             attempt.validity.require_valid()
             return result
-    elif result.no_preview:  # nobody approved or rejected it
+    elif result.no_preview or result.outcome != "user":
         return result
     await manager.fire(
         HookEvent.APPROVAL_RESOLVED,

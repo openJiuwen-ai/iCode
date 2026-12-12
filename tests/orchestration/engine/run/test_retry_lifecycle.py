@@ -139,10 +139,14 @@ class _Executor:
         self.input_properties: dict[str, object] | None = None
         self.trajectory_context = None
         self.opening_item_ids: list[str | None] = []
+        self.guidance_refs: tuple[str | None, ...] = ()
         self.reset_counter_calls: list[bool] = []
 
     def set_opening_item_id(self, item_id: str | None) -> None:
         self.opening_item_ids.append(item_id)
+
+    def bind_guidance(self, turn_id: str, refs: list[str | None]) -> None:
+        self.guidance_refs = tuple(refs)
 
     def set_user_message(self, text: str) -> None:
         self.user_messages.append(text)
@@ -436,6 +440,8 @@ class TestRetryLifecycleApprovalContext:
         assert HistoryMarkerKind.INJECTED_KEY not in opener.additional_properties
         assert (note.text, note.additional_properties[HistoryMarkerKind.INJECTED_KEY]) == ("original request", True)
         assert read_analytics_item_id(note.additional_properties) == executor.opening_item_ids[-1] is not None
+        # This historical turn lacks a registered opener. The note alone cannot authorize a baseline.
+        assert executor.guidance_refs == (None, executor.opening_item_ids[-1])
         assert note.additional_properties.get(HistoryMarkerKind.SYSTEM_REMINDERS_KEY) == (reminders if sent else None)
 
     @pytest.mark.parametrize(

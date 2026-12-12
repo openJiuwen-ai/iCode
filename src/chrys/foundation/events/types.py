@@ -350,7 +350,7 @@ class UserRollback(Event):
 
 @dataclass
 class ApprovalResponse(Event):
-    """User responds to an approval request."""
+    """Settlement of an approval wait. Only an explicit choice represents a user decision."""
 
     request_id: str = ""
     approved: bool = False
@@ -359,6 +359,9 @@ class ApprovalResponse(Event):
     remember_choice: ReuseChoice = ""
     no_preview: bool = False
     """Nobody was asked: the frontend could not work out what the write would change (``ApprovalRequest.may_fail_unasked``)."""
+
+    outcome: Literal["user", "judge", "timeout", "cancelled", "error"] = "user"
+    """Existing direct replies are user choices. Adapters must tag unanswered requests."""
 
 
 @dataclass
