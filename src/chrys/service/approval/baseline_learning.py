@@ -151,8 +151,19 @@ async def learn(
     examples: list[Example], anchors: str, extract: Callable[[str], Awaitable[str]], *, previous: Iterable[Rule] = ()
 ) -> list[Rule]:
     negatives = [item for item in examples if item.can_withdraw]
+    return await learn_batches(batches(examples, anchors), negatives, extract, previous=previous)
+
+
+async def learn_batches(
+    groups: Iterable[list[Example]],
+    negatives: list[Example],
+    extract: Callable[[str], Awaitable[str]],
+    *,
+    previous: Iterable[Rule],
+) -> list[Rule]:
+    """Validate the selected batches together so independent approvals can support one rule."""
     suggestions: list[tuple[Rule, str]] = []
-    for batch in batches(examples, anchors):
+    for batch in groups:
         by_id = {x.id: x for x in batch}
         for row in await extract_batch(batch, extract):
             proposal = _proposal(row, by_id)

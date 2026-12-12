@@ -1457,3 +1457,342 @@ async def test_fork_keeps_completed_fingerprints_and_learns_new_calls(session, t
         ]
     finally:
         await learner.close()
+
+
+@pytest.mark.parametrize("shape", ["missing-parent", "bad-authorization", "invalid-legacy", "ambiguous-legacy"])
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_unresolved_file_call_requires_a_named_target(session, tmp_path, shape, explicit):
+    from chrys.service.approval.actions import parse_action
+    from chrys.service.tools.builtins.filesystem import _write_file_impl
+
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "A.md", path_pattern("A.md"), "candidate", ("prior",))
+    store.propose([rule])
+    store.activate(rule.id)
+    _record_decision(
+        history,
+        tmp_path,
+        [Message("user", ["Edit A and write B"])],
+        path="A.md",
+        source="baseline",
+        decision="approved",
+    )
+    args = {"path": "new/B.md", "content": "hello"}
+    op = new_analytics_id()
+    other = Content.from_function_call(op, "write_file", arguments=args)
+    approval = {"status": "user_approved"}
+    if shape == "missing-parent":
+        assert parse_action("write_file", args, str(tmp_path)) is None
+        approval["authorization"] = json.dumps(
+            {
+                "schema_version": 1,
+                "origin_evidence_id": op,
+                "origin_session_id": _SESSION,
+                "call_id": op,
+                "decision": "approved",
+                "decision_source": "user",
+                "arguments_modified": False,
+                "proposed_action": None,
+                "approved_action": None,
+            }
+        )
+        assert _write_file_impl(**args, base_cwd=str(tmp_path)).startswith("Written")
+        assert (tmp_path / "new/B.md").is_file()
+    elif shape == "bad-authorization":
+        approval["authorization"] = "{"
+    elif shape == "invalid-legacy":
+        approval["baseline_action"] = "{"
+    else:
+        other.arguments = {**args, "overwrite": True}
+    other.additional_properties.update({OPERATION_ID_KEY: op, "_approval": approval})
+    history.messages.append(Message("assistant", [other]))
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["以后编辑 A.md 先问我" if explicit else "以后那个文件先问我"]))
+    rows = await _replay(config, folder, history)
+    ((current, _, conflicts),) = store.review()
+    assert current.state == ("revoked" if explicit else "active")
+    assert conflicts == int(explicit)
+    assert [row.kind for row in rows] == (["baseline", "negative"] if explicit else ["baseline"])
+    assert {row.path for row in rows} == {"A.md"}
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_duplicate_operation_does_not_make_a_unique_target_ambiguous(session, tmp_path, legacy):
+    _, folder, history, _ = session
+    user = Message("user", ["Edit A"])
+    if legacy:
+        history.messages.extend([user, _call(tmp_path, "A.md", "op", "baseline_approved")])
+    else:
+        _record_decision(history, tmp_path, [user], path="A.md", source="baseline", decision="approved")
+    history.messages.append(Message("assistant", list(history.messages[-1].contents)))
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["以后那个文件先问我"]))
+    _save(folder, history)
+    assert [(row.path, row.kind) for row in read_examples(folder)] == [("A.md", "baseline"), ("A.md", "negative")]
+
+
+async def test_auto_bad_batch_is_bounded_without_blocking_later_evidence(session, tmp_path):
+    from chrys.service.approval.baseline_evidence import Example
+    from chrys.service.approval.session_learning import _completed, _fingerprint, learn_examples
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, _, model = session
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    checkpoint = folder / "approval-learning.json"
+    store = BaselineStore(config)
+    rows = [
+        Example(c, turn, "edit", str(tmp_path), "docs", "file.edit", f"{c}.md", "user") for turn, c in enumerate("abcd")
+    ]
+    calls = []
+
+    async def respond(_client, messages, **kwargs):
+        data = json.loads(messages[-1].text)
+        call = data["calls"][0]
+        calls.append(call["id"])
+        if call["id"] == "b" and data["query"] == "edit":
+            return SimpleNamespace(text="{")
+        return SimpleNamespace(
+            text=json.dumps([{"call": call["id"], "selector": call["path"], "duration": "inferred"}])
+        )
+
+    model.side_effect = respond
+    await learn_examples(rows[:3], store, profile, "both", checkpoint=checkpoint)
+    assert calls == ["a", "b", "b", "c"]
+    assert sorted(rule.selector for rule in store.load()) == ["a.md", "c.md"]
+    assert set(_completed(checkpoint)) == {_fingerprint(rows[i], profile) for i in (0, 2)}
+    await learn_examples(rows[:3], store, profile, "both", checkpoint=checkpoint)
+    await learn_examples(rows, store, profile, "both", checkpoint=checkpoint)
+    assert calls == ["a", "b", "b", "c", "b", "b", "d"]
+    assert _fingerprint(rows[1], profile) not in _completed(checkpoint)
+    rows[1] = replace(rows[1], query="corrected")
+    await learn_examples(rows, store, profile, "both", checkpoint=checkpoint)
+    assert calls[-2:] == ["d", "b"]
+    assert {rule.selector for rule in store.load()} == {"a.md", "b.md", "c.md", "d.md"}
+
+
+async def test_filtered_evidence_never_opens_a_client(session, tmp_path, monkeypatch):
+    from chrys.service.approval.baseline_evidence import Example
+    from chrys.service.approval.session_learning import learn_examples
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, _, _ = session
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    item = Example("once", 1, "just this once", str(tmp_path), "docs", "file.edit", "a.md", "user")
+    monkeypatch.setattr("chrys.service.llm.clients.scoped_client", lambda _: pytest.fail("unused model client"))
+    for checkpoint in (None, folder / "approval-learning.json"):
+        result = await learn_examples([item], BaselineStore(config), profile, "both", checkpoint=checkpoint)
+        assert not result.suggestions
+
+
+@pytest.mark.parametrize("failure", ["client", "stream", "timeout", "invalid", "setup"])
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_manual_learning_failure_reports_processed_withdrawals(
+    session, tmp_path, monkeypatch, capsys, failure, withdraw
+):
+    from chrys.app.cli import approval_baselines
+    from chrys.foundation.errors import ProviderResponseError
+    from chrys.kernel import ChatClientException
+
+    config, folder, history, model = session
+    monkeypatch.setattr(approval_baselines, "get_platform", lambda: SimpleNamespace(config_dir=config))
+    monkeypatch.setattr(approval_baselines, "bootstrap_runtime", lambda **kwargs: None)
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "A.md", path_pattern("A.md"), "candidate", ("prior",))
+    store.propose([rule])
+    store.activate(rule.id)
+    if withdraw:
+        _record_decision(history, tmp_path, [Message("user", ["Edit A"])], path="A.md", decision="rejected")
+        history.insert_turn_marker()
+    _record_decision(history, tmp_path, [Message("user", ["Edit B"])], path="B.md", decision="approved")
+    _save(folder, history)
+    detail = "Connection lost\nAuthorization: Bearer private-credential"
+    if failure == "setup":
+        (config / "models" / "review.yaml").write_text("name: Review\nprovider: invalid\n", encoding="utf-8")
+    elif failure == "invalid":
+        model.return_value = SimpleNamespace(text="{")
+    else:
+        model.side_effect = {
+            "client": ChatClientException(detail),
+            "stream": ProviderResponseError("stream_interrupted", detail, retryable=True),
+            "timeout": TimeoutError(),
+        }[failure]
+    assert approval_baselines.main(["learn", "--session", _SESSION, "--model", "review"]) == 1
+    err = capsys.readouterr().err
+    assert err and "Traceback" not in err and "private-credential" not in err
+    assert ("withdrawal" in err.lower()) == withdraw
+    if withdraw:
+        assert "approval baseline list" in err
+    if failure == "setup":
+        model.assert_not_awaited()
+    assert [r.state for r in store.load()] == (["revoked"] if withdraw else ["active"])
+
+
+async def test_format_retry_recovers_and_clears_failure_count(session, tmp_path):
+    from chrys.service.approval.baseline_evidence import Example
+    from chrys.service.approval.session_learning import _fingerprint, _read_progress, learn_examples
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, _, model = session
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    store = BaselineStore(config)
+    item = Example("one", 1, "edit", str(tmp_path), "docs", "file.edit", "guide.md", "user")
+    path = folder / "approval-learning.json"
+    key = _fingerprint(item, profile)
+    model.side_effect = [
+        SimpleNamespace(text="{"),
+        SimpleNamespace(text="{"),
+        TimeoutError(),
+        SimpleNamespace(text="[]"),
+    ]
+    await learn_examples([item], store, profile, "both", checkpoint=path)
+    assert _read_progress(path) == ([], {key: 1})
+    with pytest.raises(TimeoutError):
+        await learn_examples([item], store, profile, "both", checkpoint=path)
+    assert _read_progress(path) == ([], {key: 1})
+    await learn_examples([item], store, profile, "both", checkpoint=path)
+    assert _read_progress(path) == ([key], {})
+    await learn_examples([item], store, profile, "both", checkpoint=path)
+    assert model.await_count == 4
+
+
+def test_structured_calls_do_not_read_legacy_events(session, tmp_path, monkeypatch):
+    _, folder, history, _ = session
+    _record_decision(history, tmp_path, [Message("user", ["Edit A"])], path="A.md", decision="approved")
+    _save(folder, history)
+    monkeypatch.setattr("chrys.service.approval.baseline_history._local_events", lambda *_: pytest.fail("legacy scan"))
+    assert [item.path for item in read_examples(folder)] == ["A.md"]
+
+
+@pytest.mark.parametrize("status", ["reuse_approved", "bypass_approved"])
+def test_unconfirmed_case_variant_cannot_redirect_a_named_withdrawal(session, tmp_path, status, monkeypatch):
+    import os
+
+    _, folder, history, _ = session
+    _record_decision(
+        history, tmp_path, [Message("user", ["Edit both files"])], path="A.md", source="baseline", decision="approved"
+    )
+    history.messages.append(_call(tmp_path, "a.md", "other", status))
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["以后编辑 a.md 先问我"]))
+    _save(folder, history)
+
+    # Exercise all three volume answers even on case-insensitive CI runners.
+    original = os.path.samefile
+
+    def samefile(left, right):
+        if {str(left), str(right)} == {str(tmp_path / "A.md"), str(tmp_path / "a.md")}:
+            if same is None:
+                raise FileNotFoundError
+            return same
+        return original(left, right)
+
+    monkeypatch.setattr(os.path, "samefile", samefile)
+    for same in (False, None, True):
+        assert [e.path for e in read_examples(folder) if e.can_withdraw] == (["A.md"] if same else [])
+
+
+@pytest.mark.parametrize(
+    "tail", ['{"private-text":', "[]", '{"session_id":"0123456789ab","event_type":"approval.resolved","payload":null}']
+)
+async def test_unreadable_legacy_evidence_keeps_structured_withdrawals(session, tmp_path, caplog, tail):
+    config, folder, history, model = session
+    _record_decision(
+        history, tmp_path, [Message("user", ["Edit both files"])], path="A.md", source="baseline", decision="approved"
+    )
+    history.messages.append(_call(tmp_path, "B.md", "old", "user_approved"))
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["以后那个文件先问我"]))
+    history.insert_turn_marker()
+    _record_decision(history, tmp_path, [Message("user", ["Edit C"])], path="C.md", decision="rejected")
+    (folder / "trajectory").mkdir()
+    atomic_write_owner_only_text(folder / "trajectory" / "events.jsonl", tail)
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "C.md", path_pattern("C.md"), "candidate", ("prior",))
+    store.propose([rule])
+    store.activate(rule.id)
+    rows = await _replay(config, folder, history)
+    assert [(e.path, e.kind) for e in rows] == [("A.md", "baseline"), ("C.md", "negative")]
+    assert store.load()[0].state == "revoked"
+    assert "legacy" in caplog.text.lower() and "private-text" not in caplog.text
+    model.assert_not_awaited()
+
+
+def test_legacy_rejection_does_not_need_a_trajectory(session, tmp_path, monkeypatch):
+    _, folder, history, _ = session
+    history.messages.extend([Message("user", ["Old request"]), _call(tmp_path, "A.md", "old", "user_rejected")])
+    history.insert_turn_marker()
+    _record_decision(history, tmp_path, [Message("user", ["Edit B"])], path="B.md", decision="rejected")
+    _save(folder, history)
+    monkeypatch.setattr("chrys.service.approval.baseline_history._local_events", lambda *_: pytest.fail("legacy scan"))
+    assert [item.path for item in read_examples(folder) if item.can_withdraw] == ["B.md"]
+
+
+def test_failed_withdrawal_is_never_reported_as_processed(session, tmp_path, monkeypatch, capsys):
+    from chrys.app.cli import approval_baselines
+
+    config, folder, history, model = session
+    monkeypatch.setattr(approval_baselines, "get_platform", lambda: SimpleNamespace(config_dir=config))
+    monkeypatch.setattr(approval_baselines, "bootstrap_runtime", lambda **kwargs: None)
+    _record_decision(history, tmp_path, [Message("user", ["Edit A"])], path="A.md", decision="rejected")
+    _save(folder, history)
+
+    def fail(*args):
+        raise TimeoutError("Withdrawal lock unavailable")
+
+    monkeypatch.setattr(BaselineStore, "withdraw", fail)
+    assert approval_baselines.main(["learn", "--session", _SESSION, "--model", "review"]) == 1
+    err = capsys.readouterr().err
+    assert "Processed" not in err and "Traceback" not in err
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("quote", [{"text": "edit"}, [], False, 0])
+async def test_invalid_quote_requires_repair_before_checkpoint(session, tmp_path, quote):
+    from chrys.service.approval.baseline_evidence import Example
+    from chrys.service.approval.session_learning import _fingerprint, _read_progress, learn_examples
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, _, model = session
+    store = BaselineStore(config)
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    path = folder / "approval-learning.json"
+    item = Example("one", 1, "edit", str(tmp_path), "docs", "file.edit", "A.md", "user")
+    proposal = {"call": item.id, "duration": "inferred", "selector": item.path}
+    bad = SimpleNamespace(text=json.dumps([{**proposal, "quote": quote}]))
+    good = SimpleNamespace(text=json.dumps([{**proposal, "quote": None}]))
+    model.side_effect = [bad, bad, good]
+    await learn_examples([item], store, profile, "both", checkpoint=path)
+    key = _fingerprint(item, profile)
+    assert _read_progress(path) == ([], {key: 1})
+    assert not store.load()
+    await learn_examples([item], store, profile, "both", checkpoint=path)
+    assert _read_progress(path) == ([key], {})
+    assert [rule.selector for rule in store.load()] == ["A.md"]
+
+
+async def test_retry_limit_protects_current_failures_and_bounds_old_ones(session, tmp_path, monkeypatch):
+    from chrys.service.approval import session_learning
+    from chrys.service.approval.baseline_evidence import Example
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, _, model = session
+    store = BaselineStore(config)
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    path = folder / "approval-learning.json"
+    monkeypatch.setattr(session_learning, "_MAX_OTHER_FINGERPRINTS", 2)
+    rows = [Example(c, 1, "edit", str(tmp_path), "docs", "file.edit", f"{c}.md", "user") for c in "abcd"]
+    model.return_value = SimpleNamespace(text="{")
+    for _ in range(2):
+        await session_learning.learn_examples(rows, store, profile, "both", checkpoint=path)
+    assert model.await_count == 4
+    # Persist an unrelated batch while all earlier rows have exhausted their retries.
+    model.return_value = SimpleNamespace(text="[]")
+    new = replace(rows[0], id="new", turn=2, path="new.md")
+    await session_learning.learn_examples([*rows, new], store, profile, "both", checkpoint=path)
+    assert model.await_count == 5
+    _, counts = session_learning._read_progress(path)
+    assert counts == {session_learning._fingerprint(row, profile): 2 for row in rows}
+    await session_learning.learn_examples([replace(new, query="fresh")], store, profile, "both", checkpoint=path)
+    assert len(session_learning._read_progress(path)[1]) == 2

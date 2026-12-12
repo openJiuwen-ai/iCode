@@ -79,7 +79,8 @@ class ObservedCall:
             )
         return names
 
-    def mentions(self, quoted: set[str], unquoted: str) -> dict[str, bool | None]:
+    def mentions(self, quoted: set[str], unquoted: str) -> set[str]:
+        """A named correction needs a recorded spelling or a confirmed alias."""
         names = self.spellings()
         found = set(quoted)
         for name in names:
@@ -87,19 +88,20 @@ class ObservedCall:
             if "/" in name or "." in name or "\\" in name:
                 pattern = rf"(?<![A-Za-z0-9_./\\-]){re.escape(name)}(?![A-Za-z0-9_/\\-]|\.[\w./-])"
                 found.update(re.findall(pattern, unquoted, re.IGNORECASE))
-        matches = {}
+        matches = set()
         for name in found:
             if name in names:
-                matches[name] = True
+                matches.add(name)
                 continue
             path = Path(name)
             if path.is_absolute():
                 if not path.is_relative_to(self.example.root):
                     continue
                 path = path.relative_to(self.example.root)
-            match = same_target(self.example.root, self.example.path, path.as_posix())
-            if match is not False:
-                matches[name] = match
+            # An unknown identity can preserve an existing veto, but cannot
+            # establish which call the user meant to withdraw.
+            if same_target(self.example.root, self.example.path, path.as_posix()) is True:
+                matches.add(name)
         return matches
 
 
@@ -110,15 +112,13 @@ def withdrawn_calls(
         return []
     quoted = set(re.findall(r"`([^`]+)`", query))
     unquoted = re.sub(r"`[^`]+`", " ", query)
-    explicit = []
-    possible = []
+    targets = []
     spellings = set()
     for observed in calls:
         matches = observed.mentions(quoted, unquoted)
         if matches:
-            (explicit if any(matches.values()) else possible).append(observed.example)
+            targets.append(observed.example)
             spellings.update(matches)
-    targets = explicit or possible
     scoped = SESSION_SCOPE.search(query) or WORKSPACE_SCOPE.search(query)
     if not targets and not require_path and (_REFER_BACK.search(query) or scoped):
         targets = [item.example for item in calls]

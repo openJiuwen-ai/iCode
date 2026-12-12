@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from chrys.app.cli.launch_cwd import resolve_workspace_selector
 from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.config.settings import resolve_sessions_dir
+from chrys.foundation.errors import format_exception_diagnostic
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.foundation.util.session_ids import normalized_session_id, session_short_id
@@ -56,13 +57,27 @@ async def _learn(config_dir: Path, store: BaselineStore, args: argparse.Namespac
         raise ValueError("Unknown iCode model profile ID")
     folder, selected = _saved_session(config_dir, args.session)
     examples = await asyncio.to_thread(saved_examples, config_dir, folder, selected)
-    result = await learn_examples(examples, store, profile, args.anchors)
+    withdrawals = 0
+
+    def record_withdrawals(count: int) -> None:
+        nonlocal withdrawals
+        withdrawals = count
+
+    try:
+        result = await learn_examples(examples, store, profile, args.anchors, on_withdrawals=record_withdrawals)
+    except Exception as exc:
+        sys.stderr.write(f"Could not complete approval learning. {format_exception_diagnostic(exc, max_chars=300)}\n")
+        if withdrawals:
+            sys.stderr.write(
+                f"Processed {withdrawals} withdrawal record(s), including any previously applied. "
+                f"Check current rules with '{APP_COMMAND} approval baseline list'.\n"
+            )
+        return 1
     if result.missing:
         sys.stdout.write(f"Skipped {result.missing} approval record(s) with unavailable original user guidance.\n")
     if not result.examples:
         sys.stdout.write("No supported approval evidence in this session.\n")
         return 0
-    withdrawals = sum(item.can_withdraw for item in examples)
     sys.stdout.write(
         f"Recognized {withdrawals} withdrawal record(s), including any previously processed. "
         "Check rule states with 'approval baseline list'. If a request was ambiguous, "

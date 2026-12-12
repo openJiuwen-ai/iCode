@@ -4387,6 +4387,9 @@
     },
     "chrys.service.approval.baseline_learning": {
       "learn": [
+        ["wrapper", "await learn_batches(batches(examples, anchors), negatives, extract, previous=previous)", "unresolved", "chrys.service.approval.baseline_learning.learn_batches"]
+      ],
+      "learn_batches": [
         ["wrapper", "await extract_batch(batch, extract)", "unresolved", "chrys.service.approval.baseline_model.extract_batch"],
         ["thread_pool", "await asyncio.to_thread(_validate_scope, suggestions, negatives, previous)", "unresolved"]
       ]
@@ -4452,10 +4455,13 @@
         ["thread_pool", "await asyncio.to_thread(store.withdraw, conflicts, withdrawals)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(_pending_evidence, checkpoint, eligible, profile)", "unresolved"],
         ["wrapper", "async with scoped_client(profile)", "unresolved", "chrys.service.llm.clients.scoped_client"],
-        ["wrapper", "await learn([*batch, *negatives], anchors, extract, previous=await asyncio.to_thread(store.load))", "unresolved", "chrys.service.approval.baseline_learning.learn"],
+        ["wrapper", "await learn_batches(groups, negatives, extract, previous=await asyncio.to_thread(store.load))", "unresolved", "chrys.service.approval.baseline_learning.learn_batches"],
         ["thread_pool", "await asyncio.to_thread(store.load)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(store.propose, rules)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(_save_progress, checkpoint, completed)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(store.load)", "unresolved"],
+        ["wrapper", "await learn_batches([batch], negatives, extract, previous=previous)", "unresolved", "chrys.service.approval.baseline_learning.learn_batches"],
+        ["thread_pool", "await asyncio.to_thread(store.propose, rules)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(_save_progress, checkpoint, completed, failed, current)", "unresolved"]
       ],
       "learn_examples.extract": [
         ["wrapper", "await get_final_response(client, [Message('system', [PROMPT]), Message('user', [payload])], stream=profile.stream, options=effective_chat_options(profile), timeout=profile.http_read_timeout)", "unresolved", "chrys.service.llm.one_shot.get_final_response"]

@@ -112,6 +112,8 @@ For example, you can let the main agent edit part of `docs/guide.md`. Overwritin
 
 Run `icode approval baseline list` again to check that the rule is `active`. Shared rules also apply to other sessions in the same workspace or working directory.
 
+Learning saves withdrawals before opening the model client. If setup or a later step fails, saved withdrawals still apply. The terminal reports how many withdrawal records were processed, including earlier ones. Run `icode approval baseline list` to check which rules are active.
+
 ### Revoke a rule
 
 **To stop using a rule immediately**, run the following commands and check that the state changes to `revoked`.
@@ -125,11 +127,11 @@ To stop using a shared rule in just one session, append `--session SESSION_ID` t
 
 In your next message after an edit, you can also say “Ask me before editing `docs/guide.md` again.” **A request in chat takes effect only after iCode recognizes and saves it during learning.** By default, you need to run `learn` manually. Even with automatic learning on, the next operation may happen first. Check with `list` and use `revoke` if the rule is still active.
 
-If a personalized rule allowed an edit to `A.md` and a remembered approval or BYPASS mode allowed an edit to `B.md` in the same turn, name the file explicitly. Say “Ask me before editing `A.md` again.” Saying “that file” alone will not revoke any rule.
+When a turn touches several files, use the exact path and capitalization shown for the call. For example, say “Ask me before editing `A.md` again” if a personalized rule covered `A.md` and another edit used a remembered approval or BYPASS mode. If iCode cannot identify the target of another call, such as creating a file in a new directory, “that file” will not revoke a rule. A different spelling must refer to the same file for iCode to accept it.
 
 If you reject or edit a request in the approval dialog, the next round of learning may withdraw suggestions or rules that match the original request. A timeout, cancellation or failed approval request blocks that call without changing your rules or suggestions.
 
-Older sessions may record both a timeout and a refusal as a user rejection. When the saved call lacks a structured authorization record, learning ignores that rejection. Use `revoke` to withdraw a rule directly.
+Older sessions may record both a timeout and a refusal as a user rejection. When the saved call lacks a structured authorization record, learning ignores that rejection. If the older approval log is unreadable, iCode skips calls that depend on it and continues processing structured records. Use `revoke` to withdraw a rule directly.
 
 After you revoke a rule, other rules, [remembered approvals](#manage-remembered-approvals) or [automatic approval for Git repositories](#understand-automatic-approval-and-safety-protections) can still allow the same operation.
 
@@ -157,6 +159,8 @@ Save the file and run `/reload` in iCode when the agent is idle.
 **Check the results**
 
 Run `icode approval baseline list` in a terminal. Learning can revoke existing rules and suggest new ones. You still need to review and enable each `candidate` manually. The list may stay the same if there are no suitable suggestions.
+
+If the model returns an invalid format, iCode asks it to try again. If the second response is also invalid, iCode skips that batch and continues with later records. It retries the affected records on the next automatic run. After another failed run, automatic retries stop for those records with that model. You can still run `learn` manually.
 
 **Counting replies and pausing learning**
 

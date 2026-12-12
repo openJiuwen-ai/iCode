@@ -254,13 +254,13 @@ def test_atomic_create_cannot_replace_a_concurrent_file(tmp_path, monkeypatch):
     from chrys.service.tools.builtins import filesystem
 
     target = tmp_path / "new.md"
-    original_link = os.link
+    publish = filesystem.publish_file_no_replace
 
     def competing_create(source, destination):
         target.write_bytes(b"concurrent content")
-        return original_link(source, destination)
+        return publish(source, destination)
 
-    monkeypatch.setattr(os, "link", competing_create)
+    monkeypatch.setattr(filesystem, "publish_file_no_replace", competing_create)
     with (
         approved_targets(ApprovedTargets(files=(file_write_target(str(target)),), existed=False)),
         pytest.raises(FileExistsError),
@@ -1597,3 +1597,62 @@ async def test_only_explicit_denial_withdraws_a_saved_candidate(tmp_path, outcom
         assert current.state == ("revoked" if human else "candidate")
         assert [item.evidence_id for item in conflicts] == ([op] if human else [])
         assert count == int(human)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_published_create_survives_temp_cleanup_errors(tmp_path, monkeypatch, caplog, persistent):
+    from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets, file_write_target
+    from chrys.service.tools.builtins import filesystem
+
+    target = tmp_path / "new.md"
+    unlink = os.unlink
+    attempts = []
+
+    def held(path, *args, **kwargs):
+        if os.fspath(path).endswith(".tmp"):
+            attempts.append(path)
+            if persistent or len(attempts) == 1:
+                raise PermissionError("held")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        # Exercise publication that retains the source even on Windows.
+        patch.setattr(filesystem, "publish_file_no_replace", os.link)
+        patch.setattr(os, "unlink", held)
+        with approved_targets(ApprovedTargets(files=(file_write_target(str(target)),), existed=False)):
+            output = filesystem._write_file_impl(str(target), "new content")
+    assert output.startswith("Written") and target.read_bytes() == b"new content"
+    assert len(attempts) >= 2
+    assert bool(list(tmp_path.glob("*.tmp"))) is persistent
+    if persistent:
+        assert "temporary file" in caplog.text
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_create_without_hard_links_never_overwrites(tmp_path, monkeypatch, race):
+    import errno
+
+    from chrys.foundation.platform.files import publish_file_no_replace as original
+    from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets, file_write_target
+    from chrys.service.tools.builtins import filesystem
+
+    target = tmp_path / "new.md"
+
+    def no_links(*args, **kwargs):
+        raise OSError(errno.ENOTSUP, "no hard links")
+
+    def publish(source, destination):
+        if race:
+            target.write_bytes(b"other")
+        original(source, destination)
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(filesystem, "publish_file_no_replace", publish)
+    with approved_targets(ApprovedTargets(files=(file_write_target(str(target)),), existed=False)):
+        if race:
+            with pytest.raises(FileExistsError):
+                filesystem._atomic_write(str(target), "new")
+        else:
+            filesystem._atomic_write(str(target), "new")
+    assert target.read_bytes() == (b"other" if race else b"new")
+    assert not list(tmp_path.glob("*.tmp"))

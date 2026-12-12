@@ -4,9 +4,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import logging
 import os
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
@@ -29,31 +33,40 @@ from chrys.service.session.sub_agent_transcript import complete_kernel_messages
 from chrys.service.trajectory.state import user_message_origins
 from chrys.service.workspaces.registry import RegistrySnapshot
 
+logger = logging.getLogger(__name__)
+
 
 def _local_events(folder: Path, session: str) -> tuple[dict[str, dict], set[str]]:
     resolutions = {}
     operations = set()
     path = folder / "trajectory" / "events.jsonl"
-    if path.is_file():
-        with secure_open_owner_verified_binary(path) as handle:
-            for line in handle:
-                event = json.loads(line)
-                if event.get("session_id") != session:
-                    continue
-                if event.get("event_type") == "approval.resolved":
-                    data = event["payload"]
-                    if target := data.get("target_tool_operation_id"):
-                        resolutions[target] = data
-                elif event.get("event_type") == "tool.operation.started" and (operation := event.get("operation_id")):
-                    operations.add(operation)
+    try:
+        handle = secure_open_owner_verified_binary(path)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return {}, set()
+        raise
+    with handle:
+        for line in handle:
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError("Invalid trajectory event")
+            if event.get("session_id") != session:
+                continue
+            if event.get("event_type") == "approval.resolved":
+                data = event.get("payload")
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid approval resolution")
+                if target := data.get("target_tool_operation_id"):
+                    resolutions[target] = data
+            elif event.get("event_type") == "tool.operation.started" and (operation := event.get("operation_id")):
+                operations.add(operation)
     return resolutions, operations
 
 
 def _legacy_decision(approval: dict, resolved: dict) -> tuple[EvidenceKind, DecisionSource] | None:
     status = approval.get("status")
-    # Old frontends also wrote user_rejected and a user/rejected trace on
-    # timeout or failure. Neither the trace nor free text proves a refusal.
-    if status == "user_rejected" or resolved.get("decision") in ("rejected", "interrupted"):
+    if resolved.get("decision") in ("rejected", "interrupted"):
         return None
     if status == "baseline_approved":
         return "baseline", "unknown"
@@ -132,6 +145,25 @@ def _original_user_text(message: dict) -> str:
     )
 
 
+def _action_fields(action: dict) -> tuple[str, str, str, str] | None:
+    root, ws, operation, path = (action.get(key) for key in ("root", "workspace", "operation", "path"))
+    if (
+        not isinstance(root, str)
+        or not os.path.isabs(root)
+        or not isinstance(ws, str)
+        or not isinstance(operation, str)
+        or operation not in OPERATIONS
+    ):
+        return None
+    if not isinstance(path, str) or "*" in path:
+        return None
+    try:
+        path_pattern(path)
+    except ValueError:
+        return None
+    return root, ws, operation, path
+
+
 def _recorded_example(
     raw: object, texts: dict[str, str], opid: str, call_id: object, *, baseline: bool, args: dict
 ) -> ObservedCall | None:
@@ -153,21 +185,16 @@ def _recorded_example(
     ):
         return None
     outcome = record.get("decision")
-    if outcome not in {"approved", "rejected"} or not isinstance(record.get("arguments_modified"), bool):
+    if outcome not in ("approved", "rejected") or not isinstance(record.get("arguments_modified"), bool):
         return None
     negative = outcome == "rejected" or record["arguments_modified"]
     action = record.get("proposed_action" if negative else "approved_action")
     if not isinstance(action, dict) or action.get("version") != PARSE_VERSION:
         return None
-    root, ws, operation, path = (action.get(key) for key in ("root", "workspace", "operation", "path"))
-    if not isinstance(root, str) or not os.path.isabs(root) or not isinstance(ws, str) or operation not in OPERATIONS:
+    fields = _action_fields(action)
+    if fields is None:
         return None
-    if not isinstance(path, str) or "*" in path:
-        return None
-    try:
-        path_pattern(path)
-    except ValueError:
-        return None
+    root, ws, operation, path = fields
     turn = record.get("turn_id")
     raw_refs = record.get("user_message_refs")
     refs = tuple(ref for ref in raw_refs if isinstance(ref, str)) if isinstance(raw_refs, list) else ()
@@ -206,6 +233,109 @@ def _recorded_example(
     return _observed(example, action, args)
 
 
+@dataclass
+class _LegacyHistory:
+    """Resolve old observations without reading event logs for structured sessions."""
+
+    folder: Path
+    meta: dict
+    registry: RegistrySnapshot | None
+    origins: dict[str, str | None]
+
+    @cached_property
+    def events(self) -> tuple[dict[str, dict], set[str]] | None:
+        try:
+            return _local_events(self.folder, self.meta["session_id"])
+        except OSError, ValueError, TypeError, RecursionError:
+            # A partial trace cannot establish who approved a legacy call. Keep
+            # it distinct from a session that never had a trajectory.
+            logger.warning("Skipping legacy approval evidence because its trajectory could not be read")
+            return None
+
+    @cached_property
+    def scope(self) -> tuple[str, str]:
+        return _legacy_scope(self.meta, self.registry)
+
+    def action(self, name: str, args: dict, approval: dict) -> dict | None:
+        if "baseline_action" in approval:
+            raw = approval["baseline_action"]
+            try:
+                action = json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError, RecursionError:
+                return None
+            if not isinstance(action, dict) or action.get("version") != PARSE_VERSION:
+                return None
+            return action
+
+        # Never infer a historical target from today's filesystem.
+        if not isinstance(args.get("path"), str) or (name == "write_file" and args.get("overwrite")):
+            return None
+        root, workspace = self.scope
+        path = Path(args["path"])
+        if not root or ".." in path.parts:
+            return None
+        if path.is_absolute():
+            try:
+                path = path.relative_to(root)
+            except ValueError:
+                return None
+        return {
+            "operation": "file.edit" if name == "edit_file" else "file.create",
+            "path": path.as_posix(),
+            "root": root,
+            "workspace": workspace,
+        }
+
+    def observe(
+        self,
+        name: str,
+        args: dict,
+        approval: dict,
+        opid: str,
+        *,
+        fallback_id: str,
+        turn: int,
+        query: str,
+        refs: tuple[str, ...],
+    ) -> ObservedCall | None:
+        # Old frontends also wrote user_rejected and a user/rejected trace
+        # on timeout or failure. Neither proves a refusal.
+        if approval.get("status") == "user_rejected" or self.events is None:
+            return None
+        resolutions, local_operations = self.events
+        decision = _legacy_decision(approval, resolutions.get(opid, {}))
+        if decision is None:
+            return None
+        kind, source = decision
+        session = self.meta["session_id"]
+        # A legacy baseline hit has no resolution event. Check who authored it in a fork.
+        local_baseline = kind == "baseline" and (
+            opid in local_operations or (refs and self.origins.get(refs[-1]) == session)
+        )
+        if self.meta.get("parent_session_id") and opid not in resolutions and not local_baseline:
+            return None
+        action = self.action(name, args, approval)
+        if action is None or (fields := _action_fields(action)) is None:
+            return None
+        root, workspace, operation, path = fields
+        example = Example(
+            f"{session}:{opid or fallback_id}",
+            turn,
+            query,
+            root,
+            workspace,
+            operation,
+            path,
+            source,
+            normalized_session_id(session),
+            bool(SESSION_SCOPE.search(query))
+            or (action.get("baseline_scope") == "session" and not WORKSPACE_SCOPE.search(query)),
+            refs,
+            kind=kind,
+        )
+        return _observed(example, action, args)
+
+
 def read_examples(
     folder: Path,
     *,
@@ -225,11 +355,9 @@ def read_examples(
     session = meta["session_id"]
     if selected is not None and selected not in {session_id_key(session), session_short_id(session)}:
         raise ValueError("Session ID differs from saved history")
-    resolutions, local_operations = _local_events(folder, session)
     query = ""
     turn = -1
     refs: tuple[str, ...] = ()
-    legacy_scope = None
     result: list[Example] = []
     turn_calls: list[ObservedCall] = []
     other_tool_called = False
@@ -247,6 +375,7 @@ def read_examples(
     origins = user_message_origins(
         envelope["state"], texts, session_id=session, is_fork=bool(meta.get("parent_session_id"))
     )
+    legacy = _LegacyHistory(folder, meta, registry, origins)
     responses = {i for exchange in iter_exchanges(messages, accessor) for i in exchange.response_indices}
     for index, message in enumerate(messages):
         if accessor.has_marker(message):
@@ -295,90 +424,42 @@ def read_examples(
                 other_tool_called = True
                 continue
             props = content.get("additional_properties", {})
+            if not isinstance(props, dict):
+                other_tool_called = True
+                continue
             approval = props.get("_approval", {})
             opid = props.get(OPERATION_ID_KEY, "")
-            if approval.get("status") in {"approval_unanswered", "reuse_approved", "bypass_approved"}:
-                # Calls excluded from learning can still make "that file" ambiguous.
+            if not isinstance(approval, dict) or not isinstance(opid, str):
                 other_tool_called = True
                 continue
-            baseline = approval.get("status") == "baseline_approved"
+            # Replayed operations are not additional targets.
+            if opid and opid in seen_operations:
+                continue
+            status = approval.get("status")
             args = _arguments(content)
-            if "authorization" in approval:
-                recorded = _recorded_example(
-                    approval["authorization"], texts, opid, content.get("call_id"), baseline=baseline, args=args
+            if status in ("approval_unanswered", "reuse_approved", "bypass_approved"):
+                observed = None
+            elif "authorization" in approval:
+                observed = _recorded_example(
+                    approval["authorization"],
+                    texts,
+                    opid,
+                    content.get("call_id"),
+                    baseline=status == "baseline_approved",
+                    args=args,
                 )
-                if recorded is None or recorded.example.id in seen_operations:
-                    continue
-                seen_operations.add(recorded.example.id)
-                result.append(recorded.example)
-                turn_calls.append(recorded)
-                continue
-            legacy = _legacy_decision(approval, resolutions.get(opid, {}))
-            if legacy is None:
-                # Do not redirect a subsequent "that file" to an earlier call.
+            else:
+                observed = legacy.observe(
+                    name, args, approval, opid, fallback_id=f"{index}.{ordinal}", turn=turn, query=query, refs=refs
+                )
+            # A real call without a usable target still makes "that file" ambiguous.
+            if observed is None:
                 other_tool_called = True
                 continue
-            # Old baseline hits had no approval.resolved event. A local tool event
-            # or a preceding locally authored user message establishes their origin.
-            local_baseline = baseline and (opid in local_operations or (refs and origins.get(refs[-1]) == session))
-            if meta.get("parent_session_id") and opid not in resolutions and not local_baseline:
+            identity = opid or observed.example.id
+            if identity in seen_operations:
                 continue
-            evidence_kind, source = legacy
-            observed = approval.get("baseline_action")
-            if observed:
-                action = json.loads(observed)
-                if action.get("version") != PARSE_VERSION:
-                    continue
-            else:
-                # Legacy records carry no physical target. Never infer historical file state
-                # from today's filesystem. Use only unambiguous shapes for candidate discovery.
-                if not isinstance(args.get("path"), str):
-                    continue
-                if name != "edit_file" and not (name == "write_file" and not args.get("overwrite")):
-                    continue
-                if legacy_scope is None:
-                    legacy_scope = _legacy_scope(meta, registry)
-                root, workspace = legacy_scope
-                path = Path(args["path"])
-                if not root or ".." in path.parts:
-                    continue
-                if path.is_absolute():
-                    try:
-                        path = path.relative_to(meta["primary_cwd"])
-                    except ValueError:
-                        continue
-                action = {
-                    "operation": "file.edit" if name == "edit_file" else "file.create",
-                    "path": path.as_posix(),
-                    "root": root,
-                    "workspace": workspace,
-                }
-            root, path, operation = action["root"], action["path"], action["operation"]
-            if not os.path.isabs(root) or not isinstance(path, str) or "*" in path or operation not in OPERATIONS:
-                continue
-            try:
-                path_pattern(path)
-            except ValueError:
-                continue
-            if opid:
-                if opid in seen_operations:
-                    continue
-                seen_operations.add(opid)
-            example = Example(
-                f"{session}:{opid or f'{index}.{ordinal}'}",
-                turn,
-                query,
-                root,
-                action["workspace"],
-                operation,
-                path,
-                source,
-                normalized_session_id(session),
-                bool(SESSION_SCOPE.search(query))
-                or (action.get("baseline_scope") == "session" and not WORKSPACE_SCOPE.search(query)),
-                refs,
-                kind=evidence_kind,
-            )
-            result.append(example)
-            turn_calls.append(_observed(example, action, args))
+            seen_operations.add(identity)
+            result.append(observed.example)
+            turn_calls.append(observed)
     return result

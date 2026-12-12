@@ -27,7 +27,13 @@ arguments, a bypass, or a previous personalized grant is not positive approval e
 Use [] when there are no suitable candidates."""
 
 
+class InvalidBaselineResponse(ValueError):
+    """Both responses for one batch violated the suggestion format."""
+
+
 def _decode_suggestions(text: str) -> list[dict]:
+    if not isinstance(text, str):
+        raise ValueError("Expected baseline suggestions as text")
     if len(text) > 256_000:
         raise ValueError("Baseline response is too large")
     lines = text.strip().splitlines()
@@ -46,11 +52,12 @@ def _decode_suggestions(text: str) -> list[dict]:
             isinstance(row, dict)
             and isinstance(row.get("call"), str)
             and isinstance(row.get("selector"), str)
+            and (row.get("quote") is None or isinstance(row["quote"], str))
             and row.get("duration") in ("once", "session", "ongoing", "inferred")
             for row in rows
         )
     ):
-        raise ValueError("Expected up to 40 baseline suggestions with call, selector and duration")
+        raise ValueError("Expected up to 40 suggestions with call, selector, duration and optional text quote")
     return rows
 
 
@@ -68,5 +75,9 @@ async def extract_batch(batch: list[Example], extract: Callable[[str], Awaitable
             return _decode_suggestions(response)
         except (ValueError, RecursionError) as error:
             if "format_feedback" in payload:
-                raise ValueError(f"Invalid baseline response after two attempts for {batch[0].id}: {error}") from error
-            payload["format_feedback"] = "Return only a JSON array with call, selector, duration and optional quote."
+                raise InvalidBaselineResponse(
+                    f"Invalid baseline response after two attempts for {batch[0].id}: {error}"
+                ) from error
+            payload["format_feedback"] = (
+                "Return only a JSON array with call, selector and duration. If present, quote must be a string or null."
+            )
