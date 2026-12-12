@@ -583,8 +583,10 @@ def terminate_process_group(process_group_id: int) -> bool:
     with contextlib.suppress(OSError):
         if process_group_id == posix_os.getpgrp():
             return False
-    if _linked_session(process_group_id) > 0:
-        return signal_process_session(process_group_id, signal.SIGTERM)
+    if _linked_session(process_group_id) > 0 and signal_process_session(process_group_id, signal.SIGTERM):
+        return True
+    # If enumeration sent nothing, signal the owned group so a live stub can
+    # still forward SIGTERM to its command.
     try:
         posix_os.killpg(process_group_id, signal.SIGTERM)
     except OSError:

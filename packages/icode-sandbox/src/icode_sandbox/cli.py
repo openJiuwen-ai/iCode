@@ -196,7 +196,8 @@ def _status(args: argparse.Namespace) -> int:
 
 
 def _resolve_session_scope(sessions_dir: Path, selector: str, store: GrantStore) -> tuple[str, str]:
-    """Resolve the canonical session ID and its saved primary working directory."""
+    """Resolve the canonical session ID and the primary used on restore."""
+    from chrys.app.cli.launch_cwd import resolve_restored_workspace
     from chrys.foundation.util.session_ids import session_short_id
     from chrys.service.state.store import AmbiguousSessionIdError, JsonFileStateStore
 
@@ -211,7 +212,8 @@ def _resolve_session_scope(sessions_dir: Path, selector: str, store: GrantStore)
         except OSError, ValueError:
             meta = None
         if meta is not None:
-            return meta.session_id, meta.primary_cwd
+            _, primary = resolve_restored_workspace(meta)
+            return meta.session_id, primary
     # Fall back to persisted grant scope keys when only sandbox state exists.
     short = cleaned.lower()
     matches = {
@@ -255,7 +257,11 @@ def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[
 def _grants(args: argparse.Namespace) -> int:
     store = GrantStore(_config_dir() / "sandbox")
     if args.revoke:
-        grant = store.revoke_persisted(args.revoke)
+        try:
+            grant = store.revoke_persisted(args.revoke)
+        except (OSError, ValueError) as exc:
+            print(f"Cannot revoke sandbox grant: {exc}", file=sys.stderr)
+            return 1
         if grant is None:
             print(f"No durable grant with id {args.revoke}", file=sys.stderr)
             return 1

@@ -253,6 +253,55 @@ def test_failed_grant_write_leaves_live_and_persisted_state_unchanged(tmp_path, 
     assert GrantStore(tmp_path / "state").paths("s1", workspace) == expected
 
 
+@pytest.mark.parametrize("kind", ["session", "workdir"])
+@pytest.mark.parametrize("action", ["add", "revoke", "revoke_persisted"])
+@pytest.mark.parametrize("problem", ["read-error", "invalid-json", "invalid-record"])
+def test_unreadable_grant_file_aborts_mutation(tmp_path, monkeypatch, kind, action, problem):
+    state = tmp_path / "state"
+    store = GrantStore(state)
+    workspace = str(tmp_path / "workspace")
+    saved = store.add("s1", kind, str(tmp_path / "saved"), workspace)
+    if action == "add":
+        store = GrantStore(state)  # A new writer has no cached copy of the existing grants.
+    path = state / ("workdirs.json" if kind == "workdir" else "sessions/s1.json")
+    valid = path.read_bytes()
+    read_text = Path.read_text
+
+    if problem == "read-error":
+
+        def fail_once(current, *args, **kwargs):
+            if current == path:
+                monkeypatch.setattr(Path, "read_text", read_text)
+                raise OSError("temporary read failure")
+            return read_text(current, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail_once)
+    elif problem == "invalid-json":
+        path.write_bytes(b'{"grants": [')
+    else:
+        raw = json.loads(valid)
+        raw["grants"].append({"id": "unparseable-record"})
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    before = path.read_bytes()
+
+    def mutate():
+        if action == "add":
+            return store.add("s1", kind, str(tmp_path / "new"), workspace)
+        if action == "revoke":
+            return store.revoke(saved.id)
+        return store.revoke_persisted(saved.id)
+
+    with pytest.raises((OSError, ValueError)):
+        mutate()
+    assert path.read_bytes() == before
+    path.write_bytes(valid)
+    assert store.paths("s1", workspace) == [saved.path]
+    changed = mutate()
+    assert changed is not None
+    expected = {saved.id, changed.id} if action == "add" else set()
+    assert {grant.id for grant in GrantStore(state).list_persisted()} == expected
+
+
 def test_once_grant_is_consumed(tmp_path: Path) -> None:
     store = GrantStore(None)
     store.add("s", "once", str(tmp_path / "f"))

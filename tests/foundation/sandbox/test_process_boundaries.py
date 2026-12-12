@@ -245,10 +245,11 @@ results['shell_output'] = shell_output
 
 
 @needs_kernel
-def test_sandbox_managed_group_has_time_to_finish_sigterm_cleanup(sandbox: Sandbox) -> None:
+@pytest.mark.parametrize("enumeration_empty", [False, True], ids=["normal", "enumeration-failed"])
+def test_sandbox_managed_group_has_time_to_finish_sigterm_cleanup(sandbox: Sandbox, enumeration_empty: bool) -> None:
     result = sandbox.run(
         r"""
-from chrys.foundation.platform.process import terminate_process_group
+from chrys.foundation.platform import process
 
 source = '''
 import signal
@@ -273,14 +274,18 @@ proc = subprocess.Popen(
 )
 try:
     assert proc.stdout.readline().strip() == 'ready'
-    assert terminate_process_group(proc.pid)
+    assert process._linked_session(proc.pid) > 0
+    if os.environ['CHRYS_TEST_EMPTY_PROCESS_LIST'] == '1':
+        process._iter_posix_process_statuses = lambda: iter(())
+    assert process.terminate_process_group(proc.pid)
     output, _ = proc.communicate(timeout=5)
     results['cleanup'] = [proc.returncode, output.strip()]
 finally:
     if proc.poll() is None:
         proc.kill()
         proc.wait(timeout=5)
-"""
+""",
+        env={"CHRYS_TEST_EMPTY_PROCESS_LIST": str(int(enumeration_empty))},
     )
     assert result["cleanup"] == [0, "cleaned up after 1 signal"]
 

@@ -1116,6 +1116,25 @@ def test_linked_group_termination_reaches_each_command_process_once(monkeypatch,
     assert sorted(delivered) == [command, child]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_linked_group_termination_reaches_stub_when_process_listing_times_out(monkeypatch):
+    stub, command = 100001, 100002
+    sent = []
+
+    def time_out(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", process_mod._iter_ps_process_statuses)
+    monkeypatch.setattr(process_mod.shutil, "which", lambda _name: "/usr/bin/ps")
+    monkeypatch.setattr(process_mod.subprocess, "run", time_out)
+    monkeypatch.setattr(process_mod.os, "killpg", lambda group, signum: sent.append((group, signum)))
+    monkeypatch.setattr(process_mod.os, "kill", lambda *_args: pytest.fail("unexpected direct PID signal"))
+
+    assert process_mod.terminate_process_group(stub)
+    assert sent == [(stub, signal.SIGTERM)]
+
+
 def _registered_windows_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[ManagedStdioProcess, asyncio.Future[bool], list[int], list[int]]:

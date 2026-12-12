@@ -106,9 +106,9 @@ When a turn is stopped, steered or replaced, pending sandbox access requests bel
 ## See what the sandbox is doing
 
 - The footer shows **🛡** while the sandbox is active and a warning when protection is degraded or unavailable. Use `icode sandbox status --session ID` to inspect a session and `icode sandbox grants --revoke ID` to revoke a saved grant.
-- `icode sandbox status` shows whether this computer supports the sandbox (and checks that it works), and whether the next start will use it. Add `--session ID` to see a session's grants and its sandbox events, which are also kept in the session's folder.
+- `icode sandbox status` shows whether this computer supports the sandbox (and checks that it works), and whether the next start will use it. Add `--session ID` to see a session's grants and its sandbox events. Working-directory grants follow the workspace that session would use on restore, and events are kept in the session's folder.
 - `icode run` and `icode workflow run` print one line saying whether the sandbox is active when it was asked for; an editor connected over ACP gets the same in the server's capabilities.
-- `icode sandbox grants` lists remembered grants; `icode sandbox grants --revoke ID` removes one.
+- `icode sandbox grants` lists remembered grants; `icode sandbox grants --revoke ID` removes one. If a grant file cannot be read or parsed, changes to that file are rejected and the file is preserved.
 - `icode sandbox probe` starts a sandboxed process and checks every boundary for real.
 - `icode run`, `icode workflow run` and each session's trajectory record a read iCode refused for a tool (`sandbox.access.denied`). An editor connected over ACP also receives `chrys/sandbox_denied`. When a command's own read is refused, the operating system answers the command directly, so only the command's error output shows it.
 - **Keep paths out of the sandbox's logs:** turn on **Sandbox: hide paths in its logs and trajectories** in **Settings → Safety** (`sandbox.files.audit.redact_paths`). The logs then hold a keyed digest instead of each path: the same path keeps the same digest, so you can still follow one through a log.

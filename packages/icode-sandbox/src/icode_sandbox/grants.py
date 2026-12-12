@@ -79,17 +79,29 @@ class GrantStore:
     def _workdir_file(self) -> Path | None:
         return None if self._dir is None else self._dir / "workdirs.json"
 
-    def _read(self, path: Path | None) -> list[Grant]:
+    def _read(self, path: Path | None, *, for_update: bool = False) -> list[Grant]:
+        """Only a missing file is an empty baseline for a durable update."""
         if path is None:
             return []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
         except OSError, ValueError:
+            if for_update:
+                raise
+            return []
+        if not isinstance(raw, dict) or not isinstance(records := raw.get("grants"), list):
+            if for_update:
+                raise ValueError(f"Invalid grant file: {path}")
             return []
         grants = []
-        for item in raw.get("grants", []) if isinstance(raw, dict) else []:
-            with contextlib.suppress(KeyError, TypeError, ValueError):
+        for item in records:
+            try:
                 grants.append(Grant(**item))
+            except (TypeError, ValueError) as exc:
+                if for_update:
+                    raise ValueError(f"Invalid grant record in {path}") from exc
         return grants
 
     def _write(self, path: Path | None, grants: list[Grant]) -> None:
@@ -130,7 +142,7 @@ class GrantStore:
     ) -> tuple[list[Grant], _FileSig]:
         """Return the written grants and their file version under the same lock."""
         with self._file_lock(path):
-            current = self._read(path)
+            current = self._read(path, for_update=True)
             updated = mutator(current)
             self._write(path, updated)
             return updated, self._file_sig(path)
@@ -232,10 +244,10 @@ class GrantStore:
             access=access,
         )
         with self._lock:
-            self._ensure_loaded(scope_key)
             if self._dir is not None and kind in _PERSISTED:
                 self._persist_add(grant)
             else:
+                self._ensure_loaded(scope_key)
                 self._grants[grant.id] = grant
         return grant
 
@@ -325,7 +337,7 @@ class GrantStore:
                 continue
             removed: list[Grant] = []
             with self._file_lock(path):
-                current = self._read(path)
+                current = self._read(path, for_update=True)
                 kept: list[Grant] = []
                 for entry in current:
                     if entry.id == grant_id:

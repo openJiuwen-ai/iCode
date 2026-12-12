@@ -30,6 +30,7 @@ from chrys.service.workspaces.registry import (
 
 if TYPE_CHECKING:
     from chrys.foundation.models.workspace import Workspace
+    from chrys.service.state.store import SessionMeta
 
 LAUNCH_CWD_MISSING_CODE = "working_dir_missing"
 
@@ -102,6 +103,14 @@ def open_launch_workspace(selector: str) -> tuple[Workspace, RegistrySnapshot, s
     return selected, snapshot, os.getcwd()
 
 
+def resolve_restored_workspace(meta: SessionMeta) -> tuple[Workspace | None, str]:
+    """Resolve the current registered workspace and primary for a saved session."""
+    workspace = WorkspaceRegistry().snapshot().session_workspace(meta.session_id)
+    if workspace is None:
+        return None, meta.primary_cwd
+    return workspace, resolve_workspace_directory(workspace.primary_cwd) or workspace.primary_cwd
+
+
 def restored_launch_roots(selector: str, *, workdir: str | None = None) -> list[str]:
     """Resolve saved settings/grant roots synchronously, before guard activation.
 
@@ -131,19 +140,17 @@ def restored_launch_roots(selector: str, *, workdir: str | None = None) -> list[
             target = resolve_workspace_directory(os.path.expanduser(workdir)) or str(
                 Path(workdir).expanduser().absolute()
             )
-        workspace = WorkspaceRegistry().snapshot().session_workspace(meta.session_id)
+        workspace, primary = resolve_restored_workspace(meta)
         if workspace is not None:
-            resolved_primary = resolve_workspace_directory(workspace.primary_cwd)
             if target is not None and not keeps_workspace_primary(
                 workspace.primary_cwd,
                 target,
-                resolved_primary=resolved_primary,
+                resolved_primary=primary,
             ):
                 return [target]
             workspace, _missing = resolve_reference_dirs(workspace)
-            primary = target or resolved_primary or workspace.primary_cwd
-            return list(dict.fromkeys((primary, *(item.path for item in workspace.working_dirs))))
-        primary = meta.primary_cwd or os.getcwd()
+            return list(dict.fromkeys((target or primary, *(item.path for item in workspace.working_dirs))))
+        primary = primary or os.getcwd()
         if target is not None and target != primary:
             return [target]
         return list(dict.fromkeys((target or primary, *meta.working_dirs)))

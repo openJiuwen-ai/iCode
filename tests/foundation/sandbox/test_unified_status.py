@@ -162,6 +162,68 @@ def test_status_session_short_id_resolves_grants_and_events(
     assert len(short_report["events"]) == 1
 
 
+@pytest.mark.parametrize("short_selector", [True, False], ids=["short-id", "full-id"])
+def test_status_session_uses_the_registered_workspace_after_move(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], short_selector: bool
+) -> None:
+    from chrys.app.cli.launch_cwd import restored_launch_roots
+    from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR, resolve_sessions_dir
+    from chrys.foundation.platform import get_platform
+    from chrys.foundation.util.session_ids import session_short_id
+    from chrys.service.workspaces.registry import WorkspaceRegistry
+    from icode_sandbox.grants import GrantStore
+    from tests.service.state._store_helpers import legacy_envelope
+
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.delenv(SESSION_ROOT_DIR_ENV_VAR, raising=False)
+    config = get_platform().config_dir
+    monkeypatch.setattr(cli, "_config_dir", lambda: config)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "throwaway child only"))
+
+    old_cwd, current_cwd = tmp_path / "old", tmp_path / "current"
+    old_cwd.mkdir()
+    current_cwd.mkdir()
+    session_id = "12345678-90ab-cdef-1234-567890abcdef"
+    short_id = session_short_id(session_id)
+    selector = short_id if short_selector else session_id
+    sessions_dir = resolve_sessions_dir(config, create=True)
+    plant_owner_only_bytes(
+        sessions_dir / f"{short_id}.json",
+        json.dumps(legacy_envelope(session_id, primary_cwd=str(old_cwd), working_dirs=[str(old_cwd)])).encode(),
+    )
+    registry = WorkspaceRegistry()
+    workspace = registry.create("Current", str(current_cwd), [])
+    registry.set_session_workspace(session_id, workspace.id)
+
+    grants = GrantStore(config / "sandbox")
+    grants.add(session_id, "workdir", str(tmp_path / "old-grant"), str(old_cwd))
+    current = grants.add("other-session", "workdir", str(tmp_path / "current-grant"), str(current_cwd))
+    own = grants.add(session_id, "session", str(tmp_path / "session-grant"), str(old_cwd))
+
+    assert restored_launch_roots(selector) == [str(current_cwd.resolve())]
+    assert cli.main(["status", "--session", selector, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["session"] == session_id
+    assert {grant["id"] for grant in report["grants"]} == {current.id, own.id}
+
+
+def test_grants_cli_reports_revocation_blocked_by_corrupt_store(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    path = tmp_path / "sandbox" / "workdirs.json"
+    path.parent.mkdir()
+    corrupt = b'{"grants": ['
+    path.write_bytes(corrupt)
+
+    assert cli.main(["grants", "--revoke", "saved-id"]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "Cannot revoke sandbox grant" in output.err
+    assert path.read_bytes() == corrupt
+
+
 def test_status_session_ambiguous_short_id_does_not_guess_from_grants(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
