@@ -1336,6 +1336,39 @@ async def test_legacy_rejection_cannot_establish_a_human_decision(session, tmp_p
     model.assert_not_awaited()
 
 
+@pytest.mark.parametrize("status", ["reuse_approved", "bypass_approved"])
+@pytest.mark.parametrize(
+    ("instruction", "withdraw"),
+    [
+        ("以后编辑那个文件先问我", False),
+        ("以后编辑 A.md 先问我", True),
+        ("以后编辑 B.md 先问我", False),
+    ],
+)
+async def test_mixed_approvals_require_an_explicit_baseline_path(session, tmp_path, status, instruction, withdraw):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "A.md", path_pattern("A.md"), "candidate", ("prior",))
+    store.propose([rule])
+    store.activate(rule.id)
+    _record_decision(
+        history, tmp_path, [Message("user", ["Edit both files"])], path="A.md", source="baseline", decision="approved"
+    )
+    other = Content.from_function_call("second", "edit_file", arguments={"path": "B.md"})
+    other.additional_properties["_approval"] = {"status": status}
+    history.messages.append(Message("assistant", [other]))
+    history.insert_turn_marker()
+    history.messages.append(Message("user", [instruction]))
+
+    rows = await _replay(config, folder, history)
+    ((current, _, count),) = store.review()
+    assert current.state == ("revoked" if withdraw else "active")
+    assert count == int(withdraw)
+    assert [row.kind for row in rows] == (["baseline", "negative"] if withdraw else ["baseline"])
+    assert {row.path for row in rows} == {"A.md"}
+    model.assert_not_awaited()
+
+
 def test_ignored_legacy_refusal_does_not_redirect_a_followup(session, tmp_path):
     _, folder, history, _ = session
     history.messages.extend(

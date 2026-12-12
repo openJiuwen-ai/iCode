@@ -125,6 +125,8 @@ To stop using a shared rule in just one session, append `--session SESSION_ID` t
 
 In your next message after an edit, you can also say “Ask me before editing `docs/guide.md` again.” **A request in chat takes effect only after iCode recognizes and saves it during learning.** By default, you need to run `learn` manually. Even with automatic learning on, the next operation may happen first. Check with `list` and use `revoke` if the rule is still active.
 
+If a personalized rule allowed an edit to `A.md` and a remembered approval or BYPASS mode allowed an edit to `B.md` in the same turn, name the file explicitly. Say “Ask me before editing `A.md` again.” Saying “that file” alone will not revoke any rule.
+
 If you reject or edit a request in the approval dialog, the next round of learning may withdraw suggestions or rules that match the original request. A timeout, cancellation or failed approval request blocks that call without changing your rules or suggestions.
 
 Older sessions may record both a timeout and a refusal as a user rejection. When the saved call lacks a structured authorization record, learning ignores that rejection. Use `revoke` to withdraw a rule directly.

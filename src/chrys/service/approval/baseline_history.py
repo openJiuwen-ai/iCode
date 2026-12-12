@@ -297,10 +297,9 @@ def read_examples(
             props = content.get("additional_properties", {})
             approval = props.get("_approval", {})
             opid = props.get(OPERATION_ID_KEY, "")
-            if approval.get("status") == "approval_unanswered":
+            if approval.get("status") in {"approval_unanswered", "reuse_approved", "bypass_approved"}:
+                # Calls excluded from learning can still make "that file" ambiguous.
                 other_tool_called = True
-                continue
-            if approval.get("status") in {"reuse_approved", "bypass_approved"}:
                 continue
             baseline = approval.get("status") == "baseline_approved"
             args = _arguments(content)
