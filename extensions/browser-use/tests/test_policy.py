@@ -141,7 +141,10 @@ def test_literal_loopback_and_private_targets_are_blocked(url: str) -> None:
 
 def test_allowed_origins_open_only_the_listed_local_testbed() -> None:
     allowed = frozenset({"http://127.0.0.1:8765"})
-    check_navigation_url("http://127.0.0.1:8765/l1-form", allowed)
+    assert check_navigation_url("http://127.0.0.1:8765/l1-form", allowed) is None
+    assert check_navigation_url("https://EXAMPLE.org./path", allowed) == "example.org"
+    assert check_navigation_url("https://1.1.1.1/", allowed) is None
+    assert check_navigation_url("https://0x08080808/", allowed) == "0x08080808"
     with pytest.raises(BrowserError) as exc_info:
         check_navigation_url("http://127.0.0.1:8766/", allowed)
     assert exc_info.value.code == "blocked"

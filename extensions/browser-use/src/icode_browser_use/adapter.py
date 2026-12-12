@@ -18,7 +18,13 @@ from typing import Annotated
 from chrys.extensions import Extension, ToolContext, ToolError, TurnContext
 
 from . import protocol as p
-from .egress import render_action_outcome, render_query_outcome, render_read_outcome, render_turn_context
+from .egress import (
+    published_rows,
+    render_action_outcome,
+    render_query_outcome,
+    render_read_outcome,
+    render_turn_context,
+)
 from .policy import TOOL_SPECS, BrowserConfig, Owner, check_navigation_url, resolve_owner
 from .runtime import DriverFactory, registry
 from .screenshots import save_screenshot
@@ -70,7 +76,15 @@ async def _gate[T](
             check_navigation_url(url, registry.config.allowed_origins)
 
         async def _run(driver: p.BrowserDriver) -> str:
-            return render(await op(driver), spec.max_tokens)
+            outcome = await op(driver)
+            result = render(outcome, spec.max_tokens)
+            if isinstance(outcome, p.ActionOutcome) or (
+                isinstance(outcome, p.ReadOutcome) and outcome.mode == "snapshot"
+            ):
+                state = outcome.state
+                if state.baseline is not None and state.dialog is None and not state.observation_notes:
+                    state.baseline.rows = published_rows(state, result)
+            return result
 
         return await registry.run(owner, _run, lazy_start=bool(url), allow_dialog=spec.allowed_with_dialog)
 

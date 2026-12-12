@@ -23,6 +23,7 @@ from icode_browser_use.protocol import (
     StepReport,
     TabAction,
     TabInfo,
+    ViewBaseline,
     ViewElement,
 )
 
@@ -123,8 +124,9 @@ class FakeDriver:
                     tabs=(TabInfo("t1", "Demo Page", url, active=True),),
                     elements=(
                         ViewElement("e1", "textbox", "Email", region="Sign In"),
-                        ViewElement("e2", "button", "Continue", region="Sign In", changed=True),
+                        ViewElement("e2", "button", "Continue", region="Sign In"),
                     ),
+                    baseline=ViewBaseline(),
                     headings=("Sign In",),
                 )
             return self.next_outcome or ActionOutcome(state=self.state)

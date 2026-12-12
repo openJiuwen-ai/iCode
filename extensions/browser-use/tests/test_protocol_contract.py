@@ -29,6 +29,7 @@ from icode_browser_use import adapter, extension
 from icode_browser_use import runtime as runtime_mod
 from icode_browser_use import screenshots as screenshots_mod
 from icode_browser_use.egress import (
+    published_rows,
     render_action_outcome,
     render_query_outcome,
     render_read_outcome,
@@ -524,13 +525,17 @@ def test_changed_rows_follow_published_views_per_document() -> None:
         )
 
     first = page("Next", tab.baseline)
-    assert "*[e" not in render_action_outcome(ActionOutcome(first), 4000)
+    initial = render_action_outcome(ActionOutcome(first), 4000)
+    assert "*[e" not in initial and tab.baseline.rows is None
+    tab.baseline.rows = published_rows(first, initial)
     changed = page("Submit", tab.baseline)
     render_read_outcome(ReadOutcome(changed, mode="text", text="Submit"), 4000)
     other = page("Submit", ViewBaseline())
     assert "*[e" not in render_read_outcome(ReadOutcome(other), 4000)
     out = render_action_outcome(ActionOutcome(changed), 4000)
     assert '*[e1] button "Submit"' in out and "*[e2]" not in out
+    assert render_action_outcome(ActionOutcome(changed), 4000) == out
+    tab.baseline.rows = published_rows(changed, out)
     assert "*[e" not in render_read_outcome(ReadOutcome(changed), 4000)
     tab.apply_main_frame_nav({"url": "https://example.test/new"})
     assert "*[e" not in render_action_outcome(ActionOutcome(page("Next", tab.baseline)), 4000)
@@ -544,6 +549,8 @@ def test_omitted_rows_are_new_when_first_shown() -> None:
     )
     short = render_read_outcome(ReadOutcome(page, max_chars=300), 4000)
     assert "[e25]" not in short
+    assert page.baseline is not None
+    page.baseline.rows = published_rows(page, short)
     expanded = render_read_outcome(ReadOutcome(page, max_chars=3500), 4000)
     assert "*[e25]" in expanded and "*[e1]" not in expanded
 
@@ -557,7 +564,8 @@ def test_three_section_envelope_inline_tabs_and_query_json_pagination() -> None:
             TabInfo("t2", "Promo", "https://shop.test/promo", active=False),
         ),
         dialog=DialogInfo("confirm", "Confirm order?"),
-        elements=(ViewElement("e5", "button", "Confirm", states=("focused",), region="Modal", changed=True),),
+        elements=(ViewElement("e5", "button", "Confirm", states=("focused",), region="Modal"),),
+        baseline=ViewBaseline(rows=frozenset()),
         offscreen_count=17,
     )
     header = render_state_header(state)
@@ -750,7 +758,10 @@ async def test_owner_policy_end_to_end_and_screenshot_lifetimes(
 
     assert await adapter.browser_state(_turn_ctx(tmp_path, invocation_id="t-1")) is None
     res1 = await adapter.browser_goto(turn1, url="https://example.com")
-    assert "[STATE] url=https://example.com" in res1 and '*[e2] button "Continue"' in res1
+    assert "[STATE] url=https://example.com" in res1 and '[e2] button "Continue"' in res1
+    assert "*[e" not in res1
+    baseline = _clean_runtime[0].state.baseline
+    assert baseline and baseline.rows is not None and len(baseline.rows) == 2
 
     # Switching the agent profile mid-session keeps the same browser (login and form state survive).
     ctx_text = await adapter.browser_state(_turn_ctx(tmp_path, invocation_id="t-2"))

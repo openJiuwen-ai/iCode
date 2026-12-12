@@ -112,7 +112,6 @@ class ViewElement:
     value: str = ""
     states: tuple[str, ...] = ()
     region: str = ""
-    changed: bool = False
     control: str = ""
 
 

@@ -189,17 +189,10 @@ def _legacy_ipv4(host: str) -> ipaddress.IPv4Address | None:
     return ipaddress.IPv4Address(value)
 
 
-def _literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    try:
-        return ipaddress.ip_address(host)
-    except ValueError:
-        return _legacy_ipv4(host)
-
-
-def check_navigation_url(url: str, allowed_origins: frozenset[str]) -> None:
+def check_navigation_url(url: str, allowed_origins: frozenset[str]) -> str | None:
     """Reject non-HTTP(S) URLs and literal loopback/private targets before any browser work.
 
-    Hostnames pass here; resolving them (DNS) and intercepting redirects is the driver's job.
+    Return the hostname requiring DNS checks, or None when no lookup is needed.
     Origins listed in ``allowed_origins`` (e.g. a local testbed) bypass the private-address check.
     """
     try:
@@ -213,7 +206,14 @@ def check_navigation_url(url: str, allowed_origins: frozenset[str]) -> None:
         raise BrowserError("blocked", "Only absolute http(s) URLs can be opened.")
     origin = _canonical_origin(scheme, host, port)
     if origin in allowed_origins or any(normalize_origin(entry) == origin for entry in allowed_origins):
-        return
-    ip = _literal_ip(host)
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        dns_host = None
+    except ValueError:
+        # Screen legacy IPv4 spellings locally without bypassing the driver's resolver.
+        ip = _legacy_ipv4(host)
+        dns_host = host
     if host == "localhost" or host.endswith(".localhost") or (ip is not None and not ip.is_global):
         raise BrowserError("blocked", f"Navigation to loopback or private host {host!r} is blocked.")
+    return dns_host

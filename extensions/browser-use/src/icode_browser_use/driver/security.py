@@ -9,16 +9,14 @@ import contextlib
 import ipaddress
 import socket
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
-from ..policy import check_navigation_url, normalize_origin
+from ..policy import check_navigation_url
 from ..protocol import BrowserError, ErrorCode, PageState
 
 if TYPE_CHECKING:
     from ..cdp import CDPClient
     from .tabs import TabState
 
-_DEFAULT_PORTS = {"http": 80, "https": 443}
 _CHALLENGE_INTERSTITIAL_MAX_ELEMENTS = 25
 _CHALLENGE_MARKERS = (
     "access denied",
@@ -59,37 +57,11 @@ def classify_navigation_warning(state: PageState) -> str:
     return ""
 
 
-def _is_allowed_origin(url: str, allowed_origins: frozenset[str]) -> bool:
-    try:
-        parts = urlsplit(url)
-        host = (parts.hostname or "").rstrip(".").lower()
-        port = parts.port
-    except ValueError:
-        return False
-    scheme = parts.scheme.lower()
-    if scheme not in _DEFAULT_PORTS or not host:
-        return False
-    formatted_host = f"[{host}]" if ":" in host else host
-    origin = (
-        f"{scheme}://{formatted_host}"
-        if port is None or port == _DEFAULT_PORTS[scheme]
-        else f"{scheme}://{formatted_host}:{port}"
-    )
-    return origin in allowed_origins or any(normalize_origin(entry) == origin for entry in allowed_origins)
-
-
 async def check_url_and_dns(url: str, allowed_origins: frozenset[str]) -> None:
-    """Validate *url* synchronously via policy, then resolve DNS and block non-global IP addresses."""
-    check_navigation_url(url, allowed_origins)
-    if _is_allowed_origin(url, allowed_origins):
+    """Apply navigation policy before resolving any hostname it requires us to check."""
+    host = check_navigation_url(url, allowed_origins)
+    if host is None:
         return
-    parts = urlsplit(url)
-    host = (parts.hostname or "").rstrip(".").lower()
-    try:
-        ipaddress.ip_address(host)
-        return  # Literal global IP already verified by check_navigation_url.
-    except ValueError:
-        pass
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)

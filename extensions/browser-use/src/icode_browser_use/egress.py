@@ -174,17 +174,15 @@ def _view_rows(state: p.PageState) -> list[str]:
     rows = []
     for el in state.elements:
         row = _render_element(el)
-        changed = el.changed or (previous is not None and row not in previous)
+        changed = previous is not None and row not in previous
         rows.append(("*" if changed else "") + row)
     return rows
 
 
-def _publish_view(state: p.PageState, rows: list[str], rendered: str) -> str:
-    # _fit may render several candidates. Only the final envelope advances this document.
-    if state.baseline is not None and state.dialog is None and not state.observation_notes:
-        shown = set(rendered.splitlines())
-        state.baseline.rows = frozenset(row.removeprefix("*") for row in rows if row in shown)
-    return rendered
+def published_rows(state: p.PageState, rendered: str) -> frozenset[str]:
+    """Only complete element lines in the delivered view can form the next comparison set."""
+    shown = set(rendered.splitlines())
+    return frozenset(row.removeprefix("*") for row in _view_rows(state) if row in shown)
 
 
 def render_view_section(
@@ -223,13 +221,12 @@ def render_action_outcome(
         sections.append("[WARNING] Use a fresh ref below. Continue from the failed step only after checking progress.")
     prefix = "\n".join(sections)
     rows = _view_rows(outcome.state)
-    rendered = _fit(
+    return _fit(
         lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=chars, rows=rows)}",
         max_view_chars,
         max_tokens,
         floor=120,
     )
-    return _publish_view(outcome.state, rows, rendered)
 
 
 def _raw_prefix_for_clean_limit(raw: str, limit: int) -> int:
@@ -258,7 +255,7 @@ def render_read_outcome(outcome: p.ReadOutcome, max_tokens: int) -> str:
             out = f"{hdr}\n{view}"
             return out[: max(1, chars - 1)] + "…" if len(out) > chars else out
 
-        return _publish_view(outcome.state, rows, _fit(_snap, outcome.max_chars, max_tokens, floor=200))
+        return _fit(_snap, outcome.max_chars, max_tokens, floor=200)
 
     raw = outcome.text
     total = max(outcome.total_chars, outcome.offset + len(raw))
