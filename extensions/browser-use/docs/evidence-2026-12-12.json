@@ -1,0 +1,547 @@
+{
+  "date": "2026-12-12",
+  "commit": "f99d01a97292d08a5cefcca3caaf28cb786ce560",
+  "platform": "Windows x64",
+  "chrome": "158.0.8127.109",
+  "python": "3.14.10",
+  "uv": "0.13.7",
+  "node": "24.21.0",
+  "plugin": "0.2.0",
+  "headless": true,
+  "post_run_snapshot": {
+    "chrome_exe_with_icode_chrome_profile_in_command_line": 0,
+    "matching_temp_directories_created_between_112331_and_113305_local": 19,
+    "scope": "Two separate post-run observations. Name and creation time do not establish exclusive ownership. No manual deletion."
+  },
+  "scope": "Local testbed only. No LLM, production site, paid judge or cloud benchmark. Ports, absolute paths, PIDs and screenshots omitted.",
+  "overlapping_runs": {
+    "tier0": {
+      "mode": "tier0",
+      "passed": false,
+      "summary": {
+        "passed": 0,
+        "total": 1,
+        "duration_s": 307.92
+      },
+      "metadata": {},
+      "cases": [
+        {
+          "name": "tier0_pytest",
+          "passed": false,
+          "status": "failed",
+          "detail": "FAILED extensions\\browser-use\\tests\\test_testbed_and_gate.py::test_icode_cli_entrypoint_and_judge_cmd_validation | FAILED extensions\\browser-use\\tests\\test_testbed_and_gate.py::test_gate_tracks_step_error_codes_isolates_judge_timeout_and_preserves_timeout_evidence | 6 failed, 150 passed in 282.74s (0:04:42)",
+          "steps": 0,
+          "score": null,
+          "duration_s": 307.92,
+          "metrics": {}
+        }
+      ]
+    },
+    "default_tier1": {
+      "exit": 1,
+      "stage": "l4 finally registry.close",
+      "error": "BrowserError: slot remains reserved until exit is confirmed",
+      "report_written": false
+    },
+    "separate_diagnostics_during_tier0": {
+      "l1_to_l3": "close could not confirm exit",
+      "l4": "expected >=20 fast assets served, got 16",
+      "sample_at_late_cleanup": {
+        "root_returncode": 1,
+        "job_alive": false,
+        "job_pids": [],
+        "rundown_handles": 1,
+        "later_exit_confirmed": true
+      }
+    }
+  },
+  "serial_monitored": {
+    "source": "sys.monitoring PY_RETURN on adapter tools and CDPClient.send. Successful returns only. CDP counters reset after each observed tool return. Elapsed from case invocation, including setup, not individual latency.",
+    "columns": [
+      "tool",
+      "elapsed_s",
+      "result_chars",
+      "rendered_ref_lines",
+      "starred_ref_lines",
+      "full_ax_tree",
+      "dom_snapshot"
+    ],
+    "cases": {
+      "l2": {
+        "result": {
+          "name": "tier1_l2",
+          "passed": true,
+          "status": "passed",
+          "detail": "answer=ALPHA-F574A2 verified",
+          "steps": 5,
+          "duration_s": 6.599
+        },
+        "observations": [
+          [
+            "browser_goto",
+            2.147,
+            231,
+            2,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            3.022,
+            356,
+            3,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            4.066,
+            507,
+            3,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_read",
+            4.097,
+            291,
+            0,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_close",
+            6.688,
+            15,
+            0,
+            0,
+            0,
+            0
+          ]
+        ]
+      },
+      "l3": {
+        "result": {
+          "name": "tier1_l3",
+          "passed": true,
+          "status": "passed",
+          "detail": "cart=P167 sku='SKU\\xa0-042' verified",
+          "steps": 7,
+          "duration_s": 6.611
+        },
+        "observations": [
+          [
+            "browser_goto",
+            2.629,
+            3506,
+            50,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            3.217,
+            3667,
+            49,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            3.59,
+            3533,
+            48,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_query",
+            3.6,
+            353,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            "browser_act",
+            3.968,
+            3632,
+            52,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_query",
+            3.978,
+            428,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            "browser_close",
+            6.634,
+            15,
+            0,
+            0,
+            0,
+            0
+          ]
+        ]
+      },
+      "l1": {
+        "result": {
+          "name": "tier1_l1",
+          "passed": true,
+          "status": "passed",
+          "detail": "receipt=REC-001 verified; drop=1 verified",
+          "steps": 13,
+          "duration_s": 5.036
+        },
+        "observations": [
+          [
+            "browser_goto",
+            1.906,
+            810,
+            14,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            2.605,
+            1124,
+            14,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            2.622,
+            213,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            "browser_dialog",
+            2.747,
+            923,
+            15,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            2.77,
+            960,
+            15,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_read",
+            2.796,
+            331,
+            0,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_goto",
+            3.127,
+            820,
+            14,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            3.355,
+            902,
+            14,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            3.392,
+            223,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            "browser_dialog",
+            3.526,
+            886,
+            15,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            3.551,
+            925,
+            15,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_close",
+            5.043,
+            15,
+            0,
+            0,
+            0,
+            0
+          ]
+        ]
+      },
+      "l4": {
+        "result": {
+          "name": "tier1_l4",
+          "passed": true,
+          "status": "passed",
+          "detail": "code=VERIFY-8429 verified",
+          "steps": 9,
+          "duration_s": 5.119
+        },
+        "observations": [
+          [
+            "browser_goto",
+            1.799,
+            144,
+            1,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_goto",
+            2.431,
+            300,
+            3,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_read",
+            2.444,
+            272,
+            0,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_screenshot",
+            2.562,
+            288,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            "browser_act",
+            2.718,
+            356,
+            3,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            3.298,
+            390,
+            3,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_tabs",
+            3.387,
+            298,
+            2,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_act",
+            3.522,
+            458,
+            3,
+            0,
+            1,
+            1
+          ],
+          [
+            "browser_close",
+            5.133,
+            15,
+            0,
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    }
+  },
+  "serial_default_tier1": {
+    "summary": {
+      "passed": 4,
+      "skipped": 0,
+      "total": 4
+    },
+    "cases": [
+      {
+        "name": "tier1_l4",
+        "passed": true,
+        "status": "passed",
+        "detail": "code=VERIFY-8429 verified",
+        "steps": 9,
+        "duration_s": 11.578
+      },
+      {
+        "name": "tier1_l1",
+        "passed": true,
+        "status": "passed",
+        "detail": "receipt=REC-001 verified; drop=1 verified",
+        "steps": 13,
+        "duration_s": 6.358
+      },
+      {
+        "name": "tier1_l2",
+        "passed": true,
+        "status": "passed",
+        "detail": "answer=ALPHA-F574A2 verified",
+        "steps": 5,
+        "duration_s": 5.04
+      },
+      {
+        "name": "tier1_l3",
+        "passed": true,
+        "status": "passed",
+        "detail": "cart=P167 sku='SKU\\xa0-042' verified",
+        "steps": 7,
+        "duration_s": 7.447
+      }
+    ]
+  },
+  "serial_pytest": {
+    "duration_s": 167.27,
+    "passed": 151,
+    "failed": 5,
+    "skipped": 0,
+    "failures": [
+      {
+        "name": "test_start_navigate_close_and_terminate[chrome]",
+        "seconds": 9.288,
+        "assertion": "assert not True"
+      },
+      {
+        "name": "test_close_makes_an_inflight_operation_finish_promptly[chrome]",
+        "seconds": 8.164,
+        "assertion": "TimeoutError"
+      },
+      {
+        "name": "test_unexpected_death_is_pushed_once_on_the_event_loop_thread[chrome]",
+        "seconds": 9.42,
+        "assertion": "assert []"
+      },
+      {
+        "name": "test_chrome_closed_loop_leaves_zero_orphan_process_and_removes_temp_profile",
+        "seconds": 10.087,
+        "assertion": "assert not True"
+      },
+      {
+        "name": "test_gate_tracks_step_error_codes_isolates_judge_timeout_and_preserves_timeout_evidence",
+        "seconds": 3.649,
+        "assertion": "assert (0 == 7)"
+      }
+    ]
+  },
+  "synthetic_controls": {
+    "not_task_scores": true,
+    "empty_object_per_trajectory": {
+      "method": "run_bu_benchmark on BU_SUBSET_IDS, skip_preflight=True, runner returns one successful fixture per id with events.jsonl containing just {}, judge callback returns 40",
+      "observed": {
+        "passed": true,
+        "evidence_complete": true,
+        "mean_steps": 0,
+        "judged": 8
+      }
+    },
+    "load_bu_tasks_full_unique_synthetic_ids": {
+      "20": "accepted",
+      "200": "rejected"
+    },
+    "judge_command_no_sleep": {
+      "method": "_invoke_judge_cmd using sys.executable -c to print a fixed JSON score of 60",
+      "columns": [
+        "budget_s",
+        "wall_s",
+        "status"
+      ],
+      "runs": [
+        [
+          0.3,
+          0.392,
+          "judge_timeout"
+        ],
+        [
+          0.3,
+          0.305,
+          "judged"
+        ],
+        [
+          0.3,
+          0.383,
+          "judge_timeout"
+        ],
+        [
+          5,
+          0.323,
+          "judged"
+        ],
+        [
+          5,
+          0.279,
+          "judged"
+        ],
+        [
+          5,
+          0.318,
+          "judged"
+        ]
+      ]
+    }
+  }
+}
