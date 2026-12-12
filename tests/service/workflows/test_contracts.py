@@ -130,3 +130,29 @@ def test_manifest_rejects_non_finite_backoff_and_timeout(bad_value: int | float)
     manifest_timeout["nodes"][0]["timeout"] = bad_value
     with pytest.raises(ManifestError, match="timeout"):
         GraphSpec.from_manifest(manifest_timeout)
+
+
+def test_manifest_rejects_invalid_switch_edge_fields() -> None:
+    from chrys.service.workflows.graph import GraphSpec, ManifestError
+    from chrys.service.workflows.sdk import WorkflowBuilder
+
+    builder = WorkflowBuilder("wf")
+    first = builder.python("first", lambda value: value)
+    second = builder.python("second", lambda value: value)
+    builder.start(first)
+    builder.edge(first, second)
+    builder.output(second)
+
+    workflow = builder.build()
+
+    manifest_neg = workflow.manifest()
+    manifest_neg["edges"][0]["conditional"] = True
+    manifest_neg["edges"][0]["switch"] = {"group": "g1", "position": -1, "default": False}
+    with pytest.raises(ManifestError, match=r"edge\.switch\.position"):
+        GraphSpec.from_manifest(manifest_neg)
+
+    manifest_bad_default = workflow.manifest()
+    manifest_bad_default["edges"][0]["conditional"] = True
+    manifest_bad_default["edges"][0]["switch"] = {"group": "g1", "position": None, "default": "true"}
+    with pytest.raises(ManifestError, match=r"edge\.switch\.default"):
+        GraphSpec.from_manifest(manifest_bad_default)

@@ -269,10 +269,15 @@ def _edge_from(raw: Mapping[str, Any]) -> EdgeSpec:
             raise ManifestError("edge.switch must be an object or null.")
         group = _string(switch, "group")
         raw_position = switch.get("position")
-        if raw_position is not None and (isinstance(raw_position, bool) or not isinstance(raw_position, int)):
-            raise ManifestError("edge.switch.position must be an int or null.")
+        if raw_position is not None and (
+            isinstance(raw_position, bool) or not isinstance(raw_position, int) or raw_position < 0
+        ):
+            raise ManifestError("edge.switch.position must be a non-negative int or null.")
         position = raw_position
-        default = switch.get("default") is True
+        raw_default = switch.get("default", False)
+        if not isinstance(raw_default, bool):
+            raise ManifestError("edge.switch.default must be a bool.")
+        default = raw_default
         if default == (position is not None):
             raise ManifestError("edge.switch must be either a positioned case or the default.")
     conditional = raw.get("conditional")
