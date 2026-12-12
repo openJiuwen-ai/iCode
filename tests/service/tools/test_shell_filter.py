@@ -549,6 +549,11 @@ def test_safe_readonly_allows_ruff_check_only() -> None:
     assert not is_safe_readonly_command("ruff check --add-noqa src")
     assert not is_safe_readonly_command("ruff check --output-file report.txt src")
     assert not is_safe_readonly_command("ruff format src")
+    assert is_safe_readonly_command("ruff format --check -- src")
+    assert is_safe_readonly_command("ruff format --diff -- src")
+    assert not is_safe_readonly_command("ruff format src -- --check")
+    assert not is_safe_readonly_command("ruff format src -- --diff")
+    assert not is_safe_readonly_command("ruff format -- --check src")
 
 
 def test_safe_readonly_allows_pip_readonly_inspection() -> None:

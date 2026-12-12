@@ -36,6 +36,7 @@ _RUFF_MUTATING_ARGS = frozenset({"--fix", "--fix-only", "--add-noqa", "--unsafe-
 _RUFF_MUTATING_PREFIXES = ("--fix=", "--fix-only=", "--add-noqa=", "--unsafe-fixes=")
 _RUFF_NO_CACHE_ARGS = frozenset({"--no-cache", "-n"})
 _RUFF_NON_FIXING_CHECK_ARGS = frozenset({"--no-fix", "--diff"})
+_RUFF_NON_WRITING_FORMAT_ARGS = frozenset({"--check", "--diff"})
 _UNIQ_OPTIONS_NO_VALUE = frozenset(
     {
         "-c",
@@ -94,10 +95,6 @@ _XARGS_OPTION_PREFIXES_WITH_VALUE = (
 )
 
 
-def _has_arg(args: list[str], value: str) -> bool:
-    return value in args
-
-
 def _has_arg_with_prefix(args: list[str], prefixes: tuple[str, ...]) -> bool:
     return any(any(arg.startswith(prefix) for prefix in prefixes) for arg in args)
 
@@ -136,7 +133,7 @@ def _is_safe_ruff(args: list[str]) -> bool:
             sub_args, _RUFF_NON_FIXING_CHECK_ARGS
         )
     if subcommand == "format":
-        return _has_arg(sub_args, "--check") or _has_arg(sub_args, "--diff")
+        return _has_any_ruff_arg(sub_args, _RUFF_NON_WRITING_FORMAT_ARGS)
     return False
 
 
