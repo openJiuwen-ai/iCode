@@ -29,6 +29,7 @@ from chrys.service.mcp.owned import LOCAL_HTTP_FAILURE_ERROR_DATA, MCPStreamable
 from chrys.service.profiles.agents.schema import MCPServerConfig
 from tests.service.mcp._helpers import block_import
 from tests.support.gc_isolation import earlier_tests_heap_frozen
+from tests.support.loopback_http import LOOPBACK_TIMEOUT, assert_certificate_verification_failed
 
 # ---------------------------------------------------------------------------
 # _chrys_streamable_http_client — POST-failure wake-up and stock-client fallbacks
@@ -551,7 +552,7 @@ class TestHTTPMCPToolTransport:
         ):
             monkeypatch.setenv("HTTP_PROXY", proxy.url)
 
-            control = httpx.AsyncClient(timeout=1)
+            control = httpx.AsyncClient(timeout=LOOPBACK_TIMEOUT)
             try:
                 proxied = await control.get(f"{origin.url}/mcp")
             finally:
@@ -559,7 +560,7 @@ class TestHTTPMCPToolTransport:
 
             client = self._new_tool(bypass_proxy=True)._build_httpx_client()
             try:
-                bypassed = await client.get(f"{origin.url}/mcp")
+                bypassed = await client.get(f"{origin.url}/mcp", timeout=LOOPBACK_TIMEOUT)
             finally:
                 await client.aclose()
 
@@ -570,34 +571,25 @@ class TestHTTPMCPToolTransport:
 
     async def test_verify_ssl_false_accepts_self_signed_https(
         self,
-        monkeypatch: pytest.MonkeyPatch,
-        clear_proxy_env,
+        direct_route,
         local_http_server,
         self_signed_server_ssl_context,
     ) -> None:
         """The MCP-owned httpx client threads verify=False into actual TLS handshakes."""
         import httpx
 
-        clear_proxy_env()
-        monkeypatch.setenv("NO_PROXY", "*")
-
         async with local_http_server(
             b"self-signed",
             scheme="https",
             ssl_context=self_signed_server_ssl_context,
         ) as server:
-            verifying = self._new_tool(request_timeout=1)._build_httpx_client()
-            try:
-                with pytest.raises(httpx.ConnectError):
-                    await verifying.get(f"{server.url}/mcp")
-            finally:
-                await verifying.aclose()
+            async with self._new_tool()._build_httpx_client() as verifying:
+                with pytest.raises(httpx.ConnectError) as info:
+                    await verifying.get(f"{server.url}/mcp", timeout=LOOPBACK_TIMEOUT)
+                assert_certificate_verification_failed(info.value)
 
-            client = self._new_tool(verify_ssl=False)._build_httpx_client()
-            try:
-                response = await client.get(f"{server.url}/mcp")
-            finally:
-                await client.aclose()
+            async with self._new_tool(verify_ssl=False)._build_httpx_client() as client:
+                response = await client.get(f"{server.url}/mcp", timeout=LOOPBACK_TIMEOUT)
 
         assert response.text == "self-signed"
         assert server.hits == ["GET /mcp HTTP/1.1"]
