@@ -156,3 +156,35 @@ def test_manifest_rejects_invalid_switch_edge_fields() -> None:
     manifest_bad_default["edges"][0]["switch"] = {"group": "g1", "position": None, "default": "true"}
     with pytest.raises(ManifestError, match=r"edge\.switch\.default"):
         GraphSpec.from_manifest(manifest_bad_default)
+
+
+@pytest.mark.parametrize("bad_version", [True, 1.0])
+def test_manifest_rejects_non_int_schema_version(bad_version: object) -> None:
+    builder = WorkflowBuilder("wf")
+    node = builder.python("step", lambda value: value)
+    builder.start(node)
+    builder.output(node)
+
+    manifest = builder.build().manifest()
+    manifest["schema_version"] = bad_version
+    with pytest.raises(ManifestError, match="schema_version"):
+        GraphSpec.from_manifest(manifest)
+
+
+@pytest.mark.parametrize("bad_policy", [["fail"], {"policy": "fail"}, None, 123])
+def test_manifest_rejects_unhashable_or_non_str_loop_on_exhausted(bad_policy: object) -> None:
+    builder = WorkflowBuilder("wf")
+    loop = builder.loop(
+        "retry_loop",
+        lambda scope: (scope.python("step", lambda value: value),) * 2,
+        lambda value: True,
+        1,
+    )
+    builder.start(loop)
+    builder.output(loop)
+
+    manifest = builder.build().manifest()
+    loop_node = next(node for node in manifest["nodes"] if node["id"] == "retry_loop")
+    loop_node["loop"]["on_exhausted"] = bad_policy
+    with pytest.raises(ManifestError, match="on_exhausted"):
+        GraphSpec.from_manifest(manifest)
