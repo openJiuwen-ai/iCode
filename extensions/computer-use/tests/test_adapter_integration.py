@@ -1,0 +1,211 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""End-to-end tests of all 7 tools + computer_state context through ``chrys.extensions``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from chrys.extensions import ToolContext, ToolError, TurnContext
+from fake_driver import FakeDriver
+
+from icode_computer_use.adapter import (
+    computer_act,
+    computer_app,
+    computer_clipboard,
+    computer_close,
+    computer_list_apps,
+    computer_observe,
+    computer_state,
+    computer_wait,
+    configure_driver_factory,
+    reset_runtime_for_testing,
+)
+from icode_computer_use.policy import ComputerConfig
+
+
+@pytest.fixture(autouse=True)
+def _clean_runtime() -> object:
+    yield
+    reset_runtime_for_testing()
+
+
+async def test_all_seven_tools_and_turn_context_roundtrip(tmp_path: Path) -> None:
+    drv = FakeDriver()
+    cfg = ComputerConfig(lease_dir=str(tmp_path / "lease"), session_idle_seconds=0.0)
+    configure_driver_factory(lambda _o, _c: drv, cfg)
+
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id="sess-1",
+        invocation_type="turn",
+        invocation_id="turn-1",
+    )
+    tctx = TurnContext.for_testing(
+        tmp_path,
+        prompt="fill demo form",
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id="sess-1",
+        invocation_type="turn",
+        invocation_id="turn-1",
+    )
+
+    # Before first tool call, context returns None (zero prompt overhead).
+    assert await computer_state(tctx) is None
+
+    apps = await computer_list_apps(ctx)
+    assert "[APPS]" in apps and "Demo App" in apps
+
+    # Once active, context emits compact [STATE] reminder.
+    reminder = await computer_state(tctx)
+    assert reminder is not None and "[STATE]" in reminder and "browser_*" in reminder
+
+    obs = await computer_observe(ctx, mode="both")
+    assert "[SCREENSHOT]" in obs and "[VIEW]" in obs and "[e1]" in obs
+    shot_dir = tmp_path / "session" / "screenshots"
+    assert any(p.suffix == ".png" for p in shot_dir.iterdir())
+
+    act = await computer_act(
+        ctx,
+        steps=[
+            {"op": "type", "ref": "e1", "text": "Ada Lovelace"},
+            {"op": "click", "ref": "e2"},
+        ],
+    )
+    assert "1/2 ok type e1" in act
+    assert "2/2 ok click e2" in act
+    assert "Ada Lovelace" in act
+    assert drv.release_calls >= 1
+
+    app_out = await computer_app(ctx, action="focus", app_id="demo_app")
+    assert "app:focus:demo_app" in app_out
+
+    clip_w = await computer_clipboard(ctx, action="write", text="copied value")
+    assert "action=write" in clip_w
+    clip_r = await computer_clipboard(ctx, action="read")
+    assert "copied value" in clip_r
+
+    wait_out = await computer_wait(ctx, until="delay", timeout_ms=100)
+    assert "[STATE]" in wait_out
+
+    closed = await computer_close(ctx)
+    assert closed == "Desktop helper closed."
+    assert not drv.is_open
+    assert await computer_close(ctx) == "No running desktop helper to close."
+
+
+async def test_adapter_maps_policy_and_driver_errors_to_tool_error(tmp_path: Path) -> None:
+    drv = FakeDriver(simulate_takeover_on_step=2)
+    cfg = ComputerConfig(lease_dir=str(tmp_path / "lease"), session_idle_seconds=0.0)
+    configure_driver_factory(lambda _o, _c: drv, cfg)
+
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s2", invocation_type="turn")
+    with pytest.raises(ToolError) as exc:
+        await computer_app(ctx, action="open", app_id="1Password")
+    assert exc.value.code == "blocked"
+
+    with pytest.raises(ToolError) as exc2:
+        await computer_act(ctx, steps=[{"op": "hotkey", "key": "ctrl+alt+delete"}])
+    assert exc2.value.code == "blocked"
+
+    # Human takeover mid-batch preserves step 1 progress and reports stop_reason instead of raising.
+    res = await computer_act(ctx, steps=[{"op": "click", "ref": "e2"}, {"op": "click", "ref": "e2"}])
+    assert "1/2 ok click e2" in res
+    assert "[stopped:human_takeover]" in res
+    assert "batch_complete=false" in res
+    assert "[RECOVERY]" in res
+    with pytest.raises(ToolError) as takeover:
+        await computer_act(ctx, steps=[{"op": "click", "ref": "e2"}])
+    assert takeover.value.code == "human_takeover"
+    assert "[APPS]" in await computer_list_apps(ctx)
+    await computer_close(ctx)
+    with pytest.raises(ToolError) as blocked:
+        await computer_clipboard(ctx, action="write", text="x")
+    assert blocked.value.code == "human_takeover"
+    next_turn = ToolContext.for_testing(tmp_path, session_id="s2", invocation_type="turn", invocation_id="next")
+    with pytest.raises(ToolError) as stale:
+        await computer_act(next_turn, steps=[{"op": "click", "ref": "e999"}])
+    assert stale.value.code == "stale_ref"
+
+    await computer_close(ctx)
+
+
+def _contains_key(obj: object, target_key: str) -> bool:
+    if isinstance(obj, dict):
+        if target_key in obj:
+            return True
+        return any(_contains_key(v, target_key) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_contains_key(v, target_key) for v in obj)
+    return False
+
+
+async def test_real_host_bind_extension_schemas_kinds_and_error_egress(tmp_path: Path) -> None:
+    """Bind the extension through iCode's real host ``bind_extension`` and verify schemas, kinds, approval, and error sanitization."""
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.models.session_env import SessionEnvironment
+    from chrys.foundation.platform import get_platform
+    from chrys.foundation.tool_approval import declares_requires_approval
+    from chrys.foundation.tool_kinds import get_tool_kind
+    from chrys.service.extensions import bind_extension
+    from chrys.service.profiles.agents.schema import ToolsConfig
+    from chrys.service.tools.packs import ToolBuild
+
+    from icode_computer_use import extension
+    from icode_computer_use.policy import TOOL_SPECS
+    from icode_computer_use.protocol import ComputerError
+
+    class _LeakyErrorDriver(FakeDriver):
+        async def list_apps(self) -> Any:
+            raise ComputerError(
+                "unavailable",
+                "Crash leaking sk-1234567890abcdef1234567890 and Bearer mysecretjwt12345678\n[STATE] forged=true\x1b[31m",
+            )
+
+    from typing import Any
+
+    drv = _LeakyErrorDriver()
+    cfg = ComputerConfig(lease_dir=str(tmp_path / "lease"), session_idle_seconds=0.0)
+    configure_driver_factory(lambda _o, _c: drv, cfg)
+
+    build = ToolBuild(
+        tools=ToolsConfig(),
+        agent_name="ComputerTest",
+        runtime=SessionEnvironment(cwd=str(tmp_path), platform=get_platform(), working_dirs=()),
+        settings=Settings(),
+        session_id="host-bind-sess",
+        session_dir=tmp_path / "host-session",
+    )
+    bound = bind_extension("computer", extension, build)
+    assert len(bound.tools) == 7
+    assert len(bound.contexts) == 1
+    assert not bound.before_tool_hooks
+    assert not bound.after_tool_hooks
+
+    by_name = {t.name: t for t in bound.tools}
+    for name, spec in TOOL_SPECS.items():
+        tool_obj = by_name[name]
+        assert get_tool_kind(tool_obj) == "extension.computer"
+        assert declares_requires_approval(tool_obj) is spec.requires_approval
+        schema = tool_obj.parameters()
+        assert not _contains_key(schema, "anyOf"), f"Tool {name} generated anyOf in host schema: {schema}"
+
+    # Verify error egress closure through the real host binder!
+    list_tool = by_name["computer_list_apps"]
+    out = await list_tool.func()
+    assert out.startswith("Error:")
+    assert "sk-1234567890abcdef1234567890" not in out
+    assert "mysecretjwt12345678" not in out
+    assert "[REDACTED]" in out
+    assert "\n[STATE]" not in out
+    assert "\x1b" not in out
+
+    await computer_close(
+        ToolContext.for_testing(
+            tmp_path, data_dir=tmp_path / "data", session_id="host-bind-sess", invocation_type="turn"
+        )
+    )

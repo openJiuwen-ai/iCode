@@ -387,6 +387,28 @@ dev = ["iCode-TUI", "pytest"]
 - iCode requires Python 3.14+. List your extension's own libraries in `dependencies`, and keep `iCode-TUI` in `dev` dependencies only.
 - Run `uv sync` locally to install dev dependencies for testing, and `uv build` to build distributables into `dist/`. Once installed into iCode's environment, the extension appears in the **Tools** tab.
 
+## Use the Computer Use extension on Windows
+
+If your agent enables `computer`, start with `computer_list_apps` and observe the intended window by `window_id`. Check `target` in `[STATE]` because another app can be in the foreground. Use refs from the latest `[VIEW]` together with its `view_id`. For editable `uia=value` fields, use `type` with `clear=true` to replace the text directly. The default appends.
+
+When `caps` includes `set_checked`, request the desired checkbox state with `checked=true` or `false`. When `match_role` is supported, use `match_role="text"` to wait for a status label. Verify the receipt after submission. If the batch stops, check `[RESULT]` and the new view before deciding which actions remain. After `human_takeover`, the agent must yield control until a new invocation.
+
+Use `computer_act` with `expect` to check the refreshed view. Each check selects a `role` and optionally an exact `name`. Provide one of `value`, `checked` or `new_text`. For example, `[{"role":"edit","value":"A12"},{"role":"checkbox","name":"Confirm","checked":true}]` checks two controls before a separate submission. A `new_text` check on a `text` label looks for a matching label absent from the previous view. A completed batch can have unverified checks. Inspect the target before continuing and avoid resubmitting.
+
+Enable `ICODE_CUA_INCREMENTAL=true` before starting iCode to hide unchanged static labels after actions on compatible helpers. Use `computer_observe` to request the full view. Always use the latest references.
+
+On Windows, add `ICODE_CUA_LOCAL_REFRESH=true` to try reusing unchanged static labels after actions. `[SAMPLE] local` indicates a partial read. `full` indicates a full sample. If the app misses updates, request a fresh observation.
+
+For a protected submission, set `ICODE_CUA_GUARDED_ACTIONS=Submit Order` to the button’s exact accessible name before launch. This disables system input and restricts clicks to one named control per call. Add `ICODE_CUA_REQUIRED_CHECKS=edit.value,checkbox.checked` to require both fields. With `live_guard`, pass the two checks above as `require` alongside the current `view_id` and one `click`. The helper checks the controls again before clicking. Use `expect` to check the receipt afterward. Protection applies only to the configured names.
+
+When `caps` includes `checkpoint` and `ref_check`, combine a preparation click and writes to existing fields in one `computer_act`. Pass the current `view_id` and set `checkpoint` to the full new status label expected after the click, such as `Ready`. Start `steps` with one `click`, optionally followed by one to six `type` (with `clear=true`) or `set_checked` operations. Omit `expect` for automatic verification of all assignments or supply a check for every field. Always provide submission preconditions separately. The tool checks the status and control identities before writing. After a stop, inspect completed steps to avoid repeating the click. To finish an incomplete form, write only missing fields and check all fields using the latest references.
+
+For fields with duplicate or changing names, check the original written control with `{"role":"edit","ref":"e2","value":"A12"}` and omit `name`. Submit separately with refreshed refs in `require`. Check the receipt with `role=text` and `new_text` without an old ref.
+
+You can describe the task and the result you need in ordinary language. The agent can combine preparation and filling when it knows what status to expect. The view lists protected buttons and required checks. Submission remains separate.
+
+On Windows, `new_field` lets the agent wait for an edit field or checkbox created after preparation. Existing controls still use their current references. With `event_wait`, the helper wakes on changes and verifies the actual window before proceeding. If several fields match, inspect the form and specify a unique label. Do not repeat a completed preparation step.
+
 ## Troubleshoot
 
 | Symptom | What to check |

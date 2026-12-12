@@ -1,0 +1,329 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Wire JSON codec for ``icode-cua-helper`` JSONL RPC payloads and bounded screenshot decoding."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, replace
+from typing import Any, cast, get_args
+
+from ..protocol import (
+    ActionOutcome,
+    Bounds,
+    ComputerError,
+    DesktopState,
+    DisplayInfo,
+    ErrorCode,
+    NormalizedStep,
+    ScreenshotOutcome,
+    StepOp,
+    StepReport,
+    StepStatus,
+    StopReason,
+    UiElement,
+    WindowInfo,
+)
+
+MAX_SCREENSHOT_BYTES = 24 * 1024 * 1024  # 24 MiB decoded PNG ceiling
+
+VALID_ERROR_CODES = frozenset(get_args(ErrorCode))
+VALID_STOP_REASONS = frozenset(get_args(StopReason))
+VALID_STEP_STATUSES = frozenset(get_args(StepStatus))
+
+
+def parse_capabilities(hello: Mapping[str, Any]) -> tuple[str, ...]:
+    names = hello.get("capabilities")
+    if hello.get("protocol_version") != 2 or not isinstance(names, list):
+        return ()
+    return tuple(
+        name
+        for name in (
+            "isolated_probe",
+            "set_checked",
+            "match_role",
+            "delta_view",
+            "live_guard",
+            "local_refresh",
+            "checkpoint",
+            "ref_check",
+            "event_wait",
+            "new_field",
+        )
+        if name in names
+    )
+
+
+def require_role_support(role: str, capabilities: tuple[str, ...]) -> None:
+    if role and "match_role" not in capabilities:
+        raise ComputerError("bad_request", "This helper cannot constrain a text wait by role. Upgrade the helper.")
+
+
+def prepare_batch(
+    steps: Sequence[NormalizedStep], view_id: str, capabilities: tuple[str, ...], *, track_refs: tuple[str, ...] = ()
+) -> list[dict[str, Any]]:
+    if track_refs and "ref_check" not in capabilities:
+        raise ComputerError("blocked", "Helper lacks identity support. No action sent.")
+    probed = False
+    checked_probe = False
+    for step in steps:
+        if step.new_role and (not checked_probe or "new_field" not in capabilities or "ref_check" not in capabilities):
+            raise ComputerError("blocked", "New fields need a checkpoint and compatible helper.")
+        if step.checkpoint and "checkpoint" not in capabilities:
+            raise ComputerError("blocked", "Helper lacks checkpoint or identity support. No action sent.")
+        if (step.guards or step.expected_name) and "live_guard" not in capabilities:
+            raise ComputerError("blocked", "Helper lacks live guard support. No action sent.")
+        require_role_support(step.match_role, capabilities)
+        if step.view_id and step.view_id != view_id:
+            raise ComputerError("stale_ref", "View expired. Observe the intended window and use its new refs.")
+        if step.op == "set_checked" and "set_checked" not in capabilities:
+            raise ComputerError(
+                "bad_request", "This helper lacks set_checked. Upgrade the helper or inspect the current state."
+            )
+        if probed and step.ref and "isolated_probe" not in capabilities:
+            raise ComputerError(
+                "bad_request", "This helper invalidates refs during wait_text. Split the batch and refresh refs."
+            )
+        if step.op == "wait_text":
+            probed = True
+            checked_probe = step.checkpoint
+    return [serialize_step(step) for step in steps]
+
+
+def parse_batch(raw: Mapping[str, Any], state: DesktopState, steps: Sequence[NormalizedStep]) -> ActionOutcome:
+    rows = raw.get("steps")
+    stop = str(raw.get("stop_reason", ""))
+    reports: list[StepReport] = []
+    if isinstance(rows, list):
+        for index, row in enumerate(rows, 1):
+            if (
+                not isinstance(row, Mapping)
+                or index > len(steps)
+                or type(row.get("index")) is not int
+                or row.get("index") != index
+                or row.get("op") != steps[index - 1].op
+                or str(row.get("status")) not in VALID_STEP_STATUSES
+                or (row.get("status") == "ok" and row.get("error_code"))
+                or (
+                    row.get("status") == "ok"
+                    and steps[index - 1].checkpoint
+                    and str(row.get("detail", "")).partition(";")[0] != "checkpoint_verified"
+                )
+                or (row.get("status") == "ok" and steps[index - 1].guards and row.get("detail") != "guarded_invoke")
+                or (reports and reports[-1].status != "ok")
+            ):
+                break
+            reports.append(parse_step_report(row, steps[index - 1].op))
+    if (
+        not isinstance(rows, list)
+        or len(reports) != len(rows)
+        or raw.get("total_steps", len(steps)) != len(steps)
+        or stop not in VALID_STOP_REASONS
+        or (not stop and (len(reports) != len(steps) or any(r.status != "ok" for r in reports)))
+    ):
+        raise ComputerError(
+            "unavailable", "Invalid batch receipt. Effects unknown. Inspect before continuing, never replay."
+        )
+    return ActionOutcome(state, tuple(reports), cast(StopReason, stop), str(raw.get("warning", "")), len(steps))
+
+
+def parse_bounds(raw: Any) -> Bounds | None:
+    if not isinstance(raw, Mapping):
+        return None
+    return Bounds(
+        x=int(raw.get("x", 0)),
+        y=int(raw.get("y", 0)),
+        width=int(raw.get("width", 0)),
+        height=int(raw.get("height", 0)),
+    )
+
+
+def parse_window(raw: Mapping[str, Any]) -> WindowInfo:
+    return WindowInfo(
+        window_id=str(raw.get("window_id", "")),
+        app_id=str(raw.get("app_id", "")),
+        pid=int(raw.get("pid", 0)),
+        title=str(raw.get("title", "")),
+        process_name=str(raw.get("process_name", "")),
+        process_create_time=int(raw.get("process_create_time", 0)),
+        bounds=parse_bounds(raw.get("bounds")),
+        is_active=bool(raw.get("is_active", False)),
+        is_minimized=bool(raw.get("is_minimized", False)),
+        is_elevated=bool(raw.get("is_elevated", False)),
+    )
+
+
+def parse_element(raw: Mapping[str, Any]) -> UiElement:
+    return UiElement(
+        ref=str(raw.get("ref", "")),
+        role=str(raw.get("role", "")),
+        name=str(raw.get("name", "")),
+        value=str(raw.get("value", "")),
+        states=tuple(str(s) for s in raw.get("states", ()) if s),
+        bounds=parse_bounds(raw.get("bounds")),
+        window_id=str(raw.get("window_id", "")),
+        changed=bool(raw.get("changed", False)),
+        source_ref=str(raw.get("source_ref") or ""),
+        patterns=tuple(str(p) for p in raw.get("patterns", ()) if p),
+    )
+
+
+def delta_base(state: DesktopState | None) -> str:
+    if (
+        state
+        and state.view_id
+        and state.target_window_id
+        and state.elements
+        and not state.truncated_elements
+        and not state.observation_notes
+        and "delta_view" in state.capabilities
+    ):
+        return state.elements[0].ref
+    return ""
+
+
+def parse_state(raw: Any, *, baseline: DesktopState | None = None) -> DesktopState:
+    if not isinstance(raw, Mapping):
+        return DesktopState()
+    disp_raw = raw.get("display")
+    display = (
+        DisplayInfo(
+            width=int(disp_raw.get("width", 0)),
+            height=int(disp_raw.get("height", 0)),
+            scale_factor=float(disp_raw.get("scale_factor", 1.0)),
+            virtual_left=int(disp_raw.get("virtual_left", 0)),
+            virtual_top=int(disp_raw.get("virtual_top", 0)),
+            virtual_width=int(disp_raw.get("virtual_width", 0)),
+            virtual_height=int(disp_raw.get("virtual_height", 0)),
+        )
+        if isinstance(disp_raw, Mapping)
+        else DisplayInfo(0, 0)
+    )
+    active_raw = raw.get("active_window")
+    active = parse_window(active_raw) if isinstance(active_raw, Mapping) else None
+    windows = tuple(parse_window(w) for w in raw.get("windows", ()) if isinstance(w, Mapping))
+    rows = raw.get("elements", ())
+    items: list[UiElement] = []
+    reused = 0
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise ComputerError("unavailable", "Malformed element. Request a full observation.")
+        if "from" not in row:
+            items.append(parse_element(row))
+            continue
+        if (
+            baseline is None
+            or not delta_base(baseline)
+            or len(rows) != len(baseline.elements)
+            or baseline.target_window_id != raw.get("target_window_id")
+            or baseline.elements[index].ref != row["from"]
+            or not row.get("ref")
+            or row["ref"] == row["from"]
+        ):
+            raise ComputerError("unavailable", "Invalid delta base. Request a full observation.")
+        items.append(
+            replace(
+                baseline.elements[index],
+                ref=str(row["ref"]),
+                source_ref=str(row.get("source_ref") or ""),
+                changed=False,
+            )
+        )
+        reused += 1
+    elements = tuple(items)
+    notes = tuple(str(n) for n in raw.get("observation_notes", ()) if n)
+    targets = {e.window_id for e in elements}
+    return DesktopState(
+        target_window_id=str(raw.get("target_window_id") or (targets.pop() if len(targets) == 1 else "")),
+        platform=str(raw.get("platform", "")),
+        display=display,
+        active_window=active,
+        windows=windows,
+        elements=elements,
+        refresh=str(raw.get("refresh", "")),
+        delta_from=baseline.view_id if baseline and reused else "",
+        reused=reused,
+        truncated_elements=int(raw.get("truncated_elements", 0)),
+        observation_notes=notes,
+        permission_ok=bool(raw.get("permission_ok", True)),
+        permission_hint=str(raw.get("permission_hint", "")),
+    )
+
+
+def parse_step_report(raw: Mapping[str, Any], default_op: StepOp) -> StepReport:
+    status_raw = str(raw.get("status", "error"))
+    status: StepStatus = cast(StepStatus, status_raw if status_raw in VALID_STEP_STATUSES else "error")
+    err_raw = str(raw.get("error_code", ""))
+    error_code: ErrorCode | Any = cast(ErrorCode, err_raw) if err_raw in VALID_ERROR_CODES else ""
+    return StepReport(
+        index=int(raw.get("index", 0)),
+        op=cast(StepOp, str(raw.get("op") or default_op)),
+        status=status,
+        target=str(raw.get("target", "")),
+        detail=str(raw.get("detail", "")),
+        error_code=error_code,
+    )
+
+
+def serialize_step(step: NormalizedStep) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "op": step.op,
+        "direction": step.direction,
+        "amount": step.amount,
+        "clear": step.clear,
+        "timeout_ms": step.timeout_ms,
+    }
+    if step.new_role:
+        payload.update(new_role=step.new_role, new_name=step.new_name)
+    if step.checkpoint:
+        payload["checkpoint"] = True
+    if step.guards and not step.expected_name:
+        raise ComputerError("blocked", "Live checks require a named target.")
+    if step.expected_name:
+        payload["expected_name"] = step.expected_name
+        payload["guards"] = [asdict(guard) for guard in step.guards]
+    if step.match_role:
+        payload["match_role"] = step.match_role
+    if step.checked is not None:
+        payload["checked"] = step.checked
+    if step.ref:
+        payload["ref"] = step.ref
+    if step.x is not None and step.y is not None:
+        payload["x"] = step.x
+        payload["y"] = step.y
+    if step.to_x is not None and step.to_y is not None:
+        payload["to_x"] = step.to_x
+        payload["to_y"] = step.to_y
+    if step.text:
+        payload["text"] = step.text
+    if step.key:
+        payload["key"] = step.key
+    if step.app_id:
+        payload["app_id"] = step.app_id
+    if step.window_id:
+        payload["window_id"] = step.window_id
+    return payload
+
+
+def decode_screenshot_sync(shot_raw: Mapping[str, Any]) -> ScreenshotOutcome:
+    b64 = str(shot_raw["data_base64"])
+    # Base64 expands 3 bytes -> 4 chars.
+    if len(b64) > (MAX_SCREENSHOT_BYTES * 4 // 3) + 16:
+        raise ComputerError("unavailable", "Helper screenshot payload exceeded maximum allowed size.")
+    try:
+        raw_bytes = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ComputerError("unavailable", f"Helper returned invalid screenshot base64: {exc}") from exc
+    if len(raw_bytes) > MAX_SCREENSHOT_BYTES:
+        raise ComputerError("unavailable", "Decoded helper screenshot exceeded maximum allowed size.")
+    return ScreenshotOutcome(
+        data=raw_bytes,
+        mime_type=str(shot_raw.get("mime_type", "image/png")),
+        width=int(shot_raw.get("width", 0)),
+        height=int(shot_raw.get("height", 0)),
+        scale_factor=float(shot_raw.get("scale_factor", 1.0)),
+        origin_x=int(shot_raw.get("origin_x", 0)),
+        origin_y=int(shot_raw.get("origin_y", 0)),
+    )

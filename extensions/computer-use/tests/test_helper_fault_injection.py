@@ -1,0 +1,726 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Real ``HelperDriver`` + ``ComputerRegistry`` fault-injection tests (P0-1, P0-2, lease security, frame caps).
+
+Unlike ``FakeDriver`` tests, these exercise the real ``HelperDriver`` state machine against a
+controllable fake ``ChildProcess`` so failed kills, late-arriving ``to_thread`` spawns, oversized
+JSONL frames, and lease retention are verified directly.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from icode_computer_use.helper import driver as driver_mod
+from icode_computer_use.helper.driver import HelperDriver
+from icode_computer_use.policy import ComputerConfig, Owner
+from icode_computer_use.protocol import ComputerError, NormalizedStep
+from icode_computer_use.runtime import ComputerRegistry, DesktopLease
+
+
+class _ControllableChildProcess:
+    """In-memory stand-in for ``ChildProcess`` that can simulate unkillable processes & blocked spawns."""
+
+    def __init__(self, *, pid: int = 77777, refuse_kill: bool = False, reply_hello: bool = True) -> None:
+        self.pid = pid
+        self.start_time = 0.0
+        self.refuse_kill = refuse_kill
+        self._alive = True
+        self.terminate_calls = 0
+        self.stdout_closed = False
+        self.wire_methods: list[str] = []
+        self._reply_lines: list[bytes] = []
+        self._cond = threading.Condition()
+        self.stdin = _CallbackWriter(self._on_write, reply_hello=reply_hello)
+        self.stdout = _CondReader(self._cond, self._reply_lines)
+
+    def _on_write(self, line: bytes, *, reply_hello: bool) -> None:
+        try:
+            req = json.loads(line.decode("utf-8"))
+        except UnicodeDecodeError, json.JSONDecodeError:
+            return
+        req_id = req.get("id", 0)
+        method = str(req.get("method", ""))
+        self.wire_methods.append(method)
+        if method == "hello" and reply_hello:
+            self.push_line(
+                json.dumps({"id": req_id, "ok": True, "result": {"state": {"platform": "test"}}}).encode() + b"\n"
+            )
+        elif method == "cancel":
+            self.push_line(
+                json.dumps({"id": req_id, "ok": True, "result": {"cancelled": True, "had_active": True}}).encode()
+                + b"\n"
+            )
+        elif method == "shutdown" and not self.refuse_kill:
+            self.push_line(json.dumps({"id": req_id, "ok": True, "result": {"shutdown": True}}).encode() + b"\n")
+            self._alive = False
+            self.push_eof()
+
+    def push_line(self, data: bytes) -> None:
+        with self._cond:
+            self._reply_lines.append(data)
+            self._cond.notify_all()
+
+    def push_eof(self) -> None:
+        with self._cond:
+            self._reply_lines.append(b"")
+            self._cond.notify_all()
+
+    @property
+    def alive(self) -> bool:
+        return self._alive
+
+    async def wait_for_exit(self, *, timeout: float = 1.0) -> bool:
+        await asyncio.sleep(min(timeout, 0.02))
+        return not self._alive
+
+    def terminate_tree_sync(self, *, timeout: float = 3.0) -> None:
+        self.terminate_calls += 1
+        if not self.refuse_kill:
+            self._alive = False
+            self.push_eof()
+
+    async def terminate_tree(self, *, timeout: float = 3.0) -> None:
+        self.terminate_tree_sync(timeout=timeout)
+
+    def close_stdout(self) -> None:
+        self.stdout_closed = True
+
+
+class _CallbackWriter(io.RawIOBase):
+    def __init__(self, cb: Any, *, reply_hello: bool) -> None:
+        self._cb = cb
+        self._reply_hello = reply_hello
+        self._buf = bytearray()
+
+    def write(self, b: Any) -> int:
+        data = bytes(b)
+        self._buf.extend(data)
+        while b"\n" in self._buf:
+            idx = self._buf.index(b"\n")
+            line = bytes(self._buf[: idx + 1])
+            del self._buf[: idx + 1]
+            self._cb(line, reply_hello=self._reply_hello)
+        return len(data)
+
+
+class _CondReader(io.RawIOBase):
+    def __init__(self, cond: threading.Condition, queue: list[bytes]) -> None:
+        self._cond = cond
+        self._queue = queue
+        self._eof = False
+
+    def readline(self, size: int | None = -1) -> bytes:
+        with self._cond:
+            while not self._queue and not self._eof:
+                self._cond.wait(timeout=0.5)
+            if not self._queue:
+                return b""
+            chunk = self._queue.pop(0)
+            if chunk == b"":
+                self._eof = True
+                return b""
+            if size is not None and size > 0 and len(chunk) > size:
+                self._queue.insert(0, chunk[size:])
+                return chunk[:size]
+            return chunk
+
+
+async def test_p0_1_failed_kill_keeps_is_open_true_and_retains_desktop_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P0-1: if terminate fails and OS proc stays alive, HelperDriver.is_open stays True and lease stays held."""
+    fake_proc = _ControllableChildProcess(refuse_kill=True)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: fake_proc)
+
+    lease_dir = tmp_path / "lease"
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(lease_dir),
+        close_timeout=0.2,
+        session_idle_seconds=0.0,
+    )
+    (tmp_path / "fake.exe").write_bytes(b"")
+
+    holder_driver: list[HelperDriver] = []
+
+    def factory(owner: Owner, config: ComputerConfig) -> HelperDriver:
+        drv = HelperDriver(owner, config)
+        holder_driver.append(drv)
+        return drv
+
+    reg = ComputerRegistry(factory=factory, config=cfg)
+    owner = Owner(("s1", "session", ""), "session", 0.0)
+    await reg.run(owner, lambda d: d.release_held_inputs() if False else asyncio.sleep(0))
+    drv = holder_driver[0]
+    assert drv.is_open is True
+
+    with pytest.raises(ComputerError) as exc:
+        await reg.close(owner.key)
+    assert exc.value.code == "unavailable"
+    assert fake_proc.alive is True
+    assert drv.is_open is True  # MUST NOT be masked by _closing!
+
+    # Desktop lease MUST remain held so no second contender can acquire the desktop!
+    contender = DesktopLease(lease_dir)
+    with pytest.raises(ComputerError) as lease_exc:
+        contender.acquire("contender")
+    assert lease_exc.value.code == "lease_busy"
+
+    # Once kill is allowed to succeed, retry closes cleanly and releases the lease.
+    fake_proc.refuse_kill = False
+    assert await reg.close(owner.key) is True
+    assert drv.is_open is False
+    contender.acquire("contender")
+    assert contender.held
+    contender.release()
+
+
+async def test_p0_2_cancelled_start_reaps_late_spawn_and_close_blocks_contender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P0-2: cancelling start() or calling close() during slow to_thread(spawn_helper) reaps late proc and holds lease."""
+    spawn_entered = threading.Event()
+    release_spawn = threading.Event()
+    late_proc = _ControllableChildProcess(pid=88888, refuse_kill=False)
+
+    def slow_spawn(_argv: list[str], *, log_path: Path) -> Any:
+        spawn_entered.set()
+        release_spawn.wait(timeout=5.0)
+        return late_proc
+
+    monkeypatch.setattr(driver_mod, "spawn_helper", slow_spawn)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    lease_dir = tmp_path / "lease"
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(lease_dir),
+        close_timeout=2.0,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s2", "session", ""), "session", 0.0)
+
+    start_task = asyncio.create_task(reg.run(owner, lambda _d: asyncio.sleep(0)))
+    for _ in range(100):
+        if spawn_entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert spawn_entered.is_set()
+
+    # Cancel start while spawn_helper is still blocked in worker thread.
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    # While spawn_helper has not returned yet, contender MUST NOT acquire lease!
+    contender = DesktopLease(lease_dir)
+    with pytest.raises(ComputerError) as exc:
+        contender.acquire("contender-during-spawn")
+    assert exc.value.code == "lease_busy"
+
+    # Now let the late spawn return -> reaper MUST kill it and only THEN release lease!
+    release_spawn.set()
+    for _ in range(100):
+        if late_proc.terminate_calls >= 1 and not late_proc.alive:
+            break
+        await asyncio.sleep(0.02)
+    assert late_proc.terminate_calls >= 1
+    assert late_proc.alive is False
+
+    # Wait briefly for registry close task to finish releasing lease.
+    for _ in range(100):
+        try:
+            contender.acquire("contender-after-reap")
+            break
+        except ComputerError:
+            await asyncio.sleep(0.02)
+    assert contender.held
+    contender.release()
+
+
+async def test_oversized_jsonl_frame_terminates_helper_safely(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_proc = _ControllableChildProcess(refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: fake_proc)
+    monkeypatch.setattr(driver_mod, "MAX_RPC_LINE_BYTES", 256)
+    (tmp_path / "fake.exe").write_bytes(b"")
+
+    owner = Owner(("s3", "session", ""), "session", 0.0)
+    cfg = ComputerConfig(helper_path=str(tmp_path / "fake.exe"), session_idle_seconds=0.0)
+    drv = HelperDriver(owner, cfg)
+    await drv.start()
+
+    req_task = asyncio.create_task(drv.list_apps())
+    await asyncio.sleep(0.02)
+    fake_proc.push_line(b"x" * 512 + b"\n")
+    with pytest.raises(ComputerError) as exc:
+        await req_task
+    assert exc.value.code == "unavailable"
+    assert fake_proc.terminate_calls >= 1
+    await drv.close()
+
+
+async def test_timeout_error_honestly_reports_whether_helper_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timeout text must reflect real settlement: never claim 'helper was closed' when kill failed."""
+    unkillable = _ControllableChildProcess(pid=70001, refuse_kill=True)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: unkillable)
+    (tmp_path / "fake.exe").write_bytes(b"")
+
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(tmp_path / "lease-to"),
+        op_timeout=0.08,
+        close_timeout=0.15,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s-timeout", "session", ""), "session", 0.0)
+
+    # list_apps is never answered by _ControllableChildProcess -> hits op_timeout!
+    with pytest.raises(ComputerError) as exc:
+        await reg.run(owner, lambda d: d.list_apps())
+    assert exc.value.code == "timeout"
+    assert any(
+        phrase in exc.value.message
+        for phrase in ("still settling", "still be running", "did not confirm exit", "remains reserved")
+    )
+    assert "helper was closed and held inputs released" not in exc.value.message
+    assert unkillable.alive is True
+
+    unkillable.refuse_kill = False
+    await reg.close(owner.key)
+    assert unkillable.alive is False
+
+
+async def test_cancelled_act_sends_cancel_first_without_ordinary_release_and_poisons_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P0: cancelling an in-flight ``act`` sends ``cancel`` before ``shutdown``, skips ordinary
+    ``release_held_inputs``, and poisons/closes the helper so the next call spawns fresh.
+    """
+    spawned: list[_ControllableChildProcess] = []
+
+    def make_proc(_argv: list[str], *, log_path: Path) -> Any:
+        proc = _ControllableChildProcess(pid=71000 + len(spawned), refuse_kill=False)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(driver_mod, "spawn_helper", make_proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(tmp_path / "lease-cancel-act"),
+        close_timeout=1.0,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s-cancel-act", "session", ""), "session", 0.0)
+
+    task = asyncio.create_task(
+        reg.run(
+            owner,
+            lambda d: d.act([NormalizedStep("wait", timeout_ms=15000)]),
+            release_inputs_after=True,
+        )
+    )
+    for _ in range(100):
+        if spawned and "act" in spawned[0].wire_methods:
+            break
+        await asyncio.sleep(0.01)
+    assert len(spawned) == 1
+    assert "act" in spawned[0].wire_methods
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    for _ in range(100):
+        if not spawned[0].alive:
+            break
+        await asyncio.sleep(0.02)
+    assert spawned[0].alive is False
+
+    wire = spawned[0].wire_methods
+    assert "cancel" in wire, f"Expected cancel on wire, got {wire}"
+    assert "shutdown" in wire, f"Expected shutdown on wire, got {wire}"
+    assert wire.index("cancel") < wire.index("shutdown"), f"cancel must precede shutdown: {wire}"
+    assert "release_held_inputs" not in wire, f"ordinary release_held_inputs must not queue ahead of cancel: {wire}"
+
+    # Next operation MUST spawn a fresh helper instance.
+    await reg.run(owner, lambda _d: asyncio.sleep(0))
+    assert len(spawned) == 2
+    await reg.close(owner.key)
+
+
+async def test_cancelled_app_and_clipboard_poison_helper_and_send_cancel_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P0 non-act cancel: cancelling ``app`` or ``clipboard`` poisons helper and sends cancel-first."""
+    spawned: list[_ControllableChildProcess] = []
+
+    def make_proc(_argv: list[str], *, log_path: Path) -> Any:
+        proc = _ControllableChildProcess(pid=72000 + len(spawned), refuse_kill=False)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(driver_mod, "spawn_helper", make_proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(tmp_path / "lease-cancel-other"),
+        close_timeout=1.0,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s-cancel-other", "session", ""), "session", 0.0)
+
+    for method_name, call in (
+        ("app", lambda d: d.app(action="open", app_id="notepad")),
+        ("clipboard", lambda d: d.clipboard(action="read")),
+    ):
+        before = len(spawned)
+        task = asyncio.create_task(reg.run(owner, call))
+        for _ in range(100):
+            if len(spawned) > before and method_name in spawned[-1].wire_methods:
+                break
+            await asyncio.sleep(0.01)
+        proc = spawned[-1]
+        assert method_name in proc.wire_methods
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(100):
+            if not proc.alive:
+                break
+            await asyncio.sleep(0.02)
+        assert proc.alive is False
+        assert "cancel" in proc.wire_methods
+        assert "release_held_inputs" not in proc.wire_methods
+
+    await reg.run(owner, lambda _d: asyncio.sleep(0))
+    assert len(spawned) == 3
+    await reg.close(owner.key)
+
+
+async def test_p1_3_closing_background_reaper_releases_lease_on_later_exit_and_late_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P1-3: if kill fails initially or slow spawn outlives close_timeout, background reaper releases lease."""
+    # Case A: kill fails initially, then process exits later on its own without retry close().
+    fake_proc = _ControllableChildProcess(pid=73001, refuse_kill=True)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: fake_proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    lease_dir = tmp_path / "lease-reaper-a"
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(lease_dir),
+        close_timeout=0.1,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s-reap-a", "session", ""), "session", 0.0)
+    await reg.run(owner, lambda _d: asyncio.sleep(0))
+
+    with pytest.raises(ComputerError) as exc:
+        await reg.close(owner.key)
+    assert exc.value.code == "unavailable"
+
+    contender = DesktopLease(lease_dir)
+    with pytest.raises(ComputerError) as busy:
+        contender.acquire("contender")
+    assert busy.value.code == "lease_busy"
+
+    # Process now exits on its own -> background reaper MUST release lease automatically!
+    fake_proc._alive = False
+    fake_proc.push_eof()
+    for _ in range(100):
+        try:
+            contender.acquire("contender-after-natural-exit")
+            break
+        except ComputerError:
+            await asyncio.sleep(0.02)
+    assert contender.held
+    contender.release()
+
+    # Case B: slow spawn outlives close_timeout + terminate_sync wait, then returns & reaps later.
+    spawn_entered = threading.Event()
+    release_spawn = threading.Event()
+    late_proc = _ControllableChildProcess(pid=73002, refuse_kill=False)
+
+    def slow_spawn(_argv: list[str], *, log_path: Path) -> Any:
+        spawn_entered.set()
+        release_spawn.wait(timeout=5.0)
+        return late_proc
+
+    monkeypatch.setattr(driver_mod, "spawn_helper", slow_spawn)
+    lease_dir_b = tmp_path / "lease-reaper-b"
+    cfg_b = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(lease_dir_b),
+        close_timeout=0.05,
+        session_idle_seconds=0.0,
+    )
+    reg_b = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg_b)
+    owner_b = Owner(("s-reap-b", "session", ""), "session", 0.0)
+    start_task = asyncio.create_task(reg_b.run(owner_b, lambda _d: asyncio.sleep(0)))
+    for _ in range(100):
+        if spawn_entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert spawn_entered.is_set()
+
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    await asyncio.sleep(0.15)
+    contender_b = DesktopLease(lease_dir_b)
+    with pytest.raises(ComputerError) as busy_b:
+        contender_b.acquire("contender-b-while-blocked")
+    assert busy_b.value.code == "lease_busy"
+
+    release_spawn.set()
+    for _ in range(150):
+        try:
+            contender_b.acquire("contender-b-after-late-reap")
+            break
+        except ComputerError:
+            await asyncio.sleep(0.02)
+    assert late_proc.alive is False
+    assert contender_b.held
+    contender_b.release()
+
+
+async def test_p1_1_explicit_registry_close_concurrent_with_act_sends_cancel_first_without_ordinary_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P1-1: explicit ``reg.close()`` during an active ``act`` must send ``cancel`` before ``shutdown``
+    with NO ordinary ``release_held_inputs`` queued behind ``act``.
+    """
+    proc = _ControllableChildProcess(pid=74001, refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(tmp_path / "lease-p1-1"),
+        close_timeout=1.0,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s-p1-1", "session", ""), "session", 0.0)
+
+    act_task = asyncio.create_task(
+        reg.run(owner, lambda d: d.act([NormalizedStep("wait", timeout_ms=15000)]), release_inputs_after=True)
+    )
+    for _ in range(100):
+        if "act" in proc.wire_methods:
+            break
+        await asyncio.sleep(0.01)
+    assert "act" in proc.wire_methods
+
+    closed = await reg.close(owner.key)
+    assert closed is True
+    with pytest.raises(ComputerError):
+        await act_task
+
+    wire = proc.wire_methods
+    assert "cancel" in wire, f"Expected cancel on wire, got {wire}"
+    assert "shutdown" in wire, f"Expected shutdown on wire, got {wire}"
+    assert wire.index("cancel") < wire.index("shutdown"), f"cancel must precede shutdown: {wire}"
+    assert "release_held_inputs" not in wire, f"ordinary release_held_inputs must not queue ahead of cancel: {wire}"
+
+
+async def test_p1_2_post_act_release_timeout_sends_cancel_first_on_poisoned_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P1-2: if post-act ``release_held_inputs`` itself hangs and times out, poisoned close MUST send ``cancel``."""
+    from icode_computer_use import runtime as runtime_mod
+
+    class _ActOkReleaseHangsProc(_ControllableChildProcess):
+        def _on_write(self, line: bytes, *, reply_hello: bool) -> None:
+            try:
+                req = json.loads(line.decode("utf-8"))
+            except UnicodeDecodeError, json.JSONDecodeError:
+                return
+            req_id = req.get("id", 0)
+            method = str(req.get("method", ""))
+            if method == "act":
+                self.wire_methods.append(method)
+                self.push_line(
+                    json.dumps(
+                        {
+                            "id": req_id,
+                            "ok": True,
+                            "result": {
+                                "state": {"platform": "test"},
+                                "steps": [{"index": 1, "op": "wait", "status": "ok"}],
+                                "stop_reason": "",
+                                "warning": "",
+                                "total_steps": 1,
+                            },
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+                return
+            super()._on_write(line, reply_hello=reply_hello)
+
+    proc = _ActOkReleaseHangsProc(pid=74002, refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    monkeypatch.setattr(runtime_mod, "_RELEASE_INPUTS_TIMEOUT_SECONDS", 0.08)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(tmp_path / "lease-p1-2"),
+        close_timeout=1.0,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s-p1-2", "session", ""), "session", 0.0)
+
+    await reg.run(owner, lambda d: d.act([NormalizedStep("wait", timeout_ms=50)]), release_inputs_after=True)
+    for _ in range(100):
+        if not proc.alive:
+            break
+        await asyncio.sleep(0.02)
+    assert proc.alive is False
+    wire = proc.wire_methods
+    assert wire == ["hello", "act", "release_held_inputs", "cancel", "shutdown"], f"Unexpected wire: {wire}"
+
+
+async def test_cluster1_cancelled_act_before_write_lock_never_lands_after_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P1-1 (round 5): cancelled act blocked before ``_write_line`` MUST NOT land on wire after ``cancel``."""
+    proc = _ControllableChildProcess(pid=75001, refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(tmp_path / "lease-late-write"),
+        close_timeout=1.0,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s-late-write", "session", ""), "session", 0.0)
+
+    # Start helper cleanly first.
+    await reg.run(owner, lambda _d: asyncio.sleep(0))
+    orig_write = HelperDriver._write_line
+    act_entered = threading.Event()
+    release_act_write = threading.Event()
+
+    def gated_write(self: HelperDriver, p: Any, req_id: int, is_control: bool, payload: bytes) -> None:
+        if b'"method": "act"' in payload:
+            act_entered.set()
+            release_act_write.wait(timeout=5.0)
+        orig_write(self, p, req_id, is_control, payload)
+
+    monkeypatch.setattr(HelperDriver, "_write_line", gated_write)
+
+    act_task = asyncio.create_task(
+        reg.run(owner, lambda d: d.act([NormalizedStep("wait", timeout_ms=5000)]), release_inputs_after=True)
+    )
+    for _ in range(100):
+        if act_entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert act_entered.is_set()
+
+    # Cancel act BEFORE its executor thread enters _write_lock, wait for poisoned close (cancel+shutdown),
+    # THEN release the old act writer thread!
+    act_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await act_task
+    for _ in range(100):
+        if not proc.alive:
+            break
+        await asyncio.sleep(0.02)
+    release_act_write.set()
+    await asyncio.sleep(0.05)
+
+    wire = proc.wire_methods
+    assert "act" not in wire, f"Cancelled act MUST NOT land on wire after cancel: {wire}"
+    assert wire == ["hello", "cancel", "shutdown"], f"Expected strictly ['hello', 'cancel', 'shutdown'], got {wire}"
+
+
+async def test_cluster1_shutdown_cleanup_failure_releases_lease_and_propagates_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P1-4 (round 5): shutdown reporting release failure while exiting still releases lease AND raises error."""
+
+    class _ShutdownCleanupFailProc(_ControllableChildProcess):
+        def _on_write(self, line: bytes, *, reply_hello: bool) -> None:
+            try:
+                req = json.loads(line.decode("utf-8"))
+            except UnicodeDecodeError, json.JSONDecodeError:
+                return
+            if req.get("method") == "shutdown":
+                self.wire_methods.append("shutdown")
+                self.push_line(
+                    json.dumps(
+                        {
+                            "id": req.get("id", 0),
+                            "ok": False,
+                            "error": {"code": "unavailable", "message": "Failed to release held inputs: vk:0x11"},
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+                self._alive = False
+                self.push_eof()
+                return
+            super()._on_write(line, reply_hello=reply_hello)
+
+    proc = _ShutdownCleanupFailProc(pid=75002, refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    lease_dir = tmp_path / "lease-cleanup-err"
+    cfg = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(lease_dir),
+        close_timeout=1.0,
+        session_idle_seconds=0.0,
+    )
+    reg = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg)
+    owner = Owner(("s-cleanup-err", "session", ""), "session", 0.0)
+    await reg.run(owner, lambda _d: asyncio.sleep(0))
+
+    with pytest.raises(ComputerError) as exc:
+        await reg.close(owner.key)
+    assert "Failed to release held inputs" in exc.value.message
+    assert proc.alive is False
+
+    # Quota & desktop lease MUST still be released since the process IS dead!
+    contender = DesktopLease(lease_dir)
+    contender.acquire("contender-after-cleanup-err")
+    assert contender.held
+    contender.release()
+
+
+async def test_cluster1_lone_surrogate_rpc_does_not_leak_pending_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _ControllableChildProcess(pid=75003, refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    cfg = ComputerConfig(helper_path=str(tmp_path / "fake.exe"), session_idle_seconds=0.0)
+    drv = HelperDriver(Owner(("s-surr", "session", ""), "session", 0.0), cfg)
+    await drv.start()
+    try:
+        with pytest.raises(ComputerError) as exc:
+            await drv.clipboard(action="write", text="\ud800")
+        assert exc.value.code == "bad_request"
+        assert len(drv._pending) == 0
+        assert len(drv._unsettled_rpcs) == 0
+    finally:
+        await drv.close()

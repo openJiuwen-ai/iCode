@@ -1,0 +1,339 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Tests for the standalone ``icode-cua-setup`` helper setup CLI (single-pass hash, probe-before-replace, redirects)."""
+
+from __future__ import annotations
+
+import builtins
+import hashlib
+import json
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from icode_computer_use import setup_cli
+
+
+def test_setup_cli_install_from_enforces_sha256_https_and_single_pass_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "bin"
+    fake_bin = tmp_path / "fake-helper.bin"
+    payload = b"dummy-native-helper-payload"
+    fake_bin.write_bytes(payload)
+    good_sha = hashlib.sha256(payload).hexdigest()
+
+    # Remote download without --sha256 or over plain http:// MUST fail closed.
+    assert setup_cli.main(["--install-from", "https://example.invalid/helper", "--install-dir", str(install_dir)]) == 2
+    assert (
+        setup_cli.main(
+            [
+                "--install-from",
+                "http://example.invalid/helper",
+                "--sha256",
+                good_sha,
+                "--install-dir",
+                str(install_dir),
+            ]
+        )
+        == 2
+    )
+
+    # Wrong --sha256 on local file MUST fail closed and leave install_dir clean.
+    rc_bad = setup_cli.main(
+        ["--install-from", str(fake_bin), "--sha256", "0" * 64, "--install-dir", str(install_dir), "--no-probe"]
+    )
+    assert rc_bad == 1
+    assert not any(install_dir.iterdir()) if install_dir.exists() else True
+
+    # Single-pass guarantee (anti-TOCTOU): source file is opened ONLY ONCE during copy+hash.
+    open_count = 0
+    real_open = builtins.open
+
+    def counting_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal open_count
+        if Path(file) == fake_bin.resolve():
+            open_count += 1
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    rc_ok = setup_cli.main(
+        ["--install-from", str(fake_bin), "--sha256", good_sha, "--install-dir", str(install_dir), "--no-probe"]
+    )
+    assert rc_ok == 0
+    assert open_count == 1, f"Expected single-pass read (1 open), got {open_count}"
+    installed = install_dir / setup_cli._exe_name()
+    assert installed.is_file()
+    assert installed.read_bytes() == payload
+
+    assert setup_cli.main(["--uninstall", "--install-dir", str(install_dir)]) == 0
+    assert not installed.exists()
+
+
+def test_setup_cli_failed_probe_preserves_existing_working_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces P1-8: when new binary fails probe, the existing live helper MUST remain completely untouched."""
+    install_dir = tmp_path / "bin"
+    install_dir.mkdir(parents=True)
+    live_dest = install_dir / setup_cli._exe_name()
+    old_bytes = b"existing-working-helper-v1"
+    live_dest.write_bytes(old_bytes)
+
+    broken_new = tmp_path / "new-broken.bin"
+    broken_new.write_bytes(b"new-but-broken-helper")
+
+    probed_paths: list[Path] = []
+
+    def fail_probe(binary: Path) -> tuple[bool, str]:
+        probed_paths.append(binary)
+        return False, "simulated broken handshake"
+
+    monkeypatch.setattr(setup_cli, "_probe_helper", fail_probe)
+    rc = setup_cli.main(["--install-from", str(broken_new), "--install-dir", str(install_dir)])
+    assert rc == 1
+    # Probe MUST run on staged temp file, NOT live_dest!
+    assert len(probed_paths) == 1
+    assert probed_paths[0] != live_dest
+    assert live_dest.read_bytes() == old_bytes
+    assert list(install_dir.iterdir()) == [live_dest]
+
+
+def test_setup_cli_https_redirect_handler_blocks_downgrade_to_http() -> None:
+    handler = setup_cli._HttpsOnlyRedirectHandler()
+    req = urllib.request.Request("https://example.invalid/helper")
+    with pytest.raises(ValueError, match="non-HTTPS redirect"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://downgrade.invalid/helper")
+
+
+def test_setup_cli_probe_rejects_stub_missing_shutdown_and_nonzero_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_exe = tmp_path / "helper.exe"
+    fake_exe.write_bytes(b"")
+
+    def fake_handshake(stdout_lines: list[dict[str, Any]], rc: int = 0) -> Any:
+        out = "\n".join(json.dumps(x) for x in stdout_lines) + "\n"
+
+        def _runner(_binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str]:
+            return rc, out, ""
+
+        return _runner
+
+    # Rejects permission_ok=false (e.g., non-Windows stub).
+    monkeypatch.setattr(
+        setup_cli,
+        "_run_handshake",
+        fake_handshake(
+            [
+                {
+                    "id": 1,
+                    "ok": True,
+                    "result": {"version": "0.1.0", "state": {"platform": "linux", "permission_ok": False}},
+                },
+                {"id": 2, "ok": True, "result": {"shutdown": True}},
+            ]
+        ),
+    )
+    ok, detail = setup_cli._probe_helper(fake_exe)
+    assert not ok and "permission_ok" in detail
+
+    # Rejects missing shutdown confirmation.
+    monkeypatch.setattr(
+        setup_cli,
+        "_run_handshake",
+        fake_handshake(
+            [
+                {
+                    "id": 1,
+                    "ok": True,
+                    "result": {"version": "0.1.0", "state": {"platform": "windows", "permission_ok": True}},
+                }
+            ]
+        ),
+    )
+    ok2, detail2 = setup_cli._probe_helper(fake_exe)
+    assert not ok2 and "shutdown" in detail2
+
+    # Rejects non-zero exit code even if hello/shutdown looked ok.
+    monkeypatch.setattr(
+        setup_cli,
+        "_run_handshake",
+        fake_handshake(
+            [
+                {
+                    "id": 1,
+                    "ok": True,
+                    "result": {"version": "0.1.0", "state": {"platform": "windows", "permission_ok": True}},
+                },
+                {"id": 2, "ok": True, "result": {"shutdown": True}},
+            ],
+            rc=1,
+        ),
+    )
+    ok3, _ = setup_cli._probe_helper(fake_exe)
+    assert not ok3
+
+    # Rejects string "false" booleans and null/non-int ids (no TypeError escape!).
+    for bad_payload in (
+        [
+            {"id": None, "ok": True, "result": {}},
+        ],
+        [
+            {
+                "id": 1,
+                "ok": "false",
+                "result": {"version": "0.1.0", "state": {"platform": "windows", "permission_ok": True}},
+            },
+            {"id": 2, "ok": True, "result": {"shutdown": True}},
+        ],
+        [
+            {
+                "id": 1,
+                "ok": True,
+                "result": {"version": "0.1.0", "state": {"platform": "windows", "permission_ok": "false"}},
+            },
+            {"id": 2, "ok": True, "result": {"shutdown": True}},
+        ],
+        [
+            {
+                "id": 1,
+                "ok": True,
+                "result": {"version": "0.1.0", "state": {"platform": "windows", "permission_ok": True}},
+            },
+            {"id": 2, "ok": True, "result": {"shutdown": "false"}},
+        ],
+    ):
+        monkeypatch.setattr(setup_cli, "_run_handshake", fake_handshake(bad_payload))
+        ok_bad, _ = setup_cli._probe_helper(fake_exe)
+        assert not ok_bad, f"Expected strict type rejection for {bad_payload}"
+
+    # Accepts valid hello + permission_ok=true + shutdown + rc=0.
+    monkeypatch.setattr(
+        setup_cli,
+        "_run_handshake",
+        fake_handshake(
+            [
+                {
+                    "id": 1,
+                    "ok": True,
+                    "result": {"version": "0.1.0", "state": {"platform": "windows", "permission_ok": True}},
+                },
+                {"id": 2, "ok": True, "result": {"shutdown": True}},
+            ],
+            rc=0,
+        ),
+    )
+    ok4, detail4 = setup_cli._probe_helper(fake_exe)
+    assert ok4 and "platform=windows" in detail4 and "version=0.1.0" in detail4
+
+
+def test_setup_cli_check_reports_missing_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(setup_cli, "discover_helper", lambda _cfg="": None)
+    assert setup_cli.main(["--check"]) == 2
+
+
+def test_real_helper_gate_fails_closed_when_helper_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reproduces P1-9: --real-helper MUST return non-zero when helper is missing (never false-positive 0)."""
+    import importlib.util
+
+    gate_path = Path(__file__).resolve().parents[1] / "scripts" / "gate.py"
+    spec = importlib.util.spec_from_file_location("_test_gate_mod", gate_path)
+    assert spec is not None and spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_mod)
+
+    import icode_computer_use.helper as helper_pkg
+
+    monkeypatch.setattr(helper_pkg, "discover_helper", lambda _cfg="": None)
+    assert gate_mod.run_real_helper() == 2
+
+
+def test_p1_3_conformance_fails_loudly_when_real_helper_enabled_but_custom_path_missing(tmp_path: Path) -> None:
+    """Reproduces P1-3: ICODE_CUA_RUN_REAL_HELPER=1 with missing ICODE_CUA_HELPER MUST fail (never false-green skip)."""
+    import os
+    import subprocess
+    import sys
+
+    pkg_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["ICODE_CUA_RUN_REAL_HELPER"] = "1"
+    env["ICODE_CUA_HELPER"] = str(tmp_path / "does-not-exist-helper.exe")
+    env["PYTHONPATH"] = str(pkg_root / "src")
+    res = subprocess.run(
+        [sys.executable, "-m", "pytest", str(pkg_root / "tests" / "test_driver_conformance.py"), "-k", "helper"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0, f"Expected non-zero exit when real helper missing, got 0:\n{res.stdout}\n{res.stderr}"
+    assert "refusing false-positive skip" in res.stdout or "FAILED" in res.stdout
+
+
+def test_cluster3_setup_cli_imports_without_chrys_installed() -> None:
+    """Reproduces P1-8: importing ``icode_computer_use.setup_cli`` must NOT import ``chrys``."""
+    import os
+    import subprocess
+    import sys
+
+    pkg_root = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = str(pkg_root / "src")
+    code = (
+        "import sys; "
+        "sys.meta_path.insert(0, type('NoChrys', (), {'find_spec': staticmethod(lambda n, *a, **k: (_ for _ in ()).throw(ModuleNotFoundError(n)) if n == 'chrys' or n.startswith('chrys.') else None)})()); "
+        "import icode_computer_use.setup_cli as cli; "
+        "print('STANDALONE_IMPORT_OK', callable(cli.main))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-S", "-c", code],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"setup_cli imported chrys unexpectedly:\n{res.stdout}\n{res.stderr}"
+    assert "STANDALONE_IMPORT_OK True" in res.stdout
+
+
+def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path) -> None:
+    """Bundled platform wheels embed the native helper under icode_computer_use/bin/ with valid WHEEL + RECORD."""
+    import importlib.util
+    import zipfile
+
+    builder_path = Path(__file__).resolve().parents[1] / "scripts" / "build_wheel.py"
+    spec = importlib.util.spec_from_file_location("_test_build_wheel_mod", builder_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pure_whl = tmp_path / "icode_computer_use-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(pure_whl, "w") as zf:
+        zf.writestr("icode_computer_use/__init__.py", "# stub\n")
+        zf.writestr(
+            "icode_computer_use-0.1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        zf.writestr("icode_computer_use-0.1.0.dist-info/RECORD", "")
+
+    fake_helper = tmp_path / "icode-cua-helper.exe"
+    fake_helper.write_bytes(b"MZ-fake-helper-binary")
+
+    out_dir = tmp_path / "out"
+    bundled = mod.repack_wheel_with_helper(pure_whl, fake_helper, out_dir, platform_tag="win_amd64")
+    assert bundled.name == "icode_computer_use-0.1.0-py3-none-win_amd64.whl"
+
+    with zipfile.ZipFile(bundled, "r") as zf:
+        names = set(zf.namelist())
+        assert "icode_computer_use/bin/icode-cua-helper.exe" in names
+        assert zf.read("icode_computer_use/bin/icode-cua-helper.exe") == b"MZ-fake-helper-binary"
+        wheel_meta = zf.read("icode_computer_use-0.1.0.dist-info/WHEEL").decode("utf-8")
+        assert "Root-Is-Purelib: false" in wheel_meta
+        assert "Tag: py3-none-win_amd64" in wheel_meta
+        record_text = zf.read("icode_computer_use-0.1.0.dist-info/RECORD").decode("utf-8")
+        assert "icode_computer_use/bin/icode-cua-helper.exe,sha256=" in record_text

@@ -1,0 +1,336 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Single output authority: sanitization, secret redaction, 80/20 truncation, and token-bounded envelopes.
+
+Every renderer takes the tool's ``max_tokens`` and shrinks its own content until the text fits,
+measured with the host's CJK-aware token estimate (10% margin), so the host's generic bound never
+truncates a structured envelope mid-section. Zero chrys/helper imports.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from . import protocol as p
+
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_SPOOF_SECTION_RE = re.compile(
+    r"(?m)^(\s*)\[(STATE|STEPS|VIEW|APPS|CLIPBOARD|WARNING|SAMPLE|RESULT|RECOVERY|SCREENSHOT)\]"
+)
+_SECRET_INLINE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])("
+    r"bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|(?:sk|pk|ghp|gho|glpat|xoxb|xoxp)-[A-Za-z0-9_-]{12,}"
+    r")"
+)
+# Mirrors chrys MixedLanguageTokenizer: CJK ideograph = 0.6 tokens, other char = 0.25 tokens.
+_CJK_RUN_RE = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002a6df\U0002f800-\U0002fa1f]+")
+_TOKEN_SAFETY = 0.9
+
+
+def token_units(text: str) -> int:
+    """Estimated tokens of *text* in hundredths, matching the host tokenizer."""
+    return len(text) * 25 + sum(map(len, _CJK_RUN_RE.findall(text))) * 35
+
+
+def _fit(render: Callable[[int], str], max_chars: int, max_tokens: int, *, floor: int) -> str:
+    if max_tokens <= 0:
+        return render(max_chars)
+    ceiling = int(max_tokens * 100 * _TOKEN_SAFETY)
+    chars = max(floor, max_chars)
+    while True:
+        text = render(chars)
+        units = token_units(text)
+        if units <= ceiling or chars <= floor:
+            return text
+        chars = max(floor, int(chars * ceiling / units * 0.95))
+
+
+def sanitize_text(text: str, *, single_line: bool = False, redact_secrets: bool = True) -> str:
+    cleaned = (
+        _CTRL_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
+    )
+    if redact_secrets:
+        cleaned = _SECRET_INLINE_RE.sub("[REDACTED]", cleaned)
+    if single_line:
+        cleaned = " ".join(cleaned.split())
+    return _SPOOF_SECTION_RE.sub(r"\1［\2］", cleaned)
+
+
+def sanitize_error(message: str, *, max_chars: int = 400) -> str:
+    """Sanitize and bound any error text before surfacing it to the model as ``ToolError``."""
+    clean = sanitize_text(message, single_line=True, redact_secrets=True)
+    if len(clean) > max_chars:
+        return clean[: max(1, max_chars - 1)] + "…"
+    return clean
+
+
+def _one(text: str, limit: int, *, quote: bool = False) -> str:
+    s = sanitize_text(text, single_line=True)[:limit]
+    return s.replace('"', "'") if quote else s
+
+
+def _take(lines: Sequence[str], cap: int) -> list[str]:
+    out: list[str] = []
+    used = 0
+    for line in lines:
+        cost = len(line) + bool(out)
+        if out and used + cost > cap:
+            break
+        out.append(line if cost <= cap else line[: max(1, cap - 1)] + "…")
+        used += cost
+        if cost > cap:
+            break
+    return out
+
+
+def truncate_head_tail(
+    lines: Sequence[str], max_chars: int, *, hint: str = "narrow with app_id/window_id or scroll"
+) -> str:
+    if len(full := "\n".join(lines)) <= max_chars:
+        return full
+    usable = max(80, max_chars - 80)
+    head = _take(lines, int(usable * 0.8))
+    tail = list(reversed(_take(list(reversed(lines[len(head) :])), usable - int(usable * 0.8))))
+    omitted = max(1, len(lines) - len(head) - len(tail))
+    rendered = "\n".join([*head, f"... ({omitted} lines omitted; {hint}) ...", *tail])
+    return rendered[: max(1, max_chars - 1)] + "…" if len(rendered) > max_chars else rendered
+
+
+def _fmt_bounds(bounds: p.Bounds | None) -> str:
+    if bounds is None or (bounds.width <= 0 and bounds.height <= 0):
+        return ""
+    return f" @({bounds.x},{bounds.y},{bounds.width}x{bounds.height})"
+
+
+def _constraints(state: p.DesktopState) -> str:
+    if not state.view_id or not state.guarded_actions:
+        return ""
+    refs = [_one(el.ref, 16) for el in state.elements if el.name.strip().lower() in state.guarded_actions]
+    if not refs:
+        return ""
+    checks = _one(", ".join(sorted(state.required_checks)), 120) or "field values"
+    return f" Protected {', '.join(refs[:8])}: separate click, current view_id, require ({checks})."
+
+
+def render_state_header(state: p.DesktopState) -> str:
+    plat = _one(state.platform or "desktop", 16)
+    disp = state.display
+    screen = f"{disp.width}x{disp.height}@{disp.scale_factor:g}x" if disp.width and disp.height else "unknown"
+    active = state.active_window
+    if active is not None:
+        elev = " [ELEVATED]" if active.is_elevated else ""
+        active_str = (
+            f'active="{_one(active.title, 64, quote=True)}" '
+            f"app={_one(active.app_id or active.process_name, 32)} "
+            f"win={_one(active.window_id, 64)} pid={active.pid}{elev}"
+        )
+    else:
+        active_str = "active=none"
+    perm = "" if state.permission_ok else f' permission=MISSING("{_one(state.permission_hint, 80, quote=True)}")'
+    mode = f" mode={state.input_mode}" if state.input_mode else ""
+    if state.input_mode == "uia_only" and state.elements:
+        mode += " (use UIA refs directly, skip focus)"
+    target = _one(state.target_window_id, 64) or "none"
+    view = _one(state.view_id, 24) or "none"
+    caps = ",".join(state.capabilities) or "base"
+    return (
+        f"[STATE] platform={plat} target={target} view_id={view}{mode} caps={caps} "
+        f"screen={screen} windows={len(state.windows)} {active_str}{perm}{_constraints(state)}"
+    )
+
+
+def _render_element(el: p.UiElement) -> str:
+    head = f'{"*" if el.changed else ""}[{_one(el.ref, 16)}] {_one(el.role, 24) or "node"} "{_one(el.name, 100, quote=True)}"'
+    parts = [head]
+    if el.value:
+        parts.append(f'= "{_one(el.value, 80, quote=True)}"')
+    if states := [_one(s, 20) for s in el.states if s]:
+        parts.append(" ".join(states))
+    patterns = [name for name in ("invoke", "toggle", "select", "value") if name in el.patterns]
+    if patterns:
+        parts.append("uia=" + ",".join(patterns))
+        if "value" in patterns and not {"readonly", "disabled"}.intersection(el.states):
+            parts.append("type(clear=true)")
+    if bounds := _fmt_bounds(el.bounds):
+        parts.append(bounds.strip())
+    return " ".join(parts)
+
+
+def render_view_section(state: p.DesktopState, *, max_chars: int = p.DEFAULT_VIEW_CHARS) -> str:
+    if state.delta_from and not state.truncated_elements and not state.observation_notes:
+        # Always expose fresh action refs. Static labels can be requested via a full observe.
+        visible = [
+            el for el in state.elements if el.changed or el.patterns or "focused" in el.states or el.role != "text"
+        ]
+        omitted = len(state.elements) - len(visible)
+        if omitted:
+            header = f"[VIEW] delta base={state.delta_from} reused={state.reused} hidden={omitted} unchanged labels. New refs only."
+            return (
+                header
+                + "\n"
+                + truncate_head_tail([_render_element(el) for el in visible], max(120, max_chars - len(header) - 1))
+            )
+    lines = [_render_element(el) for el in state.elements]
+    if sum(map(len, lines)) + len(lines) > max_chars:
+        priority = sorted(
+            zip(state.elements, lines, strict=True),
+            key=lambda pair: not (pair[0].changed or "focused" in pair[0].states),
+        )
+        lines = [line for _, line in priority]
+    trunc = f", {state.truncated_elements} truncated" if state.truncated_elements > 0 else ""
+    notes = "; " + "; ".join(_one(n, 80) for n in state.observation_notes if n) if state.observation_notes else ""
+    header = f"[VIEW] ({len(state.elements)} elements{trunc}, screen coords, * = new/changed{notes})"
+    if not lines:
+        return f"{header}\n(empty)"
+    return f"{header}\n{truncate_head_tail(lines, max(120, max_chars - len(header) - 1))}"
+
+
+def render_app_list(outcome: p.AppListOutcome, max_tokens: int) -> str:
+    header = render_state_header(outcome.state)
+    lines: list[str] = []
+    for win in outcome.windows:
+        flags = []
+        if win.is_active:
+            flags.append("active")
+        if win.is_minimized:
+            flags.append("minimized")
+        if win.is_elevated:
+            flags.append("ELEVATED")
+        flag_str = f" [{' '.join(flags)}]" if flags else ""
+        lines.append(
+            f"- win={_one(win.window_id, 64)} app={_one(win.app_id or win.process_name, 32)} "
+            f'pid={win.pid} title="{_one(win.title, 80, quote=True)}"{_fmt_bounds(win.bounds)}{flag_str}'
+        )
+    section_hdr = f"[APPS] ({len(lines)} visible windows)"
+    if not lines:
+        return f"{header}\n{section_hdr}\n(none)"
+    return _fit(
+        lambda chars: (
+            f"{header}\n{section_hdr}\n{truncate_head_tail(lines, max(120, chars - len(header) - len(section_hdr) - 2))}"
+        ),
+        4000,
+        max_tokens,
+        floor=200,
+    )
+
+
+def render_observe_outcome(
+    outcome: p.ObserveOutcome,
+    max_tokens: int,
+    *,
+    screenshot_path: Path | None = None,
+    session_rel_path: str = "",
+) -> str:
+    sections = [render_state_header(outcome.state)]
+    if outcome.screenshot is not None and screenshot_path is not None:
+        shot = outcome.screenshot
+        dims = f"{shot.width}x{shot.height}@{shot.scale_factor:g}x, " if shot.width and shot.height else ""
+        origin = f"origin=({shot.origin_x},{shot.origin_y}), "
+        # Preserve real filesystem path verbatim (no secret-regex mangling or mid-path truncation),
+        # while still stripping control characters, newlines, BiDi, and section-spoof markers.
+        safe_path = sanitize_text(str(screenshot_path), single_line=True, redact_secrets=False)
+        shot_lines = [
+            f"[SCREENSHOT] saved={safe_path} ({_one(shot.mime_type, 32)}, {dims}{origin}{len(shot.data)} bytes)",
+        ]
+        if session_rel_path:
+            safe_rel = sanitize_text(session_rel_path, single_line=True, redact_secrets=False)
+            shot_lines.append(f"Session file: {safe_rel}")
+        shot_lines.append(
+            "If view_image is available, inspect the saved absolute path with it (never read_file); "
+            "otherwise use [VIEW] refs and screen coords."
+        )
+        sections.append("\n".join(shot_lines))
+    prefix = "\n".join(sections)
+    if outcome.mode == "screenshot":
+        return prefix
+    return _fit(
+        lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=max(120, chars - len(prefix) - 1))}",
+        outcome.max_chars,
+        max_tokens,
+        floor=200,
+    )
+
+
+def render_action_outcome(
+    outcome: p.ActionOutcome, max_tokens: int, *, max_view_chars: int = p.DEFAULT_VIEW_CHARS
+) -> str:
+    sections = [render_state_header(outcome.state)]
+    if outcome.wait_status:
+        sections.append(f"[RESULT] wait={outcome.wait_status}")
+    if outcome.steps or outcome.total_steps:
+        n = max(outcome.total_steps, len(outcome.steps))
+        ok = sum(s.status == "ok" for s in outcome.steps)
+        complete = str(outcome.batch_complete).lower()
+        result = f"[RESULT] batch_complete={complete} ok={ok}/{n} unreported={n - len(outcome.steps)}"
+        if outcome.stop_reason:
+            result += f" stop={outcome.stop_reason}"
+        if outcome.checks:
+            result += " checks=" + ",".join(outcome.checks)
+        if outcome.state.refresh:
+            sections.append("[SAMPLE] " + _one(outcome.state.refresh, 70))
+        sections.append(result)
+        if outcome.batch_complete and any(check != "verified" for check in outcome.checks):
+            sections.append("[RECOVERY] Postconditions unconfirmed. Observe or wait. Do not replay or submit.")
+        if outcome.stop_reason == "human_takeover":
+            sections.append("[RECOVERY] Stop. Yield to the user. No more input this invocation.")
+        elif any(s.status == "uncertain" for s in outcome.steps):
+            sections.append("[RECOVERY] Effects unknown. Inspect the target. Never replay the batch.")
+        elif not outcome.batch_complete:
+            sections.append(
+                "[RECOVERY] Inspect the current view. Preserve completed steps. Verify any submission before continuing."
+            )
+        items = [
+            f"{s.index}/{n} {s.status} {s.op}"
+            + (f" {_one(s.target, 64)}" if s.target else "")
+            + (f" [{_one(s.error_code, 20)}]" if s.error_code else "")
+            + (f"({_one(s.detail, 140)})" if s.detail else "")
+            for s in outcome.steps
+        ]
+        stop = f" [stopped:{outcome.stop_reason}]" if outcome.stop_reason else ""
+        sections.append("[STEPS] " + " | ".join(items) + stop)
+    if outcome.warning:
+        sections.append(f"[WARNING] {_one(outcome.warning, 200)}")
+    prefix = "\n".join(sections)
+    return _fit(
+        lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=chars)}",
+        max_view_chars,
+        max_tokens,
+        floor=120,
+    )
+
+
+def render_clipboard_outcome(outcome: p.ClipboardOutcome, max_tokens: int) -> str:
+    if outcome.action == "write":
+        return f"[CLIPBOARD] action=write chars={len(outcome.text)}"
+    clean = sanitize_text(outcome.text, redact_secrets=True)
+    suffix = " [truncated]" if outcome.truncated else ""
+    hdr = f"[CLIPBOARD] action=read chars={len(clean)}{suffix}"
+    if not clean:
+        return f"{hdr}\n(empty)"
+    return _fit(
+        lambda chars: (
+            f"{hdr}\n{clean[: max(64, chars - len(hdr) - 1)]}"
+            + ("…" if len(clean) > max(64, chars - len(hdr) - 1) else "")
+        ),
+        4000,
+        max_tokens,
+        floor=120,
+    )
+
+
+def render_turn_context(state: p.DesktopState | None) -> str | None:
+    if state is None:
+        return None
+    return (
+        f"{render_state_header(state)}\n"
+        "Reuse [VIEW] returned by computer_app/computer_act (bounds are screen coords; each new snapshot invalidates older refs); batch 1-8 steps into computer_act (focus auto-restores minimized windows; wait_text waits for UI text).\n"
+        "Only request mode='screenshot'/'both' when view_image is available (never read_file on PNG); otherwise use mode='ui_tree'.\n"
+        "After a timeout or cancellation, observe current state before retrying because earlier desktop input is not rolled back.\n"
+        "For web pages inside a browser, prefer browser_* tools instead of desktop coordinates."
+    )

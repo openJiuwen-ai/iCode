@@ -1,0 +1,1056 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, FILETIME, GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM,
+};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SetForegroundWindow, ShowWindow, WM_CLOSE, WindowFromPoint,
+};
+use windows::core::PWSTR;
+
+use crate::protocol::{Bounds, DisplayInfo, HelperError, WindowInfo};
+
+const CF_UNICODETEXT: u32 = 13;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+pub fn enable_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn get_display_info() -> DisplayInfo {
+    unsafe {
+        let width = GetSystemMetrics(SM_CXSCREEN);
+        let height = GetSystemMetrics(SM_CYSCREEN);
+        let dpi = GetDpiForSystem();
+        let scale_factor = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
+        DisplayInfo {
+            width,
+            height,
+            scale_factor,
+            virtual_left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            virtual_top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            virtual_width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            virtual_height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
+pub fn get_window_scale_factor(hwnd: HWND, fallback: f64) -> f64 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi > 0 {
+            f64::from(dpi) / 96.0
+        } else {
+            fallback
+        }
+    }
+}
+
+/// Unforgeable window identity token binding ``(HWND, PID, process_create_time)`` to defeat HWND/PID reuse.
+pub fn format_window_token(hwnd: HWND, pid: u32, process_create_time: u64) -> String {
+    format!(
+        "w:{:x}:{:x}:{:x}",
+        hwnd.0 as usize, pid, process_create_time
+    )
+}
+
+/// Parse an unforgeable window token ``w:<hwnd_hex>:<pid_hex>:<create_time_hex>``.
+/// Rejects bare HWND strings or tokens with missing PID/create_time (fail-closed).
+pub fn parse_window_token(window_id: &str) -> Option<(HWND, u32, u64)> {
+    let mut parts = window_id.trim().split(':');
+    if parts.next()? != "w" {
+        return None;
+    }
+    let hwnd_val = usize::from_str_radix(parts.next()?, 16).ok()?;
+    let pid = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let ctime = u64::from_str_radix(parts.next()?, 16).ok()?;
+    if parts.next().is_some() || hwnd_val == 0 || pid == 0 || ctime == 0 {
+        return None;
+    }
+    Some((HWND(hwnd_val as *mut core::ffi::c_void), pid, ctime))
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+pub fn query_process_meta(pid: u32) -> (String, u64, bool) {
+    if pid == 0 {
+        return (String::new(), 0, true);
+    }
+    unsafe {
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            // Fail-closed: unreadable process is treated as elevated/protected.
+            return (String::new(), 0, true);
+        };
+        let mut proc_name = String::new();
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+            && len > 0
+        {
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            if let Some(base) = full.rsplit(['\\', '/']).next() {
+                proc_name = base.to_string();
+            }
+        }
+
+        let mut create_time = FILETIME::default();
+        let mut exit_time = FILETIME::default();
+        let mut kernel_time = FILETIME::default();
+        let mut user_time = FILETIME::default();
+        let ctime = if GetProcessTimes(
+            proc_handle,
+            &mut create_time,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+        .is_ok()
+        {
+            filetime_to_u64(create_time)
+        } else {
+            0
+        };
+
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        let is_elevated = if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).is_ok() {
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            let elevated = if GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&raw mut elevation).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok()
+            {
+                elevation.TokenIsElevated != 0
+            } else {
+                true
+            };
+            let _ = CloseHandle(token);
+            elevated
+        } else {
+            true
+        };
+        let _ = CloseHandle(proc_handle);
+        (proc_name, ctime, is_elevated)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoundsQuery {
+    Rect(Bounds),
+    Empty,
+    Failed,
+}
+
+fn query_window_bounds(hwnd: HWND) -> BoundsQuery {
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BoundsQuery::Failed;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w > 0 && h > 0 {
+            BoundsQuery::Rect(Bounds {
+                x: rect.left,
+                y: rect.top,
+                width: w,
+                height: h,
+            })
+        } else {
+            BoundsQuery::Empty
+        }
+    }
+}
+
+/// Pure enumeration classifier: separates genuine Win32 query failures (`incomplete`) from
+/// normal Windows 0x0 visible helper/IME/CEF windows (`BoundsQuery::Empty`, 0 pixels on screen).
+fn classify_enum_bounds(
+    is_minimized: bool,
+    pid: u32,
+    process_create_time: u64,
+    query: &BoundsQuery,
+) -> (bool, Option<Bounds>) {
+    if is_minimized {
+        return (false, None);
+    }
+    match query {
+        BoundsQuery::Failed => (true, None),
+        BoundsQuery::Empty => (false, None),
+        BoundsQuery::Rect(b) => {
+            if pid == 0 || process_create_time == 0 {
+                (false, Some(b.clone()))
+            } else {
+                (false, None)
+            }
+        }
+    }
+}
+
+fn window_info_for_hwnd_detailed(
+    hwnd: HWND,
+    fg: HWND,
+    require_title: bool,
+) -> Option<(WindowInfo, BoundsQuery)> {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let title_len = GetWindowTextLengthW(hwnd);
+        let title = if title_len > 0 {
+            let mut buf = vec![0u16; (title_len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            if copied > 0 {
+                String::from_utf16_lossy(&buf[..copied as usize])
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        if require_title && title.is_empty() {
+            return None;
+        }
+        let query = query_window_bounds(hwnd);
+        if require_title && !matches!(query, BoundsQuery::Rect(_)) {
+            return None;
+        }
+        let bounds = match &query {
+            BoundsQuery::Rect(b) => Some(b.clone()),
+            BoundsQuery::Empty | BoundsQuery::Failed => None,
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let (process_name, process_create_time, is_elevated) = query_process_meta(pid);
+        let app_id = process_name
+            .strip_suffix(".exe")
+            .or_else(|| process_name.strip_suffix(".EXE"))
+            .unwrap_or(&process_name)
+            .to_lowercase();
+        let info = WindowInfo {
+            window_id: format_window_token(hwnd, pid, process_create_time),
+            app_id,
+            pid,
+            title,
+            process_name,
+            process_create_time,
+            bounds,
+            is_active: hwnd == fg,
+            is_minimized: IsIconic(hwnd).as_bool(),
+            is_elevated,
+        };
+        Some((info, query))
+    }
+}
+
+pub fn window_info_for_hwnd(hwnd: HWND, fg: HWND, require_title: bool) -> Option<WindowInfo> {
+    window_info_for_hwnd_detailed(hwnd, fg, require_title).map(|(info, _)| info)
+}
+
+pub struct WindowEnumResult {
+    pub windows: Vec<WindowInfo>,
+    pub incomplete: bool,
+    pub unknown_rects: Vec<Bounds>,
+}
+
+struct EnumCtx {
+    fg: HWND,
+    require_title: bool,
+    windows: Vec<WindowInfo>,
+    incomplete: bool,
+    unknown_rects: Vec<Bounds>,
+}
+
+unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+    if let Some((info, query)) = window_info_for_hwnd_detailed(hwnd, ctx.fg, ctx.require_title) {
+        if !ctx.require_title {
+            let (incomplete, unknown) = classify_enum_bounds(
+                info.is_minimized,
+                info.pid,
+                info.process_create_time,
+                &query,
+            );
+            if incomplete {
+                ctx.incomplete = true;
+            }
+            if let Some(b) = unknown {
+                ctx.unknown_rects.push(b);
+            }
+        }
+        ctx.windows.push(info);
+    } else if !ctx.require_title {
+        // Track visible non-minimized windows whose PID/metadata couldn't be resolved so masking never misses them.
+        unsafe {
+            if IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+                let is_minimized = IsIconic(hwnd).as_bool();
+                let query = query_window_bounds(hwnd);
+                let (incomplete, unknown) = classify_enum_bounds(is_minimized, 0, 0, &query);
+                if incomplete {
+                    ctx.incomplete = true;
+                }
+                if let Some(b) = unknown {
+                    ctx.unknown_rects.push(b);
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+pub fn enumerate_windows() -> Vec<WindowInfo> {
+    enumerate_windows_checked(true).windows
+}
+
+pub fn enumerate_windows_checked(require_title: bool) -> WindowEnumResult {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut ctx = EnumCtx {
+            fg,
+            require_title,
+            windows: Vec::new(),
+            incomplete: false,
+            unknown_rects: Vec::new(),
+        };
+        if EnumWindows(Some(enum_windows_cb), LPARAM((&raw mut ctx) as isize)).is_err() {
+            ctx.incomplete = true;
+        }
+        WindowEnumResult {
+            windows: ctx.windows,
+            incomplete: ctx.incomplete,
+            unknown_rects: ctx.unknown_rects,
+        }
+    }
+}
+
+pub fn foreground_hwnd() -> Option<HWND> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() { None } else { Some(fg) }
+    }
+}
+
+pub fn foreground_window_info() -> Option<WindowInfo> {
+    let fg = foreground_hwnd()?;
+    window_info_for_hwnd(fg, fg, false)
+}
+
+/// Fail-closed HWND/PID/create-time verification. Never degrades when ``create_time == 0``.
+pub fn verify_window_identity(hwnd: HWND, expected_pid: u32, expected_create_time: u64) -> bool {
+    if expected_pid == 0 || expected_create_time == 0 {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != expected_pid {
+            return false;
+        }
+        let (_, ctime, _) = query_process_meta(pid);
+        ctime != 0 && ctime == expected_create_time
+    }
+}
+
+/// Occlusion hit-test: returns true if the top-level window at (x, y) does NOT match *target_hwnd*.
+pub fn is_point_occluded(target_hwnd: HWND, x: i32, y: i32) -> bool {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.0.is_null() {
+            return true;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let hit_root = if root.0.is_null() { hit } else { root };
+        let target_root = {
+            let r = GetAncestor(target_hwnd, GA_ROOT);
+            if r.0.is_null() { target_hwnd } else { r }
+        };
+        hit_root != target_root
+    }
+}
+
+pub fn window_info_at_point(x: i32, y: i32) -> Option<WindowInfo> {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.0.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let effective = if root.0.is_null() { hit } else { root };
+        let fg = GetForegroundWindow();
+        window_info_for_hwnd(effective, fg, false)
+    }
+}
+
+/// Verify that the current foreground window belongs to the same root top-level window as *hwnd*.
+pub fn foreground_root_matches(hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg == hwnd {
+            return true;
+        }
+        let fg_root = GetAncestor(fg, GA_ROOT);
+        let target_root = GetAncestor(hwnd, GA_ROOT);
+        let eff_fg = if fg_root.0.is_null() { fg } else { fg_root };
+        let eff_target = if target_root.0.is_null() {
+            hwnd
+        } else {
+            target_root
+        };
+        eff_fg == eff_target
+    }
+}
+
+/// Focus *hwnd* (auto-restoring if minimized) and strictly verify that its root window actually became foreground.
+pub fn focus_hwnd_strict(hwnd: HWND) -> Result<(), HelperError> {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return Err(HelperError::new(
+                "not_found",
+                "Target window no longer exists.",
+            ));
+        }
+        let was_iconic = IsIconic(hwnd).as_bool();
+        if was_iconic {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            thread::sleep(Duration::from_millis(60));
+        }
+        for attempt in 0..3 {
+            let _ = SetForegroundWindow(hwnd);
+            if foreground_root_matches(hwnd) {
+                return Ok(());
+            }
+            if !was_iconic || attempt == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        Err(HelperError::new(
+            "occluded",
+            "Target window did not become the active foreground window (SetForegroundWindow denied or preempted).",
+        ))
+    }
+}
+
+/// Best-effort focus for ``computer_app(action="focus")`` where foreground lock may apply in background sessions.
+pub fn focus_hwnd_best_effort(hwnd: HWND) -> Result<bool, HelperError> {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return Err(HelperError::new(
+                "not_found",
+                "Target window no longer exists.",
+            ));
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        Ok(ok || GetForegroundWindow() == hwnd)
+    }
+}
+
+pub fn manage_hwnd(hwnd: HWND, action: &str) -> Result<String, HelperError> {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return Err(HelperError::new(
+                "not_found",
+                "Target window no longer exists.",
+            ));
+        }
+        match action {
+            "focus" => {
+                let focused = focus_hwnd_best_effort(hwnd)?;
+                Ok(if focused {
+                    String::new()
+                } else {
+                    "SetForegroundWindow did not obtain foreground focus (Windows foreground lock or non-interactive desktop).".to_string()
+                })
+            }
+            "minimize" => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                Ok(String::new())
+            }
+            "maximize" => {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                Ok(String::new())
+            }
+            "restore" => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                Ok(String::new())
+            }
+            "close" => {
+                PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| {
+                    HelperError::new("unavailable", format!("WM_CLOSE failed: {e}"))
+                })?;
+                Ok(String::new())
+            }
+            other => Err(HelperError::new(
+                "bad_request",
+                format!("Unsupported window action {other:?}."),
+            )),
+        }
+    }
+}
+
+/// Resolve an application name or path to a trusted absolute ``.exe`` without CWD or script-extension hijacking.
+pub fn resolve_trusted_windows_exe(target: &str) -> Result<PathBuf, HelperError> {
+    let clean = target.trim().trim_matches('"').trim_matches('\'');
+    if clean.is_empty() {
+        return Err(HelperError::new(
+            "bad_request",
+            "app_id or app_name is required to open an application.",
+        ));
+    }
+    let path = Path::new(clean);
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && !ext.eq_ignore_ascii_case("exe")
+    {
+        return Err(HelperError::new(
+            "blocked",
+            format!("Refusing non-.exe executable target {clean:?} (extension .{ext} disallowed)."),
+        ));
+    }
+
+    if clean.contains('\\') || clean.contains('/') {
+        let candidate = if path.extension().is_some() {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(format!("{clean}.exe"))
+        };
+        if !candidate.is_absolute() {
+            return Err(HelperError::new(
+                "blocked",
+                format!(
+                    "Relative executable path {clean:?} is disallowed; use a bare trusted name or absolute .exe path."
+                ),
+            ));
+        }
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(HelperError::new(
+            "not_found",
+            format!("Executable not found at {candidate:?}."),
+        ));
+    }
+
+    let exe_name = if clean.to_ascii_lowercase().ends_with(".exe") {
+        clean.to_string()
+    } else {
+        format!("{clean}.exe")
+    };
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(path_env) = std::env::var("PATH") {
+        for raw_entry in path_env.split(';') {
+            let trimmed = raw_entry.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                search_dirs.push(p);
+            }
+        }
+    }
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let root = PathBuf::from(sys_root);
+        if root.is_absolute() {
+            search_dirs.push(root.join("System32"));
+            search_dirs.push(root);
+        }
+    }
+    for dir in search_dirs {
+        let candidate = dir.join(&exe_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(HelperError::new(
+        "not_found",
+        format!("Trusted executable {exe_name:?} not found on absolute PATH or SystemRoot."),
+    ))
+}
+
+const SENSITIVE_ENV_FRAGMENTS: &[&str] = &[
+    "KEY",
+    "PASSWORD",
+    "PASSWD",
+    "SECRET",
+    "TOKEN",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "PRIVATE",
+    "BEARER",
+];
+
+const HOST_CHAIN_BOUNDARY_EXES: &[&str] = &[
+    "explorer.exe",
+    "services.exe",
+    "svchost.exe",
+    "wininit.exe",
+    "csrss.exe",
+    "smss.exe",
+    "winlogon.exe",
+    "userinit.exe",
+    "system",
+];
+
+/// Pure ancestor-PID collector: walks up parent links from *start_pid* (excluding OS shell/service boundaries)
+/// so the helper refuses to control the terminal/IDE window hosting the agent itself (anti-self-approval).
+pub fn collect_host_ancestor_pids(
+    start_pid: u32,
+    table: &HashMap<u32, (u32, String)>,
+) -> HashSet<u32> {
+    let mut ancestors = HashSet::new();
+    let mut seen = HashSet::new();
+    seen.insert(start_pid);
+    let mut cur = start_pid;
+    for _ in 0..64 {
+        let Some(&(ppid, _)) = table.get(&cur) else {
+            break;
+        };
+        if ppid == 0 || ppid == 4 || !seen.insert(ppid) {
+            break;
+        }
+        let exe_lower = table
+            .get(&ppid)
+            .map(|(_, name)| name.to_ascii_lowercase())
+            .unwrap_or_default();
+        if HOST_CHAIN_BOUNDARY_EXES.contains(&exe_lower.as_str()) {
+            break;
+        }
+        ancestors.insert(ppid);
+        cur = ppid;
+    }
+    ancestors
+}
+
+/// Snapshot the live Windows process table once at startup and return ancestor PIDs hosting this agent.
+pub fn detect_host_ancestor_pids() -> HashSet<u32> {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return HashSet::new();
+        };
+        let mut table: HashMap<u32, (u32, String)> = HashMap::new();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let nul_pos = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, exe));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        collect_host_ancestor_pids(GetCurrentProcessId(), &table)
+    }
+}
+
+/// Strip host secrets and internal ``CHRYS_*`` / ``ICODE_CUA_*`` variables before launching external GUI apps.
+pub fn scrubbed_child_env_pairs(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    vars.filter(|(k, _)| {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("CHRYS_") || upper.starts_with("ICODE_CUA_") {
+            return false;
+        }
+        !SENSITIVE_ENV_FRAGMENTS
+            .iter()
+            .any(|frag| upper.contains(frag))
+    })
+    .collect()
+}
+
+/// Spawn a detached GUI app strictly outside the helper's KILL_ON_JOB_CLOSE JobObject with scrubbed env.
+/// Never falls back into the kill-on-close Job and never relies on CreateProcess CWD search.
+pub fn launch_app(resolved_exe: &Path) -> Result<(), HelperError> {
+    if !resolved_exe.is_absolute() || !resolved_exe.is_file() {
+        return Err(HelperError::new(
+            "bad_request",
+            format!("launch_app requires an existing absolute .exe path, got {resolved_exe:?}."),
+        ));
+    }
+    let clean_env = scrubbed_child_env_pairs(std::env::vars_os());
+    Command::new(resolved_exe)
+        .env_clear()
+        .envs(clean_env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| {
+            HelperError::new(
+                "unavailable",
+                format!(
+                    "Failed to launch detached application {resolved_exe:?} outside helper Job: {e}"
+                ),
+            )
+        })?;
+    Ok(())
+}
+
+struct ClipboardGuard;
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+struct GlobalAllocGuard(Option<HGLOBAL>);
+impl GlobalAllocGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for GlobalAllocGuard {
+    fn drop(&mut self) {
+        if let Some(hmem) = self.0.take() {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+        }
+    }
+}
+
+pub fn read_clipboard_text() -> Result<(String, bool), HelperError> {
+    unsafe {
+        OpenClipboard(None).map_err(|e| {
+            HelperError::new("unavailable", format!("Failed to open clipboard: {e}"))
+        })?;
+        let _guard = ClipboardGuard;
+        let Ok(handle) = GetClipboardData(CF_UNICODETEXT) else {
+            return Ok((String::new(), false));
+        };
+        let hglobal = HGLOBAL(handle.0);
+        let max_units = GlobalSize(hglobal) / std::mem::size_of::<u16>();
+        if max_units == 0 {
+            return Ok((String::new(), false));
+        }
+        let ptr = GlobalLock(hglobal).cast::<u16>();
+        if ptr.is_null() {
+            return Err(HelperError::new(
+                "unavailable",
+                "GlobalLock failed while reading clipboard.",
+            ));
+        }
+        let cap = 65536usize.min(max_units);
+        let mut len = 0usize;
+        while len < cap && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let truncated = len >= 65536usize;
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice);
+        let _ = GlobalUnlock(hglobal);
+        Ok((text, truncated))
+    }
+}
+
+pub fn write_clipboard_text(text: &str) -> Result<(), HelperError> {
+    let wide: Vec<u16> = OsStr::new(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        // Allocate and populate memory BEFORE emptying the clipboard so allocation errors never clobber user data.
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
+            .map_err(|e| HelperError::new("unavailable", format!("GlobalAlloc failed: {e}")))?;
+        let mut mem_guard = GlobalAllocGuard(Some(hmem));
+        let dst = GlobalLock(hmem).cast::<u16>();
+        if dst.is_null() {
+            return Err(HelperError::new(
+                "unavailable",
+                "GlobalLock failed for clipboard.",
+            ));
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        OpenClipboard(None).map_err(|e| {
+            HelperError::new("unavailable", format!("Failed to open clipboard: {e}"))
+        })?;
+        let _guard = ClipboardGuard;
+        EmptyClipboard().map_err(|e| {
+            HelperError::new("unavailable", format!("Failed to empty clipboard: {e}"))
+        })?;
+        SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(hmem.0)).map_err(
+            |e| HelperError::new("unavailable", format!("SetClipboardData failed: {e}")),
+        )?;
+        mem_guard.disarm();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_token_roundtrip_and_rejects_bare_or_zero_identity() {
+        let hwnd = HWND(0x140d42usize as *mut core::ffi::c_void);
+        let tok = format_window_token(hwnd, 4242, 0x01dc_abcd_1234_5678);
+        assert_eq!(tok, "w:140d42:1092:1dcabcd12345678");
+        let parsed = parse_window_token(&tok).expect("valid token must parse");
+        assert_eq!(parsed.0, hwnd);
+        assert_eq!(parsed.1, 4242);
+        assert_eq!(parsed.2, 0x01dc_abcd_1234_5678);
+
+        // Bare HWND and zero PID/create_time MUST fail closed.
+        assert!(parse_window_token("w:140d42").is_none());
+        assert!(parse_window_token("w:140d42:0:1234").is_none());
+        assert!(parse_window_token("w:140d42:1234:0").is_none());
+        assert!(parse_window_token("w:0:1234:5678").is_none());
+    }
+
+    #[test]
+    fn resolve_trusted_windows_exe_rejects_scripts_and_relative_paths() {
+        assert!(resolve_trusted_windows_exe("").is_err());
+        assert!(resolve_trusted_windows_exe("evil.bat").is_err());
+        assert!(resolve_trusted_windows_exe("evil.cmd").is_err());
+        assert!(resolve_trusted_windows_exe("script.ps1").is_err());
+        assert!(resolve_trusted_windows_exe(r".\notepad.exe").is_err());
+        assert!(resolve_trusted_windows_exe(r"sub\notepad.exe").is_err());
+        let resolved =
+            resolve_trusted_windows_exe("notepad").expect("System32 notepad must resolve");
+        assert!(resolved.is_absolute());
+        assert!(
+            resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        );
+    }
+
+    #[test]
+    fn classify_enum_bounds_allows_zero_area_windows_and_fails_closed_on_api_errors() {
+        let rect = Bounds {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        };
+        // Normal visible 0x0 helper/IME/CEF window: NOT incomplete, 0 pixels to mask.
+        assert_eq!(
+            classify_enum_bounds(false, 1234, 9999, &BoundsQuery::Empty),
+            (false, None)
+        );
+        assert_eq!(
+            classify_enum_bounds(false, 0, 0, &BoundsQuery::Empty),
+            (false, None)
+        );
+        // Genuine GetWindowRect API failure on visible non-minimized window: MUST fail closed.
+        assert_eq!(
+            classify_enum_bounds(false, 1234, 9999, &BoundsQuery::Failed),
+            (true, None)
+        );
+        // Positive-area window with unreadable PID/create-time: NOT incomplete, MUST mask rect.
+        assert_eq!(
+            classify_enum_bounds(false, 1234, 0, &BoundsQuery::Rect(rect.clone())),
+            (false, Some(rect.clone()))
+        );
+        assert_eq!(
+            classify_enum_bounds(false, 0, 0, &BoundsQuery::Rect(rect.clone())),
+            (false, Some(rect.clone()))
+        );
+        // Normal positive-area window with verified identity: clean.
+        assert_eq!(
+            classify_enum_bounds(false, 1234, 9999, &BoundsQuery::Rect(rect)),
+            (false, None)
+        );
+        // Minimized window: never marks incomplete or unknown rect.
+        assert_eq!(
+            classify_enum_bounds(true, 0, 0, &BoundsQuery::Failed),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn real_visible_zero_area_window_does_not_mark_enumeration_incomplete() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create 0x0 visible window");
+            let res = enumerate_windows_checked(false);
+            let _ = DestroyWindow(hwnd);
+            assert!(
+                !res.incomplete,
+                "a live 0x0 visible Windows helper window must not mark enumeration incomplete"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_host_ancestor_pids_stops_at_explorer_and_handles_cycles() {
+        let mut table = HashMap::new();
+        table.insert(500, (400, "icode-cua-helper.exe".to_string()));
+        table.insert(400, (300, "python.exe".to_string()));
+        table.insert(300, (200, "pwsh.exe".to_string()));
+        table.insert(200, (100, "WindowsTerminal.exe".to_string()));
+        table.insert(100, (50, "explorer.exe".to_string()));
+        table.insert(50, (4, "winlogon.exe".to_string()));
+        // Sibling app launched by explorer must NOT appear.
+        table.insert(600, (100, "feishu.exe".to_string()));
+
+        let ancestors = collect_host_ancestor_pids(500, &table);
+        assert!(ancestors.contains(&400));
+        assert!(ancestors.contains(&300));
+        assert!(ancestors.contains(&200));
+        assert!(
+            !ancestors.contains(&100),
+            "explorer.exe shell boundary must not be included"
+        );
+        assert!(!ancestors.contains(&50));
+        assert!(!ancestors.contains(&600));
+        assert!(!ancestors.contains(&500));
+
+        // Cycle safety: must terminate cleanly.
+        let mut cyclic = HashMap::new();
+        cyclic.insert(10, (20, "a.exe".to_string()));
+        cyclic.insert(20, (10, "b.exe".to_string()));
+        let cyc_anc = collect_host_ancestor_pids(10, &cyclic);
+        assert_eq!(cyc_anc, HashSet::from([20]));
+    }
+
+    #[test]
+    fn scrubbed_child_env_pairs_removes_secrets_and_internal_vars() {
+        let raw = vec![
+            (
+                OsString::from("PATH"),
+                OsString::from(r"C:\Windows\System32"),
+            ),
+            (OsString::from("SystemRoot"), OsString::from(r"C:\Windows")),
+            (
+                OsString::from("DEEPSEEK_API_KEY"),
+                OsString::from("sk-secret"),
+            ),
+            (OsString::from("GITHUB_TOKEN"), OsString::from("ghp_123456")),
+            (OsString::from("MY_DB_PASSWORD"), OsString::from("hunter2")),
+            (OsString::from("CHRYS_HOME"), OsString::from(r"C:\chrys")),
+            (
+                OsString::from("ICODE_CUA_ALLOWED_APPS"),
+                OsString::from("feishu"),
+            ),
+            (
+                OsString::from("CUSTOM_AUTH_HEADER"),
+                OsString::from("Bearer abc"),
+            ),
+        ];
+        let scrubbed: HashMap<String, String> = scrubbed_child_env_pairs(raw.into_iter())
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            scrubbed.get("PATH").map(String::as_str),
+            Some(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            scrubbed.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        for removed in [
+            "DEEPSEEK_API_KEY",
+            "GITHUB_TOKEN",
+            "MY_DB_PASSWORD",
+            "CHRYS_HOME",
+            "ICODE_CUA_ALLOWED_APPS",
+            "CUSTOM_AUTH_HEADER",
+        ] {
+            assert!(
+                !scrubbed.contains_key(removed),
+                "sensitive/internal var {removed} must be scrubbed from launched app env"
+            );
+        }
+    }
+}
