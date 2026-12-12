@@ -855,6 +855,14 @@ def test_safe_readonly_rejects_uniq_output_after_double_dash() -> None:
 
 
 def test_safe_readonly_rejects_awk_variable_assignments() -> None:
+    from chrys.service.tools.builtins.shell_command_filtering.readonly.commands import _is_safe_awk
+
     assert is_safe_readonly_command("awk '{print $1}' file.txt")
+    assert is_safe_readonly_command("awk '{print $1}' ./FS=1")
     assert not is_safe_readonly_command("awk '{print $1}' FS=: file.txt")
     assert not is_safe_readonly_command("awk '{print $1}' OFS=,")
+    assert not is_safe_readonly_command("awk '{print $1}' 'FS=a\nb' file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' awk::FS=: file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' foo::bar=1 file.txt")
+    assert not _is_safe_awk(["{print $1}", "FS=a\nb", "file.txt"])
+    assert not _is_safe_awk(["{print $1}", "foo::bar=a\nb", "file.txt"])

@@ -59,6 +59,7 @@ _UNIQ_OPTION_PREFIXES_WITH_VALUE = ("-f", "-s", "-w", "--skip-fields=", "--skip-
 _SED_PRINT_SCRIPT_RE = re.compile(r"^(?:\d+|\$)?(?:,(?:\d+|\$))?[p=]$")
 _SED_SAFE_SUBSTITUTION_FLAGS = frozenset("0123456789gpiImM")
 _AWK_FIELD_PRINT_SCRIPT_RE = re.compile(r"^\{\s*print\s+\$[0-9]+\s*\}$")
+_AWK_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?=")
 _FIND_BLOCKED_ACTIONS = frozenset({"-delete", "-execdir", "-ok", "-okdir"})
 _FIND_BLOCKED_WRITE_ACTIONS = frozenset({"-fls", "-fprint", "-fprint0", "-fprintf"})
 _FIND_EXEC_TERMINATORS = frozenset({";", "+"})
@@ -392,10 +393,7 @@ def _is_safe_awk(args: list[str]) -> bool:
     return (
         _AWK_FIELD_PRINT_SCRIPT_RE.fullmatch(script) is not None
         and not script.startswith("-")
-        and all(
-            not file_arg.startswith("-") and _ENV_ASSIGNMENT_RE.fullmatch(file_arg) is None
-            for file_arg in args[1:]
-        )
+        and all(not file_arg.startswith("-") and _AWK_ASSIGNMENT_RE.match(file_arg) is None for file_arg in args[1:])
     )
 
 
