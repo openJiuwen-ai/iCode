@@ -1205,3 +1205,96 @@ def test_write_agent_profile_mcp_mask_roundtrip_preserves_literal_mask_secret(
     with_renamed_server["tools"]["mcp"][1]["name"] = "srv2-renamed"
     with pytest.raises(AcpSessionError, match="still masked"):
         manager.write_agent_profile(with_renamed_server)
+
+
+def test_write_agent_profile_rejects_duplicate_mcp_server_names_without_overwriting_disk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_platform = platform_with_config_dir(tmp_path)
+    monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: fake_platform)
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir(parents=True)
+    path = agents_dir / "MaskProbe.yaml"
+    path.write_text(
+        "\n".join(
+            [
+                "name: MaskProbe",
+                "tools:",
+                "  mcp:",
+                "    - name: service",
+                "      transport: http",
+                "      url: https://active.example.test/mcp",
+                "      headers:",
+                "        Authorization: dummy-active-token",
+                "    - name: service",
+                "      transport: http",
+                "      url: https://disabled.example.test/mcp",
+                "      enabled: false",
+                "      headers:",
+                '        Authorization: "***"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    original_text = path.read_text(encoding="utf-8")
+
+    agent_registry = AgentProfileRegistry()
+    agent_registry.register(load_profile_from_yaml(path))
+    manager = _profile_manager("MaskProbe", agent_registry)
+
+    data = manager.read_agent_profile("MaskProbe")
+    data["description"] = "Updated description only"
+    with pytest.raises(AcpSessionError, match="still masked") as exc_info:
+        manager.write_agent_profile(data)
+    assert "share that name" in str(exc_info.value)
+
+    assert path.read_text(encoding="utf-8") == original_text
+    assert load_profile_from_yaml(path).tools.mcp[0].headers["Authorization"] == "dummy-active-token"
+    stored = agent_registry.get("MaskProbe")
+    assert stored is not None
+    assert stored.description == ""
+    assert stored.tools.mcp[0].headers["Authorization"] == "dummy-active-token"
+
+
+def test_write_agent_profile_rejects_incoming_duplicate_mcp_server_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_platform = platform_with_config_dir(tmp_path)
+    monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: fake_platform)
+
+    agent_registry = AgentProfileRegistry()
+    agent_registry.register(
+        AgentProfile(
+            name="SingleMcp",
+            tools=ToolsConfig(
+                mcp=[
+                    MCPServerConfig(
+                        name="service",
+                        transport="http",
+                        url="https://active.example.test/mcp",
+                        headers={"Authorization": "real-active-token"},
+                    )
+                ]
+            ),
+        )
+    )
+    manager = _profile_manager("SingleMcp", agent_registry)
+
+    data = manager.read_agent_profile("SingleMcp")
+    data["tools"]["mcp"].append(
+        {
+            "name": "service",
+            "transport": "http",
+            "url": "https://other.example.test/mcp",
+            "headers": {"Authorization": "***"},
+        }
+    )
+    with pytest.raises(AcpSessionError, match="still masked") as exc_info:
+        manager.write_agent_profile(data)
+    assert "share that name" in str(exc_info.value)
+
+    stored = agent_registry.get("SingleMcp")
+    assert stored is not None
+    assert len(stored.tools.mcp) == 1
+    assert stored.tools.mcp[0].headers["Authorization"] == "real-active-token"
