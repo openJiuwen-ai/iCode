@@ -809,6 +809,21 @@ def test_safe_readonly_rejects_xargs_with_executing_commands() -> None:
     assert not is_safe_readonly_command("find . -name '*.py' | xargs python3 script.py")
 
 
+def test_safe_readonly_rejects_xargs_optional_arg_long_options_without_equals() -> None:
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --eof=EOF wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --replace={} wc -l {}")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --max-lines=1 wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -E EOF wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -I {} wc -l {}")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -L 1 wc -l")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --eof sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --eof sh cat")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --replace sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --replace sh cat")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --max-lines sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --max-lines python3 cat")
+
+
 def test_safe_readonly_rejects_file_commands() -> None:
     assert not is_safe_readonly_command("file README.md")
     assert not is_safe_readonly_command("file -C -m magic")
