@@ -106,12 +106,12 @@ tools:
 ## 查看沙箱状态
 
 - 沙箱生效时底栏显示 **🛡**，保护降级或不可用时会显示警告。用 `icode sandbox status --session ID` 查看会话授权，用 `icode sandbox grants --revoke ID` 撤销已保存的授权。
-- `icode sandbox status` 显示这台电脑是否支持沙箱（并实际检查能否生效），以及下次启动是否会启用。加上 `--session ID` 可查看会话的授权和沙箱事件。工作目录授权以恢复会话时使用的工作区为准，事件保存在该会话的文件夹里。
+- `icode sandbox status` 显示这台电脑是否支持沙箱（并实际检查能否生效），以及下次启动是否会启用。加上 `--session ID` 可查看会话的授权和沙箱事件。工作目录授权以恢复会话时使用的工作区为准。`--limit 0` 隐藏事件，正整数限制显示的事件条数。
 - 要求开启沙箱时，`icode run` 和 `icode workflow run` 会输出一行说明沙箱是否生效；通过 ACP 连接的编辑器可在服务端能力信息中看到同样的状态。
 - `icode sandbox grants` 列出已记住的授权；`icode sandbox grants --revoke ID` 删除一条。如果授权文件无法读取或解析，系统会拒绝修改并保留原文件。
 - `icode sandbox probe` 启动一个受沙箱限制的进程，实际检查每一条边界。
 - iCode 替工具执行的读取被拒绝时，`icode run`、`icode workflow run` 和每个会话的轨迹都会记录（`sandbox.access.denied`）；通过 ACP 连接的编辑器还会收到 `chrys/sandbox_denied`。命令自身的读取被拒绝时，由操作系统直接答复命令，只能从命令的错误输出看到。
-- **不让路径出现在沙箱日志中：**在 **设置 → 安全管控** 中打开 **沙箱：在其日志和轨迹中隐藏路径**（`sandbox.files.audit.redact_paths`）。此后日志只保存路径的带密钥摘要，同一路径的摘要相同，你仍能在日志中追踪它。
+- **隐藏沙箱日志中的路径。** 在用户 `settings.yaml` 中设置 `sandbox.files.audit.redact_paths: true`，然后重启 iCode。日志会记录路径的带密钥摘要，同一路径的摘要相同，便于在日志中追踪。
 
 process 探针使用临时 HOME 和空配置，独立于已选后端及沙箱环境变量覆盖。它不会启用调用会话的沙箱，也不会改变你的沙箱选择。
 

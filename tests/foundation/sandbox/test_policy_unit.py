@@ -309,6 +309,30 @@ def test_once_grant_is_consumed(tmp_path: Path) -> None:
     assert store.take_once("s", str(tmp_path / "f")) is None
 
 
+@pytest.mark.parametrize("kind", ["session", "workdir"])
+def test_grant_cache_retries_read_error_without_a_file_change(tmp_path, monkeypatch, kind):
+    state = tmp_path / "state"
+    workspace = str(tmp_path / "workspace")
+    writer = GrantStore(state)
+    before = writer.add("s1", kind, str(tmp_path / "before"), workspace)
+    reader = GrantStore(state)
+    assert reader.paths("s1", workspace) == [before.path]
+
+    after = writer.add("s1", kind, str(tmp_path / "after"), workspace)
+    path = state / ("workdirs.json" if kind == "workdir" else "sessions/s1.json")
+    original = Path.read_text
+
+    def fail_once(current, *args, **kwargs):
+        if current == path:
+            monkeypatch.setattr(Path, "read_text", original)
+            raise OSError("temporary read failure")
+        return original(current, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_once)
+    assert reader.paths("s1", workspace) == []
+    assert reader.paths("s1", workspace) == sorted([before.path, after.path])
+
+
 # ---------------------------------------------------------------- settings
 
 

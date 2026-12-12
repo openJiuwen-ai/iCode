@@ -62,6 +62,9 @@ class SandboxGuard:
     def user_reads(self) -> contextlib.AbstractContextManager[None]:
         return sandbox_client.user_reads()
 
+    def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]:
+        return sandbox_client.workdir_config_reads(path)
+
     def launching_configured(
         self,
         command: str | None = None,

@@ -228,6 +228,9 @@ def _resolve_session_scope(sessions_dir: Path, selector: str, store: GrantStore)
 
 def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[str, Any]]:
     """The session's own sandbox log when it has one, else its lines of the process-wide log."""
+    if limit == 0:
+        return []
+
     from chrys.foundation.config.settings import resolve_sessions_dir
     from chrys.foundation.util.session_ids import session_short_id
     from icode_sandbox.client import SESSION_EVENTS_FILE
@@ -376,6 +379,13 @@ def _probe(args: argparse.Namespace) -> int:
     return 0 if all(item["pass"] for item in results["checks"]) else 1
 
 
+def _event_limit(value: str) -> int:
+    limit = int(value)
+    if limit < 0:
+        raise argparse.ArgumentTypeError("event limit must be non-negative")
+    return limit
+
+
 def main(argv: list[str] | None = None) -> int:
     from chrys.orchestration.startup import bootstrap_runtime
 
@@ -387,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="action")
     status = sub.add_parser("status", help="Platform support, settings and (with --session) a session's grants")
     status.add_argument("--session", help="Show this session's grants and recent sandbox events")
-    status.add_argument("--limit", type=int, default=20, help="Events to show with --session (default: 20)")
+    status.add_argument("--limit", type=_event_limit, default=20, help="Events with --session (default: 20, 0: none)")
     status.add_argument("--json", action="store_true")
     grants = sub.add_parser("grants", help="List durable grants, or revoke one")
     grants.add_argument("--revoke", metavar="ID")

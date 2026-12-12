@@ -964,7 +964,12 @@ def _read_file_layers(
             # lock, backup or repair — the file lives in someone's working tree.
             gate = specs["workdir_config_enabled"]
             trusted = _user_doc_verdict(gate, values.get(gate.key)).value is True
-            workdir_doc = read_yaml_doc_readonly(candidate, strict=strict and trusted, shown_as=workdir_yaml_path) or {}
+            from chrys.foundation import guard
+
+            with guard.current().workdir_config_reads(candidate):
+                workdir_doc = (
+                    read_yaml_doc_readonly(candidate, strict=strict and trusted, shown_as=workdir_yaml_path) or {}
+                )
             settings_edit(workdir_doc)
             workdir_yaml, workdir_yaml_unknown = flatten_user_doc(workdir_doc, known_keys)
 

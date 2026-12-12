@@ -71,6 +71,10 @@ user_reading: contextvars.ContextVar[bool] = contextvars.ContextVar("sandbox_use
 """Set while iCode reads a file the *person* chose (an attached image): such a
 read goes through a one-shot helper for exactly that file, floor still applied."""
 
+workdir_config_paths: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "sandbox_workdir_config_paths", default=()
+)
+
 
 class SandboxDenied(PermissionError):
     """A read the sandbox refused, with what the user can do about it."""
@@ -716,20 +720,20 @@ class Runtime:
         for _attempt in range(3):
             helper = self._spawn_helper([path], writes=[])
             try:
-                return helper.request({"op": "open", "path": path, "flags": flags & ~(os.O_WRONLY | os.O_RDWR)})
+                return helper.request({"op": "open", "path": path, "flags": flags & ~_WRITE_FLAGS})
             except HelperGone:
                 continue
             finally:
                 helper.retire()
         raise confine.ConfineError("file helper keeps failing")
 
-    def open_user(self, path: str) -> int:
-        """Open a file the *user* picked (mention, drop, paste): one-shot, floor still applies."""
+    def open_user(self, path: str, *, flags: int = os.O_RDONLY) -> int:
+        """Read a selected file using a one-shot helper, subject to the floor."""
         resolved = confine.real(path)
         if policy.is_protected(resolved, self.settings.floor_extra):
             raise SandboxDenied(resolved, protected=True)
         self.audit("user_open", path=resolved)
-        return self._open_once(resolved, os.O_RDONLY)
+        return self._open_once(resolved, flags)
 
     # -------------------------------------------------------------- commands
 
@@ -749,7 +753,7 @@ class Runtime:
         cached = self._child_profiles.get(key)
         if cached is None:
             # Computing the allow list stats a few dozen paths; commands run often.
-            allow = policy.child_allow(self.config_dir, roots, self.settings.shell_allow)
+            allow = policy.child_allow(self.config_dir, roots, self.settings.shell_allow, self.settings.floor_extra)
             cached = confine.Profile(
                 mode="except", allow=allow, deny_roots=self.private_roots, restrict_writes=True, write_allow=writes
             )
@@ -1045,6 +1049,18 @@ def user_reads() -> Generator[None]:
         yield
     finally:
         user_reading.reset(token)
+
+
+@contextlib.contextmanager
+def workdir_config_reads(path: Path) -> Generator[None]:
+    """Read the settings of a prospective workdir without binding it to the running session."""
+    # The settings reader checks the file relative to an opened parent directory.
+    # Keep both names unresolved so a link out of the project cannot qualify.
+    token = workdir_config_paths.set((str(path), str(path.parent)))
+    try:
+        yield
+    finally:
+        workdir_config_paths.reset(token)
 
 
 @contextlib.contextmanager

@@ -515,7 +515,6 @@ def forked_remote_sandbox(monkeypatch):
     from chrys.foundation import guard
     from chrys.foundation.config.process_settings import install_process_settings
     from chrys.foundation.config.settings_store import load_settings
-    from chrys.foundation.sandbox.selection import SandboxSelection
     from tests.support.secure_files import plant_owner_only_bytes
 
     path = settings_path()
@@ -524,7 +523,11 @@ def forked_remote_sandbox(monkeypatch):
         b"sandbox.backend: jiuwenbox\nsandbox.enabled: false\nsandbox.url: http://127.0.0.1:9876\n"
         b"sandbox.token: fixture-token\nsandbox.network: offline\n",
     )
-    monkeypatch.setattr(guard, "_fork_selection", SandboxSelection("jiuwenbox", True))
+    monkeypatch.setattr(guard, "_fork_selection", None)
+    _, parent = guard.decide([], path.parent, env={"CHRYS_SANDBOX_BACKEND": "jiuwenbox", "CHRYS_SANDBOX_ENABLED": "1"})
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    _, child = guard.decide(guard.restore_fork_selection(guard.fork_flags()), path.parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", child)
     activate_model_profile(MAIN_MODEL)
     loaded = load_settings()
     install_process_settings(loaded)
@@ -561,14 +564,19 @@ async def test_forked_window_keeps_remote_sandbox_during_pending_backend_change(
         )
 
 
+@pytest.mark.parametrize(
+    "requested",
+    [b"sandbox.backend: process\nsandbox.enabled: true\n", b"sandbox.files.enabled: true\n"],
+    ids=["explicit-backend", "legacy-switch"],
+)
 async def test_deferred_backend_reload_keeps_the_fork_selection(
-    agent_engine, tmp_path, monkeypatch, forked_remote_sandbox
+    agent_engine, tmp_path, monkeypatch, forked_remote_sandbox, requested
 ):
     from chrys.foundation import guard
 
     path, initial = forked_remote_sandbox
     async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial) as session:
-        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: true\n")
+        path.write_bytes(requested)
         report = await reload_report(session)
         assert "sandbox.backend" in report["controls.settings_restart_required"]
         assert session.engine.settings.sandbox_url == initial.sandbox_url

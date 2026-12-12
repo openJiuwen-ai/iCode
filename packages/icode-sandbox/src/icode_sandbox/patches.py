@@ -198,6 +198,8 @@ def _fallback_fd(path: str, flags: int, mode: int = 0o666) -> int | None:
     rt = sandbox_client.runtime()
     if rt is None or not policy.is_private(path):
         return None
+    if path in sandbox_client.workdir_config_paths.get() and not flags & _WRITE_BITS:
+        return rt.open_user(path, flags=flags)
     if sandbox_client.user_reading.get() and not flags & (os.O_WRONLY | os.O_RDWR):
         return rt.open_user(path)
     scope = sandbox_client.current_scope.get()

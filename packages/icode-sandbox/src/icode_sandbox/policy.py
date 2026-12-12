@@ -568,6 +568,7 @@ def child_allow(
     config_dir: Path,
     roots: list[str] | tuple[str, ...],
     extra: list[str] | tuple[str, ...] = (),
+    floor_extra: list[str] | tuple[str, ...] = (),
 ) -> list[str]:
     """What a command run for a scope may read inside the private roots."""
     base = home()
@@ -596,7 +597,7 @@ def child_allow(
     }
     kept = [*_existing(list(candidates)), *toolchain]
     checks = confine.PathRelations()
-    protected = floor()
+    protected = floor(floor_extra)
     return sorted(
         {
             p

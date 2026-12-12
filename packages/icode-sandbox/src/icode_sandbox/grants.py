@@ -79,8 +79,8 @@ class GrantStore:
     def _workdir_file(self) -> Path | None:
         return None if self._dir is None else self._dir / "workdirs.json"
 
-    def _read(self, path: Path | None, *, for_update: bool = False) -> list[Grant]:
-        """Only a missing file is an empty baseline for a durable update."""
+    def _read(self, path: Path | None, *, strict: bool = False) -> list[Grant]:
+        """In strict mode only a missing file is treated as empty."""
         if path is None:
             return []
         try:
@@ -88,11 +88,11 @@ class GrantStore:
         except FileNotFoundError:
             return []
         except OSError, ValueError:
-            if for_update:
+            if strict:
                 raise
             return []
         if not isinstance(raw, dict) or not isinstance(records := raw.get("grants"), list):
-            if for_update:
+            if strict:
                 raise ValueError(f"Invalid grant file: {path}")
             return []
         grants = []
@@ -100,7 +100,7 @@ class GrantStore:
             try:
                 grants.append(Grant(**item))
             except (TypeError, ValueError) as exc:
-                if for_update:
+                if strict:
                     raise ValueError(f"Invalid grant record in {path}") from exc
         return grants
 
@@ -142,7 +142,7 @@ class GrantStore:
     ) -> tuple[list[Grant], _FileSig]:
         """Return the written grants and their file version under the same lock."""
         with self._file_lock(path):
-            current = self._read(path, for_update=True)
+            current = self._read(path, strict=True)
             updated = mutator(current)
             self._write(path, updated)
             return updated, self._file_sig(path)
@@ -175,9 +175,7 @@ class GrantStore:
         sig = self._file_sig(path)
         if scope_key in self._session_sigs and self._session_sigs[scope_key] == sig:
             return
-        self._session_sigs[scope_key] = sig
-        grants = self._read(path) if sig is not None else []
-        self._sync_memory_for_kind("session", scope_key, grants)
+        self._refresh_from_disk("session", scope_key, path, sig)
 
     def _sync_workdirs(self) -> None:
         path = self._workdir_file()
@@ -186,15 +184,28 @@ class GrantStore:
         sig = self._file_sig(path)
         if self._workdir_sig is not _UNSET and self._workdir_sig == sig:
             return
-        self._workdir_sig = sig
-        grants = self._read(path) if sig is not None else []
-        self._sync_memory_for_kind("workdir", "", grants)
+        self._refresh_from_disk("workdir", "", path, sig)
+
+    def _refresh_from_disk(self, kind: GrantKind, scope_key: str, path: Path, sig: _FileSig) -> None:
+        try:
+            grants = self._read(path, strict=True) if sig is not None else []
+        except OSError, ValueError:
+            # Drop unverified permissions and retry even if the file's
+            # revision stays the same after a transient read failure.
+            if kind == "workdir":
+                self._workdir_sig = _UNSET
+            else:
+                self._session_sigs.pop(scope_key, None)
+            self._sync_memory_for_kind(kind, scope_key, [])
+            return
+        self._sync_memory_for_kind(kind, scope_key, grants)
+        self._record_sig(kind, scope_key, sig)
 
     def _ensure_loaded(self, scope_key: str) -> None:
         self._sync_session(scope_key)
         self._sync_workdirs()
 
-    def _record_written_sig(self, kind: GrantKind, scope_key: str, sig: _FileSig) -> None:
+    def _record_sig(self, kind: GrantKind, scope_key: str, sig: _FileSig) -> None:
         if kind == "workdir":
             self._workdir_sig = sig
         else:
@@ -209,7 +220,7 @@ class GrantStore:
             lambda current: [*(g for g in current if g.id != grant.id), grant],
         )
         self._sync_memory_for_kind(grant.kind, grant.scope_key, merged)
-        self._record_written_sig(grant.kind, grant.scope_key, sig)
+        self._record_sig(grant.kind, grant.scope_key, sig)
 
     def _persist_remove(self, grant: Grant) -> None:
         target = self._workdir_file() if grant.kind == "workdir" else self._session_file(grant.scope_key)
@@ -220,7 +231,7 @@ class GrantStore:
             lambda current: [g for g in current if g.id != grant.id],
         )
         self._sync_memory_for_kind(grant.kind, grant.scope_key, merged)
-        self._record_written_sig(grant.kind, grant.scope_key, sig)
+        self._record_sig(grant.kind, grant.scope_key, sig)
 
     # ---------------------------------------------------------------- queries
 
@@ -337,7 +348,7 @@ class GrantStore:
                 continue
             removed: list[Grant] = []
             with self._file_lock(path):
-                current = self._read(path, for_update=True)
+                current = self._read(path, strict=True)
                 kept: list[Grant] = []
                 for entry in current:
                     if entry.id == grant_id:

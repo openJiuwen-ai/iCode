@@ -224,6 +224,31 @@ def test_grants_cli_reports_revocation_blocked_by_corrupt_store(monkeypatch, tmp
     assert path.read_bytes() == corrupt
 
 
+@pytest.mark.parametrize("limit", [0, 2, -1])
+def test_status_session_event_limit_is_nonnegative(monkeypatch, tmp_path, capsys, limit):
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "throwaway child only"))
+    audit = tmp_path / "sandbox" / "audit.jsonl"
+    audit.parent.mkdir()
+    session = "12345678-90ab-cdef-1234-567890abcdef"
+    audit.write_text(
+        "".join(json.dumps({"scope": session, "event": "denied", "t": idx}) + "\n" for idx in range(5)),
+        encoding="utf-8",
+    )
+    argv = ["status", "--session", session, "--limit", str(limit), "--json"]
+    if limit < 0:
+        with pytest.raises(SystemExit) as raised:
+            cli.main(argv)
+        assert raised.value.code == 2
+        assert "non-negative" in capsys.readouterr().err
+        return
+    assert cli.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [event["t"] for event in report["events"]] == list(range(5 - limit, 5))
+
+
 def test_status_session_ambiguous_short_id_does_not_guess_from_grants(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

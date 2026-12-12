@@ -1122,7 +1122,7 @@ def test_linked_group_termination_reaches_stub_when_process_listing_times_out(mo
     sent = []
 
     def time_out(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"])
+        raise process_mod.subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"])
 
     monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
     monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", process_mod._iter_ps_process_statuses)

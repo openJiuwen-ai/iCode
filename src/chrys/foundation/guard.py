@@ -169,6 +169,8 @@ class Guard(Protocol):
 
     def user_reads(self) -> contextlib.AbstractContextManager[None]: ...
 
+    def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]: ...
+
     def launching_configured(
         self,
         command: str | None = None,
@@ -212,6 +214,9 @@ class _NoGuard:
         return contextlib.nullcontext()
 
     def user_reads(self) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
+    def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
     def launching_configured(
@@ -508,7 +513,6 @@ def decide(
             f"invalid {ENV_ON_UNAVAILABLE}; expected refuse or warn; keeping lower-priority policy"
         )
     rest, flag, policy = parse_flags(argv)
-    decision.file_flag = flag
     if policy is not None:
         decision.on_unavailable = policy
     if flag is not None:
@@ -516,7 +520,8 @@ def decide(
     if _fork_selection is not None:
         # A forked window's explicit startup snapshot takes precedence over
         # on-disk settings (which may hold a pending switch or invalid edit)
-        # without writing CHRYS_SANDBOX_* into os.environ.
+        # without writing CHRYS_SANDBOX_* into os.environ. Its accompanying
+        # legacy flag belongs to the launch payload, not to future reloads.
         decision.backend = _fork_selection.backend
         decision.selected_enabled = _fork_selection.enabled
         decision.enabled = _fork_selection.enabled and _fork_selection.backend == SandboxBackend.PROCESS
@@ -525,6 +530,7 @@ def decide(
         if decision.enabled:
             roots()
         return rest, decision
+    decision.file_flag = flag
     backend_coercer = choice_coercer(choices=BACKEND_CHOICES)
     backend_env = backend_coercer(environ.get("CHRYS_SANDBOX_BACKEND"))
     backend_value = backend_env

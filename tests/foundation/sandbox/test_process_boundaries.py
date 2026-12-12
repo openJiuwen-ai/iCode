@@ -291,6 +291,68 @@ finally:
 
 
 @needs_kernel
+def test_shell_starts_when_custom_floor_overlaps_a_default_cache(sandbox: Sandbox) -> None:
+    protected = sandbox.root / "home" / ".cache" / "protected"
+    protected.mkdir(parents=True)
+    settings = sandbox.root / "config/settings.yaml"
+    settings.chmod(0o600)
+    settings.write_text(json.dumps({"sandbox.files.floor.extra": [str(protected)]}), encoding="utf-8")
+
+    result = sandbox.run(
+        r"""
+from icode_sandbox import reads
+
+scope = reads.scope_for("floor", [WS], WS)
+with client.scoped(scope):
+    done = subprocess.run(["/bin/pwd"], cwd=WS, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
+    results["cwd"] = done.stdout.strip()
+    profile = RT.child_profile(scope, WS)
+    results["overlaps_floor"] = any(
+        confine.overlaps(path, RT.settings.floor_extra[0])
+        for path in [*profile.allow, *profile.write_allow]
+    )
+"""
+    )
+    assert result["__status__"]["value"] == "active"
+    assert Path(result["cwd"]).resolve() == sandbox.ws.resolve()
+    assert not result["overlaps_floor"]
+
+
+@needs_kernel
+def test_workspace_settings_load_in_a_new_private_project_without_leaving_access(sandbox: Sandbox) -> None:
+    target = sandbox.root / "home" / "new-project" / ".chrys"
+    target.mkdir(parents=True)
+    broken = target.parent.with_name("broken-project") / ".chrys"
+    broken.mkdir(parents=True)
+    settings = sandbox.root / "config/settings.yaml"
+    settings.chmod(0o600)
+    settings.write_bytes(b"workdir.config_enabled: true\n")
+    plant_owner_only_bytes(target / "settings.yaml", b"session.title.auto: false\n")
+    plant_owner_only_bytes(broken / "settings.yaml", b"session.title.auto: [\n")
+
+    result = sandbox.run(
+        r"""
+from pathlib import Path
+from chrys.foundation.config.settings_store import load_settings
+
+project = Path.home() / "new-project"
+broken = Path.home() / "broken-project"
+before = RT.service_paths()
+assert load_settings(workdir=Path(WS)).settings.session_title_auto is True
+results["target"] = load_settings(workdir=project).settings.session_title_auto
+check("broken", lambda: load_settings(workdir=broken, manual_reload=True))
+results["same_roots"] = RT.service_paths() == before
+check("read_after", lambda: (project / ".chrys/settings.yaml").read_text())
+"""
+    )
+    assert result["__status__"]["value"] == "active"
+    assert result["target"] is False
+    assert result["broken"]["error"] == "ConfigDocumentError"
+    assert result["same_roots"]
+    assert not result["read_after"]["ok"]
+
+
+@needs_kernel
 def test_running_confined_window_enforces_cli_workdir_grant_revocation(sandbox: Sandbox) -> None:
     result = sandbox.run(
         r"""
