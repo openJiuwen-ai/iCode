@@ -721,3 +721,28 @@ def test_a_deep_chain_builds_without_touching_the_recursion_limit() -> None:
     wf.output(handles[-1])
     manifest = wf.build().manifest()
     assert len(GraphSpec.from_manifest(manifest).node_order) == 1200
+
+
+@pytest.mark.parametrize("huge", [10**400, -(10**400)])
+def test_retry_and_timeout_reject_overflowing_integers_as_validation_errors(huge: int) -> None:
+    with pytest.raises(WorkflowValidationError, match=r"Retry\.backoff"):
+        Retry(max_attempts=1, backoff=huge)
+
+    wf = WorkflowBuilder("huge-timeout")
+    with pytest.raises(WorkflowValidationError, match="timeout") as py_err:
+        wf.python("p", body_fn, timeout=huge)
+    assert py_err.value.location == "p"
+    with pytest.raises(WorkflowValidationError, match="timeout") as ag_err:
+        wf.agent("a", profile="Code", timeout=huge)
+    assert ag_err.value.location == "a"
+
+
+@pytest.mark.parametrize("bad_retry", ["bad", 3, {"max_attempts": 1}])
+def test_builder_rejects_invalid_retry_objects_at_declaration_time(bad_retry: object) -> None:
+    wf = WorkflowBuilder("bad-retry")
+    with pytest.raises(WorkflowValidationError, match="retry=") as py_err:
+        wf.python("p", body_fn, retry=bad_retry)  # type: ignore[arg-type]
+    assert py_err.value.location == "p"
+    with pytest.raises(WorkflowValidationError, match="retry=") as ag_err:
+        wf.agent("a", profile="Code", retry=bad_retry)  # type: ignore[arg-type]
+    assert ag_err.value.location == "a"
