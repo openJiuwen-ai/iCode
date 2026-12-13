@@ -68,7 +68,6 @@ _SAFE_READONLY_COMMANDS = frozenset(
         "shasum",
         # safe utilities
         "echo",
-        "printf",
         "true",
         "false",
         "test",
@@ -231,7 +230,7 @@ def _is_safe_env_assignment_token(token: _ShellToken) -> bool:
     return name in _SAFE_ENV_ASSIGNMENT_NAMES or name.startswith(_SAFE_ENV_ASSIGNMENT_PREFIXES)
 
 
-def _segment_command_and_args(segment: list[_ShellToken]) -> tuple[str, list[str]] | None:
+def _segment_command_and_arg_tokens(segment: list[_ShellToken]) -> tuple[str, list[_ShellToken]] | None:
     idx = 0
     while idx < len(segment) and _is_env_assignment_token(segment[idx]):
         if not _is_safe_env_assignment_token(segment[idx]):
@@ -239,7 +238,19 @@ def _segment_command_and_args(segment: list[_ShellToken]) -> tuple[str, list[str
         idx += 1
     if idx >= len(segment):
         return None
-    return segment[idx].text, [token.text for token in segment[idx + 1 :]]
+    return segment[idx].text, segment[idx + 1 :]
+
+
+def _is_safe_printf_tokens(arg_tokens: list[_ShellToken]) -> bool:
+    for token in arg_tokens:
+        if token.dynamic or token.home_prefix:
+            return False
+        arg = token.text
+        if arg == "--" or not arg.startswith("-") or arg == "-":
+            return True
+        if arg.startswith("-v"):
+            return False
+    return True
 
 
 def _is_safe_less_tokens(segment: list[_ShellToken], arg_count: int) -> bool:
@@ -259,10 +270,11 @@ def _tokens_are_safe_readonly(tokens: list[_ShellToken]) -> bool:
         return False
 
     for segment in segments:
-        parsed = _segment_command_and_args(segment)
+        parsed = _segment_command_and_arg_tokens(segment)
         if parsed is None:
             return False
-        cmd, args = parsed
+        cmd, arg_tokens = parsed
+        args = [token.text for token in arg_tokens]
         # A runtime word can become an action or option, including in a
         # command dispatched by xargs. Only validate those against literal argv.
         if (cmd in {"find", "xargs"}) and any(token.dynamic or token.home_prefix for token in segment):
@@ -270,6 +282,10 @@ def _tokens_are_safe_readonly(tokens: list[_ShellToken]) -> bool:
         if cmd == "less" and not _is_safe_less_tokens(segment, len(args)):
             return False
         if cmd in _SAFE_READONLY_COMMANDS:
+            continue
+        if cmd == "printf":
+            if not _is_safe_printf_tokens(arg_tokens):
+                return False
             continue
         if not _is_safe_special_command(cmd, args):
             return False
