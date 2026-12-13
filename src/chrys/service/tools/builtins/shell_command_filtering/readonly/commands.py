@@ -59,6 +59,31 @@ _UNIQ_OPTIONS_NO_VALUE = frozenset(
 )
 _UNIQ_OPTIONS_WITH_VALUE = frozenset({"-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars"})
 _UNIQ_OPTION_PREFIXES_WITH_VALUE = ("-f", "-s", "-w", "--skip-fields=", "--skip-chars=", "--check-chars=")
+_LESS_BLOCKED_LONG_ARGS = frozenset({"--log-file", "--LOG-FILE"})
+_LESS_BLOCKED_SHORT_CHARS = frozenset({"o", "O"})
+_LESS_SHORT_OPTIONS_WITH_VALUE = frozenset(
+    {"b", "D", "h", "H", "j", "k", "p", "P", "t", "T", "x", "y", "z", "#", "+", '"'}
+)
+_LESS_LONG_OPTIONS_WITH_VALUE = frozenset(
+    {
+        "--buffers",
+        "--color",
+        "--header",
+        "--jump-target",
+        "--lesskey-content",
+        "--lesskey-file",
+        "--max-back-scroll",
+        "--max-forw-scroll",
+        "--pattern",
+        "--prompt",
+        "--quotes",
+        "--shift",
+        "--tabs",
+        "--tag",
+        "--tag-file",
+        "--window",
+    }
+)
 _SED_PRINT_SCRIPT_RE = re.compile(r"^(?:\d+|\$)?(?:,(?:\d+|\$))?[p=]$")
 _SED_SAFE_SUBSTITUTION_FLAGS = frozenset("0123456789gpiImM")
 _AWK_FIELD_PRINT_SCRIPT_RE = re.compile(r"^\{\s*print\s+\$[0-9]+\s*\}$")
@@ -417,6 +442,34 @@ def _is_safe_awk(args: list[str]) -> bool:
     )
 
 
+def _less_short_cluster_status(arg: str) -> tuple[bool, bool]:
+    """Return ``(is_blocked, consumes_next_arg)`` for a single-dash ``less`` option cluster."""
+    if not arg.startswith("-") or arg.startswith("--") or arg == "-":
+        return False, False
+    for idx, ch in enumerate(arg[1:]):
+        if ch in _LESS_BLOCKED_SHORT_CHARS:
+            return True, False
+        if ch in _LESS_SHORT_OPTIONS_WITH_VALUE:
+            return False, idx == len(arg) - 2
+    return False, False
+
+
+def _is_safe_less(args: list[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return True
+        is_blocked, consumes_next_arg = _less_short_cluster_status(arg)
+        if is_blocked or any(_is_long_option_abbreviation(arg, blocked) for blocked in _LESS_BLOCKED_LONG_ARGS):
+            return False
+        if consumes_next_arg or arg in _LESS_LONG_OPTIONS_WITH_VALUE:
+            i += 2
+            continue
+        i += 1
+    return True
+
+
 def _is_safe_special_command(command: str, args: list[str]) -> bool:
     if command == "awk":
         return _is_safe_awk(args)
@@ -426,6 +479,8 @@ def _is_safe_special_command(command: str, args: list[str]) -> bool:
         return _is_safe_find(args)
     if command == "git":
         return _is_safe_git(args)
+    if command == "less":
+        return _is_safe_less(args)
     if command in {"pip", "pip3"}:
         return _is_safe_version_help_command(command, args) or _is_safe_pip(args)
     if command == "ruff":
