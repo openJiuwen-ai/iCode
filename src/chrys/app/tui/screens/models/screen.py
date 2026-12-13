@@ -661,9 +661,11 @@ def _validate_chat_option_string(
         return [render_message(_CHAT_OPTION_STRING.bind(row=index, key=DisplayBlock(key)))]
     if key == "model":
         # A model override replaces the profile's model id on the wire —
-        # including the ``Chrys-Model-Id`` header — so it carries the
-        # same charset constraint.  ``{{ENV_VAR}}`` templates are ASCII
-        # and pass; resolved values are re-checked at request time.
+        # including the ``Chrys-Model-Id`` header, which carries the
+        # percent-encoded form.  Only the control-character and outer-space
+        # rules remain, the same gate the profile's own model id passes.
+        # ``{{ENV_VAR}}`` templates are ASCII and pass; resolved values are
+        # re-checked at request time.
         charset_error = model_id_charset_error(value)
         if charset_error:
             return [

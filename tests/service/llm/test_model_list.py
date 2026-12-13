@@ -607,6 +607,7 @@ async def test_invalid_ids_are_dropped() -> None:
         "provider/model:tag@v1",
         "",
         too_long,
+        # Non-ASCII names are real choices a gateway may offer.
         "中文模型",
         " leading",
         "tab\tinside",
@@ -616,7 +617,7 @@ async def test_invalid_ids_are_dropped() -> None:
 
     models = await discover(snap(), recorder)
 
-    assert set(ids(models)) == {"ok-1", "ok-2", "ok-3", long_ok, "provider/model:tag@v1"}
+    assert set(ids(models)) == {"ok-1", "ok-2", "ok-3", long_ok, "provider/model:tag@v1", "中文模型"}
 
 
 async def test_ids_are_kept_verbatim_deduplicated_and_sorted_by_reading_order() -> None:

@@ -216,16 +216,29 @@ async def test_create_client_rejects_outer_space_provider_fallback_key(monkeypat
     assert "sk-fallback" not in message
 
 
-async def test_create_client_rejects_non_ascii_model_id() -> None:
+async def test_create_client_rejects_model_id_with_a_control_character() -> None:
     with pytest.raises(ValueError) as info:
-        await create_client(_profile(provider="openai", api_key="sk-ok", model_id="gpt▼4o"))
+        await create_client(_profile(provider="openai", api_key="sk-ok", model_id="gpt▼\x004o"))
 
     message = str(info.value)
     assert "Model ID" in message
-    assert "U+25BC" in message
+    assert "U+0000" in message
     # Reported once under its own field name, not again as the
     # Chrys-Model-Id header value.
     assert MODEL_ID_HEADER not in message
+
+
+async def test_create_client_accepts_a_non_ascii_model_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A gateway's non-ASCII model name rides the body verbatim and the header encoded."""
+    _patch_sdks(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-ok")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    client = await create_client(_profile(provider="openai", model_id="opus55-中文-012"))
+    raw_client = client.inner.inner
+
+    assert raw_client.model == "opus55-中文-012"
+    assert raw_client.sdk_client.kwargs["default_headers"][MODEL_ID_HEADER] == "opus55-%E4%B8%AD%E6%96%87-012"
 
 
 async def test_create_client_rejects_empty_model_id() -> None:

@@ -31,6 +31,7 @@ While a task is running, the window opens in read-only mode. Wait for the task t
 - Clicking "New" immediately creates a blank profile; subsequent edits take effect only after you click "Save", and closing the window does not remove the blank profile.
 - Profile names are for display only and are not sent to the model service. Names must be non-empty and unique (case-insensitive).
 - Profiles missing required fields such as the model ID or token limits do not appear in the model selection list.
+- Model IDs may use characters from any language, as some gateways name models that way. The request sends the name as written; the `Chrys-Model-Id` header carries a percent-encoded copy, so a gateway that matches on that header should decode it first. A model ID still cannot contain control characters or start or end with a space.
 - With "Streaming" enabled, replies appear incrementally. Long replies do not trigger "HTTP Read Timeout (s)" as long as the service keeps sending data; the timeout applies only when the stream stalls for that duration.
 - With "Vision Model" enabled, images are sent as PNG, JPEG, GIF, or WebP and resized automatically if they exceed the size limit (see [Images](./settings.md#images)). Unsupported image formats returned by tools are replaced with a brief note so the conversation can continue.
 - If no usable profile existed before, saving and closing the window activates the new profile automatically; otherwise, your current model stays unchanged.

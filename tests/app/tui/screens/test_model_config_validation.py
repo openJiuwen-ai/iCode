@@ -19,6 +19,7 @@ from textual.widgets import Button, Input
 
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.util.chrys_headers import MODEL_ID_HEADER, X_SESSION_ID_HEADER
+from chrys.service.profiles.models.loader import load_profile_from_yaml
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from tests.app.tui.screens._model_config_support import (
@@ -357,13 +358,15 @@ async def test_model_config_save_warns_only_for_responses_store_true(store: bool
 
 
 async def test_model_config_validate_rejects_wire_unsafe_charsets() -> None:
-    """Non-ASCII in key/model/header fields is caught at save time, not first chat."""
+    """Non-ASCII in the key and header fields is caught at save time, not first chat."""
 
     registry, profile = single_profile_registry()
 
     async with open_model_config(registry, global_default_profile_id=profile.id) as (screen, _pilot):
         screen.query_one("#mc-api-key", Input).value = "sk-abc▼def"
-        screen.query_one("#mc-model", Input).value = "gpt▼4o"
+        # A control character, not a non-ASCII one: a non-ASCII model id is
+        # accepted (see the test below), while a control character never is.
+        screen.query_one("#mc-model", Input).value = "gpt\x004o"
 
         headers_container = screen.query_one("#mc-headers-list")
         fill_kv_row(headers_container, "X 密", "secret▼")
@@ -377,9 +380,8 @@ async def test_model_config_validate_rejects_wire_unsafe_charsets() -> None:
     # API key: position only, never the content.
     assert "API key contains a non-ASCII or control character at position 7" in joined
     assert "sk-abc" not in joined
-    # Model ID: offending character is echoed.
-    assert "Model ID contains" in joined
-    assert "U+25BC" in joined
+    # Model ID: the control character is described, never echoed raw.
+    assert "Model ID contains a control character (U+0000) at position 4" in joined
     # Extra header rows: name errors echo the name, value errors never
     # echo the value.
     assert "HTTP Extra Headers row 1: Header name" in joined
@@ -389,6 +391,25 @@ async def test_model_config_validate_rejects_wire_unsafe_charsets() -> None:
     # same charset gate.
     assert "Chat Options row 1: 'extra_headers':" in joined
     assert "秘密" not in joined
+
+
+async def test_model_config_validate_accepts_a_non_ascii_model_id(tmp_path: Path) -> None:
+    """Gateways may name a model in any script; the save must accept it."""
+
+    registry, profile = single_profile_registry()
+
+    async with open_model_config(registry, global_default_profile_id=profile.id) as (screen, pilot):
+        screen.query_one("#mc-model", Input).value = "opus55-中文-012"
+        errors = screen._validate()
+
+        screen.query_one("#mc-save", Button).press()
+        await pilot.pause()
+
+    assert not any("Model ID" in error for error in errors)
+    saved = tmp_path / "models" / "model-a.yaml"
+    assert saved.is_file()
+    # Round-trips through the loader the next start reads it with.
+    assert load_profile_from_yaml(saved).model_id == "opus55-中文-012"
 
 
 async def test_model_config_validation_notifications_disable_markup() -> None:
@@ -462,8 +483,8 @@ async def test_model_config_validate_accepts_command_text_only_the_command_outpu
     assert any("value contains a non-ASCII or control character at position 1" in error for error in refused)
 
 
-async def test_model_config_validate_rejects_non_ascii_chat_option_model() -> None:
-    """A chat-options model override rides the Chrys-Model-Id header; same charset gate."""
+async def test_model_config_validate_accepts_a_non_ascii_chat_option_model() -> None:
+    """A chat-options model override rides the Chrys-Model-Id header; same gate as the profile id."""
 
     registry, profile = single_profile_registry()
 
@@ -471,8 +492,10 @@ async def test_model_config_validate_rejects_non_ascii_chat_option_model() -> No
         options_container = screen.query_one("#mc-options-list")
         fill_kv_row(options_container, "model", "模型")
 
-        errors = screen._validate()
+        accepted = screen._validate()
 
-    joined = "\n".join(errors)
-    assert "Chat Options row 1: 'model':" in joined
-    assert "U+6A21" in joined
+        fill_kv_row(options_container, "model", '"模型\\u0000"')
+        refused = screen._validate()
+
+    assert not any("'model'" in error for error in accepted)
+    assert any("Chat Options row 1: 'model':" in error and "U+0000" in error for error in refused)
