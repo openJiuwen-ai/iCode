@@ -31,9 +31,9 @@ _VERSION_HELP_ARGS_BY_COMMAND = {
 }
 _PIP_READONLY_SUBCOMMANDS = frozenset({"freeze", "show"})
 _PIP_LOG_BLOCKED_LONG_ARGS = frozenset({"--log", "--log-file", "--local-log"})
-_PIP_LIST_BLOCKED_ARGS = frozenset({"--outdated", "-o", "--uptodate", "-u"})
 _PIP_LIST_BLOCKED_LONG_ARGS = frozenset({"--outdated", "--uptodate"})
 _PIP_LIST_BLOCKED_SHORT_CHARS = frozenset({"o", "u"})
+_PIP_LIST_SHORT_OPTIONS_WITH_VALUE = frozenset({"f", "i"})
 _RUFF_MUTATING_ARGS = frozenset({"--fix", "--fix-only", "--add-noqa", "--unsafe-fixes"})
 _RUFF_MUTATING_PREFIXES = ("--fix=", "--fix-only=", "--add-noqa=", "--unsafe-fixes=")
 _RUFF_NO_CACHE_ARGS = frozenset({"--no-cache", "-n"})
@@ -109,6 +109,17 @@ def _is_pip_log_arg(arg: str) -> bool:
     return any(_is_long_option_abbreviation(arg, blocked) for blocked in _PIP_LOG_BLOCKED_LONG_ARGS)
 
 
+def _pip_list_short_cluster_is_blocked(arg: str) -> bool:
+    if not arg.startswith("-") or arg.startswith("--") or arg == "-":
+        return False
+    for ch in arg[1:]:
+        if ch in _PIP_LIST_BLOCKED_SHORT_CHARS:
+            return True
+        if ch in _PIP_LIST_SHORT_OPTIONS_WITH_VALUE:
+            return False
+    return False
+
+
 def _is_safe_pip(args: list[str]) -> bool:
     if not args:
         return False
@@ -121,8 +132,7 @@ def _is_safe_pip(args: list[str]) -> bool:
         if _is_pip_log_arg(arg):
             return False
         if subcommand == "list" and (
-            arg in _PIP_LIST_BLOCKED_ARGS
-            or _has_single_dash_option_char(arg, _PIP_LIST_BLOCKED_SHORT_CHARS)
+            _pip_list_short_cluster_is_blocked(arg)
             or any(_is_long_option_abbreviation(arg, blocked) for blocked in _PIP_LIST_BLOCKED_LONG_ARGS)
         ):
             return False
