@@ -179,7 +179,7 @@ _GIT_TAG_LIST_FLAGS = frozenset({"--list", "-l", "-n", "--no-color", "--color", 
 _GIT_TAG_OPTIONS_WITH_VALUE = frozenset({"--format", "--sort", "--points-at", "--contains", "--no-contains"})
 _GIT_TAG_OPTION_PREFIXES = (*(f"{opt}=" for opt in _GIT_TAG_OPTIONS_WITH_VALUE), "--color=", "-n")
 _GIT_CONFIG_SAFE_ACTIONS = frozenset(
-    {"--get", "--get-all", "--get-regexp", "--list", "-l", "--name-only", "--get-color", "--get-colorbool"}
+    {"--get", "--get-all", "--get-regexp", "--list", "-l", "--get-color", "--get-colorbool"}
 )
 _GIT_CONFIG_SCOPE_FLAGS = frozenset(
     {
@@ -187,6 +187,7 @@ _GIT_CONFIG_SCOPE_FLAGS = frozenset(
         "--system",
         "--local",
         "--worktree",
+        "--name-only",
         "--show-origin",
         "--show-scope",
         "-z",
