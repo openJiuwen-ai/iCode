@@ -915,3 +915,11 @@ def test_safe_readonly_rejects_awk_variable_assignments() -> None:
     assert not is_safe_readonly_command("awk '{print $1}' awk::FS=: file.txt")
     assert not is_safe_readonly_command("awk '{print $1}' foo::bar=1 file.txt")
     assert not is_safe_readonly_command("awk '{print $1}' 'foo::bar=a\nb' file.txt")
+
+
+def test_safe_readonly_rejects_git_config_name_only_without_read_action() -> None:
+    assert is_safe_readonly_command("git config --list --name-only")
+    assert is_safe_readonly_command("git config --get-regexp --name-only user")
+    assert not is_safe_readonly_command("git config --name-only user.name attacker")
+    assert not is_safe_readonly_command("git config --local --name-only core.fsmonitor /tmp/pwn")
+    assert not is_safe_readonly_command("git config --global --name-only core.editor /tmp/pwn")
