@@ -142,6 +142,9 @@ class _Executor:
         self.guidance_refs: tuple[str | None, ...] = ()
         self.reset_counter_calls: list[bool] = []
 
+    def finish_interrupted_context(self, *, retained: bool) -> None:
+        pass
+
     def set_opening_item_id(self, item_id: str | None) -> None:
         self.opening_item_ids.append(item_id)
 

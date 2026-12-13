@@ -152,11 +152,105 @@ iCode validates all tools on import. Non-`async def` functions, missing or unsup
 | `invocation_id` | Unique ID for the current turn, sub-agent call, or workflow node activation (`None` outside an invocation) |
 | `session_id` | Current session ID, or `None` |
 | `data_dir` | Persistent per-extension directory across sessions (`extension-data/<extension_id>` in the config dir) |
+| `runtime` | Shared instance for this scope, or `None` if no runtime is declared |
 | `session_data_dir` | Session-scoped directory for extension files (`None` if the session has no directory); copied when forking a session, so store paths relative to it |
 
 For example, when a profile named `Researcher` is registered as sub-agent `Explore`, callbacks receive `agent_name="Researcher"` and `caller_name="Explore"`. Parallel calls to `Explore` share `caller_name` and `invocation_type` but have distinct `invocation_id` values so you can isolate per-call state.
 
 iCode creates `data_dir` and `session_data_dir` on first access (readable only by you). Do not retain a `ToolContext` past the call that received it.
+
+### Share resources across calls
+
+Declare an async factory to reuse a browser, connection, or cache. The host calls it before collecting the first turn’s contexts. Tools and context functions access the instance through `ctx.runtime`, and tool hooks through `call.context.runtime`. Inside the factory, `ctx.runtime` is `None`.
+
+```python
+class Cache:
+    def __init__(self):
+        self.items = {}
+
+    async def aclose(self):
+        self.items.clear()
+
+
+@extension.runtime(timeout=10)
+async def open_cache(ctx: ToolContext) -> Cache:
+    return Cache()
+```
+
+The main agent shares its instance across turns in the current session build. Each sub-agent invocation and workflow node activation gets a separate instance. Retries that resume retained work reuse the instance. When a workflow node starts over, it gets a new instance and observers receive a `restart` history event. Synchronize access if parallel tools can modify the same state.
+
+The host calls `await instance.aclose()` on scope exit. Opening and closing each have their own timeout of 10 seconds by default. Clean up partial acquisitions in the factory if it fails or is cancelled before returning. A failed factory disables the whole extension for that scope with a warning. If the extension declares tool hooks, the invocation stops.
+
+To save state, implement synchronous `snapshot() -> bytes` on the instance. Return up to 1 MiB of already prepared data without blocking. The next factory receives `ctx.snapshot` for that history version, including a fork or rollback. Handle `None` by starting fresh. Live handles and files under `session_data_dir` do not roll back automatically.
+
+### Observe execution
+
+Each decorator accepts an async function of one read-only event. Use `event.context.runtime` to maintain your own state and `event.event_id` for deduplication. `history_version` is opaque. Callbacks have a two-second default timeout, adjustable with `timeout=`, and share a five-second callback budget per step. Failures are logged.
+
+| Decorator | Event | What it reports |
+| --- | --- | --- |
+| `on_user_input` | `UserInput` | Accepted text, source, injected flag and original typed shortcut when expanded |
+| `after_model` | `ModelReply` | Complete text, readable reasoning and summaries, calls including discarded proposals, and host fallback |
+| `on_tool_result` | `ObservedResult` | Proposal and execution ID in `call`, final text, status, truncation, withholding and reported exit code |
+| `on_history_change` | `HistoryChange` | Invalidated event IDs or a reset of the prior event sequence |
+
+`call.arguments` and `executed_arguments` are JSON strings. Execution arguments are absent when execution could not be observed, including rejected calls and provider-hosted tools. Parallel tools report in completion order. A reset starts a new sequence from the state supplied to the factory.
+
+When you stop a run, the host finishes notifying observers about accepted inputs, replies, tool results and history invalidations within the remaining callback budget. A reply precedes its provider-hosted results. Local calls stopped before dispatch report `interrupted` with no execution arguments.
+
+Retry keeps the original input. When a new turn removes unanswered input, `on_history_change` includes its event ID in `invalidated_ids`. Remove those IDs from derived state even when the notification arrives during restore.
+
+If a required tool hook fails to initialize, the host preserves the last valid extension snapshots. On the next successful activation, `on_history_change` reports any inputs or replies withdrawn in the meantime. When a retry proceeds, `on_user_input` delivers any retained inputs the extension missed before the new retry note.
+
+### Update context before the next model request
+
+`before_model` sees a read-only snapshot before compaction, after any tool batch and additional input. It also runs for the first request and the final wrap-up. This example tracks the most recent failure using a tool's output conventions without calling another model.
+
+```python
+from chrys.extensions import ContextUpdate, Extension, ModelRequest, withdraw
+
+extension = Extension()
+
+@extension.before_model
+async def track_tests(request: ModelRequest):
+    for message in reversed(request.messages):
+        for result in reversed(message.results):
+            if result.text.startswith("FAILED "):
+                return ContextUpdate("tests", result.text[:500], "Tests failed")
+            if result.text == "All tests passed":
+                return withdraw("tests")
+```
+
+`request.messages` includes sources, text, tool proposals and results. Match calls and results by `execution_id`. The snapshot excludes internal reminders and host-generated compaction summaries. If an approval edit replaced the original proposal in history, the snapshot puts the saved JSON in `call.replay_arguments` and sets `call.arguments` to `None`. Capture the original proposal in `after_model` if you need it. When `incremental` is true, the request carries only a delta. To track state across deltas, update the shared runtime in `on_tool_result`.
+
+Return one update, a list or a tuple. Returning `None` keeps existing targets. Call `withdraw(key)` to retire one. Each extension owns its keys, which accept 1–64 ASCII letters, digits, dots, underscores or hyphens. Each body can use up to 4,000 tokens. Delivery may wait for room. Read `request.states` for your extension's target versions, text, visible versions and confirmations. Transparent retries of the same input reuse the collected updates.
+
+The optional `display` accepts up to 160 printable characters. Chat shows one line on delivery and stays silent when it is omitted. The TUI prefixes a sub-agent’s update with its name. The headless `InvocationContextUpdate` event and ACP `chrys/context_update` notification include the source, key, version, action and display, with no model-only body. Replaying a delivered version emits no duplicate notice.
+
+### Call the active model
+
+Tools, turn contexts, tool hooks and observers can directly await `ctx.model.complete(...)`. Only the supplied `user` and `assistant` text is sent. Auxiliary requests omit session history, the main prompt and tools, and never trigger extension callbacks. Read `ctx.model.info` for the provider, model ID, context window and output limit. If no model is available, `ctx.model` is `None`. Keep the handle in the current callback and task.
+
+```python
+from chrys.extensions import Extension, ModelMessage, ToolContext, ToolError
+
+extension = Extension()
+
+@extension.tool
+async def summarize(ctx: ToolContext, text: str) -> str:
+    if ctx.model is None:
+        raise ToolError("No local model is configured.")
+    result = await ctx.model.complete(
+        [ModelMessage("user", "Summarize this text in one sentence.\n" + text)],
+        max_output_tokens=512,
+        timeout=10,
+    )
+    return result.text
+```
+
+The result includes `text`, `truncated` and `usage` (absent if unreported). Failures, timeouts, exhausted budgets and tool requests raise `ModelError`. The host attributes reported usage to the extension and callback, including discarded responses. The usage report groups these requests under **Extensions**. They leave the main context meter unchanged.
+
+Within each turn, sub-agent invocation or workflow node invocation, extensions share two concurrent slots, eight requests and 65,536 tokens of estimated input plus reserved output. Each request accepts up to 128 messages. The output cap is the smaller of the model limit and 4,096 tokens. The maximum timeout is 30 seconds. Callback deadlines still apply. Use explicit tools for longer calls.
 
 ### Example: search your team's issue tracker
 

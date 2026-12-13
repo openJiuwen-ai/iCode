@@ -92,6 +92,7 @@ from chrys.orchestration.invoker.runtime import (
     create_ask_user,
     create_runtime,
     create_validation,
+    prepare_extensions,
 )
 from chrys.orchestration.sub_agents.kernel_policy import KernelSubAgentPolicy
 from chrys.service.agent_middleware import (
@@ -1019,6 +1020,7 @@ class SubAgentTools:
                     SharedRuntime(
                         client=client,
                         tools=tools,
+                        extensions=extensions,
                         providers=shared_providers,
                         name=profile.display_name or profile.name,
                         instructions=profile.instructions,
@@ -1885,8 +1887,8 @@ class SubAgentTools:
                 )
                 sub_agent_hook_started = True
                 # After the start event, so the parent's card shows the child while its contexts answer.
-                with current_invocation_origin.set(origin):
-                    context_warnings = await invocation_reminder.refresh_extension_context(prompt)
+                with trajectory_scope(sub_agent_trace.child_context if sub_agent_trace is not None else None):
+                    context_warnings = await prepare_extensions(conversation, origin, invocation_reminder, prompt)
                 if self._bus is not None:
                     for warning in context_warnings:
                         await self._bus.publish(warning)

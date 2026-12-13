@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any
 from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import InvocationAnswerWithdrawn, RollbackSnapshotsChanged, TurnStarted
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.foundation.models.invocations import current_invocation_origin
 from chrys.foundation.models.turns import current_turn_start, is_continuation_message
+from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine import trajectory as trajectory_recorder
@@ -35,6 +35,9 @@ from chrys.orchestration.invoker.contracts import (
     StaleContinuation,
     UnsupportedRequest,
 )
+from chrys.orchestration.invoker.runtime import prepare_extensions
+from chrys.service.extension_runtime import ExtensionActivationError
+from chrys.service.extension_state import HistoryEdit
 from chrys.service.trajectory.preparation import PreparationOutcome, PreparationScope, PreparationTrace
 from chrys.service.trajectory.state import (
     TurnRecord,
@@ -50,6 +53,7 @@ if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
     from chrys.kernel import Message
     from chrys.orchestration.engine.execution import CurrentRunInjectionWindow, CurrentRunScope
+    from chrys.orchestration.engine.loader import AgentLoader
     from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
     from chrys.orchestration.engine.state.active_session import ActiveSession
     from chrys.orchestration.engine.state.current_agent import CurrentAgent
@@ -103,6 +107,7 @@ class TurnRunner:
         self,
         *,
         current: CurrentAgent,
+        loader: AgentLoader,
         session: ActiveSession,
         turn_state: TurnRuntimeState,
         history: SessionHistoryManager,
@@ -119,6 +124,7 @@ class TurnRunner:
         retry_factory: Callable[[], RetryCoordinator],
     ) -> None:
         self._current = current
+        self._loader = loader
         self._session = session
         self._turn_state = turn_state
         self._history = history
@@ -198,7 +204,6 @@ class TurnRunner:
                 else None,
             )
             await self._compute_workspace_notice(is_retry=False)
-            await self._content.shrink_history_images()
             if not skip_rollback_snapshot:
                 write_rollback_snapshot = capture_snapshot_writer(self._session, self._settings_handle)
                 await asyncio.to_thread(write_rollback_snapshot)
@@ -215,7 +220,7 @@ class TurnRunner:
                     self._current.require_loaded().reminder_middleware.prepare_turn(
                         usage=self._session.runtime_meta.last_usage_details or None
                     )
-                await self._ask_extension_contexts(typed)
+                binding_failure = binding_failure or await self._prepare_request_context(typed)
             self._current.require_loaded().bindings.approval.set_user_messages([typed] if typed else [])
             self._turn_state.set_current_input(text, contents, created_at)
             if preamble is not None:
@@ -314,8 +319,6 @@ class TurnRunner:
                 else None,
             )
             await self._compute_workspace_notice(is_retry=True)
-            # A retry is how a request refused as too large is sent again once the image limit is lowered.
-            await self._content.shrink_history_images()
             if self._current.loaded is not None:
                 if run_scope is not None:
                     self._current.require_loaded().reminder_middleware.prepare_turn(
@@ -331,7 +334,9 @@ class TurnRunner:
                         preserve_turn_reminders=True,
                     )
                 # What the turn's opener asked; a retry that kept the turn's reminders keeps their text.
-                await self._ask_extension_contexts(next(iter(self._current_turn_user_messages()), ""), keep=True)
+                binding_failure = binding_failure or await self._prepare_request_context(
+                    next(iter(self._current_turn_user_messages()), ""), keep=True
+                )
             approval_context = self._retry_approval_context_messages(additional_text)
             if approval_context:
                 self._current.require_loaded().bindings.approval.set_user_messages(approval_context)
@@ -408,7 +413,9 @@ class TurnRunner:
         """
         while True:
             bindings = self._current.require_loaded().bindings
-            outcome = await bindings.backend.run(request)
+            # Input and settlement callbacks can call the model outside any attempt.
+            with trajectory_scope(bindings.trajectory_context):
+                outcome = await bindings.backend.run(request)
             bindings.record_outcome(outcome)
             # The pass gave its output up for the steer: settle it so, even when an owner closing took over its cause.
             if not isinstance(outcome, Aborted) or not bindings.state.steered:
@@ -471,6 +478,7 @@ class TurnRunner:
             self._session.turn_number += 1
         turn_counter = self._current.require_loaded().bindings.backend.history_state.get("turn_counter", 0)
         self._turn_state.history_start_index = len(self._history.messages)
+        self._turn_state.extension_edit = None
         logger.debug(
             "pre_run: is_retry=%s turn_number=%d turn_counter=%d fsm=%s",
             is_retry,
@@ -492,6 +500,11 @@ class TurnRunner:
             user_message_id=user_message_id,
             preparation_scope_operation_id=preparation_scope_operation_id,
         )
+        # Admission can stop on either side of extension activation.
+        scope = self._current.require_loaded().conversation.extension_scope
+        self._turn_state.extension_edit = (
+            HistoryEdit(self._history.state, opening_id=self._opening_item_id, scope=scope) if scope else None
+        )
         # After the trajectory start, so a subscriber sees a turn whose identity
         # is already registered and, when the runtime records, whose opening
         # line has taken its sequence.
@@ -512,12 +525,23 @@ class TurnRunner:
 
         Delivered whole even when the turn is cancelled meanwhile, since the drop is already done.
         """
+        loaded = self._current.require_loaded()
+        scope = loaded.conversation.extension_scope
+        if (edit := self._turn_state.extension_edit) is not None:
+            edit.withdrawn_segments += segment_ids
         event = InvocationAnswerWithdrawn(
-            origin=self._current.require_loaded().bindings.inputs.origin,
+            origin=loaded.bindings.inputs.origin,
             session_id=self._session.session_id,
             segment_ids=segment_ids,
         )
-        await finish_close(asyncio.create_task(self._bus.publish(event)))
+
+        async def deliver() -> None:
+            await self._bus.publish(event)
+            if scope is not None:
+                with trajectory_scope(loaded.bindings.trajectory_context):
+                    await scope.withdraw(event.origin, segment_ids)
+
+        await finish_close(asyncio.create_task(deliver()))
 
     async def _record_trajectory_turn_started(
         self,
@@ -705,13 +729,35 @@ class TurnRunner:
                 cwd=self._session.workspace.primary_cwd if self._session.workspace is not None else None,
             )
 
-    async def _ask_extension_contexts(self, prompt: str, *, keep: bool = False) -> None:
-        """Ask the prepared turn's extension contexts for their text; each failure is reported."""
+    async def _prepare_request_context(self, prompt: str, *, keep: bool = False) -> ExtensionActivationError | None:
+        """Restore extension state before adapting history for the outgoing request."""
         loaded = self._current.require_loaded()
-        with current_invocation_origin.set(loaded.bindings.inputs.origin):
-            warnings = await loaded.reminder_middleware.refresh_extension_context(prompt, keep=keep)
+        try:
+            with trajectory_scope(loaded.bindings.trajectory_context):
+                warnings = await prepare_extensions(
+                    loaded.conversation,
+                    loaded.bindings.inputs.origin,
+                    loaded.reminder_middleware,
+                    prompt,
+                    keep=keep,
+                    history=loaded.bindings.backend.history_state,
+                )
+        except ExtensionActivationError as exc:
+            return exc
+        scope = loaded.conversation.extension_scope
+        if (
+            scope is not None
+            and scope.failures
+            and self._current.loaded is loaded
+            and (manifest := self._loader.apply_extension_failures(scope.failures))
+        ):
+            await self._bus.publish(manifest.runtime_update(self._session.session_id))
         for warning in warnings:
             await self._bus.publish(warning)
+        # Restore extensions against the saved image bytes first. A lower
+        # send limit rewrites those bytes in place for both new turns and retries.
+        await self._content.shrink_history_images()
+        return None
 
     async def _refresh_runtime_skills(self, *, update_active_turn: bool = False) -> None:
         """Refresh runtime skills and optionally update the active reminder snapshot."""

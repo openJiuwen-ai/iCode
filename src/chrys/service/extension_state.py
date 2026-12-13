@@ -1,0 +1,263 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Small inline checkpoints share the history transaction, including forks and rollbacks."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import logging
+from itertools import islice
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Sequence
+
+    from chrys.kernel import Message
+    from chrys.service.extension_events import ExtensionEvents
+    from chrys.service.extension_runtime import BoundRuntime, ExtensionScope
+
+logger = logging.getLogger(__name__)
+STATE_KEY = "extension_checkpoint"
+MAX_BYTES = 1024 * 1024
+_RECENT_IDS = 1024
+
+
+def _ids(record: dict[str, Any], field: str) -> list[str]:
+    values = record.get(field)
+    return [key for key in values if isinstance(key, str)] if isinstance(values, list) else []
+
+
+class EventHistory:
+    """Input and answer identities shared by live observers and offline history edits."""
+
+    def __init__(self) -> None:
+        self._inputs: dict[str, None] = {}
+        self._pending_inputs: dict[str, None] = {}
+        self._answers: dict[str, str] = {}
+        self._withdrawn_inputs: list[str] = []
+        self._withdrawn_answers: list[str] = []
+
+    @classmethod
+    def load(cls, record: dict[str, Any]) -> EventHistory:
+        history = cls()
+        history._inputs = dict.fromkeys(_ids(record, "inputs")[-_RECENT_IDS:])
+        history._pending_inputs = dict.fromkeys(_ids(record, "pending_inputs"))
+        answers = record.get("answers")
+        if isinstance(answers, dict):
+            history._answers = {k: v for k, v in answers.items() if isinstance(k, str) and isinstance(v, str)}
+        history._withdrawn_inputs = _ids(record, "withdrawn_inputs")
+        history._withdrawn_answers = _ids(record, "withdrawn_answers")
+        if history._withdrawn_answers:
+            history.invalidate_answers(history._withdrawn_answers)
+        return history
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "inputs": list(self._inputs),
+            "pending_inputs": list(self._pending_inputs),
+            "answers": self._answers.copy(),
+            "withdrawn_inputs": self._withdrawn_inputs.copy(),
+            "withdrawn_answers": self._withdrawn_answers.copy(),
+        }
+
+    def retain(self, key: str | None) -> None:
+        if key and key not in self._inputs:
+            self._pending_inputs[key] = None
+
+    def take_pending(self) -> dict[str, None]:
+        pending, self._pending_inputs = self._pending_inputs, {}
+        return pending
+
+    def reset(self) -> None:
+        # Keep undelivered inputs from a first failed admission with no event version.
+        self._inputs.clear()
+        self._answers.clear()
+        self._withdrawn_inputs.clear()
+        self._withdrawn_answers.clear()
+
+    def accept(self, key: str) -> bool:
+        self._pending_inputs.pop(key, None)
+        if key in self._inputs:
+            return False
+        self._inputs[key] = None
+        if len(self._inputs) > _RECENT_IDS:
+            del self._inputs[next(iter(self._inputs))]
+        return True
+
+    def record_answer(self, segment: str, event: str) -> None:
+        self._answers[segment] = event
+        if len(self._answers) > _RECENT_IDS:
+            del self._answers[next(iter(self._answers))]
+
+    def withdraw(self, segments: tuple[str, ...] = (), *, inputs: tuple[str, ...] = ()) -> None:
+        for key in inputs:
+            self._pending_inputs.pop(key, None)
+            if key in self._inputs:
+                del self._inputs[key]
+                self._withdrawn_inputs.append(key)
+        # Multiple displayed segments can refer to the same observed reply.
+        if segments:
+            dropped = dict.fromkeys(self._answers[key] for key in segments if key in self._answers)
+            self._withdrawn_answers.extend(dropped)
+            self.invalidate_answers(dropped)
+
+    def reconcile_answer(self, reply: str, retained: Iterable[str]) -> bool:
+        """Queue a withdrawal only when history kept no segment of this reply."""
+        if any(self._answers.get(key) == reply for key in retained):
+            return False
+        self.invalidate_answers((reply,))
+        self._withdrawn_answers.append(reply)
+        return True
+
+    def invalidate_answers(self, ids: Iterable[str]) -> None:
+        dropped = set(ids)
+        if dropped and self._answers:
+            self._answers = {key: event for key, event in self._answers.items() if event not in dropped}
+
+    def drain_withdrawals(self) -> tuple[str, ...]:
+        if not self._withdrawn_inputs and not self._withdrawn_answers:
+            return ()
+        ids = tuple(dict.fromkeys(self._withdrawn_inputs + self._withdrawn_answers))
+        self._withdrawn_inputs.clear()
+        self._withdrawn_answers.clear()
+        return ids
+
+
+def _hash_messages(update: Callable[[bytes], object], messages: Iterable[Any]) -> None:
+    from chrys.service.state.serializers import serialized_message_payload
+
+    for message in messages:
+        update(serialized_message_payload(message).encode("utf-8", "surrogatepass"))
+        update(b"\n")
+
+
+def _digest(state: dict[str, Any]) -> str:
+    digest = hashlib.sha256()
+    _hash_messages(digest.update, state.get("messages", ()))
+    return digest.hexdigest()
+
+
+def checkpoint(state: dict[str, Any], instances: dict[BoundRuntime, Any], events: ExtensionEvents | None) -> None:
+    """Synchronous at a quiescent boundary. Never carry an old snapshot over a failed capture."""
+    state.pop(STATE_KEY, None)
+    blobs: dict[str, str] = {}
+    for bound, instance in instances.items():
+        try:
+            snapshot = getattr(instance, "snapshot", None)
+            if snapshot is None:
+                continue
+            data = snapshot()
+            if not isinstance(data, bytes) or len(data) > MAX_BYTES:
+                raise ValueError("snapshot() must return at most 1 MiB of bytes")
+            blobs[bound.extension_id] = base64.b64encode(data).decode("ascii")
+        # A synchronous snapshot can read a cancelled Future, but cannot be
+        # interrupted by the host at an await point.
+        except Exception, SystemExit, asyncio.CancelledError:
+            logger.warning("Cannot snapshot extension %s", bound.extension_id, exc_info=True)
+    if not blobs and events is None:
+        return
+    state[STATE_KEY] = {
+        "format": 1,
+        "history": _digest(state),
+        "instances": blobs,
+        "version": events.version if events else None,
+        **(events.history if events else EventHistory()).snapshot(),
+    }
+
+
+def _record(state: dict[str, Any]) -> dict[str, Any]:
+    record = state.get(STATE_KEY)
+    return record if isinstance(record, dict) and record.get("format") == 1 else {}
+
+
+def restore(state: dict[str, Any]) -> dict[str, Any]:
+    record = _record(state)
+    return record if record and record.get("history") == _digest(state) else {}
+
+
+def _rebase(
+    record: dict[str, Any],
+    digest: str,
+    *,
+    opening_id: str | None = None,
+    removed_inputs: tuple[str, ...] = (),
+    withdrawn_segments: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    updated = {**record, "history": digest}
+    if opening_id or removed_inputs or withdrawn_segments:
+        history = EventHistory.load(record)
+        history.retain(opening_id)
+        history.withdraw(withdrawn_segments, inputs=removed_inputs)
+        updated.update(history.snapshot())
+    return updated
+
+
+def prepare_tail_edit(
+    state: dict[str, Any], start: int, retained: Sequence[Message], *, removed_inputs: tuple[str, ...]
+) -> None:
+    """Rebind a verified checkpoint immediately before a synchronous tail replacement."""
+    record = _record(state)
+    if not record:
+        state.pop(STATE_KEY, None)
+        return
+    # Both digests use the same live prefix. Never reuse a hash across an await or a later edit.
+    messages = iter(state["messages"])
+    prefix = hashlib.sha256()
+    _hash_messages(prefix.update, islice(messages, start))
+    original = prefix.copy()
+    _hash_messages(original.update, messages)
+    if record.get("history") != original.hexdigest():
+        state.pop(STATE_KEY, None)
+        return
+    _hash_messages(prefix.update, retained)
+    state[STATE_KEY] = _rebase(record, prefix.hexdigest(), removed_inputs=removed_inputs)
+
+
+class HistoryEdit:
+    """Reconcile a host edit with the live observers or their verified checkpoint."""
+
+    def __init__(
+        self, state: dict[str, Any], *, opening_id: str | None = None, scope: ExtensionScope | None = None
+    ) -> None:
+        self._opening_id = opening_id
+        self._state = state
+        self._scope = scope
+        live = scope is not None and scope.active
+        self._record = None if live else restore(state) or None
+        if not live and self._record is None:
+            # Removing a mismatched tail must never revive a stale checkpoint.
+            state.pop(STATE_KEY, None)
+        self.withdrawn_segments: tuple[str, ...] = ()
+
+    def commit(self, state: dict[str, Any]) -> None:
+        if state is not self._state:
+            return
+        # Activation can finish during admission. Live observers already handled withdrawals.
+        if self._scope is not None and self._scope.active:
+            if (events := self._scope.events) is not None:
+                events.history.retain(self._opening_id)
+            return
+        if state.get(STATE_KEY) is not self._record or (self._record is None and not self._opening_id):
+            return
+        # A first admission failure can retain an input without an instance or event version.
+        state[STATE_KEY] = _rebase(
+            self._record or {"format": 1},
+            _digest(state),
+            opening_id=self._opening_id,
+            withdrawn_segments=self.withdrawn_segments,
+        )
+
+
+def snapshot_for(record: dict[str, Any], extension_id: str) -> bytes | None:
+    blobs = record.get("instances")
+    encoded = blobs.get(extension_id) if isinstance(blobs, dict) else None
+    if isinstance(encoded, str) and len(encoded) <= 4 * ((MAX_BYTES + 2) // 3):
+        try:
+            data = base64.b64decode(encoded, validate=True)
+            if len(data) <= MAX_BYTES:
+                return data
+        except ValueError:
+            logger.warning("Invalid snapshot for extension %s", extension_id)
+    return None

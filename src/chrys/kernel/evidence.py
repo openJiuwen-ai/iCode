@@ -422,35 +422,42 @@ def _positive_int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _message_default_source(message: Message, *, excluded: bool) -> tuple[EvidenceSource, bool, int | None]:
+def message_source(message: Message, *, unmarked_user: EvidenceSource = "unknown") -> EvidenceSource:
+    """Resolve message provenance before content overrides. Only evidence assumes unmarked users are human."""
     props = message.additional_properties
-    if excluded:
-        return "unknown", False, None
+    if props.get(EXCLUDED_KEY):
+        return "unknown"
     if props.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.SUMMARY:
-        covers = _positive_int(props.get(SUMMARY_COVERS_MESSAGE_COUNT_KEY))
-        return "summary", True, covers
+        return "summary"
     annotation = props.get(GROUP_ANNOTATION_KEY)
     if isinstance(annotation, Mapping) and (
         SUMMARY_OF_MESSAGE_IDS_KEY in annotation or SUMMARY_OF_GROUP_IDS_KEY in annotation
     ):
-        orig_ids = annotation.get(SUMMARY_OF_MESSAGE_IDS_KEY)
-        covers = len(orig_ids) if isinstance(orig_ids, Sequence) and not isinstance(orig_ids, (str, bytes)) else None
-        return "summary", True, covers
+        return "summary"
     explicit = read_message_source(props)
     if explicit is not None:
-        return explicit, explicit == "summary", None
-    role = str(message.role or "")
-    if role == "user":
-        if is_continuation_message(message):
-            return "system_generated", False, None
-        return "human_user", False, None
-    if role == "assistant":
-        return "assistant", False, None
-    if role in ("system", "developer"):
-        return "system_generated", False, None
-    if role == "tool":
-        return "untrusted_tool", False, None
-    return "unknown", False, None
+        return explicit
+    if message.role == "user":
+        return "system_generated" if is_continuation_message(message) else unmarked_user
+    if message.role == "assistant":
+        return "assistant"
+    if message.role in ("system", "developer"):
+        return "system_generated"
+    if message.role == "tool":
+        return "untrusted_tool"
+    return "unknown"
+
+
+def _summary_coverage(message: Message) -> int | None:
+    props = message.additional_properties
+    if props.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.SUMMARY:
+        return _positive_int(props.get(SUMMARY_COVERS_MESSAGE_COUNT_KEY))
+    annotation = props.get(GROUP_ANNOTATION_KEY)
+    if isinstance(annotation, Mapping):
+        orig_ids = annotation.get(SUMMARY_OF_MESSAGE_IDS_KEY)
+        if isinstance(orig_ids, Sequence) and not isinstance(orig_ids, (str, bytes)):
+            return len(orig_ids)
+    return None
 
 
 def _project_content(
@@ -611,7 +618,9 @@ def _project_message_with_reasons(
     msg_id = _message_occurrence_id(message, fallback_ids)
     typed_text_raw = props.get(HistoryMarkerKind.TYPED_TEXT_KEY)
     typed_text = typed_text_raw if isinstance(typed_text_raw, str) and typed_text_raw and not excluded else None
-    msg_source, is_summary, covers = _message_default_source(message, excluded=excluded)
+    msg_source = message_source(message, unmarked_user="human_user")
+    is_summary = msg_source == "summary"
+    covers = _summary_coverage(message) if is_summary else None
 
     parts: list[EvidencePart] = []
     incompleteness: list[str] = []

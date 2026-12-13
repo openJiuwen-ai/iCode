@@ -209,6 +209,11 @@ class TranscriptRetryOp:
 
 
 @dataclass(frozen=True, slots=True)
+class TranscriptNoticeOp:
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
 class TranscriptWarningOp:
     """A non-terminal warning that must not stop running tools."""
 
@@ -231,6 +236,7 @@ type AgentTranscriptOp = (
     | TranscriptResumedOp
     | TranscriptAnswerWithdrawnOp
     | TranscriptRetryOp
+    | TranscriptNoticeOp
     | TranscriptWarningOp
 )
 
@@ -848,6 +854,8 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
             else:
                 await self._live.prepare_retry()
                 await self._live.add_retry(message, operation.attempt, operation.max_attempts, operation.delay_seconds)
+        elif isinstance(operation, TranscriptNoticeOp):
+            await self._live.add_system(operation.message)
         elif isinstance(operation, TranscriptWarningOp):
             await self._live.add_system(self._render_message(operation.message), warning=True)
 

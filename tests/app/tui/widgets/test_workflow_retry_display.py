@@ -52,3 +52,16 @@ def test_a_hint_never_shows_without_its_display() -> None:
 
     assert isinstance(operation, TranscriptRetryOp)
     assert (operation.message, operation.hint) == ("Connection error.", None)
+
+
+def test_node_context_is_a_notice_only_when_requested():
+    from chrys.app.tui.widgets.chat.agent_transcript_surface import TranscriptNoticeOp
+    from chrys.app.tui.widgets.workflow.projector import transcript_operation
+    from chrys.foundation.events.types import InvocationContextUpdate
+    from chrys.foundation.models.invocations import InvocationOrigin
+
+    origin = InvocationOrigin("workflow_node", "s", "node", None)
+    assert transcript_operation(InvocationContextUpdate(origin=origin)) is None
+    assert transcript_operation(
+        InvocationContextUpdate(origin=origin, extension_id="test", display="changed")
+    ) == TranscriptNoticeOp("test · changed")

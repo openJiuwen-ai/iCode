@@ -317,6 +317,7 @@ class TurnBindings:
         )
 
         self.backend = KernelConversation(
+            emitter=lambda: self._emitter,
             owner=conversation,
             session=session,
             attempts=self._attempts,

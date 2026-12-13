@@ -78,7 +78,7 @@ def install_loaded_agent(engine, *, loaded=..., manifest=..., **overrides) -> No
         current.loaded = loaded
     elif resources:
         if isinstance(current.loaded, SimpleNamespace):
-            current.loaded = SimpleNamespace(**(vars(current.loaded) | resources))
+            current.loaded = SimpleNamespace(**({"conversation": Conversation()} | vars(current.loaded) | resources))
         elif current.loaded is None:
             current.loaded = make_loaded_agent(**resources)
         else:

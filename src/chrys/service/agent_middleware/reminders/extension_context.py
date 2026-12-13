@@ -20,6 +20,9 @@ from typing import TYPE_CHECKING
 from chrys.extensions import CONTEXT_MAX_TOKENS
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.tool_output import truncate_output
+from chrys.service.extension_callbacks import extension_callback
+from chrys.service.extension_model import model_context
+from chrys.service.extension_runtime import current_extension_scope
 from chrys.service.extensions import EXTENSION_CATALOG_PREFIX, context_failed_warning
 
 if TYPE_CHECKING:
@@ -42,12 +45,16 @@ class ExtensionContextSource:
 
     async def collect(self, prompt: str) -> tuple[tuple[tuple[str, str], ...], tuple[Warning, ...]]:
         """This turn's ``(catalog name, text)`` pairs in declaration order, and the failures not reported before."""
-        if not self._contexts:
+        contexts = self._contexts
+        scope = current_extension_scope.get()
+        if scope is not None and scope.failures:
+            contexts = tuple(context for context in contexts if context.extension_id not in scope.failures)
+        if not contexts:
             return (), ()
-        answers = await asyncio.gather(*(self._ask(context, prompt) for context in self._contexts))
+        answers = await asyncio.gather(*(self._ask(context, prompt) for context in contexts))
         catalogs: list[tuple[str, str]] = []
         warnings: list[Warning] = []
-        for context, (text, failure) in zip(self._contexts, answers, strict=True):
+        for context, (text, failure) in zip(contexts, answers, strict=True):
             if text is not None:
                 catalogs.append((context.catalog_name, _render(context, text)))
             elif failure is not None and context.catalog_name not in self._reported:
@@ -62,7 +69,11 @@ class ExtensionContextSource:
         timeout = asyncio.timeout(declaration.timeout)
         try:
             async with timeout:
-                text = await declaration.func(context.turn_context(prompt))
+                with (
+                    extension_callback(),
+                    model_context(context.turn_context(prompt), context.extension_id, "context") as ctx,
+                ):
+                    text = await declaration.func(ctx)
         except Exception as exc:
             failure = (
                 f"it took longer than {declaration.timeout:g} seconds"

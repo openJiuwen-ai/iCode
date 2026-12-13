@@ -45,6 +45,27 @@ def test_from_dict_dependency_merge_keeps_reusable_inputs_unchanged(instance_spe
     assert dependencies == original_dependencies
 
 
+def test_builtin_subclasses_still_use_their_serializers_in_message_fields() -> None:
+    class Label(str):
+        def to_dict(self, **kwargs):
+            return {"label": str(self)}
+
+        @classmethod
+        def from_dict(cls, value, **kwargs):
+            return cls(value["label"])
+
+    class Row(SerializationMixin):
+        def __init__(self):
+            self.value = Label("field")
+            self.items = ["plain", Label("list")]
+            self.extra = {"raw": 1, "custom": Label("dict")}
+
+    record = Row().to_dict()
+    assert record["value"] == {"label": "field"}
+    assert record["items"] == ["plain", {"label": "list"}]
+    assert record["extra"] == {"raw": 1, "custom": {"label": "dict"}}
+
+
 def test_make_json_safe_serializes_dataclass_via_asdict() -> None:
     @dataclass
     class _Record:

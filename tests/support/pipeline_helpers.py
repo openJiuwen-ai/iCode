@@ -194,6 +194,7 @@ async def create_test_engine(
     approval_default: str = "auto",
     approval_overrides: dict[str, str] | None = None,
     stream: bool = False,
+    vision: bool = False,
     tools: list[FunctionTool] | None = None,
     skills: SkillsConfig | None = None,
     compaction: CompactionConfig | None = None,
@@ -211,6 +212,7 @@ async def create_test_engine(
         workspace: Explicit workspace (defaults to tmp_path, never the checkout).
         approval_default: Approval policy ("auto", "require", "skip").
         stream: Whether to use streaming mode.
+        vision: Whether the mock model accepts image attachments.
         tools: Custom tools to use (defaults to ALL_TEST_TOOLS).
         skills: Runtime skill-provider configuration for the built agent.
         compaction: Custom compaction config (default: disabled).
@@ -268,6 +270,7 @@ async def create_test_engine(
         provider="mock",
         model_id="mock",
         stream=stream,
+        vision=vision,
         max_context_tokens=max_context_tokens,
     )
     model_registry.register(mock_profile)

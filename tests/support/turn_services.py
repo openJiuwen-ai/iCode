@@ -136,6 +136,7 @@ def make_turn_runner(
         )
 
     return TurnRunner(
+        loader=loader,
         current=current,
         session=session,
         turn_state=turn_state,

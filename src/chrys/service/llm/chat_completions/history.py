@@ -23,6 +23,7 @@ from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY
 from chrys.foundation.text.model_json import model_json
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import TOOL_CALL_CONTENT_TYPES, Content, Message, is_image_content
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.service.agent_middleware.events.hosted_tools import cross_provider_hosted_degradations
 from chrys.service.llm.images import UNSUPPORTED_IMAGE_TEXT, WireImage, wire_image
 from chrys.service.text_blocks import join_text_blocks, reconstruct_text_blocks, text_block_id
@@ -78,6 +79,7 @@ def encode_messages(
     *,
     variant: ChatCompletionsVariant,
     request_has_tools: bool = False,
+    context: ContextMessages | None = None,
     origin: ReasoningOrigin | None = None,
 ) -> list[dict[str, Any]]:
     """The request's ``messages``, sent to the endpoint *origin*.
@@ -85,15 +87,17 @@ def encode_messages(
     Each kernel message is encoded and canonicalized on its own, so the
     fragments of different messages never merge.
     """
+    native = messages
     messages = degrade_hosted_history(messages)
     replay = replays_reasoning(messages, variant=variant, request_has_tools=request_has_tools)
-    wire = [
-        part
-        for message in messages
-        for part in canonicalize_tool_call_messages(
+    wire: list[dict[str, Any]] = []
+    for original, message in zip(native, messages, strict=True):
+        parts = canonicalize_tool_call_messages(
             encode_message(message, variant=variant, replay_reasoning=replay, origin=origin)
         )
-    ]
+        wire.extend(parts)
+        if context is not None and parts:
+            wire.extend(context.slots.get(id(original), ()))
     if replay and variant.reasoning_with_tools:
         pad_reasoning_content(wire)
     return insert_image_messages(wire)
@@ -143,14 +147,13 @@ def _standard_messages(
         if content.type == "function_call" and wire and "tool_calls" in wire[-1]:
             wire[-1]["tool_calls"].append(encode_content(content))
             continue
+        if content.type == "function_result":
+            wire.append(_result_message(content))
+            continue
         fragment: dict[str, Any] = {"role": message.role}
         if message.role != "tool" and (name := sanitize_author_name(message.author_name)):
             fragment["name"] = name
         fragment.update(stored)
-        if content.type == "function_result":
-            fragment.update(_result_fields(content))
-            wire.append(fragment)
-            continue
         if content.type == "function_call":
             fragment["tool_calls"] = [encode_content(content)]
         else:
@@ -181,12 +184,13 @@ def _strict_messages(message: Message) -> list[dict[str, Any]]:
             continue
         last = wire[-1] if wire else None
         open_last = last is not None and "tool_call_id" not in last and last.get("role") == message.role
+        if content.type == "function_result":
+            wire.append(_result_message(content))
+            continue
         fragment: dict[str, Any] = {"role": message.role}
         if message.role != "tool" and (name := sanitize_author_name(message.author_name)):
             fragment["name"] = name
-        if content.type == "function_result":
-            fragment.update(_result_fields(content))
-        elif content.type == "function_call":
+        if content.type == "function_call":
             call = encode_content(content)
             if last is not None and "tool_calls" in last:
                 last["tool_calls"].append(call)
@@ -276,7 +280,7 @@ def encode_reasoning_message(message: Message, *, origin: ReasoningOrigin | None
         elif kind == "function_result":
             # Reasoning alone stays pending past the results.
             end_run()
-            wire.append({"role": "tool", **_result_fields(content)})
+            wire.append(_result_message(content))
         else:
             if kind in TOOL_CALL_CONTENT_TYPES:
                 end_segment()
@@ -330,9 +334,10 @@ def _role_and_name(message: Message) -> dict[str, Any]:
     return head
 
 
-def _result_fields(content: Content) -> dict[str, Any]:
+def _result_message(content: Content) -> dict[str, Any]:
+    """Embedded results have their own role, independent of the carrying message."""
     text, images = lower_function_result(content)
-    fields: dict[str, Any] = {"tool_call_id": content.call_id, "content": text}
+    fields: dict[str, Any] = {"role": "tool", "tool_call_id": content.call_id, "content": text}
     if images:
         fields[_PENDING_IMAGES] = images
     return fields

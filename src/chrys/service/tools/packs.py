@@ -32,11 +32,13 @@ from chrys.service.profiles.agents.schema import ALWAYS_LOADED_TOOL_CATEGORIES
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from chrys.extensions import ToolContext
     from chrys.foundation.config.settings import Settings
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.kernel import FunctionTool
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
+    from chrys.service.extension_runtime import BoundRuntime, ExtensionScope
     from chrys.service.extensions import BoundContext, BoundToolHook
     from chrys.service.profiles.agents.schema import ShellFilterConfig, ToolsConfig
     from chrys.service.todos.tracker import TodoTracker
@@ -174,6 +176,23 @@ class ExtensionParts:
     """Why each extension the profile enables was left out."""
     warnings: tuple[Warning, ...] = ()
     """What the caller publishes: one per extension left out."""
+    runtimes: tuple[BoundRuntime, ...] = ()
+
+    def new_scope(self, tools: list[Any]) -> ExtensionScope:
+        """Only the live agent owns this tools list. Child registration data stays unchanged."""
+        from chrys.service.extension_runtime import ExtensionScope
+
+        initial = tuple(tools)
+
+        def project(failed: dict[BoundRuntime, str]) -> tuple[Warning, ...]:
+            unavailable = {name for runtime in failed for name in runtime.tool_names}
+            tools[:] = [tool for tool in initial if getattr(tool, "name", None) not in unavailable]
+            return tuple(
+                _extension_unavailable_warning(runtime.context, runtime.extension_id, reason)
+                for runtime, reason in failed.items()
+            )
+
+        return ExtensionScope(self.runtimes, project)
 
 
 def _create_filesystem_read(build: ToolBuild) -> list[FunctionTool]:
@@ -359,6 +378,7 @@ async def assemble_extensions(
     taken = chrys_reserved_tool_names().union(taken)
     tools: list[FunctionTool] = []
     contexts: list[BoundContext] = []
+    runtimes: list[BoundRuntime] = []
     before_tool: list[BoundToolHook] = []
     after_tool: list[BoundToolHook] = []
     details: dict[str, RuntimeExtensionDetails] = {}
@@ -377,6 +397,8 @@ async def assemble_extensions(
         if clashes := sorted(taken.intersection(names)):
             unavailable[loaded.id] = f"its tools {', '.join(clashes)} have names already in use"
             continue
+        if bound.runtime is not None:
+            runtimes.append(bound.runtime)
         tools.extend(bound.tools)
         contexts.extend(bound.contexts)
         before_tool.extend(bound.before_tool_hooks)
@@ -385,6 +407,7 @@ async def assemble_extensions(
         taken.update(names)
     return ExtensionParts(
         tools=tools,
+        runtimes=tuple(runtimes),
         contexts=contexts,
         tool_hooks=ExtensionToolHooks(tuple(before_tool), tuple(after_tool)) if before_tool or after_tool else None,
         details=details,
@@ -395,7 +418,7 @@ async def assemble_extensions(
     )
 
 
-def _extension_unavailable_warning(build: ToolBuild, extension_id: str, reason: str) -> Warning:
+def _extension_unavailable_warning(build: ToolBuild | ToolContext, extension_id: str, reason: str) -> Warning:
     logger.warning("Agent %s starts without extension %s: %s", build.agent_name, extension_id, reason)
     return Warning(
         code="extension_unavailable",

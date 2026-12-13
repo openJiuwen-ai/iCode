@@ -135,6 +135,12 @@ class SessionUsagePublisher:
         input_tokens = int(usage_details.get("input_token_count") or 0)
         output_tokens = int(usage_details.get("output_token_count") or 0)
         total_tokens = int(usage_details.get("total_token_count") or 0)
+        extension, source = usage_details.get("extension_id"), usage_details.get("extension_source")
+        if isinstance(extension, str) and isinstance(source, str):
+            key = f"{extension}:{source}"
+            self._session.runtime_meta.record_extension_usage(key, input_tokens, output_tokens, total_tokens)
+            if usage_source_id:
+                usage_source_id = f"{usage_source_id.partition(':')[0]}:{key}"
         if not (input_tokens or output_tokens or total_tokens):
             return
         # Response usage_details carry the kernel-normalized cache field; raw

@@ -44,6 +44,7 @@ from chrys.service.llm.refusals import refused_calls_error
 from .decode import (
     decode_blocks,
     decode_stop_reason,
+    decode_tool_use,
     decode_usage,
     log_input_transformations,
     stream_context_input,
@@ -58,23 +59,18 @@ logger = logging.getLogger(__name__)
 class _ToolUse:
     """A streamed ``tool_use`` block whose input is still arriving."""
 
-    call_id: str
-    name: str
-    start_input: Any
-    """The input on the block start, used when no fragment follows."""
     raw_parts: list[Any]
+    """The start block followed by its input deltas."""
     input_parts: list[str] = field(default_factory=list)
 
     def add_input(self, partial_json: str, raw: Any) -> None:
         self.input_parts.append(partial_json)
         self.raw_parts.append(raw)
 
-    def to_content(self) -> Content:
-        arguments = "".join(self.input_parts) if self.input_parts else self.start_input
-        raw = self.raw_parts[0] if len(self.raw_parts) == 1 else self.raw_parts
-        return Content.from_function_call(
-            call_id=self.call_id, name=self.name, arguments=arguments, raw_representation=raw
-        )
+    def to_content(self, index: int) -> Content:
+        block = self.raw_parts[0]
+        arguments = "".join(self.input_parts) if self.input_parts else block.input
+        return decode_tool_use(block, index, arguments, self.raw_parts if self.input_parts else block)
 
 
 class StreamState:
@@ -140,7 +136,7 @@ class StreamState:
         raws: list[Any] = []
         for index in sorted(self._tool_uses.keys() | self._held.keys()):
             if (tool_use := self._tool_uses.pop(index, None)) is not None:
-                contents.append(tool_use.to_content())
+                contents.append(tool_use.to_content(index))
             for update in self._held.pop(index, ()):
                 contents.extend(update.contents)
                 if update.raw_representation is not None:
@@ -232,7 +228,7 @@ class StreamState:
         if block.type == "tool_use":
             if self._hold_from is None or index < self._hold_from:
                 self._hold_from = index
-            self._tool_uses[index] = _ToolUse(block.id, block.name, block.input, raw_parts=[block])
+            self._tool_uses[index] = _ToolUse(raw_parts=[block])
             return ChatResponseUpdate(contents=[], raw_representation=event)
         contents = decode_blocks([block], origin=self._origin)
         if block.type == "thinking":

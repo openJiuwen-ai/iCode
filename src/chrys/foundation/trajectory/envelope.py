@@ -54,6 +54,7 @@ class ActorRole:
     COMPACTION = "compaction"
     TITLE_GEN = "title_gen"
     COMPLETER = "completer"
+    EXTENSION = "extension"
     SIDE_QUESTION = "side_question"
 
 

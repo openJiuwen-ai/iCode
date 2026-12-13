@@ -826,6 +826,10 @@ One-way `ext_notification` pushes, bridged from `EventBus`:
 - Diagnostics: `chrys/error`, `chrys/warning`, `chrys/context_compressed`,
   `chrys/context_pressure`, `chrys/tool_compacted`,
   `chrys/compaction_started`, `chrys/compaction_finished`.
+- `chrys/context_update` reports an extension context change after delivery.
+  The payload includes `sessionId`, `invocationId`, `extensionId`, `key`,
+  `version`, `action` and optional display text in `display`. The model-only
+  context body stays private.
 - Edits / turns: `chrys/rollback_result`, `chrys/user_inject_result`,
   `chrys/turn_started`, `chrys/user_messages_dropped`, `chrys/retry_attempt`,
   `chrys/messages_retracted`.

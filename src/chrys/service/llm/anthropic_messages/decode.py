@@ -115,7 +115,7 @@ def decode_blocks(blocks: Sequence[Any], *, origin: ReasoningOrigin | None = Non
     Thinking, signatures and redacted thinking are stamped with *origin*, the
     endpoint that sent them.
     """
-    contents = [content for block in blocks if (content := _decode_block(block)) is not None]
+    contents = [content for index, block in enumerate(blocks) if (content := _decode_block(block, index)) is not None]
     if origin is not None:
         for content in contents:
             if content.type == "text_reasoning":
@@ -123,7 +123,18 @@ def decode_blocks(blocks: Sequence[Any], *, origin: ReasoningOrigin | None = Non
     return contents
 
 
-def _decode_block(block: Any) -> Content | None:
+def decode_tool_use(block: Any, index: int, arguments: Any, raw: Any) -> Content:
+    # A provider can reuse a call ID. Only fragments within the same block belong together.
+    return Content.from_function_call(
+        call_id=block.id,
+        name=block.name,
+        arguments=arguments,
+        raw_representation=raw,
+        additional_properties={"output_index": index},
+    )
+
+
+def _decode_block(block: Any, index: int) -> Content | None:
     match block.type:
         case "text" | "text_delta":
             return Content.from_text(text=block.text, raw_representation=block, annotations=decode_citations(block))
@@ -145,9 +156,7 @@ def _decode_block(block: Any) -> Content | None:
                 raw_representation=block,
             )
         case "tool_use":
-            return Content.from_function_call(
-                call_id=block.id, name=block.name, arguments=block.input, raw_representation=block
-            )
+            return decode_tool_use(block, index, block.input, block)
         case "server_tool_use":
             return server_tools.decode_server_tool_use(block)
         case "mcp_tool_use":

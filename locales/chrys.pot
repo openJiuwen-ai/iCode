@@ -17288,6 +17288,12 @@ msgstr ""
 msgid "tui.usage.source.completer"
 msgstr ""
 
+#. English: Extensions
+#. chrys-meta={"fingerprint":"0370d6fd45a81ff08705c04c324d7bab6b5c8cac84703cb57f52b74c81db3dbc","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/usage.py
+msgid "tui.usage.source.extension"
+msgstr ""
+
 #. English: Main agent
 #. chrys-meta={"fingerprint":"2a6d7b7905e27f4347f243fecd0fd6331e8bfa169a9cc24685d5b5b14d3a91cc","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/usage.py

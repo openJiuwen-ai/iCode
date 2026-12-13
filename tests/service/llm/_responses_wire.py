@@ -21,6 +21,7 @@ from chrys.foundation.errors import ProviderResponseError
 from chrys.kernel import ChatResponse, ChatResponseUpdate, Message, ResponseStream, tool
 from chrys.kernel.middleware import ChatMiddlewareLayer
 from chrys.service.agent_middleware.response_validation import ResponseValidationMiddleware
+from chrys.service.llm.observer import WireCallObserver
 from chrys.service.llm.openai_responses import ResponsesApiClient
 from tests.support.scripted_wire import ScriptedWire
 from tests.support.transcript_invariants import InvariantCheckedToolLoopLayer
@@ -183,14 +184,16 @@ def blocking(*output: Mapping[str, Any], **fields: Any) -> Reply:
 
 @asynccontextmanager
 async def responses_client(
-    *replies: Reply, client_type: type[ResponsesApiClient] = ResponsesApiClient
+    *replies: Reply,
+    client_type: type[ResponsesApiClient] = ResponsesApiClient,
+    observer: WireCallObserver | None = None,
 ) -> AsyncIterator[tuple[ResponsesApiClient, ScriptedWire]]:
     """A production Responses client whose requests are answered from *replies*."""
     wire = ScriptedWire(replies)
     # No proxy from the environment may route around the scripted transport.
     http_client = httpx.AsyncClient(transport=wire.transport, trust_env=False)
     sdk_client = AsyncOpenAI(api_key="sk-test", base_url=_BASE_URL, max_retries=0, http_client=http_client)
-    client = client_type(model="gpt-test", sdk_client=sdk_client)
+    client = client_type(model="gpt-test", sdk_client=sdk_client, observer=observer)
     try:
         yield client, wire
     finally:

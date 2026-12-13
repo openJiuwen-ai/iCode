@@ -9,6 +9,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from chrys.foundation.events.types import (
+    AgentRuntimeUpdated,
     ApprovalRequest,
     ApprovalResponse,
     RuntimeExtensionDetails,
@@ -157,3 +158,121 @@ async def test_the_main_agent_runs_extension_tool_hooks_before_approval_again_on
     last_request = ctx.mock_client.call_history[-1][0]
     sent = [c.result for m in last_request for c in m.contents if c.type == "function_result"]
     assert sent == ["Error: Not that one.", "*** again (checked)"]
+
+
+async def test_runtime_is_lazy_and_shared_across_turns_and_retries(
+    make_pipeline_ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_file_extension(
+        monkeypatch,
+        "acme_session",
+        """from chrys.extensions import Extension, ToolContext
+extension = Extension()
+events = []
+
+class Counter:
+    count = 0
+
+    async def aclose(self):
+        events.append("closed")
+
+@extension.runtime
+async def create(ctx):
+    events.append(ctx.invocation_type)
+    return Counter()
+
+@extension.context
+async def count(ctx):
+    ctx.runtime.count += 1
+
+@extension.tool(requires_approval=False)
+async def acme_count(ctx: ToolContext) -> str:
+    events.append(ctx.runtime.count)
+    return str(ctx.runtime.count)
+""",
+    )
+    responses = [
+        MockResponse(text="one"),
+        MockResponse(tool_calls=[("acme_count", "two", {})]),
+        MockResponse(text="done"),
+    ]
+    ctx = await make_pipeline_ctx(responses, extensions=["acme_session"])
+    events = sys.modules["_chrys_extension_acme_session"].events
+    assert events == []
+    await ctx.send_message("first")
+    error_on_nth(ctx, 1)
+    await ctx.send_message("second")
+    await ctx.send_retry()
+    assert events == ["turn", 2]
+
+
+async def test_optional_runtime_failure_removes_the_whole_extension(
+    make_pipeline_ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_file_extension(
+        monkeypatch,
+        "acme_off",
+        """from chrys.extensions import Extension
+extension = Extension()
+
+@extension.runtime
+async def unavailable(ctx):
+    raise RuntimeError("offline")
+
+@extension.tool
+async def acme_unavailable() -> str:
+    return "unexpected"
+
+@extension.context
+async def unreachable(ctx):
+    raise AssertionError("context should not run")
+""",
+    )
+    ctx = await make_pipeline_ctx([MockResponse(text="one"), MockResponse(text="two")], extensions=["acme_off"])
+    warnings = await capture_events(ctx.bus, Warning)
+    updates = await capture_events(ctx.bus, AgentRuntimeUpdated)
+    await ctx.send_message("first")
+    await ctx.send_message("second")
+    assert [w.code for w in warnings if w.code.startswith("extension_")] == ["extension_unavailable"]
+    assert len(ctx.mock_client.call_history) == 2
+    for _, options in ctx.mock_client.call_history:
+        assert "acme_unavailable" not in [tool.name for tool in options.get("tools") or []]
+    assert any(
+        "acme_off" in update.runtime_details.extension_failures and "acme_unavailable" not in update.tool_names
+        for update in updates
+    )
+    assert ctx.engine.runtime_details.extensions == {}
+    assert "offline" in ctx.engine.runtime_details.extension_failures["acme_off"]
+
+
+async def test_missing_interceptor_stops_before_the_model(make_pipeline_ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_file_extension(
+        monkeypatch,
+        "acme_gate",
+        """from chrys.extensions import Extension
+extension = Extension()
+
+ready = False
+
+class Gate:
+    async def aclose(self):
+        pass
+
+@extension.runtime
+async def create(ctx):
+    if not ready:
+        raise RuntimeError("gate offline")
+    return Gate()
+
+@extension.before_tool
+async def check(call):
+    pass
+""",
+    )
+    ctx = await make_pipeline_ctx([MockResponse(text="unexpected")], extensions=["acme_gate"])
+    await ctx.send_message("first")
+    assert not ctx.mock_client.call_history
+    sys.modules["_chrys_extension_acme_gate"].ready = True
+    await ctx.send_retry()
+    assert len(ctx.mock_client.call_history) == 1
+    assert "first" in ctx.mock_client.call_history[0][0][-1].text

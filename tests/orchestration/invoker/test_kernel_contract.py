@@ -216,6 +216,24 @@ async def test_owner_close_latches_cause_before_cancelling_turn_operation(execut
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize("replace_state", [False, True])
+async def test_history_restore_rejects_late_context_even_for_the_same_history(executor: TurnBindings, replace_state):
+    from chrys.kernel.context_delivery import ContextDelivery
+
+    backend = executor.backend
+    session = backend.session
+    delivery = session.context_delivery = ContextDelivery()
+    attempt = delivery.begin(session, False, None)
+    projection, _ = attempt.prepare({}, len).project([Message("user", ["go"])])
+    attempt.bind("request", projection)
+    snapshot = backend.checkpoint()
+    if replace_state:
+        backend.history_state = backend.history_state
+    else:
+        backend.restore(snapshot)
+    assert not delivery.commit(session, "request")
+
+
 async def test_kernel_state_restore_invalidates_ticket_and_keeps_checkpoint_identity(executor: TurnBindings) -> None:
     backend = executor.backend
     message = Message("user", ["kept"])
@@ -262,3 +280,26 @@ async def test_live_ticket_read_port_matches_admission_without_mutation(executor
     assert backend._ticket is live_ticket
     assert backend.export_audit() == history
     assert backend._attempts.run.await_count == 1
+
+
+async def test_restore_service_session_needs_a_local_transcript_to_drop_the_handle(executor: TurnBindings):
+    from chrys.kernel.context_delivery import ContextDelivery
+
+    backend = executor.backend
+    backend.history_state = {"messages": [Message("user", ["first"])]}
+    backend.restore_service_session("resp_stored")
+    assert backend.service_session_id == "resp_stored"
+
+    from chrys.service.context.providers.history import CompressibleHistoryProvider
+
+    delivery = backend.session.context_delivery = ContextDelivery()
+    provider = CompressibleHistoryProvider()
+    assert not delivery.needs_local_replay(backend.session, [])
+    assert delivery.needs_local_replay(backend.session, [provider])
+    backend.history_state = {"messages": []}
+    backend.restore_service_session("resp_unknown")
+    assert not delivery.needs_local_replay(backend.session, [provider])
+    provider.insert_marker(backend.history_state, 1)
+    assert not delivery.needs_local_replay(backend.session, [provider])
+    assert backend.service_session_id == "resp_unknown"
+    assert backend.service_prefix is None

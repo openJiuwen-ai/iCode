@@ -203,6 +203,16 @@ def output_cap_option_value(options: Mapping[str, Any] | None, key: str) -> int 
     return None
 
 
+def responses_include_opted_out(options: Mapping[str, Any]) -> bool:
+    """An explicit empty include list suppresses the Responses encrypted-reasoning default."""
+    include = options.get("include")
+    if isinstance(include, list) and not include:
+        return True
+    extra = options.get("extra_body")
+    nested = extra.get("include") if isinstance(extra, Mapping) else None
+    return isinstance(nested, list) and not nested
+
+
 def effective_store_option(options: Mapping[str, Any] | None) -> Any:
     """Return the top-level ``store`` value with the ``extra_body`` veto applied.
 

@@ -491,6 +491,36 @@ class TestExhaustionTailStrip:
         assert session.service_session_id is None
         assert response.messages[-1].text == _MAX_ITERATIONS_FALLBACK_TEXT
 
+    @pytest.mark.parametrize("visible", [False, True])
+    async def test_closing_at_synthetic_terminal_update_observes_the_landed_tail(self, visible: bool) -> None:
+        from unittest.mock import AsyncMock, Mock
+
+        from chrys.kernel.observation import current_observer
+
+        session = AgentSession()
+        observer = Mock(reply=AsyncMock(), completed=AsyncMock())
+        tail = [_call_update("c2", "echo", {"text": "ignored"})]
+        tail[0].finish_reason = "tool_calls"
+        if visible:
+            tail.insert(0, _text_update("final"))
+        layer, _ = _stack([[_call_update("c1", "echo", {"text": "run"})], tail], max_iterations=1)
+        with current_observer.set((session, observer)):
+            stream = layer.get_response(
+                [_user()], stream=True, options={"tools": [_make_tool()]}, client_kwargs={"session": session}
+            )
+            async for update in stream:
+                if update.finish_reason == "stop":
+                    break
+            await stream.aclose()
+
+        assert observer.reply.await_count == 2
+        (response,) = observer.reply.await_args.args
+        kwargs = observer.reply.await_args.kwargs
+        fallback = kwargs["fallback"]
+        assert [item.call_id for item in kwargs["original"] if item.type == "function_call"] == ["c2"]
+        assert response.messages[-1].text == ("final" if visible else _MAX_ITERATIONS_FALLBACK_TEXT)
+        assert (fallback is None) == visible
+
     @pytest.mark.asyncio
     async def test_stream_stopped_at_the_fallback_has_already_recorded_the_withheld_handles(self) -> None:
         # The fallback update is a suspension point: a consumer that stops

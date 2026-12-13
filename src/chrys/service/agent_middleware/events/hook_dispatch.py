@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
@@ -25,7 +26,7 @@ from chrys.foundation.models.approval_evidence import (
     AskUserEvidenceRegistry,
 )
 from chrys.foundation.tool_invocation_order import read_tool_invocation_order
-from chrys.foundation.tool_result_metadata import COMMITTED_ERROR_TEXT_KEY, HOOK_RESULT_APPLIED_KEY
+from chrys.foundation.tool_result_metadata import COMMITTED_ERROR_TEXT_KEY, HOOK_RESULT_APPLIED_KEY, tool_output_flags
 from chrys.service.agent_middleware._metadata_keys import (
     _APPROVAL_MODIFIED_ARGS_KEY,
     _APPROVAL_REJECTED_KEY,
@@ -312,7 +313,11 @@ async def apply_after_tool_extensions(
     else:
         shown = result_text
     seen = ToolResult(text=shown, failed=failed, rejected=rejected, duration_ms=duration_ms)
-    text = await extension_hooks.review_result(name=tool_name, kind=kind, call_id=call_id, arguments=args, result=seen)
+    # A raised call keeps its public error even if a reviewing hook fails.
+    with tool_output_flags.set(None) if raised_text is not None else nullcontext():
+        text = await extension_hooks.review_result(
+            name=tool_name, kind=kind, call_id=call_id, arguments=args, result=seen
+        )
     if text is None or raised_text is not None:
         return result_text
     _record_tool_hook_evidence(context, extension_override=text)
@@ -335,6 +340,8 @@ def _record_tool_hook_evidence(
     """Record host-observed hook/extension result transformations without mutating tool metadata."""
     if not isinstance(context.metadata, dict):
         return
+    if (hook_override == "" or extension_override == "") and (flags := tool_output_flags.get()) is not None:
+        flags.add("withheld")
     if hook_override is not None or hook_extra_context or extension_override is not None:
         existing = context.metadata.get(TOOL_HOOK_EVIDENCE_KEY)
         evidence: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}

@@ -273,10 +273,17 @@
       "_execute_function_calls": [
         ["gather", "await asyncio.gather(*tasks, return_exceptions=True)", "unresolved"],
         ["gather", "asyncio.gather(*tasks, return_exceptions=True)", "unresolved"],
-        ["shield", "await asyncio.shield(settling)", "unresolved"]
+        ["shield", "await asyncio.shield(settling)", "unresolved"],
+        ["wrapper", "await deliver_accepted(*missing)", "unresolved", "chrys.kernel.observation.deliver_accepted"]
       ],
       "_execute_function_calls.invoke_with_termination_handling": [
         ["wrapper", "await _invoke_function_call(function_call, result_commit=result_commit, tool_map=tool_map, custom_args=custom_args, invocation_session=invocation_session, pipeline=pipeline, live_tools=live_tools, response_truncated=response_truncated, function_call_may_be_truncated=response_truncated and truncated_final_function_call_ids is not None and (id(function_call) in truncated_final_function_call_ids), same_tool_calls_in_batch=same_name_counts[function_call.name], tool_result_ceiling_tokens=tool_result_ceiling_tokens, result_carrier_item_id=result_carrier_item_id, approval_evidence=approval_evidence_by_call.get(id(function_call)) if approval_evidence_by_call is not None else None)", "unresolved", "chrys.kernel._tool_execution._invoke_function_call"]
+      ],
+      "_execute_function_calls.observe_call": [
+        ["awaitable", "await invoke_with_termination_handling(call, commit)", "unresolved"],
+        ["awaitable", "await invoke_with_termination_handling(call, commit)", "unresolved"],
+        ["wrapper", "await deliver_accepted(observer.completed(call, commit.committed_result if commit else None))", "unresolved", "chrys.kernel.observation.deliver_accepted"],
+        ["wrapper", "await deliver_accepted(observer.completed(call, outcome[0]))", "unresolved", "chrys.kernel.observation.deliver_accepted"]
       ],
       "_invoke_function_call": [
         ["wrapper", "await _record_unexecuted_tool_operation(function_call, outcome=ToolOutcome.UNKNOWN_TOOL, result_carrier_item_id=result_carrier_item_id, result=result)", "unresolved", "chrys.kernel._tool_execution._record_unexecuted_tool_operation"],
@@ -398,17 +405,23 @@
         ["wrapper", "await apply_compaction(working_messages, strategy=compaction_strategy, tokenizer=tokenizer, context=context)", "unresolved", "chrys.kernel.compaction.apply_compaction"]
       ],
       "BaseChatClient._prepare_wire_call": [
+        ["awaitable", "await delivery.owner.source.collect(plan, messages)", "unresolved"],
         ["wrapper", "await self._prepare_messages_for_model_call(messages, context=call_context, **compaction_overrides)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_messages_for_model_call"]
       ],
       "BaseChatClient._validate_options": [
         ["wrapper", "await validate_chat_options(dict(options))", "unresolved", "chrys.kernel._types.validate_chat_options"]
       ],
+      "BaseChatClient.auxiliary_response": [
+        ["awaitable", "await result.with_transform_hook(usage.observe).get_final_response()", "unresolved"],
+        ["awaitable", "await result", "unresolved"],
+        ["awaitable", "await response.with_transform_hook(usage.observe).get_final_response()", "unresolved"]
+      ],
       "BaseChatClient.get_response._get_response": [
-        ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
+        ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, delivery=delivery, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
         ["awaitable", "await response", "unresolved"]
       ],
       "BaseChatClient.get_response._get_stream": [
-        ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
+        ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, delivery=delivery, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
         ["awaitable", "await stream_response", "unresolved"]
       ],
       "_ClientLastWordsCompleter.complete_last_words": [
@@ -446,19 +459,20 @@
       "_LoopRun._blocking_iterations": [
         ["awaitable", "await self._trajectory.cycle_started(cycle_index, tools_offered=bool(self._options.get('tools')))", "unresolved"],
         ["awaitable", "await self._wire.blocking_response(self._prepped_messages, request_message_observer=self._wire_request_observer)", "unresolved"],
-        ["wrapper", "await self._finish_cycle(response)", "unresolved", "chrys.kernel.loop._LoopRun._finish_cycle"],
-        ["wrapper", "await self._response_ready(response, final=final)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
+        ["wrapper", "await self._response_ready(response)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
         ["wrapper", "await self._run_tool_batch(response, function_calls)", "unresolved", "chrys.kernel.loop._LoopRun._run_tool_batch"],
         ["awaitable", "await self._trajectory.cycle_started(tail_cycle_index, tools_offered=bool(self._options.get('tools')))", "unresolved"],
         ["awaitable", "await self._wire.blocking_response(self._prepped_messages, request_message_observer=self._wire_request_observer, exhaustion_tail=True)", "unresolved"],
-        ["wrapper", "await self._finish_cycle(response)", "unresolved", "chrys.kernel.loop._LoopRun._finish_cycle"],
-        ["wrapper", "await self._response_ready(response, final=True)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"]
+        ["wrapper", "await self._response_ready(response, tail=tail)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"]
       ],
-      "_LoopRun._finish_cycle": [
-        ["awaitable", "await self._trajectory.cycle_finished(response, function_calls)", "unresolved"]
+      "_LoopRun._publish_context": [
+        ["awaitable", "await delivery.source.accepted(projection)", "unresolved"]
       ],
       "_LoopRun._response_ready": [
-        ["awaitable", "await self._response_ready_observer(response, final)", "unresolved"]
+        ["awaitable", "await self._trajectory.cycle_finished(response, calls)", "unresolved"],
+        ["awaitable", "await self._response_ready_observer(response, not executable)", "unresolved"],
+        ["wrapper", "await deliver_accepted(observer.reply(response, executable=executable, original=tail.original if tail else (), fallback=tail.fallback if tail else None, interrupted=interrupted))", "unresolved", "chrys.kernel.observation.deliver_accepted"],
+        ["wrapper", "await self._publish_context(projection)", "unresolved", "chrys.kernel.loop._LoopRun._publish_context"]
       ],
       "_LoopRun._run_tool_batch": [
         ["wrapper", "await _execute_function_calls(function_calls=function_calls, result_commits=result_commits, tool_options=self._options, custom_args=self._additional_function_arguments, invocation_session=self._session, pipeline=self._pipeline, result_carrier_item_id=result_carrier_item_id, response_truncated=response_truncated, truncated_final_function_call_ids=_truncated_final_function_call_ids(response, function_calls) if response_truncated else None, tool_result_ceiling_tokens=self._tool_result_ceiling_tokens, dispatch_observer=self._trajectory.mark_tool_operations_dispatched, approval_evidence_by_call=approval_evidence_by_call)", "unresolved", "chrys.kernel._tool_execution._execute_function_calls"]
@@ -474,14 +488,12 @@
         ["awaitable", "await self._trajectory.cycle_started(cycle_index, tools_offered=bool(self._options.get('tools')))", "unresolved"],
         ["async_iteration", "async for update in logical_stream", "unresolved"],
         ["awaitable", "await logical_stream.get_final_response()", "unresolved"],
-        ["wrapper", "await self._finish_cycle(response)", "unresolved", "chrys.kernel.loop._LoopRun._finish_cycle"],
-        ["wrapper", "await self._response_ready(response, final=final)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
+        ["wrapper", "await self._response_ready(response)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
         ["wrapper", "await self._run_tool_batch(response, function_calls)", "unresolved", "chrys.kernel.loop._LoopRun._run_tool_batch"],
         ["awaitable", "await self._trajectory.cycle_started(tail_cycle_index, tools_offered=bool(self._options.get('tools')))", "unresolved"],
         ["async_iteration", "async for update in final_logical_stream", "unresolved"],
         ["awaitable", "await final_logical_stream.get_final_response()", "unresolved"],
-        ["wrapper", "await self._finish_cycle(final_response)", "unresolved", "chrys.kernel.loop._LoopRun._finish_cycle"],
-        ["wrapper", "await self._response_ready(final_response, final=True)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
+        ["wrapper", "await self._response_ready(final_response, tail=tail)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
         ["awaitable", "await self._trajectory.settle_undispatched_tool_operations(queued=interrupted)", "unresolved"]
       ],
       "_LoopTrajectory._emit": [
@@ -583,6 +595,12 @@
       "FunctionMiddlewarePipeline.execute.create_next_handler.current_handler": [
         ["awaitable", "await raw", "unresolved"],
         ["awaitable", "await self._middleware[index].process(context, create_next_handler(index + 1))", "unresolved"]
+      ]
+    },
+    "chrys.kernel.observation": {
+      "deliver_accepted": [
+        ["wrapper", "await finish_close(asyncio.gather(*notifications))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["gather", "asyncio.gather(*notifications)", "unresolved"]
       ]
     },
     "chrys.kernel.sessions": {
@@ -1223,6 +1241,7 @@
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.REJECTED)", "unresolved"]
       ],
       "TurnCoordinator._settle_fresh_cleanup": [
+        ["awaitable", "await scope.withdraw(loaded.bindings.inputs.origin, inputs=cleanup.removed_item_ids)", "rollback-boundary-work"],
         ["awaitable", "await self._writer.save_current_session(raise_on_error=True)", "rollback-boundary-work"],
         ["awaitable", "await self._trajectory_recorder.retire_turn(retired_turn=cleanup.retired_turn, target_turns=turn_records(self._history.state))", "rollback-boundary-work"],
         ["awaitable", "await self._bus.publish(UnansweredInputDropped(session_id=self._session.session_id, retired_previous_turn=cleanup.retired_previous_turn, removed_item_ids=cleanup.removed_item_ids, retired_turn_id=cleanup.retired_turn.turn_id if cleanup.retired_turn is not None else None))", "rollback-boundary-work"]
@@ -1479,16 +1498,18 @@
       ]
     },
     "chrys.orchestration.engine.run.runner": {
-      "TurnRunner._ask_extension_contexts": [
-        ["awaitable", "await loaded.reminder_middleware.refresh_extension_context(prompt, keep=keep)", "unresolved"],
-        ["awaitable", "await self._bus.publish(warning)", "unresolved"]
-      ],
       "TurnRunner._compute_workspace_notice": [
         ["timeout", "await asyncio.wait_for(asyncio.to_thread(self._workspace_change_tracker.compute_turn_notice, turn_id=turn_id, mutation_tracker=self._session.mutation_tracker, agent_turn_id=previous_turn, overlap_turn_id=overlap_turn, cwd=cwd, max_entries=self._settings_handle.settings.workspace_change_notice_max_entries, recovered=self._session.recovered_from_sidecar, latest_agent_turn=latest_agent_turn), timeout=15.0)", "unresolved"],
         ["thread_pool", "asyncio.to_thread(self._workspace_change_tracker.compute_turn_notice, turn_id=turn_id, mutation_tracker=self._session.mutation_tracker, agent_turn_id=previous_turn, overlap_turn_id=overlap_turn, cwd=cwd, max_entries=self._settings_handle.settings.workspace_change_notice_max_entries, recovered=self._session.recovered_from_sidecar, latest_agent_turn=latest_agent_turn)", "unresolved"]
       ],
       "TurnRunner._fire_before_turn": [
         ["awaitable", "await self._hooks.fire_before_turn(user_text, is_retry=is_retry, target_operation_id=target_operation_id)", "unresolved"]
+      ],
+      "TurnRunner._prepare_request_context": [
+        ["wrapper", "await prepare_extensions(loaded.conversation, loaded.bindings.inputs.origin, loaded.reminder_middleware, prompt, keep=keep, history=loaded.bindings.backend.history_state)", "unresolved", "chrys.orchestration.invoker.runtime.prepare_extensions"],
+        ["awaitable", "await self._bus.publish(manifest.runtime_update(self._session.session_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(warning)", "unresolved"],
+        ["awaitable", "await self._content.shrink_history_images()", "unresolved"]
       ],
       "TurnRunner._prepare_user_contents": [
         ["awaitable", "await self._content.prepare_fresh(text)", "unresolved"]
@@ -1504,7 +1525,11 @@
         ["awaitable", "await self._finalizer.settle_steered_pass(request.messages, withdraw=self._withdraw_answer)", "unresolved"]
       ],
       "TurnRunner._withdraw_answer": [
-        ["wrapper", "await finish_close(asyncio.create_task(self._bus.publish(event)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+        ["wrapper", "await finish_close(asyncio.create_task(deliver()))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+      ],
+      "TurnRunner._withdraw_answer.deliver": [
+        ["awaitable", "await self._bus.publish(event)", "unresolved"],
+        ["awaitable", "await scope.withdraw(event.origin, segment_ids)", "unresolved"]
       ],
       "TurnRunner.finalize_current_run": [
         ["awaitable", "await self._finalizer.finalize()", "unresolved"],
@@ -1522,11 +1547,10 @@
         ["awaitable", "await preamble.started()", "unresolved"],
         ["wrapper", "await self._fire_before_turn(typed, target_operation_id=preamble.operation_id if preamble is not None and preamble.start_committed else None)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._fire_before_turn"],
         ["wrapper", "await self._compute_workspace_notice(is_retry=False)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._compute_workspace_notice"],
-        ["awaitable", "await self._content.shrink_history_images()", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(write_rollback_snapshot)", "unresolved"],
         ["awaitable", "await self._bus.publish(RollbackSnapshotsChanged(session_id=self._session.session_id))", "unresolved"],
         ["wrapper", "await self._refresh_runtime_skills(update_active_turn=False)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._refresh_runtime_skills"],
-        ["wrapper", "await self._ask_extension_contexts(typed)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._ask_extension_contexts"],
+        ["wrapper", "await self._prepare_request_context(typed)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._prepare_request_context"],
         ["awaitable", "await preamble.finished(outcome=PreparationOutcome.HANDOFF)", "unresolved"],
         ["wrapper", "await self._run_passes(self._current.require_loaded().bindings.inputs.fresh_request(contents, created_at=created_at, typed_text=typed_text))", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._run_passes"],
         ["wrapper", "await self.finalize_current_run()", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner.finalize_current_run"]
@@ -1537,8 +1561,7 @@
         ["awaitable", "await preamble.started()", "unresolved"],
         ["wrapper", "await self._fire_before_turn(additional_text, is_retry=True, target_operation_id=preamble.operation_id if preamble is not None and preamble.start_committed else None)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._fire_before_turn"],
         ["wrapper", "await self._compute_workspace_notice(is_retry=True)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._compute_workspace_notice"],
-        ["awaitable", "await self._content.shrink_history_images()", "unresolved"],
-        ["wrapper", "await self._ask_extension_contexts(next(iter(self._current_turn_user_messages()), ''), keep=True)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._ask_extension_contexts"],
+        ["wrapper", "await self._prepare_request_context(next(iter(self._current_turn_user_messages()), ''), keep=True)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._prepare_request_context"],
         ["awaitable", "await preamble.finished(outcome=PreparationOutcome.HANDOFF)", "unresolved"],
         ["async_context", "async with self._current.require_loaded().bindings.inputs.retry_request(additional_text=additional_text, created_at=created_at, withdraw=self._withdraw_answer)", "unresolved"],
         ["wrapper", "await self._run_passes(request)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._run_passes"],
@@ -1547,7 +1570,7 @@
     },
     "chrys.orchestration.engine.run.runtime_skills": {
       "RuntimeSkillRefresher._publish_runtime_update": [
-        ["awaitable", "await self._bus.publish(AgentRuntimeUpdated(session_id=session_id, model_profile_id=manifest.runtime_details.model.profile_id, max_context_tokens=manifest.runtime_details.model.max_context_tokens, tool_names=list(manifest.tool_names), skill_names=list(manifest.skill_names), memory_files=list(manifest.memory_files), runtime_details=copy.deepcopy(manifest.runtime_details)))", "unresolved"]
+        ["awaitable", "await self._bus.publish(manifest.runtime_update(session_id))", "unresolved"]
       ],
       "RuntimeSkillRefresher.publish_committed_refresh": [
         ["awaitable", "await self._bus.publish(Warning(code=warning.code, message=warning.message, session_id=session_id))", "unresolved"],
@@ -2596,10 +2619,13 @@
       ],
       "KernelConversation.run": [
         ["awaitable", "await self._observer.begin(request, active.resources)", "unresolved"],
+        ["wrapper", "await deliver_accepted(events.begin(request.messages, history=history))", "unresolved", "chrys.kernel.observation.deliver_accepted"],
         ["awaitable", "await self._attempts.run(list(request.messages), run_kwargs, stream=self._stream(), service_side=self._service_side())", "unresolved"],
+        ["awaitable", "await events.settle_pending(self._attempts.retained_answer_segments)", "unresolved"],
         ["awaitable", "await self._observer.succeeded(response)", "unresolved"],
         ["awaitable", "await self._observer.failed(exc)", "unresolved"],
         ["awaitable", "await self._observer.finished()", "unresolved"],
+        ["awaitable", "await events.flush_changes()", "unresolved"],
         ["awaitable", "await active.commit_tasks.drain()", "unresolved"]
       ],
       "KernelConversation.steer": [
@@ -2675,6 +2701,11 @@
       "create_approval": [
         ["wrapper", "await run_abandonable('icode-workspace-folders', ApprovalRoots.resolve, options.pop('workspace_roots', None), options.pop('session_archive_read_roots', None))", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await owner.own_or_release(approval.close)", "unresolved"]
+      ],
+      "prepare_extensions": [
+        ["awaitable", "await reminder.refresh_extension_context(prompt, keep=keep)", "unresolved"],
+        ["awaitable", "await scope.activate(origin, history)", "unresolved"],
+        ["awaitable", "await reminder.refresh_extension_context(prompt, keep=keep)", "unresolved"]
       ]
     },
     "chrys.orchestration.invoker.usage": {
@@ -2982,7 +3013,7 @@
         ["wrapper", "await self._refresh_skill_catalog(skills_provider, tool_name)", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._refresh_skill_catalog"],
         ["awaitable", "await emitter.publish(InvocationStarted(origin=emitter.origin, agent_name=self._display_names.get(tool_name, tool_name), tool_name=tool_name, parent_call_id=parent_call_id, sub_agent_log_file=log_writer.log_file_name if log_writer is not None else '', session_id=self._session_id))", "unresolved"],
         ["wrapper", "await self._fire_sub_agent_hook(HookEvent.SUB_AGENT_START, tool_name=tool_name, invocation_id=invocation_id, parent_call_id=parent_call_id, parent_provider_call_id=parent_provider_call_id, target_operation_id=sub_agent_trace.operation_id if sub_agent_trace is not None else None)", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._fire_sub_agent_hook"],
-        ["awaitable", "await invocation_reminder.refresh_extension_context(prompt)", "unresolved"],
+        ["wrapper", "await prepare_extensions(conversation, origin, invocation_reminder, prompt)", "unresolved", "chrys.orchestration.invoker.runtime.prepare_extensions"],
         ["awaitable", "await self._bus.publish(warning)", "unresolved"],
         ["wrapper", "await create_approval(conversation, ApprovalInputs(approval_policy=approval_policy, event_bus=self._bus, session_id=self._session_id, tool_kinds=self._tool_kinds.get(tool_name), caller_name=self._display_names.get(tool_name, tool_name), workspace_roots=self._workspace_roots, approval_mode=self._approval_mode, allow_git_writes=self._allow_git_writes, approval_judge=self._approval_judge, approval_log_dir=self._approval_log_dir, workspace_cwd=self._workspace_cwd, dev_mode=False, hook_manager=self._hook_manager, profile_name=self._hook_profile_names.get(tool_name, tool_name), session_archive_read_roots=[self._session_dir / COMPACTIONS_DIR_NAME] if self._session_dir else None, turn_context=self._turn_context, extension_hooks=self._extension_hooks.get(tool_name), inherited_context=child_inherited_context, ask_user_registry=sub_session.ask_user_evidence))", "unresolved", "chrys.orchestration.invoker.runtime.create_approval"],
         ["awaitable", "await controller.run()", "unresolved"],
@@ -3128,6 +3159,9 @@
       "WorkflowAgentShell._pass": [
         ["awaitable", "await backend.run(request)", "unresolved"]
       ],
+      "WorkflowAgentShell._prepare_fresh_pass": [
+        ["awaitable", "await scope.restart()", "unresolved"]
+      ],
       "WorkflowAgentShell._project": [
         ["awaitable", "await self._emitter.publish(InvocationMessage(origin=self.origin, agent_name=self._display_name, text=transcript, is_final=True, session_id=self._session_id))", "unresolved"]
       ],
@@ -3153,8 +3187,10 @@
         ["awaitable", "await self._prepared.aclose()", "unresolved"]
       ],
       "WorkflowAgentShell._run": [
-        ["awaitable", "await self._parts.reminder.refresh_extension_context(prompt, keep=True)", "unresolved"],
+        ["wrapper", "await self._prepare_fresh_pass(self._parts)", "unresolved", "chrys.orchestration.workflows.agent_node.WorkflowAgentShell._prepare_fresh_pass"],
+        ["wrapper", "await prepare_extensions(self._parts.backend.owner, self.origin, self._parts.reminder, prompt, keep=True)", "unresolved", "chrys.orchestration.invoker.runtime.prepare_extensions"],
         ["awaitable", "await self._resources.bus.publish(warning)", "unresolved"],
+        ["awaitable", "await self._parts.backend.owner.extension_scope.withdraw(self.origin, self._withdrawn)", "unresolved"],
         ["future", "await run_task", "unresolved"],
         ["multi_wait", "await asyncio.wait({run_task}, timeout=timeout)", "unresolved"],
         ["wrapper", "await self.abort(AbortCause.CALLER_TIMEOUT)", "unresolved", "chrys.orchestration.workflows.agent_node.WorkflowAgentShell.abort"],
@@ -4093,7 +4129,7 @@
       "_run": [
         ["timeout", "asyncio.timeout(seconds)", "unresolved"],
         ["async_context", "async with timeout", "unresolved"],
-        ["awaitable", "await hook.declaration.func(*args)", "unresolved"]
+        ["awaitable", "await hook.declaration.func(replace(call, context=ctx), *args)", "unresolved"]
       ]
     },
     "chrys.service.agent_middleware.events.hook_dispatch": {
@@ -4290,17 +4326,21 @@
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await self._on_consumed_batch(tuple(consumed_transaction))", "unresolved"],
         ["awaitable", "await self._on_consumed(consumed)", "unresolved"],
+        ["wrapper", "await deliver_accepted(notify_inputs())", "unresolved", "chrys.kernel.observation.deliver_accepted"],
         ["awaitable", "await call_next()", "unresolved"]
+      ],
+      "InjectionMiddleware.process.notify_inputs": [
+        ["awaitable", "await events.input(key, consumed.text, 'user', injected=True)", "unresolved"]
       ]
     },
     "chrys.service.agent_middleware.reminders.extension_context": {
       "ExtensionContextSource._ask": [
         ["timeout", "asyncio.timeout(declaration.timeout)", "unresolved"],
         ["async_context", "async with timeout", "unresolved"],
-        ["awaitable", "await declaration.func(context.turn_context(prompt))", "unresolved"]
+        ["awaitable", "await declaration.func(ctx)", "unresolved"]
       ],
       "ExtensionContextSource.collect": [
-        ["gather", "await asyncio.gather(*(self._ask(context, prompt) for context in self._contexts))", "unresolved"]
+        ["gather", "await asyncio.gather(*(self._ask(context, prompt) for context in contexts))", "unresolved"]
       ]
     },
     "chrys.service.agent_middleware.response_validation": {
@@ -4664,8 +4704,114 @@
         ["awaitable", "await super().before_run(agent=agent, session=session, context=context, state=state)", "unresolved"]
       ]
     },
+    "chrys.service.extension_context": {
+      "DynamicContext._notify": [
+        ["awaitable", "await self.publish(InvocationContextUpdate(origin=self.origin, session_id=self.origin.session_id, agent_name=self.agent_name, extension_id=target.extension, key=target.key, version=target.version, action=placement.action, display=target.display if placement.action == 'update' else None))", "unresolved"]
+      ],
+      "DynamicContext._refresh": [
+        ["awaitable", "await events.request(snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()})", "unresolved"]
+      ],
+      "DynamicContext.accepted": [
+        ["timeout", "async with asyncio.timeout(2)", "unresolved"],
+        ["wrapper", "await self._notify(projection)", "unresolved", "chrys.service.extension_context.DynamicContext._notify"]
+      ],
+      "DynamicContext.collect": [
+        ["wrapper", "await self._refresh(self.events, plan, messages, targets)", "unresolved", "chrys.service.extension_context.DynamicContext._refresh"]
+      ]
+    },
+    "chrys.service.extension_events": {
+      "ExtensionEvents._emit": [
+        ["sync_primitive", "async with self._lock", "unresolved"],
+        ["wrapper", "await self._invoke(bound, callback, kind(context=context, event_id=identity, history_version=self.version, **fields))", "unresolved", "chrys.service.extension_events.ExtensionEvents._invoke"]
+      ],
+      "ExtensionEvents._flush_changes": [
+        ["wrapper", "await self.change('withdraw', withdrawn)", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"],
+        ["wrapper", "await self.change('retry', ids)", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"]
+      ],
+      "ExtensionEvents._invoke": [
+        ["timeout", "async with asyncio.timeout(min(callback.timeout, self._budget))", "unresolved"],
+        ["awaitable", "await callback.func(replace(event, context=ctx))", "unresolved"]
+      ],
+      "ExtensionEvents._settle_pending": [
+        ["wrapper", "await self._emit(ObservedResult, call=call.proposal, executed_arguments=call.executed_arguments, text='', status='interrupted')", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"],
+        ["wrapper", "await self.flush_changes()", "unresolved", "chrys.service.extension_events.ExtensionEvents.flush_changes"]
+      ],
+      "ExtensionEvents.begin": [
+        ["wrapper", "await self.flush_changes()", "unresolved", "chrys.service.extension_events.ExtensionEvents.flush_changes"],
+        ["wrapper", "await self.input(key, message.text or '', source, injected=bool(props.get(HistoryMarkerKind.INJECTED_KEY)), typed=typed)", "unresolved", "chrys.service.extension_events.ExtensionEvents.input"]
+      ],
+      "ExtensionEvents.change": [
+        ["wrapper", "await self._emit(HistoryChange, reason=reason, invalidated_ids=ids, reset=reset)", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
+      ],
+      "ExtensionEvents.completed": [
+        ["wrapper", "await self._emit(ObservedResult, call=pending.proposal if pending else _proposal(call), executed_arguments=pending.executed_arguments if pending else None, text=_text(result), status=status, truncated='truncated' in flags, withheld='withheld' in flags, exit_code=code if code is not None else shell_exit_code_from_metadata(metadata))", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
+      ],
+      "ExtensionEvents.flush_changes": [
+        ["wrapper", "await deliver_accepted(self._flush_changes(withdrawn))", "unresolved", "chrys.kernel.observation.deliver_accepted"]
+      ],
+      "ExtensionEvents.input": [
+        ["wrapper", "await self._emit(UserInput, event_id=key, text=text, source=source, injected=injected, typed_text=typed)", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
+      ],
+      "ExtensionEvents.reply": [
+        ["wrapper", "await self.flush_changes()", "unresolved", "chrys.service.extension_events.ExtensionEvents.flush_changes"],
+        ["wrapper", "await self._emit(ModelReply, event_id=reply_id, text=''.join(text), reasoning=tuple(reasoning), summaries=tuple(summaries), calls=tuple(calls), fallback=fallback.text if fallback else None)", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"],
+        ["wrapper", "await self._emit(ObservedResult, call=call, executed_arguments=None, text=view.result_text, status={'completed': 'success', 'failed': 'failed', 'interrupted': 'interrupted'}.get(status, 'unknown'), exit_code=view.metadata.get('exit_code'))", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
+      ],
+      "ExtensionEvents.request": [
+        ["wrapper", "await self.flush_changes()", "unresolved", "chrys.service.extension_events.ExtensionEvents.flush_changes"],
+        ["sync_primitive", "async with self._lock", "unresolved"],
+        ["wrapper", "await self._invoke(bound, callback, event)", "unresolved", "chrys.service.extension_events.ExtensionEvents._invoke"]
+      ],
+      "ExtensionEvents.restore": [
+        ["wrapper", "await self.change('rebuild', reset=True)", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"],
+        ["wrapper", "await self.change('restore', self.history.drain_withdrawals())", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"]
+      ],
+      "ExtensionEvents.settle_pending": [
+        ["wrapper", "await deliver_accepted(self._settle_pending())", "unresolved", "chrys.kernel.observation.deliver_accepted"]
+      ]
+    },
+    "chrys.service.extension_model": {
+      "_ModelCall.complete": [
+        ["timeout", "async with asyncio.timeout(timeout)", "unresolved"],
+        ["async_context", "async with host.slots", "unresolved"],
+        ["awaitable", "await host.client.auxiliary_response(request, options=options, stream=host.stream, usage=reported)", "unresolved"]
+      ]
+    },
+    "chrys.service.extension_runtime": {
+      "BoundRuntime.close": [
+        ["timeout", "async with asyncio.timeout(self.declaration.timeout)", "unresolved"],
+        ["awaitable", "await instance.aclose()", "unresolved"]
+      ],
+      "BoundRuntime.open": [
+        ["timeout", "async with asyncio.timeout(self.declaration.timeout)", "unresolved"],
+        ["awaitable", "await self.declaration.func(context)", "unresolved"]
+      ],
+      "ExtensionHandoff.wait": [
+        ["sync_primitive", "await predecessor.released.wait()", "unresolved"]
+      ],
+      "ExtensionScope.aclose": [
+        ["sync_primitive", "async with self._lock", "unresolved"],
+        ["awaitable", "await self._resources.aclose()", "unresolved"]
+      ],
+      "ExtensionScope.activate": [
+        ["sync_primitive", "async with self._lock", "unresolved"],
+        ["sync_primitive", "await self.handoff.wait()", "unresolved"],
+        ["async_context", "async with AsyncExitStack()", "unresolved"],
+        ["awaitable", "await runtime.open(origin, extension_state.snapshot_for(record, runtime.extension_id))", "unresolved"],
+        ["awaitable", "await events.change('restart', reset=True)", "unresolved"],
+        ["awaitable", "await events.restore(record)", "unresolved"]
+      ],
+      "ExtensionScope.restart": [
+        ["sync_primitive", "async with self._lock", "unresolved"],
+        ["awaitable", "await self._resources.aclose()", "unresolved"]
+      ],
+      "ExtensionScope.withdraw": [
+        ["awaitable", "await self.events.flush_changes()", "unresolved"]
+      ]
+    },
     "chrys.service.extensions": {
       "_bind.call": [
+        ["awaitable", "await func(**arguments)", "unresolved"],
         ["awaitable", "await func(**arguments)", "unresolved"],
         ["wrapper", "await bound_result_text(text, budget, spill_dir, _SPILL_PREFIX)", "unresolved", "chrys.service.tools.spill.bound_result_text"]
       ],

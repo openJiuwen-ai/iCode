@@ -735,6 +735,11 @@ class UnifiedContextStrategy:
         """
         return self._last_included_tokens
 
+    def record_context_projection(self, tokens: int, *, fixed_overhead: int) -> None:
+        """Replace the pre-fold reserve so calibration learns only stable overhead."""
+        self._request_overhead_floor = fixed_overhead
+        self._last_included_tokens += tokens
+
     def calibrate(self, api_input_tokens: int, *, local_included: int = 0) -> None:
         """Update system overhead and calibration ratio from an API response.
 

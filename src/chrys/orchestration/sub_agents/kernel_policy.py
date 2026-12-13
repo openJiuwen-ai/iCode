@@ -297,6 +297,8 @@ class KernelSubAgentPolicy:
         )
 
         self.backend = KernelConversation(
+            emitter=lambda: self._emitter,
+            agent_name=self._agent_name,
             owner=conversation,
             session=session,
             attempts=self._attempts,
@@ -860,6 +862,9 @@ class KernelSubAgentPolicy:
 
     def prepare_retry(self) -> tuple[str, ...]:
         self._next_run_input, withdrawn = self._history.retry_input(self._seed_input)
+        scope = self.backend.owner.extension_scope
+        if withdrawn and scope is not None and scope.events is not None:
+            scope.events.withdraw(withdrawn)
         return withdrawn
 
     async def abort_result(self, *, by_user: bool) -> str:

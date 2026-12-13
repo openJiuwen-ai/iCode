@@ -106,6 +106,7 @@ class FunctionInvocationContext:
         # test invocations behaving as singletons. A tool with singleton
         # semantics (one that replaces a whole list) rejects every call when > 1.
         self.same_tool_calls_in_batch: int = 1
+        self.on_dispatch: Callable[[Mapping[str, Any]], None] | None = None
 
     def add_tools(
         self,

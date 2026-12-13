@@ -165,7 +165,7 @@ class ResponsesApiClient(WireClient):
             messages, options, model=self.model, variant=self.VARIANT, origin=self.reasoning_origin()
         )
         set_prompt_cache_key(request, options, session_id=self._prompt_cache_session())
-        self._finalize_request(request)
+        self._finalize_projection(request, messages, _context_item, field="input")
         return request
 
     def _prompt_cache_session(self) -> str | None:
@@ -332,3 +332,7 @@ def _service_error(error: Exception) -> ChatClientException:
             f"Responses API request was blocked by a content filter: {error}", inner_exception=error
         )
     return ChatClientException(f"Responses API request failed: {error}", inner_exception=error)
+
+
+def _context_item(text: str) -> dict[str, Any]:
+    return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
