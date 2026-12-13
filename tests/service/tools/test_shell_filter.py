@@ -884,3 +884,14 @@ def test_safe_readonly_rejects_uniq_output_after_double_dash() -> None:
     assert not is_safe_readonly_command("uniq input.txt -- output.txt")
     assert not is_safe_readonly_command("uniq input.txt --")
     assert not is_safe_readonly_command("uniq input.txt -c")
+
+
+def test_safe_readonly_rejects_awk_variable_assignments() -> None:
+    assert is_safe_readonly_command("awk '{print $1}' file.txt")
+    assert is_safe_readonly_command("awk '{print $1}' ./FS=1")
+    assert not is_safe_readonly_command("awk '{print $1}' FS=: file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' OFS=,")
+    assert not is_safe_readonly_command("awk '{print $1}' 'FS=a\nb' file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' awk::FS=: file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' foo::bar=1 file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' 'foo::bar=a\nb' file.txt")
