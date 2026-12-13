@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any
 
-from chrys.kernel import Message
+from chrys.kernel import HistoryProvider, Message
+from chrys.kernel.context_delivery import STATE_KEY
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
 from chrys.service.context.compaction.budgets import BOUNDARY_SUSPENDED_STATE_KEY, TURN_BOUNDARY_PENDING_STATE_KEY
 from chrys.service.context.providers.history import CompressedBlock
@@ -37,6 +39,7 @@ _COPY_AS_DICT_KEYS = (
 _COPY_AS_LIST_KEYS = ("agent_profile_switches",)
 _PASS_THROUGH_OPTIONAL_KEYS = (
     BASELINE_REPLY_COUNT_KEY,
+    HistoryProvider.MISSING_PREFIX_KEY,
     "chrys_mutations",
     "chrys_workspace_baseline",
     # Session todo list — truthy filter drops empty lists (empty ≡ absent).
@@ -152,6 +155,8 @@ def deserialize_state(data: dict[str, Any]) -> dict[str, Any]:
 
 def _copy_optional_state_keys(source: dict[str, Any], target: dict[str, Any]) -> None:
     """Copy optional provider-state keys, preserving existing truthy-only behavior."""
+    if isinstance(source.get(STATE_KEY), Mapping):
+        target[STATE_KEY] = deepcopy(source[STATE_KEY])
     for key in _COPY_AS_DICT_KEYS:
         value = source.get(key)
         # Mapping-gated: a corrupted state file must degrade to "record

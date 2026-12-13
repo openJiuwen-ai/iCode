@@ -96,6 +96,7 @@ from .client import (
     start_with_wire_progress,
 )
 from .compaction import ContextOverflowSink
+from .context_delivery import ATTEMPT_KEY, ContextPrefix, EncodedContext
 from .evidence import (
     FallbackIdMap,
     project_pending_response_prefixes,
@@ -1285,6 +1286,9 @@ class _WireCaller:
             # creation snapshot held for the pending background response.
             if self._active_continuation_snapshot is None:
                 self._active_continuation_snapshot = self._resolve_poll_snapshot(poll_token)
+            if self._session is not None and self._session.context_delivery is not None:
+                snapshot = self._active_continuation_snapshot
+                self._session.context_delivery.resume_poll(self._session, snapshot.request_id if snapshot else None)
             if self._caller_prepared_request_observer is not None:
                 prepared_observer = self._caller_prepared_request_observer
         else:
@@ -1293,7 +1297,7 @@ class _WireCaller:
             session = self._session
             caller_obs = self._caller_prepared_request_observer
 
-            def _observe_prepared(wire_messages: Sequence[Message], wire_options: Mapping[str, Any]) -> None:
+            def _prefix() -> ServicePrefixState | None:
                 effective_prefix = session.service_prefix if session is not None else None
                 if (
                     effective_prefix is None
@@ -1303,6 +1307,17 @@ class _WireCaller:
                     )
                 ):
                     effective_prefix = service_prefix_override
+                return effective_prefix
+
+            delivery = None
+            if session is not None and session.context_delivery is not None:
+                delivery = session.context_delivery.begin(session, self._force_stateless, _prefix())
+                client_kwargs = {**client_kwargs, ATTEMPT_KEY: delivery}
+
+            def _observe_prepared(wire_messages: Sequence[Message], wire_options: Mapping[str, Any]) -> None:
+                effective_prefix = _prefix()
+                if delivery is not None and delivery.prefix is not effective_prefix:
+                    raise ValueError("Context prefix changed during preparation")
                 self._attempt_snapshot = project_prepared_request(
                     wire_messages,
                     wire_options=wire_options,
@@ -1311,6 +1326,10 @@ class _WireCaller:
                     fallback_ids=self._fallback_ids,
                     force_stateless=self._force_stateless,
                 )
+                if delivery is not None:
+                    if not isinstance(wire_messages, EncodedContext):
+                        raise ValueError("Provider did not encode dynamic context")
+                    delivery.bind(self._attempt_snapshot.request_id, wire_messages.projection)
                 if caller_obs is not None:
                     caller_obs(wire_messages, wire_options)
 
@@ -1851,6 +1870,13 @@ class _LoopRun:
         return self._injection_probe.take_consumed_messages() if self._injection_probe else []
 
     def _record_response_state(self, response: ChatResponse) -> None:
+        projection = None
+        if self._session is not None and self._session.context_delivery is not None:
+            landed = self._wire.last_landed_snapshot
+            if landed is not None:
+                projection = self._session.context_delivery.commit(self._session, landed.request_id)
+            if projection is None:
+                raise ValueError("Stale context response")
         _update_continuation_state(
             self._client_kwargs,
             response,
@@ -1874,13 +1900,15 @@ class _LoopRun:
                     response.messages,
                     fallback_ids=self._fallback_ids,
                 )
-                self._session.advance_service_prefix(
+                prefix = self._session.advance_service_prefix(
                     handle=response.conversation_id,
                     scope_fingerprint=self._session.scope_fingerprint,
                     base_snapshot=landed,
                     appended_messages=appended_messages,
                     appended_incompleteness_reasons=appended_reasons,
                 )
+                if projection is not None:
+                    self._session.set_service_prefix(ContextPrefix.confirmed(prefix, projection, response.messages))
             else:
                 # A response landed on this service handle without an observable
                 # snapshot or scope: invalidate any older prefix on the same
@@ -1898,6 +1926,17 @@ class _LoopRun:
     async def _finish_cycle(self, response: ChatResponse) -> list[Content]:
         function_calls = _extract_function_calls(response)
         await self._trajectory.cycle_finished(response, function_calls)
+        if function_calls and self._session is not None:
+            # Operation ids are stamped by cycle_finished. A different response
+            # may now own the session, so only enrich this exchange's prefix.
+            prefix = self._session.service_prefix
+            snapshot = self._wire.last_landed_snapshot
+            if (
+                isinstance(prefix, ContextPrefix)
+                and snapshot is not None
+                and prefix.confirmed_snapshot.request_id == snapshot.request_id
+            ):
+                self._session.set_service_prefix(prefix.with_calls(function_calls))
         return function_calls
 
     async def _response_ready(self, response: ChatResponse, *, final: bool) -> None:

@@ -14,10 +14,12 @@ import pytest
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.kernel import Content
+from chrys.kernel import AgentSession, Content, Message
+from chrys.kernel.context_delivery import ContextDelivery, Ledger
 from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
 from chrys.orchestration.engine.state.machine import Trigger
 from chrys.orchestration.engine.trajectory import TrajectoryRecorder
+from chrys.orchestration.invoker.kernel import KernelConversation
 from chrys.service.agent_middleware.injection import QueuedInjection
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.mutations.workspace_changes import WorkspaceChangeTracker
@@ -29,6 +31,9 @@ from tests.support.turn_services import make_turn_finalizer
 
 
 class _Executor:
+    finish_interrupted_context = KernelConversation.finish_interrupted_context
+    cancel_context_delivery = KernelConversation.cancel_context_delivery
+
     def __init__(self, order: list[str]) -> None:
         self._order = order
         self.run_failed = True
@@ -36,7 +41,8 @@ class _Executor:
         self.last_error = "interrupted"
         self.partial_answer = ()
         self.service_session_id = "service-session"
-        self.history_state: dict[str, Any] = {}
+        self.session = AgentSession()
+        self.history_state = self.session.state.setdefault("chrys_history", {})
         self.trajectory_context = None
         self.opening_item_ids: list[str | None] = []
 
@@ -184,6 +190,50 @@ class _Host:
         self.current.loaded.bindings._order.append("save")
         self.saved = True
         return self.save_result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steer", [True, False])
+async def test_only_retained_partial_answer_keeps_its_context(steer: bool) -> None:
+    host = _Host([])
+    backend = host.current.loaded.bindings.backend
+    backend.partial_answer = (Content.from_text("partial"),)
+    session = backend.session
+    session.context_delivery = delivery = ContextDelivery()
+    delivery.stage(("scope", "tests", "results"), "staged")
+    attempt = delivery.begin(session, False, None)
+    projection, _ = attempt.prepare({}, len).project([Message("user", ["go"])])
+    attempt.bind("req", projection)
+    finalizer = make_turn_finalizer(
+        current=host.current,
+        session=host.session,
+        turn_state=host._turn_state,
+        writer=host.writer,
+        bus=host._bus,
+        fsm=host._fsm,
+        history=host._history,
+        trajectory_recorder=host._trajectory_recorder,
+        workspace_change_tracker=host._workspace_change_tracker,
+        persistence=host._persistence,
+        on_successful_turn=host._on_successful_turn,
+        settings_handle=SimpleNamespace(settings=host.settings),
+    )
+    if steer:
+        install_loaded_agent(host, loop_recorder=SimpleNamespace(committed_count=0, reset=lambda: None))
+        host._history.restore_unsent_input = lambda inputs: None
+        host._history.remove_trailing_answer = lambda: ()
+        host._fsm.is_awaiting_sub_agents = lambda: False
+
+        async def withdraw(_ids):
+            pytest.fail("No stamped segments")
+
+        await finalizer.settle_steered_pass([], withdraw=withdraw)
+        assert Ledger.load(backend.history_state) == Ledger()
+    else:
+        await finalizer.finalize()
+        [retained] = Ledger.load(backend.history_state).placements
+        assert not retained.confirmed
+    assert not delivery.commit(session, "req")
 
 
 @pytest.mark.asyncio

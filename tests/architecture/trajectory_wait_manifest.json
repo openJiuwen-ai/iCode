@@ -404,11 +404,11 @@
         ["wrapper", "await validate_chat_options(dict(options))", "unresolved", "chrys.kernel._types.validate_chat_options"]
       ],
       "BaseChatClient.get_response._get_response": [
-        ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
+        ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, delivery=delivery, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
         ["awaitable", "await response", "unresolved"]
       ],
       "BaseChatClient.get_response._get_stream": [
-        ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
+        ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, delivery=delivery, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
         ["awaitable", "await stream_response", "unresolved"]
       ],
       "_ClientLastWordsCompleter.complete_last_words": [

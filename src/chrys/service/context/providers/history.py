@@ -297,12 +297,8 @@ class CompressibleHistoryProvider(HistoryProvider):
 
     # ---- HistoryProvider abstract methods ----
 
-    async def get_messages(
-        self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
-    ) -> list[Message]:
-        if state is None:
-            return []
-        messages = state.get("messages", [])
+    @staticmethod
+    def _replayable(message: Message) -> bool:
         # Filter out turn markers (structural metadata), excluded messages
         # (compacted tool-call groups whose summaries replace them), and
         # crash-leftover synthetic ``continue`` nudges — a state-RESIDENT
@@ -312,13 +308,21 @@ class CompressibleHistoryProvider(HistoryProvider):
         # model on every subsequent run.  Injections are NOT filtered: they
         # are real user input.
         # Compressed summaries ARE kept because the LLM needs to see them.
-        return [
-            m
-            for m in messages
-            if not _is_turn_marker(m)
-            and not m.additional_properties.get(_EXCLUDED_KEY, False)
-            and not is_continuation_message(m)
-        ]
+        return (
+            not _is_turn_marker(message)
+            and not message.additional_properties.get(_EXCLUDED_KEY, False)
+            and not is_continuation_message(message)
+        )
+
+    def _has_replayable_messages(self, state: dict[str, Any]) -> bool:
+        return any(self._replayable(m) for m in state.get("messages", ()))
+
+    async def get_messages(
+        self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
+    ) -> list[Message]:
+        if state is None:
+            return []
+        return [m for m in state.get("messages", ()) if self._replayable(m)]
 
     async def save_messages(
         self,

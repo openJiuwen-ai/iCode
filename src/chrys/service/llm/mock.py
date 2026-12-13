@@ -39,6 +39,7 @@ from chrys.kernel import (
     split_middleware,
 )
 from chrys.kernel.client import PreparedRequestObserver, _PreparedRequestObserverClient
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.kernel.types import ChatResponse, ChatResponseUpdate, Content, Message, ResponseStream, UsageDetails
 from chrys.service.llm.observer import intermediate_text_signal, open_exchange
 
@@ -148,6 +149,8 @@ class MockChatClient(BaseChatClient):
         middleware: Chrys chat/function middleware wired into the internal
             stack (chat → ``ChatMiddlewareLayer``, function → ``ToolLoopLayer``).
     """
+
+    SUPPORTS_CONTEXT_DELIVERY = True
 
     def __init__(
         self,
@@ -297,6 +300,8 @@ class MockChatClient(BaseChatClient):
         # Loop-to-client trajectory handle; dropped as a real wire client does,
         # so mock-driven sessions record the same exchange facts as real ones.
         forwarded_trace = kwargs.pop(TRAJECTORY_EXCHANGE_KWARG, None)
+        if isinstance(messages, ContextMessages):
+            messages = messages.observe_encoding()
         self._call_history.append((list(messages), dict(options)))
 
         resp = self._next_response()

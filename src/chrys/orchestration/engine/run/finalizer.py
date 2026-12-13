@@ -102,6 +102,7 @@ class TurnFinalizer:
 
         if failed:
             self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
+            loaded.bindings.backend.finish_interrupted_context(retained=bool(partial_answer))
             approval_decisions = []
 
         await self._drain_abandoned_injections()
@@ -199,6 +200,7 @@ class TurnFinalizer:
         self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
         self._persist_history_metadata(approval_decisions=[], metadata_start_index=metadata_start_index, failed=True)
         withdrawn = self._history.remove_trailing_answer()
+        loaded.bindings.backend.cancel_context_delivery()
         # History now holds the pass's loop messages: a checkpoint must not merge copies of them again.
         recorder.reset()
         self._clear_parent_sub_agent_state()

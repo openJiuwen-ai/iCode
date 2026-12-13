@@ -32,6 +32,7 @@ from chrys.foundation.trajectory.event_types import EventType as TrajectoryEvent
 from chrys.foundation.trajectory.event_types import ModelRunEndReason, RetryMode, RetryReason
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.kernel import is_retry_boundary_update, resolve_storage_mode_and_handles, wire_progress_scope
+from chrys.kernel.context_delivery import STATE_KEY, Ledger
 from chrys.service.context.providers.history import PRE_OUTPUT_HISTORY_LEN_STATE_KEY
 
 if TYPE_CHECKING:
@@ -353,6 +354,7 @@ class HistoryRollback:
             pre_output_history_len=history_state.get(PRE_OUTPUT_HISTORY_LEN_STATE_KEY),
             caller_state=self._snapshot_caller(),
             service_prefix=self._session.service_prefix,
+            context_delivery=Ledger.load(history_state) if STATE_KEY in history_state else None,
         )
 
     def restore(self, snapshot: HistorySnapshot) -> None:
@@ -369,6 +371,10 @@ class HistoryRollback:
         history_state = self._history_state()
         restored_messages = list(snapshot.messages)
         history_state["messages"] = restored_messages
+        if snapshot.context_delivery is None:
+            history_state.pop(STATE_KEY, None)
+        else:
+            snapshot.context_delivery.save(history_state)
         self._session.service_session_id = snapshot.service_session_id or None
         self._session.set_service_prefix(snapshot.service_prefix)
 

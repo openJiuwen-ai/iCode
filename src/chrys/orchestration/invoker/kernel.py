@@ -279,8 +279,12 @@ class KernelConversation:
     def service_prefix(self) -> ServicePrefixState | None:
         return self.session.service_prefix
 
-    def set_service_prefix(self, state: ServicePrefixState | None) -> None:
-        self.session.set_service_prefix(state)
+    def restore_service_session(self, handle: str, prefix: ServicePrefixState | None = None) -> None:
+        """Restore the handle and any compatible live evidence together."""
+        if prefix is not None and (prefix.handle != handle or prefix.scope_fingerprint != self.scope_fingerprint):
+            prefix = None
+        self.service_session_id = handle
+        self.session.set_service_prefix(prefix)
 
     @property
     def scope_fingerprint(self) -> str | None:
@@ -293,6 +297,14 @@ class KernelConversation:
     def clear_response_continuation(self) -> None:
         self.session.clear_response_continuation()
 
+    def finish_interrupted_context(self, *, retained: bool) -> None:
+        if self.session.context_delivery is not None:
+            self.session.context_delivery.finish_interrupted(self.session, retained=retained)
+
+    def cancel_context_delivery(self) -> None:
+        if self.session.context_delivery is not None:
+            self.session.context_delivery.cancel()
+
     @property
     def history_state(self) -> dict[str, Any]:
         """Kernel-only mutable state port; it is absent from the common protocol."""
@@ -303,6 +315,7 @@ class KernelConversation:
         self.invalidate_continuation()
         self.session.clear_service_prefix()
         self.session.clear_response_continuation()
+        self.cancel_context_delivery()
         self.session.state["chrys_history"] = value
 
     def checkpoint(self) -> HistorySnapshot:
@@ -311,6 +324,8 @@ class KernelConversation:
     def restore(self, snapshot: HistorySnapshot) -> None:
         self.invalidate_continuation()
         self.session.clear_response_continuation()
+        # Unlike transparent wire retries, explicit restores retire in-flight receipts.
+        self.cancel_context_delivery()
         self._attempts._rollback.restore(snapshot)
 
     def export_audit(self) -> Mapping[str, object]:

@@ -46,6 +46,8 @@ from chrys.foundation.trajectory.metadata import (
     ANALYTICS_ITEM_ID_KEY,
     ensure_analytics_item_id,
     read_analytics_item_id,
+    read_operation_id,
+    stamp_operation_id,
 )
 from chrys.kernel import TOOL_CALL_CONTENT_TYPES, TOOL_RESULT_CONTENT_TYPES, Content, Message
 from chrys.kernel.exchanges import (
@@ -1240,6 +1242,10 @@ class SessionHistoryManager:
 
                 err_text = _format_err(content.name, record)
                 result = Content.from_function_result(call_id=original_id, result=err_text)
+                # The repaired result closes this exact call, even when its
+                # paused record was lost or matched by a legacy name.
+                if operation_id := read_operation_id(content.additional_properties):
+                    stamp_operation_id(result.additional_properties, operation_id)
                 if record is not None:
                     record[SUB_AGENT_RESTORE_CONSUMED_KEY] = True
                     metadata = _sub_agent_result_metadata(record)

@@ -881,13 +881,7 @@ class AgentLoader:
                     new_storage_enabled=self._current.loaded.bindings.backend.service_session_storage_enabled,
                 ):
                     backend = self._current.loaded.bindings.backend
-                    backend.service_session_id = old_service_session_id
-                    if (
-                        old_service_prefix is not None
-                        and old_service_prefix.handle == old_service_session_id
-                        and old_service_prefix.scope_fingerprint == backend.scope_fingerprint
-                    ):
-                        backend.set_service_prefix(old_service_prefix)
+                    backend.restore_service_session(old_service_session_id, old_service_prefix)
                 else:
                     self._current.loaded.bindings.backend.service_session_id = ""
                     await self._bus.publish(

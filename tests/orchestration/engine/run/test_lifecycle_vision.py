@@ -194,6 +194,9 @@ class _Executor:
         self.reset_counter_calls: list[bool] = []
         self.run_side_effect: Callable[[], Any] | None = None
 
+    def finish_interrupted_context(self, *, retained: bool) -> None:
+        pass
+
     def set_opening_item_id(self, item_id: str | None) -> None:
         self.opening_item_ids.append(item_id)
 

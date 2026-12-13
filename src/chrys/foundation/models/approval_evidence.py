@@ -25,6 +25,7 @@ EvidenceSource = Literal[
     "system_generated",
     "verified_ask_user",
     "hook_context",
+    "extension_context",
     "untrusted_tool",
     "unknown",
 ]
@@ -63,6 +64,7 @@ _VALID_SOURCES: frozenset[str] = frozenset(
         "system_generated",
         "verified_ask_user",
         "hook_context",
+        "extension_context",
         "untrusted_tool",
         "unknown",
     }

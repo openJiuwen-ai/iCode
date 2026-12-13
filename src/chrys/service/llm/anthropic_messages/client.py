@@ -137,7 +137,7 @@ class AnthropicMessagesClient(WireClient):
             origin=self.reasoning_origin(),
             skip_thinking=skip_thinking,
         )
-        self._finalize_request(built.request)
+        self._finalize_projection(built.request, messages, _context_item)
         return built
 
     async def _create(
@@ -256,3 +256,7 @@ async def _close_event_stream(events: Any) -> None:
             await closing
     except Exception:
         logger.debug("Failed to close Anthropic message stream", exc_info=True)
+
+
+def _context_item(text: str) -> dict[str, Any]:
+    return {"role": "user", "content": [{"type": "text", "text": text}]}

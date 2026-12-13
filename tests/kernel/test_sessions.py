@@ -501,6 +501,20 @@ class TestServiceFallbackHistoryProvider:
         assert ServiceFallbackHistoryProvider().load_messages is True
 
     @pytest.mark.asyncio
+    async def test_first_turn_poll_does_not_imply_a_missing_remote_prefix(self) -> None:
+        provider = ServiceFallbackHistoryProvider()
+        session = AgentSession()
+        state: dict[str, Any] = {}
+        context = _context_with_response(
+            [_msg("answer", role="assistant")],
+            session_id=session.session_id,
+            options={"continuation_token": {"response_id": "resp_1"}},
+        )
+        context.input_messages.append(_msg("first"))
+        await provider.after_run(agent=object(), session=session, context=context, state=state)
+        assert provider.can_replay_history(state)
+
+    @pytest.mark.asyncio
     async def test_before_run_skipped_while_service_handle_live(self) -> None:
         provider = ServiceFallbackHistoryProvider()
         session = AgentSession(service_session_id="conv-live")

@@ -20,6 +20,7 @@ from chrys.kernel import (
     prepend_instructions_to_messages,
     validate_tool_mode,
 )
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.kernel.exceptions import ChatClientInvalidRequestException
 from chrys.service.llm._structured_outputs import (
     _materialize_json_structure,
@@ -54,6 +55,7 @@ def build_request(
 ) -> dict[str, Any]:
     """The keyword arguments of one ``chat.completions.create`` call to the endpoint *origin*, before the headers are stamped."""
     _require_single_choice(options)
+    context = messages if isinstance(messages, ContextMessages) else None
     if instructions := options.get("instructions"):
         messages = prepend_instructions_to_messages(list(messages), instructions, role="system")
     request = {key: value for key, value in options.items() if value is not None and key not in _NOT_FORWARDED}
@@ -62,7 +64,7 @@ def build_request(
     tool_fields = encode_tools(tools) if tools is not None else {}
     if messages and "messages" not in request:
         request["messages"] = encode_messages(
-            messages, variant=variant, request_has_tools=bool(tool_fields.get("tools")), origin=origin
+            messages, variant=variant, request_has_tools=bool(tool_fields.get("tools")), origin=origin, context=context
         )
     if "messages" not in request:
         raise ChatClientInvalidRequestException("Messages are required for chat completions")

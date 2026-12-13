@@ -33,6 +33,7 @@ from chrys.foundation.hosted_tools import ANTHROPIC_HOSTED_WIRE_BLOCK_KEY
 from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY as THINKING_STRIPPED_KEY
 from chrys.foundation.reasoning_origin import replays_to
 from chrys.kernel._content import _ANTHROPIC_REDACTED_THINKING_KEY
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.service.agent_middleware.events.hosted_tools import cross_provider_hosted_degradations
 from chrys.service.llm.images import UNSUPPORTED_IMAGE_TEXT, wire_image
 
@@ -90,7 +91,11 @@ def encode_messages(messages: Sequence[Message], *, origin: ReasoningOrigin | No
 
 
 def encode_history(
-    messages: Sequence[Message], *, origin: ReasoningOrigin | None = None, skip: Collection[Content] = ()
+    messages: Sequence[Message],
+    *,
+    origin: ReasoningOrigin | None = None,
+    skip: Collection[Content] = (),
+    context: ContextMessages | None = None,
 ) -> EncodedHistory:
     """Encode *messages* like :func:`encode_messages`, leaving out the thinking of the contents in *skip*.
 
@@ -114,6 +119,8 @@ def encode_history(
         for block in blocks:
             thinking.update((id(content), content) for content in block.thinking)
         wire_messages.extend(_by_role(blocks, role))
+        if context is not None and blocks:
+            wire_messages.extend(context.slots.get(id(message), ()))
     return EncodedHistory(wire_messages, tuple(thinking.values()))
 
 

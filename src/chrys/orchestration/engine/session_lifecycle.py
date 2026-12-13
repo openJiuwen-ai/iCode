@@ -2979,7 +2979,7 @@ class SessionLifecycle:
                 self._restore_history_state(loaded, state, spill_reconciliation)
             if meta and meta.service_session_id:
                 if self._can_restore_service_session(meta, saved_workspace=saved_workspace_membership):
-                    loaded.bindings.backend.service_session_id = meta.service_session_id
+                    loaded.bindings.backend.restore_service_session(meta.service_session_id)
                 else:
                     loaded.bindings.backend.service_session_id = ""
                     await self._bus.publish(
