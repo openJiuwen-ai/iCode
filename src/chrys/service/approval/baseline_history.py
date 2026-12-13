@@ -20,7 +20,7 @@ from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY, read_analytic
 from chrys.foundation.util.session_ids import normalized_session_id, session_id_key, session_short_id
 from chrys.kernel.exchanges import DictAccessor, iter_exchanges
 from chrys.service.approval.actions import BASELINE_TOOLS, OPERATIONS, PARSE_VERSION
-from chrys.service.approval.baseline_corrections import WORKSPACE_SCOPE, ObservedCall, withdrawn_calls
+from chrys.service.approval.baseline_corrections import ObservedCall, withdrawn_calls
 from chrys.service.approval.baseline_evidence import (
     SESSION_SCOPE,
     DecisionSource,
@@ -145,6 +145,11 @@ def _original_user_text(message: dict) -> str:
     )
 
 
+def _session_only(action: dict, guidance: str) -> bool:
+    # Task wording may narrow the recorded scope. Only a later correction can widen it.
+    return action.get("baseline_scope") == "session" or bool(SESSION_SCOPE.search(guidance))
+
+
 def _action_fields(action: dict) -> tuple[str, str, str, str] | None:
     root, ws, operation, path = (action.get(key) for key in ("root", "workspace", "operation", "path"))
     if (
@@ -223,8 +228,7 @@ def _recorded_example(
         path,
         source,
         normalized_session_id(session),
-        bool(SESSION_SCOPE.search(guidance))
-        or (action.get("baseline_scope") == "session" and not WORKSPACE_SCOPE.search(query)),
+        _session_only(action, guidance),
         refs,
         "recorded" if complete else "missing",
         kind="negative" if negative else "baseline" if baseline else "approval",
@@ -328,8 +332,7 @@ class _LegacyHistory:
             path,
             source,
             normalized_session_id(session),
-            bool(SESSION_SCOPE.search(query))
-            or (action.get("baseline_scope") == "session" and not WORKSPACE_SCOPE.search(query)),
+            _session_only(action, query),
             refs,
             kind=kind,
         )

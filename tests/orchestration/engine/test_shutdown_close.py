@@ -852,7 +852,7 @@ async def test_engine_shutdown_cancels_pending_baseline_learning(monkeypatch, tm
     started, cleaned, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     model_tasks = []
 
-    async def stalled(*args, checkpoint):
+    async def stalled(*args, checkpoint, paused):
         model_tasks.append(asyncio.current_task())
         started.set()
         try:

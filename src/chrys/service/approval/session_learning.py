@@ -126,6 +126,10 @@ def _save_progress(
         atomic_write_owner_only_bytes(path, data.encode())
 
 
+class _LearningPaused(Exception):
+    """The next automatic request, including a format retry, was not sent."""
+
+
 async def learn_examples(
     examples: list[Example],
     store: BaselineStore,
@@ -133,6 +137,7 @@ async def learn_examples(
     anchors: str,
     *,
     checkpoint: Path | None = None,
+    paused: asyncio.Event | None = None,
     on_withdrawals: Callable[[int], None] | None = None,
 ) -> LearningResult:
     """Extract reviewable candidates and apply supported withdrawals."""
@@ -161,12 +166,14 @@ async def learn_examples(
         keys, current = await asyncio.to_thread(_pending_evidence, checkpoint, eligible, profile)
         eligible = list(keys)
     groups = list(batches(eligible, anchors))
-    if not groups:
+    if not groups or (paused is not None and paused.is_set()):
         return LearningResult(len(examples), missing, 0)
 
     async with scoped_client(profile) as client:
 
         async def extract(payload: str) -> str:
+            if paused is not None and paused.is_set():
+                raise _LearningPaused
             response = await get_final_response(
                 client,
                 [Message("system", [PROMPT]), Message("user", [payload])],
@@ -187,9 +194,13 @@ async def learn_examples(
         failed: set[str] = set()
         try:
             for batch in groups:
+                if paused is not None and paused.is_set():
+                    break
                 previous = await asyncio.to_thread(store.load)
                 try:
                     rules = await learn_batches([batch], negatives, extract, previous=previous)
+                except _LearningPaused:
+                    break
                 except InvalidBaselineResponse:
                     # Only malformed output is local to a batch. Transport and storage
                     # errors abort this run without spending the format retry budget.

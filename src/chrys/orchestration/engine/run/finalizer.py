@@ -381,6 +381,8 @@ class TurnFinalizer:
     ) -> bool:
         """Save the session, fire after-turn hooks, then drain turn hooks."""
         interval = self._settings_handle.settings.approval_baseline_learning_interval_replies
+        # A pause during the save or trajectory flush also invalidates this trigger.
+        paused = self._turn_state.baseline_learner.pause_signal
         session_id = self._session.session_id
         due = False
         if not failed and interval > 0 and session_id is not None:
@@ -395,7 +397,7 @@ class TurnFinalizer:
         checkpoint = self._persistence.checkpoint_for(session_id) if due else None
         profile = self._current.manifest.active_profile if due else None
         await self._record_trajectory_after_save()
-        if session_id is not None and checkpoint is not None and profile is not None:
+        if session_id is not None and checkpoint is not None and profile is not None and not paused.is_set():
             store = self._persistence.state_store
             if store is not None:
                 try:

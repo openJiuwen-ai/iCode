@@ -771,12 +771,14 @@ async def test_baseline_learning_only_counts_saved_successes(
     assert triggered == (expected if has_checkpoint else [])
 
 
-@pytest.mark.parametrize("resume", [False, True], ids=["paused", "coalesced-to-new-model"])
-async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkeypatch, resume):
+@pytest.mark.parametrize("mode", ["paused", "coalesced-to-new-model", "idle", "reload-and-resume", "during-save"])
+async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkeypatch, mode):
     import json
     from contextlib import asynccontextmanager
 
+    from chrys.foundation.config.settings_store import LoadedSettings
     from chrys.kernel import Message
+    from chrys.orchestration.engine.assembly import assemble_agent_engine
     from chrys.service.approval.baseline_history import read_examples
     from chrys.service.approval.baseline_rules import Rule, path_pattern
     from chrys.service.approval.baselines import BaselineStore
@@ -794,6 +796,8 @@ async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkey
 
     async def save():
         nonlocal checkpoint
+        if mode == "during-save" and checkpoint is not None:
+            settings.override(approval_baseline_learning_interval_replies=0)
         stamp_history_item_ids(host._history.state)
         checkpoint = await sessions.save_session(sid, host._history.state, primary_cwd=str(tmp_path))
         return True
@@ -803,7 +807,9 @@ async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkey
     monkeypatch.setattr(
         "chrys.orchestration.engine.run.finalizer.get_platform", lambda: SimpleNamespace(config_dir=tmp_path)
     )
-    settings = SimpleNamespace(settings=Settings(approval_baseline_learning_interval_replies=1))
+    engine = assemble_agent_engine(EventBus(), settings=Settings(approval_baseline_learning_interval_replies=1))
+    settings = engine.settings_handle
+    host._turn_state.baseline_learner = engine.turns.turn_state.baseline_learner
     finalizer = make_turn_finalizer(
         current=host.current,
         session=host.session,
@@ -816,7 +822,9 @@ async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkey
     )
     learner = host._turn_state.baseline_learner
     store = BaselineStore(tmp_path)
-    rule = Rule(str(tmp_path), "", "file.edit", "queued.md", path_pattern("queued.md"), "candidate", ("old",))
+    idle = mode in {"idle", "reload-and-resume", "during-save"}
+    target = "first.md" if idle else "queued.md"
+    rule = Rule(str(tmp_path), "", "file.edit", target, path_pattern(target), "candidate", ("old",))
     store.propose([rule])
     store.activate(rule.id)
     started, release = asyncio.Event(), asyncio.Event()
@@ -845,22 +853,27 @@ async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkey
         install_loaded_agent(host, active_profile=ModelProfile(id="A", name="A", provider="mock"))
         await reply("Edit first", "first.md")
         await wait_for(started.is_set)
-        await reply("Edit second", "queued.md")
-        settings.settings = Settings(approval_baseline_learning_interval_replies=0)
-        install_loaded_agent(host, active_profile=ModelProfile(id="B", name="B", provider="mock"))
-        await reply("Ask me before editing queued.md.", "private.md")
-        # Both a withdrawal and new evidence exist in the later save.
+        await reply("Ask me before editing first.md." if idle else "Edit second", "queued.md")
+        if mode == "reload-and-resume":
+            settings.install_prepared(settings.prepare(LoadedSettings(settings=Settings(), provenance={})))
+            settings.override(approval_baseline_learning_interval_replies=1)
+        else:
+            settings.override(approval_baseline_learning_interval_replies=0)
+        # When idle the queued hash still matches, even after re-enabling learning.
+        if not idle:
+            install_loaded_agent(host, active_profile=ModelProfile(id="B", name="B", provider="mock"))
+            await reply("Ask me before editing queued.md.", "private.md")
         rows = read_examples(sessions.session_dir(sid))
-        assert any(row.can_withdraw and row.path == "queued.md" for row in rows)
-        assert any(row.can_suggest and row.path == "private.md" for row in rows)
-        if resume:
-            settings.settings = Settings(approval_baseline_learning_interval_replies=1)
+        assert any(row.can_withdraw and row.path == target for row in rows)
+        assert any(row.can_suggest and row.path == ("queued.md" if idle else "private.md") for row in rows)
+        if mode == "coalesced-to-new-model":
+            settings.override(approval_baseline_learning_interval_replies=1)
             await reply("Edit fourth", "fourth.md")
         release.set()
         await learner.drain()
         sent = [(model, row["path"]) for model, payload in requests for row in payload["calls"]]
         ((current, _, conflicts),) = store.review()
-        if resume:
+        if mode == "coalesced-to-new-model":
             assert ("B", "private.md") in sent and ("B", "fourth.md") in sent
             assert current.state == "revoked" and conflicts == 1
         else:
@@ -870,4 +883,4 @@ async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkey
         assert all("queued.md" not in str(payload) for model, payload in requests if model == "A")
     finally:
         release.set()
-        await learner.close()
+        await engine.shutdown()

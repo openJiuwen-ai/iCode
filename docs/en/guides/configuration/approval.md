@@ -129,7 +129,7 @@ In your next message after an edit, you can also say “Ask me before editing `d
 
 When a turn touches several files, use the exact path and capitalization shown for the call. For example, say “Ask me before editing `A.md` again” if a personalized rule covered `A.md` and another edit used a remembered approval or BYPASS mode. If iCode cannot identify the target of another call, such as creating a file in a new directory, “that file” will not revoke a rule. A different spelling must refer to the same file for iCode to accept it.
 
-If you reject or edit a request in the approval dialog, the next round of learning may withdraw suggestions or rules that match the original request. A timeout, cancellation or failed approval request blocks that call without changing your rules or suggestions.
+If you reject a file write or edit in the approval dialog, the next round of learning may withdraw matching suggestions or rules. If the request was marked as session-only, mentioning “this project” in the original task does not extend the rejection to other sessions. A timeout, cancellation or failed approval request blocks that call without changing your rules or suggestions.
 
 Older sessions may record both a timeout and a refusal as a user rejection. When the saved call lacks a structured authorization record, learning ignores that rejection. If the older approval log is unreadable, iCode skips calls that depend on it and continues processing structured records. Use `revoke` to withdraw a rule directly.
 
@@ -167,7 +167,7 @@ If the model returns an invalid format, iCode asks it to try again. If the secon
 - A reply counts once even if it uses several tools. Failed or interrupted replies do not count. A retry counts once if iCode saves the successful reply.
 - Resuming a session keeps its count. A session created with `/fork` starts its reply count at zero. It inherits the identifiers of evidence already processed and tracks its own learning progress from then on.
 - Changing the interval keeps the count. iCode checks the new interval the next time it saves a successful reply.
-- Set the interval back to `0` to pause counting and automatic learning. Enabled rules stay active, and you can still run `learn` manually.
+- Set the interval back to `0` to pause counting and automatic learning and clear queued tasks. Requests already sent can finish and save their progress. While paused, iCode sends no further batches or retries for malformed responses. Enabled rules stay active, and you can still run `learn` manually.
 
 Each trigger records the current model and the saved session version. If multiple triggers for a session are waiting, iCode keeps only the latest one. If the saved version has changed when the task reads it, iCode skips the task. Requests already sent may finish, but earlier tasks cannot send later messages to the previous model or apply later withdrawals.
 

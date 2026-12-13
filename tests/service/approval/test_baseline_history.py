@@ -327,6 +327,43 @@ async def test_rejection_after_a_session_pause_stays_local(session, tmp_path):
     assert store.matching(rule.root, rule.workspace, rule.operation, rule.selector, "000000000001") == (rule.id,)
 
 
+@pytest.mark.parametrize("decision", ["rejected", "modified", "legacy-modified"])
+@pytest.mark.parametrize("query", ["在这个项目里更新 `docs/guide.md`", "Update docs/guide.md in this workspace."])
+async def test_task_wording_cannot_widen_a_recorded_session_denial(session, tmp_path, decision, query):
+    config, folder, history, model = session
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "docs/*.md", path_pattern("docs/*.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    store.revoke(rule.id, session_id=_SESSION)
+    path = "docs/guide.md"
+    user = Message("user", [query])
+    if decision == "legacy-modified":
+        call = _call(tmp_path, path, "old-call", "user_approved")
+        approval = call.contents[0].additional_properties["_approval"]
+        approval["arguments_modified"] = "true"
+        approval["baseline_action"] = json.dumps(
+            {**json.loads(approval["baseline_action"]), "baseline_scope": "session"}
+        )
+        history.messages.extend([user, call])
+    else:
+        _record_decision(history, tmp_path, [user], path=path, decision=decision, local=True)
+
+    (denial,) = await _replay(config, folder, history)
+    assert denial.can_withdraw and denial.session_only
+    for target in (path, "docs/other.md"):
+        assert not store.matching(rule.root, "docs", rule.operation, target, _SESSION)
+        assert store.matching(rule.root, "docs", rule.operation, target, "000000000001") == (rule.id,)
+
+    # A subsequent explicit workspace withdrawal has its own scope and event ID.
+    history.insert_turn_marker()
+    history.messages.append(Message("user", ["这个项目以后改文档都先问我。"]))
+    _, correction = await _replay(config, folder, history)
+    assert correction.can_withdraw and not correction.session_only
+    assert not store.matching(rule.root, "docs", rule.operation, "docs/other.md", "000000000001")
+    model.assert_not_awaited()
+
+
 async def test_shared_withdrawal_replay_preserves_later_manual_activation(session, tmp_path):
     config, folder, history, _ = session
     store = BaselineStore(config)
@@ -1418,6 +1455,85 @@ async def test_automatic_learning_pins_the_model_and_requires_the_exact_saved_by
         model.assert_awaited_once()
     finally:
         await learner.close()
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["next-batch", "format-retry"])
+async def test_pause_keeps_completed_progress_and_stops_unsent_requests(session, tmp_path, valid):
+    from chrys.service.approval.auto_learning import AutoBaselineLearner
+    from chrys.service.approval.session_learning import _fingerprint, _read_progress
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, history, model = session
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    learner = AutoBaselineLearner()
+    for name in ("a", "b"):
+        history.insert_turn_marker()
+        history.messages.extend(
+            [Message("user", [f"Edit {name}"]), _call(tmp_path, f"{name}.md", name, "user_approved")]
+        )
+    digest = _save(folder, history)
+    first, second = read_examples(folder)
+    checkpoint = folder / "approval-learning.json"
+    sent = []
+
+    async def respond(_client, messages, **kwargs):
+        sent.append(json.loads(messages[-1].text)["calls"][0]["path"])
+        if len(sent) == 1:
+            learner.pause()
+            if not valid:
+                return SimpleNamespace(text="{")
+        return SimpleNamespace(text="[]")
+
+    model.side_effect = respond
+    try:
+        learner.submit(config, folder, _SESSION, profile, content_hash=digest)
+        await learner.drain()
+        assert sent == ["a.md"]
+        assert _read_progress(checkpoint) == ([_fingerprint(first, profile)] if valid else [], {})
+        # A new trigger reconsiders unsent work. A skipped repair spent no retry budget.
+        learner.submit(config, folder, _SESSION, profile, content_hash=digest)
+        await learner.drain()
+        assert sent[1:] == (["b.md"] if valid else ["a.md", "b.md"])
+        completed, failed = _read_progress(checkpoint)
+        assert set(completed) == {_fingerprint(first, profile), _fingerprint(second, profile)}
+        assert not failed
+    finally:
+        await learner.close()
+
+
+async def test_pause_during_snapshot_read_skips_withdrawals_but_allows_manual_learning(session, tmp_path, monkeypatch):
+    import asyncio
+
+    from chrys.service.approval import session_learning
+    from chrys.service.approval.auto_learning import AutoBaselineLearner
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    config, folder, history, model = session
+    learner = AutoBaselineLearner()
+    loop = asyncio.get_running_loop()
+    original = session_learning.saved_examples
+
+    def read(*args):
+        rows = original(*args)
+        loop.call_soon_threadsafe(learner.pause)
+        return rows
+
+    _record_decision(history, tmp_path, [Message("user", ["Edit guide"])], path="guide.md", decision="rejected")
+    digest = _save(folder, history)
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    store = BaselineStore(config)
+    rule = Rule(str(tmp_path), "docs", "file.edit", "guide.md", path_pattern("guide.md"), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    with monkeypatch.context() as patch:
+        patch.setattr(session_learning, "saved_examples", read)
+        learner.submit(config, folder, _SESSION, profile, content_hash=digest)
+        await learner.drain()
+        await learner.close()
+    assert [rule.state for rule in store.load()] == ["active"]
+    await _replay(config, folder, history)
+    assert [rule.state for rule in store.load()] == ["revoked"]
+    model.assert_not_awaited()
 
 
 async def test_fork_keeps_completed_fingerprints_and_learns_new_calls(session, tmp_path):

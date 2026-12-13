@@ -52,8 +52,20 @@ class AutoBaselineLearner:
 
     def __init__(self) -> None:
         self._closed = False
+        self._pause = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._pending: dict[tuple[Path, str], tuple[Path, ModelProfile, str]] = {}
+
+    @property
+    def pause_signal(self) -> asyncio.Event:
+        """A pause invalidates earlier work even if learning immediately resumes."""
+        return self._pause
+
+    def pause(self) -> None:
+        """Discard queued saves and let a request already sent finish and checkpoint."""
+        self._pending.clear()
+        self._pause.set()
+        self._pause = asyncio.Event()
 
     def submit(
         self, config_dir: Path, folder: Path, session_id: str, profile: ModelProfile, *, content_hash: str
@@ -72,12 +84,18 @@ class AutoBaselineLearner:
         while self._pending:
             folder, session_id = next(iter(self._pending))
             config_dir, profile, content_hash = self._pending.pop((folder, session_id))
+            paused = self._pause
             try:
                 examples = await asyncio.to_thread(saved_examples, config_dir, folder, session_id, content_hash)
-                if not examples:
+                if not examples or paused.is_set():
                     continue
                 result = await learn_examples(
-                    examples, BaselineStore(config_dir), profile, "both", checkpoint=folder / "approval-learning.json"
+                    examples,
+                    BaselineStore(config_dir),
+                    profile,
+                    "both",
+                    checkpoint=folder / "approval-learning.json",
+                    paused=paused,
                 )
                 logger.info("Baseline learning for %s validated %d suggestion(s)", session_id, result.suggestions)
             except Exception as exc:
@@ -99,7 +117,7 @@ class AutoBaselineLearner:
         task = self._task
         if not self._closed:
             self._closed = True
-            self._pending.clear()
+            self.pause()
             if task is not None:
                 task.cancel()
         if task is not None and not task.done():

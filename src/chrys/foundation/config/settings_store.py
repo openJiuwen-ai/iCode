@@ -310,9 +310,21 @@ class SettingsHandle:
     session is a cell where one session's pin becomes another's.
     """
 
-    __slots__ = ("_base", "_confirmed", "_effective", "_runtime", "_runtime_revision", "_runtime_versions", "_session")
+    __slots__ = (
+        "_base",
+        "_confirmed",
+        "_effective",
+        "_on_change",
+        "_runtime",
+        "_runtime_revision",
+        "_runtime_versions",
+        "_session",
+    )
 
-    def __init__(self, loaded: LoadedSettings) -> None:
+    def __init__(
+        self, loaded: LoadedSettings, *, on_change: Callable[[Settings, Settings], None] | None = None
+    ) -> None:
+        self._on_change = on_change
         self._base = loaded
         self._session: dict[str, Any] = {}
         self._runtime: dict[str, Any] = {}
@@ -456,7 +468,7 @@ class SettingsHandle:
             # A rebuild prepared before this point composed these choices in.
             self._runtime_revision += 1
         if composed_current:
-            self._effective = prepared.effective
+            self._set_effective(prepared.effective)
         else:
             self._reapply()
 
@@ -548,7 +560,14 @@ class SettingsHandle:
         rollback that restores an older load cannot resurrect an override that
         was replaced in the meantime, and repeating one is a no-op.
         """
-        self._effective = self._compose(self._base, self._session)
+        self._set_effective(self._compose(self._base, self._session))
+
+    def _set_effective(self, loaded: LoadedSettings) -> None:
+        """Publish live overrides and installed reloads through the same synchronous boundary."""
+        previous = self._effective
+        self._effective = loaded
+        if self._on_change is not None:
+            self._on_change(previous.settings, loaded.settings)
 
 
 def load_settings(
