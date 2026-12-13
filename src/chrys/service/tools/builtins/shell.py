@@ -1016,7 +1016,7 @@ class ShellTools:
         # Validate command against filter policy (if configured); the command
         # this shell is given to stop a background task always passes.
         if self._filter is not None and not (tasks is not None and tasks.is_stop_command(command, self._shell.name)):
-            result = self._filter.validate(command)
+            result = self._filter.validate(command, shell_name=self._shell.name)
             if not result.allowed:
                 _record_shell_error()
                 return tool_error(
