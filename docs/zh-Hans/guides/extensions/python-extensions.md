@@ -152,11 +152,55 @@ async def pyproject_version(
 | `invocation_id` | 当前主智能体轮次、单次子智能体调用或工作流节点激活的唯一 ID，调用外为 `None` |
 | `session_id` | 当前会话 ID，无会话时为 `None` |
 | `data_dir` | 跨会话持久化的扩展数据目录（配置目录下的 `extension-data/<扩展 ID>`） |
+| `runtime` | 未声明运行实例时为 `None`，否则为当前作用域的共享实例 |
 | `session_data_dir` | 当前会话专用的扩展数据目录（无会话目录时为 `None`）；复刻会话时会一并复制，建议保存相对路径 |
 
 例如，智能体配置 `Researcher` 被注册为子智能体 `Explore` 时，回调会读到 `agent_name="Researcher"` 和 `caller_name="Explore"`；并行发起的两次 `Explore` 调用具有相同的 `caller_name` 和 `invocation_type`，但 `invocation_id` 各不相同，可用来区分并发调用的独立状态。
 
 `data_dir` 和 `session_data_dir` 会在首次访问时自动创建（仅当前用户可读）。`ToolContext` 仅在当次调用期间有效，请勿跨调用缓存。
+
+### 在调用间共享资源
+
+需要复用浏览器、连接或缓存时，声明一个异步工厂。宿主在首次收集轮首说明前调用工厂。工具和轮首说明通过 `ctx.runtime` 访问实例，工具钩子通过 `call.context.runtime` 访问。工厂执行时该字段为 `None`。
+
+```python
+class Cache:
+    def __init__(self):
+        self.items = {}
+
+    async def aclose(self):
+        self.items.clear()
+
+
+@extension.runtime(timeout=10)
+async def open_cache(ctx: ToolContext) -> Cache:
+    return Cache()
+```
+
+主智能体在同一会话的当前构建内跨轮复用实例。每次子智能体调用和每次工作流节点激活各有独立实例。重试时如果接着已保留的工作继续执行，就会复用实例。工作流节点从头重跑时会创建新实例，观察者会收到 `restart` 历史事件。并行工具可能同时读写实例，扩展需自行协调。
+
+宿主在退出作用域时调用 `await instance.aclose()`。创建和关闭分别计时，默认各 10 秒。工厂在返回前失败或被取消时，应自行清理已申请的资源。创建失败会停用本次作用域中的整个扩展并告警。若扩展声明了工具钩子，宿主会终止本次调用。
+
+需要存档时，在实例上实现同步的 `snapshot() -> bytes`，直接返回已准备好的数据，最多 1 MiB。会话重开、分叉或回滚后，工厂通过 `ctx.snapshot` 读取对应历史版本的数据，收到 `None` 时从头建立状态。连接句柄和 `session_data_dir` 下的文件不会自动回滚。
+
+### 观察执行过程
+
+每个装饰器接收一个异步函数，参数为只读事件。用 `event.context.runtime` 维护状态，用 `event.event_id` 去重。`history_version` 是不透明的版本标识。单次回调默认限时 2 秒，可用 `timeout=` 调整。每一步的回调共享 5 秒执行预算，失败时记录警告。
+
+| 装饰器 | 事件 | 可见信息 |
+| --- | --- | --- |
+| `on_user_input` | `UserInput` | 接纳的文本、来源、是否轮中追加、命令展开前的用户原文 |
+| `after_model` | `ModelReply` | 完整正文、可见推理和摘要、工具提议及是否被裁掉、宿主补写的内容 |
+| `on_tool_result` | `ObservedResult` | `call` 中的提议和执行 ID、最终文本、状态、截断与扣留标记、已知退出码 |
+| `on_history_change` | `HistoryChange` | 失效的事件 ID 或原事件序列的重置通知 |
+
+`call.arguments` 和 `executed_arguments` 都是 JSON 文本。未观察到实际执行时，后者为空，包括被拒绝和由服务商托管的调用。并行工具按完成顺序通知。重置后以工厂收到的状态为起点处理新事件。
+
+停止运行时，宿主会在剩余回调预算内完成已接纳输入、模型回复、工具结果和历史失效通知的投递。模型回复先于对应的服务商托管工具结果送达。尚未派发的本地工具会报告 `interrupted`，执行参数为空。
+
+重试会保留原输入。如果开启新一轮时移除了未获回答的输入，`on_history_change` 会在 `invalidated_ids` 中列出对应的事件 ID。即使在恢复会话时收到通知，也应清理这些输入对应的扩展状态。
+
+必需的工具钩子初始化失败时，宿主会保留上次有效的扩展快照。下次成功激活时，`on_history_change` 会通知扩展这段时间内撤回的输入和回复。重试时，`on_user_input` 会先补发仍在历史中且未通知过的输入，再发送新的补充说明。
 
 ### 示例：搜索团队的问题跟踪系统
 

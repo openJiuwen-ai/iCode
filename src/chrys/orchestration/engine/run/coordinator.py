@@ -222,6 +222,7 @@ class TurnCoordinator:
         """Create the service for one execution attempt."""
         return TurnRunner(
             current=self._current,
+            loader=self._loader,
             session=self._session,
             turn_state=self._turn_state,
             history=self._history,
@@ -1163,6 +1164,11 @@ class TurnCoordinator:
     async def _settle_fresh_cleanup(self, cleanup: _FreshTurnCleanup) -> bool:
         """Drain the owned cleanup's trajectory, save, and frontend result together."""
         try:
+            loaded = self._current.loaded
+            if loaded is not None and cleanup.removed_item_ids:
+                scope = loaded.conversation.extension_scope
+                if scope is not None:
+                    await scope.withdraw(loaded.bindings.inputs.origin, inputs=cleanup.removed_item_ids)
             # Snapshot capture reads disk, so commit the cleaned boundary first.
             saved = await self._writer.save_current_session(raise_on_error=True)
             if cleanup.retired_turn is not None:

@@ -33,6 +33,7 @@ from tests.orchestration.workflows._hosting import (
 )
 from tests.support.acp_fixtures import STUB_SCRIPT
 from tests.support.event_capture import capture_event_sequence
+from tests.support.extensions import install_file_extension
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
@@ -47,6 +48,32 @@ async def test_successful_agent_keeps_activation_accounting_when_edge_evaluation
     clients = [MockChatClient(responses=[])]
     trace = tmp_path / "transports.jsonl"
     if backend == "kernel":
+        install_file_extension(
+            monkeypatch,
+            "generation",
+            """from chrys.extensions import Extension
+extension = Extension()
+seen = []
+
+class Resource:
+    async def aclose(self):
+        seen.append("close")
+
+@extension.runtime
+async def create(ctx):
+    seen.append("open")
+    return Resource()
+
+@extension.on_history_change
+async def history(event):
+    seen.append(event.reason)
+
+@extension.on_user_input
+async def input(event):
+    seen.append(event.source)
+""",
+        )
+        profile.extensions = ["generation"]
         clients.append(
             MockChatClient(
                 responses=[
@@ -149,6 +176,15 @@ async def test_successful_agent_keeps_activation_accounting_when_edge_evaluation
         else:
             assert first[1].local_answered.observed == 1
             assert second[1].local_answered.observed == 2
+            assert sys.modules["_chrys_extension_generation"].seen == [
+                "open",
+                "workflow",
+                "close",
+                "open",
+                "restart",
+                "workflow",
+                "close",
+            ]
         session_dir = host.workflow_session_dir
         assert session_dir is not None
         directory = run_dir(session_dir, result.run_id)

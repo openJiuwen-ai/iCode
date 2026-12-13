@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.usage import UsagePublisher
     from chrys.orchestration.session_hooks import StrictHooks
     from chrys.service.approval.turn_context import TurnContextHolder
+    from chrys.service.extension_runtime import ExtensionHandoff
     from chrys.service.hooks.confirmation import HookConfirmationService
     from chrys.service.hooks.manager import HookManager
     from chrys.service.hooks.run_log import HookRunLog
@@ -238,6 +239,7 @@ class AgentLoader:
         self._allow_git_writes = lambda: settings_handle.settings.approval_allow_git_writes
         self._session = session
         self._current = current
+        self._extension_handoff: ExtensionHandoff | None = None
         self._permits = permits
         self._checkpoints = checkpoints
         self._usage_publisher = usage_publisher
@@ -790,6 +792,9 @@ class AgentLoader:
 
             if self._current.loaded is not None:
                 raw = self._current.loaded.bindings.backend.history_state
+                scope = self._current.loaded.conversation.extension_scope
+                if scope is not None:
+                    scope.checkpoint(raw)
                 preserved_state = _preserved_history_state(raw)
                 if self._current.loaded is not None:
                     catalog_pointer_record_count = (
@@ -1116,6 +1121,10 @@ class AgentLoader:
         self._session.install_build(
             staged, mutation_tracker=completed.mutation_tracker, todo_tracker=completed.todo_tracker
         )
+        successor = completed.loaded.conversation.extension_scope
+        if successor is not None:
+            successor.handoff.previous = self._extension_handoff
+            self._extension_handoff = successor.handoff
         self._current.loaded = completed.loaded
         self._current.manifest = completed.manifest
         self._history.bind(completed.loaded.bindings.backend.history_state)
@@ -1146,6 +1155,14 @@ class AgentLoader:
             cancelled = exc
         if cancelled is not None:
             raise cancelled
+
+    def apply_extension_failures(self, failures: Mapping[str, str]) -> AgentManifest | None:
+        """Install the live extension catalog once, after optional factories have failed."""
+        manifest = self._current.manifest
+        if not manifest.runtime_details.extensions.keys() & failures.keys():
+            return None
+        self._current.manifest = manifest.with_extension_failures(failures)
+        return self._current.manifest
 
     def apply_skill_refresh(
         self, *, skill_names: list[str], skill_sources: dict[str, list[str]], skill_details: list[RuntimeSkillDetails]

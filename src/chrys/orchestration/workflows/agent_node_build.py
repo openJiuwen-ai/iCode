@@ -423,6 +423,7 @@ async def _build_kernel_node(
         SharedRuntime(
             client=client,
             tools=tools,
+            extensions=extensions,
             providers=providers,
             name=display_name,
             instructions=instructions,

@@ -41,6 +41,7 @@ _PASS_THROUGH_OPTIONAL_KEYS = (
     BASELINE_REPLY_COUNT_KEY,
     HistoryProvider.MISSING_PREFIX_KEY,
     "chrys_mutations",
+    "extension_checkpoint",
     "chrys_workspace_baseline",
     # Session todo list — truthy filter drops empty lists (empty ≡ absent).
     "chrys_todos",
@@ -83,8 +84,8 @@ def deserialize_message(data: dict[str, Any]) -> Message:
     return Message.from_dict(data)
 
 
-def serialized_message_payload(msg: Message) -> str:
-    """Canonical JSON payload string for a message.
+def serialized_message_payload(msg: Message | dict[str, Any]) -> str:
+    """Canonical JSON payload for a live message or its stored representation.
 
     Injected into ``chrys.kernel.LoopRecorder`` as the
     ``message_hasher`` (the kernel package cannot import chrys, so the
@@ -92,7 +93,7 @@ def serialized_message_payload(msg: Message) -> str:
     payload's hash staying stable across equal snapshots.
     """
     return json.dumps(
-        serialize_message(msg),
+        msg if isinstance(msg, dict) else serialize_message(msg),
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,

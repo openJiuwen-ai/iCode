@@ -24,6 +24,7 @@ from chrys.extensions import ToolCall, ToolError, ToolResult
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.tool_execution_stamp import encode_json_like
+from chrys.foundation.tool_result_metadata import tool_output_flags
 
 if TYPE_CHECKING:
     from chrys.service.extensions import BoundToolHook
@@ -154,6 +155,8 @@ def _denied(hook: BoundToolHook, reason: str) -> str:
 
 
 def _withheld(hook: BoundToolHook, reason: str) -> str:
+    if (flags := tool_output_flags.get()) is not None:
+        flags.add("withheld")
     return f"[{_label(hook, 'after_tool')} failed ({reason}), so {APP_DISPLAY_NAME} withheld this result.]"
 
 

@@ -1004,6 +1004,7 @@ async def build_agent(
             SharedRuntime(
                 client=client,
                 name="Chrys",
+                extensions=extensions,
                 instructions=profile.instructions,
                 tools=tools,
                 providers=context_providers,

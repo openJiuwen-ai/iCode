@@ -327,6 +327,7 @@ async def test_whole_segment_answer_text_is_shown_only_once_its_segment_complete
 
     await projector.on_update(_update(first, second))
     assert (projector.exposed, projector.response_exposed) == (False, False)
+    assert not projector.retained_answer_segments()
     # A hosted card starts: the segment before it completes and shows.
     await projector.end_segment()
     assert (projector.exposed, projector.response_exposed) == (True, True)
@@ -340,6 +341,7 @@ async def test_whole_segment_answer_text_is_shown_only_once_its_segment_complete
         ("delta", "1", "answer", "Cut o"),
         ("finished", "1", "answer", "failed"),
     ]
+    assert projector.retained_answer_segments() == {first.additional_properties[ANSWER_SEGMENT_KEY]}
     assert projector.take_unlanded_answer() == (first, second)
 
 
@@ -393,7 +395,9 @@ async def test_a_blocking_response_keeps_the_segments_it_showed(cancelled: bool,
         await ready
 
     # The landed contents, which history may hold already.
-    assert projector.take_unlanded_answer() == ((narration,) if cancelled else (narration, trailing))
+    retained = (narration,) if cancelled else (narration, trailing)
+    assert projector.retained_answer_segments() == {item.additional_properties[ANSWER_SEGMENT_KEY] for item in retained}
+    assert projector.take_unlanded_answer() == retained
     segments = [event.segment_id for event in events if isinstance(event, InvocationContentDelta)]
     assert [content.additional_properties.get(ANSWER_SEGMENT_KEY) for content in (narration, trailing)] == (
         [segments[0], None] if cancelled else segments

@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeSkillDetails
+from chrys.foundation.events.types import AgentRuntimeDetails, AgentRuntimeUpdated, RuntimeSkillDetails
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -114,6 +114,33 @@ class AgentManifest:
             model_profile_fingerprint=result.model_profile_fingerprint,
             runtime_details=copy.deepcopy(result.runtime_details),
             active_profile=copy.deepcopy(result.active_profile),
+        )
+
+    def with_extension_failures(self, failures: Mapping[str, str]) -> AgentManifest:
+        """Drop the unavailable extensions from this installed build's tool catalog."""
+        details = self.runtime_details
+        removed = {tool for name in failures for tool in details.extensions[name].tools}
+        return replace(
+            self,
+            tool_names=tuple(name for name in self.tool_names if name not in removed),
+            tool_kinds=MappingProxyType({name: kind for name, kind in self.tool_kinds.items() if name not in removed}),
+            runtime_details=replace(
+                details,
+                extensions={name: value for name, value in details.extensions.items() if name not in failures},
+                extension_failures={**details.extension_failures, **failures},
+            ),
+        )
+
+    def runtime_update(self, session_id: str | None) -> AgentRuntimeUpdated:
+        """A detached event for the current runtime catalog."""
+        return AgentRuntimeUpdated(
+            session_id=session_id,
+            model_profile_id=self.runtime_details.model.profile_id,
+            max_context_tokens=self.runtime_details.model.max_context_tokens,
+            tool_names=list(self.tool_names),
+            skill_names=list(self.skill_names),
+            memory_files=list(self.memory_files),
+            runtime_details=copy.deepcopy(self.runtime_details),
         )
 
     def with_skill_refresh(

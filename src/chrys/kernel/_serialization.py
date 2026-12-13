@@ -15,7 +15,7 @@ from collections.abc import Mapping, MutableMapping
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 from enum import Enum
-from typing import Any, ClassVar, Protocol, TypeVar, runtime_checkable
+from typing import Any, ClassVar, Protocol, TypeGuard, TypeVar, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,15 @@ class SerializationProtocol(Protocol):
         ...
 
 
+_JSON_BUILTINS = (str, int, float, bool, type(None), list, dict)
+
+
+def _has_serializer(value: Any) -> TypeGuard[SerializationProtocol]:
+    # Protocol checks inspect attributes on every field of every saved message.
+    # Only exact builtins can skip the check: subclasses may define their own codec.
+    return type(value) not in _JSON_BUILTINS and isinstance(value, SerializationProtocol)
+
+
 def is_serializable(value: Any) -> bool:
     """Check if a value is JSON serializable.
 
@@ -89,7 +98,7 @@ def is_serializable(value: Any) -> bool:
         that implement ``SerializationProtocol`` require conversion via ``to_dict()``
         before JSON serialization.
     """
-    return isinstance(value, (str, int, float, bool, type(None), list, dict))
+    return isinstance(value, _JSON_BUILTINS)
 
 
 class SerializationMixin:
@@ -165,14 +174,14 @@ class SerializationMixin:
                 if exclude_none and value is None:
                     continue
                 # Recursively serialize SerializationProtocol objects
-                if isinstance(value, SerializationProtocol):
+                if _has_serializer(value):
                     result[key] = value.to_dict(exclude=exclude, exclude_none=exclude_none)
                     continue
                 # Handle lists containing SerializationProtocol objects
                 if isinstance(value, list):
                     value_as_list: list[Any] = []
                     for item in value:  # pyright: ignore[reportUnknownVariableType]
-                        if isinstance(item, SerializationProtocol):
+                        if _has_serializer(item):
                             value_as_list.append(item.to_dict(exclude=exclude, exclude_none=exclude_none))
                             continue
                         if is_serializable(item):
@@ -190,7 +199,7 @@ class SerializationMixin:
                     serialized_dict: dict[str, Any] = {}
                     for raw_key, v in value.items():  # pyright: ignore[reportUnknownVariableType]
                         dict_key = str(raw_key)  # pyright: ignore[reportUnknownArgumentType]
-                        if isinstance(v, SerializationProtocol):
+                        if _has_serializer(v):
                             serialized_dict[dict_key] = v.to_dict(exclude=exclude, exclude_none=exclude_none)
                             continue
                         # Convert datetime objects to strings

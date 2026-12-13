@@ -27,6 +27,7 @@ from chrys.foundation.platform.files import (
 from chrys.foundation.text.mentions import format_file_mention, iter_mention_tokens
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+from chrys.service.extension_state import HistoryEdit
 from chrys.service.mutations.snapshot_files import rollback_snapshot_paths
 from chrys.service.session.side_questions import BTW_FILE_NAME, load_side_questions, write_side_questions
 from chrys.service.session.sub_agent_logs import (
@@ -545,11 +546,13 @@ class SessionForkMixin:
             meta["parent_session_id"] = new_session_id
             state = envelope.get("state")
             if runner == "kernel" and isinstance(state, dict):
+                edit = HistoryEdit(state)
                 cls._rewrite_clipboard_mentions_in_state(
                     state,
                     parent_clipboard_root=parent_clipboard_root,
                     fork_clipboard_root=fork_clipboard_root,
                 )
+                edit.commit(state)
             try:
                 serialized = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False)
             except ValueError:
@@ -657,6 +660,9 @@ class SessionForkMixin:
             # rollback here name a range that never existed, so they are
             # cleared. The turns themselves carry over — the fork inherits the
             # conversation — restated with the session that first ran them.
+            # Validate before assigning legacy IDs or relocating attachments.
+            # Both edits preserve the turn the extension observed.
+            edit = HistoryEdit(state)
             item_ids = []
             for message in cls._user_messages(state):
                 props = message.get("additional_properties")
@@ -670,6 +676,7 @@ class SessionForkMixin:
                 parent_clipboard_root=parent_clipboard_root,
                 fork_clipboard_root=fork_clipboard_root,
             )
+            edit.commit(state)
 
     @staticmethod
     def _user_messages(state: dict[str, Any]) -> Iterator[dict[str, Any]]:

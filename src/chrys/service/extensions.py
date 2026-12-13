@@ -46,6 +46,7 @@ from chrys.foundation.i18n import msg
 from chrys.foundation.models.invocations import current_invocation_origin
 from chrys.foundation.platform import get_platform
 from chrys.foundation.tool_kinds import EXTENSION_ID_PATTERN, extension_kind
+from chrys.service.extension_runtime import BoundRuntime
 
 if TYPE_CHECKING:
     from chrys.extensions import ContextDeclaration, ToolDeclaration, ToolHookDeclaration
@@ -297,6 +298,7 @@ class BoundExtension:
     contexts: list[BoundContext]
     before_tool_hooks: list[BoundToolHook]
     after_tool_hooks: list[BoundToolHook]
+    runtime: BoundRuntime | None = None
 
     @property
     def details(self) -> RuntimeExtensionDetails:
@@ -312,12 +314,26 @@ class BoundExtension:
 def bind_extension(extension_id: str, extension: Extension, build: ToolBuild) -> BoundExtension:
     """Everything the extension declares, bound for one agent build."""
     fields = _context_fields(extension_id, build)
+    runtime = None
+    factory = extension.runtime_factory
+    if factory is not None or extension.observers:
+        runtime = BoundRuntime(
+            extension_id,
+            factory,
+            context=ToolContext(**fields),
+            observers=extension.observers,
+            required=bool(extension.before_tool_hooks or extension.after_tool_hooks),
+            tool_names=tuple(tool.name for tool in extension.tools),
+        )
 
     def invocation_fields() -> dict[str, Any]:
         origin = current_invocation_origin.get()
-        if origin is None:
-            return fields
-        return {**fields, "invocation_type": origin.kind, "invocation_id": origin.invocation_id}
+        return {
+            **fields,
+            "runtime": runtime.instance() if runtime is not None else None,
+            "invocation_type": origin.kind if origin else None,
+            "invocation_id": origin.invocation_id if origin else None,
+        }
 
     def turn_context(prompt: str) -> TurnContext:
         return TurnContext(prompt=prompt, **invocation_fields())
@@ -326,6 +342,7 @@ def bind_extension(extension_id: str, extension: Extension, build: ToolBuild) ->
         return ToolContext(**invocation_fields())
 
     return BoundExtension(
+        runtime=runtime,
         tools=[_bind(extension_id, declaration, tool_context, build.session_dir) for declaration in extension.tools],
         contexts=[
             BoundContext(extension_id, declaration, build.agent_name, build.session_id or None, turn_context)

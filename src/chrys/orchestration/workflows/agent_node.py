@@ -54,7 +54,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.hosted_tools import HostedToolStatus
 from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
-from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
+from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.trajectory.context import TRAJECTORY_CONTEXT_KWARG, TrajectoryContext, workflow_node_actor
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
@@ -85,6 +85,7 @@ from chrys.orchestration.invoker.evidence import InvocationEvidence
 from chrys.orchestration.invoker.kernel import KernelConversation
 from chrys.orchestration.invoker.origin import BoundEmitter
 from chrys.orchestration.invoker.resources import Conversation, PassResources, PreparedAgent
+from chrys.orchestration.invoker.runtime import prepare_extensions
 from chrys.orchestration.workflows.agent_archive import CoalescedCheckpoint
 from chrys.orchestration.workflows.agent_node_build import (
     AcpNodeParts,
@@ -410,19 +411,22 @@ class WorkflowAgentShell:
                 **self._parts.run_kwargs.get("client_kwargs", {}),
                 TRAJECTORY_CONTEXT_KWARG: trajectory_context,
             }
+        intent = self._next_intent(backend)
         if isinstance(self._parts, KernelNodeParts):
-            # Once per run of the node, as its other reminders: a later attempt keeps their text, so the opener its
-            # kept work follows renders as first sent. Before the deadline starts, each under its own timeout: a
-            # deadline that cancelled them would cancel the run, not time the node out. The pass task inherits the
-            # turn they fill.
-            with current_invocation_origin.set(self.origin):
-                warnings = await self._parts.reminder.refresh_extension_context(prompt, keep=True)
+            if intent is RunIntent.FRESH:
+                await self._prepare_fresh_pass(self._parts)
+            # Prepare outside the pass deadline. A resumed pass keeps the original reminders.
+            warnings = await prepare_extensions(
+                self._parts.backend.owner, self.origin, self._parts.reminder, prompt, keep=True
+            )
             for warning in warnings:
                 await self._resources.bus.publish(warning)
             if self._abort_cause is not None or not self._activation_latch.is_valid:
                 return AgentAttemptResult("cancelled")
         # The pass's begin() withdraws what the retry input dropped, once its views carry the transcript on.
-        request, self._withdrawn = self._next_request(backend)
+        request, self._withdrawn = self._next_request(backend, intent)
+        if self._withdrawn and isinstance(self._parts, KernelNodeParts) and self._parts.backend.owner.extension_scope:
+            await self._parts.backend.owner.extension_scope.withdraw(self.origin, self._withdrawn)
         self._passes += 1
         run_task = asyncio.create_task(self._pass(backend, request))
         self._run_task = run_task
@@ -697,28 +701,43 @@ class WorkflowAgentShell:
 
     # ------------------------------------------------------------------ passes
 
-    def _next_request(self, backend: KernelConversation | AcpConversation) -> tuple[RunRequest, tuple[str, ...]]:
-        """Resume what the last pass left: its live ticket, its repaired history, or nothing after a success.
+    def _next_intent(self, backend: KernelConversation | AcpConversation) -> RunIntent:
+        """Choose once for both extension preparation and request construction."""
+        if self._ticket is not None and (
+            isinstance(backend, AcpConversation) or backend.continuation_is_live(self._ticket, self.origin)
+        ):
+            return RunIntent.RETRY
+        if isinstance(backend, KernelConversation) and self._resume:
+            return RunIntent.CONTINUE
+        return RunIntent.FRESH
 
-        Also names the segments of the answer the retry input dropped from history to ask for it again.
-        """
-        ticket, self._ticket = self._ticket, None
-        if isinstance(backend, AcpConversation):
-            # Every ACP pass runs a new session from the prompt; a ticket only names the failed one.
-            intent = RunIntent.RETRY if ticket is not None else RunIntent.FRESH
-            return RunRequest(self._seed_input(), intent, self.origin, ticket), ()
-        history = self._require_kernel_parts().history
-        if ticket is not None and backend.continuation_is_live(ticket, self.origin):
-            messages, withdrawn = history.retry_input(self._seed_input)
-            return RunRequest(messages, RunIntent.RETRY, self.origin, ticket), withdrawn
-        if self._resume:
-            messages, withdrawn = history.retry_input(self._seed_input)
-            return RunRequest(messages, RunIntent.CONTINUE, self.origin, None), withdrawn
-        # A completed body is run again from the prompt when a later phase of its attempt failed.
+    async def _prepare_fresh_pass(self, parts: KernelNodeParts) -> None:
         self._drop_continuation_token()
-        if self._passes:
-            backend.history_state = {}  # a fresh pass starts from the prompt, not from a stale transcript
-        return RunRequest(self._seed_input(), RunIntent.FRESH, self.origin, None), ()
+        if not self._passes:
+            return
+        # An outgoing edge can fail after the body completed. Retire both the
+        # transcript and its recovery buffers before any cancellable setup:
+        # even an attempt that fails before begin() writes a terminal archive.
+        parts.backend.restart_history()
+        parts.history.recorder.reset()
+        self._active_run_input = []
+        self._pass_start_index = 0
+        scope = parts.backend.owner.extension_scope
+        if scope is not None:
+            await scope.restart()
+        parts.reminder.prepare_turn()
+
+    def _next_request(
+        self, backend: KernelConversation | AcpConversation, intent: RunIntent
+    ) -> tuple[RunRequest, tuple[str, ...]]:
+        """Consume the ticket and repair retry input only after preparation succeeds."""
+        ticket, self._ticket = self._ticket, None
+        if isinstance(backend, KernelConversation) and intent is not RunIntent.FRESH:
+            messages, withdrawn = self._require_kernel_parts().history.retry_input(self._seed_input)
+        else:
+            # ACP starts a new session from the prompt even when retrying a failed transport.
+            messages, withdrawn = self._seed_input(), ()
+        return RunRequest(messages, intent, self.origin, ticket if intent is RunIntent.RETRY else None), withdrawn
 
     async def _project(self, outcome: InvocationOutcome, *, timeout: float | None) -> AgentAttemptResult:
         self._evidence = self._evidence.add(outcome.effects)

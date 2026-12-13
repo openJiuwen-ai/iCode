@@ -113,6 +113,9 @@ class TurnFinalizer:
         )
         self._clear_parent_sub_agent_state()
         self._apply_terminal_history_state(failed=failed, interrupted=interrupted)
+        edit, self._turn_state.extension_edit = self._turn_state.extension_edit, None
+        if failed and edit is not None:
+            edit.commit(self._history.state)
         turn_close_cancelled = await self._record_trajectory_turn_finished(failed=failed, interrupted=interrupted)
         response_outcome = "partial"
         drained_scopes: list[str] = []

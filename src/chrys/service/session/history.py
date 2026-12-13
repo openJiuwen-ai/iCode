@@ -60,6 +60,7 @@ from chrys.kernel.exchanges import (
     pair_results,
 )
 from chrys.kernel.images import is_image_content
+from chrys.service import extension_state
 from chrys.service.agent_middleware.events.tool_events import ToolBatchRecord
 from chrys.service.agent_middleware.injection import ConsumedInjection
 from chrys.service.session.message_metadata import (
@@ -365,6 +366,17 @@ class FreshTurnCleanup:
     retained_other_records: bool = False
 
 
+def _trailing_marker_start(messages: Sequence[Message]) -> int:
+    end = len(messages)
+    while (
+        end
+        and messages[end - 1].additional_properties.get(HistoryMarkerKind.KEY)
+        in HistoryMarkerKind.SESSION_COUNT_EXCLUDED
+    ):
+        end -= 1
+    return end
+
+
 def _user_item_ids(messages: Sequence[Message]) -> tuple[str, ...]:
     """The occurrence ids of the user messages in *messages*, in order."""
     item_ids: list[str] = []
@@ -524,6 +536,23 @@ class SessionHistoryManager:
         """Check if history ends with error/interrupted markers."""
         return self.trailing_status_marker() is not None
 
+    def _trim_turn_tail(self, start: int, *, keep_turn_markers: bool = False) -> tuple[str, ...]:
+        """Apply a fresh-turn or retry edit and keep its extension snapshot in sync."""
+        state = self.state
+        messages = self.messages
+        tail = messages[start:]
+        turns = [m for m in tail if m.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN]
+        retained = turns if keep_turn_markers else []
+        if len(tail) == len(retained):
+            return ()
+
+        removed = _user_item_ids(tail)
+        extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed)
+        messages[start:] = retained
+        if turns and not keep_turn_markers:
+            state["turn_counter"] = max(0, state.get("turn_counter", 0) - len(turns))
+        return removed
+
     def remove_trailing_markers(self) -> None:
         """Remove interrupted/error/awaiting markers and turn markers from end of history.
 
@@ -548,16 +577,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list):
             return
-        # SessionHistoryManager is the sole writer and stores kernel Messages.
-        typed_messages = cast("list[Message]", messages)
-        while typed_messages:
-            chrys_kind = typed_messages[-1].additional_properties.get(HistoryMarkerKind.KEY)
-            if chrys_kind in HistoryMarkerKind.SESSION_COUNT_EXCLUDED:
-                if chrys_kind == HistoryMarkerKind.TURN:
-                    state["turn_counter"] = max(0, state.get("turn_counter", 0) - 1)
-                typed_messages.pop()
-            else:
-                break
+        self._trim_turn_tail(_trailing_marker_start(messages))
 
     # ------------------------------------------------------------------
     # Sub-agent pause marker
@@ -644,13 +664,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list) or not messages:
             return FreshTurnCleanup()
-        end = len(messages)
-        while (
-            end
-            and messages[end - 1].additional_properties.get(HistoryMarkerKind.KEY)
-            in HistoryMarkerKind.SESSION_COUNT_EXCLUDED
-        ):
-            end -= 1
+        end = _trailing_marker_start(messages)
         start = current_turn_start(messages[:end])
         region = messages[start:end]
         has_work = any(
@@ -663,19 +677,11 @@ class SessionHistoryManager:
             for message in region
         )
         if not has_work and not other_records_present and any(opens_turn(message) for message in region):
-            removed_markers = sum(
-                message.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN
-                for message in messages[end:]
-            )
-            removed_item_ids = _user_item_ids(messages[start:])
-            del messages[start:]
-            state["turn_counter"] = max(0, state.get("turn_counter", 0) - removed_markers)
-            return FreshTurnCleanup(retired_previous_turn=True, removed_item_ids=removed_item_ids)
+            return FreshTurnCleanup(retired_previous_turn=True, removed_item_ids=self._trim_turn_tail(start))
 
         # A retry's unanswered guidance belongs to this turn, but is not work
         # for the next prompt to inherit. Keep the opener even when malformed
         # old histories lack its marker.
-        status_start = end
         # Reasoning after an unanswered note belongs to that note. Scan it
         # with the notes, but keep earlier reasoning that followed real work.
         tail = end
@@ -690,14 +696,8 @@ class SessionHistoryManager:
                 tail -= 1
             else:
                 break
-        removed_item_ids = _user_item_ids(messages[end:status_start])
-        state["messages"] = messages[:end] + [
-            message
-            for message in messages[status_start:]
-            if message.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN
-        ]
         return FreshTurnCleanup(
-            removed_item_ids=removed_item_ids,
+            removed_item_ids=self._trim_turn_tail(end, keep_turn_markers=True),
             retained_other_records=not has_work and other_records_present,
         )
 

@@ -220,6 +220,7 @@ class StreamObserver(Protocol):
 
     async def on_update(self, update: AgentResponseUpdate) -> None: ...
     async def on_retry_boundary(self) -> None: ...
+    def retained_answer_segments(self) -> frozenset[str]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -618,6 +619,10 @@ class AttemptRunner:
         self._retry_boundary = recipe.retry_boundary
         self._blocking_call_timing = recipe.blocking_call_timing
         self._before_attempt = recipe.before_attempt
+
+    def retained_answer_segments(self) -> frozenset[str]:
+        observer = self._stream_observer() if self._stream_observer is not None else None
+        return observer.retained_answer_segments() if observer is not None else frozenset()
 
     async def run(
         self, message: list[Message], run_kwargs: AgentRunKwargs, *, stream: bool, service_side: bool

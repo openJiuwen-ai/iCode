@@ -220,6 +220,9 @@ class SessionWriter:
         # Every persisted item carries its analytics id before the save that
         # first persists it; items created on the normal paths already do.
         ensure_history_item_ids(self._current.loaded.bindings.backend.history_state.get("messages", ()))
+        scope = self._current.loaded.conversation.extension_scope
+        if scope is not None:
+            scope.checkpoint(self._current.loaded.bindings.backend.history_state)
         identity = self.session_identity()
         saved = await self._persistence.save_session(
             identity.session_id,

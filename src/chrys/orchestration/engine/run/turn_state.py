@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.run.bindings import TurnBindings
     from chrys.orchestration.invoker.kernel import KernelConversation
     from chrys.service.agent_middleware.system_reminder import CurrentRunReminderTarget, SystemReminderMiddleware
+    from chrys.service.extension_state import HistoryEdit
     from chrys.service.hooks.operation import HookOperation
 
 
@@ -106,6 +107,7 @@ class TurnRuntimeState:
     shutdown_used_cancel_fallback: bool = False
 
     history_start_index: int = 0
+    extension_edit: HistoryEdit | None = None
 
     cancelled_injection_ids: set[str] = field(default_factory=set)
 
@@ -192,6 +194,7 @@ class TurnRuntimeState:
         self.current_input = CurrentTurnInput()
         self.pass_started_at = None
         self.history_start_index = 0
+        self.extension_edit = None
         self.cancelled_injection_ids.clear()
         self.inflight_injection_ids.clear()
         self.input_operations.invalidate_all("session_ended")

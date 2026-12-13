@@ -9,6 +9,8 @@ import pytest
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import Content, Message
+from chrys.service import extension_state
+from chrys.service.extension_events import ExtensionEvents
 from chrys.service.session.history import SessionHistoryManager
 
 
@@ -30,6 +32,102 @@ def _guidance(item_id: str = "guidance") -> Message:
 
 def _opener(text: str, item_id: str = "opener") -> Message:
     return Message("user", [text], additional_properties={ANALYTICS_ITEM_ID_KEY: item_id})
+
+
+def test_retry_carries_pending_input_withdrawals_across_marker_cleanup() -> None:
+    manager = _history([_opener("original"), Message("assistant", ["partial"]), _guidance()])
+    events = ExtensionEvents({})
+    events.history.accept("opener")
+    events.history.accept("guidance")
+    extension_state.checkpoint(manager.state, {}, events)
+
+    manager.prepare_fresh_turn()
+    manager.remove_trailing_markers()
+
+    record = extension_state.restore(manager.state)
+    assert record["inputs"] == ["opener"]
+    assert record["withdrawn_inputs"] == ["guidance"]
+    assert record["version"] == events.version
+
+
+def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
+    manager = _history([_opener("original"), Message("assistant", ["partial"]), _guidance(), _guidance("pending")])
+    events = ExtensionEvents({})
+    live = events.history
+    live.retain("pending")
+    live.accept("guidance")
+    live.retain("guidance")
+    live.record_answer("a", "reply")
+    live.record_answer("b", "reply")
+    live.record_answer("c", "other")
+    extension_state.checkpoint(manager.state, {}, events)
+
+    live.withdraw(("b",), inputs=("guidance", "pending"))
+    live.withdraw(("a",))
+    manager.prepare_fresh_turn()
+    edit = extension_state.HistoryEdit(manager.state)
+    edit.withdrawn_segments = ("b",)
+    edit.commit(manager.state)
+    saved = extension_state.EventHistory.load(extension_state.restore(manager.state))
+
+    assert saved.snapshot() == live.snapshot()
+    assert saved.snapshot()["answers"] == {"c": "other"}
+    assert not saved.take_pending()
+    assert saved.drain_withdrawals() == live.drain_withdrawals() == ("guidance", "reply")
+    assert not saved.drain_withdrawals()
+
+
+def test_tail_edit_hashes_the_live_prefix_once_and_rejects_in_place_changes(monkeypatch) -> None:
+    from chrys.service.state import serializers
+
+    manager = _history([_opener("drop")])
+    events = ExtensionEvents({})
+    extension_state.checkpoint(manager.state, {}, events)
+    prefix = manager.messages[0]
+    original = serializers.serialized_message_payload
+    visits = []
+
+    def count(message):
+        if message is prefix:
+            visits.append(message)
+        return original(message)
+
+    monkeypatch.setattr(serializers, "serialized_message_payload", count)
+    manager.remove_trailing_markers()
+    assert len(visits) == 1
+    assert extension_state.restore(manager.state)["version"] == events.version
+
+    manager.insert_interrupted_marker()
+    extension_state.checkpoint(manager.state, {}, events)
+    prefix.additional_properties["changed"] = True
+    manager.remove_trailing_markers()
+    assert extension_state.STATE_KEY not in manager.state
+
+
+def test_pending_history_edit_cannot_replace_a_newer_checkpoint() -> None:
+    state = {"messages": [_opener("original")]}
+    extension_state.checkpoint(state, {}, ExtensionEvents({}))
+    edit = extension_state.HistoryEdit(state, opening_id="late")
+    newer = ExtensionEvents({})
+    extension_state.checkpoint(state, {}, newer)
+
+    edit.commit(state)
+
+    saved = extension_state.restore(state)
+    assert saved["version"] == newer.version
+    assert not saved["pending_inputs"]
+
+
+def test_retry_cannot_revive_a_snapshot_that_was_already_stale() -> None:
+    manager = SessionHistoryManager()
+    manager.bind({"messages": [_opener("original")]})
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+    manager.insert_interrupted_marker()
+    assert not extension_state.restore(manager.state)
+
+    manager.remove_trailing_markers()
+
+    assert not extension_state.restore(manager.state)
 
 
 @pytest.mark.parametrize("thought", [False, True])

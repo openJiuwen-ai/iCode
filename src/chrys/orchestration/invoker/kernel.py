@@ -26,8 +26,11 @@ from chrys.foundation.models.execution_validity import (
 )
 from chrys.foundation.models.invocations import InvocationOrigin, PassHandle
 from chrys.foundation.retry import HistorySnapshot
+from chrys.foundation.tool_result_metadata import tool_output_flags
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.kernel import AgentResponse, AgentSession, LoopRecorder
+from chrys.kernel.observation import current_observer, deliver_accepted
+from chrys.service.extension_runtime import current_extension_scope
 from chrys.service.tools.background import TaskScope, current_scope
 
 from .attempts import AgentRunKwargs, AttemptRunner, AttemptTaskHandle
@@ -312,9 +315,17 @@ class KernelConversation:
 
     @history_state.setter
     def history_state(self, value: dict[str, Any]) -> None:
-        self.invalidate_continuation()
         self.session.clear_service_prefix()
         self.session.clear_response_continuation()
+        self._replace_history(value)
+
+    def restart_history(self) -> None:
+        """Start from scratch. A stored session handle cannot outlive its discarded prefix."""
+        self.session.invalidate_service_state()
+        self._replace_history({})
+
+    def _replace_history(self, value: dict[str, Any]) -> None:
+        self.invalidate_continuation()
         self.cancel_context_delivery()
         self.session.state["chrys_history"] = value
 
@@ -337,6 +348,8 @@ class KernelConversation:
         if task is None:
             raise RuntimeError("Running a conversation requires an asyncio task.")
         self.validate(request)
+        if self.owner.extension_scope is not None and not self.owner.extension_scope.active:
+            raise RuntimeError("Extension runtimes must be activated before running a pass")
         self.invalidate_continuation()
         if request.intent is RunIntent.FRESH:
             self.session.clear_response_continuation()
@@ -363,6 +376,15 @@ class KernelConversation:
         unbind = self.owner.bind_pass(active)
         self._active = active
         validity_token = current_execution_validity.set(validity_latch.validity)
+        scope = self.owner.extension_scope
+        events = scope.events if scope is not None and request.origin.kind != "side_question" else None
+        if scope is not None:
+            scope.running = True
+        observer_token = current_observer.set((self.session, events) if events is not None else None)
+        extension_token = current_extension_scope.set(scope)
+        # A child pass may run inside an observed parent tool. Its own output
+        # truncation and redaction must not mark the parent's result.
+        output_token = tool_output_flags.set(None)
         origin_token = current_invocation_origin.set(request.origin)
         invocation_token = invocation_routing_key.set(invocation_id)
         # The tool calls of this pass start background commands for, and sleep on those of, this agent.
@@ -377,6 +399,9 @@ class KernelConversation:
                     if self._recorder is not None:
                         self._recorder.reset()
                     await self._observer.begin(request, active.resources)
+                    if events is not None and active.cause is None:
+                        history = self.history_state.get("messages", ())
+                        await deliver_accepted(events.begin(request.messages, history=history))
                     if active.cause is None:
                         run_kwargs = self._run_kwargs()
                         middleware = run_kwargs.get("middleware")
@@ -397,6 +422,8 @@ class KernelConversation:
                                 run_kwargs.pop("middleware", None)
                             else:
                                 run_kwargs["middleware"] = middleware
+                            if events is not None:
+                                await events.settle_pending(self._attempts.retained_answer_segments)
                         await self._observer.succeeded(response)
                 except asyncio.CancelledError as exc:
                     cancellation = exc
@@ -416,6 +443,8 @@ class KernelConversation:
                     if cancellation is None:
                         active.cause = active.cause or self._observer.abort_cause()
                     await self._observer.finished()
+                    if events is not None:
+                        await events.flush_changes()
                     if cancellation is None:
                         active.cause = active.cause or self._observer.abort_cause()
             except asyncio.CancelledError as exc:
@@ -489,6 +518,11 @@ class KernelConversation:
                 active.close_cancelled = False
             current_execution_validity.reset(validity_token)
             current_invocation_origin.reset(origin_token)
+            if scope is not None:
+                scope.running = False
+            current_observer.reset(observer_token)
+            tool_output_flags.reset(output_token)
+            current_extension_scope.reset(extension_token)
             invocation_routing_key.reset(invocation_token)
             current_scope.reset(scope_token)
             unbind()
