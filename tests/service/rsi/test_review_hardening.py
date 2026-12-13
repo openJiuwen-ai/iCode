@@ -39,6 +39,9 @@ def test_safe_relpath_under_refuses_escape(tmp_path: Path) -> None:
         safe_relpath_under(root, "../outside")
     with pytest.raises(ValueError):
         safe_relpath_under(root, "C:/abs")
+    for bad_rel in (".", "./", "a/./b", "a//b", "a/"):
+        with pytest.raises(ValueError):
+            safe_relpath_under(root, bad_rel)
     nested = safe_relpath_under(root, "a/b.txt")
     assert nested == (root / "a" / "b.txt").resolve()
 

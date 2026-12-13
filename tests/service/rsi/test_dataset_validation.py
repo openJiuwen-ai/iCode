@@ -43,6 +43,10 @@ def _validate(tmp_path: Path, expect: dict[str, object]) -> dict[str, object]:
         ({"files_exist": ["a\\b.txt", "a/b.txt"]}, "twice"),
         ({"file_contains": {"a\\b.txt": ["x"], "a/b.txt": ["y"]}}, "twice"),
         ({"file_equals": {"a\\b.txt": "x", "a/b.txt": "y"}}, "twice"),
+        ({"files_exist": ["."]}, "path is invalid"),
+        ({"files_exist": ["./"]}, "path is invalid"),
+        ({"files_exist": ["a/./b.txt"]}, "path is invalid"),
+        ({"files_exist": ["a//b.txt"]}, "path is invalid"),
     ],
 )
 def test_validate_rejects_checks_that_cannot_judge(tmp_path: Path, expect: dict[str, object], reason: str) -> None:
