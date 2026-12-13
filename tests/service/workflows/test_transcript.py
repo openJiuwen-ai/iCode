@@ -47,3 +47,46 @@ def test_only_missing_artifact_errors_are_suppressed(
         with pytest.raises(SecureFileError) as caught:
             reader(tmp_path, "node@iter#1", 1)
         assert caught.value is failure
+
+
+def test_read_node_transcript_rejects_bool_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    envelope = {
+        "meta": {
+            "record_type": "workflow_node_session",
+            "activation_id": "node@iter#1",
+            "attempt": True,
+            "runner": "kernel",
+            "status": "completed",
+        },
+        "state": {"messages": []},
+    }
+    monkeypatch.setattr(
+        transcript_module,
+        "read_json_object",
+        create_autospec(transcript_module.read_json_object, return_value=envelope),
+    )
+    with pytest.raises(ValueError, match="identity"):
+        read_node_transcript(tmp_path, "node@iter#1", 1)
+
+
+@pytest.mark.parametrize("acp_state", [{"translated_updates": []}, {"translated_updates": [], "prompt": 123}])
+def test_read_node_transcript_rejects_missing_or_non_str_acp_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acp_state: dict[str, object]
+) -> None:
+    envelope = {
+        "meta": {
+            "record_type": "workflow_node_session",
+            "activation_id": "node@iter#1",
+            "attempt": 1,
+            "runner": "acp",
+            "status": "completed",
+        },
+        "acp_state": acp_state,
+    }
+    monkeypatch.setattr(
+        transcript_module,
+        "read_json_object",
+        create_autospec(transcript_module.read_json_object, return_value=envelope),
+    )
+    with pytest.raises(ValueError, match="Invalid workflow agent transcript"):
+        read_node_transcript(tmp_path, "node@iter#1", 1)
