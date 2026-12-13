@@ -19,7 +19,10 @@ from chrys.service.session.sub_agent_logs import (
     SUB_AGENT_TRANSCRIPT_OCCURRENCE_IDENTITY,
     sessions_dir,
 )
-from chrys.service.session.sub_agent_transcript import load_persisted_sub_agent_transcript
+from chrys.service.session.sub_agent_transcript import (
+    load_persisted_sub_agent_transcript,
+    project_agent_transcript,
+)
 
 
 async def test_load_kernel_sub_agent_transcript_uses_canonical_messages(tmp_path: Path) -> None:
@@ -874,3 +877,36 @@ async def test_load_acp_sub_agent_transcript_preserves_reused_tool_call_id_occur
 @pytest.mark.parametrize("log_file", ["../escape.json", "nested/file.json", ".hidden.json"])
 async def test_load_sub_agent_transcript_rejects_unsafe_basename(tmp_path: Path, log_file: str) -> None:
     assert await load_persisted_sub_agent_transcript(tmp_path, log_file) is None
+
+
+@pytest.mark.parametrize("bad_status", [["completed"], {"status": "completed"}])
+def test_project_agent_transcript_handles_unhashable_meta_status(bad_status: object) -> None:
+    transcript = project_agent_transcript(
+        {
+            "meta": {"runner": "kernel", "status": bad_status},
+            "state": {"messages": []},
+        }
+    )
+    assert transcript is not None
+    assert transcript.terminal_audit is False
+    assert transcript.includes_final_message is False
+
+
+def test_project_agent_transcript_ignores_bool_attempt_in_acp_updates() -> None:
+    transcript = project_agent_transcript(
+        {
+            "meta": {"runner": "acp", "status": "completed"},
+            "acp_state": {
+                "successful_attempt": 1,
+                "translated_updates": [
+                    {
+                        "attempt": True,
+                        "kind": "text",
+                        "text": "forged bool attempt",
+                    }
+                ],
+            },
+        }
+    )
+    assert transcript is not None
+    assert transcript.represented_result_fingerprints == frozenset()
