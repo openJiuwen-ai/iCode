@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from chrys.extensions import ObserverDeclaration, RuntimeDeclaration, ToolContext
     from chrys.foundation.events.types import Warning
     from chrys.foundation.models.invocations import InvocationOrigin
+    from chrys.service.extension_model import ExtensionModels
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,7 @@ class ExtensionScope:
         self.active = False
         self._closed = False
         self.events: ExtensionEvents | None = None
+        self.models: ExtensionModels | None = None
         self.handoff = ExtensionHandoff()
         self.running = False
         self._restart = False

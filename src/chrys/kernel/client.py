@@ -28,6 +28,7 @@ from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.trajectory.context import TRAJECTORY_EXCHANGE_KWARG, ExchangeTrace, side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
 
+from ._content import normalize_stream_usage
 from ._serialization import SerializationMixin, make_json_safe
 from ._types import ChatResponse, ChatResponseUpdate, Message, ResponseStream, validate_chat_options
 from .context_delivery import ATTEMPT_KEY, ContextAttempt, ContextMessages
@@ -719,6 +720,22 @@ def _prepare_provider_request_messages(
     return wire_messages
 
 
+class CallUsage:
+    """Latest non-null provider counters for one request, even when the stream ends early."""
+
+    def __init__(self) -> None:
+        self.details: Mapping[str, Any] | None = None
+
+    def capture(self, details: Mapping[str, Any] | None) -> None:
+        if details:
+            self.details = normalize_stream_usage([self.details or {}, details])
+
+    def observe(self, update: ChatResponseUpdate) -> None:
+        for part in update.contents:
+            if part.type == "usage":
+                self.capture(part.usage_details)
+
+
 class _ClientLastWordsCompleter:
     """``LastWordsCompleter`` bound to one ``get_response`` invocation.
 
@@ -1042,6 +1059,35 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
                 exchange_trace.operation_id if isinstance(exchange_trace, ExchangeTrace) else None
             ),
         )
+
+    async def auxiliary_response(
+        self,
+        messages: Sequence[Message],
+        *,
+        options: Mapping[str, Any],
+        stream: bool,
+        usage: CallUsage,
+    ) -> ChatResponse[Any]:
+        """One foreground request on this transport without a session, middleware or tool loop."""
+        from chrys.foundation.util.chrys_headers import RequestRole
+
+        from .compaction import internal_side_call_scope
+
+        with internal_side_call_scope(), side_call_scope(ActorRole.EXTENSION):
+            result = self._inner_get_response(
+                messages=_prepare_provider_request_messages(messages),
+                stream=stream,
+                options=options,
+                _chrys_request_role=RequestRole.EXTENSION,
+            )
+            if _is_chat_response_stream(result):
+                return await result.with_transform_hook(usage.observe).get_final_response()
+            response = await result
+            return (
+                await response.with_transform_hook(usage.observe).get_final_response()
+                if isinstance(response, ResponseStream)
+                else response
+            )
 
     def _normalize_wire_inputs(
         self,

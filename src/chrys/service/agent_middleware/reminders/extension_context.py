@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING
 from chrys.extensions import CONTEXT_MAX_TOKENS
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.tool_output import truncate_output
+from chrys.service.extension_callbacks import extension_callback
+from chrys.service.extension_model import model_context
 from chrys.service.extension_runtime import current_extension_scope
 from chrys.service.extensions import EXTENSION_CATALOG_PREFIX, context_failed_warning
 
@@ -67,7 +69,11 @@ class ExtensionContextSource:
         timeout = asyncio.timeout(declaration.timeout)
         try:
             async with timeout:
-                text = await declaration.func(context.turn_context(prompt))
+                with (
+                    extension_callback(),
+                    model_context(context.turn_context(prompt), context.extension_id, "context") as ctx,
+                ):
+                    text = await declaration.func(ctx)
         except Exception as exc:
             failure = (
                 f"it took longer than {declaration.timeout:g} seconds"

@@ -34,6 +34,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n import msg
 from chrys.foundation.models.execution import ExecutionSnapshot
+from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.execution import (
     BARE_RETRY,
@@ -1168,7 +1169,8 @@ class TurnCoordinator:
             if loaded is not None and cleanup.removed_item_ids:
                 scope = loaded.conversation.extension_scope
                 if scope is not None:
-                    await scope.withdraw(loaded.bindings.inputs.origin, inputs=cleanup.removed_item_ids)
+                    with trajectory_scope(self._trajectory_recorder.context()):
+                        await scope.withdraw(loaded.bindings.inputs.origin, inputs=cleanup.removed_item_ids)
             # Snapshot capture reads disk, so commit the cleaned boundary first.
             saved = await self._writer.save_current_session(raise_on_error=True)
             if cleanup.retired_turn is not None:

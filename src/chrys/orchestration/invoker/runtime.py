@@ -26,6 +26,7 @@ from chrys.service.context.compaction.last_words import LastWordsGenerator
 from chrys.service.context.compaction.last_words_state import LastWordsState
 from chrys.service.context.manager import ContextManager
 from chrys.service.context.providers.documentation import DocumentationProvider
+from chrys.service.extension_model import ExtensionModels
 from chrys.service.extension_runtime import current_extension_scope
 from chrys.service.vision import image_stub_middleware_for_model
 
@@ -308,6 +309,13 @@ def create_runtime(
     )
     if shared.extensions is not None and shared.extensions.details:
         scope = shared.extensions.new_scope(agent.default_options["tools"])
+        if callable(getattr(shared.client, "auxiliary_response", None)):
+            scope.models = ExtensionModels(
+                shared.client,
+                recipe.context["profile"],
+                recipe.context.get("service_context_default_options"),
+                recipe.last_words.get("report_usage"),
+            )
         owner.own(scope.aclose)
         owner.extension_scope = scope
     return owner.retain(

@@ -34,10 +34,10 @@ import math
 import re
 import types
 import typing
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypeVar, get_args, get_origin, overload
+from typing import Annotated, Any, Literal, Protocol, TypeVar, get_args, get_origin, overload
 
 __all__ = [
     "ContextState",
@@ -45,8 +45,14 @@ __all__ = [
     "Extension",
     "HistoryChange",
     "InvocationType",
+    "Model",
+    "ModelCompletion",
+    "ModelError",
+    "ModelInfo",
+    "ModelMessage",
     "ModelReply",
     "ModelRequest",
+    "ModelUsage",
     "ObservedCall",
     "ObservedResult",
     "RequestMessage",
@@ -74,6 +80,49 @@ _JSON_SCALARS: tuple[object, ...] = (str, int, float, bool, type(None), Any)
 _FIELD_QUALIFIERS: tuple[object, ...] = (typing.Required, typing.NotRequired, typing.ReadOnly)
 
 ToolFunction = TypeVar("ToolFunction", bound=Callable[..., Awaitable[Any]])
+
+
+class ModelError(Exception):
+    """An auxiliary request was refused or failed. No provider request or credentials are attached."""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelInfo:
+    provider: str
+    model_id: str
+    max_context_tokens: int
+    max_output_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class ModelMessage:
+    role: Literal["user", "assistant"]
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class ModelUsage:
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCompletion:
+    text: str
+    usage: ModelUsage | None
+    truncated: bool = False
+
+
+class Model(Protocol):
+    """A text-only call on the active model, scoped to the invoking callback."""
+
+    @property
+    def info(self) -> ModelInfo: ...
+
+    async def complete(
+        self, messages: Sequence[ModelMessage], *, max_output_tokens: int = 1024, timeout: float = 15
+    ) -> ModelCompletion: ...
 
 
 class ToolError(Exception):
@@ -125,6 +174,8 @@ class ToolContext:
     """The current chat turn, sub-agent call or workflow node activation ID, or None outside an invocation."""
     runtime: Any = field(default=None, repr=False, compare=False)
     """This extension's live instance, or None in its factory and for extensions without a runtime."""
+    model: Model | None = field(default=None, repr=False, compare=False)
+    """Available only inside the current tool or callback when a local model is configured."""
     snapshot: bytes | None = field(default=None, repr=False, compare=False)
     """The saved state supplied to the runtime factory, when available."""
     _data_dir: Callable[[], Path] = field(repr=False, compare=False)
@@ -156,6 +207,7 @@ class ToolContext:
         invocation_type: InvocationType | None = None,
         invocation_id: str | None = None,
         runtime: Any = None,
+        model: Model | None = None,
         snapshot: bytes | None = None,
     ) -> ToolContext:
         """A context for calling a tool directly in a test; it never touches the real iCode folders.
@@ -167,6 +219,7 @@ class ToolContext:
             invocation_type=invocation_type,
             invocation_id=invocation_id,
             runtime=runtime,
+            model=model,
             snapshot=snapshot,
             **_testing_fields(cwd, data_dir, session_data_dir, agent_name, session_id, caller_name),
         )
@@ -193,6 +246,7 @@ class TurnContext(ToolContext):
         invocation_type: InvocationType | None = None,
         invocation_id: str | None = None,
         runtime: Any = None,
+        model: Model | None = None,
         snapshot: bytes | None = None,
     ) -> TurnContext:
         """A context for calling a context function directly in a test, as :meth:`ToolContext.for_testing`."""
@@ -201,6 +255,7 @@ class TurnContext(ToolContext):
             invocation_type=invocation_type,
             invocation_id=invocation_id,
             runtime=runtime,
+            model=model,
             snapshot=snapshot,
             **_testing_fields(cwd, data_dir, session_data_dir, agent_name, session_id, caller_name),
         )

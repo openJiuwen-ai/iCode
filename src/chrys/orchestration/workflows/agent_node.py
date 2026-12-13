@@ -55,7 +55,12 @@ from chrys.foundation.hosted_tools import HostedToolStatus
 from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.models.invocations import InvocationOrigin
-from chrys.foundation.trajectory.context import TRAJECTORY_CONTEXT_KWARG, TrajectoryContext, workflow_node_actor
+from chrys.foundation.trajectory.context import (
+    TRAJECTORY_CONTEXT_KWARG,
+    TrajectoryContext,
+    trajectory_scope,
+    workflow_node_actor,
+)
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.foundation.util.once_close import finish_close
@@ -348,7 +353,13 @@ class WorkflowAgentShell:
             if self._backend is None and (failure := await self._reopen_backend()) is not None:
                 result = AgentAttemptResult("failed", failure=failure)
                 return result
-            result = await self._run(prompt, timeout=timeout, trajectory_context=trajectory_context)
+            if trajectory_context is not None:
+                trajectory_context = trajectory_context.with_actor(
+                    workflow_node_actor(self._resources.session_id, self._invocation_id)
+                )
+            # Preparation, withdrawals and the pass task all belong to this node attempt.
+            with trajectory_scope(trajectory_context):
+                result = await self._run(prompt, timeout=timeout, trajectory_context=trajectory_context)
             return result
         except asyncio.CancelledError:
             raise
@@ -393,10 +404,6 @@ class WorkflowAgentShell:
         if self._abort_cause is not None or not self._activation_latch.is_valid:
             return AgentAttemptResult("cancelled")
         self._prompt = prompt
-        if trajectory_context is not None:
-            trajectory_context = trajectory_context.with_actor(
-                workflow_node_actor(self._resources.session_id, self._invocation_id)
-            )
         if isinstance(self._parts, KernelNodeParts):
             self._parts.trace.context = trajectory_context
         if isinstance(backend, AcpConversation):

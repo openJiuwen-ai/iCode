@@ -227,6 +227,31 @@ Return one update, a list or a tuple. Returning `None` keeps existing targets. C
 
 The optional `display` accepts up to 160 printable characters. Chat shows one line on delivery and stays silent when it is omitted. The TUI prefixes a sub-agent’s update with its name. The headless `InvocationContextUpdate` event and ACP `chrys/context_update` notification include the source, key, version, action and display, with no model-only body. Replaying a delivered version emits no duplicate notice.
 
+### Call the active model
+
+Tools, turn contexts, tool hooks and observers can directly await `ctx.model.complete(...)`. Only the supplied `user` and `assistant` text is sent. Auxiliary requests omit session history, the main prompt and tools, and never trigger extension callbacks. Read `ctx.model.info` for the provider, model ID, context window and output limit. If no model is available, `ctx.model` is `None`. Keep the handle in the current callback and task.
+
+```python
+from chrys.extensions import Extension, ModelMessage, ToolContext, ToolError
+
+extension = Extension()
+
+@extension.tool
+async def summarize(ctx: ToolContext, text: str) -> str:
+    if ctx.model is None:
+        raise ToolError("No local model is configured.")
+    result = await ctx.model.complete(
+        [ModelMessage("user", "Summarize this text in one sentence.\n" + text)],
+        max_output_tokens=512,
+        timeout=10,
+    )
+    return result.text
+```
+
+The result includes `text`, `truncated` and `usage` (absent if unreported). Failures, timeouts, exhausted budgets and tool requests raise `ModelError`. The host attributes reported usage to the extension and callback, including discarded responses. The usage report groups these requests under **Extensions**. They leave the main context meter unchanged.
+
+Within each turn, sub-agent invocation or workflow node invocation, extensions share two concurrent slots, eight requests and 65,536 tokens of estimated input plus reserved output. Each request accepts up to 128 messages. The output cap is the smaller of the model limit and 4,096 tokens. The maximum timeout is 30 seconds. Callback deadlines still apply. Use explicit tools for longer calls.
+
 ### Example: search your team's issue tracker
 
 This `tracker.py` example reads a token from the environment, calls an HTTP API in a worker thread, and converts errors into `ToolError` messages (replace the URL and fields with your own):

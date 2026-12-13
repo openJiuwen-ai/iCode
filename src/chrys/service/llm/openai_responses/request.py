@@ -27,7 +27,7 @@ from chrys.service.llm._structured_outputs import (
     _sanitize_response_format_name,
     _strictify_response_schema,
 )
-from chrys.service.profiles.models.options import PROMPT_CACHE_KEY_OPTION
+from chrys.service.profiles.models.options import PROMPT_CACHE_KEY_OPTION, responses_include_opted_out
 
 from .replay import encode_input
 
@@ -78,9 +78,7 @@ def build_request(
     # Encrypted reasoning is what local history replays, so it is asked for
     # unless the service holds the history. An explicit empty ``include``
     # opts out (some gateways reject the value); a non-empty one still gains it.
-    caller_include = options.get("include")
-    opted_out = isinstance(caller_include, list) and not caller_include
-    if variant.encrypted_reasoning and not service_side and not opted_out:
+    if variant.encrypted_reasoning and not service_side and not responses_include_opted_out(options):
         include = list(request.get("include", []))
         if _ENCRYPTED_REASONING not in include:
             include.append(_ENCRYPTED_REASONING)

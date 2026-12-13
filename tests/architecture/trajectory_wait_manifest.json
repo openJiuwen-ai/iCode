@@ -411,6 +411,11 @@
       "BaseChatClient._validate_options": [
         ["wrapper", "await validate_chat_options(dict(options))", "unresolved", "chrys.kernel._types.validate_chat_options"]
       ],
+      "BaseChatClient.auxiliary_response": [
+        ["awaitable", "await result.with_transform_hook(usage.observe).get_final_response()", "unresolved"],
+        ["awaitable", "await result", "unresolved"],
+        ["awaitable", "await response.with_transform_hook(usage.observe).get_final_response()", "unresolved"]
+      ],
       "BaseChatClient.get_response._get_response": [
         ["wrapper", "await self._prepare_wire_call(messages, call_context=call_context, options_snapshot=cast('Mapping[str, Any]', options_snapshot), sanitized_client_kwargs=sanitized_client_kwargs, compaction_overrides=compaction_overrides, delivery=delivery, request_message_observer=request_message_observer, prepared_request_observer=prepared_request_observer)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_wire_call"],
         ["awaitable", "await response", "unresolved"]
@@ -4124,7 +4129,7 @@
       "_run": [
         ["timeout", "asyncio.timeout(seconds)", "unresolved"],
         ["async_context", "async with timeout", "unresolved"],
-        ["awaitable", "await hook.declaration.func(*args)", "unresolved"]
+        ["awaitable", "await hook.declaration.func(replace(call, context=ctx), *args)", "unresolved"]
       ]
     },
     "chrys.service.agent_middleware.events.hook_dispatch": {
@@ -4332,7 +4337,7 @@
       "ExtensionContextSource._ask": [
         ["timeout", "asyncio.timeout(declaration.timeout)", "unresolved"],
         ["async_context", "async with timeout", "unresolved"],
-        ["awaitable", "await declaration.func(context.turn_context(prompt))", "unresolved"]
+        ["awaitable", "await declaration.func(ctx)", "unresolved"]
       ],
       "ExtensionContextSource.collect": [
         ["gather", "await asyncio.gather(*(self._ask(context, prompt) for context in contexts))", "unresolved"]
@@ -4725,7 +4730,7 @@
       ],
       "ExtensionEvents._invoke": [
         ["timeout", "async with asyncio.timeout(min(callback.timeout, self._budget))", "unresolved"],
-        ["awaitable", "await callback.func(event)", "unresolved"]
+        ["awaitable", "await callback.func(replace(event, context=ctx))", "unresolved"]
       ],
       "ExtensionEvents._settle_pending": [
         ["wrapper", "await self._emit(ObservedResult, call=call.proposal, executed_arguments=call.executed_arguments, text='', status='interrupted')", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"],
@@ -4765,6 +4770,13 @@
         ["wrapper", "await deliver_accepted(self._settle_pending())", "unresolved", "chrys.kernel.observation.deliver_accepted"]
       ]
     },
+    "chrys.service.extension_model": {
+      "_ModelCall.complete": [
+        ["timeout", "async with asyncio.timeout(timeout)", "unresolved"],
+        ["async_context", "async with host.slots", "unresolved"],
+        ["awaitable", "await host.client.auxiliary_response(request, options=options, stream=host.stream, usage=reported)", "unresolved"]
+      ]
+    },
     "chrys.service.extension_runtime": {
       "BoundRuntime.close": [
         ["timeout", "async with asyncio.timeout(self.declaration.timeout)", "unresolved"],
@@ -4799,6 +4811,7 @@
     },
     "chrys.service.extensions": {
       "_bind.call": [
+        ["awaitable", "await func(**arguments)", "unresolved"],
         ["awaitable", "await func(**arguments)", "unresolved"],
         ["wrapper", "await bound_result_text(text, budget, spill_dir, _SPILL_PREFIX)", "unresolved", "chrys.service.tools.spill.bound_result_text"]
       ],

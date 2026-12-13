@@ -227,6 +227,31 @@ async def track_tests(request: ModelRequest):
 
 可选的 `display` 最多 160 个可打印字符。新版本送达后，聊天界面显示这一行，省略时静默。TUI 会在子智能体的提示前标明其名称。无头事件 `InvocationContextUpdate` 和 ACP 通知 `chrys/context_update` 包含来源、key、版本、动作和展示文案，均不携带正文。重放已投递的版本不会重复通知。
 
+### 调用当前模型
+
+工具、轮首说明、工具钩子和观察回调可以直接 `await ctx.model.complete(...)`。仅发送显式提供的 `user`、`assistant` 文本。辅助请求不携带会话历史、主提示或工具，也不会触发扩展回调。可通过 `ctx.model.info` 读取提供商、模型 ID、上下文和输出上限。没有可用模型时 `ctx.model` 为 `None`。不要保存句柄或交给后台任务。
+
+```python
+from chrys.extensions import Extension, ModelMessage, ToolContext, ToolError
+
+extension = Extension()
+
+@extension.tool
+async def summarize(ctx: ToolContext, text: str) -> str:
+    if ctx.model is None:
+        raise ToolError("No local model is configured.")
+    result = await ctx.model.complete(
+        [ModelMessage("user", "Summarize this text in one sentence.\n" + text)],
+        max_output_tokens=512,
+        timeout=10,
+    )
+    return result.text
+```
+
+结果包含 `text`、`truncated` 和 `usage`（未报告时为空）。请求失败、超时、超出预算或模型尝试调用工具时抛出 `ModelError`。宿主按扩展和调用来源统计已报告用量，包括被丢弃的回复。按来源查看用量时，这些请求归入「扩展」，不会改变主会话的上下文用量读数。
+
+每次主轮次、子智能体调用或工作流节点调用内，各扩展共享 2 个并发名额、8 次请求和 65,536 token 的预算（估算输入加预留输出）。单次最多 128 条消息，输出上限取模型配置与 4,096 的较小值，超时最多 30 秒。外层回调的时限仍有效，较长的推理请放在显式工具里。
+
 ### 示例：搜索团队的问题跟踪系统
 
 下面的 `tracker.py` 从环境变量读取令牌，在工作线程中请求 Web API，并将常见错误转换为模型可理解的 `ToolError`（使用时替换为实际接口与字段）：

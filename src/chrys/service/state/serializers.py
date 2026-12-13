@@ -21,6 +21,7 @@ from chrys.service.context.providers.history import CompressedBlock
 from chrys.service.session.runtime_metadata import (
     BASELINE_REPLY_COUNT_KEY,
     CONTEXT_CALIBRATION_KEY,
+    EXTENSION_USAGE_KEY,
     LAST_USAGE_KEY,
     TOTAL_SESSION_CACHE_HIT_TOKENS_KEY,
     TOTAL_SESSION_INPUT_TOKENS_KEY,
@@ -42,6 +43,7 @@ _PASS_THROUGH_OPTIONAL_KEYS = (
     HistoryProvider.MISSING_PREFIX_KEY,
     "chrys_mutations",
     "extension_checkpoint",
+    EXTENSION_USAGE_KEY,
     "chrys_workspace_baseline",
     # Session todo list — truthy filter drops empty lists (empty ≡ absent).
     "chrys_todos",

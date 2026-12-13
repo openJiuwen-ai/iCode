@@ -1887,7 +1887,8 @@ class SubAgentTools:
                 )
                 sub_agent_hook_started = True
                 # After the start event, so the parent's card shows the child while its contexts answer.
-                context_warnings = await prepare_extensions(conversation, origin, invocation_reminder, prompt)
+                with trajectory_scope(sub_agent_trace.child_context if sub_agent_trace is not None else None):
+                    context_warnings = await prepare_extensions(conversation, origin, invocation_reminder, prompt)
                 if self._bus is not None:
                     for warning in context_warnings:
                         await self._bus.publish(warning)

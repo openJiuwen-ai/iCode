@@ -306,6 +306,14 @@ async def stall(event):
 async def broken(event):
     raise RuntimeError("unavailable")
 
+@extension.on_user_input
+@extension.before_model
+@extension.after_model
+async def lost_job(event):
+    future = asyncio.Future()
+    future.cancel()
+    await future
+
 @extension.after_model
 async def good(event):
     events.append((event.text, event.context.runtime))
@@ -532,6 +540,49 @@ async def test_tail_preserves_all_proposals_in_provider_order(make_pipeline_ctx,
     assert first.execution_id == second.execution_id
     assert [json.loads(call.arguments)["value"] for call in (first, second)] == ["first", "second"]
     assert hosted == result.call and hosted.hosted and result.text == "4"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reload_before_cleanup", [False, True])
+async def test_fresh_input_withdraws_unanswered_requirement_before_save(
+    make_pipeline_ctx, monkeypatch, stream, reload_before_cleanup
+):
+    from pathlib import Path
+
+    from tests.support import brief_extension
+
+    install_file_extension(monkeypatch, "observe", Path(brief_extension.__file__).read_text())
+    ctx = await make_pipeline_ctx(
+        [
+            MockResponse(text="first"),
+            MockResponse(tool_calls=[("update_compass_brief", "b", {})]),
+            MockResponse(text="updated"),
+            MockResponse(text="done"),
+            MockResponse(tool_calls=[("update_compass_brief", "c", {})]),
+            MockResponse(text="restored"),
+            MockResponse(text="done"),
+        ],
+        extensions=["observe"],
+        stream=stream,
+    )
+    drops = await capture_events(ctx.bus, UnansweredInputDropped)
+    await ctx.send_message("keep")
+    error_on_nth(ctx, 1)
+    await ctx.send_message("discard")
+    if reload_before_cleanup:
+        await ctx.engine.loader.reload(ctx.engine.session.agent_profile)
+    await ctx.send_message("replace")
+    (drop,) = drops
+    (removed,) = drop.removed_item_ids
+    state = await ctx.store.load_session(ctx.session_id)
+    assert removed not in state["extension_checkpoint"]["inputs"]
+    await ctx.engine.loader.reload(ctx.engine.session.agent_profile)
+    await ctx.send_message("continue")
+    for index, expected in ((2, ["keep", "replace"]), (5, ["keep", "replace", "continue"])):
+        request = ctx.mock_client.call_history[index][0][0].text
+        records = json.loads(request.splitlines()[-1])["records"]
+        assert removed not in records
+        assert [row[1] for row in records.values() if row[0] == "requirement"] == expected
 
 
 async def test_retry_preserves_observed_input(make_pipeline_ctx, monkeypatch):

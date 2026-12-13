@@ -14,6 +14,7 @@ from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import InvocationAnswerWithdrawn, RollbackSnapshotsChanged, TurnStarted
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.turns import current_turn_start, is_continuation_message
+from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine import trajectory as trajectory_recorder
@@ -412,7 +413,9 @@ class TurnRunner:
         """
         while True:
             bindings = self._current.require_loaded().bindings
-            outcome = await bindings.backend.run(request)
+            # Input and settlement callbacks can call the model outside any attempt.
+            with trajectory_scope(bindings.trajectory_context):
+                outcome = await bindings.backend.run(request)
             bindings.record_outcome(outcome)
             # The pass gave its output up for the steer: settle it so, even when an owner closing took over its cause.
             if not isinstance(outcome, Aborted) or not bindings.state.steered:
@@ -535,7 +538,8 @@ class TurnRunner:
         async def deliver() -> None:
             await self._bus.publish(event)
             if scope is not None:
-                await scope.withdraw(event.origin, segment_ids)
+                with trajectory_scope(loaded.bindings.trajectory_context):
+                    await scope.withdraw(event.origin, segment_ids)
 
         await finish_close(asyncio.create_task(deliver()))
 
@@ -729,14 +733,15 @@ class TurnRunner:
         """Restore extension state before adapting history for the outgoing request."""
         loaded = self._current.require_loaded()
         try:
-            warnings = await prepare_extensions(
-                loaded.conversation,
-                loaded.bindings.inputs.origin,
-                loaded.reminder_middleware,
-                prompt,
-                keep=keep,
-                history=loaded.bindings.backend.history_state,
-            )
+            with trajectory_scope(loaded.bindings.trajectory_context):
+                warnings = await prepare_extensions(
+                    loaded.conversation,
+                    loaded.bindings.inputs.origin,
+                    loaded.reminder_middleware,
+                    prompt,
+                    keep=keep,
+                    history=loaded.bindings.backend.history_state,
+                )
         except ExtensionActivationError as exc:
             return exc
         scope = loaded.conversation.extension_scope

@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from chrys.extensions import ToolCall, ToolError, ToolResult
@@ -25,6 +25,8 @@ from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.tool_execution_stamp import encode_json_like
 from chrys.foundation.tool_result_metadata import tool_output_flags
+from chrys.service.extension_callbacks import extension_callback
+from chrys.service.extension_model import model_context
 
 if TYPE_CHECKING:
     from chrys.service.extensions import BoundToolHook
@@ -114,13 +116,15 @@ class _HookFailed(Exception):
         self.reason = reason
 
 
-async def _run(hook: BoundToolHook, *args: Any) -> Any:
+async def _run(hook: BoundToolHook, call: ToolCall, *args: Any) -> Any:
     """The hook's return value; ``ToolError`` passes through, any other failure becomes ``_HookFailed``."""
     seconds = hook.declaration.timeout
     timeout = asyncio.timeout(seconds)
     try:
         async with timeout:
-            return await hook.declaration.func(*args)
+            source = "after_tool" if args else "before_tool"
+            with extension_callback(), model_context(call.context, hook.extension_id, source) as ctx:
+                return await hook.declaration.func(replace(call, context=ctx), *args)
     except ToolError:
         raise
     except Exception as exc:

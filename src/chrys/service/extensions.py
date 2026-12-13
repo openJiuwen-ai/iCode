@@ -46,6 +46,8 @@ from chrys.foundation.i18n import msg
 from chrys.foundation.models.invocations import current_invocation_origin
 from chrys.foundation.platform import get_platform
 from chrys.foundation.tool_kinds import EXTENSION_ID_PATTERN, extension_kind
+from chrys.service.extension_callbacks import extension_callback
+from chrys.service.extension_model import model_context
 from chrys.service.extension_runtime import BoundRuntime
 
 if TYPE_CHECKING:
@@ -420,10 +422,14 @@ def _bind(
     budget = declaration.max_result_tokens
 
     async def call(**arguments: Any) -> str:
-        if context_parameter is not None:
-            arguments[context_parameter] = context()
         try:
-            result = await func(**arguments)
+            with extension_callback():
+                if context_parameter is None:
+                    result = await func(**arguments)
+                else:
+                    with model_context(context(), extension_id, "tool") as ctx:
+                        arguments[context_parameter] = ctx
+                        result = await func(**arguments)
         except ToolError as exc:
             text = tool_error(str(exc.code) or "tool_error", str(exc.message))
         else:

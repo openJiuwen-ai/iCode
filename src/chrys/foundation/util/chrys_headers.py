@@ -23,6 +23,7 @@ class RequestRole(StrEnum):
     MAIN_AGENT = "main_agent"
     SUB_AGENT = "sub_agent"
     COMPACTION = "compaction"
+    EXTENSION = "extension"
     PET = "pet"
     APPROVAL_JUDGE = "approval_judge"
     CONTEXT_RECALL = "context_recall"

@@ -28,6 +28,8 @@ from chrys.foundation.trajectory.ids import is_valid_analytics_id, new_analytics
 from chrys.foundation.trajectory.metadata import read_analytics_item_id, read_operation_id
 from chrys.kernel.observation import deliver_accepted
 from chrys.service import extension_state
+from chrys.service.extension_callbacks import extension_callback
+from chrys.service.extension_model import model_context
 from chrys.service.llm.reasoning_display import readable_reasoning
 
 if TYPE_CHECKING:
@@ -160,7 +162,11 @@ class ExtensionEvents:
         started = loop.time()
         try:
             async with asyncio.timeout(min(callback.timeout, self._budget)):
-                return await callback.func(event)
+                with (
+                    extension_callback(),
+                    model_context(event.context, bound.extension_id, type(event).__name__) as ctx,
+                ):
+                    return await callback.func(replace(event, context=ctx))
         except Exception, SystemExit:
             logger.warning("Extension %s failed observing %s", bound.extension_id, type(event).__name__, exc_info=True)
             return None
