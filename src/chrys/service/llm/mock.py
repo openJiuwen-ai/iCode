@@ -372,7 +372,8 @@ class MockChatClient(BaseChatClient):
         # Stream tool calls first (as a single chunk)
         if resp.tool_calls:
             tool_contents = [
-                Content.from_function_call(call_id, name, arguments=args) for name, call_id, args in resp.tool_calls
+                Content.from_function_call(call_id, name, arguments=args, additional_properties={"output_index": index})
+                for index, (name, call_id, args) in enumerate(resp.tool_calls)
             ]
             yield ChatResponseUpdate(
                 contents=tool_contents,

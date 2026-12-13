@@ -602,6 +602,18 @@ def test_ordinary_tool_use_stays_client_executed_with_streaming_parity() -> None
     assert contents[0].provider_hosted is False
 
 
+def test_repeated_tool_ids_use_the_original_block_positions_in_both_modes() -> None:
+    call = {"type": "tool_use", "id": "same", "name": "lookup"}
+    _, contents = _assert_parity(
+        [
+            {"type": "text", "text": "checking"},
+            {**call, "input": {"x": 1}},
+            {**call, "input": {"x": 2}},
+        ]
+    )
+    assert [item.additional_properties["output_index"] for item in contents[1:]] == [1, 2]
+
+
 def test_anthropic_error_results_set_structured_failure_metadata() -> None:
     fixtures = [
         {

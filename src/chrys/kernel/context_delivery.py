@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.models.approval_evidence import ServicePrefixState
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -37,15 +37,12 @@ class ContextPrefix(ServicePrefixState):
 
     @classmethod
     def confirmed(
-        cls, prefix: ServicePrefixState, projection: Projection, response: Sequence[Message]
+        cls, prefix: ServicePrefixState, projection: Projection, response: Sequence[Message], calls: Sequence[Content]
     ) -> ContextPrefix:
         # Evidence omits image bytes and dimensions. Keep only the measured cost.
         images = projection.image_tokens + sum(map(estimate_message_image_tokens, response))
-        return cls(prefix.handle, prefix.scope_fingerprint, prefix.confirmed_snapshot, images)
-
-    def with_calls(self, calls: Sequence[Content]) -> ContextPrefix:
         identities = tuple((c.call_id or "", read_operation_id(c.additional_properties)) for c in calls)
-        return replace(self, pending_calls=identities)
+        return cls(prefix.handle, prefix.scope_fingerprint, prefix.confirmed_snapshot, images, identities)
 
     def pairing_calls(self) -> tuple[Content, ...]:
         # Recreate only what the exchange grammar consumes, never tool arguments.
@@ -77,11 +74,19 @@ def _complete_prefix(
     return prefix if prefix.confirmed_snapshot.completeness == "complete" else None
 
 
+class ContextSource(Protocol):
+    """A single pass's producer, shared across its transparent retries."""
+
+    async def collect(self, plan: ContextPlan, messages: Sequence[Message]) -> ContextPlan: ...
+    async def accepted(self, projection: Projection) -> None: ...
+
+
 class ContextDelivery:
     """One live owner per session. The host stages fixed updates before a logical call."""
 
     def __init__(self, *, budget: int = 8000) -> None:
         self.budget = budget
+        self.source: ContextSource | None = None
         self._updates: list[tuple[Key, str | None]] = []
         self._receipt: Receipt | None = None
         self._generation = 0

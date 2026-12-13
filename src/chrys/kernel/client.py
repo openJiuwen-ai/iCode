@@ -1103,6 +1103,8 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         overhead = call_context.request_overhead_tokens
         plan = delivery.prepare(options_snapshot, count) if delivery is not None else None
         if plan is not None:
+            if delivery is not None and delivery.owner.source is not None:
+                plan = await delivery.owner.source.collect(plan, messages)
             if isinstance(strategy, CompactionAdmissionState):
                 overhead = max(overhead, strategy.system_overhead_tokens)
             reserve = plan.reserve(messages)

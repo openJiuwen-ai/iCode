@@ -113,6 +113,10 @@ class _ResultCommit:
         self._slot = slot
 
     @property
+    def committed_result(self) -> Content | None:
+        return self._slot.result
+
+    @property
     def has_raw_result(self) -> bool:
         return self._slot.fill_kind == "raw"
 

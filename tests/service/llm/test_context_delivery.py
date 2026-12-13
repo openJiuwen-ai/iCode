@@ -1273,3 +1273,50 @@ async def test_restored_paused_subagent_result_keeps_execution_identity(with_rec
     assert read_operation_id(result.additional_properties) == operation
     sent = await _send(session, [*history.messages, _user("next")])
     assert "id_1" in str(sent) and "fail-A" in str(sent[-1])
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_stored_call_can_be_answered_by_the_caller_without_local_dispatch(stop):
+    from chrys.foundation.trajectory.context import TRAJECTORY_CONTEXT_KWARG
+    from chrys.foundation.trajectory.event_types import EventType
+    from chrys.foundation.trajectory.metadata import read_operation_id, stamp_operation_id
+    from chrys.kernel import LoopRecorder
+    from tests.service.trajectory._fakes import FakeSink, make_context
+
+    class Sink(FakeSink):
+        async def emit(self, draft, **kwargs):
+            result = await super().emit(draft, **kwargs)
+            if stop and draft.event_type == EventType.MODEL_CYCLE_FINISHED:
+                raise asyncio.CancelledError
+            return result
+
+    session, _ = _session()
+    sink = Sink()
+    recorder = LoopRecorder()
+    tools = [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
+    async with responses_client(
+        blocking(resp_function_call("fc_1", "external")), blocking(resp_message("m", "done"))
+    ) as (client, _):
+        layer = InvariantCheckedToolLoopLayer(ChatMiddlewareLayer(client))
+        reply = layer.get_response(
+            [_user("go")],
+            options={"store": True, "extra_body": {"tools": tools}},
+            client_kwargs={"session": session, "loop_recorder": recorder, TRAJECTORY_CONTEXT_KWARG: make_context(sink)},
+        )
+        if stop:
+            with pytest.raises(asyncio.CancelledError):
+                await reply
+            call = recorder.landed_response[0].contents[0]
+        else:
+            call = (await reply).messages[0].contents[0]
+        sink.assert_operations_settled()
+        operation = read_operation_id(call.additional_properties)
+        assert operation and session.service_session_id
+        result = Content.from_function_result(call.call_id, result="sunny")
+        stamp_operation_id(result.additional_properties, operation)
+        answer = await layer.get_response(
+            [Message("tool", [result])],
+            options={"store": True, "previous_response_id": session.service_session_id},
+            client_kwargs={"session": session},
+        )
+        assert answer.text == "done"

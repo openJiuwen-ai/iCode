@@ -273,10 +273,17 @@
       "_execute_function_calls": [
         ["gather", "await asyncio.gather(*tasks, return_exceptions=True)", "unresolved"],
         ["gather", "asyncio.gather(*tasks, return_exceptions=True)", "unresolved"],
-        ["shield", "await asyncio.shield(settling)", "unresolved"]
+        ["shield", "await asyncio.shield(settling)", "unresolved"],
+        ["wrapper", "await deliver_accepted(*missing)", "unresolved", "chrys.kernel.observation.deliver_accepted"]
       ],
       "_execute_function_calls.invoke_with_termination_handling": [
         ["wrapper", "await _invoke_function_call(function_call, result_commit=result_commit, tool_map=tool_map, custom_args=custom_args, invocation_session=invocation_session, pipeline=pipeline, live_tools=live_tools, response_truncated=response_truncated, function_call_may_be_truncated=response_truncated and truncated_final_function_call_ids is not None and (id(function_call) in truncated_final_function_call_ids), same_tool_calls_in_batch=same_name_counts[function_call.name], tool_result_ceiling_tokens=tool_result_ceiling_tokens, result_carrier_item_id=result_carrier_item_id, approval_evidence=approval_evidence_by_call.get(id(function_call)) if approval_evidence_by_call is not None else None)", "unresolved", "chrys.kernel._tool_execution._invoke_function_call"]
+      ],
+      "_execute_function_calls.observe_call": [
+        ["awaitable", "await invoke_with_termination_handling(call, commit)", "unresolved"],
+        ["awaitable", "await invoke_with_termination_handling(call, commit)", "unresolved"],
+        ["wrapper", "await deliver_accepted(observer.completed(call, commit.committed_result if commit else None))", "unresolved", "chrys.kernel.observation.deliver_accepted"],
+        ["wrapper", "await deliver_accepted(observer.completed(call, outcome[0]))", "unresolved", "chrys.kernel.observation.deliver_accepted"]
       ],
       "_invoke_function_call": [
         ["wrapper", "await _record_unexecuted_tool_operation(function_call, outcome=ToolOutcome.UNKNOWN_TOOL, result_carrier_item_id=result_carrier_item_id, result=result)", "unresolved", "chrys.kernel._tool_execution._record_unexecuted_tool_operation"],
@@ -398,6 +405,7 @@
         ["wrapper", "await apply_compaction(working_messages, strategy=compaction_strategy, tokenizer=tokenizer, context=context)", "unresolved", "chrys.kernel.compaction.apply_compaction"]
       ],
       "BaseChatClient._prepare_wire_call": [
+        ["awaitable", "await delivery.owner.source.collect(plan, messages)", "unresolved"],
         ["wrapper", "await self._prepare_messages_for_model_call(messages, context=call_context, **compaction_overrides)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_messages_for_model_call"]
       ],
       "BaseChatClient._validate_options": [
@@ -446,19 +454,20 @@
       "_LoopRun._blocking_iterations": [
         ["awaitable", "await self._trajectory.cycle_started(cycle_index, tools_offered=bool(self._options.get('tools')))", "unresolved"],
         ["awaitable", "await self._wire.blocking_response(self._prepped_messages, request_message_observer=self._wire_request_observer)", "unresolved"],
-        ["wrapper", "await self._finish_cycle(response)", "unresolved", "chrys.kernel.loop._LoopRun._finish_cycle"],
-        ["wrapper", "await self._response_ready(response, final=final)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
+        ["wrapper", "await self._response_ready(response)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
         ["wrapper", "await self._run_tool_batch(response, function_calls)", "unresolved", "chrys.kernel.loop._LoopRun._run_tool_batch"],
         ["awaitable", "await self._trajectory.cycle_started(tail_cycle_index, tools_offered=bool(self._options.get('tools')))", "unresolved"],
         ["awaitable", "await self._wire.blocking_response(self._prepped_messages, request_message_observer=self._wire_request_observer, exhaustion_tail=True)", "unresolved"],
-        ["wrapper", "await self._finish_cycle(response)", "unresolved", "chrys.kernel.loop._LoopRun._finish_cycle"],
-        ["wrapper", "await self._response_ready(response, final=True)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"]
+        ["wrapper", "await self._response_ready(response, tail=tail)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"]
       ],
-      "_LoopRun._finish_cycle": [
-        ["awaitable", "await self._trajectory.cycle_finished(response, function_calls)", "unresolved"]
+      "_LoopRun._publish_context": [
+        ["awaitable", "await delivery.source.accepted(projection)", "unresolved"]
       ],
       "_LoopRun._response_ready": [
-        ["awaitable", "await self._response_ready_observer(response, final)", "unresolved"]
+        ["awaitable", "await self._trajectory.cycle_finished(response, calls)", "unresolved"],
+        ["awaitable", "await self._response_ready_observer(response, not executable)", "unresolved"],
+        ["wrapper", "await deliver_accepted(observer.reply(response, executable=executable, original=tail.original if tail else (), fallback=tail.fallback if tail else None, interrupted=interrupted))", "unresolved", "chrys.kernel.observation.deliver_accepted"],
+        ["wrapper", "await self._publish_context(projection)", "unresolved", "chrys.kernel.loop._LoopRun._publish_context"]
       ],
       "_LoopRun._run_tool_batch": [
         ["wrapper", "await _execute_function_calls(function_calls=function_calls, result_commits=result_commits, tool_options=self._options, custom_args=self._additional_function_arguments, invocation_session=self._session, pipeline=self._pipeline, result_carrier_item_id=result_carrier_item_id, response_truncated=response_truncated, truncated_final_function_call_ids=_truncated_final_function_call_ids(response, function_calls) if response_truncated else None, tool_result_ceiling_tokens=self._tool_result_ceiling_tokens, dispatch_observer=self._trajectory.mark_tool_operations_dispatched, approval_evidence_by_call=approval_evidence_by_call)", "unresolved", "chrys.kernel._tool_execution._execute_function_calls"]
@@ -474,14 +483,12 @@
         ["awaitable", "await self._trajectory.cycle_started(cycle_index, tools_offered=bool(self._options.get('tools')))", "unresolved"],
         ["async_iteration", "async for update in logical_stream", "unresolved"],
         ["awaitable", "await logical_stream.get_final_response()", "unresolved"],
-        ["wrapper", "await self._finish_cycle(response)", "unresolved", "chrys.kernel.loop._LoopRun._finish_cycle"],
-        ["wrapper", "await self._response_ready(response, final=final)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
+        ["wrapper", "await self._response_ready(response)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
         ["wrapper", "await self._run_tool_batch(response, function_calls)", "unresolved", "chrys.kernel.loop._LoopRun._run_tool_batch"],
         ["awaitable", "await self._trajectory.cycle_started(tail_cycle_index, tools_offered=bool(self._options.get('tools')))", "unresolved"],
         ["async_iteration", "async for update in final_logical_stream", "unresolved"],
         ["awaitable", "await final_logical_stream.get_final_response()", "unresolved"],
-        ["wrapper", "await self._finish_cycle(final_response)", "unresolved", "chrys.kernel.loop._LoopRun._finish_cycle"],
-        ["wrapper", "await self._response_ready(final_response, final=True)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
+        ["wrapper", "await self._response_ready(final_response, tail=tail)", "unresolved", "chrys.kernel.loop._LoopRun._response_ready"],
         ["awaitable", "await self._trajectory.settle_undispatched_tool_operations(queued=interrupted)", "unresolved"]
       ],
       "_LoopTrajectory._emit": [
@@ -583,6 +590,12 @@
       "FunctionMiddlewarePipeline.execute.create_next_handler.current_handler": [
         ["awaitable", "await raw", "unresolved"],
         ["awaitable", "await self._middleware[index].process(context, create_next_handler(index + 1))", "unresolved"]
+      ]
+    },
+    "chrys.kernel.observation": {
+      "deliver_accepted": [
+        ["wrapper", "await finish_close(asyncio.gather(*notifications))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["gather", "asyncio.gather(*notifications)", "unresolved"]
       ]
     },
     "chrys.kernel.sessions": {

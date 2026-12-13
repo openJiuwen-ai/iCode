@@ -97,6 +97,7 @@ from .client import (
 )
 from .compaction import ContextOverflowSink
 from .context_delivery import ATTEMPT_KEY, ContextPrefix, EncodedContext
+from .context_plan import Projection
 from .evidence import (
     FallbackIdMap,
     project_pending_response_prefixes,
@@ -107,6 +108,7 @@ from .evidence import (
 from .exchanges import TOOL_CALL_CONTENT_TYPES
 from .identity import WeakIdentityRegistry
 from .middleware import FunctionMiddlewarePipeline, _as_middleware_list, split_middleware
+from .observation import deliver_accepted, observer_for
 from .sessions import AgentSession, is_local_history_conversation_id
 from .tools import (
     normalize_tools,
@@ -524,7 +526,7 @@ def _land_response_contents(
     return next_ordinal
 
 
-def _stamp_function_call_operations(response: ChatResponse, function_calls: Sequence[Content]) -> None:
+def _prepare_function_calls(response: ChatResponse) -> list[Content]:
     """Assign one tool operation to each unresolved call the loop may dispatch.
 
     ``_extract_function_calls`` is the response-scoped pairing authority: a
@@ -534,6 +536,7 @@ def _stamp_function_call_operations(response: ChatResponse, function_calls: Sequ
     first call's operation id rather than opening operations nobody executes.
     Empty ids are not deduplicated and therefore keep one operation per call.
     """
+    function_calls = _extract_function_calls(response)
     operation_by_identity: dict[int, str] = {}
     operation_by_call_id: dict[str, str] = {}
     for function_call in function_calls:
@@ -550,6 +553,7 @@ def _stamp_function_call_operations(response: ChatResponse, function_calls: Sequ
             operation_id = operation_by_call_id.get(item.call_id or "")
             if operation_id is not None:
                 item.additional_properties[OPERATION_ID_KEY] = operation_id
+    return function_calls
 
 
 def _strip_echoed_update(
@@ -935,7 +939,7 @@ class _LoopTrajectory:
     async def cycle_finished(self, response: ChatResponse, function_calls: Sequence[Content]) -> None:
         """Close the cycle *response* landed in and hand its calls to the operation ledger."""
         draft = self._cycle_finished_draft(outcome=ExchangeOutcome.SUCCESS, function_call_count=len(function_calls))
-        self._register_landed_tool_operations(response, function_calls)
+        self._register_landed_tool_operations(function_calls)
         if draft is None:
             return
         await self._hosted_calls(response)
@@ -1077,13 +1081,8 @@ class _LoopTrajectory:
             )
         )
 
-    def _register_landed_tool_operations(
-        self,
-        response: ChatResponse,
-        function_calls: Sequence[Content],
-    ) -> None:
-        """Mint and remember every operation until the one dispatch point takes it."""
-        _stamp_function_call_operations(response, function_calls)
+    def _register_landed_tool_operations(self, function_calls: Sequence[Content]) -> None:
+        """Remember stamped calls until dispatch or settlement."""
         operation_context = self._landed_exchange or current_trajectory()
         for function_call in function_calls:
             self._undispatched_tool_operations[id(function_call)] = (function_call, operation_context)
@@ -1751,6 +1750,13 @@ class _WireCaller:
         return logical_stream
 
 
+@dataclass(frozen=True, slots=True)
+class _ExhaustionTail:
+    calls: list[Content]
+    fallback: Content | None
+    original: tuple[Content, ...]
+
+
 class _LoopRun:
     """One ``ToolLoopLayer.get_response`` run: the two loop drivers and the steps they share.
 
@@ -1869,7 +1875,7 @@ class _LoopRun:
     def _take_consumed_injections(self) -> list[Message]:
         return self._injection_probe.take_consumed_messages() if self._injection_probe else []
 
-    def _record_response_state(self, response: ChatResponse) -> None:
+    def _record_response_state(self, response: ChatResponse, pending_calls: Sequence[Content]) -> Projection | None:
         projection = None
         if self._session is not None and self._session.context_delivery is not None:
             landed = self._wire.last_landed_snapshot
@@ -1908,7 +1914,9 @@ class _LoopRun:
                     appended_incompleteness_reasons=appended_reasons,
                 )
                 if projection is not None:
-                    self._session.set_service_prefix(ContextPrefix.confirmed(prefix, projection, response.messages))
+                    self._session.set_service_prefix(
+                        ContextPrefix.confirmed(prefix, projection, response.messages, pending_calls)
+                    )
             else:
                 # A response landed on this service handle without an observable
                 # snapshot or scope: invalidate any older prefix on the same
@@ -1916,6 +1924,15 @@ class _LoopRun:
                 self._session.clear_service_prefix()
         if self._recorder is not None:
             self._recorder.record_response(response)
+        return projection
+
+    async def _publish_context(self, projection: Projection | None) -> None:
+        # Presentation must not interrupt the gap between recording an answer
+        # and reporting it to the observer responsible for history changes.
+        if projection is not None and self._session is not None:
+            delivery = self._session.context_delivery
+            if delivery is not None and delivery.source is not None:
+                await delivery.source.accepted(projection)
 
     def _queue_consumed_injections(self, response: ChatResponse, consumed_injection_messages: list[Message]) -> None:
         if response.conversation_id is not None:
@@ -1923,27 +1940,52 @@ class _LoopRun:
         else:
             self._prepped_messages.extend(consumed_injection_messages)
 
-    async def _finish_cycle(self, response: ChatResponse) -> list[Content]:
-        function_calls = _extract_function_calls(response)
-        await self._trajectory.cycle_finished(response, function_calls)
-        if function_calls and self._session is not None:
-            # Operation ids are stamped by cycle_finished. A different response
-            # may now own the session, so only enrich this exchange's prefix.
-            prefix = self._session.service_prefix
-            snapshot = self._wire.last_landed_snapshot
-            if (
-                isinstance(prefix, ContextPrefix)
-                and snapshot is not None
-                and prefix.confirmed_snapshot.request_id == snapshot.request_id
-            ):
-                self._session.set_service_prefix(prefix.with_calls(function_calls))
-        return function_calls
+    def _prepare_tail(self, response: ChatResponse, fallback_text: str) -> _ExhaustionTail:
+        # Count and report ignored proposals, but never persist them as executable
+        # calls. Invalidate a stale service handle before any await or terminal yield.
+        calls = _prepare_function_calls(response)
+        # Keep provider order and aliases for observers. Only the deduplicated
+        # operations enter the trajectory, and none enter the next request.
+        original = tuple(item for message in response.messages for item in message.contents)
+        stripped = _strip_unexecutable_calls_from_response(response)
+        fallback = _ensure_exhaustion_fallback_response(response, fallback_text)
+        if stripped and self._service_side:
+            self._service_state_invalidated = True
+            _invalidate_service_continuation_state(response, self._session)
+        if stripped and fallback is not None:
+            original += (fallback,)
+        return _ExhaustionTail(calls, fallback, original if stripped else ())
 
-    async def _response_ready(self, response: ChatResponse, *, final: bool) -> None:
-        # The landed response, before any of its tools run and before the
-        # run returns it: what its caller shows of it must come first.
-        if self._response_ready_observer is not None:
-            await self._response_ready_observer(response, final)
+    async def _response_ready(self, response: ChatResponse, *, tail: _ExhaustionTail | None = None) -> list[Content]:
+        """Commit an accepted reply before any cancellable trajectory or presentation work."""
+        calls = tail.calls if tail else _prepare_function_calls(response)
+        # Callers can supply results without local dispatch. Commit their pairing
+        # identities with the reply, before trajectory writes can be cancelled.
+        projection = self._record_response_state(response, () if tail else calls)
+        executable = calls if tail is None and self._options.get("tools") else []
+        interrupted = True
+        try:
+            await self._trajectory.cycle_finished(response, calls)
+            if self._response_ready_observer is not None:
+                await self._response_ready_observer(response, not executable)
+            interrupted = False
+        finally:
+            # Trajectory and presentation remain cancellable. A stop in either
+            # still owes observers this reply and any provider-hosted results.
+            try:
+                if observer := observer_for(self._session):
+                    await deliver_accepted(
+                        observer.reply(
+                            response,
+                            executable=executable,
+                            original=tail.original if tail else (),
+                            fallback=tail.fallback if tail else None,
+                            interrupted=interrupted,
+                        )
+                    )
+            finally:
+                await self._publish_context(projection)
+        return executable
 
     async def _run_tool_batch(
         self, response: ChatResponse, function_calls: list[Content]
@@ -2084,13 +2126,10 @@ class _LoopRun:
             consumed_injection_messages = self._take_consumed_injections()
             response.latest_usage_details = response.usage_details
             self._aggregated_usage = add_usage_details(self._aggregated_usage, response.usage_details)
-            self._record_response_state(response)
             self._queue_consumed_injections(response, consumed_injection_messages)
 
-            function_calls = await self._finish_cycle(response)
-            final = not (function_calls and self._options.get("tools"))
-            await self._response_ready(response, final=final)
-            if final:
+            function_calls = await self._response_ready(response)
+            if not function_calls:
                 _prepend_fcc_messages(response, self._fcc_messages)
                 response.usage_details = self._aggregated_usage
                 return _clear_internal_conversation_id(response)
@@ -2132,23 +2171,11 @@ class _LoopRun:
             exhaustion_tail=True,
         )
         self._land(response)
-        # Counted before the strip below: a provider that ignored
-        # ``tool_choice="none"`` did ask for calls, and a tail that
-        # reported none would read as a compliant one.
-        await self._finish_cycle(response)
-        stripped = _strip_unexecutable_calls_from_response(response)
-        _ensure_exhaustion_fallback_response(response, fallback_text)
-        await self._response_ready(response, final=True)
-        # Gate on the resolved storage mode, not response metadata: under
-        # conversation storage the service holds the stripped calls even
-        # when the parsed response failed to carry the handle, and a
-        # client-side-storage response's metadata must survive untouched.
-        if stripped and self._service_side:
-            _invalidate_service_continuation_state(response, self._session)
+        tail = self._prepare_tail(response, fallback_text)
         self._take_consumed_injections()
         response.latest_usage_details = response.usage_details
         self._aggregated_usage = add_usage_details(self._aggregated_usage, response.usage_details)
-        self._record_response_state(response)
+        await self._response_ready(response, tail=tail)
         response.usage_details = self._aggregated_usage
         _prepend_fcc_messages(response, self._fcc_messages)
         return _clear_internal_conversation_id(response)
@@ -2215,14 +2242,11 @@ class _LoopRun:
                 _record_stream_fragment_identities(logical_stream, self._echo_registry)
                 self._count_streamed_usage(response)
                 consumed_injection_messages = self._take_consumed_injections()
-                self._record_response_state(response)
                 self._queue_consumed_injections(response, consumed_injection_messages)
 
                 # Continue only for unresolved local function calls.
-                function_calls = await self._finish_cycle(response)
-                final = not (function_calls and self._options.get("tools"))
-                await self._response_ready(response, final=final)
-                if final:
+                function_calls = await self._response_ready(response)
+                if not function_calls:
                     self._final_messages = [*self._fcc_messages, *response.messages]
                     return
 
@@ -2330,22 +2354,10 @@ class _LoopRun:
             final_response = await final_logical_stream.get_final_response()
             _remove_echo_emptied_message_shells(final_response)
             self._land(final_response)
-            await self._finish_cycle(final_response)
             _record_stream_fragment_identities(final_logical_stream, self._echo_registry)
-            stripped = _strip_unexecutable_calls_from_response(final_response)
-            fallback_content = _ensure_exhaustion_fallback_response(final_response, fallback_text)
-            # Invalidate BEFORE the fallback yield: a yield suspends the
-            # generator, and a consumer that stops right after the fallback
-            # would otherwise leave the session pointing at the stale service
-            # transcript (the eager transform already wrote it mid-stream).
-            # Gate on the resolved storage mode, not response metadata: under
-            # conversation storage the service holds the stripped calls even
-            # when the parsed response failed to carry the handle, and a
-            # client-side-storage response's metadata must survive untouched.
-            if stripped and self._service_side:
-                self._service_state_invalidated = True
-                _invalidate_service_continuation_state(final_response, self._session)
-            if fallback_content is not None:
+            tail = self._prepare_tail(final_response, fallback_text)
+            terminal: ChatResponseUpdate | None = None
+            if tail.fallback is not None:
                 # Streamed consumers saw no visible content either (the yield
                 # loop strips the same calls); surface the fallback text there
                 # too, not only on the assembled response. The stripped tail
@@ -2354,8 +2366,8 @@ class _LoopRun:
                 # "stop" — the fallback ends the run, there is no tool work
                 # left to route. It carries the very content the response
                 # holds, so what a stream observer records on it lands too.
-                yield ChatResponseUpdate(role="assistant", contents=[fallback_content], finish_reason="stop")
-            elif stripped and final_response.finish_reason:
+                terminal = ChatResponseUpdate(role="assistant", contents=[tail.fallback], finish_reason="stop")
+            elif tail.original and final_response.finish_reason:
                 # No fallback (the final kept visible text), but the strip
                 # suppressed every provider reason after the first stripped
                 # call and normalized the wire's "tool_calls" to "stop":
@@ -2363,11 +2375,17 @@ class _LoopRun:
                 # reason the assembled response settled on, "stop" or a
                 # non-stop reason like "length" — and it must arrive only
                 # after every stripped update.
-                yield ChatResponseUpdate(role="assistant", contents=[], finish_reason=final_response.finish_reason)
-            await self._response_ready(final_response, final=True)
+                terminal = ChatResponseUpdate(role="assistant", contents=[], finish_reason=final_response.finish_reason)
+            # A synthetic terminal update can be the consumer's last pull.
+            # Present it before closing the response's segments, but always
+            # settle the accepted tail, including on aclose() at the yield.
             self._count_streamed_usage(final_response)
             self._take_consumed_injections()
-            self._record_response_state(final_response)
+            try:
+                if terminal is not None:
+                    yield terminal
+            finally:
+                await self._response_ready(final_response, tail=tail)
             self._final_messages = [*self._fcc_messages, *final_response.messages]
         except asyncio.CancelledError:
             # Nothing below may wait on the writer once the consumer is

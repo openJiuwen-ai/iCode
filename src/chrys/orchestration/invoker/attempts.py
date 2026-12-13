@@ -33,6 +33,7 @@ from chrys.foundation.trajectory.event_types import ModelRunEndReason, RetryMode
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.kernel import is_retry_boundary_update, resolve_storage_mode_and_handles, wire_progress_scope
 from chrys.kernel.context_delivery import STATE_KEY, Ledger
+from chrys.kernel.observation import observer_for
 from chrys.service.context.providers.history import PRE_OUTPUT_HISTORY_LEN_STATE_KEY
 
 if TYPE_CHECKING:
@@ -389,6 +390,8 @@ class HistoryRollback:
             history_state[PRE_OUTPUT_HISTORY_LEN_STATE_KEY] = snapshot.pre_output_history_len
         restore_message_properties(restored_messages, snapshot.message_properties)
         self._restore_caller(snapshot.caller_state)
+        if observer := observer_for(self._session):
+            observer.rollback()
 
 
 class ModelRunTrace:
