@@ -159,8 +159,9 @@ def _copy_optional_state_keys(source: dict[str, Any], target: dict[str, Any]) ->
         if value and isinstance(value, Mapping):
             target[key] = dict(value)
     for key in _COPY_AS_LIST_KEYS:
-        if source.get(key):
-            target[key] = list(source[key])
+        value = source.get(key)
+        if value and isinstance(value, list):
+            target[key] = list(value)
     for key in _PASS_THROUGH_OPTIONAL_KEYS:
         if source.get(key):
             target[key] = source[key]
