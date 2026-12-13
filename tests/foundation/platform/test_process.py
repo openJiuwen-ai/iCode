@@ -137,7 +137,7 @@ def test_process_session_status_falls_back_to_ps_on_non_linux(monkeypatch: pytes
     monkeypatch.setattr(process_mod.os, "getsid", lambda pid: 300 if pid in {10, 11} else 999)
     monkeypatch.setattr(process_mod.os, "getpgid", lambda pid: {10: 100, 11: 101}[pid])
 
-    assert process_mod._process_session_has_stopped_member(300)
+    assert process_mod._processes_have_stopped_member(None, 300)
 
 
 def _stub_subprocess_spawn(monkeypatch: pytest.MonkeyPatch, spawn: object) -> None:
@@ -1470,3 +1470,40 @@ def test_a_linked_session_that_is_gone_is_dropped(monkeypatch: pytest.MonkeyPatc
     assert process._linked_session(777) == 4242
     assert process._linked_session(777) == 0  # gone: dropped, never asked again
     assert 777 not in process._linked_sessions
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_kill_reports_linked_session_success_after_stub_exits(monkeypatch):
+    stub, command = 100001, 100002
+    monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
+    monkeypatch.setattr(process_mod, "signal_process_session", lambda pid, sig: (pid, sig) == (command, signal.SIGKILL))
+
+    def gone(pid, sig):
+        assert (pid, sig) == (stub, signal.SIGKILL)
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", gone)
+    assert process_mod.kill_process_group(stub)
+
+
+def test_stopped_check_reuses_one_listing_for_linked_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(process_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(process_mod, "_linked_sessions", {300: lambda: 400})
+    listings = []
+
+    def statuses():
+        listings.append(1)
+        yield _ProcessStatus(pid=300, state="S", pgid=300, session_id=300)
+        yield _ProcessStatus(pid=400, state="S", pgid=400, session_id=400)
+
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", statuses)
+    monkeypatch.setattr(process_mod, "_process_group_has_stopped_member", lambda _group: pytest.fail("second listing"))
+    assert not process_mod._processes_have_stopped_member(300, 300)
+    assert len(listings) == 1
+
+
+def test_stopped_check_keeps_group_fallback_for_missing_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(process_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", lambda: iter(()))
+    monkeypatch.setattr(process_mod, "_process_group_has_stopped_member", lambda group: group == 300)
+    assert process_mod._processes_have_stopped_member(300, 300)

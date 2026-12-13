@@ -426,29 +426,8 @@ class _AgentCore:
         # extra_body — each one reaches the wire as service-side
         # continuation state, so any of them means the service owns history.
         request_handles = collect_conversation_handles(reflected_options)
-        # Auto-inject local history when no loading HistoryProvider owns it.
-        # Non-history and persist-only providers must not suppress prior turns.
-        # NOTE: appends permanently to self.context_providers — agent state,
-        # not run state.
-        if (
-            session is not None
-            and not any(
-                provider.load_messages for provider in self.context_providers if isinstance(provider, HistoryProvider)
-            )
-            and not request_handles
-        ):
-            if service_stores_history:
-                # Service-side storage keeps the transcript only behind the
-                # service handle, and the exhaustion tail may have to discard
-                # that handle. Shadow every turn locally from the start —
-                # waiting until invalidation would permanently lose the turns
-                # that succeeded through service storage before it. The
-                # handle-gated fallback persists through the ordinary
-                # after_run pass but loads only once the handle is gone, so
-                # a live service conversation never sees duplicated history.
-                self.context_providers.append(ServiceFallbackHistoryProvider())
-            elif not session.service_session_id:
-                self.context_providers.append(InMemoryHistoryProvider())
+        if session is not None and not request_handles:
+            self._prepare_history(session, service_stores_history=service_stores_history)
 
         active_session = session
         if active_session is None and self.context_providers:
@@ -857,6 +836,20 @@ class _AgentCore:
                 return value
 
         return None
+
+    def _prepare_history(self, session: AgentSession, *, service_stores_history: bool) -> None:
+        """Choose a history source before loading turns, including delivery attached after restore."""
+        loaders = [p for p in self.context_providers if isinstance(p, HistoryProvider) and p.load_messages]
+        if not loaders:
+            # Shadow service turns from the start so a lost handle can fall
+            # back to the transcript. Persist-only providers cannot replay it.
+            if service_stores_history:
+                loaders.append(ServiceFallbackHistoryProvider())
+            elif not session.service_session_id:
+                loaders.append(InMemoryHistoryProvider())
+            self.context_providers.extend(loaders)
+        if session.context_delivery is not None and session.context_delivery.needs_local_replay(session, loaders):
+            session.service_session_id = None
 
     def _install_local_history_fallback(self, session: AgentSession | None) -> None:
         """Give an invalidated service-stored session a local history source.

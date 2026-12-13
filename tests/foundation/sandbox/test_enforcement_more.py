@@ -52,11 +52,18 @@ def picked(path):
     with client.user_reads():
         return open(path).read()
 check("picked file", lambda: picked(os.path.join(OTHER, "f.txt")))
+with client.user_reads():
+    fd = os.open(os.path.join(OTHER, "f.txt"), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        check("blocking", lambda: os.get_blocking(fd))
+    finally:
+        os.close(fd)
 check("sibling afterwards", lambda: open(os.path.join(OTHER, "g.txt")).read())
 check("picked protected file", lambda: picked(os.path.expanduser("~/.ssh/config")))
 """
     )
     assert r["picked file"]["value"] == "OTHER"
+    assert not r["blocking"]["value"], r
     assert not r["sibling afterwards"]["ok"]
     assert not r["picked protected file"]["ok"]
 
@@ -116,27 +123,44 @@ print(out)
 def test_narrowing_leaves_no_window_under_concurrency(sandbox: Sandbox) -> None:
     r = sandbox.run(
         """
-import threading, time
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 scope = policy.Scope(key="race", roots=(WS,))
 target = os.path.join(OTHER, "f.txt")
 RT.grant(scope, "turn", OTHER)
-stop = threading.Event(); successes = []
-def reader():
-    while not stop.is_set():
-        started = time.monotonic()  # a read that *starts* after narrowing must fail
+narrowed = threading.Event()
+
+def reader(ready):
+    attempts = successes = 0
+    while attempts < 10:
+        after = narrowed.is_set()  # classify by when this open starts
         try:
-            fd = RT.open_scoped(scope, target, os.O_RDONLY); os.close(fd); successes.append(started)
+            fd = RT.open_scoped(scope, target, os.O_RDONLY)
         except PermissionError:
             pass
-threads = [threading.Thread(target=reader) for _ in range(4)]
-[t.start() for t in threads]
-time.sleep(0.3)
-RT.end_turn("race")
-ended = time.monotonic()  # end_turn has returned: narrowing is complete
-time.sleep(0.3)
-stop.set(); [t.join() for t in threads]
-check("reads before", lambda: sum(1 for s in successes if s < ended) > 0)
-check("reads after narrowing", lambda: sum(1 for s in successes if s > ended))
+        else:
+            os.close(fd)
+            if after:
+                successes += 1
+            else:
+                ready.set()
+        if after:
+            attempts += 1
+    return successes
+
+# Keep readers running across the transition. A cold helper on a loaded
+# runner can take longer to start than any fixed scheduling delay.
+ready = [threading.Event() for _ in range(4)]
+with ThreadPoolExecutor(max_workers=len(ready)) as pool:
+    readers = [pool.submit(reader, event) for event in ready]
+    try:
+        started = all(event.wait(timeout=15) for event in ready)
+        RT.end_turn("race")
+    finally:
+        narrowed.set()
+    check("reads before", lambda: started)
+    check("reads after narrowing", lambda: sum(future.result() for future in readers))
 """
     )
     assert r["reads before"]["value"] is True
@@ -310,13 +334,14 @@ def test_dev_alarm_names_a_bypassing_opener(sandbox: Sandbox) -> None:
 from icode_sandbox import patches
 scope = policy.Scope(key="alarm", roots=(WS,))
 with client.scoped(scope):
+    check("managed", lambda: open(os.path.join(OTHER, "f.txt")).read())
     check("bypass", lambda: patches._original_io_open(os.path.join(OTHER, "f.txt")).read())
     check("normal", lambda: open(os.path.join(WS, "f.txt")).read())
 events = [json.loads(line) for line in open(RT.audit_path)]
 check("flagged", lambda: [e["path"].endswith("other/f.txt") for e in events if e["event"] == "bypass_suspect"])
 """
     )
-    assert not r["bypass"]["ok"]  # the kernel still refused it
+    assert not r["managed"]["ok"] and not r["bypass"]["ok"]
     assert r["normal"]["value"] == "WS"
     assert r["flagged"]["value"] == [True]
 
@@ -330,6 +355,7 @@ os.chdir(gone)
 check("cwd in workspace", lambda: os.getcwd())
 shutil.rmtree(gone)
 check("cwd deleted", lambda: os.getcwd())
+check("paths", lambda: client.configured_program_paths("/bin/echo", [".", WS]))
 os.chdir(OTHER)   # absolute: must work although the old directory is gone
 check("cwd in private dir", lambda: os.getcwd())
 os.chdir("..")
@@ -340,6 +366,7 @@ check("public", lambda: os.getcwd())
     )
     assert r["cwd in workspace"]["value"].endswith("/ws/gone")
     assert r["cwd deleted"]["error"] == "FileNotFoundError"
+    assert str(sandbox.ws) in r["paths"]["value"], r
     assert r["cwd in private dir"]["value"].endswith("/other")
     assert r["relative"]["value"] == str(sandbox.root)
     assert r["public"]["ok"]

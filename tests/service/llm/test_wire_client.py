@@ -551,6 +551,8 @@ class _StreamWireClient(WireClient):
 
         async def _updates() -> Any:
             yield ChatResponseUpdate(contents=[Content.from_text("partial")], role="assistant")
+            yield ChatResponseUpdate(contents=[Content.from_usage({"input_token_count": 12, "output_token_count": 1})])
+            yield ChatResponseUpdate(contents=[Content.from_usage({"output_token_count": 3})])
             if fail_with is not None:
                 raise fail_with()
 
@@ -579,7 +581,10 @@ async def test_a_side_call_stream_dropped_mid_flight_closes_its_own_exchange() -
     with pytest.raises(asyncio.CancelledError):
         await _drain_side_call_stream(_StreamWireClient(asyncio.CancelledError), sink)
 
-    assert sink.only(EventType.MODEL_EXCHANGE_FINISHED).payload["outcome"] == ExchangeOutcome.ABANDONED
+    finished = sink.only(EventType.MODEL_EXCHANGE_FINISHED)
+    assert finished.payload["outcome"] == ExchangeOutcome.ABANDONED
+    usage = finished.payload["usage"]["normalized"]
+    assert (usage["input_total"], usage["output_total"]) == (12, 3)
 
 
 async def test_a_side_call_stream_that_finishes_reports_success_once() -> None:

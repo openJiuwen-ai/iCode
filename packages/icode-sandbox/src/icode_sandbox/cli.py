@@ -26,7 +26,7 @@ from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.platform import conventional_config_dir
 from chrys.foundation.sandbox.selection import SandboxBackend
 from icode_sandbox import policy
-from icode_sandbox.bootstrap import resolve_settings
+from icode_sandbox.bootstrap import settings_for
 from icode_sandbox.grants import GrantStore
 from icode_sandbox.runtime import confine
 
@@ -40,6 +40,7 @@ class BackendCapability(TypedDict):
 
 class StatusReport(TypedDict, total=False):
     backend: str
+    warnings: list[str]
     selected_backend: str
     selected_enabled: bool
     scope: str
@@ -117,20 +118,32 @@ def _status(args: argparse.Namespace) -> int:
             "mechanism": "jiuwenbox",
         },
     }
-    report: StatusReport
+    warnings = list(decision.configuration_warnings)
+    if decision.settings_problem:
+        warnings.append(f"settings not read: {decision.settings_problem}")
+    report: StatusReport = {
+        "backends": capabilities,
+        "selected_backend": decision.backend,
+        "selected_enabled": decision.selected_enabled,
+    }
+    if warnings:
+        if args.json:
+            report["warnings"] = warnings
+        else:
+            for warning in warnings:
+                print(f"Warning: {warning}", file=sys.stderr)
     if decision.backend == SandboxBackend.JIUWENBOX and not args.session:
-        report = {
-            "backend": decision.backend,
-            "backends": capabilities,
-            "selected_backend": decision.backend,
-            "selected_enabled": decision.selected_enabled,
-            "scope": "shell_commands",
-            "enabled_at_next_start": decision.selected_enabled,
-            "supported": sys.platform == "linux",
-            "active_in_this_process": False,
-            "works": None,
-            "live_check": "Not checked; the selected Shell backend starts on its first command.",
-        }
+        report.update(
+            {
+                "backend": decision.backend,
+                "scope": "shell_commands",
+                "enabled_at_next_start": decision.selected_enabled,
+                "supported": capabilities["jiuwenbox"]["supported"],
+                "active_in_this_process": False,
+                "works": None,
+                "live_check": capabilities["jiuwenbox"]["live_check"],
+            }
+        )
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -141,34 +154,35 @@ def _status(args: argparse.Namespace) -> int:
             print(f"process: supported={ok}, works={live_ok} ({mechanism}; {live})")
         return 0
     sessions_dir = resolve_sessions_dir(config_dir, create=False)
-    _rest, settings = resolve_settings([], config_dir)
-    report = {
-        "backend": SandboxBackend.PROCESS,
-        "backends": capabilities,
-        "selected_backend": decision.backend,
-        "selected_enabled": decision.selected_enabled,
-        "scope": "file_and_command_access",
-        "active_in_this_process": core_guard.current().active,
-        "platform": confine.PLATFORM,
-        "supported": ok,
-        "mechanism": mechanism,
-        "works": live_ok,
-        "live_check": live,
-        "enabled_at_next_start": settings.enabled,
-        "decided_by": settings.source,
-        "on_unavailable": settings.on_unavailable,
-        "private_roots": policy.private_roots(),
-        "floor": policy.floor(settings.floor_extra),
-        "main_allow_extra": settings.main_allow,
-        "commands_allow_extra": settings.shell_allow,
-        "commands_write_extra": settings.shell_write,
-        "write_floor": policy.write_floor(config_dir, (str(sessions_dir),)),
-    }
+    settings = settings_for(decision, config_dir)
+    report.update(
+        {
+            "backend": SandboxBackend.PROCESS,
+            "scope": "file_and_command_access",
+            "active_in_this_process": core_guard.current().active,
+            "platform": confine.PLATFORM,
+            "supported": ok,
+            "mechanism": mechanism,
+            "works": live_ok,
+            "live_check": live,
+            "enabled_at_next_start": settings.enabled,
+            "decided_by": settings.source,
+            "on_unavailable": settings.on_unavailable,
+            "private_roots": policy.private_roots(),
+            "floor": policy.floor(settings.floor_extra),
+            "main_allow_extra": settings.main_allow,
+            "commands_allow_extra": settings.shell_allow,
+            "commands_write_extra": settings.shell_write,
+            "write_floor": policy.write_floor(config_dir, (str(sessions_dir),)),
+        }
+    )
     if args.session:
-        store = GrantStore(config_dir / "sandbox")
+        unreadable: set[Path] = set()
+        store = GrantStore(config_dir / "sandbox", on_unreadable=unreadable.add)
         session_id, workdir = _resolve_session_scope(sessions_dir, args.session, store)
         report["session"] = session_id
         report["grants"] = [g.__dict__ for g in store.entries(session_id, workdir)]
+        _warn_unreadable(unreadable)
         report["events"] = _session_events(config_dir, session_id, limit=args.limit)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -257,24 +271,32 @@ def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[
     return events[-limit:]
 
 
+def _warn_unreadable(paths: set[Path]) -> None:
+    for path in sorted(paths):
+        print(f"Skipping unreadable sandbox grant file: {path}", file=sys.stderr)
+
+
 def _grants(args: argparse.Namespace) -> int:
-    store = GrantStore(_config_dir() / "sandbox")
+    unreadable: set[Path] = set()
+    store = GrantStore(_config_dir() / "sandbox", on_unreadable=unreadable.add)
     if args.revoke:
         try:
             grant = store.revoke_persisted(args.revoke)
         except (OSError, ValueError) as exc:
             print(f"Cannot revoke sandbox grant: {exc}", file=sys.stderr)
             return 1
+        _warn_unreadable(unreadable)
         if grant is None:
             print(f"No durable grant with id {args.revoke}", file=sys.stderr)
             return 1
         print(f"Revoked {grant.kind} grant {grant.id}: {grant.path}")
         return 0
     grants = store.list_persisted()
+    _warn_unreadable(unreadable)
     if args.json:
         print(json.dumps([g.__dict__ for g in grants], indent=2, ensure_ascii=False))
         return 0
-    if not grants:
+    if not grants and not unreadable:
         print("No durable sandbox grants.")
     for grant in grants:
         where = grant.workdir_root if grant.kind == "workdir" else grant.scope_key

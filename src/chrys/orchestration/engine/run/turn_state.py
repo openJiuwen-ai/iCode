@@ -11,12 +11,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation.models.turns import UserMessageKind
 from chrys.orchestration.engine.execution import ExecutionLease, RunTaskDrainOutcome
+from chrys.service.approval.auto_learning import AutoBaselineLearner
 
 if TYPE_CHECKING:
     from chrys.orchestration.engine.execution import CurrentRunInjectionWindow, CurrentRunScope
     from chrys.orchestration.engine.run.bindings import TurnBindings
     from chrys.orchestration.invoker.kernel import KernelConversation
     from chrys.service.agent_middleware.system_reminder import CurrentRunReminderTarget, SystemReminderMiddleware
+    from chrys.service.extension_state import HistoryEdit
     from chrys.service.hooks.operation import HookOperation
 
 
@@ -105,10 +107,13 @@ class TurnRuntimeState:
     shutdown_used_cancel_fallback: bool = False
 
     history_start_index: int = 0
+    extension_edit: HistoryEdit | None = None
 
     cancelled_injection_ids: set[str] = field(default_factory=set)
 
     inflight_injection_ids: dict[str, int] = field(default_factory=dict)
+
+    baseline_learner: AutoBaselineLearner = field(default_factory=AutoBaselineLearner)
 
     input_operations: PendingInputOperations = field(default_factory=PendingInputOperations)
 
@@ -189,6 +194,7 @@ class TurnRuntimeState:
         self.current_input = CurrentTurnInput()
         self.pass_started_at = None
         self.history_start_index = 0
+        self.extension_edit = None
         self.cancelled_injection_ids.clear()
         self.inflight_injection_ids.clear()
         self.input_operations.invalidate_all("session_ended")

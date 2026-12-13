@@ -170,8 +170,9 @@ class GraphSpec:
     def from_manifest(cls, manifest: Mapping[str, Any]) -> GraphSpec:
         if not isinstance(manifest, Mapping):
             raise ManifestError("manifest must be an object.")
-        if manifest.get("schema_version") != SCHEMA_VERSION:
-            raise ManifestError(f"manifest schema_version {manifest.get('schema_version')!r} is not {SCHEMA_VERSION}.")
+        schema_version = manifest.get("schema_version")
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != SCHEMA_VERSION:
+            raise ManifestError(f"manifest schema_version {schema_version!r} is not {SCHEMA_VERSION}.")
         title = _string(manifest, "title")
         start = _string(manifest, "start")
         outputs = tuple(_string_list(manifest, "outputs"))
@@ -358,7 +359,7 @@ def _node_from(
         on_exhausted = loop_raw.get("on_exhausted")
         if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations < 1:
             raise ManifestError(f"loop node {node_id!r} max_iterations must be an int >= 1.")
-        if on_exhausted not in ON_EXHAUSTED_VALUES:
+        if not isinstance(on_exhausted, str) or on_exhausted not in ON_EXHAUSTED_VALUES:
             raise ManifestError(f"loop node {node_id!r} on_exhausted must be continue|fail.")
         if entry not in body or exit_ not in body:
             raise ManifestError(f"loop node {node_id!r} entry/exit must be body nodes.")

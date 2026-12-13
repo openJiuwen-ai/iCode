@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.models.execution_validity import (
     ALWAYS_VALID,
@@ -25,6 +25,9 @@ from chrys.foundation.util.once_close import finish_close
 
 from .attempts import AttemptTaskHandle
 from .contracts import AbortCause, OperationBinding, PreparedClosed, Unbind
+
+if TYPE_CHECKING:
+    from chrys.service.extension_runtime import ExtensionScope
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +176,7 @@ class Conversation(ResourceScope):
     def __init__(self, *, on_closed: Callable[[Conversation], None] | None = None) -> None:
         super().__init__()
         self._on_closed = on_closed
+        self.extension_scope: ExtensionScope | None = None
         self._operation: OperationBinding | None = None
         self._pass: OperationBinding | None = None
         self._validity_latch = ExecutionValidityLatch()

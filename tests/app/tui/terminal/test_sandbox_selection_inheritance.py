@@ -247,19 +247,21 @@ def test_new_window_preserves_enabled_process_over_user_jiuwenbox(
         b"sandbox.files.enabled: true\n",
     ],
 )
+@pytest.mark.parametrize("enabled", [True, False])
 def test_new_window_keeps_running_jiuwenbox_while_pending_process_switch_waits_for_restart(
-    pending_disk_yaml: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    enabled: bool, pending_disk_yaml: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
     config = home / ("chrys" if sys.platform == "win32" else ".chrys")
     config.mkdir(parents=True)
-    plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\n")
+    if enabled:
+        plant_owner_only_bytes(config / "settings.yaml", b"sandbox.backend: jiuwenbox\nsandbox.enabled: true\n")
     _, parent = guard.decide([], config, env={})
     assert (parent.backend, parent.selected_enabled, parent.enabled, parent.source) == (
         "jiuwenbox",
-        True,
+        enabled,
         False,
-        "settings",
+        "settings" if enabled else "default",
     )
     # User saved a pending backend switch on disk, but the parent has not restarted.
     plant_owner_only_bytes(config / "settings.yaml", pending_disk_yaml)
@@ -282,7 +284,7 @@ def test_new_window_keeps_running_jiuwenbox_while_pending_process_switch_waits_f
     assert (result["rest"], result["backend"], result["enabled"], result["process_active"], result["problem"]) == (
         ["__tui_subprocess__", "--session", "pending-switch-from-jiuwenbox"],
         "jiuwenbox",
-        True,
+        enabled,
         False,
         "",
     )
@@ -299,7 +301,7 @@ def test_new_window_keeps_running_jiuwenbox_while_pending_process_switch_waits_f
     following = json.loads(again.stdout.strip().splitlines()[-1])
     assert (following["backend"], following["enabled"], following["process_active"], following["problem"]) == (
         "jiuwenbox",
-        True,
+        enabled,
         False,
         "",
     )

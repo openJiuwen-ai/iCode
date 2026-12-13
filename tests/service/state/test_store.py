@@ -17,6 +17,7 @@ import pytest
 import chrys.service.state.store as store_module
 import chrys.service.trajectory.tombstone as tombstone_module
 import chrys.service.workspaces.registry as registry_module
+from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.kernel import Content, Message
@@ -45,6 +46,15 @@ async def test_save_and_load_session(tmp_path: Path) -> None:
     assert loaded is not None
     assert len(loaded["messages"]) == 1
     assert loaded["messages"][0].role == "user"
+
+
+async def test_saved_and_forked_checkpoints_pass_owner_verification(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path)
+    parent = "0123456789ab"
+    await store.save_session(parent, {"messages": [Message("user", ["hello"])]})
+    for session in (parent, store.fork_session(parent)):
+        with secure_open_owner_verified_binary(store.session_dir(session) / "session.json") as handle:
+            assert json.load(handle)["meta"]["session_id"] == session
 
 
 @pytest.mark.parametrize("broken", ["primary", "legacy"])

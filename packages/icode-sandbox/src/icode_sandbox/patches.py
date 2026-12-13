@@ -23,19 +23,20 @@ that read nothing private run directly.
 from __future__ import annotations
 
 import builtins
-import contextlib
 import contextvars
 import errno as errno_mod
 import io
+import operator
 import os
-import shutil
 import stat as stat_mod
 import subprocess
 import sys
 import weakref
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
 
+from chrys.foundation.platform import files as platform_files
 from icode_sandbox import client as sandbox_client
 from icode_sandbox import policy
 from icode_sandbox.runtime import confine
@@ -49,6 +50,7 @@ _original_execute_child = subprocess.Popen._execute_child  # ty: ignore[unresolv
 _original_getcwd = os.getcwd
 _original_getcwdb = os.getcwdb
 _original_chdir = os.chdir
+_original_fchdir = getattr(os, "fchdir", None)
 _original_mkdir = os.mkdir
 _original_unlink = os.unlink
 _original_remove = os.remove
@@ -57,6 +59,7 @@ _original_replace = os.replace
 _original_rename = os.rename
 _original_symlink = os.symlink
 _original_link = os.link
+_original_exclusive_rename = platform_files._rename_file_no_replace
 _original_truncate = os.truncate
 _original_mkfifo = getattr(os, "mkfifo", None)
 _original_mknod = getattr(os, "mknod", None)
@@ -72,28 +75,21 @@ _installed = False
 # Seatbelt refuses ``getcwd`` when the working directory lies in a denied
 # region (the workspace usually does), so the process tracks it itself: it is
 # recorded before confinement and kept current by the ``chdir`` hook.
-_cwd: list[str] = []
+# Empty before capture, [None] if the launch directory was already removed.
+_cwd: list[str | None] = []
 
 # Programs a sandboxed process can't exec (macOS refuses setuid binaries in a
 # sandbox) that read no files: the broker runs them unconfined, after checking
 # the resolved program against its own copy of this list.
 UNCONFINED_COMMANDS = frozenset({"/bin/ps"})
 
-_MODE_FLAGS = {
-    "r": os.O_RDONLY,
-    "r+": os.O_RDWR,
-    "w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-    "w+": os.O_RDWR | os.O_CREAT | os.O_TRUNC,
-    "a": os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-    "a+": os.O_RDWR | os.O_CREAT | os.O_APPEND,
-    "x": os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-    "x+": os.O_RDWR | os.O_CREAT | os.O_EXCL,
-}
 
-
-def _flags_for(mode: str) -> int:
-    core = "".join(c for c in mode if c in "rwax+")
-    return _MODE_FLAGS.get(core, os.O_RDONLY)
+def _check_parent_walk(raw: str) -> None:
+    """Validate the walk through the last .. before realpath can erase a missing or non-directory component."""
+    if "/.." in raw:
+        prefix, separator, _ = (raw + "/").rpartition("/../")
+        if separator:
+            os.stat(prefix + "/..")
 
 
 def _resolve(file: Any) -> str | None:
@@ -105,7 +101,10 @@ def _resolve(file: Any) -> str | None:
         return None
     if not raw:
         return None
-    return confine.real(raw)
+    # File APIs receive literal names. Only configuration and user-facing
+    # path parsers expand "~" to the home directory.
+    _check_parent_walk(raw)
+    return os.path.realpath(raw)
 
 
 def _internal_paths(rt: sandbox_client.Runtime) -> list[str]:
@@ -194,49 +193,52 @@ def _helper_fd(path: str, flags: int, mode: int = 0o666, given: str | None = Non
     return None
 
 
+def _private_fallback(rt: sandbox_client.Runtime, path: str, *, writing: bool = False) -> bool:
+    """Report kernel refusals for extra protected paths even outside private roots."""
+    if policy.is_private(path):
+        return True
+    scope = sandbox_client.current_scope.get()
+    if scope is not None and policy.extra_protects(path, rt.settings.floor_extra):
+        rt.record_denial(path, scope.key, "", "protected", access="write" if writing else "read")
+    return False
+
+
 def _fallback_fd(path: str, flags: int, mode: int = 0o666) -> int | None:
     rt = sandbox_client.runtime()
-    if rt is None or not policy.is_private(path):
+    if rt is None or not _private_fallback(rt, path, writing=bool(flags & _WRITE_BITS)):
         return None
-    if path in sandbox_client.workdir_config_paths.get() and not flags & _WRITE_BITS:
-        return rt.open_user(path, flags=flags)
-    if sandbox_client.user_reading.get() and not flags & (os.O_WRONLY | os.O_RDWR):
-        return rt.open_user(path)
+    if not flags & _WRITE_BITS:
+        if sandbox_client.user_reading.get():
+            return rt.open_user(path, flags=flags)
+        if path in sandbox_client.workdir_config_paths.get():
+            # A prospective workspace still needs the one-off reader. Reloads
+            # of an installed workspace can reuse its existing service helper.
+            if sandbox_client.current_scope.get() is None and rt.service_covers(path):
+                return rt.open_service(path, flags, mode)
+            return rt.open_user(path, flags=flags)
     scope = sandbox_client.current_scope.get()
     if scope is not None:
         return rt.open_scoped(scope, path, flags, mode)
-    if not rt.service_covers(path):
-        return None
-    return rt.open_service(path, flags, mode)
+    if rt.service_covers(path):
+        return rt.open_service(path, flags, mode)
+    reader = sandbox_client.workspace_reader.get()
+    return reader(path, flags) if reader is not None else None
 
 
-def _wrap_fd(fd: int, path: str, mode: str, buffering: int, encoding, errors, newline) -> Any:
-    try:
-        stream = _original_io_open(fd, mode, buffering, encoding, errors, newline, closefd=True)
-    except BaseException:
-        os.close(fd)
-        raise
-    raw = getattr(getattr(stream, "buffer", stream), "raw", stream)
-    with contextlib.suppress(AttributeError, TypeError):
-        raw.name = path  # ty: ignore[invalid-assignment]
-    return stream
+def _open_file(path: str | bytes, flags: int) -> int:
+    return _patched_os_open(path, flags, 0o666)
 
 
 def _patched_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
-    path = None if opener is not None or not closefd else _resolve(file)
-    if path is not None:
-        fd = _helper_fd(path, _flags_for(mode), given=_lexical(file))
-        if fd is not None:
-            return _wrap_fd(fd, path, mode, buffering, encoding, errors, newline)
-    try:
-        return _original_io_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
-    except PermissionError:
-        if path is None:
-            raise
-        fd = _fallback_fd(path, _flags_for(mode))
-        if fd is None:
-            raise
-        return _wrap_fd(fd, path, mode, buffering, encoding, errors, newline)
+    # Let CPython validate arguments before creating/truncating anything and
+    # own the fd throughout stream construction, including cleanup on error.
+    if opener is None and closefd and not isinstance(file, int):
+        opener = _open_file
+        if _alarm_installed:
+            # io.open emits an audit event before calling the registered opener.
+            with _alarm_busy.set(True):
+                return _original_io_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+    return _original_io_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
 
 
 def _dirfd_path(dir_fd: int) -> str | None:
@@ -252,19 +254,30 @@ def _dirfd_path(dir_fd: int) -> str | None:
         return None
 
 
+def _file_int(value: Any) -> int:
+    """Apply the OS API's integer conversion before serializing or masking a value."""
+    number = operator.index(value)
+    if not -(1 << 31) <= number < 1 << 31:
+        raise OverflowError("Python int too large to convert to C int")
+    return number
+
+
 def _patched_os_open(path, flags, mode=0o777, *, dir_fd=None):
-    if dir_fd is not None and isinstance(path, (str, bytes)) and os.path.isabs(os.fsdecode(path)):
+    path = os.fspath(path)
+    flags, mode = _file_int(flags), _file_int(mode)
+    if dir_fd is not None:
+        dir_fd = _file_int(dir_fd)
+    if dir_fd is not None and os.path.isabs(path):
         dir_fd = None  # the kernel ignores dir_fd for an absolute path: so does the check
-    resolved = None
     if dir_fd is None:
         resolved = _resolve(path)
-    elif isinstance(path, (str, bytes)):
+    else:
         parent = _dirfd_path(dir_fd)
         resolved = confine.real(os.path.join(parent, os.fsdecode(path))) if parent else None
         if parent is None:
             _refuse_unplaceable_write(flags, os.fsdecode(path))
     if resolved is not None and dir_fd is None:
-        _keep_flag_meaning(_lexical(path), flags)
+        _keep_flag_meaning(os.fsdecode(path), flags)
         fd = _helper_fd(resolved, flags, mode, given=_lexical(path))
         if fd is not None:
             return fd
@@ -284,6 +297,10 @@ def _patched_os_open(path, flags, mode=0o777, *, dir_fd=None):
     except PermissionError:
         if resolved is None:
             raise
+        if dir_fd is not None and parent is not None:
+            given = os.path.join(parent, os.fsdecode(path))
+            _check_parent_walk(given)
+            _keep_flag_meaning(given, flags)
         fd = _fallback_fd(resolved, flags, mode)
         if fd is None:
             raise
@@ -294,6 +311,10 @@ def _keep_flag_meaning(given: str | None, flags: int) -> None:
     """The helper opens the resolved path: refuse here what the flags would have refused on the name itself."""
     if given is None:
         return
+    # realpath drops the directory requirement. Validate it on the original
+    # name before an O_TRUNC or O_CREAT open can touch a regular file.
+    if given.endswith((os.sep, "/.", "/..")):
+        os.stat(given)
     if flags & getattr(os, "O_NOFOLLOW", 0) and os.path.islink(given):
         raise OSError(errno_mod.ELOOP, os.strerror(errno_mod.ELOOP), given)
     if flags & os.O_CREAT and flags & os.O_EXCL and os.path.lexists(given):
@@ -329,7 +350,7 @@ def _refuse_change_outside(path: Any, *, dir_fd: int | None = None, follow: bool
     named = _named(name)
     if named is None:
         return
-    target = confine.real(named) if follow else named
+    target = confine.real(named) if follow or named.endswith(os.sep) else named
     if _writes_own_state(rt, target, _lexical(name)):
         return
     if not any(confine.is_within(target, root) for root in rt.write_set(scope)):
@@ -340,6 +361,14 @@ def _refuse_change_outside(path: Any, *, dir_fd: int | None = None, follow: bool
 def _patched_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
     _refuse_change_outside(dst, dir_fd=dst_dir_fd, follow=False)
     return _original_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+
+
+def _patched_exclusive_rename(source: Path, target: Path) -> None:
+    # File creation can fall back from a hard link to a native exclusive
+    # rename. Like os.replace, the latter changes both directory entries.
+    _refuse_change_outside(source, follow=False)
+    _refuse_change_outside(target, follow=False)
+    _original_exclusive_rename(source, target)
 
 
 def _patched_truncate(path, length):
@@ -419,21 +448,37 @@ def _named(path: Any) -> str | None:
     """*path* with its folder resolved and its own name kept: changing a link's name doesn't follow it."""
     if isinstance(path, int):
         return None
-    raw = os.path.abspath(os.path.join(_patched_getcwd(), os.fsdecode(os.fspath(path))))
-    return os.path.join(confine.real(os.path.dirname(raw)), os.path.basename(raw))
+    raw = os.fsdecode(os.fspath(path))
+    if not raw:
+        raise FileNotFoundError(errno_mod.ENOENT, os.strerror(errno_mod.ENOENT), path)
+    _check_parent_walk(raw)
+    parent, name = os.path.split(raw.rstrip(os.sep))
+    if not name:
+        return os.sep
+    if name in (".", ".."):
+        # A directory reference cannot be renamed or removed as an entry.
+        os.stat(raw)
+        return os.path.join(os.path.realpath(raw), ".")
+    entry = os.path.join(os.path.realpath(parent or "."), name)
+    # Let the OS enforce the trailing slash's directory requirement.
+    return entry + os.sep if raw.endswith(os.sep) else entry
 
 
 def _refuse_relative_change(rt: sandbox_client.Runtime, scope: policy.Scope, dir_fd: int, path: Any) -> None:
     """A change relative to an open folder happens here; that folder is what the write set must hold."""
     parent = _dirfd_path(dir_fd)
     name = os.fsdecode(os.fspath(path))
-    target = confine.real(os.path.join(parent, name)) if parent else ""
+    # These operations change a directory entry, including a symlink itself.
+    target = _named(os.path.join(parent, name)) if parent else None
+    if target is None:
+        raise sandbox_client.SandboxDenied(name, writing=True)
     if not any(confine.is_within(target, root) for root in rt.write_set(scope)):
         rt.record_denial(target, scope.key, "", "denied", access="write")
         raise sandbox_client.SandboxDenied(target, writing=True)
 
 
 def _patched_mkdir(path, mode=0o777, *, dir_fd=None):
+    mode = _file_int(mode)
     held = (
         _tool_change_scope(path)
         if dir_fd is None
@@ -505,7 +550,10 @@ def _patched_symlink(src, dst, target_is_directory=False, *, dir_fd=None):
             if rt is not None and scope is not None:
                 _refuse_relative_change(rt, scope, dir_fd, dst)
         return _original_symlink(src, dst, target_is_directory, dir_fd=dir_fd)
-    return held[0].change_scoped(held[1], {"op": "symlink", "path": _named(dst), "target": os.fsdecode(src)})
+    target = os.fsdecode(src)
+    if "\x00" in target:
+        raise ValueError("embedded null byte")
+    return held[0].change_scoped(held[1], {"op": "symlink", "path": _named(dst), "target": target})
 
 
 def _dir_fd(path: str) -> int | None:
@@ -518,12 +566,17 @@ def _dir_fd(path: str) -> int | None:
 
 def _fallback_dir_fd(path: str) -> int | None:
     rt = sandbox_client.runtime()
-    if rt is None or not policy.is_private(path) or not rt.service_covers(path):
+    if rt is None or not _private_fallback(rt, path):
         return None
-    return rt.opendir_service(path)
+    if rt.service_covers(path):
+        return rt.opendir_service(path)
+    reader = sandbox_client.workspace_reader.get()
+    return reader(path, None) if reader is not None else None
 
 
 def _patched_listdir(path="."):
+    if path is None:
+        path = "."
     resolved = _resolve(path)
     if resolved is not None:
         fd = _dir_fd(resolved)
@@ -622,6 +675,8 @@ def _listing_from_fd(fd: int, path: Any) -> _Listing:
 
 
 def _patched_scandir(path="."):
+    if path is None:
+        path = "."
     if isinstance(path, int):
         return _original_scandir(path)
     resolved = _resolve(path)
@@ -648,13 +703,18 @@ def _patched_getcwd() -> str:
             raise
         # Metadata stays visible in a denied region, so a deleted directory
         # still reports as missing — as the original does outside the sandbox.
-        if not os.path.isdir(_cwd[0]):
+        known = _cwd[0]
+        if known is None or not os.path.isdir(known):
             raise FileNotFoundError(2, "No such file or directory") from None
-        return _cwd[0]
+        return known
 
 
 def _patched_getcwdb() -> bytes:
     return os.fsencode(_patched_getcwd())
+
+
+def _patched_fchdir(fd: Any) -> None:
+    _patched_chdir(fd if isinstance(fd, int) else fd.fileno())
 
 
 def _patched_chdir(path) -> None:
@@ -668,12 +728,14 @@ def _patched_chdir(path) -> None:
     except PermissionError:
         pass  # the new directory lies in a denied region: track it ourselves
     if isinstance(path, int):
+        # Never reuse a previous directory if the descriptor has no name.
+        _cwd[:] = [_dirfd_path(path)]
         return
     raw = os.fsdecode(os.fspath(path))
-    if os.path.isabs(raw):
-        _cwd[:] = [os.path.normpath(raw)]
-    elif previous is not None:
-        _cwd[:] = [os.path.normpath(os.path.join(previous, raw))]
+    # Resolve the link before walking "..", just as chdir did. The input
+    # to realpath must be absolute because getcwd itself needs this result.
+    if os.path.isabs(raw) or previous is not None:
+        _cwd[:] = [os.path.realpath(os.path.join(previous or "", raw))]
 
 
 # ------------------------------------------------------------------ commands
@@ -682,7 +744,9 @@ def _patched_chdir(path) -> None:
 def _program_and_args(args: Any, executable: Any, shell: bool) -> tuple[str, list[str]]:
     argv = [os.fsdecode(args)] if isinstance(args, (str, bytes, os.PathLike)) else [os.fsdecode(a) for a in args]
     if shell:
-        argv = ["/bin/sh", "-c", *argv]
+        # POSIX Popen uses the selected shell as argv[0] too. Bash and zsh
+        # select their compatibility mode based on this name.
+        argv = [os.fsdecode(executable) if executable else "/bin/sh", "-c", *argv]
     program = os.fsdecode(executable) if executable else argv[0]
     # ``Popen`` refuses these before starting anything; the stub's JSON spec would carry them.
     if any("\0" in arg for arg in (program, *argv)):
@@ -694,12 +758,13 @@ def _resolve_program(program: str, env: Any, cwd: str) -> str:
     """Resolve after the requested chdir, as POSIX Popen/exec would."""
     if os.sep in program:
         candidate = program if os.path.isabs(program) else os.path.join(cwd, program)
-        if not os.path.exists(candidate):
-            raise FileNotFoundError(2, "No such file or directory", program)
+        # Report configuration errors to the spawner before it starts the
+        # wait stub. An early stub exit looks like a retryable transport EOF.
+        info = os.stat(candidate)
+        if stat_mod.S_ISDIR(info.st_mode) or not os.access(candidate, os.X_OK):
+            raise PermissionError(errno_mod.EACCES, os.strerror(errno_mod.EACCES), program)
         return candidate
-    # Relative and empty PATH entries are relative to the child's cwd too.
-    search = os.pathsep.join(p if os.path.isabs(p) else os.path.join(cwd, p) for p in os.get_exec_path(env))
-    found = shutil.which(program, path=search)
+    found = sandbox_client.find_program(program, cwd, env)
     if found is None:
         raise FileNotFoundError(2, "No such file or directory", program)
     return found
@@ -719,14 +784,21 @@ def _patched_execute_child(self, args, executable, preexec_fn, close_fds, pass_f
             raise FileNotFoundError(2, "No such file or directory", cwd_text)
         if not os.path.isabs(cwd_text):
             cwd_text = os.path.join(_patched_getcwd(), cwd_text)
-        if not os.path.isdir(cwd_text):
-            raise FileNotFoundError(2, "No such file or directory", cwd_text)
+        if not stat_mod.S_ISDIR(os.stat(cwd_text).st_mode):
+            raise NotADirectoryError(errno_mod.ENOTDIR, os.strerror(errno_mod.ENOTDIR), cwd_text)
     else:
-        cwd_text = _patched_getcwd()
-    resolved = _resolve_program(program, env, cwd_text)
+        try:
+            cwd_text = _patched_getcwd()
+        except FileNotFoundError:
+            # POSIX can inherit an unlinked directory, but never substitute
+            # a different working directory when iCode has since moved.
+            if not rt.shares_broker_cwd():
+                raise
+            cwd_text = None
+    resolved = _resolve_program(program, env, cwd_text or ".")
     unconfined = os.path.realpath(resolved) in UNCONFINED_COMMANDS
     stub_sock, slot_id = rt.reserve_slot(sandbox_client.current_scope.get(), unconfined=unconfined, cwd=cwd_text)
-    spec = {"argv": argv, "program": resolved if unconfined else program, "cwd": cwd_text, "pass_fds": list(pass_fds)}
+    spec = {"program": resolved if unconfined else program, "cwd": cwd_text, "pass_fds": list(pass_fds)}
     if sandbox_client.wants_controlling_tty.get():
         # The stub leads a session of its own but leaves the terminal to the command.
         spec["ctty"] = True
@@ -738,6 +810,9 @@ def _patched_execute_child(self, args, executable, preexec_fn, close_fds, pass_f
         str(sandbox_client.RUNTIME_DIR / "stub.py"),
         str(stub_sock.fileno()),
         _json(spec),
+        # Preserve argument boundaries and byte lengths across both execs.
+        # A single ASCII-escaped JSON argument can exceed the OS limit.
+        *argv,
     ]
     if len(rest) > 2:
         rest[2] = False  # the stub argv is never a shell string
@@ -842,19 +917,23 @@ def _json(value: Any) -> str:
 
 def remember_cwd() -> None:
     """Record the working directory; call before the process is confined."""
-    _cwd[:] = [_original_getcwd()]
+    try:
+        _cwd[:] = [_original_getcwd()]
+    except FileNotFoundError:
+        # An absolute -C or named workspace can still be opened. Without
+        # one, let the command produce its usual missing-directory error.
+        _cwd[:] = [None]
 
 
+_alarm_installed = False
 _alarm_busy: contextvars.ContextVar[bool] = contextvars.ContextVar("sandbox_alarm_busy", default=False)
 
 
 def _dev_alarm(event: str, args: tuple) -> None:
     """Development alarm: a scoped open of a private path that bypassed the hooks.
 
-    Every path open in a scope goes through the patched functions, which hand
-    the helper's fd (an int) to the original; a *path* reaching the ``open``
-    audit event for an uncovered private file means some code holds an
-    unpatched opener. The kernel still refuses it — this only says where.
+    io.open emits the event before invoking its opener. Ignore that initial
+    event for our own callback. Keep reporting calls using an unpatched opener.
     """
     if event != "open" or _alarm_busy.get():
         return
@@ -888,17 +967,20 @@ def install() -> None:
 
     ``CHRYS_FILE_SANDBOX_DEV_ALARM=1`` adds :func:`_dev_alarm` (development and tests).
     """
-    global _installed
+    global _installed, _alarm_installed
     if _installed:
         return
     _installed = True
-    if os.environ.get("CHRYS_FILE_SANDBOX_DEV_ALARM") == "1":
+    if not _alarm_installed and os.environ.get("CHRYS_FILE_SANDBOX_DEV_ALARM") == "1":
         sys.addaudithook(_dev_alarm)
+        _alarm_installed = True
     if not _cwd:
         remember_cwd()
     os.getcwd = _patched_getcwd  # ty: ignore[invalid-assignment]
     os.getcwdb = _patched_getcwdb  # ty: ignore[invalid-assignment]
     os.chdir = _patched_chdir  # ty: ignore[invalid-assignment]
+    if _original_fchdir is not None:
+        cast(Any, os).fchdir = _patched_fchdir
     builtins.open = _patched_open  # ty: ignore[invalid-assignment]
     io.open = _patched_open  # ty: ignore[invalid-assignment]
     os.open = _patched_os_open  # ty: ignore[invalid-assignment]
@@ -911,6 +993,7 @@ def install() -> None:
     os.replace = _patched_replace  # ty: ignore[invalid-assignment]
     os.rename = _patched_replace  # ty: ignore[invalid-assignment]
     os.symlink = _patched_symlink  # ty: ignore[invalid-assignment]
+    platform_files._rename_file_no_replace = _patched_exclusive_rename  # ty: ignore[invalid-assignment]
     os.link = _patched_link  # ty: ignore[invalid-assignment]
     os.truncate = _patched_truncate  # ty: ignore[invalid-assignment]
     if sys.platform != "win32" and _original_mkfifo is not None:
@@ -942,6 +1025,8 @@ def uninstall() -> None:
     os.getcwd = _original_getcwd
     os.getcwdb = _original_getcwdb
     os.chdir = _original_chdir
+    if _original_fchdir is not None:
+        cast(Any, os).fchdir = _original_fchdir
     os.mkdir = _original_mkdir
     os.unlink = _original_unlink
     os.remove = _original_remove
@@ -949,6 +1034,7 @@ def uninstall() -> None:
     os.replace = _original_replace
     os.rename = _original_rename
     os.symlink = _original_symlink
+    platform_files._rename_file_no_replace = _original_exclusive_rename
     os.link = _original_link
     os.truncate = _original_truncate
     if sys.platform != "win32" and _original_mkfifo is not None:

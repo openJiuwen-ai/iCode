@@ -233,7 +233,7 @@ async def spawn_acp_process(spec: AcpAgentSpec) -> AcpSpawnResult:
 
     try:
         # The person configured this agent: under the sandbox it may read its own files.
-        with guard.current().launching_configured(command, args, cwd):
+        with guard.current().launching_configured(command, args, cwd, env=env):
             process = await spawn_managed_stdio_process(
                 command,
                 *args,

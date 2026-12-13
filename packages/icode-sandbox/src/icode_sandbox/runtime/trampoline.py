@@ -2,10 +2,10 @@
 
 """Exec trampoline: place inherited fds, take a terminal, then exec a command.
 
-The broker starts it as ``python -I -S trampoline.py <spec-json>`` already
+The broker starts it as ``python -I -S trampoline.py <metadata-json> <argv...>`` already
 confined: this file and the interpreter can be overwritten by the main process,
 so nothing here may run with more rights than the command will have. The spec
-holds the argv to exec and an fd map (``[[received_fd, target_fd], ...]``) that
+holds the program to exec and an fd map (``[[received_fd, target_fd], ...]``) that
 puts the caller's extra fds back on the numbers the caller expects. Stdio (0-2)
 is already in place.
 """
@@ -39,7 +39,7 @@ def _place_fds(fd_map: list[list[int]]) -> None:
 
 def main() -> int:
     spec = json.loads(sys.argv[1])
-    argv = [str(a) for a in spec["argv"]]
+    argv = sys.argv[2:]
     program = str(spec.get("program") or argv[0])
     try:
         _place_fds(spec.get("fd_map", []))

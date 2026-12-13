@@ -279,8 +279,7 @@ def test_retired_workspace_caches_do_not_grow_or_rebind_a_live_git_root(
     root = str(home / "ws")
     rt.register_roots("active", [root])
     git_dir = str(home / "original-git")
-    monkeypatch.setattr(policy, "git_write_paths", lambda root, read: [git_dir])
-    monkeypatch.setattr(rt, "_git_dir_usable", lambda root, path: True)
+    monkeypatch.setattr(policy, "git_write_paths", lambda root, read, *, opened: [git_dir])
     assert rt._git_dirs([root]) == [git_dir]
     git_dir = str(home / "substituted-git")
     for index in range(300):
@@ -300,3 +299,35 @@ def test_retired_workspace_caches_do_not_grow_or_rebind_a_live_git_root(
     for index in range(300):
         rt._git_dirs([str(home / f"one-shot-{index}")])
     assert not rt._git_write_paths
+
+
+@needs_kernel
+async def test_helpers_close_before_outstanding_command_slots(broker: Broker) -> None:
+    helper = await asyncio.to_thread(_start_helper, broker)
+    assert helper is not None
+    children = psutil.Process(broker.process.pid).children()
+    assert len(children) == 1
+    slot = broker.reserve(broker.profile())
+    try:
+        broker.control.close()
+        await wait_for(lambda: not children[0].is_running(), description="release helper while command slot is open")
+    finally:
+        slot.close()
+        helper.close()
+    await wait_for(lambda: broker.process.poll() is not None)
+
+
+def test_session_link_cleanup_is_bounded_per_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(process, "_linked_sessions", {})
+    calls = 0
+
+    def finished() -> int:
+        nonlocal calls
+        calls += 1
+        return -1
+
+    for pid in range(1, 260):
+        calls = 0
+        process.link_process_session(pid, finished)
+        assert calls <= 4
+    assert len(process._linked_sessions) < 64

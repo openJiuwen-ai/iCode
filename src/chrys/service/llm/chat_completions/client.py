@@ -192,7 +192,7 @@ class ChatCompletionsClient(WireClient):
         request = build_request(
             messages, options, model=self.model, variant=self.VARIANT, origin=self.reasoning_origin()
         )
-        self._finalize_request(request)
+        self._finalize_projection(request, messages, _context_item)
         return request
 
     @override
@@ -367,3 +367,7 @@ def _service_error(error: Exception) -> ChatClientException:
             f"Chat Completions request was blocked by a content filter: {error}", inner_exception=error
         )
     return ChatClientException(f"Chat Completions request failed: {error}", inner_exception=error)
+
+
+def _context_item(text: str) -> dict[str, Any]:
+    return {"role": "user", "content": text}

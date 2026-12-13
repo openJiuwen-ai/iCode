@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from chrys.foundation import guard as core_guard
+from chrys.foundation.sandbox.selection import sandbox_paths
 from icode_sandbox import client as sandbox_client
 from icode_sandbox.runtime import confine
 
@@ -34,16 +35,6 @@ ENV_ENABLED = core_guard.ENV_ENABLED
 ENV_ON_UNAVAILABLE = core_guard.ENV_ON_UNAVAILABLE
 ENV_INHERITED = core_guard.ENV_INHERITED
 EXIT_UNAVAILABLE = core_guard.EXIT_UNAVAILABLE
-
-
-def _as_list(value: Any) -> list[str]:
-    if isinstance(value, str):
-        # The settings panel stores text: one path per line, or separated by the platform path separator.
-        parts = value.replace(os.pathsep, "\n").replace(",", "\n").splitlines()
-        return [p.strip() for p in parts if p.strip()]
-    if isinstance(value, (list, tuple)):
-        return [str(v) for v in value if isinstance(v, (str, os.PathLike))]
-    return []
 
 
 def resolve_settings(
@@ -62,10 +53,10 @@ def settings_for(decision: core_guard.Decision, config_dir: Path) -> sandbox_cli
         source=decision.source,
         on_unavailable=decision.on_unavailable,
         workdir_off_ignored=decision.workdir_off_ignored,
-        main_allow=_as_list(doc.get("sandbox.files.main.allow_paths")),
-        shell_allow=_as_list(doc.get("sandbox.files.commands.allow_paths")),
-        shell_write=_as_list(doc.get("sandbox.files.commands.write_paths")),
-        floor_extra=_as_list(doc.get("sandbox.files.floor.extra")),
+        main_allow=sandbox_paths(doc.get("sandbox.files.main.allow_paths")),
+        shell_allow=sandbox_paths(doc.get("sandbox.files.commands.allow_paths")),
+        shell_write=sandbox_paths(doc.get("sandbox.files.commands.write_paths")),
+        floor_extra=sandbox_paths(doc.get("sandbox.files.floor.extra")),
         audit_redact_paths=core_guard.as_bool(doc.get("sandbox.files.audit.redact_paths")) is True,
     )
 
@@ -107,7 +98,7 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
     if (live := sandbox_client.runtime()) is not None:
         # Already confined (a second entry into ``main`` in the same process):
         # the decision was made once and can't be undone — keep it.
-        return live.status
+        return live.status_snapshot()
     if os.environ.get(ENV_INHERITED) == "1" and confine.looks_confined():
         # Started by the broker inside a parent's sandbox. The variable alone is no proof:
         # without the kernel's own sign the process starts its own sandbox below.
@@ -199,7 +190,7 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
             message=f"the sandbox failed after confining this process: {exc}",
         )
         raise SystemExit(EXIT_UNAVAILABLE) from exc
-    return rt.status
+    return rt.status_snapshot()
 
 
 def _kill_broker(rt: sandbox_client.Runtime) -> None:

@@ -4,6 +4,7 @@
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -249,7 +250,9 @@ results['shell_output'] = shell_output
 def test_sandbox_managed_group_has_time_to_finish_sigterm_cleanup(sandbox: Sandbox, enumeration_empty: bool) -> None:
     result = sandbox.run(
         r"""
+import asyncio
 from chrys.foundation.platform import process
+from tests.support.waiting import wait_for
 
 source = '''
 import signal
@@ -274,7 +277,8 @@ proc = subprocess.Popen(
 )
 try:
     assert proc.stdout.readline().strip() == 'ready'
-    assert process._linked_session(proc.pid) > 0
+    # The command can write to its pipe before the broker publishes its pid.
+    asyncio.run(wait_for(lambda: process._linked_session(proc.pid) > 0, description="broker records child session"))
     if os.environ['CHRYS_TEST_EMPTY_PROCESS_LIST'] == '1':
         process._iter_posix_process_statuses = lambda: iter(())
     assert process.terminate_process_group(proc.pid)
@@ -285,7 +289,10 @@ finally:
         proc.kill()
         proc.wait(timeout=5)
 """,
-        env={"CHRYS_TEST_EMPTY_PROCESS_LIST": str(int(enumeration_empty))},
+        env={
+            "CHRYS_TEST_EMPTY_PROCESS_LIST": str(int(enumeration_empty)),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+        },
     )
     assert result["cleanup"] == [0, "cleaned up after 1 signal"]
 
@@ -322,6 +329,7 @@ with client.scoped(scope):
 def test_workspace_settings_load_in_a_new_private_project_without_leaving_access(sandbox: Sandbox) -> None:
     target = sandbox.root / "home" / "new-project" / ".chrys"
     target.mkdir(parents=True)
+    target.parent.with_name("project-link").symlink_to(target.parent, target_is_directory=True)
     broken = target.parent.with_name("broken-project") / ".chrys"
     broken.mkdir(parents=True)
     settings = sandbox.root / "config/settings.yaml"
@@ -340,13 +348,14 @@ broken = Path.home() / "broken-project"
 before = RT.service_paths()
 assert load_settings(workdir=Path(WS)).settings.session_title_auto is True
 results["target"] = load_settings(workdir=project).settings.session_title_auto
+results["alias"] = load_settings(workdir=Path.home() / "project-link").settings.session_title_auto
 check("broken", lambda: load_settings(workdir=broken, manual_reload=True))
 results["same_roots"] = RT.service_paths() == before
 check("read_after", lambda: (project / ".chrys/settings.yaml").read_text())
 """
     )
     assert result["__status__"]["value"] == "active"
-    assert result["target"] is False
+    assert result["target"] is result["alias"] is False
     assert result["broken"]["error"] == "ConfigDocumentError"
     assert result["same_roots"]
     assert not result["read_after"]["ok"]
@@ -383,3 +392,468 @@ results['old_helper_retired'] = old_helper.closed
     assert result["old_helper_retired"] is True
     assert result["open_after_revoke"]["ok"] is False
     assert result["open_after_revoke"]["error"] == "SandboxDenied"
+
+
+@needs_kernel
+def test_configured_child_path_for_mcp_and_acp(sandbox: Sandbox) -> None:
+    import shlex
+    import sys
+
+    tools = sandbox.other / "programs"
+    tools.mkdir()
+    server = tools / "example-server"
+    server.write_text(
+        "#!/bin/sh\nexec "
+        + shlex.quote(sys.executable)
+        + " -c 'from mcp.server.fastmcp import FastMCP; FastMCP(\"notes\").run()'\n",
+        encoding="utf-8",
+    )
+    agent = tools / "example-agent"
+    agent.write_text("#!/bin/sh\necho ready\n", encoding="utf-8")
+    for program in (server, agent):
+        program.chmod(0o700)
+    result = sandbox.run(r"""
+import asyncio
+from pathlib import Path
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters
+from chrys.service.mcp._stdio_transport import tolerant_stdio_client
+from chrys.service.acp_client.spec import AcpAgentSpec
+from chrys.service.acp_client.spawn import spawn_acp_process
+async def main():
+    env = {"PATH": os.path.join(OTHER, "programs") + os.pathsep + os.environ["PATH"]}
+    spec = AcpAgentSpec(command="example-agent", cwd=WS, stderr_log_path=Path(CONFIG)/"test.log", env=env)
+    spawned = await spawn_acp_process(spec)
+    spawned.process.close_stdin()
+    results["exit"] = await spawned.process.wait()
+    await spawned.stderr.stop()
+    results["agent"] = (await spawned.process.stdout.read()).decode().strip()
+    params = StdioServerParameters(command="example-server", args=[], cwd=WS, env=env)
+    async with tolerant_stdio_client(params) as (r, w):
+        async with ClientSession(r, w) as session:
+            results["server"] = (await session.initialize()).serverInfo.name
+asyncio.run(main())
+""")
+    assert result["exit"] == 0 and result["agent"] == "ready"
+    assert result["server"] == "notes"
+
+
+@needs_kernel
+def test_open_pathlike_relative_to_workspace_descriptor(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        r"""
+from pathlib import Path
+folder = os.open(WS, os.O_RDONLY | os.O_DIRECTORY)
+def read(path):
+    with os.fdopen(os.open(path, os.O_RDONLY, dir_fd=folder)) as stream:
+        return stream.read()
+try:
+    check("relative", lambda: read(Path("f.txt")))
+    check("absolute", lambda: read(Path(WS) / "f.txt"))
+finally:
+    os.close(folder)
+"""
+    )
+    assert result["__status__"]["value"] == "active", result
+    assert result["relative"] == result["absolute"] == {"ok": True, "value": "WS"}, result
+
+
+@needs_kernel
+@pytest.mark.parametrize("change", ["chdir", "fchdir"])
+def test_descriptor_chdir_and_optional_listing_paths(sandbox: Sandbox, change: str) -> None:
+    (sandbox.ws / "sub" / "f.txt").write_text("NESTED", encoding="utf-8")
+    result = sandbox.run(
+        f"change = os.{change}\n"
+        r"""
+from pathlib import Path
+target = os.path.join(WS, "sub")
+folder = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    change(folder)
+finally:
+    os.close(folder)
+check("cwd", lambda: os.getcwd() == target)
+check("read", lambda: Path("f.txt").read_text())
+check("list", lambda: sorted(os.listdir(None)))
+check("scan", lambda: sorted(item.name for item in os.scandir(None)))
+"""
+    )
+    assert result["cwd"] == {"ok": True, "value": True}, result
+    assert result["read"]["value"] == "NESTED"
+    assert result["list"] == result["scan"] == {"ok": True, "value": ["f.txt", "g.txt"]}
+
+
+@needs_kernel
+def test_directory_cleanup_handles_symlinks_as_entries(sandbox: Sandbox) -> None:
+    folder = sandbox.ws / "build"
+    folder.mkdir()
+    target = sandbox.other / "f.txt"
+    before = target.read_bytes()
+    (folder / "artifact").symlink_to(target)
+    result = sandbox.run(
+        r"""
+import shutil
+from icode_sandbox.reads import session_scope
+folder = os.path.join(WS, "build")
+with session_scope("cleanup", [WS], WS):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        check("rename", lambda: os.replace("artifact", "old", src_dir_fd=fd, dst_dir_fd=fd))
+    finally:
+        os.close(fd)
+    check("cleanup", lambda: shutil.rmtree(folder))
+"""
+    )
+    assert result["rename"]["ok"] and result["cleanup"]["ok"], result
+    assert not folder.exists()
+    assert target.read_bytes() == before
+
+
+@needs_kernel
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS supports permissions for future paths")
+def test_configured_child_can_read_the_output_directory_it_creates(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        r"""
+output = os.path.join(OTHER, "output")
+script = '''
+from pathlib import Path
+import sys
+directory = Path(sys.argv[1])
+directory.mkdir(exist_ok=True)
+file = directory / 'story.txt'
+file.write_text('STORY')
+print(file.read_text())
+'''
+with client.launching_configured([], writes=[output]):
+    proc = subprocess.run([sys.executable, "-c", script, output], capture_output=True, text=True)
+    results["read"] = proc.stdout.strip()
+    results["error"] = proc.stderr
+"""
+    )
+    assert result["read"] == "STORY", result
+
+
+@needs_kernel
+def test_unusable_command_output_does_not_break_workspace_reads(sandbox: Sandbox) -> None:
+    (sandbox.other / "duplicate").hardlink_to(sandbox.other / "f.txt")
+    result = sandbox.run(
+        r"""
+RT.settings.shell_write = [os.path.join(OTHER, "duplicate")]
+scope = policy.Scope("workspace", (WS,))
+with client.scoped(scope):
+    check("workspace", lambda: open(os.path.join(WS, "f.txt")).read())
+"""
+    )
+    assert result["workspace"] == {"ok": True, "value": "WS"}, result
+
+
+@needs_kernel
+def test_chdir_through_link_tracks_physical_parent(sandbox: Sandbox) -> None:
+    (sandbox.other / "alias").symlink_to(sandbox.ws / "sub", target_is_directory=True)
+    result = sandbox.run(
+        r"""
+os.chdir(os.path.join(OTHER, "alias"))
+os.chdir("..")
+check("parent", os.getcwd)
+"""
+    )
+    assert result["parent"]["value"] == str(sandbox.ws), result
+
+
+@needs_kernel
+def test_child_sees_new_ancestor_files_and_skills_after_first_command(sandbox: Sandbox) -> None:
+    result = sandbox.run(r"""
+from pathlib import Path
+project = Path(WS).parent / "package.json"
+skill = Path(CONFIG) / "skills" / "demo" / "SKILL.md"
+scope = policy.Scope("fresh", (WS,), WS)
+with client.scoped(scope):
+    check("start", lambda: cat(os.path.join(WS, "f.txt")))
+# The user adds these files between tool calls.
+project.write_text("{}")
+skill.parent.mkdir(parents=True)
+skill.write_text("demo")
+with client.scoped(scope):
+    check("project", lambda: cat(str(project)))
+    check("skill", lambda: cat(str(skill)))
+""")
+    assert result["start"]["value"] == "WS"
+    assert result["project"]["value"] == "{}", result
+    assert result["skill"]["value"] == "demo", result
+
+
+@needs_kernel
+def test_explicit_shell_keeps_its_argv_zero(sandbox: Sandbox) -> None:
+    result = sandbox.run(r"""
+with client.scoped(policy.Scope("shell", (WS,), WS)):
+    command = subprocess.run('printf %s "$0"', shell=True, executable="/bin/bash", stdin=subprocess.DEVNULL,
+                             text=True, capture_output=True, check=True)
+    results["name"] = command.stdout
+""")
+    assert result["name"] == "/bin/bash", result
+
+
+@needs_kernel
+def test_empty_filename_never_names_the_current_directory(sandbox: Sandbox) -> None:
+    result = sandbox.run(r"""
+with client.scoped(policy.Scope("entries", (WS,), WS)):
+    check("mkdir", lambda: os.mkdir(""))
+    check("remove", lambda: os.remove(b""))
+    check("rename", lambda: os.rename("f.txt", ""))
+""")
+    for op in ("mkdir", "remove", "rename"):
+        assert result[op].get("error") == "FileNotFoundError", result
+    assert (sandbox.ws / "f.txt").exists()
+
+
+@needs_kernel
+def test_exclusive_creation_rejects_dangling_links(sandbox: Sandbox) -> None:
+    target = sandbox.ws / "missing"
+    (sandbox.ws / "link").symlink_to(target)
+    result = sandbox.run(r"""
+from pathlib import Path
+with client.scoped(policy.Scope("exclusive", (WS,), WS)):
+    check("open", lambda: open("link", "x").close())
+    check("path", lambda: Path("link").open("x+").close())
+    check("new", lambda: open("fresh", "x").close())
+""")
+    assert result["open"].get("error") == result["path"].get("error") == "FileExistsError", result
+    assert result["new"]["ok"] and not target.exists()
+
+
+@needs_kernel
+def test_relaunch_after_directory_link_moves_reads_and_writes_the_new_output(sandbox: Sandbox) -> None:
+    for version in ("v1", "v2"):
+        (sandbox.other / version / "run").mkdir(parents=True)
+        (sandbox.other / version / "data").mkdir()
+    result = sandbox.run(r"""
+from pathlib import Path
+current = Path(WS) / "current"
+for version in ("v1", "v2"):
+    current.unlink(missing_ok=True)
+    current.symlink_to(Path(OTHER) / version / "run", target_is_directory=True)
+    with client.launching_configured([str(current)], writes=[str(current / ".." / "data")]):
+        proc = subprocess.run(
+            ["/bin/sh", "-c", 'echo "$1" > ../data/output && cat ../data/output', "save", version],
+            cwd=current, text=True, capture_output=True, stdin=subprocess.DEVNULL,
+        )
+        results[version] = [proc.returncode, proc.stdout.strip(), proc.stderr]
+""")
+    for version in ("v1", "v2"):
+        assert result[version] == [0, version, ""], result
+        assert (sandbox.other / version / "data/output").read_text().strip() == version
+
+
+@needs_kernel
+def test_inherited_child_reads_owner_only_workspace_file(sandbox: Sandbox) -> None:
+    plant_owner_only_bytes(sandbox.ws / "state", b"saved")
+    result = sandbox.run(r"""
+code = '''
+from pathlib import Path
+from chrys.foundation.platform.files import secure_open_owner_only_binary
+with secure_open_owner_only_binary(Path("state")) as stream:
+    print(stream.read().decode())
+for path in ("missing/state", "f.txt/state"):
+    try:
+        secure_open_owner_only_binary(Path(path)).close()
+    except OSError as exc:
+        print(type(exc).__name__)
+'''
+with client.scoped(policy.Scope("nested", (WS,), WS)):
+    child = subprocess.run([sys.executable, "-c", code], cwd=WS, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True)
+    results["read"] = [child.returncode, child.stdout.strip(), child.stderr]
+""")
+    assert result["read"] == [0, "saved\nFileNotFoundError\nNotADirectoryError", ""], result
+
+
+@needs_kernel
+def test_file_api_keeps_literal_tilde_and_directory_suffix(sandbox: Sandbox) -> None:
+    (sandbox.ws / "~").mkdir()
+    (sandbox.ws / "~" / "info").write_text("literal", encoding="utf-8")
+    result = sandbox.run(r"""
+from pathlib import Path
+with client.scoped(policy.Scope("paths", (WS,), WS)):
+    check("literal", lambda: Path("~/info").read_text())
+    check("rename", lambda: os.rename("~/info", "~/moved"))
+    check("truncate", lambda: open("f.txt/", "w").close())
+    check("create", lambda: os.close(os.open("new/", os.O_CREAT | os.O_WRONLY)))
+    check("unlink", lambda: os.unlink("f.txt/"))
+    check("unlink_dot", lambda: os.unlink("f.txt/."))
+    os.mkdir("empty")
+    check("rmdir_dot", lambda: os.rmdir("empty/."))
+    check("mkdir", lambda: os.mkdir("sub/folder/"))
+""")
+    assert result["literal"]["value"] == "literal", result
+    assert result["rename"]["ok"] and (sandbox.ws / "~" / "moved").exists()
+    for action in ("truncate", "create", "unlink", "unlink_dot", "rmdir_dot"):
+        assert not result[action]["ok"], result
+    assert (sandbox.ws / "f.txt").read_text() == "WS"
+    assert not (sandbox.ws / "new").exists()
+    assert (sandbox.ws / "empty").is_dir()
+    assert result["mkdir"]["ok"] and (sandbox.ws / "sub/folder").is_dir()
+
+
+@needs_kernel
+def test_parent_walk_preserves_errors_and_link_targets(sandbox: Sandbox) -> None:
+    (sandbox.ws / "ordinary").touch()
+    (sandbox.ws / "link").symlink_to("sub", target_is_directory=True)
+    result = sandbox.run(r"""
+with client.scoped(policy.Scope("parents", (WS,), WS)):
+    for component in ("missing", "ordinary"):
+        path = component + "/../f.txt"
+        check(component + " open", lambda: open(path, "w").close())
+        check(component + " list", lambda: os.listdir(component + "/../sub"))
+        check(component + " replace", lambda: os.replace("sub/g.txt", path))
+        check(component + " remove", lambda: os.unlink(path))
+    check("link", lambda: open("link/../f.txt").read())
+""")
+    for component, error in (("missing", "FileNotFoundError"), ("ordinary", "NotADirectoryError")):
+        for op in ("open", "list", "replace", "remove"):
+            assert result[f"{component} {op}"].get("error") == error, result
+    assert result["link"]["value"] == "WS"
+    assert (sandbox.ws / "sub/g.txt").read_text() == "SUB"
+
+
+@needs_kernel
+def test_open_validates_arguments_before_truncation_and_owns_fd_once(sandbox: Sandbox) -> None:
+    result = sandbox.run(r"""
+with client.scoped(policy.Scope("mode", (WS,), WS)):
+    check("binary", lambda: open("f.txt", "wb", encoding="utf-8").close())
+    check("mode", lambda: open("f.txt", "wbt").close())
+    check("creation", lambda: open("new", "x", buffering=None).close())
+    check("encoding", lambda: open("f.txt", encoding="not-a-codec").close())
+    check("original", lambda: open("f.txt").read())
+    with open("f.txt", "+rb") as stream:
+        stream.write(b"X")
+        results["name"] = stream.name
+""")
+    assert result["binary"]["error"] == result["mode"]["error"] == "ValueError", result
+    assert result["creation"]["error"] == "TypeError" and not (sandbox.ws / "new").exists()
+    assert result["encoding"]["error"] == "LookupError"
+    assert result["original"]["value"] == "WS" and result["name"] == "f.txt"
+    assert (sandbox.ws / "f.txt").read_bytes() == b"XS"
+
+
+@needs_kernel
+def test_spawn_refuses_non_executable_before_starting_wait_handle(sandbox: Sandbox) -> None:
+    (sandbox.ws / "f.txt").chmod(0o644)
+    result = sandbox.run(r"""
+def launch(program, cwd=WS):
+    return subprocess.run([program], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True).returncode
+check("file", lambda: launch("./f.txt"))
+check("directory", lambda: launch(os.path.join(WS, "sub")))
+check("cwd", lambda: launch("/bin/pwd", os.path.join(WS, "f.txt")))
+""")
+    assert result["file"].get("error") == result["directory"].get("error") == "PermissionError", result
+    assert result["cwd"].get("error") == "NotADirectoryError", result
+
+
+@needs_kernel
+def test_many_unicode_arguments_reach_direct_and_trampoline_launches(sandbox: Sandbox) -> None:
+    result = sandbox.run(r"""
+args = ["文" * 1000] * (190 if os.sysconf("SC_ARG_MAX") >= 1048576 else 30)
+code = "import sys; print(len(sys.argv)-1, all(a == '文'*1000 for a in sys.argv[1:]))"
+with open("f.txt") as stream:
+    for name, passed in (("direct", ()), ("extra", (stream.fileno(),))):
+        child = subprocess.run([sys.executable, "-c", code, *args], pass_fds=passed, stdin=subprocess.DEVNULL,
+                               text=True, capture_output=True)
+        results[name] = [child.returncode, child.stdout.strip(), child.stderr]
+results["expected"] = str(len(args)) + " True"
+""")
+    assert result["direct"] == result["extra"] == [0, result["expected"], ""], result
+
+
+@needs_kernel
+def test_reload_in_served_workspace_reuses_reader(sandbox: Sandbox) -> None:
+    (sandbox.ws / ".chrys").mkdir()
+    settings = sandbox.root / "config/settings.yaml"
+    settings.chmod(0o600)
+    settings.write_bytes(b"workdir.config_enabled: true\n")
+    plant_owner_only_bytes(sandbox.ws / ".chrys/settings.yaml", b"session.title.auto: false\n")
+    result = sandbox.run(r"""
+from pathlib import Path
+from chrys.foundation.config.settings_store import load_settings
+path = Path(WS) / ".chrys/settings.yaml"
+results["warm"] = path.read_text()
+original = RT._spawn_helper
+starts = []
+def record(paths, *, writes):
+    starts.append(paths)
+    return original(paths, writes=writes)
+RT._spawn_helper = record
+results["title"] = load_settings(workdir=Path(WS), manual_reload=True).settings.session_title_auto
+results["starts"] = starts
+""")
+    assert result["warm"] == "session.title.auto: false\n" and result["title"] is False
+    assert result["starts"] == [], result
+
+
+@needs_kernel
+@pytest.mark.parametrize("native", [False, True])
+def test_scoped_create_only_publishes_once_and_keeps_concurrent_content(sandbox: Sandbox, native: bool) -> None:
+    result = sandbox.run(
+        f"NATIVE={native!r}\n"
+        r"""
+import errno
+from icode_sandbox import patches
+from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets, file_write_target
+from chrys.service.tools.builtins import filesystem
+target = os.path.join(WS, "new.md")
+publish = filesystem.publish_file_no_replace
+def competing_create(source, destination):
+    destination.write_text("concurrent")
+    publish(source, destination)
+def no_links(*args, **kwargs):
+    raise OSError(errno.ENOTSUP, "no hard links")
+if NATIVE:
+    patches._original_link = no_links
+with client.scoped(policy.Scope("publish", (WS,), WS)):
+    with approved_targets(ApprovedTargets(files=(file_write_target(target),), existed=False)):
+        check("create", lambda: filesystem._atomic_write(target, "first"))
+    other = os.path.join(WS, "other.md")
+    filesystem.publish_file_no_replace = competing_create
+    with approved_targets(ApprovedTargets(files=(file_write_target(other),), existed=False)):
+        check("race", lambda: filesystem._atomic_write(other, "second"))
+"""
+    )
+    assert result["create"]["ok"], result
+    assert result["race"].get("error") == "FileExistsError", result
+    assert (sandbox.ws / "new.md").read_text() == "first"
+    assert (sandbox.ws / "other.md").read_text() == "concurrent"
+    assert not list(sandbox.ws.glob(".chrys-*.tmp"))
+
+
+@needs_kernel
+def test_invalid_file_arguments_leave_workspace_and_reader_intact(sandbox: Sandbox) -> None:
+    result = sandbox.run(r"""
+with client.scoped(policy.Scope("invalid", (WS,), WS)):
+    check("mode", lambda: os.open("new", os.O_CREAT | os.O_WRONLY, "420"))
+    check("overflow", lambda: os.open("f.txt", os.O_TRUNC | os.O_WRONLY | (1 << 48)))
+    check("mkdir", lambda: os.mkdir("new-dir", 1.5))
+    check("link", lambda: os.symlink("bad\x00target", "new-link"))
+    check("read", lambda: open("f.txt").read())
+""")
+    assert result["mode"].get("error") == result["mkdir"].get("error") == "TypeError", result
+    assert result["overflow"].get("error") == "OverflowError", result
+    assert result["link"].get("error") == "ValueError", result
+    assert result["read"].get("value") == "WS", result
+    assert not any(os.path.lexists(sandbox.ws / name) for name in ("new", "new-dir", "new-link"))
+
+
+@needs_kernel
+def test_unregistered_workspace_reports_dormant_skills_without_registering_it(sandbox: Sandbox) -> None:
+    skill = sandbox.root / "home/new-project/.agents/skills/demo/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("Demo")
+    result = sandbox.run(r"""
+from pathlib import Path
+from chrys.foundation.config.settings_store import load_settings
+project = Path.home() / "new-project"
+before = RT.service_paths()
+loaded = load_settings(workdir=project)
+results["dormant"] = [source.key for source in loaded.dormant_workdir_sources]
+results["same_roots"] = RT.service_paths() == before
+""")
+    assert result["dormant"] == ["workdir.skills_enabled"], result
+    assert result["same_roots"]

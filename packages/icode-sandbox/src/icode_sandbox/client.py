@@ -34,11 +34,12 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Generator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Generator, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from chrys.foundation.guard import GuardStatus as Status
 from chrys.foundation.platform.files import publish_file_no_replace
 from chrys.foundation.util.session_ids import session_short_id
 from icode_sandbox import policy
@@ -73,6 +74,11 @@ read goes through a one-shot helper for exactly that file, floor still applied."
 
 workdir_config_paths: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "sandbox_workdir_config_paths", default=()
+)
+
+
+workspace_reader: contextvars.ContextVar[Callable[[str, int | None], int | None] | None] = contextvars.ContextVar(
+    "sandbox_workspace_reader", default=None
 )
 
 
@@ -118,20 +124,6 @@ def collect_tool_denials(scope_key: str, call_id: str) -> Generator[deque[Denial
         yield denials
     finally:
         _tool_denials.reset(token)
-
-
-@dataclass
-class Status:
-    state: str = "inactive"  # active | degraded | inactive
-    requested: bool = False
-    mechanism: str = ""
-    reasons: list[str] = field(default_factory=list)
-    inherited: bool = False
-
-    def label(self) -> str:
-        if self.state == "inactive" and self.requested:
-            return "requested-not-active"
-        return self.state
 
 
 def _running_binary() -> str:
@@ -213,10 +205,12 @@ class Runtime:
         )
         self.status = Status(requested=True)
         self.grants = GrantStore(self.config_dir / "sandbox")
+        self._broker_cwd: os.stat_result | None = None
         self._control: socket.socket | None = None
         self._control_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._service_roots: dict[str, tuple[str, ...]] = {}
+        self._refused_roots: dict[str, frozenset[str]] = {}
         self._service_helper: _Helper | None = None
         self._scopes: dict[str, policy.Scope] = {}
         self._scope_helpers: dict[str, _Helper] = {}
@@ -232,7 +226,6 @@ class Runtime:
         self._broker_pid = 0
         self.main_confined = False
         self._started = time.time()
-        self._child_profiles: dict[tuple[str, ...], confine.Profile] = {}
         self._git_write_paths: dict[str, list[str]] = {}
         self._child_write_sets: dict[tuple[tuple[str, ...], tuple[str, ...]], list[str]] = {}
         self._write_protected: dict[str, bool] = {}
@@ -241,6 +234,8 @@ class Runtime:
 
     def start_broker(self) -> None:
         policy.freeze_home()
+        with contextlib.suppress(OSError):
+            self._broker_cwd = os.stat(".")
         mine, theirs = socket.socketpair()
         config = {
             "python": sys.executable,
@@ -358,8 +353,10 @@ class Runtime:
 
     # -------------------------------------------------------------- service
 
-    def register_roots(self, owner: str, roots: list[str] | tuple[str, ...]) -> list[str]:
-        """Serve *roots* to iCode's own code; returns the roots refused as protected."""
+    def _needs_read_helper(self, path: str) -> bool:
+        return any(confine.is_within(path, root) for root in self.private_roots)
+
+    def _partition_roots(self, roots: list[str] | tuple[str, ...]) -> tuple[list[str], list[str]]:
         accepted, refused = [], []
         for root in roots:
             resolved = confine.real(root)
@@ -368,25 +365,94 @@ class Runtime:
             ):
                 refused.append(resolved)
                 continue
-            if not policy.is_private(resolved):
-                continue  # readable directly
+            # Commands need their workspace for writes even when it is readable directly.
             accepted.append(resolved)
-        with self._state_lock:
-            if self._service_roots.get(owner) == tuple(sorted(accepted)):
-                return refused
-            previous = self._service_roots.get(owner, ())
-            self._service_roots[owner] = tuple(sorted(accepted))
-            self._refresh_service()
-            self._forget_git_roots(previous)
-        for path in refused:
-            self.audit("root_refused", path=path, owner=owner)
-            if self.status.state == "active":
-                self.status.state = "degraded"
-            self.status.reasons.append(f"workspace {path} contains protected directories; it is not served")
+        return accepted, refused
+
+    @contextlib.contextmanager
+    def workspace_reads(self, roots: tuple[str, ...]) -> Generator[None]:
+        """Read a candidate workspace during a synchronous load, before its first tool call.
+
+        Keep the helper local to this reader. A failed build must never register
+        the candidate as a service root or change the paths of child processes.
+        """
+        accepted, _ = self._partition_roots(roots)
+        pending = [
+            p for p in accepted if self._needs_read_helper(p) and not self.service_covers(p) and os.path.isdir(p)
+        ]
+        if not pending:
+            yield
+            return
+        helper: _Helper | None = None
+
+        def pick() -> _Helper:
+            nonlocal helper
+            if helper is None or helper.closed:
+                helper = self._spawn_helper(pending, writes=[])
+            return helper
+
+        def read(path: str, flags: int | None) -> int | None:
+            if current_scope.get() is not None or not any(confine.is_within(path, root) for root in pending):
+                return None
+            if flags is None:
+                return self._with_retry(pick, {"op": "list", "path": path})
+            if flags & _WRITE_FLAGS:
+                return None
+            return self._with_retry(pick, {"op": "open", "path": path, "flags": flags})
+
+        token = workspace_reader.set(read)
+        try:
+            yield
+        finally:
+            workspace_reader.reset(token)
+            pending.clear()
+            if helper is not None:
+                helper.retire()
+
+    def register_roots(self, owner: str, roots: list[str] | tuple[str, ...]) -> list[str]:
+        """Serve *roots* to iCode's own code; returns the roots refused as protected."""
+        accepted, refused = self._partition_roots(roots)
+        self._install_roots(owner, tuple(sorted(accepted)), frozenset(refused))
         return refused
+
+    def _install_roots(
+        self, owner: str, roots: tuple[str, ...], refused: frozenset[str], *, replace_owners: tuple[str, ...] = ()
+    ) -> None:
+        """Publish prepared roots together. Rebuild the service helper lazily if its roots changed."""
+        with self._state_lock:
+            previous = self._served_roots() if self._service_helper is not None else None
+            retired = set(self._service_roots.get(owner, ()))
+            self._service_roots[owner] = roots
+            newly_refused = refused - self._refused_roots.get(owner, frozenset())
+            self._refused_roots[owner] = refused
+            for old in replace_owners:
+                retired.update(self._service_roots.pop(old, ()))
+                self._refused_roots.pop(old, None)
+            if self._service_helper is not None and previous != self._served_roots():
+                self._service_helper.retire()
+                self._service_helper = None
+            if retired:
+                self._forget_git_roots(tuple(retired))
+        for path in sorted(newly_refused):
+            # A log failure cannot roll back a completed handoff.
+            with contextlib.suppress(OSError, UnicodeError):
+                self.audit("root_refused", path=path, owner=owner)
+
+    def status_snapshot(self) -> Status:
+        """Combine lasting process diagnostics with only the workspaces still in use."""
+        with self._state_lock:
+            refused = sorted({p for paths in self._refused_roots.values() for p in paths})
+            snapshot = replace(self.status, reasons=list(self.status.reasons))
+        if refused and snapshot.state == "active":
+            snapshot.state = "degraded"
+        snapshot.reasons.extend(
+            f"workspace {path} contains protected directories; it is not served" for path in refused
+        )
+        return snapshot
 
     def unregister_roots(self, owner: str) -> None:
         with self._state_lock:
+            self._refused_roots.pop(owner, None)
             previous = self._service_roots.pop(owner, None)
             if previous is not None:
                 self._refresh_service()
@@ -404,23 +470,20 @@ class Runtime:
             root for scope in self._scopes.values() for root in scope.roots
         }
 
+    def _served_roots(self) -> list[str]:
+        with self._state_lock:
+            return sorted({p for roots in self._service_roots.values() for p in roots if self._needs_read_helper(p)})
+
     def service_paths(self) -> list[str]:
         """What iCode's own code may read through the service helper: served roots and their ancestors' configs."""
-        with self._state_lock:
-            roots = sorted({p for roots in self._service_roots.values() for p in roots})
-        return sorted({*roots, *policy.ancestor_configs(roots)})
+        roots = self._served_roots()
+        return sorted({*roots, *policy.ancestor_configs(roots, self.settings.floor_extra)})
 
-    def _refresh_service(self) -> None:
-        paths = frozenset(self.service_paths())
+    def _refresh_service(self, paths: list[str] | None = None) -> None:
         old = self._service_helper
-        if old is not None and old.paths == paths:
-            return
-        narrowing = old is not None and not paths >= old.paths
-        if narrowing and old is not None:
+        if old is not None and old.paths != frozenset(self.service_paths() if paths is None else paths):
             old.retire()
-        self._service_helper = None  # started lazily on first use
-        if not narrowing and old is not None:
-            old.retire()
+            self._service_helper = None  # started lazily on first use
 
     def _service(self) -> _Helper:
         with self._state_lock:
@@ -434,7 +497,16 @@ class Runtime:
             return helper
 
     def service_covers(self, path: str) -> bool:
-        return any(confine.is_within(path, root) for root in self.service_paths())
+        # Most lookups are inside a workspace. Only an ancestor config can
+        # require a fresh scan and a wider or narrower helper between loads.
+        if any(confine.is_within(path, root) for root in self._served_roots()):
+            return True
+        if os.path.basename(path) not in policy.ANCESTOR_CONFIG_NAMES:
+            return False
+        with self._state_lock:
+            paths = self.service_paths()
+            self._refresh_service(paths)
+            return path in paths
 
     # --------------------------------------------------------------- scopes
 
@@ -456,16 +528,12 @@ class Runtime:
                 self._holders[key] = remaining
                 return
             self._holders.pop(key, None)
-            scope = self._scopes.pop(key, None)
-            helper = self._scope_helpers.pop(key, None)
+            self._retire_bound_scope(key)
             ended = self.grants.end_turn(key)
             # Keep root removal in the ownership lock so a new owner's roots
             # cannot be removed by the previous owner's delayed close.
+            self.unregister_roots(f"workspace:{key}")
             self.unregister_roots(f"scope:{key}")
-            if scope is not None:
-                self._forget_git_roots(scope.roots)
-            if helper is not None:
-                helper.retire()
             if ended:
                 self.audit("turn_end", scope=key, revoked=[grant.path for grant in ended])
             self.audit("scope_released", scope=key)
@@ -473,23 +541,61 @@ class Runtime:
             # Keep this in the ownership lock so a new owner cannot lose its events.
             self._session_lines.pop(key, None)
 
+    def _retire_bound_scope(self, key: str) -> None:
+        """Forget a tool binding under the ownership lock without ending the turn."""
+        scope = self._scopes.pop(key, None)
+        helper = self._scope_helpers.pop(key, None)
+        if helper is not None:
+            helper.retire()
+        if scope is not None:
+            self._forget_git_roots(scope.roots)
+
+    def prepare_workspace_activation(self, key: str, roots: list[str]) -> Callable[[], None]:
+        """Resolve a candidate without changing any live workspace or starting a helper."""
+        original = tuple(roots)
+        accepted, refused = self._partition_roots(original)
+        prepared = tuple(sorted(accepted))
+        rejected = frozenset(refused)
+
+        def activate() -> None:
+            with self._state_lock:
+                self._install_roots(f"workspace:{key}", prepared, rejected, replace_owners=(f"scope:{key}", "launch"))
+                previous = self._scopes.get(key)
+                if previous is not None and previous.roots != original:
+                    self._retire_bound_scope(key)
+
+        return activate
+
     def bind_scope(self, scope: policy.Scope) -> None:
         with self._state_lock:
             previous = self._scopes.get(scope.key)
             self._scopes[scope.key] = scope
-            self.register_roots(f"scope:{scope.key}", list(scope.roots))
+            # Standalone callers have no engine commit. For a live engine, a
+            # late tool or rollback must not replace the installed workspace.
+            if f"workspace:{scope.key}" not in self._service_roots:
+                self.register_roots(f"scope:{scope.key}", scope.roots)
             if previous is not None:
                 self._forget_git_roots(previous.roots)
             self._refresh_scope(scope.key)
 
-    def access_set(self, scope: policy.Scope) -> policy.AccessSet:
+    def _grant_check(self) -> Callable[[str], bool]:
+        """Share path observations only within one decision, never across calls."""
+        checks = confine.PathRelations()
+        protected = policy.floor(self.settings.floor_extra)
+
         def allowed(path: str) -> bool:
-            return not policy.is_protected(path, self.settings.floor_extra) and not policy.contains_private_root(
-                path, self.private_roots
+            return not (
+                confine.is_hard_linked(path)
+                or any(checks.same_or_nested(path, entry) for entry in protected)
+                or policy.contains_private_root(path, self.private_roots)
             )
 
+        return allowed
+
+    def access_set(self, scope: policy.Scope) -> policy.AccessSet:
+        allowed = self._grant_check()
         return policy.AccessSet(
-            roots=[confine.real(r) for r in scope.roots if allowed(confine.real(r))],
+            roots=[path for path in map(confine.real, scope.roots) if allowed(path)],
             grants=[g for g in self.grants.paths(scope.key, scope.workdir_root, "read") if allowed(g)],
             write_grants=[g for g in self.grants.paths(scope.key, scope.workdir_root, "write") if allowed(g)],
         )
@@ -521,8 +627,7 @@ class Runtime:
             for root in roots:
                 cached = self._git_write_paths.get(root)
                 if cached is None:
-                    named = policy.git_write_paths(root, self._read_once)
-                    cached = [p for p in named if self._git_dir_usable(root, p)]
+                    cached = policy.git_write_paths(root, self._read_once, opened=self.settings.shell_allow)
                     if root in active:
                         self._git_write_paths[root] = cached
                 found += cached
@@ -537,25 +642,20 @@ class Runtime:
         with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
             return stream.read(65536)
 
-    def _git_dir_usable(self, root: str, git_dir: str) -> bool:
-        """A workspace with its own ``.git`` always; the ``.git`` above a subfolder only if opened.
-
-        For a workspace that is a subfolder of a repository, git also needs the
-        repository's root. Opening that to reads widens the boundary to the whole
-        repository, so it is the person's call (``sandbox.files.commands.allow_paths``).
-        """
-        if os.path.lexists(os.path.join(confine.real(root), ".git")):
-            return True
-        repo = os.path.dirname(git_dir)
-        return any(confine.is_within(repo, confine.real(p)) for p in self.settings.shell_allow)
-
     def write_set(self, scope: policy.Scope) -> list[str]:
         """What a command in *scope* may change, and so what a file tool may too."""
-        return self._child_writes(self.access_set(scope), launch=False)
+        return self._scope_writes(self.access_set(scope))
 
-    def _child_writes(self, access: policy.AccessSet, *, launch: bool = True) -> list[str]:
+    def _scope_writes(self, access: policy.AccessSet) -> list[str]:
         roots = (*access.writable(), *self._git_dirs(access.roots))
-        extra = (*self.settings.shell_write, *(launch_writes.get() if launch else ()))
+        return self._child_writes(roots, self._write_extras())
+
+    def _write_extras(self, launch: tuple[str, ...] = ()) -> tuple[str, ...]:
+        # A service can restart through the same symlink after an upgrade.
+        # Key the cache by the physical directories for this launch.
+        return tuple(confine.real(p) for p in (*self.settings.shell_write, *launch))
+
+    def _child_writes(self, roots: tuple[str, ...], extra: tuple[str, ...]) -> list[str]:
         # Checking a path against the write floor stats dozens of others; commands run often.
         cached = self._child_write_sets.get((roots, extra))
         if cached is None:
@@ -575,39 +675,39 @@ class Runtime:
             served = {p for roots in self._service_roots.values() for p in roots}
         return policy.AccessSet(roots=sorted(r for r in served if cwd and confine.is_within(confine.real(cwd), r)))
 
+    def _helper_paths(self, scope: policy.Scope) -> tuple[frozenset[str], frozenset[str]]:
+        # Reads and writes must describe the same snapshot of the grants.
+        access = self.access_set(scope)
+        # One unusable command output must not prevent the helper from
+        # opening unrelated workspace files. Check after the write-set cache.
+        writes = frozenset(p for p in self._scope_writes(access) if not confine.is_hard_linked(p))
+        paths = frozenset(p for p in access.paths() if self._needs_read_helper(p))
+        return paths | writes, writes
+
     def _refresh_scope(self, key: str) -> None:
         with self._state_lock:
             scope = self._scopes.get(key)
             old = self._scope_helpers.get(key)
-            if scope is None:
-                if old is not None:
-                    old.retire()
-                    self._scope_helpers.pop(key, None)
+            if old is None:
+                # Pin Git metadata at binding time even before the first file open.
+                if scope is not None:
+                    self._git_dirs(self.access_set(scope).roots)
                 return
-            writes = frozenset(self.write_set(scope))
-            paths = frozenset({*(p for p in self.access_set(scope).paths() if policy.is_private(p)), *writes})
-            if old is not None and old.paths == paths and old.writes == writes:
+            if scope is not None and (old.paths, old.writes) == self._helper_paths(scope):
                 return
-            if old is not None:
-                # Narrowing must not leave a window: retire before anything else.
-                old.retire()
+            old.retire()
             self._scope_helpers.pop(key, None)
 
     def _scope_helper(self, scope: policy.Scope) -> _Helper | None:
         with self._state_lock:
-            paths = sorted(p for p in self.access_set(scope).paths() if policy.is_private(p))
-            # All a file tool may change goes through here, in the private roots or not:
-            # the helper's kernel boundary, not a check made earlier, decides where it lands.
-            writes = self.write_set(scope)
-            needed_paths = frozenset({*paths, *writes})
-            needed_writes = frozenset(writes)
+            needed_paths, needed_writes = self._helper_paths(scope)
             helper = self._scope_helpers.get(scope.key)
             if helper is not None and not helper.closed:
                 if helper.paths == needed_paths and helper.writes == needed_writes:
                     return helper
                 helper.retire()
                 self._scope_helpers.pop(scope.key, None)
-            helper = self._spawn_helper(sorted(needed_paths), writes=writes)
+            helper = self._spawn_helper(sorted(needed_paths), writes=sorted(needed_writes))
             self._scope_helpers[scope.key] = helper
             return helper
 
@@ -616,23 +716,49 @@ class Runtime:
 
     # --------------------------------------------------------------- grants
 
+    def grant_mentions(self, scope: policy.Scope, paths: list[str], tool_name: str) -> None:
+        """Commit a validated turn's selections together, without yielding between them."""
+        if not paths:
+            return
+        covered = set(self.access_set(scope).paths())
+        covered.add(str(self.sessions_dir))
+        allowed = self._grant_check()
+        changed = False
+        try:
+            for path in paths:
+                # Check ancestors, not every previous mention in a large batch.
+                if path in covered or any(str(parent) in covered for parent in Path(path).parents):
+                    continue
+                if not self._needs_read_helper(path) or confine.real(path) != path or not allowed(path):
+                    continue
+                grant = self._add_grant(scope, "turn", path, "mention", "read")
+                changed = True
+                covered.add(grant.path)
+                self.record_denial(grant.path, scope.key, tool_name, "granted")
+        finally:
+            if changed:
+                self._refresh_scope(scope.key)
+
     def grant(
         self, scope: policy.Scope, kind: GrantKind, path: str, *, source: str = "user", access: GrantAccess = "read"
     ) -> Grant:
         resolved = confine.real(path)
-        refused = policy.is_protected(resolved, self.settings.floor_extra) or policy.contains_private_root(
-            resolved, self.private_roots
-        )
+        allowed = self._grant_check()
+        refused = not allowed(resolved)
         if access == "write":
             # Across sessions a write grant would outlive what it was given for.
             refused = refused or kind == "workdir" or self.is_write_protected(resolved, holding_install=True)
         if refused:
             self.audit("grant_refused", scope=scope.key, path=resolved, kind=kind, access=access)
             raise SandboxDenied(resolved, protected=True)
-        grant = self.grants.add(scope.key, kind, resolved, scope.workdir_root, source, access)
-        self.audit("grant", scope=scope.key, path=resolved, kind=kind, id=grant.id, access=access)
+        grant = self._add_grant(scope, kind, resolved, source, access)
         if kind != "once":
             self._refresh_scope(scope.key)
+        return grant
+
+    def _add_grant(self, scope: policy.Scope, kind: GrantKind, path: str, source: str, access: GrantAccess) -> Grant:
+        grant = self.grants.add(scope.key, kind, path, scope.workdir_root, source, access)
+        self.audit("grant", scope=scope.key, path=grant.path, kind=kind, id=grant.id, access=access)
         return grant
 
     def revoke(self, grant_id: str) -> Grant | None:
@@ -738,29 +864,27 @@ class Runtime:
     # -------------------------------------------------------------- commands
 
     def child_profile(self, scope: policy.Scope | None, cwd: str | None = None) -> confine.Profile:
-        roots = self.service_paths() if scope is None else self.access_set(scope).paths()
-        extra = [p for p in launch_reads.get() if not policy.is_protected(p, self.settings.floor_extra)]
-        writable_extra = [*self.settings.shell_write, *launch_writes.get()]
         access = self._served_access(cwd) if scope is None else self.access_set(scope)
+        roots = self.service_paths() if scope is None else access.paths()
+        extra = [p for p in launch_reads.get() if not policy.is_protected(p, self.settings.floor_extra)]
+        writable_extra = self._write_extras(launch_writes.get())
         git_dirs = self._git_dirs(access.roots)
         roots = [
             *roots,
             *git_dirs,
             *(p for p in [*extra, *writable_extra] if not policy.contains_private_root(p, self.private_roots)),
         ]
-        writes = self._child_writes(access)
-        key = (*roots, "\0", *writes)
-        cached = self._child_profiles.get(key)
-        if cached is None:
-            # Computing the allow list stats a few dozen paths; commands run often.
-            allow = policy.child_allow(self.config_dir, roots, self.settings.shell_allow, self.settings.floor_extra)
-            cached = confine.Profile(
-                mode="except", allow=allow, deny_roots=self.private_roots, restrict_writes=True, write_allow=writes
-            )
-            if len(self._child_profiles) > 64:
-                self._child_profiles.clear()
-            self._child_profiles[key] = cached
-        return cached
+        writes = self._child_writes((*access.writable(), *git_dirs), writable_extra)
+        # Existence of ancestor configs, skills, hooks and workflow directories
+        # can change between two commands with the exact same workspace.
+        allow = policy.child_allow(self.config_dir, roots, self.settings.shell_allow, self.settings.floor_extra)
+        return confine.Profile(
+            mode="except", allow=allow, deny_roots=self.private_roots, restrict_writes=True, write_allow=writes
+        )
+
+    def shares_broker_cwd(self) -> bool:
+        """A command may inherit the broker's cwd only when it is still ours."""
+        return self._broker_cwd is not None and os.path.samestat(self._broker_cwd, os.stat("."))
 
     def reserve_slot(
         self, scope: policy.Scope | None, *, unconfined: bool = False, cwd: str | None = None
@@ -939,24 +1063,15 @@ def runtime() -> Runtime | None:
 
 
 def status() -> Status:
-    return _runtime.status if _runtime is not None else _status
+    return _runtime.status_snapshot() if _runtime is not None else _status
 
 
 def status_line() -> str | None:
-    """One line on the sandbox for headless output, or ``None`` when it was not requested."""
-    st = status()
-    if not st.requested:
-        return None
-    line = f"Sandbox: {st.label()}" + (f" ({st.mechanism})" if st.mechanism else "")
-    if st.reasons:
-        line += " — " + "; ".join(st.reasons[-2:])
-    return line
+    return status().line()
 
 
 def status_report() -> dict[str, Any]:
-    """The sandbox status as data (ACP ``initialize`` metadata, JSON output)."""
-    st = status()
-    return {"state": st.label(), "requested": st.requested, "mechanism": st.mechanism, "reasons": list(st.reasons)}
+    return status().report()
 
 
 def _set_runtime(value: Runtime | None, fallback: Status | None = None) -> None:
@@ -990,27 +1105,49 @@ def _readable_tops(rt: Runtime) -> list[str]:
     return rt.readable_tops
 
 
-def configured_program_paths(command: str, args: tuple[str, ...] | list[str] = (), cwd: str | None = None) -> list[str]:
-    """The files a configured program needs: its executable's folder, the files its arguments name, and the folder it starts in."""
+def find_program(command: str, cwd: str, env: Mapping[str, str] | None) -> str | None:
+    """Resolve bare commands using the child's PATH, including relative and empty entries."""
     import shutil
 
+    search = os.pathsep.join(p if os.path.isabs(p) else os.path.join(cwd, p) for p in os.get_exec_path(env))
+    return shutil.which(command, path=search)
+
+
+def configured_program_paths(
+    command: str,
+    args: tuple[str, ...] | list[str] = (),
+    cwd: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """The program's own folder, the files its arguments name and its chosen working directory."""
+
     found: list[str] = []
+
+    def add_path(path: str, *, program: bool = False) -> None:
+        # "." may still exist after the launch directory has been unlinked.
+        # Ignore unnamed paths without losing the other absolute arguments.
+        try:
+            target = confine.real(path)
+        except FileNotFoundError:
+            return
+        found.append(os.path.dirname(target) if program or not os.path.isdir(target) else target)
+
     if cwd and os.path.isdir(cwd):
-        # The person chose where it runs (an MCP server's or ACP agent's ``cwd``).
-        found.append(confine.real(cwd))
-    base = cwd if cwd is not None else os.getcwd()
+        add_path(cwd)
+    # Resolve relative names only when needed. An absolute command works
+    # even when the launch directory no longer has a name.
+    base = cwd if cwd is not None else "."
     if os.sep in command:
         resolved = command if os.path.isabs(command) else os.path.join(base, command)
     else:
-        search = os.pathsep.join(p if os.path.isabs(p) else os.path.join(base, p) for p in os.get_exec_path())
-        resolved = shutil.which(command, path=search)
+        resolved = find_program(command, base, env)
     if resolved:
-        found.append(os.path.dirname(confine.real(resolved)))
+        add_path(resolved, program=True)
     for arg in args:
         candidate = arg if os.path.isabs(arg) or cwd is None else os.path.join(cwd, arg)
         if os.path.exists(candidate):
-            target = confine.real(candidate)
-            found.append(target if os.path.isdir(target) else os.path.dirname(target))
+            add_path(candidate)
     return found
 
 

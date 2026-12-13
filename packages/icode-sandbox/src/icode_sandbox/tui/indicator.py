@@ -12,7 +12,7 @@ from typing import ClassVar
 
 from rich.text import Text
 
-from chrys.app.tui.i18n import render_str, widget_localizer
+from chrys.app.tui.i18n import render_str, widget_locale_controller, widget_localizer
 from chrys.app.tui.widgets.selection import NonSelectableStatic
 from chrys.foundation.i18n import msg
 from icode_sandbox import client as sandbox_client
@@ -62,10 +62,21 @@ class SandboxIndicator(NonSelectableStatic):
 
     def on_mount(self) -> None:
         self._shown: tuple[str, str, tuple[str, ...]] | None = None
+        self._locale_controller = widget_locale_controller(self)
+        if self._locale_controller is not None:
+            self._locale_controller.register_surface(self)
         self.refresh_state()
         # The state changes rarely (a lost broker, a degraded start); the tick
         # repaints only when it did.
         self.set_interval(2.0, self.refresh_state)
+
+    def on_unmount(self) -> None:
+        if self._locale_controller is not None:
+            self._locale_controller.unregister_surface(self)
+
+    def refresh_localization(self) -> None:
+        self._shown = None
+        self.refresh_state()
 
     def refresh_state(self) -> None:
         status = sandbox_client.status()

@@ -383,3 +383,36 @@ def test_importing_the_sdk_loads_no_other_icode_module() -> None:
         stdin=subprocess.DEVNULL,
     ).stdout
     assert loaded.strip() == "['chrys', 'chrys.extensions']"
+
+
+def test_context_update_keys_text_and_presentation() -> None:
+    from chrys.extensions import ContextUpdate, withdraw
+
+    assert withdraw("results.1") == ContextUpdate("results.1", None)
+    for key in ("", "a/b", "a" * 65):
+        with pytest.raises(ValueError):
+            ContextUpdate(key, "status")
+    with pytest.raises(ValueError):
+        ContextUpdate("test", " ")
+    for display in ("line\nbreak", "x" * 161, "a\x1bb"):
+        with pytest.raises(ValueError):
+            ContextUpdate("test", "status", display)
+
+
+def test_runtime_factory_validation_and_injection(tmp_path: Path) -> None:
+    extension = Extension()
+
+    async def create(ctx: ToolContext) -> object:
+        return object()
+
+    with pytest.raises(TypeError, match="async def"):
+        extension.runtime(lambda ctx: None)
+    with pytest.raises(ValueError, match="timeout"):
+        extension.runtime(timeout=0)(create)
+    assert extension.runtime(timeout=3)(create) is create
+    with pytest.raises(ValueError, match="only one runtime"):
+        extension.runtime(create)
+    value = object()
+    assert ToolContext.for_testing(tmp_path, runtime=value).runtime is value
+    assert TurnContext.for_testing(tmp_path, runtime=value).runtime is value
+    assert ToolContext.for_testing(tmp_path).runtime is None

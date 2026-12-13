@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sys
 import threading
@@ -56,11 +57,27 @@ class Grant:
     source: str = "user"
     access: GrantAccess = "read"
 
+    @classmethod
+    def from_record(cls, record: dict[str, Any]) -> Grant:
+        """Check JSON field types before a record reaches the cache or CLI."""
+        grant = cls(**record)
+        fields = (grant.id, grant.path, grant.scope_key, grant.workdir_root, grant.source)
+        if (
+            not all(isinstance(field, str) for field in fields)
+            or grant.kind not in _PERSISTED
+            or grant.access not in ("read", "write")
+            or type(grant.created_at) not in (int, float)
+            or not math.isfinite(grant.created_at)
+        ):
+            raise ValueError("Invalid persisted grant fields")
+        return grant
+
 
 class GrantStore:
     """Thread-safe grant registry with JSON persistence for durable kinds."""
 
-    def __init__(self, state_dir: Path | None) -> None:
+    def __init__(self, state_dir: Path | None, *, on_unreadable: Callable[[Path], None] | None = None) -> None:
+        self._on_unreadable = on_unreadable
         # Reentrant: persisting a grant opens files, and open hooks may ask back.
         self._lock = threading.RLock()
         self._grants: dict[str, Grant] = {}
@@ -79,30 +96,27 @@ class GrantStore:
     def _workdir_file(self) -> Path | None:
         return None if self._dir is None else self._dir / "workdirs.json"
 
-    def _read(self, path: Path | None, *, strict: bool = False) -> list[Grant]:
-        """In strict mode only a missing file is treated as empty."""
-        if path is None:
-            return []
+    def _read(self, path: Path) -> list[Grant]:
+        """Read one complete file. Only a missing file means no grants."""
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return []
-        except OSError, ValueError:
-            if strict:
-                raise
-            return []
         if not isinstance(raw, dict) or not isinstance(records := raw.get("grants"), list):
-            if strict:
-                raise ValueError(f"Invalid grant file: {path}")
-            return []
-        grants = []
-        for item in records:
-            try:
-                grants.append(Grant(**item))
-            except (TypeError, ValueError) as exc:
-                if strict:
-                    raise ValueError(f"Invalid grant record in {path}") from exc
-        return grants
+            raise ValueError(f"Invalid grant file: {path}")
+        try:
+            return [Grant.from_record(item) for item in records]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid grant record in {path}") from exc
+
+    def _read_available(self, path: Path) -> list[Grant] | None:
+        """Readers may skip a damaged file. Writers must use the strict read under lock."""
+        try:
+            return self._read(path)
+        except OSError, ValueError:
+            if self._on_unreadable is not None:
+                self._on_unreadable(path)
+            return None
 
     def _write(self, path: Path | None, grants: list[Grant]) -> None:
         if path is None:
@@ -142,7 +156,7 @@ class GrantStore:
     ) -> tuple[list[Grant], _FileSig]:
         """Return the written grants and their file version under the same lock."""
         with self._file_lock(path):
-            current = self._read(path, strict=True)
+            current = self._read(path)
             updated = mutator(current)
             self._write(path, updated)
             return updated, self._file_sig(path)
@@ -187,9 +201,8 @@ class GrantStore:
         self._refresh_from_disk("workdir", "", path, sig)
 
     def _refresh_from_disk(self, kind: GrantKind, scope_key: str, path: Path, sig: _FileSig) -> None:
-        try:
-            grants = self._read(path, strict=True) if sig is not None else []
-        except OSError, ValueError:
+        grants = self._read_available(path)
+        if grants is None:
             # Drop unverified permissions and retry even if the file's
             # revision stays the same after a transient read failure.
             if kind == "workdir":
@@ -329,36 +342,34 @@ class GrantStore:
                 key=lambda g: g.created_at,
             )
 
+    def _persisted_files(self) -> Generator[Path]:
+        if self._dir is not None:
+            yield from sorted((self._dir / "sessions").glob("*.json"))
+            yield self._dir / "workdirs.json"
+
     def list_persisted(self) -> list[Grant]:
         """Every durable grant on disk, for the CLI (no session needs to be live)."""
-        found: list[Grant] = []
-        if self._dir is not None:
-            for path in sorted((self._dir / "sessions").glob("*.json")):
-                found.extend(self._read(path))
-        found.extend(self._read(self._workdir_file()))
-        return found
+        return [grant for path in self._persisted_files() for grant in self._read_available(path) or ()]
 
     def revoke_persisted(self, grant_id: str) -> Grant | None:
-        """Remove a durable grant from disk by id (CLI use)."""
-        if self._dir is None:
-            return None
-        files = [*sorted((self._dir / "sessions").glob("*.json")), self._workdir_file()]
-        for path in files:
-            if path is None:
+        """Find the grant across independent files, then lock and recheck its owner."""
+        unreadable: list[Path] = []
+        for path in self._persisted_files():
+            entries = self._read_available(path)
+            if entries is None:
+                unreadable.append(path)
                 continue
-            removed: list[Grant] = []
+            if not any(entry.id == grant_id for entry in entries):
+                continue
             with self._file_lock(path):
-                current = self._read(path, strict=True)
-                kept: list[Grant] = []
-                for entry in current:
-                    if entry.id == grant_id:
-                        removed.append(entry)
-                    else:
-                        kept.append(entry)
-                if removed:
-                    self._write(path, kept)
-            if removed:
-                with self._lock:
-                    self._grants.pop(grant_id, None)
-                return removed[0]
+                current = self._read(path)
+                removed = next((entry for entry in current if entry.id == grant_id), None)
+                if removed is None:
+                    continue
+                self._write(path, [entry for entry in current if entry.id != grant_id])
+            with self._lock:
+                self._grants.pop(grant_id, None)
+            return removed
+        if unreadable:
+            raise ValueError(f"Cannot locate grant {grant_id} with unreadable files: {', '.join(map(str, unreadable))}")
         return None

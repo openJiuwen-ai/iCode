@@ -89,3 +89,133 @@ def test_invalid_backend_stops_before_tools_or_private_reads(tmp_path: Path) -> 
     assert "sandbox.backend" in done.stderr
     assert "@@RESULT@@" not in done.stdout
     assert not (tmp_path / "home" / "workspace" / "result").exists()
+
+
+def test_startup_warning_survives_status_snapshots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.foundation import guard
+    from icode_sandbox import bootstrap, client
+
+    monkeypatch.setattr(guard, "_current", guard._NoGuard())
+    monkeypatch.setattr(guard, "_launch_decision", None)
+    monkeypatch.setattr(client, "_runtime", None)
+    monkeypatch.setattr(client, "_status", client.Status(state="active", requested=True))
+    monkeypatch.setattr(bootstrap, "start", lambda *_: client.status())
+    monkeypatch.setenv(guard.ENV_ON_UNAVAILABLE, "sometimes")
+    _, initial = guard.install_at_startup(["--sandbox"], config_dir=tmp_path)
+    assert any(guard.ENV_ON_UNAVAILABLE in reason for reason in initial.reasons)
+    assert initial.reasons == guard.status_report()["reasons"] == guard.status().reasons
+    assert guard.ENV_ON_UNAVAILABLE in str(guard.status_line())
+
+
+def _cli_env(home: Path) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    return env
+
+
+@needs_kernel
+@pytest.mark.parametrize("launch", ["existing", "deleted", "deleted_no_workdir"])
+def test_cli_sandbox_task_outside_workdir(tmp_path: Path, launch: str) -> None:
+    home = tmp_path / "home"
+    project = home / "project"
+    project.mkdir(parents=True)
+    (home / "task.md").write_text("review this", encoding="utf-8")
+    env = _cli_env(home)
+    script = """
+import os, sys
+from pathlib import Path
+from chrys.app.cli import app, run
+if sys.argv.pop(1) != "existing":
+    os.mkdir("gone")
+    os.chdir("gone")
+    os.rmdir("../gone")
+async def check(args, holder):
+    run._apply_cwd(args.cwd)
+    assert run._resolve_prompt(args) == "review this"
+    assert os.path.samefile(os.getcwd(), args.cwd)
+    try:
+        Path(args.task).read_bytes()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("task access outlived prompt loading")
+    return 0
+run.run_command = check
+sys.exit(app.main())
+"""
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            launch,
+            "run",
+            "--sandbox",
+            "--json",
+            "-a",
+            "Code",
+            *([] if launch == "deleted_no_workdir" else ["-C", str(project)]),
+            "--task",
+            str(home / "task.md"),
+        ],
+        env=env,
+        cwd=home,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if launch == "deleted_no_workdir":
+        assert done.returncode == 1, done.stderr
+        assert json.loads(done.stderr.splitlines()[-1])["code"] == "working_dir_missing"
+    else:
+        assert done.returncode == 0, done.stderr
+    assert json.loads(done.stderr.splitlines()[0])["sandbox"]["state"] == "active"
+
+
+@needs_kernel
+@pytest.mark.parametrize("operation", ["rename", "command", "different_cwd"])
+def test_missing_launch_directory_keeps_absolute_operations(tmp_path: Path, operation: str) -> None:
+    home = tmp_path / "home"
+    work = home / "work"
+    work.mkdir(parents=True)
+    env = _cli_env(home)
+    script = """
+import os, sys, subprocess
+from pathlib import Path
+from chrys.foundation import guard
+from icode_sandbox import client, policy
+work = Path(sys.argv[1])
+os.mkdir("gone")
+os.chdir("gone")
+os.rmdir("../gone")
+guard.install_at_startup(["--sandbox", "-C", str(work)], config_dir=work.parent / ".chrys")
+if sys.argv[2] == "rename":
+    with client.scoped(policy.Scope("s", (str(work),))):
+        (work / "a").mkdir()
+        (work / "a").replace(work / "b")
+        (work / "b").rmdir()
+else:
+    if sys.argv[2] == "different_cwd":
+        os.chdir(work)
+        os.mkdir("gone")
+        os.chdir("gone")
+        os.rmdir("../gone")
+        try:
+            subprocess.check_output(["/bin/echo", "wrong directory"])
+        except FileNotFoundError:
+            sys.exit(0)
+        raise AssertionError("command inherited an unrelated broker cwd")
+    with guard.current().launching_configured("/bin/echo"):
+        assert subprocess.check_output(["/bin/echo", "ok"]) == b"ok\\n"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(work), operation],
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

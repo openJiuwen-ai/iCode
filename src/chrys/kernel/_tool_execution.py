@@ -67,6 +67,7 @@ from chrys.foundation.tool_result_metadata import (
     TOOL_INTERRUPTED_METADATA_KEY,
     TOOL_POST_PROCESSING_INTERRUPTED_METADATA_KEY,
     TOOL_RESULT_METADATA_KEY,
+    tool_output_flags,
 )
 from chrys.foundation.trajectory.context import current_trajectory
 from chrys.foundation.trajectory.event_types import ToolOutcome
@@ -111,6 +112,7 @@ from .instrumentation import (
     get_function_span_attributes,
 )
 from .middleware import FunctionMiddlewarePipeline, MiddlewareTermination
+from .observation import deliver_accepted, observer_for
 from .sessions import AgentSession
 from .tools import (
     FunctionTool,
@@ -150,6 +152,9 @@ class ToolResultCommit(Protocol):
 
     @property
     def has_raw_result(self) -> bool: ...
+
+    @property
+    def committed_result(self) -> Content | None: ...
 
     def commit_raw(self, result: Content) -> None: ...
 
@@ -908,6 +913,8 @@ async def _invoke_function_call(
         tools=live_tools,
     )
     context.same_tool_calls_in_batch = same_tool_calls_in_batch
+    if observer := observer_for(invocation_session):
+        context.on_dispatch = lambda values: observer.dispatched(function_call, values)
     # Always pass call_id to middleware.
     context.metadata["call_id"] = call_id
     # Seed the kernel-stamped invocation ordinal for middleware readers
@@ -1251,8 +1258,27 @@ async def _execute_function_calls(
                 result_commit.commit_interrupted(function_call, None)
             raise
 
+    observer = observer_for(invocation_session)
+    observed: set[int] = set()
+
+    async def observe_call(call: Content, commit: ToolResultCommit | None) -> tuple[Content, bool]:
+        if observer is None:
+            return await invoke_with_termination_handling(call, commit)
+        with tool_output_flags.set(set()):
+            try:
+                outcome = await invoke_with_termination_handling(call, commit)
+            except asyncio.CancelledError:
+                observed.add(id(call))
+                await deliver_accepted(observer.completed(call, commit.committed_result if commit else None))
+                raise
+            # Once the journal owns this result the observer owns its bounded
+            # delivery. A stop while waiting for another call must not lose it.
+            observed.add(id(call))
+            await deliver_accepted(observer.completed(call, outcome[0]))
+            return outcome
+
     tasks = [
-        asyncio.create_task(invoke_with_termination_handling(function_call, result_commit))
+        asyncio.create_task(observe_call(function_call, result_commit))
         for function_call, result_commit in zip(function_calls, commits, strict=True)
     ]
     try:
@@ -1267,6 +1293,16 @@ async def _execute_function_calls(
                 await asyncio.shield(settling)
             except asyncio.CancelledError:
                 continue
+        if observer is not None:
+            # A cancelled task can die before executing its first line.
+            missing = []
+            for call, commit in zip(function_calls, commits, strict=True):
+                if id(call) not in observed:
+                    if commit is not None:
+                        commit.commit_interrupted(call, None)
+                    missing.append(observer.completed(call, commit.committed_result if commit else None))
+            if missing:
+                await deliver_accepted(*missing)
         raise
 
     for outcome in settled:

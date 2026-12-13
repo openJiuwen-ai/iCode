@@ -23,6 +23,7 @@ from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     TranscriptCompactionStartOp,
     TranscriptErrorOp,
     TranscriptInterruptedOp,
+    TranscriptNoticeOp,
     TranscriptResumedOp,
     TranscriptRetryOp,
     TranscriptToolArgsOp,
@@ -61,6 +62,7 @@ INVOCATION_EVENTS = (
     events.InvocationCascadeAborted,
     events.InvocationAborted,
     events.InvocationContextPressure,
+    events.InvocationContextUpdate,
 )
 
 
@@ -325,6 +327,8 @@ def transcript_operation(event: events.InvocationEvent) -> AgentTranscriptOp | N
         return TranscriptAnswerWithdrawnOp(event.segment_ids)
     if isinstance(event, (events.InvocationAborted, events.InvocationCascadeAborted)):
         return TranscriptInterruptedOp(text.CANCELLED.bind())
+    if isinstance(event, events.InvocationContextUpdate) and event.display:
+        return TranscriptNoticeOp(f"{event.extension_id} · {event.display}")
     if isinstance(event, events.InvocationContextPressure):
         return TranscriptWarningOp(context_pressure_message(event.reason, source=event.source))
     return None

@@ -89,8 +89,18 @@ def assemble_agent_engine(
     if loaded_settings is not None and settings is not None and settings is not loaded_settings.settings:
         error_message = "Pass either settings or loaded_settings, not two different ones."
         raise ValueError(error_message)
+    turn_state = TurnRuntimeState(lease=ExecutionLease(bus=bus))
+
+    def on_settings_change(previous: Settings, current: Settings) -> None:
+        if (
+            previous.approval_baseline_learning_interval_replies > 0
+            and current.approval_baseline_learning_interval_replies == 0
+        ):
+            turn_state.baseline_learner.pause()
+
     settings_handle = SettingsHandle(
-        loaded_settings or LoadedSettings(settings=settings or Settings.from_env(), provenance={})
+        loaded_settings or LoadedSettings(settings=settings or Settings.from_env(), provenance={}),
+        on_change=on_settings_change,
     )
     persistence = SessionPersistence(state_store, event_bus)
     session = ActiveSession(
@@ -107,7 +117,6 @@ def assemble_agent_engine(
         on_successful_turn if on_successful_turn is not None else _noop_successful_turn
     )
     on_turn_started: Callable[[], None] = on_turn_started if on_turn_started is not None else _noop_turn_started
-    turn_state = TurnRuntimeState(lease=ExecutionLease(bus=bus))
     fsm = EngineStateMachine()
     permits = LifecyclePermits(turn_state=turn_state, session=session, turn_executing=fsm.is_running)
     recorder = trajectory_recorder.TrajectoryRecorder()

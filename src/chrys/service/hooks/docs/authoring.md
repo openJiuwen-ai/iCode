@@ -141,10 +141,12 @@ only for that path. `result.failed` is the structured tool-result failure
 status, so normal tool returns such as validation failures or rejected calls
 can report `failed: true` while keeping `error: false`.
 
-`result.approval_rejected` remains a compatibility flag for calls refused
-before execution. Use `result.rejection_source` (`user`, `hook`, `sandbox`,
-or `approval_invalidated`) to identify the reason. `result.hook_denied` is true
-only for hook denial.
+`result.approval_rejected` remains a compatibility flag for calls rejected
+before execution. Use `result.rejection_source` to distinguish a user refusal
+(`user`), a hook denial (`hook`), a sandbox refusal (`sandbox`),
+an approval invalidated by a subsequent
+argument rewrite (`approval_invalidated`), or a wait that ended without a
+decision (`approval_unanswered`). Only hook denials set `result.hook_denied` to true.
 
 ### `approval_requested` / `approval_resolved`
 

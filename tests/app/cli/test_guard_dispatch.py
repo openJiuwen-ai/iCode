@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from chrys.app.cli import app, run
+from chrys.app.cli import app, headless
 from chrys.foundation import guard
 
 
@@ -48,10 +48,10 @@ def test_a_headless_run_says_whether_it_is_sandboxed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     guard.set_current(guard._NoGuard(guard.GuardStatus(state="active", requested=True, mechanism="Landlock ABI 4")))
-    run._report_sandbox()
+    headless.report_sandbox()
     assert capsys.readouterr().err == "Sandbox: active (Landlock ABI 4)\n"
     guard.set_current(guard._NoGuard())
-    run._report_sandbox()
+    headless.report_sandbox()
     assert capsys.readouterr().err == ""
 
 
@@ -83,7 +83,7 @@ def test_run_json_emits_valid_json_for_sandbox_status_and_startup_errors(
     from tests.support.secure_files import plant_owner_only_bytes
 
     guard.set_current(guard._NoGuard(guard.GuardStatus(state="active", requested=True, mechanism="Seatbelt")))
-    run._report_sandbox(as_json=True)
+    headless.report_sandbox(as_json=True)
     status_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
     assert len(status_lines) == 1
     status_payload = json.loads(status_lines[0])
@@ -155,3 +155,48 @@ def test_run_json_emits_valid_json_when_installed_bootstrap_fails_or_warns(
     parsed = [json.loads(line) for line in warn_lines]
     assert parsed[0]["code"] == "sandbox_workdir_off_ignored"
     assert parsed[1]["code"] == "sandbox_unavailable"
+
+
+@pytest.mark.parametrize("command", ["workflow", "workflows"])
+def test_workflow_sandbox_json(command: str, monkeypatch, tmp_path, capsys):
+    import json
+
+    from chrys.app.cli import workflow
+
+    guard.set_current(guard._NoGuard(guard.GuardStatus(state="active", requested=True)))
+
+    async def complete(args):
+        return 0
+
+    monkeypatch.setattr(workflow, "_run_command", complete)
+    assert workflow.main(["run", "example", "--json"]) == 0
+    assert json.loads(capsys.readouterr().err)["sandbox"]["state"] == "active"
+    guard.set_current(guard._NoGuard())
+    for action in ("run", "validate"):
+        with pytest.raises(SystemExit):
+            guard.install_at_startup(
+                [command, action, "example", "--json", "--sandbox-on-unavailable=invalid"], config_dir=tmp_path
+            )
+        assert json.loads(capsys.readouterr().err)["code"] == "sandbox_config_error"
+
+
+def test_missing_launch_directory_with_relative_selector(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def missing() -> str:
+        raise FileNotFoundError
+
+    # Windows resolves relative paths via GetFullPathNameW without calling
+    # os.getcwd(). Simulate the failure at both OS entry points.
+    abspath = guard.os.path.abspath
+
+    def resolve(path: str) -> str:
+        if not guard.os.path.isabs(path):
+            raise FileNotFoundError
+        return abspath(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(guard.os, "getcwd", missing)
+        patch.setattr(guard.os.path, "abspath", resolve)
+        assert guard.launch_dirs([]) == []
+        assert guard.launch_dirs(["-C", "project"]) == []
+        assert guard.launch_dirs(["--workdir=project"]) == []
+        assert guard.launch_dirs(["-C", str(tmp_path)]) == [str(tmp_path)]

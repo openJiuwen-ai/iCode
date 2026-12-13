@@ -33,7 +33,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.branding import APP_DISPLAY_NAME
-from chrys.foundation.sandbox.selection import BACKEND_CHOICES, SandboxBackend, SandboxSelection, select_backend
+from chrys.foundation.sandbox.selection import (
+    BACKEND_CHOICES,
+    SandboxBackend,
+    SandboxSelection,
+    sandbox_paths,
+    select_backend,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -46,6 +52,7 @@ ENV_ENABLED = "CHRYS_FILE_SANDBOX"
 ENV_ON_UNAVAILABLE = "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE"
 EXIT_UNAVAILABLE = 78
 FORK_SELECTION_OPTION = "--__sandbox-selection="
+_FORK_FILE_OVERRIDE = "--__sandbox-file-override"
 
 
 @dataclass
@@ -86,6 +93,22 @@ class GuardStatus:
         if self.state == "inactive" and self.requested:
             return "requested-not-active"
         return self.state
+
+    def line(self) -> str | None:
+        if not self.requested:
+            return None
+        mechanism = f" ({self.mechanism})" if self.mechanism else ""
+        reasons = f": {'; '.join(self.reasons)}" if self.reasons else ""
+        return f"Sandbox: {self.label()}{mechanism}{reasons}"
+
+    def report(self) -> dict[str, Any]:
+        """ACP and JSON represent a failed request with separate state and requested fields."""
+        return {
+            "state": self.state,
+            "requested": self.requested,
+            "mechanism": self.mechanism,
+            "reasons": list(self.reasons),
+        }
 
 
 class ToolCallHost(Protocol):
@@ -142,6 +165,10 @@ class ToolCalls(Protocol):
         """Run the call within the guard's scope, asking or refusing first as needed; *proceed* runs it."""
         ...
 
+    def prepare_workspace_activation(self) -> Callable[[], None]:
+        """Resolve the candidate roots and return a callback for a successful installation."""
+        ...
+
     def end_turn(self) -> None:
         """End the logical turn's temporary grants; retain session grants."""
         ...
@@ -169,6 +196,8 @@ class Guard(Protocol):
 
     def user_reads(self) -> contextlib.AbstractContextManager[None]: ...
 
+    def workspace_reads(self, roots: tuple[str, ...]) -> contextlib.AbstractContextManager[None]: ...
+
     def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]: ...
 
     def launching_configured(
@@ -177,6 +206,7 @@ class Guard(Protocol):
         args: tuple[str, ...] | list[str] = (),
         cwd: str | None = None,
         *,
+        env: Mapping[str, str] | None = None,
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
     ) -> contextlib.AbstractContextManager[None]: ...
@@ -216,6 +246,9 @@ class _NoGuard:
     def user_reads(self) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
+    def workspace_reads(self, roots: tuple[str, ...]) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
     def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
@@ -225,6 +258,7 @@ class _NoGuard:
         args: tuple[str, ...] | list[str] = (),
         cwd: str | None = None,
         *,
+        env: Mapping[str, str] | None = None,
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
     ) -> contextlib.AbstractContextManager[None]:
@@ -250,6 +284,9 @@ class _NoToolCalls:
     async def run(self, context: Any, proceed: Callable[[], Awaitable[None]]) -> None:
         await proceed()
 
+    def prepare_workspace_activation(self) -> Callable[[], None]:
+        return lambda: None
+
     def end_turn(self) -> None:
         return None
 
@@ -274,18 +311,12 @@ def status() -> GuardStatus:
 
 def status_line() -> str | None:
     """One line on the guard for headless output, or ``None`` when it was not asked for."""
-    st = _current.status()
-    if not st.requested:
-        return None
-    mechanism = f" ({st.mechanism})" if st.mechanism else ""
-    reasons = f": {'; '.join(st.reasons)}" if st.reasons else ""
-    return f"Sandbox: {st.label()}{mechanism}{reasons}"
+    return status().line()
 
 
 def status_report() -> dict[str, Any]:
-    """The guard's status as data (ACP ``initialize`` metadata, JSON output)."""
-    st = _current.status()
-    return {"state": st.state, "requested": st.requested, "mechanism": st.mechanism, "reasons": list(st.reasons)}
+    """The guard's status as data (ACP initialize metadata, JSON output)."""
+    return status().report()
 
 
 def set_current(guard: Guard, *, decision: Decision | None = None) -> None:
@@ -353,12 +384,12 @@ def launch_dirs(argv: list[str]) -> list[str]:
     A deleted current directory is the command's to report, as it does
     without a guard: nothing here may fail first.
     """
-    for index, arg in enumerate(argv):
-        if arg in ("-C", "--workdir") and index + 1 < len(argv):
-            return [os.path.abspath(os.path.expanduser(argv[index + 1]))]
-        if arg.startswith("--workdir="):
-            return [os.path.abspath(os.path.expanduser(arg.split("=", 1)[1]))]
     try:
+        for index, arg in enumerate(argv):
+            if arg in ("-C", "--workdir") and index + 1 < len(argv):
+                return [os.path.abspath(os.path.expanduser(argv[index + 1]))]
+            if arg.startswith("--workdir="):
+                return [os.path.abspath(os.path.expanduser(arg.split("=", 1)[1]))]
         return [os.getcwd()]
     except OSError:
         return []
@@ -426,18 +457,21 @@ def fork_flags(selection: SandboxSelection | None = None) -> list[str]:
     selected_enabled = decision.selected_enabled
     if live is not None and live.backend == backend and backend == SandboxBackend.JIUWENBOX:
         selected_enabled = live.enabled
-    if decision.source == "default" and not decision.enabled and not selected_enabled:
-        return []
     state = "on" if selected_enabled else "off"
     policy = ("warn" if decision.source == "workdir" else decision.on_unavailable) if decision.enabled else None
-    return [f"{FORK_SELECTION_OPTION}{backend}:{state}", *startup_flags(decision.enabled, policy)]
+    flags = startup_flags(decision.enabled, policy)
+    # A real process CLI override survives reloads in every generation.
+    # Synthesized startup flags for a settings-only selection do not.
+    if decision.file_flag is not None:
+        flags.append(_FORK_FILE_OVERRIDE)
+    return [f"{FORK_SELECTION_OPTION}{backend}:{state}", *flags]
 
 
 def restore_fork_selection(argv: list[str]) -> list[str]:
     """Restore the small selector payload of an internal TUI child before bootstrap.
 
-    Terminal servers may replace the environment. This transports only the
-    backend and enable bit, never arbitrary variables or executable text.
+    Terminal servers may replace the environment. The payload carries the
+    backend, enable bit and origin of the accompanying file switch.
     Recorded as a startup snapshot rather than environment variables, so
     same-backend settings reloads keep working in the forked window.
     The CLI calls this only for its private TUI-subprocess entrypoint.
@@ -470,13 +504,24 @@ def decide(
     resolve_launch_roots: Callable[[list[str]], list[str]] | None = None,
 ) -> tuple[list[str], Decision]:
     """Strip ``--sandbox``/``--no-sandbox`` from *argv* and decide whether a guard is asked for."""
+    from chrys.foundation.config.coercion import CoerceStatus, bool_coercer, choice_coercer
+
     environ: Mapping[str, str] = os.environ if env is None else env
     problems: list[str] = []
     doc = settings_doc(config_dir / "settings.yaml", owned=True, problems=problems)
     decision = Decision(settings_problem="; ".join(problems), json_stderr=_wants_json_stderr(argv))
-    user_enabled = as_bool(doc.get("sandbox.files.enabled"))
-    if user_enabled is not None:
-        decision.enabled, decision.source = user_enabled, "settings"
+    for suffix in ("main.allow_paths", "commands.allow_paths", "commands.write_paths", "floor.extra"):
+        key = f"sandbox.files.{suffix}"
+        if (raw := doc.get(key)) is not None:
+            discarded: list[object] = []
+            sandbox_paths(raw, discarded=discarded)
+            if discarded:
+                decision.configuration_warnings.append(f"invalid entries in {key}; expected text paths")
+    user_enabled = bool_coercer()(doc.get("sandbox.files.enabled"))
+    if user_enabled.usable:
+        decision.enabled, decision.source = user_enabled.value, "settings"
+    elif user_enabled.status is CoerceStatus.INVALID:
+        decision.configuration_warnings.append("invalid sandbox.files.enabled; expected a boolean")
 
     def roots() -> tuple[str, ...]:
         if decision.launch_roots is None:
@@ -490,8 +535,6 @@ def decide(
         workdir_enabled = as_bool(workdir_doc.get("sandbox.files.enabled"))
         if workdir_enabled is False:
             decision.workdir_off_ignored = True
-    from chrys.foundation.config.coercion import CoerceStatus, bool_coercer, choice_coercer
-
     policy_coercer = choice_coercer(choices=("refuse", "warn"))
     on_unavailable = policy_coercer(doc.get("sandbox.files.on_unavailable"))
     if on_unavailable.usable:
@@ -520,8 +563,11 @@ def decide(
     if _fork_selection is not None:
         # A forked window's explicit startup snapshot takes precedence over
         # on-disk settings (which may hold a pending switch or invalid edit)
-        # without writing CHRYS_SANDBOX_* into os.environ. Its accompanying
-        # legacy flag belongs to the launch payload, not to future reloads.
+        # without writing CHRYS_SANDBOX_* into os.environ.
+        options = rest[: rest.index("--")] if "--" in rest else rest
+        if _FORK_FILE_OVERRIDE in options:
+            rest.remove(_FORK_FILE_OVERRIDE)
+            decision.file_flag = flag
         decision.backend = _fork_selection.backend
         decision.selected_enabled = _fork_selection.enabled
         decision.enabled = _fork_selection.enabled and _fork_selection.backend == SandboxBackend.PROCESS
@@ -732,7 +778,7 @@ def installed() -> bool:
 
 
 def _wants_json_stderr(argv: list[str]) -> bool:
-    """Whether *argv* invokes ``run --json`` so startup stderr stays valid JSON."""
+    """Whether this headless command expects startup diagnostics as JSON lines."""
     before_sep = argv[: argv.index("--")] if "--" in argv else argv
     positionals: list[str] = []
     skip_next = False
@@ -748,7 +794,7 @@ def _wants_json_stderr(argv: list[str]) -> bool:
         if not arg.startswith("-"):
             positionals.append(arg)
             break
-    return bool(positionals) and positionals[0] == "run" and "--json" in before_sep
+    return bool(positionals) and positionals[0] in {"run", "workflow", "workflows"} and "--json" in before_sep
 
 
 def emit_startup_error(text: str, *, as_json: bool, code: str = "sandbox_unavailable", message: str = "") -> None:
@@ -864,7 +910,6 @@ def install_at_startup(
         raise
     except Exception as exc:
         return rest, unavailable(decision, f"{type(exc).__name__}: {exc}", as_json=as_json)
-    guard.status().reasons.extend(decision.configuration_warnings)
     set_current(guard, decision=decision)
     return rest, guard.status()
 

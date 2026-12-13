@@ -129,3 +129,116 @@ async def test_deferred_backend_switch_cannot_fall_through_to_host_shell(
         run_backend.assert_called_once()
     finally:
         reset_process_settings()
+
+
+def test_unavailable_policy_environment_matches_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(guard.ENV_ON_UNAVAILABLE, "warn")
+    freeze_process_env()
+    _, decision = guard.decide(["run", "test"], tmp_path)
+    assert load_settings().settings.sandbox_files_on_unavailable == decision.on_unavailable == "warn"
+
+
+def test_invalid_legacy_selector_warns_at_startup(tmp_path: Path) -> None:
+    plant_owner_only_bytes(tmp_path / "settings.yaml", b"sandbox.files.enabled: sometimes\n")
+    _, decision = guard.decide(["run", "test"], tmp_path, env={})
+    assert any("sandbox.files.enabled" in warning for warning in decision.configuration_warnings)
+
+
+@pytest.mark.parametrize("key", ["main.allow_paths", "commands.allow_paths", "commands.write_paths", "floor.extra"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_path_lists_are_loaded_and_changes_deferred(key: str, mixed: bool) -> None:
+    config = get_platform().config_dir
+    config.mkdir(parents=True, exist_ok=True)
+    name = f"sandbox.files.{key}"
+    path = config / "settings.yaml"
+    freeze_process_env()
+    extra = ", 12" if mixed else ""
+    plant_owner_only_bytes(path, f'{name}: ["/first,one", "/second"{extra}]\n'.encode())
+    initial = load_settings(manual_reload=True)
+    assert any(warning.key == name for warning in initial.warnings) is mixed
+    assert initial.file_values[name.replace(".", "_")] == "/first,one\n/second"
+    try:
+        install_process_settings(initial)
+        plant_owner_only_bytes(path, f'{name}: ["/third"{extra}]\n'.encode())
+        changed = load_settings(manual_reload=True)
+        effective, deferred = route_restart_settings(changed, initial)
+        assert name in deferred
+        assert effective.settings == initial.settings
+    finally:
+        reset_process_settings()
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        b"sandbox.backend: process\nsandbox.enabled: true\n",
+        b"sandbox.files.enabled: true\n",
+        b"session.title.auto: false\n",
+    ],
+)
+def test_fork_reload_reports_only_effective_process_changes(monkeypatch: pytest.MonkeyPatch, document: bytes) -> None:
+    from chrys.foundation.sandbox.selection import SandboxSelection
+
+    path = get_platform().config_dir / "settings.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plant_owner_only_bytes(path, document)
+    freeze_process_env()
+    selection = SandboxSelection("process", True)
+    monkeypatch.setattr(guard, "_fork_selection", selection)
+    _, launch = guard.decide(["--sandbox"], path.parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", launch)
+    current = load_settings()
+    try:
+        install_process_settings(current)
+        active, deferred = route_restart_settings(load_settings(manual_reload=True), current)
+        assert active.settings.sandbox_selection() == selection
+        assert not deferred
+        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: false\n")
+        effective, deferred = route_restart_settings(load_settings(), current)
+        assert effective.settings.sandbox_selection() == selection
+        assert "sandbox.enabled" in deferred
+        path.write_bytes(document)
+        guard.clear_fork_selection()
+        active, deferred = route_restart_settings(load_settings(manual_reload=True), active)
+        assert active.settings.sandbox_selection() == selection
+        assert not deferred
+        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: false\n")
+        active, deferred = route_restart_settings(load_settings(manual_reload=True), active)
+        assert active.settings.sandbox_selection() == selection
+        assert "sandbox.enabled" in deferred
+    finally:
+        reset_process_settings()
+
+
+@pytest.mark.parametrize("manual", [True, False])
+@pytest.mark.parametrize(
+    "document,flag",
+    [
+        (b"sandbox.files.enabled: false\n", "--sandbox"),
+        (b"sandbox.files.enabled: true\n", "--no-sandbox"),
+        (b"sandbox.enabled: false\n", "--sandbox"),
+        (b"sandbox.backend: process\nsandbox.enabled: true\n", "--no-sandbox"),
+    ],
+)
+def test_fork_preserves_explicit_process_flag_on_reload(
+    monkeypatch: pytest.MonkeyPatch, document: bytes, flag: str, manual: bool
+) -> None:
+    path = get_platform().config_dir / "settings.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plant_owner_only_bytes(path, document)
+    freeze_process_env()
+    monkeypatch.setattr(guard, "_fork_selection", None)
+    _, parent = guard.decide([flag], path.parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    flags = guard.restore_fork_selection(guard.fork_flags())
+    rest, child = guard.decide(flags, path.parent, env={})
+    assert rest == []
+    monkeypatch.setattr(guard, "_launch_decision", child)
+    current = load_settings()
+    try:
+        install_process_settings(current)
+        active, deferred = route_restart_settings(load_settings(manual_reload=manual), current)
+        assert active.settings.sandbox_selection() == current.settings.sandbox_selection()
+        assert not deferred
+    finally:
+        reset_process_settings()

@@ -33,63 +33,8 @@ from typing import Any, cast
 
 from icode_sandbox.runtime import confine
 
-# What runs with the person's full rights later: a command changing it escapes the
-# sandbox. Kept in sync with ``runtime/broker.py::_BUILTIN_WRITE_FLOOR``.
-BUILTIN_WRITE_FLOOR = (
-    ".zshrc",
-    ".zshenv",
-    ".zprofile",
-    ".zlogin",
-    ".zlogout",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".bash_logout",
-    ".profile",
-    ".config/fish",
-    "Library/LaunchAgents",
-    ".config/systemd",
-    ".config/autostart",
-    ".config/environment.d",
-    ".gitconfig",
-    ".config/git",
-    ".cargo/config",
-    ".cargo/config.toml",
-    ".vimrc",
-    ".config/nvim",
-    ".local/bin",
-    ".cargo/bin",
-    "bin",
-    ".claude",
-    ".codex",
-    ".bash_aliases",
-    ".config/zsh",
-    ".oh-my-zsh",
-    ".tmux.conf",
-    ".vim",
-    ".emacs.d",
-    ".local/lib",
-    ".agents",
-    ".pyenv",
-    ".nvm",
-    "go/bin",
-    ".bun/bin",
-    ".config/pip",
-    ".config/uv",
-    ".ipython",
-    ".gradle/init.d",
-    ".m2/settings.xml",
-    "Library/Application Support/Code/User",
-    ".config/Code/User",
-    ".cursor",
-    ".gemini",
-    ".hgrc",
-    ".config/direnv",
-    ".hammerspoon",
-    "Library/Application Support/iTerm2/Scripts",
-    "Library/Application Support/Cursor/User",
-    ".config/Cursor/User",
-)
+BUILTIN_WRITE_FLOOR = confine.BUILTIN_WRITE_FLOOR
+BUILTIN_FLOOR = confine.BUILTIN_FLOOR
 
 # Caches a build writes as it runs. Only caches: never a bin folder or a tool's
 # install, whose contents run outside the sandbox later.
@@ -105,45 +50,6 @@ WRITABLE_CACHES = (
     ".gradle/caches",
     ".m2/repository",
     "go/pkg",
-)
-
-# Kept in sync with ``runtime/broker.py::_BUILTIN_FLOOR``; the broker enforces
-# its own copy, this one only lets the main process explain a refusal early.
-BUILTIN_FLOOR = (
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".azure",
-    ".kube",
-    ".docker",
-    ".config/gcloud",
-    ".config/gh",
-    ".netrc",
-    ".git-credentials",
-    ".password-store",
-    "Library/Keychains",
-    "Library/Cookies",
-    "Library/Application Support/Google/Chrome",
-    "Library/Application Support/Firefox",
-    "Library/Safari",
-    "Library/Application Support/BraveSoftware",
-    "Library/Application Support/Microsoft Edge",
-    "Library/Application Support/Arc",
-    "Library/Application Support/Vivaldi",
-    "Library/Application Support/com.operasoftware.Opera",
-    ".mozilla",
-    ".config/google-chrome",
-    ".config/chromium",
-    ".config/BraveSoftware",
-    ".config/microsoft-edge",
-    ".config/vivaldi",
-    ".config/opera",
-    ".local/share/keyrings",
-    ".cargo/credentials",
-    ".cargo/credentials.toml",
-    ".gem/credentials",
-    ".pypirc",
-    ".npmrc",
 )
 
 # Toolchain homes a command commonly reads: package caches, language
@@ -253,16 +159,26 @@ ANCESTOR_CONFIG_NAMES = (
 )
 
 
-def ancestor_configs(roots: list[str] | tuple[str, ...]) -> list[str]:
+def ancestor_configs(roots: list[str] | tuple[str, ...], floor_extra: list[str] | tuple[str, ...] = ()) -> list[str]:
     """Existing :data:`ANCESTOR_CONFIG_NAMES` files above each root, inside a private root."""
     found: set[str] = set()
+    # Sibling files and nested roots share their ancestor chain. Keep the
+    # visited set local so the next command sees newly created configs.
+    visited: set[str] = set()
     for root in roots:
         resolved = confine.real(root)
         parent = os.path.dirname(resolved)
-        while parent and parent != resolved and is_private(parent):
+        while parent and parent != resolved and parent not in visited and is_private(parent):
+            visited.add(parent)
             for name in ANCESTOR_CONFIG_NAMES:
                 candidate = os.path.join(parent, name)
-                if os.path.isfile(candidate) and not is_protected(candidate):
+                # Optional project files must be individually grantable. A rejected
+                # ancestor must not prevent creation of the whole workspace helper.
+                if (
+                    os.path.isfile(candidate)
+                    and not confine.is_hard_linked(candidate)
+                    and not is_protected(candidate, floor_extra)
+                ):
                     found.add(candidate)
             resolved, parent = parent, os.path.dirname(parent)
     return sorted(found)
@@ -302,7 +218,9 @@ def private_roots() -> list[str]:
     Both ``$HOME`` and the account's real home: a process started with another
     ``HOME`` must not thereby make the real one readable.
     """
-    platform_roots = confine.LINUX_PRIVATE_ROOTS if confine.PLATFORM == "linux" else confine.MACOS_PRIVATE_ROOTS
+    platform_roots = {"linux": confine.LINUX_PRIVATE_ROOTS, "macos": confine.MACOS_PRIVATE_ROOTS}.get(
+        confine.PLATFORM, ()
+    )
     return sorted({home(), account_home(), *(confine.real(p) for p in platform_roots)})
 
 
@@ -337,14 +255,15 @@ def floor_ancestors(extra: list[str] | tuple[str, ...] = ()) -> list[str]:
     return sorted(found)
 
 
+def extra_protects(path: str, extra: list[str] | tuple[str, ...]) -> bool:
+    """A direct read of a public parent is distinct from granting the whole tree."""
+    return any(confine.contains_path(root, path) for root in extra)
+
+
 def is_protected(path: str, extra: list[str] | tuple[str, ...] = ()) -> bool:
     """True when *path* overlaps a floor path (so it can never be granted)."""
     checks = confine.PathRelations()
     return any(checks.same_or_nested(path, f) for f in floor(extra))
-
-
-def _existing(paths: list[str]) -> list[str]:
-    return [p for p in paths if os.path.exists(p)]
 
 
 def installed_packages() -> list[str]:
@@ -465,7 +384,9 @@ def temp_write_paths() -> list[str]:
     return sorted(found)
 
 
-def git_write_paths(root: str, read: Callable[[str], str] | None = None) -> list[str]:
+def git_write_paths(
+    root: str, read: Callable[[str], str] | None = None, *, opened: list[str] | tuple[str, ...] = ()
+) -> list[str]:
     """The git folders of a workspace that aren't under it: a subfolder of a repository, a worktree, a submodule.
 
     A ``.git`` *file* is workspace content: anyone who can write the workspace can
@@ -479,6 +400,14 @@ def git_write_paths(root: str, read: Callable[[str], str] | None = None) -> list
     base = {home(), account_home()}
     while current not in base and current != "/":
         marker = os.path.join(current, ".git")
+        # A subfolder needs the containing checkout to be explicitly readable.
+        # Its metadata may live in a different repository (worktrees and modules).
+        if (
+            current != start
+            and os.path.lexists(marker)
+            and not any(confine.is_within(current, confine.real(path)) for path in opened)
+        ):
+            return []
         if os.path.isdir(marker) and not os.path.islink(marker):
             return [] if current == start or not _looks_like_git_dir(marker) else [marker]
         if os.path.isfile(marker) and not os.path.islink(marker):
@@ -500,7 +429,8 @@ def _read_small(path: str) -> str:
 
 
 def _worktree_names_back(linked: str, marker: str, read: Callable[[str], str]) -> bool:
-    return confine.real(read(os.path.join(linked, "gitdir")).strip()) == confine.real(marker)
+    backlink = read(os.path.join(linked, "gitdir")).strip()
+    return bool(backlink) and confine.real(os.path.join(linked, backlink)) == confine.real(marker)
 
 
 def _module_names_back(linked: str, marker: str, read: Callable[[str], str]) -> bool:
@@ -578,6 +508,9 @@ def child_allow(
     # Under the account's home too, when $HOME points elsewhere: the tools a hook or a script runner finds
     # on PATH (uv, pipx, cargo) stay where they were installed.
     toolchain = {confine.real(os.path.join(b, p)) for b in {base, account_home()} for p in TOOLCHAIN_HOME_PATHS}
+    # On macOS a configured path can be used in the profile before a
+    # program creates it. Its first write must be readable in that same process.
+    configured = {confine.real(p) for p in (*roots, *extra)}
     # iCode's own install: its vendored tools (ripgrep) run as commands.
     candidates = {
         *(confine.real(root) for root in package_roots()),
@@ -589,22 +522,22 @@ def child_allow(
         # iCode's own environment: a command started from iCode often finds its
         # interpreter first on PATH (uv tool, pipx, a dev venv).
         confine.real(sys.prefix),
-        *(confine.real(p) for p in roots),
-        *ancestor_configs(roots),
-        *(confine.real(p) for p in extra),
+        *ancestor_configs(roots, floor_extra),
         # A cache a command may change, it may also read.
         *(confine.real(os.path.join(base, p)) for p in WRITABLE_CACHES),
     }
-    kept = [*_existing(list(candidates)), *toolchain]
+    kept = toolchain | {p for p in candidates if os.path.exists(p)}
+    kept.update(p for p in configured if confine.PLATFORM == "macos" or os.path.exists(p))
     checks = confine.PathRelations()
     protected = floor(floor_extra)
+    private = private_roots()
     return sorted(
         {
             p
             for p in kept
-            if is_private(p)
+            if any(confine.is_within(p, root) for root in private)
             and not any(checks.same_or_nested(p, f) for f in protected)
-            and not contains_private_root(p)
+            and not any(checks.contains(p, root) for root in private)
         }
     )
 

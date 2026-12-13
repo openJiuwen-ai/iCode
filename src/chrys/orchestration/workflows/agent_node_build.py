@@ -423,6 +423,7 @@ async def _build_kernel_node(
         SharedRuntime(
             client=client,
             tools=tools,
+            extensions=extensions,
             providers=providers,
             name=display_name,
             instructions=instructions,
@@ -615,6 +616,7 @@ async def _build_kernel_node(
         recipe=recipe,
     )
     backend = KernelConversation(
+        emitter=callbacks.emitter,
         owner=conversation,
         session=session,
         attempts=attempts,

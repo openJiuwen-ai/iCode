@@ -63,6 +63,8 @@ Hooks, skill scripts and MCP servers run under the same limits: a hook that writ
 
 Git works in a repository's root, a linked worktree and a submodule. If your working folder is a subfolder of a repository, git also has to read the rest of the repository. That isn't open by default; add the repository's root under `sandbox.files.commands.allow_paths` if you want git to work there.
 
+Under `sandbox.files`, use a YAML list for `main.allow_paths`, `commands.allow_paths`, `commands.write_paths` and `floor.extra`. Each item is one path, even when it contains a comma. Delimited text still works. After changing these settings, `/reload` reports that a restart is required.
+
 Closing the last owner of a session releases its file helpers and pending logs for an unsaved session. Shared sessions keep their permissions until their last owner closes. Git metadata paths stay fixed while a workspace is in use; closing unrelated workspaces does not change those permissions.
 
 ## When the model needs another folder
@@ -74,12 +76,14 @@ In a session where iCode asks you before running tools (manual approval), a read
 - **→ This session**: the folder stays readable for the rest of the session, also after you restore it.
 - **→ This working directory**: the folder is readable in every session in this working directory.
 
+If granting access to the whole folder would include protected files, the dialog only offers to approve this read once.
+
 When a file tool wants to change something outside what's listed above, the dialog asks for that instead. Reading a folder never allows changing it. Approve covers that folder for this one request, and you can also keep it for the turn or the session; a write grant never lasts longer than the session. Commands can't open the dialog: they just get "Operation not permitted", and can write there once a grant is in place. A grant to read or write is refused outright for the locations above that are never changeable, and for a folder that holds one of them, such as your home or `~/.config`.
 - **Decline**: the model is told you declined.
 
 In an editor connected over ACP, the same request offers **Allow once**, **Allow this folder for the session** and **Reject once**.
 
-Files and folders you name yourself with `@` in your message are readable for that turn without asking, and images you attach that way are attached even when they are outside the working folders. Naming a whole home folder (`@~`) doesn't open everything in it, and credentials stay unreadable.
+Files and folders you name yourself with `@` in your message are readable for that turn without asking, and images you attach that way are attached even when they are outside the working folders. Naming a whole home folder (`@~`) doesn't open everything in it, and credentials stay unreadable. The sandbox cannot grant access to a single file with multiple hard links by name. Mentioning it leaves access to other files unchanged.
 
 With automatic approval, and in `icode run`, nobody is there to ask, so such reads are refused; the model is told to work inside the workspace or to ask you to add the folder as a working directory. Sub-agents use the grants of the session that started them but can't ask for new ones.
 
@@ -97,6 +101,10 @@ tools:
         - ~/Documents/notes
 ```
 
+Relative paths in `read_paths` and `write_paths` start at the server’s working directory (`cwd`), which defaults to the workspace folder.
+
+On Linux, create the configured folders before starting iCode so the sandbox can apply the requested permissions.
+
 ## API keys from a command
 
 A `{{!command}}` that gets an API key (see [Get an API key from a command](./models.md#get-an-api-key-from-a-command)) runs like any other command: it can read only what commands may read. A command that just prints a key, or asks a tool that keeps its own login, works. One that reads a password store in your home folder fails, and the error says the sandbox is on; add that folder under `sandbox.files.commands.allow_paths` to let it in. The keychain and other credential folders can't be opened this way: with the sandbox on, get the key some other way, such as an environment variable set before you start iCode.
@@ -106,9 +114,9 @@ When a turn is stopped, steered or replaced, pending sandbox access requests bel
 ## See what the sandbox is doing
 
 - The footer shows **🛡** while the sandbox is active and a warning when protection is degraded or unavailable. Use `icode sandbox status --session ID` to inspect a session and `icode sandbox grants --revoke ID` to revoke a saved grant.
-- `icode sandbox status` shows whether this computer supports the sandbox (and checks that it works), and whether the next start will use it. Add `--session ID` to see a session's grants and its sandbox events. Working-directory grants follow the workspace that session would use on restore. Use `--limit 0` to omit events, or pass a positive number to cap the event count.
+- `icode sandbox status` shows whether this computer supports the sandbox (and checks that it works), and whether the next start will use it. Add `--session ID` to see a session's grants and its sandbox events. Working-directory grants follow the workspace that session would use on restore. Use `--limit 0` to omit events, or pass a positive number to cap the event count. Configuration warnings appear on stderr in text mode and in the optional `warnings` array with `--json`.
 - `icode run` and `icode workflow run` print one line saying whether the sandbox is active when it was asked for; an editor connected over ACP gets the same in the server's capabilities.
-- `icode sandbox grants` lists remembered grants; `icode sandbox grants --revoke ID` removes one. If a grant file cannot be read or parsed, changes to that file are rejected and the file is preserved.
+- `icode sandbox grants` lists remembered grants; `icode sandbox grants --revoke ID` removes one. If a grant file cannot be read or parsed, changes to that file are rejected and the file is preserved. Listing, inspecting a session and revoking skip the entire unreadable file and warn on stderr. Other files remain usable. If saving a grant fails, iCode stops the tool call and reports the error.
 - `icode sandbox probe` starts a sandboxed process and checks every boundary for real.
 - `icode run`, `icode workflow run` and each session's trajectory record a read iCode refused for a tool (`sandbox.access.denied`). An editor connected over ACP also receives `chrys/sandbox_denied`. When a command's own read is refused, the operating system answers the command directly, so only the command's error output shows it.
 - **Keep paths out of the sandbox's logs.** Set `sandbox.files.audit.redact_paths: true` in your user `settings.yaml` and restart iCode. The logs then record a keyed digest for each path. The same path keeps the same digest, so you can still follow it through a log.
@@ -128,6 +136,8 @@ The process probe uses a temporary home and empty configuration, independently o
 - A command run by the agent that itself starts iCode (`icode run` inside the shell) runs inside the agent's sandbox and can't read iCode's settings.
 
 When opening a named workspace with `--workspace`, the sandbox uses its primary folder and additional working folders. The “This working directory” read grant remains tied to the primary folder, including in named workspaces; it is not a grant to every folder that may later join the workspace. Write grants last at most for the session.
+
+When you switch workspaces, iCode reads the new workspace’s instructions and any enabled skills and hooks before the first tool call. These temporary reads do not add a workspace to other sessions. After a successful switch, `@` file suggestions and the built-in terminal can use the new workspace immediately.
 
 Temporary access follows the logical operation: a chat answer releases its turn grants when it completes or stops; steering and a resumed attempt within the same workflow invocation retain them until that operation ends. Closing one shared adapter does not revoke a live sibling’s grants. Releasing the final owner discards temporary call/turn grants, while session and workdir grants keep their existing lifetime.
 

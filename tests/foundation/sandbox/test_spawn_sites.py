@@ -96,6 +96,10 @@ ACCOUNTED_FILE_CALLS = {
     ("foundation/platform/files.py", "libc.renameat2"): "publish_file_no_replace, below",
     ("foundation/platform/files.py", "publish_file_no_replace"): "its own definition and atomic create",
     ("foundation/platform/key_files.py", "publish_file_no_replace"): "iCode's key files in its config folder",
+    (
+        "service/tools/builtins/filesystem.py",
+        "publish_file_no_replace",
+    ): "create-only publication checks os.link and the native exclusive rename in patches.py",
     ("service/profiles/reload.py", "publish_file_no_replace"): "agent profiles in iCode's config folder",
     (
         "service/profiles/agents/prompt_migration.py",
@@ -103,7 +107,7 @@ ACCOUNTED_FILE_CALLS = {
     ): "agent profiles in iCode's config folder",
     ("app/cli/trajectory.py", "atomic_create_text"): "`icode trajectory` export, a command the person runs, not a tool",
 }
-"""Each way iCode writes a file name past the hooks, and why no tool's path reaches it."""
+"""Each native publication site and how it handles tool paths."""
 
 
 def unhooked_file_sites(root: Path = SRC) -> dict[str, list[str]]:

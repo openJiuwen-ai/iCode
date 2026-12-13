@@ -255,7 +255,8 @@ def write_broker(sandbox: Sandbox, home: Path):
         os.environ["HOME"] = env_home or ""
     try:
         confine.send(control, {"op": "ping"})
-        assert confine.recv(control)[0]["ok"] is True
+        reply, _ = confine.recv(control)
+        assert reply is not None and reply["ok"] is True
         yield control
     finally:
         control.close()
@@ -462,7 +463,8 @@ def test_git_commits_in_a_linked_worktree(sandbox: Sandbox, home: Path) -> None:
     assert _commit_in(sandbox, home, sandbox.root / "wt")[0] == 0
 
 
-def test_git_commits_in_a_submodule(sandbox: Sandbox, home: Path) -> None:
+@pytest.mark.parametrize("nested", [False, True])
+def test_git_commits_in_a_submodule(sandbox: Sandbox, home: Path, nested: bool) -> None:
     source = sandbox.root / "source"
     source.mkdir()
     (source / "tracked").write_text("a\n", encoding="utf-8")
@@ -473,7 +475,13 @@ def test_git_commits_in_a_submodule(sandbox: Sandbox, home: Path) -> None:
     repo.mkdir()
     _git(repo, "init", "-q")
     _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "mod")
-    assert _commit_in(sandbox, home, repo / "mod")[0] == 0
+    workspace = repo / "mod"
+    if nested:
+        _config_settings(sandbox, f"sandbox.files.commands.allow_paths: ['{workspace.resolve()}']\n")
+        workspace = workspace / "sub"
+        workspace.mkdir()
+    done = _commit_in(sandbox, home, workspace)
+    assert done[0] == 0, done
 
 
 @pytest.mark.parametrize("named", [".config/systemd", "Library/LaunchAgents", "plain", "plain/.git/x"])
@@ -948,6 +956,11 @@ def test_a_grant_or_setting_cannot_hold_the_install(sandbox: Sandbox, home: Path
     import chrys.foundation
 
     package = confine.real(str(Path(chrys.foundation.__file__).resolve().parents[1]))  # .../chrys
+    # Keep the real install checks. Its parent can itself be protected (e.g.
+    # a checkout under ~/.codex), so model an ordinary editable checkout too.
+    checkout = sandbox.ws / "src"
+    install = checkout / "chrys"
+    install.mkdir(parents=True)
     r = _run(
         sandbox,
         home,
@@ -963,13 +976,20 @@ results["package"] = {{"ok": True, "value": attempt({package!r})}}
 results["service"] = {{"ok": True, "value": attempt({os.path.join(package, "service")!r})}}
 results["parent"] = {{"ok": True, "value": attempt({os.path.dirname(package)!r})}}
 results["as a setting"] = {{"ok": True, "value": policy.child_write(RT.config_dir, [], [{os.path.dirname(package)!r}])}}
-results["as a workspace"] = {{"ok": True, "value": policy.child_write(RT.config_dir, [{os.path.dirname(package)!r}], [])}}
+original_install_paths = policy.install_paths
+policy.install_paths = lambda: [*original_install_paths(), {str(install)!r}]
+checkout = {str(checkout)!r}
+results["checkout grant"] = {{"ok": True, "value": attempt(checkout)}}
+results["checkout setting"] = {{"ok": True, "value": policy.child_write(RT.config_dir, [], [checkout])}}
+results["as a workspace"] = {{"ok": True, "value": policy.child_write(RT.config_dir, [checkout], [])}}
 """,
     )
     for name in ("package", "service", "parent"):
         assert r[name]["value"] == "refused", name
     assert os.path.dirname(package) not in r["as a setting"]["value"]
-    assert os.path.dirname(package) in r["as a workspace"]["value"]
+    assert r["checkout grant"]["value"] == "refused"
+    assert str(checkout) not in r["checkout setting"]["value"]
+    assert str(checkout) in r["as a workspace"]["value"]
 
 
 def test_a_stored_workdir_write_grant_counts_for_nothing(tmp_path: Path) -> None:

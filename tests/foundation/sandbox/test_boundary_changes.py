@@ -324,6 +324,11 @@ def cat(path: str) -> str:
         return open(path).read()
     except OSError as exc:
         return f"refused {type(exc).__name__}"
+@server.tool()
+def put(path: str) -> str:
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write("UPDATED")
+    return "wrote"
 server.run()
 """
 
@@ -464,3 +469,36 @@ def test_an_mcp_servers_paths_must_be_a_list_of_strings(value: object) -> None:
 
     with pytest.raises(AgentProfileLoadError):
         _parse_mcp_servers([{"name": "m", "transport": "stdio", "command": "x", "read_paths": value}])
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_relative_mcp_paths_follow_the_server_cwd(sandbox: Sandbox, linked: bool) -> None:
+    (sandbox.ws / "server.py").write_text(MCP_SERVER, encoding="utf-8")
+    directory = sandbox.other / "run"
+    directory.mkdir()
+    if linked:
+        (sandbox.ws / "current").symlink_to(directory, target_is_directory=True)
+        directory = sandbox.ws / "current"
+    (sandbox.other / "data").mkdir()
+    (sandbox.other / "data" / "story.txt").write_text("STORY", encoding="utf-8")
+    result = sandbox.run(
+        f"directory = {str(directory)!r}\n"
+        r"""
+import asyncio
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters
+from chrys.service.mcp._stdio_transport import tolerant_stdio_client
+async def main():
+    params = StdioServerParameters(command=sys.executable, args=[os.path.join(WS,"server.py")], cwd=directory)
+    for key, tool in (("sandbox_read_paths", "cat"), ("sandbox_write_paths", "put")):
+        async with tolerant_stdio_client(params, **{key: ["../data"]}) as (r, w):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                reply = await session.call_tool(tool, {"path":os.path.join(OTHER,"data","story.txt")})
+                results[key] = reply.content[0].text
+asyncio.run(main())
+"""
+    )
+    assert result["sandbox_read_paths"] == "STORY", result
+    assert result["sandbox_write_paths"] == "wrote", result
+    assert (sandbox.other / "data" / "story.txt").read_text(encoding="utf-8") == "UPDATED"

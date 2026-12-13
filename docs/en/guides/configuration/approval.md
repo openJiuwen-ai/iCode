@@ -85,6 +85,94 @@ icode approval clear --all                   # clear everything
 
 Session-scoped approvals are removed when the session is deleted and are not copied by `/fork`. Working-directory and workspace approvals remain until cleared (use the full ID for a deleted workspace).
 
+## Personalized approval baselines
+
+If you already know which command or files to approve again, select [Remember Approval](#remember-approvals) in the dialog. Your choice takes effect as soon as you approve. To review past decisions and choose which operations to allow on which files, ask iCode to suggest personalized rules.
+
+For example, you can let the main agent edit part of `docs/guide.md`. Overwriting the whole file or creating a file requires separate permission. Personalized rules apply only to the built-in file write and edit tools. Sensitive files and Shell commands keep their usual approval requirements.
+
+### Review and enable suggestions
+
+**A one-time approval covers only that request.** iCode can use it to suggest a rule. You must enable the rule before it can approve future requests.
+
+1. Find the [session ID](../daily-use/sessions.md#find-the-session-id-and-storage-location) in `/sessions`. In a terminal, run `icode model list` and choose a model profile ID. During learning, iCode may send relevant user messages, file paths, operations and approval information to that model.
+2. Substitute both IDs below to learn from the saved session and list the rules.
+
+   ```sh
+   icode approval baseline learn --session SESSION_ID --model MODEL_PROFILE_ID
+   icode approval baseline list
+   ```
+
+3. Find a rule marked `candidate`. Check the supporting decisions, operation, file paths and which sessions the rule covers. For example, `file.edit` on `docs/*.md` allows edits to all files ending in `.md` directly under `docs/`, including files added later. It excludes subdirectories.
+4. If the scope suits you, replace `RULE_ID` with the rule's `id` below. To enable a shared suggestion for just one session, append `--session SESSION_ID` to the command.
+
+   ```sh
+   icode approval baseline activate RULE_ID
+   ```
+
+Run `icode approval baseline list` again to check that the rule is `active`. Shared rules also apply to other sessions in the same workspace or working directory.
+
+Learning saves withdrawals before opening the model client. If setup or a later step fails, saved withdrawals still apply. The terminal reports how many withdrawal records were processed, including earlier ones. Run `icode approval baseline list` to check which rules are active.
+
+### Revoke a rule
+
+**To stop using a rule immediately**, run the following commands and check that the state changes to `revoked`.
+
+```sh
+icode approval baseline revoke RULE_ID
+icode approval baseline list
+```
+
+To stop using a shared rule in just one session, append `--session SESSION_ID` to the `revoke` command. Look for a separate `revoked` entry for that session. The shared rule stays active in other sessions.
+
+In your next message after an edit, you can also say “Ask me before editing `docs/guide.md` again.” **A request in chat takes effect only after iCode recognizes and saves it during learning.** By default, you need to run `learn` manually. Even with automatic learning on, the next operation may happen first. Check with `list` and use `revoke` if the rule is still active.
+
+When a turn touches several files, use the exact path and capitalization shown for the call. For example, say “Ask me before editing `A.md` again” if a personalized rule covered `A.md` and another edit used a remembered approval or BYPASS mode. If iCode cannot identify the target of another call, such as creating a file in a new directory, “that file” will not revoke a rule. A different spelling must refer to the same file for iCode to accept it.
+
+If you reject a file write or edit in the approval dialog, the next round of learning may withdraw matching suggestions or rules. If the request was marked as session-only, mentioning “this project” in the original task does not extend the rejection to other sessions. A timeout, cancellation or failed approval request blocks that call without changing your rules or suggestions.
+
+Older sessions may record both a timeout and a refusal as a user rejection. When the saved call lacks a structured authorization record, learning ignores that rejection. If the older approval log is unreadable, iCode skips calls that depend on it and continues processing structured records. Use `revoke` to withdraw a rule directly.
+
+After you revoke a rule, other rules, [remembered approvals](#manage-remembered-approvals) or [automatic approval for Git repositories](#understand-automatic-approval-and-safety-protections) can still allow the same operation.
+
+### Turn on automatic learning
+
+Automatic learning is off by default. To learn without running `learn` manually, set a learning interval. For example, with an interval of `3`, iCode starts learning after every three successfully saved replies from the main agent in each session. It uses the current model in the background while you continue chatting.
+
+**Use the Settings dialog**
+
+1. When the agent is idle, enter `/settings safety`, or press **F10** and select **Safety**.
+2. Under **Approval**, find **Suggest rules every N saved main replies**.
+3. Enter a positive integer such as `3`. Press **Enter** to save and **Esc** to return to chat. No restart is needed.
+
+**Alternatively, edit your user settings file**
+
+Use `~/.chrys/settings.yaml` on macOS and Linux or `%APPDATA%\chrys\settings.yaml` on Windows. If the file already has an `approval` section, add or update the interval there.
+
+```yaml
+approval:
+  baseline_learning_interval_replies: 3
+```
+
+Save the file and run `/reload` in iCode when the agent is idle.
+
+**Check the results**
+
+Run `icode approval baseline list` in a terminal. Learning can revoke existing rules and suggest new ones. You still need to review and enable each `candidate` manually. The list may stay the same if there are no suitable suggestions.
+
+If the model returns an invalid format, iCode asks it to try again. If the second response is also invalid, iCode skips that batch and continues with later records. It retries the affected records on the next automatic run. After another failed run, automatic retries stop for those records with that model. You can still run `learn` manually.
+
+**Counting replies and pausing learning**
+
+- A reply counts once even if it uses several tools. Failed or interrupted replies do not count. A retry counts once if iCode saves the successful reply.
+- Resuming a session keeps its count. A session created with `/fork` starts its reply count at zero. It inherits the identifiers of evidence already processed and tracks its own learning progress from then on.
+- Changing the interval keeps the count. iCode checks the new interval the next time it saves a successful reply.
+- Set the interval back to `0` to pause counting and automatic learning and clear queued tasks. Requests already sent can finish and save their progress. While paused, iCode sends no further batches or retries for malformed responses. Enabled rules stay active, and you can still run `learn` manually.
+
+Each trigger records the current model and the saved session version. If multiple triggers for a session are waiting, iCode keeps only the latest one. If the saved version has changed when the task reads it, iCode skips the task. Requests already sent may finish, but earlier tasks cannot send later messages to the previous model or apply later withdrawals.
+
+Pausing keeps your history. Content saved during the pause may still be used when you run `learn` manually or when automatic learning next triggers after you resume it.
+
 ## Understand automatic approval and safety protections
 
 These operations normally run without prompting:

@@ -31,6 +31,7 @@ from chrys.foundation.events.types import (
     AgentLoadStarted,
     ApprovalCancelled,
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     AskUserTimedOut,
     HookConfirmationRequest,
@@ -157,14 +158,7 @@ class ApprovalDialogPort(Protocol):
 
     def update_tool_args(self, call_id: str, args: dict[str, Any]) -> None: ...
 
-    def handle_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> ApprovalResponseWorker | None: ...
+    def handle_approval_response(self, response: ApprovalResponse) -> ApprovalResponseWorker | None: ...
 
     def run_worker(self, awaitable: Awaitable[Any], *, group: str) -> None: ...
 
@@ -297,7 +291,9 @@ class ApprovalQueueController:
         self.cancelled_requests.add(request_id)
         self._mark_terminal(request_id)
         self._port.dismiss_approval_dialog(dialog)
-        self._port.handle_approval_response(request_id, False, "Human approval request timed out.")
+        self._port.handle_approval_response(
+            ApprovalResponse(request_id=request_id, outcome="timeout", reason="Human approval request timed out.")
+        )
         self.dialog_open = False
         self.show_next()
 
@@ -380,7 +376,16 @@ class ApprovalQueueController:
                     self._port.update_tool_args(_call_id, {**_args, **modified_args})
                 remember_choice = dialog.remember_choice if approved and dialog is not None else ""
                 response_worker = self._port.handle_approval_response(
-                    _req, approved, reason, modified_args, remember_choice
+                    ApprovalResponse(
+                        request_id=_req,
+                        approved=approved,
+                        reason=reason,
+                        modified_args=modified_args,
+                        remember_choice=remember_choice,
+                        outcome="judge"
+                        if approved and _judging and dialog is not None and not dialog.user_decision_submitted
+                        else "user",
+                    )
                 )
                 if track_user_decision:
 

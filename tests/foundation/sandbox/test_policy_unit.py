@@ -33,8 +33,9 @@ RUNTIME = Path(confine.__file__).resolve().parent
 def _load_broker():
     """The broker as the standalone process loads it (its own ``confine`` copy)."""
     spec = importlib.util.spec_from_file_location("sandbox_broker_under_test", RUNTIME / "broker.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # ty: ignore[possibly-missing-attribute]
+    spec.loader.exec_module(module)
     return module
 
 
@@ -84,10 +85,10 @@ def test_floor_covers_both_homes_and_aliases(monkeypatch: pytest.MonkeyPatch, tm
 
 def test_mentions_never_open_a_whole_private_root(tmp_path: Path) -> None:
     home = policy.home()
-    found = sandbox_reads.mentioned_paths([f"see @{tmp_path} and @~ and @/ and @{home}"], str(tmp_path))
+    found = sandbox_reads.mentioned_paths(
+        [f"see @{tmp_path} and @~ and @/ and @{home} and @{tmp_path} and @missing.txt"], str(tmp_path)
+    )
     assert found == [confine.real(str(tmp_path))]
-    assert sandbox_reads.mentioned_by_user(confine.real(str(tmp_path / "x.txt")), found)
-    assert not sandbox_reads.mentioned_by_user("/elsewhere/x.txt", found)
 
 
 def test_ancestor_configs_are_project_files_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -465,7 +466,7 @@ def test_uninstall_restores_every_function_install_replaces(monkeypatch: pytest.
 
     from icode_sandbox import patches
 
-    names = [(os, n) for n in ("getcwd", "getcwdb", "chdir", "open", "listdir", "scandir", "mkdir", "unlink",
+    names: list[tuple[object, str]] = [(os, n) for n in ("getcwd", "getcwdb", "chdir", "open", "listdir", "scandir", "mkdir", "unlink",
                                "remove", "rmdir", "replace", "rename", "symlink", "link", "truncate", "chmod",
                                "utime", "system") + (("mkfifo", "mknod", "chown", "posix_spawn", "posix_spawnp") if hasattr(os, "mkfifo") else ())]  # fmt: skip
     names += [(builtins, "open"), (io, "open"), (subprocess.Popen, "_execute_child")]
@@ -574,10 +575,11 @@ def test_private_root_boundaries_match_grants_roots_profiles_and_read_offers(
         with pytest.raises(client.SandboxDenied):
             rt.grant(scope, "session", broad, access=access)
     assert rt.grants.entries(scope.key) == []
-    assert sandbox_reads.blocked_paths(scope, [broad]) == [sandbox_reads.Blocked(broad, protected=True)]
-    assert sandbox_reads.blocked_paths(scope, [str(leaf)]) == [sandbox_reads.Blocked(str(leaf), protected=False)]
+    assert list(sandbox_reads.blocked_paths(scope, [broad])) == [sandbox_reads.Blocked(broad, protected=True)]
+    assert list(sandbox_reads.blocked_paths(scope, [str(leaf)])) == [sandbox_reads.Blocked(str(leaf), protected=False)]
     assert sandbox_reads.offer_for(str(leaf)) is None
-    assert sandbox_reads.offer_for(str(child)).targets == (valid,)
+    offer = sandbox_reads.offer_for(str(child))
+    assert offer is not None and offer.targets == (valid,)
     for allowed in (
         policy.main_allow(tmp_path / "config", [broad, valid]),
         policy.child_allow(tmp_path / "config", [broad, valid]),
@@ -810,3 +812,65 @@ def test_grant_cache_refreshes_after_an_interleaved_persisted_add(
     expected = {confine.real(first_path), confine.real(second_path)}
     assert {entry.path for entry in first.list_persisted()} == expected
     assert set(first.paths("chat", workdir)) == expected
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_worktree_backlink_is_relative_to_its_metadata(tmp_path: Path, relative: bool) -> None:
+    root = tmp_path.resolve()
+    common = root / "repo" / ".git"
+    linked = common / "worktrees" / "topic"
+    for directory in (linked, common / "objects", common / "refs", root / "topic"):
+        directory.mkdir(parents=True)
+    for directory in (common, linked):
+        (directory / "HEAD").write_text("ref: refs/heads/topic", encoding="utf-8")
+    marker = root / "topic" / ".git"
+    marker.write_text("gitdir: " + os.path.relpath(linked, marker.parent), encoding="utf-8")
+    backlink = linked / "gitdir"
+    backlink.write_text(os.path.relpath(marker, linked) if relative else str(marker), encoding="utf-8")
+    assert policy.git_write_paths(str(marker.parent)) == [str(common)]
+    subdir = marker.parent / "sub"
+    subdir.mkdir()
+    assert policy.git_write_paths(str(subdir)) == []
+    assert policy.git_write_paths(str(subdir), opened=[str(marker.parent)]) == [str(common)]
+    backlink.write_text("../other/.git", encoding="utf-8")
+    assert policy.git_write_paths(str(marker.parent)) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX socket descriptors")
+def test_slot_start_failure_returns_descriptor_and_releases_slot(broker, monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+    from unittest.mock import Mock
+
+    instance, module = broker
+    monkeypatch.setattr(module.threading.Thread, "start", Mock(side_effect=RuntimeError("thread unavailable")))
+    left, right = socket.socketpair()
+    with left, right:
+        with pytest.raises(RuntimeError, match="thread unavailable"):
+            instance._start_slot({}, left.fileno())
+        assert instance._slot_threads == 0
+        assert not instance._slot_pids
+        os.fstat(left.fileno())  # caller still owns it on failure
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX broker")
+def test_watcher_start_failure_reaps_the_child_before_reporting(broker, monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+    from unittest.mock import Mock
+
+    instance, module = broker
+    child = Mock(pid=1234)
+    stop = Mock()
+    monkeypatch.setattr(module, "kill_session", stop)
+    monkeypatch.setattr(module.threading.Thread, "start", Mock(side_effect=RuntimeError("thread unavailable")))
+    monkeypatch.setattr(module.subprocess, "Popen", Mock(return_value=child))
+    monkeypatch.setattr(instance, "_launch", lambda *args: (["example"], None, -1))
+    slot = instance._new_slot()
+    left, right = socket.socketpair()
+    with left, right:
+        module.confine.send(right, {"op": "run", "argv": ["example"]})
+        instance._run_slot({"mode": "except", "restrict_writes": True}, left, slot)
+        reply, _ = module.confine.recv(right)
+    stop.assert_called_once_with(child.pid)
+    child.wait.assert_called_once()
+    assert child.pid not in module._live and instance.slot_pid(slot) == 0
+    assert reply["exit"] != 0 and "monitor" in reply["error"]

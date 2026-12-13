@@ -67,3 +67,30 @@ async def test_child_prose_never_touches_the_parent_segment() -> None:
     second = bridge.updates_for_event(projection_event(ORIGINS[0], "answer"))
     assert [update.content.text for update in first + second] == ["main answer", "main answer"]
     assert first[0].message_id == second[0].message_id
+
+
+async def test_extension_context_has_its_own_notification():
+    from chrys.foundation.events.types import InvocationContextUpdate
+
+    client = _FakeClient()
+    server = ChrysAcpServer(_FakeManager(_FakeHost(event_bus=EventBus())), initial_vision=False)
+    server.on_connect(client)
+    event = InvocationContextUpdate(
+        origin=ORIGINS[0], extension_id="tracker", key="tests", version=3, action="update", display="1 pending"
+    )
+    assert await server._handle_chrys_extension_event("s1", event)
+    assert client.ext_notifications == [
+        (
+            "chrys/context_update",
+            {
+                "sessionId": "s1",
+                "invocationId": event.origin.invocation_id,
+                "extensionId": "tracker",
+                "key": "tests",
+                "version": 3,
+                "action": "update",
+                "display": "1 pending",
+            },
+        )
+    ]
+    assert not AcpEventBridge().updates_for_event(event)

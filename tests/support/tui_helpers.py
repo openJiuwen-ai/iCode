@@ -55,9 +55,9 @@ from chrys.app.tui.widgets.tab_overflow import TabOverflowMark
 from chrys.app.tui.widgets.welcome import WelcomeWidget
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.events.types import ApprovalResponse
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.service.approval.policy import ApprovalMode
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.waiting import wait_for
@@ -470,16 +470,8 @@ def make_backend_handler(
         if sessions is not None:
             sessions.on_session_fork_error(event, message=message, severity=severity)
 
-    def handle_approval_response(
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, object] | None,
-        remember_choice: ReuseChoice,
-    ) -> object | None:
-        return _call_screen_hook(
-            screen, "_handle_approval_response", request_id, approved, reason, modified_args, remember_choice
-        )
+    def handle_approval_response(response: ApprovalResponse) -> object | None:
+        return _call_screen_hook(screen, "_handle_approval_response", response)
 
     async def save_approval_default(_mode: str) -> None:
         pass

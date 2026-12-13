@@ -311,6 +311,9 @@ async def test_post_run_backfills_interrupt_recovery_messages(*, engine_services
         last_error = ""
         partial_answer = ()
 
+        def finish_interrupted_context(self, *, retained: bool) -> None:
+            pass
+
         def drain_batch_records(self) -> list[object]:
             return []
 

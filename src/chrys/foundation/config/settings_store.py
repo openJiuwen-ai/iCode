@@ -83,7 +83,7 @@ from chrys.foundation.config.yaml_store import (
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef
 from chrys.foundation.models.workspace import path_identity
 from chrys.foundation.platform.runtime_paths import same_path
-from chrys.foundation.sandbox.selection import SandboxBackend, select_backend
+from chrys.foundation.sandbox.selection import SandboxBackend, SandboxSelection, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -210,11 +210,8 @@ class LoadedSettings:
     have overtaken: see :meth:`SettingsHandle.confirmed_overrides`.
     """
 
-    requested_sandbox_backend: str | None = None
-    """When a fork snapshot masks the configuration, the backend requested before that overlay.
-
-    None means no request. An empty string marks a rejected or conflicting backend request.
-    """
+    requested_sandbox_selection: SandboxSelection | None = None
+    """The effective request before a fork snapshot masks it, or None if no selector was specified."""
 
     def overlay(self, layer: Source, **values: Any) -> LoadedSettings:
         """Return a copy carrying *values*, credited to *layer*.
@@ -317,9 +314,21 @@ class SettingsHandle:
     session is a cell where one session's pin becomes another's.
     """
 
-    __slots__ = ("_base", "_confirmed", "_effective", "_runtime", "_runtime_revision", "_runtime_versions", "_session")
+    __slots__ = (
+        "_base",
+        "_confirmed",
+        "_effective",
+        "_on_change",
+        "_runtime",
+        "_runtime_revision",
+        "_runtime_versions",
+        "_session",
+    )
 
-    def __init__(self, loaded: LoadedSettings) -> None:
+    def __init__(
+        self, loaded: LoadedSettings, *, on_change: Callable[[Settings, Settings], None] | None = None
+    ) -> None:
+        self._on_change = on_change
         self._base = loaded
         self._session: dict[str, Any] = {}
         self._runtime: dict[str, Any] = {}
@@ -463,7 +472,7 @@ class SettingsHandle:
             # A rebuild prepared before this point composed these choices in.
             self._runtime_revision += 1
         if composed_current:
-            self._effective = prepared.effective
+            self._set_effective(prepared.effective)
         else:
             self._reapply()
 
@@ -555,7 +564,14 @@ class SettingsHandle:
         rollback that restores an older load cannot resurrect an override that
         was replaced in the meantime, and repeating one is a no-op.
         """
-        self._effective = self._compose(self._base, self._session)
+        self._set_effective(self._compose(self._base, self._session))
+
+    def _set_effective(self, loaded: LoadedSettings) -> None:
+        """Publish live overrides and installed reloads through the same synchronous boundary."""
+        previous = self._effective
+        self._effective = loaded
+        if self._on_change is not None:
+            self._on_change(previous.settings, loaded.settings)
 
 
 def _apply_legacy_process_file_flag(
@@ -717,10 +733,15 @@ def load_settings(
                         )
                     )
 
-    requested_sandbox_backend = None
+    requested_sandbox_selection = None
     if real_process:
         from chrys.foundation import guard
 
+        if "sandbox_files_enabled" not in pins:
+            flag = guard.startup_file_flag()
+            if flag is not None:
+                values["sandbox_files_enabled"] = flag
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
         fork_selection = guard.startup_fork_selection()
         if fork_selection is not None and not manual_reload:
             # Restart routing needs the request before the inherited selector masks it.
@@ -728,15 +749,14 @@ def load_settings(
             backend = values.get("sandbox_backend", "")
             files_enabled = values.get("sandbox_files_enabled", False)
             if "sandbox.backend" in sealed:
-                requested_sandbox_backend = ""
-            elif backend or "sandbox.enabled" in provenance or files_enabled:
+                requested_sandbox_selection = SandboxSelection("", False)
+            elif backend or "sandbox.enabled" in provenance or "sandbox.files.enabled" in provenance:
                 # The selector's default is not a backend change in a forked window.
-                requested = select_backend(
+                requested_sandbox_selection = select_backend(
                     backend=backend,
                     enabled=values.get("sandbox_enabled", False),
                     files_enabled=files_enabled,
                 )
-                requested_sandbox_backend = "" if requested.problem else requested.backend
             # Apply the forked window's inherited startup snapshot across
             # startup and ordinary workspace switches without exporting
             # CHRYS_SANDBOX_* env vars, while letting explicit reloads read YAML.
@@ -752,11 +772,6 @@ def load_settings(
                 values["sandbox_files_enabled"] = (
                     fork_selection.backend == SandboxBackend.PROCESS and fork_selection.enabled
                 )
-                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
-        elif "sandbox_files_enabled" not in pins:
-            flag = guard.startup_file_flag()
-            if flag is not None:
-                values["sandbox_files_enabled"] = flag
                 provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
 
     _apply_legacy_process_file_flag(values, provenance, sealed, pins)
@@ -808,7 +823,7 @@ def load_settings(
     return LoadedSettings(
         settings=settings,
         workdir_identity=workdir_identity,
-        requested_sandbox_backend=requested_sandbox_backend,
+        requested_sandbox_selection=requested_sandbox_selection,
         file_values=file_values,
         file_model=file_model,
         model_edit=edit,
@@ -874,8 +889,14 @@ def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[Dormant
                     found.append(DormantWorkdirSource(key="workdir.hooks_enabled", path=hooks_file))
         if not settings.workdir_skills_enabled:
             skills_dir = workdir / ".agents" / "skills"
-            if not _is_same_entry(skills_dir, Path.home() / ".agents" / "skills") and _holds_skill(skills_dir):
-                found.append(DormantWorkdirSource(key="workdir.skills_enabled", path=skills_dir))
+            if skills_dir.is_dir() and not _is_same_entry(skills_dir, Path.home() / ".agents" / "skills"):
+                from chrys.foundation import guard
+
+                # The new workspace may still be a preview. Scope the reader
+                # to this scan without installing the candidate workspace.
+                with guard.current().workspace_reads((str(workdir),)):
+                    if _holds_skill(skills_dir):
+                        found.append(DormantWorkdirSource(key="workdir.skills_enabled", path=skills_dir))
     except OSError:
         # A notice, never a reason to fail a settings load.
         logger.debug("Could not check %s for working directory hooks or skills", workdir, exc_info=True)

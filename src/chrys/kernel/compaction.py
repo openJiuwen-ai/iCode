@@ -273,6 +273,16 @@ class CompactionAdmissionState(Protocol):
 
 
 @runtime_checkable
+class ContextProjectionSink(Protocol):
+    """Account for actual request-only context separately from fixed overhead."""
+
+    @property
+    def tokenizer(self) -> TokenizerProtocol: ...
+
+    def record_context_projection(self, tokens: int, *, fixed_overhead: int) -> None: ...
+
+
+@runtime_checkable
 class ContextOverflowSink(Protocol):
     """Strategy that takes a provider's verdict that the context window is full.
 
@@ -1132,7 +1142,7 @@ def recount_user_messages(messages: list[Message], *, tokenizer: TokenizerProtoc
             _write_token_count(message, _message_token_estimate(message, tokenizer))
 
 
-def included_messages(messages: list[Message]) -> list[Message]:
+def included_messages(messages: Sequence[Message]) -> list[Message]:
     """Return the messages not marked as excluded, preserving their order and identity."""
     return [message for message in messages if not message.additional_properties.get(EXCLUDED_KEY, False)]
 

@@ -972,3 +972,21 @@ def test_deeply_nested_json_raises_hooks_config_error(tmp_path: Path, monkeypatc
 
     with pytest.raises(HooksConfigError, match="nested too deeply"):
         load_hooks_file(path)
+
+
+@pytest.mark.parametrize("content", ["[]\n", "false\n", "0\n", '""\n'])
+def test_yaml_falsy_non_mapping_root_raises_hooks_config_error(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "hooks.yaml"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(HooksConfigError, match="mapping"):
+        load_hooks_file(path)
+
+
+@pytest.mark.parametrize("content", ["", "# comment only\n", "null\n"])
+def test_yaml_empty_or_null_root_returns_default_hooks_file(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "hooks.yaml"
+    path.write_text(content, encoding="utf-8")
+
+    loaded = load_hooks_file(path)
+    assert loaded.hooks == []

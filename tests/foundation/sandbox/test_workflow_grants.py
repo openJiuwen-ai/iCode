@@ -108,3 +108,64 @@ def test_real_workflow_grants_end_after_completion_stop_or_retry(sandbox: Sandbo
     assert "turn" not in result["after"]["value"], result
     assert result["fresh_prompts"]["value"] == 1, result
     assert result["fresh_read"]["value"].startswith("Error: sandbox:"), result
+
+
+@pytest.mark.parametrize("folder", [False, True])
+def test_shell_first_sees_user_mentions_for_the_current_turn(sandbox: Sandbox, folder: bool) -> None:
+    (sandbox.granted / "more.txt").write_text("SECOND", encoding="utf-8")
+    result = sandbox.run(
+        TOOLS
+        + f"\nFOLDER={folder!r}\n"
+        + r"""
+import shlex
+async def scenario():
+    mw = middleware(mode=ApprovalMode.BYPASS)
+    path = os.path.join(GRANT, "f.txt")
+    other = os.path.join(GRANT, "more.txt")
+    selected = GRANT if FOLDER else path
+    async def read(name):
+        return await call(mw, SHELL, command="cat " + shlex.quote(name), reason="Read requested file")
+    try:
+        mw.set_user_messages([f'Please read @"{selected}"'])
+        results["first"] = await read(path)
+        results["again"] = await call(mw, "read_file", path=path)
+        results["other"] = await read(other)
+        results["grants"] = [(g.path, g.access, g.kind) for g in RT.grants.entries("sess-1")]
+        mw.reset()
+        results["next"] = await read(path)
+        results["requests"] = ASKED[:]
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert "GRANTED" in result["first"] and "GRANTED" in result["again"], result
+    assert ("SECOND" in result["other"]) is folder
+    assert result["grants"] == [[str(sandbox.granted if folder else sandbox.granted / "f.txt"), "read", "turn"]]
+    assert "GRANTED" not in result["next"]
+    assert result["requests"] == []
+
+
+def test_hard_link_mention_does_not_disrupt_other_reads(sandbox: Sandbox) -> None:
+    (sandbox.granted / "copy.txt").hardlink_to(sandbox.granted / "f.txt")
+    (sandbox.granted / "more.txt").write_text("SECOND", encoding="utf-8")
+    result = sandbox.run(
+        TOOLS
+        + r"""
+async def scenario():
+    mw = middleware(mode=ApprovalMode.BYPASS)
+    linked = os.path.join(GRANT, "f.txt")
+    other = os.path.join(GRANT, "more.txt")
+    try:
+        mw.set_user_messages([f'Read @"{linked}" and @"{other}"'])
+        results["workspace"] = await call(mw, "read_file", path=os.path.join(WS, "f.txt"))
+        results["other"] = await call(mw, "read_file", path=other)
+        results["grants"] = [g.path for g in RT.grants.entries("sess-1")]
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert "WS" in result["workspace"], result
+    assert "SECOND" in result["other"], result
+    assert result["grants"] == [str(sandbox.granted / "more.txt")]

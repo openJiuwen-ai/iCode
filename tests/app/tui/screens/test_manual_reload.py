@@ -486,10 +486,11 @@ async def test_forked_process_model_pick_only_warns_for_configured_backend(
     from tests.support.secure_files import plant_owner_only_bytes
 
     path = settings_path()
-    _, launch = guard.decide(["--sandbox"], path.parent, env={})
-    monkeypatch.setattr(guard, "_launch_decision", launch)
     selection = SandboxSelection("process", True)
     monkeypatch.setattr(guard, "_fork_selection", selection)
+    # The fork supplies a synthetic startup switch, without a parent CLI override.
+    _, launch = guard.decide(["--sandbox"], path.parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", launch)
     loaded = load_settings(model_profile=MAIN_MODEL)
     install_process_settings(loaded)
     if document is not None:
@@ -579,6 +580,7 @@ async def test_deferred_backend_reload_keeps_the_fork_selection(
         path.write_bytes(requested)
         report = await reload_report(session)
         assert "sandbox.backend" in report["controls.settings_restart_required"]
+        assert "sandbox.backend" not in report.get("controls.reload_shadowed", "")
         assert session.engine.settings.sandbox_url == initial.sandbox_url
         assert session.engine.settings.sandbox_enabled is True
 

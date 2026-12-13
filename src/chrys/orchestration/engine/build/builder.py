@@ -18,6 +18,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from chrys.foundation import guard
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
     AGENT_LOAD_PHASE_AGENT,
@@ -425,12 +426,15 @@ async def build_agent(
             by the next build. The folder index feeds the runtime reminder and
             never the system prompt.
             """
-            content = load_memory_content(profile.memory, workspace_cwd=workspace.primary_cwd if workspace else None)
-            index = (
-                workspace_index_lines(workspace, profile.memory, content)
-                if workspace is not None and workspace.id
-                else ()
-            )
+            with guard.current().workspace_reads((workspace.primary_cwd, *workspace_folders) if workspace else ()):
+                content = load_memory_content(
+                    profile.memory, workspace_cwd=workspace.primary_cwd if workspace else None
+                )
+                index = (
+                    workspace_index_lines(workspace, profile.memory, content)
+                    if workspace is not None and workspace.id
+                    else ()
+                )
             return content, index
 
         memory_content, workspace_index = await run_abandonable("icode-workspace-folders", read_workspace_context)
@@ -1004,6 +1008,7 @@ async def build_agent(
             SharedRuntime(
                 client=client,
                 name="Chrys",
+                extensions=extensions,
                 instructions=profile.instructions,
                 tools=tools,
                 providers=context_providers,

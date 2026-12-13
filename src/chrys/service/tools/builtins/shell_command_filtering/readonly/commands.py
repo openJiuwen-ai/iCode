@@ -30,12 +30,15 @@ _VERSION_HELP_ARGS_BY_COMMAND = {
     "yq": frozenset({("--version",), ("-V",), ("--help",), ("-h",)}),
 }
 _PIP_READONLY_SUBCOMMANDS = frozenset({"freeze", "show"})
-_PIP_LIST_BLOCKED_ARGS = frozenset({"--outdated", "-o", "--uptodate", "-u"})
+_PIP_LOG_BLOCKED_LONG_ARGS = frozenset({"--log", "--log-file", "--local-log"})
 _PIP_LIST_BLOCKED_LONG_ARGS = frozenset({"--outdated", "--uptodate"})
-_RUFF_MUTATING_ARGS = frozenset({"--fix", "--fix-only", "--add-noqa", "--unsafe-fixes"})
-_RUFF_MUTATING_PREFIXES = ("--fix=", "--fix-only=", "--add-noqa=", "--unsafe-fixes=")
+_PIP_LIST_BLOCKED_SHORT_CHARS = frozenset({"o", "u"})
+_PIP_LIST_SHORT_OPTIONS_WITH_VALUE = frozenset({"f", "i"})
+_RUFF_MUTATING_ARGS = frozenset({"--fix", "--fix-only", "--add-noqa", "--add-ignore", "--unsafe-fixes"})
+_RUFF_MUTATING_PREFIXES = ("--fix=", "--fix-only=", "--add-noqa=", "--add-ignore=", "--unsafe-fixes=")
 _RUFF_NO_CACHE_ARGS = frozenset({"--no-cache", "-n"})
 _RUFF_NON_FIXING_CHECK_ARGS = frozenset({"--no-fix", "--diff"})
+_RUFF_NON_WRITING_FORMAT_ARGS = frozenset({"--check", "--diff"})
 _UNIQ_OPTIONS_NO_VALUE = frozenset(
     {
         "-c",
@@ -59,6 +62,7 @@ _UNIQ_OPTION_PREFIXES_WITH_VALUE = ("-f", "-s", "-w", "--skip-fields=", "--skip-
 _SED_PRINT_SCRIPT_RE = re.compile(r"^(?:\d+|\$)?(?:,(?:\d+|\$))?[p=]$")
 _SED_SAFE_SUBSTITUTION_FLAGS = frozenset("0123456789gpiImM")
 _AWK_FIELD_PRINT_SCRIPT_RE = re.compile(r"^\{\s*print\s+\$[0-9]+\s*\}$")
+_AWK_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?=")
 _FIND_BLOCKED_ACTIONS = frozenset({"-delete", "-execdir", "-ok", "-okdir"})
 _FIND_BLOCKED_WRITE_ACTIONS = frozenset({"-fls", "-fprint", "-fprint0", "-fprintf"})
 _FIND_EXEC_TERMINATORS = frozenset({";", "+"})
@@ -70,11 +74,8 @@ _XARGS_OPTIONS_WITH_VALUE = frozenset(
         "-d",
         "--delimiter",
         "-E",
-        "--eof",
         "-I",
-        "--replace",
         "-L",
-        "--max-lines",
         "-n",
         "--max-args",
         "-P",
@@ -94,10 +95,6 @@ _XARGS_OPTION_PREFIXES_WITH_VALUE = (
 )
 
 
-def _has_arg(args: list[str], value: str) -> bool:
-    return value in args
-
-
 def _has_arg_with_prefix(args: list[str], prefixes: tuple[str, ...]) -> bool:
     return any(any(arg.startswith(prefix) for prefix in prefixes) for arg in args)
 
@@ -106,17 +103,41 @@ def _is_safe_version_help_command(command: str, args: list[str]) -> bool:
     return tuple(args) in _VERSION_HELP_ARGS_BY_COMMAND.get(command, frozenset())
 
 
+def _is_pip_log_arg(arg: str) -> bool:
+    name = _option_name(arg)
+    if name == "--local":
+        return False
+    return any(_is_long_option_abbreviation(arg, blocked) for blocked in _PIP_LOG_BLOCKED_LONG_ARGS)
+
+
+def _pip_list_short_cluster_is_blocked(arg: str) -> bool:
+    if not arg.startswith("-") or arg.startswith("--") or arg == "-":
+        return False
+    for ch in arg[1:]:
+        if ch in _PIP_LIST_BLOCKED_SHORT_CHARS:
+            return True
+        if ch in _PIP_LIST_SHORT_OPTIONS_WITH_VALUE:
+            return False
+    return False
+
+
 def _is_safe_pip(args: list[str]) -> bool:
     if not args:
         return False
     subcommand = args[0]
-    if subcommand == "list":
-        return not any(
-            arg in _PIP_LIST_BLOCKED_ARGS
+    if subcommand != "list" and subcommand not in _PIP_READONLY_SUBCOMMANDS:
+        return False
+    for arg in args[1:]:
+        if arg == "--":
+            break
+        if _is_pip_log_arg(arg):
+            return False
+        if subcommand == "list" and (
+            _pip_list_short_cluster_is_blocked(arg)
             or any(_is_long_option_abbreviation(arg, blocked) for blocked in _PIP_LIST_BLOCKED_LONG_ARGS)
-            for arg in args[1:]
-        )
-    return subcommand in _PIP_READONLY_SUBCOMMANDS
+        ):
+            return False
+    return True
 
 
 def _is_safe_ruff(args: list[str]) -> bool:
@@ -136,7 +157,7 @@ def _is_safe_ruff(args: list[str]) -> bool:
             sub_args, _RUFF_NON_FIXING_CHECK_ARGS
         )
     if subcommand == "format":
-        return _has_arg(sub_args, "--check") or _has_arg(sub_args, "--diff")
+        return _has_any_ruff_arg(sub_args, _RUFF_NON_WRITING_FORMAT_ARGS)
     return False
 
 
@@ -392,7 +413,7 @@ def _is_safe_awk(args: list[str]) -> bool:
     return (
         _AWK_FIELD_PRINT_SCRIPT_RE.fullmatch(script) is not None
         and not script.startswith("-")
-        and all(not file_arg.startswith("-") for file_arg in args[1:])
+        and all(not file_arg.startswith("-") and _AWK_ASSIGNMENT_RE.match(file_arg) is None for file_arg in args[1:])
     )
 
 

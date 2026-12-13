@@ -131,7 +131,8 @@ def parse_hooks_text(text: str, path: Path) -> Any:
             msg = "a JSON number exceeds the supported digit limit"
             raise HooksSyntaxError(msg) from exc
     try:
-        return yaml.safe_load(text) or {}
+        parsed = yaml.safe_load(text)
+        return {} if parsed is None else parsed
     except yaml.YAMLError:
         raise
     except Exception as exc:

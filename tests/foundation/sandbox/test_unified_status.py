@@ -291,3 +291,125 @@ def test_status_session_ambiguous_short_id_does_not_guess_from_grants(
     report = json.loads(capsys.readouterr().out)
     assert report["session"] == short_id
     assert report["grants"] == []
+
+
+@pytest.mark.parametrize("kind", ["session", "workdir"])
+def test_revoke_skips_unrelated_corrupt_file(tmp_path, monkeypatch, capsys, kind):
+    from icode_sandbox.grants import GrantStore
+
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    state = tmp_path / "sandbox"
+    store = GrantStore(state)
+    bad = store.add("a", "session", str(tmp_path / "old"))
+    target = store.add("b", kind, str(tmp_path / "target"), str(tmp_path))
+    keep = store.add("b", kind, str(tmp_path / "keep"), str(tmp_path))
+    damaged = state / "sessions/a.json"
+    damaged.write_bytes(b'{"grants": [')
+    assert cli.main(["grants", "--revoke", target.id]) == 0
+    output = capsys.readouterr()
+    assert target.id in output.out and "a.json" in output.err
+    assert store.list_persisted() == [keep]
+    assert cli.main(["grants", "--revoke", bad.id]) == 1
+    assert "a.json" in capsys.readouterr().err
+    assert damaged.read_bytes() == b'{"grants": ['
+
+
+@pytest.mark.parametrize("args", [[], ["--json"], ["--session", "one", "--json"]])
+@pytest.mark.parametrize("backend", ["jiuwenbox", "process"])
+def test_status_shows_startup_configuration_warnings(tmp_path, monkeypatch, capsys, args, backend):
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    plant_owner_only_bytes(
+        tmp_path / "settings.yaml",
+        (
+            f"sandbox.backend: {backend}\nsandbox.files.enabled: typo\n"
+            "sandbox.files.commands.allow_paths: [/project, null]\n"
+        ).encode(),
+    )
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "test"))
+    assert cli.main(["status", *args]) == 0
+    output = capsys.readouterr()
+    if "--json" in args:
+        report = json.loads(output.out)
+        assert report["selected_backend"] == backend
+        assert any("sandbox.files.enabled" in item for item in report["warnings"])
+        assert any("sandbox.files.commands.allow_paths" in item for item in report["warnings"])
+    else:
+        assert "sandbox.files.enabled" in output.err
+        assert "sandbox.files.commands.allow_paths" in output.err
+
+
+@pytest.mark.parametrize("damage", ["partial", "truncated", "bad_timestamp", "bad_id"])
+def test_list_and_session_skip_damaged_grants_consistently(tmp_path, monkeypatch, capsys, damage):
+    from icode_sandbox.grants import GrantStore
+
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "test"))
+    state = tmp_path / "sandbox"
+    store = GrantStore(state)
+    target = store.add("one", "session", str(tmp_path / "first"))
+    good = store.add("two", "session", str(tmp_path / "second"))
+    path = state / "sessions/one.json"
+    doc = json.loads(path.read_bytes())
+    extra = {"id": "incomplete"}
+    if damage == "bad_timestamp":
+        extra = {**doc["grants"][0], "id": "second", "created_at": None}
+    elif damage == "bad_id":
+        extra = {**doc["grants"][0], "id": []}
+    doc["grants"].append(extra)
+    original = json.dumps(doc).encode() if damage != "truncated" else b'{"grants": ['
+    path.write_bytes(original)
+    assert GrantStore(state).entries("one") == []
+    assert cli.main(["grants", "--json"]) == 0
+    output = capsys.readouterr()
+    assert [row["id"] for row in json.loads(output.out)] == [good.id]
+    assert "one.json" in output.err
+    assert cli.main(["status", "--session", "one", "--json"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["grants"] == []
+    assert "one.json" in output.err
+    assert cli.main(["grants", "--revoke", target.id]) == 1
+    assert path.read_bytes() == original
+    assert cli.main(["grants", "--revoke", good.id]) == 0
+    capsys.readouterr()
+    assert cli.main(["grants"]) == 0
+    output = capsys.readouterr()
+    assert "one.json" in output.err
+    assert "No durable sandbox grants." not in output.out
+
+
+def test_unsupported_status_has_no_platform_private_roots(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = user_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plant_owner_only_bytes(path, b"sandbox.backend: process\n")
+    freeze_process_env()
+    monkeypatch.setattr(cli, "_config_dir", lambda: path.parent)
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli.confine, "PLATFORM", "unsupported")
+    assert cli.main(["status", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["supported"] is False
+    assert set(report["private_roots"]) == {cli.policy.home(), cli.policy.account_home()}
+
+
+def test_requested_but_inactive_has_one_display_and_wire_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    from icode_sandbox import client
+    from icode_sandbox.guard import GUARD
+
+    monkeypatch.setattr(client, "_runtime", None)
+    monkeypatch.setattr(client, "_status", client.Status(requested=True, reasons=["one", "two", "three"]))
+    monkeypatch.setattr(guard, "_current", GUARD)
+    assert (
+        guard.status_report()
+        == client.status_report()
+        == {"requested": True, "state": "inactive", "mechanism": "", "reasons": ["one", "two", "three"]}
+    )
+    assert guard.status_line() == client.status_line() == "Sandbox: requested-not-active: one; two; three"

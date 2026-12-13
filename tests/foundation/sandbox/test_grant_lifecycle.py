@@ -194,3 +194,52 @@ run(scenario)
     assert result["core_asked"]["value"] == [{"human_only": True, "reuse_offer": False}]
     assert not result["next"]["value"].startswith("Error:")
     assert (sandbox.granted / "f.txt").read_text() == "NEXT"
+
+
+def test_read_approval_for_a_file_whose_parent_cannot_be_remembered(sandbox) -> None:
+    result = sandbox.run(
+        TOOLS
+        + r"""
+RT.settings.floor_extra = [os.path.join(GRANT, "excluded")]
+respond = _respond
+async def _respond(event):
+    results["offer"] = event.reuse_offer is not None
+    await respond(event)
+
+async def scenario():
+    mw = middleware()
+    path = os.path.join(GRANT, "f.txt")
+    try:
+        ANSWER.update(approved=True, remember="EXACT_SESSION")
+        results["read"] = await call(mw, "read_file", path=path)
+        ANSWER.update(approved=False, remember="")
+        await call(mw, "read_file", path=path)
+        results["prompts"] = len(ASKED)
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["offer"] is False, result
+    assert "GRANTED" in result["read"], result
+    assert result["prompts"] == 2, result
+
+
+def test_hard_link_cannot_be_approved_by_name(sandbox) -> None:
+    (sandbox.granted / "another").hardlink_to(sandbox.granted / "f.txt")
+    result = sandbox.run(
+        TOOLS
+        + r"""
+async def scenario():
+    mw = middleware()
+    try:
+        ANSWER.update(approved=True)
+        results["message"] = await call(mw, "read_file", path=os.path.join(GRANT, "f.txt"))
+        results["prompts"] = len(ASKED)
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["prompts"] == 0, result
+    assert "hard link" in result["message"] and "credentials" not in result["message"], result

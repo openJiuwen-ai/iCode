@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, NotRequired, Self, TypedDict, cast
 
+BASELINE_REPLY_COUNT_KEY = "chrys_baseline_reply_count"
+EXTENSION_USAGE_KEY = "extension_usage"
 LAST_USAGE_KEY = "last_usage"
 TOTAL_SESSION_TOKENS_KEY = "total_session_tokens"
 TOTAL_SESSION_INPUT_TOKENS_KEY = "total_session_input_tokens"
@@ -33,6 +35,7 @@ class LastUsageDetails(TypedDict, total=False):
 class SessionUsageMetadata:
     """Cumulative spend shared by all sessions, independent of any conversation context."""
 
+    extension_usage: dict[str, dict[str, int]] = field(default_factory=dict, kw_only=True)
     total_session_tokens: int = 0
     total_session_input_tokens: int = 0
     total_session_output_tokens: int = 0
@@ -43,7 +46,17 @@ class SessionUsageMetadata:
 
     @classmethod
     def from_state_dict(cls, state: Mapping[str, Any]) -> Self:
+        records = state.get(EXTENSION_USAGE_KEY)
         return cls(
+            extension_usage={
+                name: dict(counts)
+                for name, counts in records.items()
+                if isinstance(name, str)
+                and isinstance(counts, dict)
+                and all(type(v) is int and v >= 0 for v in counts.values())
+            }
+            if isinstance(records, dict)
+            else {},
             total_session_tokens=state.get(TOTAL_SESSION_TOKENS_KEY, 0),
             total_session_input_tokens=state.get(TOTAL_SESSION_INPUT_TOKENS_KEY, 0),
             total_session_output_tokens=state.get(TOTAL_SESSION_OUTPUT_TOKENS_KEY, 0),
@@ -52,11 +65,22 @@ class SessionUsageMetadata:
 
     def to_state_dict(self) -> dict[str, Any]:
         return {
+            **(
+                {EXTENSION_USAGE_KEY: {k: dict(v) for k, v in self.extension_usage.items()}}
+                if self.extension_usage
+                else {}
+            ),
             TOTAL_SESSION_TOKENS_KEY: self.total_session_tokens,
             TOTAL_SESSION_INPUT_TOKENS_KEY: self.total_session_input_tokens,
             TOTAL_SESSION_OUTPUT_TOKENS_KEY: self.total_session_output_tokens,
             TOTAL_SESSION_CACHE_HIT_TOKENS_KEY: self.total_session_cache_hit_tokens,
         }
+
+    def record_extension_usage(self, key: str, inputs: int, outputs: int, total: int) -> None:
+        """Attribute an already billable side call without adding it to the session twice."""
+        counts = self.extension_usage.setdefault(key, {})
+        for name, value in (("calls", 1), ("input", inputs), ("output", outputs), ("total", total)):
+            counts[name] = counts.get(name, 0) + value
 
     def accumulate_out_of_band_usage(
         self,

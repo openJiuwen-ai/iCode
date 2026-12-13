@@ -172,6 +172,15 @@ class ContentProjector:
         """End the pass: close the open segment with *status*."""
         await self._close(status)
 
+    def retained_answer_segments(self) -> frozenset[str]:
+        """Name exactly the answer segments a stopped pass will keep."""
+        return frozenset(
+            segment
+            for item in self._unlanded_answer
+            if isinstance(segment := item.additional_properties.get(ANSWER_SEGMENT_KEY), str)
+            and (item.text or "").strip()
+        )
+
     def take_unlanded_answer(self) -> tuple[Content, ...]:
         """Hand over, once, the answer contents this pass showed that history may not hold."""
         answer, self._unlanded_answer = tuple(self._unlanded_answer), []

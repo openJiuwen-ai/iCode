@@ -217,3 +217,32 @@ run(scenario)
     assert result["only_call"]["value"] is True, result
     assert result["remaining"]["value"] == [], result
     assert result["command"]["value"] == "alive", result
+
+
+@needs_kernel
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_remembered_folder_applies_to_remaining_paths_in_call(sandbox: Sandbox, kind: str) -> None:
+    (sandbox.other / "g.txt").write_text("SECOND", encoding="utf-8")
+    result = sandbox.run(
+        TOOLS
+        + f"\nKIND = {kind!r}\n"
+        + r"""
+from types import SimpleNamespace
+async def scenario():
+    mw = middleware()
+    ANSWER.update(approved=True, remember="EXACT_TURN")
+    paths = [os.path.join(OTHER, name) for name in ("f.txt", "g.txt")]
+    ctx = FunctionInvocationContext(
+        SimpleNamespace(name="many", chrys_kind="filesystem." + KIND, bound_instance=None), {"paths": paths})
+    ran = []
+    async def proceed():
+        ran.append(True)
+    try:
+        await mw.process(ctx, proceed)
+        results["observed"] = [ran, [item["path"] for item in ASKED]]
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["observed"] == [[True], [str(sandbox.other / "f.txt")]], result

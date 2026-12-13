@@ -39,7 +39,7 @@ Changing the effective backend always needs a restart, including changes made th
 
 Backend changes or conflicts keep the running backend and its enable state until restart. For the same jiuwenbox backend, an invalid `sandbox.enabled` value rejects subsequent Shell commands until a valid value is reloaded; it never silently disables protection. A new terminal window preserves an environment-selected jiuwenbox backend and its enable state even when the terminal host does not inherit the environment.
 
-A chat opened in a new terminal via `/fork` inherits the originating chat’s sandbox backend and enable state. Switching models or working directories keeps that selection. To apply a change to the same jiuwenbox backend in the forked chat, edit `sandbox.enabled` in the user `settings.yaml` and run `/reload`.
+A chat opened in a new terminal via `/fork` inherits the originating chat’s sandbox backend and enable state. Switching models or working directories keeps that selection. To apply a change to the same jiuwenbox backend in the forked chat, edit `sandbox.enabled` in the user `settings.yaml` and run `/reload`. An explicit `--sandbox` or `--no-sandbox` choice for the process backend also stays in effect after `/reload` in the new window. Changes to the process backend in the settings file require a restart.
 
 `icode sandbox status --json` reports the selected backend, its scope and the next-start enable state. For process it runs a throwaway confinement check; this does not mean the inspecting process or another session is protected. For jiuwenbox it reports `works: null`: no server is started or contacted by status, and readiness is established by the actual Shell command. `grants` and `probe` inspect the process backend only.
 

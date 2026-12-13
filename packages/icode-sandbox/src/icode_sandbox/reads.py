@@ -67,6 +67,7 @@ class Blocked:
 
     path: str
     protected: bool
+    hard_linked: bool = False
 
 
 def scope_for(session_id: str | None, roots: list[str], workspace_cwd: str | None) -> policy.Scope:
@@ -106,11 +107,18 @@ def session_scope(session_id: str | None, roots: list[str], workspace_cwd: str |
     where they land: the paths it works on were recorded from earlier tool
     calls, and the folders on the way may have been swapped for links since.
     """
-    if sandbox_client.runtime() is None:
+    rt = sandbox_client.runtime()
+    if rt is None:
         yield
         return
-    with sandbox_client.scoped(scope_for(session_id, roots, workspace_cwd)):
-        yield
+    scope = scope_for(session_id, roots, workspace_cwd)
+    # A standalone rollback may have no live approval middleware to own its helper.
+    rt.hold_scope(scope.key)
+    try:
+        with sandbox_client.scoped(scope):
+            yield
+    finally:
+        rt.release_scope(scope.key)
 
 
 def write_targets(tool_kind: str, arguments: Any, workspace_cwd: str | None) -> list[str]:
@@ -127,42 +135,55 @@ def write_targets(tool_kind: str, arguments: Any, workspace_cwd: str | None) -> 
     return found
 
 
-def blocked_writes(scope: policy.Scope, paths: list[str]) -> list[Blocked]:
+def blocked_writes(scope: policy.Scope, paths: list[str]) -> Generator[Blocked]:
     """The paths in *paths* outside what the scope may change, and whether a person could grant each."""
     rt = sandbox_client.runtime()
     if rt is None:
-        return []
-    allowed = rt.write_set(scope)
-    blocked = []
+        return
+    allowed = None
     for path in paths:
+        if allowed is None:
+            allowed = rt.write_set(scope)
         if any(confine.is_within(path, root) for root in allowed):
             continue
         target = grant_target(path)
         protected = (
             rt.is_write_protected(path)
-            or rt.is_write_protected(target)
+            or rt.is_write_protected(target, holding_install=True)
             or policy.contains_private_root(target, rt.private_roots)
         )
-        blocked.append(Blocked(path, protected))
-    return blocked
+        yield Blocked(path, protected)
+        # A remembered folder may cover further paths in this same call.
+        allowed = None
 
 
-def blocked_paths(scope: policy.Scope, paths: list[str]) -> list[Blocked]:
+def blocked_paths(scope: policy.Scope, paths: list[str]) -> Generator[Blocked]:
     rt = sandbox_client.runtime()
     if rt is None:
-        return []
-    blocked = []
-    access = rt.access_set(scope)
+        return
+    access = None
     for path in paths:
         if policy.contains_private_root(path, rt.private_roots):
-            blocked.append(Blocked(path, protected=True))
+            yield Blocked(path, protected=True)
             continue
-        if not policy.is_private(path) or access.covers(path):
+        if not policy.is_private(path):
+            # A user-defined restriction can also cover an otherwise public
+            # file. Report its refusal through the same tool and UI events.
+            if policy.extra_protects(path, rt.settings.floor_extra):
+                yield Blocked(path, protected=True)
+            continue
+        if access is None:
+            access = rt.access_set(scope)
+        if access.covers(path):
             continue
         if any(confine.is_within(path, p) for p in _session_internal(rt)):
             continue
-        blocked.append(Blocked(path, policy.is_protected(path, rt.settings.floor_extra)))
-    return blocked
+        protected = policy.is_protected(path, rt.settings.floor_extra)
+        if not protected and confine.is_hard_linked(path):
+            yield Blocked(path, protected=True, hard_linked=True)
+        else:
+            yield Blocked(path, protected=protected)
+        access = None
 
 
 def _session_internal(rt: sandbox_client.Runtime) -> list[str]:
@@ -181,15 +202,10 @@ def mentioned_paths(user_messages: list[str], cwd: str | None) -> list[str]:
                 resolved = confine.real(resolve_workspace_path(token.value, base_cwd=cwd))
             except OSError, ValueError, RuntimeError:
                 continue
-            # Naming a whole private root (``@~``) doesn't open everything under it.
-            if not policy.contains_private_root(resolved):
+            # Only an existing file or folder can be selected for this turn.
+            if (os.path.isfile(resolved) or os.path.isdir(resolved)) and not policy.contains_private_root(resolved):
                 found.append(resolved)
-    return found
-
-
-def mentioned_by_user(path: str, mentioned: list[str]) -> bool:
-    """True when the person named *path* (or a folder holding it) this turn."""
-    return any(confine.is_within(path, m) for m in mentioned)
+    return list(dict.fromkeys(found))
 
 
 def grant_target(path: str) -> str:
@@ -204,9 +220,10 @@ def grant_target(path: str) -> str:
 
 def offer_for(path: str, access: GrantAccess = "read") -> ApprovalReuseOffer | None:
     target = grant_target(path)
-    # A single file immediately below a private root can be read for this
-    # call, but remembering its parent would grant the whole root.
-    if policy.contains_private_root(target):
+    # A single file may be readable for this call even when its parent
+    # is too broad to remember or contains a protected sibling.
+    rt = sandbox_client.runtime()
+    if policy.contains_private_root(target) or policy.is_protected(target, rt.settings.floor_extra if rt else ()):
         return None
     return ApprovalReuseOffer(kind="write_folder" if access == "write" else "read_folder", targets=(target,))
 
@@ -250,6 +267,8 @@ def refusal(
             "session cannot ask the user for access (non-interactive or automatic approval). Write inside the "
             "workspace, or tell the user which path you need so they can add it as a working directory."
         )
+    if blocked.hard_linked:
+        return f"Error: sandbox: {blocked.path} has multiple hard links and cannot be approved by file name."
     if blocked.protected:
         return (
             f"Error: sandbox: {blocked.path} is in a protected location (credentials, keys, browser data) "

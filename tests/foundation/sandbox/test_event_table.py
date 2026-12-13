@@ -9,12 +9,19 @@ pin the bookkeeping that the real-kernel tests then exercise.
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
 
-from icode_sandbox import client, policy
+from chrys.foundation import guard
+from chrys.foundation.platform import files
+from icode_sandbox import client, policy, reads
+from icode_sandbox.grants import GrantKind
+from icode_sandbox.guard import GUARD
 from icode_sandbox.runtime import confine
+from tests.support.symlinks import symlink_or_skip
 
 
 class _Helper:
@@ -22,6 +29,7 @@ class _Helper:
         self.paths = frozenset(paths)
         self.writes: frozenset[str] = frozenset()
         self.closed = False
+        self.scratch_dropped = False
 
     def retire(self) -> None:
         self.closed = True
@@ -42,7 +50,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def rt(home: Path) -> client.Runtime:
+def rt(home: Path, monkeypatch: pytest.MonkeyPatch) -> client.Runtime:
     runtime = client.Runtime(config_dir=home / "config", settings=client.SandboxSettings(enabled=True))
 
     def spawn(paths: list[str], *, writes: list[str]) -> _Helper:
@@ -50,7 +58,7 @@ def rt(home: Path) -> client.Runtime:
         helper.writes = frozenset(writes)
         return helper
 
-    runtime._spawn_helper = spawn  # type: ignore[assignment,method-assign]
+    monkeypatch.setattr(runtime, "_spawn_helper", spawn)
     return runtime
 
 
@@ -67,9 +75,9 @@ def _helper(rt: client.Runtime, scope: policy.Scope) -> _Helper:
     """The scope's helper; ``paths`` leaves out the scratch and cache folders every helper may write."""
     helper = rt._scope_helper(scope)
     assert isinstance(helper, _Helper)
-    if not getattr(helper, "scratch_dropped", False):
+    if not helper.scratch_dropped:
         access = rt.access_set(scope)
-        helper.scratch_dropped = True  # type: ignore[attr-defined]
+        helper.scratch_dropped = True
         helper.paths = frozenset(helper.paths - (set(rt.write_set(scope)) - set(access.paths())))
     return helper
 
@@ -115,7 +123,7 @@ def test_this_call_only_covers_one_file_until_revoked(rt: client.Runtime, home: 
 
 
 @pytest.mark.parametrize("kind", ["turn", "session"])
-def test_a_grant_widens_the_set_and_retires_the_helper(rt: client.Runtime, home: Path, kind: str) -> None:
+def test_a_grant_widens_the_set_and_retires_the_helper(rt: client.Runtime, home: Path, kind: GrantKind) -> None:
     scope = _scope(home, "ws")
     rt.bind_scope(scope)
     first = _helper(rt, scope)
@@ -215,3 +223,211 @@ def test_redacted_logs_keep_paths_out_and_digests_stable(home: Path) -> None:
 def test_logs_hold_paths_when_redaction_is_off(rt: client.Runtime, home: Path) -> None:
     rt.audit("deny", path=str(home / "other"), scope="s1")
     assert str(home / "other") in rt.audit_path.read_text(encoding="utf-8")
+
+
+def test_service_helper_scans_ancestor_configs_once_per_start(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = str(home / "ws")
+    rt.register_roots("launch", [root])
+    scans = []
+    original = policy.ancestor_configs
+
+    def count(roots, extra):
+        scans.append(tuple(roots))
+        return original(roots, extra)
+
+    monkeypatch.setattr(policy, "ancestor_configs", count)
+    helper = rt._service()
+    assert scans == [(root,)]
+    assert rt._service() is helper
+    assert scans == [(root,)]
+    helper.retire()
+    assert rt._service() is not helper
+    assert scans == [(root,), (root,)]
+
+
+def test_committed_workspaces_replace_launch_and_outlive_replaced_owners(rt: client.Runtime, home: Path) -> None:
+    first, second, extra = (str(home / name) for name in ("ws", "ws2", "extra"))
+    rt.register_roots("launch", [first])
+    rt.hold_scope("a")
+    rt.prepare_workspace_activation("a", [first])()
+    rt.hold_scope("b")
+    rt.prepare_workspace_activation("b", [extra])()
+    rt.hold_scope("a")
+    activate = rt.prepare_workspace_activation("a", [second, extra])
+    assert rt.service_covers(first) and not rt.service_covers(second)
+    activate()
+    rt.release_scope("a")
+    rt.bind_scope(policy.Scope(key="a", roots=(first,), workdir_root=first))
+    assert rt.service_covers(second) and rt.service_covers(extra)
+    assert not rt.service_covers(first)
+    rt.prepare_workspace_activation("a", [second])()
+    rt.release_scope("b")
+    assert rt.service_covers(second) and not rt.service_covers(extra)
+    rt.release_scope("a")
+    assert not rt.service_paths()
+
+
+def test_public_workspace_is_a_command_workdir_without_a_read_helper(
+    rt: client.Runtime, home: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    public = confine.real(str(tmp_path_factory.mktemp("public")))
+    assert not policy.is_private(public)
+    rt.register_roots("launch", [public])
+    assert public in rt.child_profile(None, cwd=public).write_allow
+    rt.hold_scope("s")
+    rt.prepare_workspace_activation("s", [public])()
+    assert public in rt.child_profile(None, cwd=public).write_allow
+    assert public not in rt.child_profile(None, cwd=str(home / "other")).write_allow
+    assert not rt.service_paths()
+    rt.release_scope("s")
+    assert public not in rt.child_profile(None, cwd=public).write_allow
+
+
+def test_switch_retires_old_tool_helper_before_next_call(rt: client.Runtime, home: Path) -> None:
+    old = _scope(home, "ws")
+    rt.hold_scope(old.key)
+    rt.prepare_workspace_activation(old.key, list(old.roots))()
+    rt.bind_scope(old)
+    previous = _helper(rt, old)
+    rt.hold_scope(old.key)
+    rt.prepare_workspace_activation(old.key, list(old.roots))()
+    assert not previous.closed
+    rt.prepare_workspace_activation(old.key, [str(home / "ws2")])()
+    rt.release_scope(old.key)
+    assert previous.closed
+    assert old.key not in rt._scopes
+    assert old.roots[0] not in rt._git_write_paths
+    rt.release_scope(old.key)
+
+
+def test_unavailable_write_grant_is_not_offered(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, "runtime", lambda: rt)
+    monkeypatch.setattr(policy, "install_paths", lambda: [str(home / "other/install")])
+    path = str(home / "other/f.txt")
+    scope = _scope(home, "ws")
+    with pytest.raises(client.SandboxDenied):
+        rt.grant(scope, "call", reads.grant_target(path), access="write")
+    assert list(reads.blocked_writes(scope, [path])) == [reads.Blocked(path, protected=True)]
+
+
+def test_workspace_status_tracks_live_owners(rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "_runtime", rt)
+    rt.status.state = "active"
+    root, project = str(home), str(home / "ws")
+    rt.register_roots("launch", [root])
+    rt.hold_scope("a")
+    rt.prepare_workspace_activation("a", [root])()
+    assert len(client.status().reasons) == 1
+    rt.prepare_workspace_activation("a", [project])()
+    assert client.status().label() == "active"
+    assert not client.status().reasons
+    rt.prepare_workspace_activation("a", [project, root])()
+    assert client.status().label() == "degraded"
+    rt.hold_scope("b")
+    rt.prepare_workspace_activation("b", [root])()
+    rt.prepare_workspace_activation("a", [project])()
+    assert client.status().label() == "degraded"
+    rt.release_scope("b")
+    assert client.status().label() == "active"
+    rt.prepare_workspace_activation("a", [root])()
+    rt._broker_lost("test disconnect")
+    rt.release_scope("a")
+    assert client.status().label() == "degraded"
+    assert client.status().reasons == ["broker lost: test disconnect"]
+
+
+def test_additional_read_restriction_reports_protected_outside_home(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    monkeypatch.setattr(client, "runtime", lambda: rt)
+    outside = tmp_path_factory.mktemp("outside")
+    path = confine.real(str(outside / "example.txt"))
+    assert not policy.is_private(path)
+    rt.settings.floor_extra = [path]
+    assert list(reads.blocked_paths(_scope(home, "ws"), [path])) == [reads.Blocked(path, protected=True)]
+    assert not list(reads.blocked_paths(_scope(home, "ws"), [str(outside)]))
+
+
+def test_rollback_scope_retires_only_its_own_resources(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, "_runtime", rt)
+    scope = _scope(home, "ws")
+    with reads.session_scope(scope.key, list(scope.roots), scope.workdir_root):
+        helper = rt._scope_helper(scope)
+        assert isinstance(helper, _Helper)
+        with reads.session_scope(scope.key, list(scope.roots), scope.workdir_root):
+            assert not helper.closed
+        assert not helper.closed
+    assert helper.closed
+    assert scope.key not in rt._scopes
+    assert f"scope:{scope.key}" not in rt._service_roots
+
+    rt.hold_scope(scope.key)
+    try:
+        with reads.session_scope(scope.key, list(scope.roots), scope.workdir_root):
+            active = _helper(rt, scope)
+        assert not active.closed
+    finally:
+        rt.release_scope(scope.key)
+    assert active.closed
+
+
+def test_public_read_denial_is_reported_without_a_preflight(rt, home, monkeypatch, tmp_path_factory):
+    from icode_sandbox import patches
+
+    monkeypatch.setattr(client, "_runtime", rt)
+    path = confine.real(str(tmp_path_factory.mktemp("public")))
+    rt.settings.floor_extra = [path]
+    scope = _scope(home, "ws")
+    with client.scoped(scope), client.collect_tool_denials(scope.key, "tool") as denials:
+        patches._fallback_fd(path, os.O_RDONLY)
+        patches._fallback_dir_fd(path)
+    assert [(event.path, event.outcome) for event in denials] == [(path, "protected")] * 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the POSIX parent walk")
+@pytest.mark.parametrize("long_alias", [False, True])
+def test_confined_parent_walk_preserves_nested_directory_under_alias(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch, long_alias: bool
+) -> None:
+    short, long = home / "short", home / "long" / "project"
+    start, alias = (short, long) if long_alias else (long, short)
+    nested = start / "settings"
+    nested.mkdir(parents=True)
+    alias.parent.mkdir(exist_ok=True)
+    symlink_or_skip(alias, start, target_is_directory=True)
+    original = os.open
+
+    def open_below_root(path, *args, **kwargs):
+        if path == "/":
+            raise PermissionError(13, "refused", path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_below_root)
+    rt.main_allow = [str(start)]
+    monkeypatch.setattr(client, "_runtime", rt)
+    monkeypatch.setattr(guard, "_current", GUARD)
+    fd, name = files._open_posix_parent(alias / "settings" / "config.yaml")
+    try:
+        assert name == "config.yaml"
+        assert os.path.samestat(os.fstat(fd), nested.stat())
+    finally:
+        os.close(fd)
+
+
+def test_an_existing_turn_grant_becoming_hard_linked_does_not_disable_the_workspace(
+    rt: client.Runtime, home: Path
+) -> None:
+    scope = _scope(home, "ws")
+    target = home / "other" / "f.txt"
+    rt.grant(scope, "turn", str(target), source="mention")
+    first = _helper(rt, scope)
+    assert str(target) in first.paths
+    target.with_name("copy.txt").hardlink_to(target)
+    assert _helper(rt, scope).paths == {str(home / "ws")}
+    assert first.closed

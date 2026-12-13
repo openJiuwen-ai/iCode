@@ -294,6 +294,42 @@ async def test_fork_session_copies_and_rewrites_session_identity(tmp_path: Path)
     assert fork_envelope["state"]["chrys_mutations"]["turns"][0]["mutations"][0]["path"] == str(workspace_file)
 
 
+@pytest.mark.parametrize("stale", [False, True])
+async def test_fork_rebinds_only_valid_extension_snapshots_to_clipboard_paths(tmp_path: Path, stale: bool) -> None:
+    from chrys.service import extension_state
+    from chrys.service.extension_events import ExtensionEvents
+    from chrys.service.state.serializers import deserialize_state
+
+    store = JsonFileStateStore(tmp_path)
+    parent = store.session_dir("parent")
+    image = parent / "attachments" / "clipboard" / "screen one.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"image")
+    state = {"messages": [Message("user", [format_file_mention(image)])]}
+    events = ExtensionEvents({})
+    events.history.retain("pending")
+    extension_state.checkpoint(state, {}, events)
+    state["extension_checkpoint"]["instances"] = {"counter": "NDI="}
+    if stale:
+        state["messages"].append(Message("assistant", ["later"]))
+    await store.save_session("parent", state)
+    (parent / "snapshots").mkdir()
+    for path in ("session.json.bak", "snapshots/turn_1.json"):
+        (parent / path).write_bytes((parent / "session.json").read_bytes())
+
+    child = store.session_dir(store.fork_session("parent"))
+    for path in ("session.json", "session.json.bak", "snapshots/turn_1.json"):
+        fork = deserialize_state(json.loads((child / path).read_text(encoding="utf-8"))["state"])
+        assert fork["messages"][0].text == format_file_mention(child / image.relative_to(parent))
+        record = extension_state.restore(fork)
+        if stale:
+            assert not record
+        else:
+            assert extension_state.snapshot_for(record, "counter") == b"42"
+            assert record["version"] == events.version
+            assert record["pending_inputs"] == ["pending"]
+
+
 async def test_fork_carries_the_turn_registry_with_its_log_sequences_cleared(tmp_path: Path) -> None:
     store = JsonFileStateStore(tmp_path)
     registry = {
@@ -528,3 +564,57 @@ async def test_fork_session_failure_cleans_temp_dir_and_preserves_parent(
     parent_after = {path.relative_to(parent_dir): path.read_bytes() for path in parent_dir.rglob("*") if path.is_file()}
     assert parent_after == parent_before
     assert not [path for path in tmp_path.iterdir() if path.name.startswith(".") and path.name != ".locks"]
+
+
+async def test_fork_recreates_approval_progress_privately_and_skips_the_lock(tmp_path, monkeypatch):
+    from chrys.foundation.platform.files import secure_open_owner_only_binary
+    from chrys.service.approval.session_learning import _completed, _save_progress
+
+    store = JsonFileStateStore(tmp_path)
+    await store.save_session("parent", {"messages": []})
+    parent = store.session_dir("parent")
+    progress = parent / "approval-learning.json"
+    _save_progress(progress, {"parent-evidence"})
+    lock = progress.with_suffix(".lock")
+    lock.touch(exist_ok=True)
+    temp = parent / ".approval-learning.json.1234.tmp"
+    temp.write_bytes(b"incomplete")
+    writes = []
+    original = fork_module.atomic_write_owner_only_bytes
+
+    def observe_write(path, payload, **kwargs):
+        if path.name == progress.name:
+            writes.append(path.name)
+        return original(path, payload, **kwargs)
+
+    monkeypatch.setattr(fork_module, "atomic_write_owner_only_bytes", observe_write)
+    child = store.session_dir(store.fork_session("parent"))
+    assert not (child / lock.name).exists()
+    assert not (child / temp.name).exists()
+    # copytree can preserve POSIX modes by accident. Require an owner-only rewrite on every OS.
+    assert writes == [progress.name]
+    with secure_open_owner_only_binary(child / progress.name) as handle:
+        assert json.load(handle) == ["parent-evidence"]
+    _save_progress(child / progress.name, {"child-evidence"})
+    assert set(_completed(child / progress.name)) == {"parent-evidence", "child-evidence"}
+    assert _completed(progress) == ["parent-evidence"] and lock.exists()
+
+
+async def test_fork_omits_unreadable_learning_progress_and_allows_new_progress(tmp_path, monkeypatch):
+    from chrys.service.approval.session_learning import _completed, _save_progress
+
+    store = JsonFileStateStore(tmp_path)
+    await store.save_session("parent", {"messages": []})
+    progress = store.session_dir("parent") / "approval-learning.json"
+    _save_progress(progress, {"parent-evidence"})
+
+    def deny_read(path):
+        assert path == progress
+        raise PermissionError("not owner-only")
+
+    monkeypatch.setattr(fork_module, "secure_open_owner_only_binary", deny_read)
+    child = store.session_dir(store.fork_session("parent")) / progress.name
+    assert not child.exists()
+    _save_progress(child, {"child-evidence"})
+    assert _completed(child) == ["child-evidence"]
+    assert _completed(progress) == ["parent-evidence"]

@@ -25,6 +25,7 @@ from chrys.kernel import (
     prepend_instructions_to_messages,
     validate_tool_mode,
 )
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.service.profiles.models.options import AUTO_INTERLEAVED_THINKING_OPTION, THINKING_BLOCK_BINDING_OPTION
 
 from .history import encode_history
@@ -123,6 +124,7 @@ def build_request(
     replays: passed back as *skip_thinking*, they build the same request
     without that thinking.
     """
+    context = messages if isinstance(messages, ContextMessages) else None
     if instructions := options.get("instructions"):
         messages = prepend_instructions_to_messages(list(messages), instructions, role="system")
 
@@ -142,7 +144,7 @@ def build_request(
         request["max_tokens"] = FALLBACK_MAX_OUTPUT_TOKENS
     policy = resolve_thinking_binding(request, options, base_url=base_url)
     apply_thinking_binding(request, policy)
-    history = encode_history(messages, origin=origin, skip=skip_thinking)
+    history = encode_history(messages, origin=origin, skip=skip_thinking, context=context)
     request["messages"] = history.messages
     if messages and isinstance(messages[0], Message) and messages[0].role == "system":
         request["system"] = messages[0].text

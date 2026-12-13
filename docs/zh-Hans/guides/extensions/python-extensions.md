@@ -152,11 +152,105 @@ async def pyproject_version(
 | `invocation_id` | 当前主智能体轮次、单次子智能体调用或工作流节点激活的唯一 ID，调用外为 `None` |
 | `session_id` | 当前会话 ID，无会话时为 `None` |
 | `data_dir` | 跨会话持久化的扩展数据目录（配置目录下的 `extension-data/<扩展 ID>`） |
+| `runtime` | 未声明运行实例时为 `None`，否则为当前作用域的共享实例 |
 | `session_data_dir` | 当前会话专用的扩展数据目录（无会话目录时为 `None`）；复刻会话时会一并复制，建议保存相对路径 |
 
 例如，智能体配置 `Researcher` 被注册为子智能体 `Explore` 时，回调会读到 `agent_name="Researcher"` 和 `caller_name="Explore"`；并行发起的两次 `Explore` 调用具有相同的 `caller_name` 和 `invocation_type`，但 `invocation_id` 各不相同，可用来区分并发调用的独立状态。
 
 `data_dir` 和 `session_data_dir` 会在首次访问时自动创建（仅当前用户可读）。`ToolContext` 仅在当次调用期间有效，请勿跨调用缓存。
+
+### 在调用间共享资源
+
+需要复用浏览器、连接或缓存时，声明一个异步工厂。宿主在首次收集轮首说明前调用工厂。工具和轮首说明通过 `ctx.runtime` 访问实例，工具钩子通过 `call.context.runtime` 访问。工厂执行时该字段为 `None`。
+
+```python
+class Cache:
+    def __init__(self):
+        self.items = {}
+
+    async def aclose(self):
+        self.items.clear()
+
+
+@extension.runtime(timeout=10)
+async def open_cache(ctx: ToolContext) -> Cache:
+    return Cache()
+```
+
+主智能体在同一会话的当前构建内跨轮复用实例。每次子智能体调用和每次工作流节点激活各有独立实例。重试时如果接着已保留的工作继续执行，就会复用实例。工作流节点从头重跑时会创建新实例，观察者会收到 `restart` 历史事件。并行工具可能同时读写实例，扩展需自行协调。
+
+宿主在退出作用域时调用 `await instance.aclose()`。创建和关闭分别计时，默认各 10 秒。工厂在返回前失败或被取消时，应自行清理已申请的资源。创建失败会停用本次作用域中的整个扩展并告警。若扩展声明了工具钩子，宿主会终止本次调用。
+
+需要存档时，在实例上实现同步的 `snapshot() -> bytes`，直接返回已准备好的数据，最多 1 MiB。会话重开、分叉或回滚后，工厂通过 `ctx.snapshot` 读取对应历史版本的数据，收到 `None` 时从头建立状态。连接句柄和 `session_data_dir` 下的文件不会自动回滚。
+
+### 观察执行过程
+
+每个装饰器接收一个异步函数，参数为只读事件。用 `event.context.runtime` 维护状态，用 `event.event_id` 去重。`history_version` 是不透明的版本标识。单次回调默认限时 2 秒，可用 `timeout=` 调整。每一步的回调共享 5 秒执行预算，失败时记录警告。
+
+| 装饰器 | 事件 | 可见信息 |
+| --- | --- | --- |
+| `on_user_input` | `UserInput` | 接纳的文本、来源、是否轮中追加、命令展开前的用户原文 |
+| `after_model` | `ModelReply` | 完整正文、可见推理和摘要、工具提议及是否被裁掉、宿主补写的内容 |
+| `on_tool_result` | `ObservedResult` | `call` 中的提议和执行 ID、最终文本、状态、截断与扣留标记、已知退出码 |
+| `on_history_change` | `HistoryChange` | 失效的事件 ID 或原事件序列的重置通知 |
+
+`call.arguments` 和 `executed_arguments` 都是 JSON 文本。未观察到实际执行时，后者为空，包括被拒绝和由服务商托管的调用。并行工具按完成顺序通知。重置后以工厂收到的状态为起点处理新事件。
+
+停止运行时，宿主会在剩余回调预算内完成已接纳输入、模型回复、工具结果和历史失效通知的投递。模型回复先于对应的服务商托管工具结果送达。尚未派发的本地工具会报告 `interrupted`，执行参数为空。
+
+重试会保留原输入。如果开启新一轮时移除了未获回答的输入，`on_history_change` 会在 `invalidated_ids` 中列出对应的事件 ID。即使在恢复会话时收到通知，也应清理这些输入对应的扩展状态。
+
+必需的工具钩子初始化失败时，宿主会保留上次有效的扩展快照。下次成功激活时，`on_history_change` 会通知扩展这段时间内撤回的输入和回复。重试时，`on_user_input` 会先补发仍在历史中且未通知过的输入，再发送新的补充说明。
+
+### 在下一次模型请求前更新上下文
+
+`before_model` 在本轮追加输入已接纳、工具批次已结束后读取压缩前的只读消息。它也会在首次请求和收尾请求前运行。以下示例按工具输出约定保留最近的失败信息，无需额外调用模型。
+
+```python
+from chrys.extensions import ContextUpdate, Extension, ModelRequest, withdraw
+
+extension = Extension()
+
+@extension.before_model
+async def track_tests(request: ModelRequest):
+    for message in reversed(request.messages):
+        for result in reversed(message.results):
+            if result.text.startswith("FAILED "):
+                return ContextUpdate("tests", result.text[:500], "Tests failed")
+            if result.text == "All tests passed":
+                return withdraw("tests")
+```
+
+`request.messages` 提供消息来源、正文、工具提议和结果，可按 `execution_id` 关联。内部提醒和宿主生成的压缩摘要不会进入快照。审批修改覆盖历史中的原始提议后，快照用 `call.replay_arguments` 提供保存的 JSON，`call.arguments` 为 `None`。需要原始提议时，在 `after_model` 中记录。`incremental` 表示本次只发送增量。需要跟踪完整状态时，在 `on_tool_result` 中更新 `request.context.runtime` 对应的实例。
+
+返回单个更新、列表或元组。返回 `None` 保留原目标，`withdraw(key)` 显式撤回。key 在扩展内独立，限 1–64 个英文字母、数字、点、下划线或连字符。每条正文最多 4,000 token，空间不足时可能延后投递。`request.states` 只列出本扩展的目标版本、正文、当前可见版本和确认状态。相同输入的透明重试复用本次采集结果。
+
+可选的 `display` 最多 160 个可打印字符。新版本送达后，聊天界面显示这一行，省略时静默。TUI 会在子智能体的提示前标明其名称。无头事件 `InvocationContextUpdate` 和 ACP 通知 `chrys/context_update` 包含来源、key、版本、动作和展示文案，均不携带正文。重放已投递的版本不会重复通知。
+
+### 调用当前模型
+
+工具、轮首说明、工具钩子和观察回调可以直接 `await ctx.model.complete(...)`。仅发送显式提供的 `user`、`assistant` 文本。辅助请求不携带会话历史、主提示或工具，也不会触发扩展回调。可通过 `ctx.model.info` 读取提供商、模型 ID、上下文和输出上限。没有可用模型时 `ctx.model` 为 `None`。不要保存句柄或交给后台任务。
+
+```python
+from chrys.extensions import Extension, ModelMessage, ToolContext, ToolError
+
+extension = Extension()
+
+@extension.tool
+async def summarize(ctx: ToolContext, text: str) -> str:
+    if ctx.model is None:
+        raise ToolError("No local model is configured.")
+    result = await ctx.model.complete(
+        [ModelMessage("user", "Summarize this text in one sentence.\n" + text)],
+        max_output_tokens=512,
+        timeout=10,
+    )
+    return result.text
+```
+
+结果包含 `text`、`truncated` 和 `usage`（未报告时为空）。请求失败、超时、超出预算或模型尝试调用工具时抛出 `ModelError`。宿主按扩展和调用来源统计已报告用量，包括被丢弃的回复。按来源查看用量时，这些请求归入「扩展」，不会改变主会话的上下文用量读数。
+
+每次主轮次、子智能体调用或工作流节点调用内，各扩展共享 2 个并发名额、8 次请求和 65,536 token 的预算（估算输入加预留输出）。单次最多 128 条消息，输出上限取模型配置与 4,096 的较小值，超时最多 30 秒。外层回调的时限仍有效，较长的推理请放在显式工具里。
 
 ### 示例：搜索团队的问题跟踪系统
 

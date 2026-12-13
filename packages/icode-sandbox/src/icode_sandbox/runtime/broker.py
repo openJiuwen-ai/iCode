@@ -23,7 +23,6 @@ import json
 import os
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import threading
@@ -236,15 +235,15 @@ class Broker:
                     if confine.contains_path(path, root):
                         raise Refused(f"{path} would expose all of {root}")
             # A linked name of a file elsewhere: what it opens isn't what was checked.
-            profile.allow = [p for p in profile.allow if not _is_hard_linked(p)]
+            profile.allow = [p for p in profile.allow if not confine.is_hard_linked(p)]
             for path in profile.write_allow:
                 for root in profile.deny_roots:
                     if confine.contains_path(path, root):
                         raise Refused(f"{path} would make all of {root} writable")
-            profile.write_allow = [p for p in profile.write_allow if not _is_hard_linked(p)]
+            profile.write_allow = [p for p in profile.write_allow if not confine.is_hard_linked(p)]
         else:
             for path in [*profile.allow, *profile.write]:
-                if _is_hard_linked(path):
+                if confine.is_hard_linked(path):
                     raise Refused(f"{path} has other names on disk, so it cannot be granted by name")
         return profile
 
@@ -342,8 +341,19 @@ class Broker:
 
     def _start_slot(self, raw: dict | None, stub_fd: int) -> int:
         slot_id = self._new_slot()
-        stub = socket.socket(fileno=stub_fd)
-        threading.Thread(target=self._run_slot, args=(raw, stub, slot_id), daemon=True).start()
+        stub = None
+        try:
+            stub = socket.socket(fileno=stub_fd)
+            threading.Thread(target=self._run_slot, args=(raw, stub, slot_id), daemon=True).start()
+        except BaseException:
+            # The request loop owns the descriptor until the hand-off succeeds.
+            if stub is not None:
+                stub.detach()
+            with _live_lock:
+                self._slot_pids.pop(slot_id, None)
+                self._slot_threads -= 1
+                _idle.notify_all()
+            raise
         return slot_id
 
     def slot_pid(self, slot_id: int) -> int:
@@ -362,13 +372,14 @@ class Broker:
         program = request.get("program")
         direct = not extra and not request.get("ctty")
         env["CHRYS_FILE_SANDBOX_INHERITED"] = "1"
-        spec = {"argv": argv, "program": program, "fd_map": extra, "ctty": bool(request.get("ctty"))}
-        trampoline = [self.python, "-I", "-S", os.path.join(_HERE, "trampoline.py"), json.dumps(spec)]
+        target = argv
+        if not direct or (confine.PLATFORM == "macos" and program not in (None, argv[0])):
+            spec = {"program": program, "fd_map": extra, "ctty": bool(request.get("ctty"))}
+            target = [self.python, "-I", "-S", os.path.join(_HERE, "trampoline.py"), json.dumps(spec), *argv]
         if confine.PLATFORM == "macos":
-            target = argv if direct and program in (None, argv[0]) else trampoline
             return [_SANDBOX_EXEC, "-p", confine.seatbelt_profile(profile), *target], None, -1
         ruleset = confine.linux_prepare(profile, self._guard_opened)
-        return (argv if direct else trampoline), partial(confine.linux_restrict, ruleset, self.syscalls), ruleset
+        return target, partial(confine.linux_restrict, ruleset, self.syscalls), ruleset
 
     def _run_slot(self, raw: dict | None, stub: socket.socket, slot_id: int) -> None:
         received: list[int] = []
@@ -430,7 +441,16 @@ class Broker:
                 self._slot_pids[slot_id] = proc.pid
             try:
                 # Watching first: a stub that died while this command started must still take it along.
-                threading.Thread(target=self._watch_stub, args=(stub, proc), daemon=True).start()
+                try:
+                    threading.Thread(target=self._watch_stub, args=(stub, proc), daemon=True).start()
+                except (RuntimeError, OSError) as exc:
+                    # The command already runs. Reap it before the caller can retry.
+                    kill_session(proc.pid)
+                    proc.wait()
+                    with _live_lock:
+                        self._slot_pids.pop(slot_id, None)
+                    confine.send(stub, {"exit": 127, "error": f"cannot monitor command: {exc}"})
+                    return
                 with contextlib.suppress(OSError):
                     confine.send(stub, {"pid": proc.pid})
                 code = proc.wait()
@@ -470,6 +490,18 @@ class Broker:
     # ------------------------------------------------------------------ loop
 
     def serve(self, control: socket.socket) -> None:
+        try:
+            self._serve_requests(control)
+        finally:
+            # Helpers belong to the control client. Command slots have their
+            # own sockets and may outlive that client.
+            self.close_helpers()
+        # A slot still starting has a command that isn't in ``_live`` yet.
+        with _live_lock:
+            while _live or self._slot_threads:
+                _idle.wait()
+
+    def _serve_requests(self, control: socket.socket) -> None:
         while True:
             try:
                 request, fds = confine.recv(control)
@@ -514,10 +546,6 @@ class Broker:
             finally:
                 for fd in fds:
                     os.close(fd)
-        # A slot still starting has a command that isn't in ``_live`` yet.
-        with _live_lock:
-            while _live or self._slot_threads:
-                _idle.wait()
 
 
 def _strings(value: object) -> list[str]:
@@ -542,14 +570,6 @@ def _chain(path: str, seen: dict[str, set[tuple[int, int]]]) -> set[tuple[int, i
     return chain
 
 
-def _is_hard_linked(path: str) -> bool:
-    try:
-        info = os.stat(path)
-    except OSError:
-        return False
-    return stat.S_ISREG(info.st_mode) and info.st_nlink > 1
-
-
 # Programs a confined process can't run at all (macOS refuses setuid binaries
 # inside a sandbox) that read no files of their own: the broker runs them as
 # they are. Resolved paths, fixed here — never taken from a request.
@@ -565,42 +585,8 @@ _MAX_SLOT_THREADS = 1024
 _MACOS_START_PATHS = ("/usr", "/System", "/bin", "/dev", "/private/var/db/dyld", "/private/etc")
 _LINUX_START_PATHS = ("/usr", "/lib", "/lib64", "/bin", "/etc", "/dev", "/proc")
 
-_BUILTIN_FLOOR = (
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".azure",
-    ".kube",
-    ".docker",
-    ".config/gcloud",
-    ".config/gh",
-    ".netrc",
-    ".git-credentials",
-    ".password-store",
-    "Library/Keychains",
-    "Library/Cookies",
-    "Library/Application Support/Google/Chrome",
-    "Library/Application Support/Firefox",
-    "Library/Safari",
-    "Library/Application Support/BraveSoftware",
-    "Library/Application Support/Microsoft Edge",
-    "Library/Application Support/Arc",
-    "Library/Application Support/Vivaldi",
-    "Library/Application Support/com.operasoftware.Opera",
-    ".mozilla",
-    ".config/google-chrome",
-    ".config/chromium",
-    ".config/BraveSoftware",
-    ".config/microsoft-edge",
-    ".config/vivaldi",
-    ".config/opera",
-    ".local/share/keyrings",
-    ".cargo/credentials",
-    ".cargo/credentials.toml",
-    ".gem/credentials",
-    ".pypirc",
-    ".npmrc",
-)
+_BUILTIN_FLOOR = confine.BUILTIN_FLOOR
+_BUILTIN_WRITE_FLOOR = confine.BUILTIN_WRITE_FLOOR
 
 
 def _no_late_imports(event: str, _args: tuple) -> None:
@@ -608,66 +594,6 @@ def _no_late_imports(event: str, _args: tuple) -> None:
     # after startup this process must not load another line of code from disk.
     if event == "import":
         raise ImportError("the sandbox broker imports nothing after startup")
-
-
-# What runs with the person's full rights later, so a command changing it escapes
-# the sandbox. Never writable, whatever is asked; kept in sync with
-# ``policy.BUILTIN_WRITE_FLOOR``.
-_BUILTIN_WRITE_FLOOR = (
-    ".zshrc",
-    ".zshenv",
-    ".zprofile",
-    ".zlogin",
-    ".zlogout",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".bash_logout",
-    ".profile",
-    ".config/fish",
-    "Library/LaunchAgents",
-    ".config/systemd",
-    ".config/autostart",
-    ".config/environment.d",
-    ".gitconfig",
-    ".config/git",
-    ".cargo/config",
-    ".cargo/config.toml",
-    ".vimrc",
-    ".config/nvim",
-    ".local/bin",
-    ".cargo/bin",
-    "bin",
-    ".claude",
-    ".codex",
-    ".bash_aliases",
-    ".config/zsh",
-    ".oh-my-zsh",
-    ".tmux.conf",
-    ".vim",
-    ".emacs.d",
-    ".local/lib",
-    ".agents",
-    ".pyenv",
-    ".nvm",
-    "go/bin",
-    ".bun/bin",
-    ".config/pip",
-    ".config/uv",
-    ".ipython",
-    ".gradle/init.d",
-    ".m2/settings.xml",
-    "Library/Application Support/Code/User",
-    ".config/Code/User",
-    ".cursor",
-    ".gemini",
-    ".hgrc",
-    ".config/direnv",
-    ".hammerspoon",
-    "Library/Application Support/iTerm2/Scripts",
-    "Library/Application Support/Cursor/User",
-    ".config/Cursor/User",
-)
 
 
 def main() -> int:
@@ -684,8 +610,6 @@ def main() -> int:
             for pid in list(_live):
                 kill_session(pid)
         raise
-    finally:
-        broker.close_helpers()
     return 0
 
 

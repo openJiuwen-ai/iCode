@@ -83,3 +83,15 @@ async def test_indicator_explains_unavailable_sandbox_without_opening_a_panel(
         assert app.screen is main
         await pilot.press("f7")
         assert app.screen is main
+
+
+async def test_degraded_indicator_refreshes_on_language_change(tmp_path: Path, sandbox_status: None) -> None:
+    _set("degraded", requested=True)
+    app = _make_app(tmp_path, EventBus())
+    async with app.run_test(size=(160, 40)) as pilot:
+        main = await _ready(pilot)
+        indicator = main.query_one(SandboxIndicator)
+        assert "File-access sandbox" in str(indicator.tooltip)
+        app.locale_controller.switch_locale("zh-Hans")
+        await wait_for(lambda: "已降级" in _frame(app).splitlines()[-1], pilot=pilot, description="translated status")
+        assert "文件访问沙箱" in str(indicator.tooltip)

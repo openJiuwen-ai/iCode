@@ -39,7 +39,7 @@ process 后端的路径授权只允许访问该路径，不等于批准工具操
 
 后端更换或冲突时，原后端及启用状态保留至重启。对于同一个 jiuwenbox 后端，非法的 `sandbox.enabled` 会拒绝后续 Shell 命令，直到重载有效值；不会悄悄关闭保护。新终端窗口会保留通过环境变量选择的 jiuwenbox 后端及启用状态，即使终端宿主不继承原进程环境。
 
-通过 `/fork` 在新终端打开的会话会继承原会话的沙箱后端和启用状态。切换模型或工作目录会保留这一选择。若要在派生会话中更改同一 jiuwenbox 后端的启用状态，请修改用户 `settings.yaml` 中的 `sandbox.enabled`，然后执行 `/reload`。
+通过 `/fork` 在新终端打开的会话会继承原会话的沙箱后端和启用状态。切换模型或工作目录会保留这一选择。若要在派生会话中更改同一 jiuwenbox 后端的启用状态，请修改用户 `settings.yaml` 中的 `sandbox.enabled`，然后执行 `/reload`。如果原会话通过 `--sandbox` 或 `--no-sandbox` 显式指定了进程沙箱的开关，新窗口执行 `/reload` 后仍保留该选择。配置文件中对进程沙箱开关的更改需要重启后才能生效。
 
 `icode sandbox status --json` 报告所选后端、保护范围及下次启动开关。process 会通过一次性子进程检查真实隔离，但不表示检查进程或其他会话已经受保护。jiuwenbox 返回 `works: null`：状态查询不会启动或连接服务，真实可用性在执行 Shell 时验证。`grants` 和 `probe` 只检查 process 后端。
 

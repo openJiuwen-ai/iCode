@@ -720,7 +720,8 @@ async def test_get_response_snapshots_top_level_tools_and_thinking_before_await(
     strategy = _AdmissionStrategy(max_context_tokens=1_000, last_included_tokens=1)
     tools = [{"name": "first"}]
     thinking = {"type": "enabled", "budget_tokens": 10}
-    options: dict[str, Any] = {"max_tokens": 100, "tools": tools, "thinking": thinking}
+    nested = {"thinking": {"type": "enabled", "budget_tokens": 20}}
+    options: dict[str, Any] = {"max_tokens": 100, "tools": tools, "thinking": thinking, "extra_body": nested}
 
     pending = client.get_response(
         [Message("user", ["hi"])],
@@ -731,6 +732,8 @@ async def test_get_response_snapshots_top_level_tools_and_thinking_before_await(
     options["max_tokens"] = 999
     tools.append({"name": "late"})
     thinking["budget_tokens"] = 999
+    nested["thinking"]["budget_tokens"] = 999
+    nested.clear()
     if isinstance(pending, ResponseStream):
         await pending.get_final_response()
     else:
@@ -740,6 +743,7 @@ async def test_get_response_snapshots_top_level_tools_and_thinking_before_await(
     assert sent["max_tokens"] == 100
     assert sent["tools"] == [{"name": "first"}]
     assert sent["thinking"]["budget_tokens"] == 10
+    assert sent["extra_body"]["thinking"]["budget_tokens"] == 20
 
 
 @pytest.mark.asyncio

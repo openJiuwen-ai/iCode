@@ -25,6 +25,7 @@ from chrys.kernel.compaction import (
     GROUP_ANNOTATION_KEY,
     GROUP_TOKEN_COUNT_KEY,
     GROUP_TOKEN_ESTIMATOR_VERSION_KEY,
+    SUMMARY_OF_GROUP_IDS_KEY,
     TOKEN_ESTIMATOR_VERSION,
 )
 from chrys.service.trajectory.revisions import (
@@ -223,6 +224,8 @@ def test_token_buckets_split_the_request_by_role_without_running_a_tokenizer() -
     sink = FakeSink()
     summary = _message("assistant", item_id=new_analytics_id(), tokens=40)
     summary.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.SUMMARY
+    group_summary = _message("assistant", item_id=new_analytics_id(), tokens=15)
+    group_summary.additional_properties[GROUP_ANNOTATION_KEY][SUMMARY_OF_GROUP_IDS_KEY] = ["group"]
     tool_result = _message(
         "tool",
         item_id=new_analytics_id(),
@@ -232,6 +235,7 @@ def test_token_buckets_split_the_request_by_role_without_running_a_tokenizer() -
     messages = [
         _message("system", item_id=new_analytics_id(), tokens=10),
         summary,
+        group_summary,
         _message("assistant", item_id=new_analytics_id(), tokens=20),
         tool_result,
         _message("user", item_id=new_analytics_id(), tokens=50),
@@ -243,7 +247,7 @@ def test_token_buckets_split_the_request_by_role_without_running_a_tokenizer() -
     assert payload["token_buckets"] == {
         BUCKET_SYSTEM: 10,
         BUCKET_LIVE_HISTORY: 20,
-        BUCKET_COMPRESSED_SUMMARIES: 40,
+        BUCKET_COMPRESSED_SUMMARIES: 55,
         BUCKET_TOOL_RESULTS: 30,
         BUCKET_CURRENT_USER: 50,
     }

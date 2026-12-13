@@ -21,7 +21,7 @@ request building and default routing metadata for the per-attempt HTTP hook.
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self, final, override
 
@@ -42,6 +42,8 @@ from chrys.foundation.util.header_charset import (
     model_id_charset_error,
 )
 from chrys.kernel import BaseChatClient, ChatTelemetryLayer
+from chrys.kernel.context_delivery import ContextMessages
+from chrys.service.llm.context_projection import finalize_context
 from chrys.service.llm.route_sessions import llm_parent_session_id, llm_route_session_id
 
 if TYPE_CHECKING:
@@ -161,6 +163,7 @@ class WireClient(ChatTelemetryLayer, BaseChatClient):
     them is the bare codec, which the codec tests drive directly.
     """
 
+    SUPPORTS_CONTEXT_DELIVERY = True
     model: str = ""
 
     def __init__(
@@ -258,6 +261,19 @@ class WireClient(ChatTelemetryLayer, BaseChatClient):
         **kwargs: Any,
     ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
         """Return the stream of one request; nothing is sent until it is consumed."""
+
+    def _finalize_projection(
+        self,
+        request: dict[str, Any],
+        messages: Sequence[Message],
+        render: Callable[[str], dict[str, Any]],
+        *,
+        field: str = "messages",
+    ) -> None:
+        if isinstance(messages, ContextMessages):
+            finalize_context(request, messages, self._finalize_request, render, field=field)
+        else:
+            self._finalize_request(request)
 
     def _finalize_request(self, request: dict[str, Any]) -> None:
         """Last step of building a request: add the Chrys metadata headers, then make the body encodable.

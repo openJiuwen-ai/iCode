@@ -384,15 +384,36 @@ async def test_extension_contexts_follow_parallel_invocations_of_the_same_sub_ag
         monkeypatch,
         "owners",
         """import asyncio
-from chrys.extensions import Extension, ToolContext
+from chrys.extensions import ContextUpdate, Extension, ToolContext
 
 extension = Extension()
 turns = {}
+requests = {}
 calls = {}
 both_children = asyncio.Barrier(2)
+opened = {}
+closed = []
+
+class Owner:
+    async def aclose(self):
+        closed.append(self)
+
+@extension.runtime
+async def open_owner(ctx):
+    assert ctx.runtime is None
+    assert ctx.invocation_id not in opened
+    opened[ctx.invocation_id] = Owner()
+    return opened[ctx.invocation_id]
 
 def identity(ctx):
+    assert ctx.runtime is opened[ctx.invocation_id] and ctx.runtime not in closed
     return (ctx.session_id, ctx.agent_name, ctx.caller_name, ctx.invocation_type, ctx.invocation_id)
+
+@extension.before_model
+async def collect(request):
+    ctx = request.context
+    requests.setdefault(ctx.invocation_id, []).append(request.states)
+    return ContextUpdate("owner", ctx.invocation_id)
 
 @extension.context
 async def remember(ctx):
@@ -472,6 +493,15 @@ async def after(call, result):
             child_start.origin.invocation_id,
         )
     assert extension.turns == expected_turns
+    assert set(extension.requests) == set(extension.opened)
+    for invocation, snapshots in extension.requests.items():
+        assert snapshots[0] == () and len(snapshots) >= 2
+        assert all(
+            len(states) == 1 and states[0].text == invocation and states[0].confirmed for states in snapshots[1:]
+        )
+    assert set(extension.opened) == {identity[-1] for identity in expected_turns.values()}
+    assert len(extension.closed) == len(set(extension.closed)) == 4
+    assert set(extension.closed) == set(extension.opened.values())
     owner_calls = [e for e in tool_starts if e.tool_name == "owner"]
     by_invocation = {identity[-1]: identity for identity in expected_turns.values()}
     assert {e.origin.invocation_id for e in owner_calls} == set(by_invocation)
@@ -489,9 +519,31 @@ async def test_a_node_asks_its_extension_contexts_once_and_its_retry_keeps_their
     install_file_extension(
         monkeypatch,
         "acme_task",
-        "from chrys.extensions import Extension\nextension = Extension()\nASKED = []\n\n"
-        "@extension.context\nasync def task(ctx):\n    ASKED.append((ctx.prompt, ctx.caller_name, ctx.invocation_type, ctx.invocation_id))\n"
-        "    return f'Asked {len(ASKED)} time(s) to: {ctx.prompt}'\n",
+        """from chrys.extensions import ContextUpdate, Extension
+extension = Extension()
+ASKED = []
+events = []
+
+class Resource:
+    async def aclose(self):
+        events.append("close")
+
+@extension.runtime
+async def create(ctx):
+    events.append(("open", ctx.invocation_id))
+    return Resource()
+
+@extension.before_model
+async def project(request):
+    if request.messages[-1].results:
+        return ContextUpdate("read", "verify retained work")
+
+@extension.context
+async def task(ctx):
+    assert isinstance(ctx.runtime, Resource)
+    ASKED.append((ctx.prompt, ctx.caller_name, ctx.invocation_type, ctx.invocation_id))
+    return f'Asked {len(ASKED)} time(s) to: {ctx.prompt}'
+""",
     )
     project = make_workdir(tmp_path)
     target = project / "input.txt"
@@ -533,6 +585,7 @@ async def test_a_node_asks_its_extension_contexts_once_and_its_retry_keeps_their
 
     assert result.outcome.value == "completed"
     assert failed.invocation_id
+    assert sys.modules["_chrys_extension_acme_task"].events == [("open", failed.invocation_id), "close"]
     asked = sys.modules["_chrys_extension_acme_task"].ASKED
     assert asked == [("Read twice", failed.node_id, "workflow_node", failed.invocation_id)]
     first, retried = client.call_history[0][0], client.call_history[-1][0]
@@ -540,7 +593,9 @@ async def test_a_node_asks_its_extension_contexts_once_and_its_retry_keeps_their
     assert "Asked 1 time(s) to: Read twice" in (opener.text or "")
     roles = [message.role for message in retried]
     assert roles[:3] == ["user", "assistant", "tool"]
-    assert roles.count("user") == 1
+    assert "verify retained work" in retried[3].text
+    assert retried[3].text == client.call_history[1][0][3].text
+    assert roles.count("user") == 2
     assert retried[0].text == opener.text
 
 

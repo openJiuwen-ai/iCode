@@ -12,13 +12,14 @@ import pytest
 
 from chrys.foundation import guard
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
+from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, SandboxAccessDenied
+from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalPolicy
 from chrys.service.profiles.agents.schema import ApprovalConfig
 from icode_sandbox import client, reads
-from icode_sandbox.grants import GrantStore
+from icode_sandbox.grants import GrantAccess, GrantStore
 from icode_sandbox.guard import GUARD
 from tests.service.agent_middleware.test_approval import _ctx
 
@@ -44,7 +45,7 @@ def _middleware(
     return mw, bus, latch
 
 
-@pytest.mark.parametrize("boundary", ["candidate_paths", "write_targets"])
+@pytest.mark.parametrize("boundary", ["candidate_paths", "write_targets", "mentioned_paths"])
 @pytest.mark.parametrize("rebind", [False, True])
 async def test_cancelled_path_preparation_cannot_create_an_implicit_mention_grant(
     rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, rebind: bool
@@ -54,8 +55,8 @@ async def test_cancelled_path_preparation_cannot_create_an_implicit_mention_gran
     mw.append_user_message(f"Read @{target}")
     original = getattr(reads, boundary)
 
-    def prepare(kind: str, arguments: Any, cwd: str | None) -> list[str]:
-        paths = original(kind, arguments, cwd)
+    def prepare(*args: Any) -> list[str]:
+        paths = original(*args)
         latch.invalidate("cancelled_during_path_preparation")
         if rebind:
             fresh = ExecutionValidityLatch()
@@ -78,10 +79,10 @@ async def test_cancelled_path_preparation_cannot_create_an_implicit_mention_gran
         await mw.close()
 
 
-@pytest.mark.parametrize("choice", ["", "FOLDER_TURN", "FOLDER_SESSION", "FOLDER_WORKDIR"])
+@pytest.mark.parametrize("choice", ["", "EXACT_TURN", "EXACT_SESSION", "EXACT_WORKDIR"])
 @pytest.mark.parametrize("late", [False, True])
 async def test_access_answer_preserves_scopes_and_never_persists_a_late_grant(
-    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch, choice: str, late: bool
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch, choice: ReuseChoice, late: bool
 ) -> None:
     mw, bus, latch = _middleware(rt, home, monkeypatch)
     target = home / "other" / "f.txt"
@@ -105,9 +106,9 @@ async def test_access_answer_preserves_scopes_and_never_persists_a_late_grant(
             assert seen == ran == []
         else:
             await mw.process(_ctx("read_file", "filesystem.read", {"path": str(target)}), run)
-            assert seen == [choice.removeprefix("FOLDER_").lower() if choice else "call"]
+            assert seen == [choice.removeprefix("EXACT_").lower() if choice else "call"]
             assert ran == ["ran"]
-        expected = [] if late or not choice else [choice.removeprefix("FOLDER_").lower()]
+        expected = [] if late or not choice else [choice.removeprefix("EXACT_").lower()]
         assert [g.kind for g in rt.grants.entries("lifetime", str(home / "ws"))] == expected
         persisted = GrantStore(home / "config" / "sandbox").list_persisted()
         assert [g.kind for g in persisted] == (
@@ -119,15 +120,15 @@ async def test_access_answer_preserves_scopes_and_never_persists_a_late_grant(
         await mw.close()
 
 
-@pytest.mark.parametrize("choice", ["", "FOLDER_SESSION", "FOLDER_WORKDIR"])
+@pytest.mark.parametrize("choice", ["", "EXACT_SESSION", "EXACT_WORKDIR"])
 async def test_cancellation_after_accepted_grant_cleans_call_grants_and_keeps_durable_scope(
-    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch, choice: str
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch, choice: ReuseChoice
 ) -> None:
     mw, bus, latch = _middleware(rt, home, monkeypatch)
     target = home / "other" / "f.txt"
     original = reads.apply_answer
 
-    def apply(scope: Any, path: str, remember_choice: str, access: str = "read") -> str | None:
+    def apply(scope: Any, path: str, remember_choice: str, access: GrantAccess = "read") -> str | None:
         grant_id = original(scope, path, remember_choice, access)
         latch.invalidate("stopped_after_valid_commit")
         return grant_id
@@ -144,8 +145,101 @@ async def test_cancellation_after_accepted_grant_cleans_call_grants_and_keeps_du
     try:
         with pytest.raises(asyncio.CancelledError):
             await mw.process(_ctx("read_file", "filesystem.read", {"path": str(target)}), run)
-        expected = [choice.removeprefix("FOLDER_").lower()] if choice else []
+        expected = [choice.removeprefix("EXACT_").lower()] if choice else []
         assert [g.kind for g in rt.grants.entries("lifetime", str(home / "ws"))] == expected
         assert [g.kind for g in GrantStore(home / "config" / "sandbox").list_persisted()] == expected
+    finally:
+        await mw.close()
+
+
+@pytest.mark.parametrize("choice", ["EXACT_WORKDIR", "EXACT_SESSION"])
+@pytest.mark.parametrize("failure", ["read", "write"])
+async def test_failed_remember_reports_error_and_stops_tool(rt, home, monkeypatch, choice, failure):
+    mw, bus, _ = _middleware(rt, home, monkeypatch)
+    errors = []
+    state = home / "config" / "sandbox"
+    path = state / ("workdirs.json" if choice == "EXACT_WORKDIR" else "sessions/lifetime.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if failure == "read":
+        path.write_bytes(b'{"grants": [')
+    else:
+
+        def fail_write(*_args):
+            raise OSError("simulated full disk")
+
+        monkeypatch.setattr(rt.grants, "_write", fail_write)
+
+    async def reply(request):
+        await bus.publish(ApprovalResponse(request_id=request.request_id, approved=True, remember_choice=choice))
+
+    async def observe(event):
+        errors.append(event.outcome)
+
+    async def run():
+        pytest.fail("approval was not persisted")
+
+    await bus.subscribe(ApprovalRequest, reply)
+    await bus.subscribe(SandboxAccessDenied, observe)
+    ctx = _ctx("read_file", "filesystem.read", {"path": str(home / "other" / "f.txt")})
+    try:
+        await mw.process(ctx, run)
+        assert "could not save" in ctx.result
+        assert errors == ["grant_failed"]
+        assert rt.grants.entries("lifetime", str(home / "ws")) == []
+        if failure == "read":
+            assert path.read_bytes() == b'{"grants": ['
+    finally:
+        await mw.close()
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "cancelled", "error", "user"])
+async def test_sandbox_distinguishes_unanswered_and_declined(rt, home, monkeypatch, outcome):
+    mw, bus, _ = _middleware(rt, home, monkeypatch)
+    events = []
+
+    async def reply(request):
+        await bus.publish(ApprovalResponse(request_id=request.request_id, approved=False, outcome=outcome))
+
+    async def observe(event):
+        events.append(event.outcome)
+
+    async def run():
+        pytest.fail("tool ran without approval")
+
+    await bus.subscribe(ApprovalRequest, reply)
+    await bus.subscribe(SandboxAccessDenied, observe)
+    ctx = _ctx("read_file", "filesystem.read", {"path": str(home / "other" / "f.txt")})
+    try:
+        await mw.process(ctx, run)
+        assert events == ["declined" if outcome == "user" else "refused"]
+        assert ("user declined" in ctx.result) == (outcome == "user")
+    finally:
+        await mw.close()
+
+
+async def test_mentions_refresh_once_per_batch_and_keep_existing_grants(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    mw, _, _ = _middleware(rt, home, monkeypatch)
+    paths = [home / "other" / f"file{i}" for i in range(12)]
+    for path in paths:
+        path.touch()
+    mw.append_user_message("Read " + " ".join(f'@"{p}"' for p in paths))
+    refresh = Mock(wraps=rt._refresh_scope)
+    monkeypatch.setattr(rt, "_refresh_scope", refresh)
+
+    async def run() -> None:
+        assert {g.path for g in rt.grants.entries("lifetime")} == set(map(str, paths))
+
+    try:
+        for _ in range(2):
+            await mw.process(_ctx("read_file", "filesystem.read", {"path": str(paths[0])}), run)
+        # Two scope bindings and at most one refresh for all new mentions.
+        assert refresh.call_count <= 3
+        assert len(rt.grants.entries("lifetime")) == len(paths)
+        mw.end_turn()
+        assert rt.grants.entries("lifetime") == []
     finally:
         await mw.close()

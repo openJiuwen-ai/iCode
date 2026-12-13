@@ -10,12 +10,14 @@ sandbox is wanted.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation import guard as core_guard
 from icode_sandbox import client as sandbox_client
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from chrys.foundation.guard import Decision, ToolCallHost, ToolCalls
@@ -35,14 +37,7 @@ class SandboxGuard:
         st = sandbox_client.status()
         from icode_sandbox.backends import current_backend
 
-        return core_guard.GuardStatus(
-            state=st.state,
-            requested=st.requested,
-            mechanism=st.mechanism,
-            reasons=list(st.reasons),
-            inherited=st.inherited,
-            capabilities=dict(current_backend().capabilities),
-        )
+        return replace(st, reasons=list(st.reasons), capabilities=dict(current_backend().capabilities))
 
     def tool_calls(self, host: ToolCallHost) -> ToolCalls:
         rt = sandbox_client.runtime()
@@ -62,6 +57,10 @@ class SandboxGuard:
     def user_reads(self) -> contextlib.AbstractContextManager[None]:
         return sandbox_client.user_reads()
 
+    def workspace_reads(self, roots: tuple[str, ...]) -> contextlib.AbstractContextManager[None]:
+        rt = self.active_runtime()
+        return rt.workspace_reads(roots) if rt is not None else contextlib.nullcontext()
+
     def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]:
         return sandbox_client.workdir_config_reads(path)
 
@@ -71,10 +70,11 @@ class SandboxGuard:
         args: tuple[str, ...] | list[str] = (),
         cwd: str | None = None,
         *,
+        env: Mapping[str, str] | None = None,
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
     ) -> contextlib.AbstractContextManager[None]:
-        paths = sandbox_client.configured_program_paths(command, args, cwd) if command else []
+        paths = sandbox_client.configured_program_paths(command, args, cwd, env=env) if command else []
         return sandbox_client.launching_configured([*paths, *reads], writes=writes)
 
     def controlling_terminal(self) -> contextlib.AbstractContextManager[None]:
@@ -101,5 +101,9 @@ def install(argv: list[str], decision: Decision, config_dir: Path) -> SandboxGua
     """Start the sandbox for this process (iCode decided it is wanted); the guard to install."""
     from icode_sandbox import bootstrap
 
-    bootstrap.start(argv, decision, config_dir)
+    # status() returns snapshots. Attach diagnostics to the live status once.
+    status = bootstrap.start(argv, decision, config_dir)
+    runtime = sandbox_client.runtime()
+    diagnostics = runtime.status if runtime is not None else status
+    diagnostics.reasons.extend(decision.configuration_warnings)
     return GUARD

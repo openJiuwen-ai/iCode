@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
+from chrys.foundation.models.invocations import current_invocation_origin
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, get_tool_kind
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.kernel import Agent, AgentSession
@@ -25,6 +26,8 @@ from chrys.service.context.compaction.last_words import LastWordsGenerator
 from chrys.service.context.compaction.last_words_state import LastWordsState
 from chrys.service.context.manager import ContextManager
 from chrys.service.context.providers.documentation import DocumentationProvider
+from chrys.service.extension_model import ExtensionModels
+from chrys.service.extension_runtime import current_extension_scope
 from chrys.service.vision import image_stub_middleware_for_model
 
 from .resources import Conversation
@@ -34,7 +37,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import Warning
     from chrys.foundation.models.approval_evidence import AskUserEvidenceRegistry, InheritedApprovalContext
+    from chrys.foundation.models.invocations import InvocationOrigin
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.retry import RetryAttemptInfo
     from chrys.foundation.util.chrys_headers import RequestScope
@@ -54,6 +59,7 @@ if TYPE_CHECKING:
     from chrys.service.hooks.manager import HookManager
     from chrys.service.profiles.agents.schema import CompactionConfig
     from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.tools.packs import ExtensionParts
 
 
 class ContextInputs(TypedDict):
@@ -166,6 +172,7 @@ class SharedRuntime:
     name: str
     instructions: str
     vision: bool
+    extensions: ExtensionParts | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +308,17 @@ def create_runtime(
         context_providers=providers,
         middleware=chain,
     )
+    if shared.extensions is not None and shared.extensions.details:
+        scope = shared.extensions.new_scope(agent.default_options["tools"])
+        if callable(getattr(shared.client, "auxiliary_response", None)):
+            scope.models = ExtensionModels(
+                shared.client,
+                recipe.context["profile"],
+                recipe.context.get("service_context_default_options"),
+                recipe.last_words.get("report_usage"),
+            )
+        owner.own(scope.aclose)
+        owner.extension_scope = scope
     return owner.retain(
         KernelRuntime(
             owner=owner,
@@ -312,6 +330,28 @@ def create_runtime(
             validation=validation,
         )
     )
+
+
+async def prepare_extensions(
+    owner: Conversation,
+    origin: InvocationOrigin,
+    reminder: SystemReminderMiddleware,
+    prompt: str,
+    *,
+    keep: bool = False,
+    history: dict[str, Any] | None = None,
+) -> tuple[Warning, ...]:
+    """Open resources independently of reminder caching, with the same bindings as the upcoming pass."""
+    scope = owner.extension_scope
+    with current_invocation_origin.set(origin), current_extension_scope.set(scope):
+        if scope is None:
+            return await reminder.refresh_extension_context(prompt, keep=keep)
+        warnings = await scope.activate(origin, history)
+        scope.running = True
+        try:
+            return warnings + await reminder.refresh_extension_context(prompt, keep=keep)
+        finally:
+            scope.running = False
 
 
 async def create_approval(owner: Conversation, inputs: ApprovalInputs) -> ApprovalMiddleware:

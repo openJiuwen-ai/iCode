@@ -59,6 +59,7 @@ class SandboxToolCalls:
             )
             validity.require_valid()
             self._require_host()
+            await self._grant_mentions(scope, tool_name, validity)
             call_grants: list[str] = []
             try:
                 admitted = True
@@ -82,6 +83,23 @@ class SandboxToolCalls:
                     rt.revoke(grant_id)
                 if denials and validity.is_valid and not self._closed:
                     await self._report(tuple(denials), tool_name, call_id)
+
+    async def _grant_mentions(self, scope: Scope, tool_name: str, validity: ExecutionValidity) -> None:
+        """Honor user-selected paths even when the first tool is a shell command."""
+        host = self._require_host()
+        if not host.can_request:  # Sub-agents share the parent's grants.
+            return
+        messages = host.user_messages()
+        if not any("@" in message for message in messages):
+            return
+        mentions = await asyncio.to_thread(sandbox_reads.mentioned_paths, messages, host.workspace_cwd)
+        validity.require_valid()
+        if self._require_host().user_messages() != messages:
+            return  # User input was withdrawn or replaced during resolution.
+        self._rt.grant_mentions(scope, mentions, tool_name)
+
+    def prepare_workspace_activation(self) -> Callable[[], None]:
+        return self._rt.prepare_workspace_activation(self._key, self._require_host().workspace_roots)
 
     def end_turn(self) -> None:
         if self._host is not None and self._host.can_request:
@@ -147,18 +165,6 @@ class SandboxToolCalls:
         """Ask the person to grant a read or write the sandbox would refuse; ``False`` sets the refusal."""
         rt, host = self._rt, self._require_host()
         validity.require_valid()
-        if (
-            access == "read"
-            and not blocked.protected
-            and sandbox_reads.mentioned_by_user(
-                blocked.path, sandbox_reads.mentioned_paths(host.user_messages(), host.workspace_cwd)
-            )
-        ):
-            # The person named this path in their own message this turn: their
-            # request, not the model's — readable for the turn, without asking.
-            rt.grant(scope, "turn", blocked.path, source="mention")
-            rt.record_denial(blocked.path, scope.key, tool_name, "granted")
-            return True
         can_ask = host.may_ask() and host.can_request and not blocked.protected
         rejected = False
         if can_ask:
@@ -167,23 +173,35 @@ class SandboxToolCalls:
                 if access == "write"
                 else (sandbox_reads.TOOL_KIND, "reading")
             )
+            offer = sandbox_reads.offer_for(blocked.path, access)
             response = await host.ask(
                 context,
                 path=blocked.path,
                 tool_name=tool_name,
                 kind=kind,
                 intent=f"Allow {verb} {blocked.path} (outside the workspace)",
-                offer=sandbox_reads.offer_for(blocked.path, access),
+                offer=offer,
             )
             # Use the call-entry lifetime even if the host has bound a new pass.
             # No await may separate this check from committing the grant.
             validity.require_valid()
             self._require_host()
             if response is not None and response.approved:
+                remember = response.remember_choice if offer is not None else ""
                 try:
-                    call_grant = sandbox_reads.apply_answer(scope, blocked.path, response.remember_choice, access)
+                    call_grant = sandbox_reads.apply_answer(scope, blocked.path, remember, access)
                 except sandbox_client.SandboxDenied:
                     blocked = sandbox_reads.Blocked(blocked.path, protected=True)
+                except OSError, ValueError:
+                    if not remember.endswith(("_SESSION", "_WORKDIR")):
+                        raise
+                    rt.record_denial(blocked.path, scope.key, tool_name, "grant_failed", access)
+                    host.refuse(
+                        context,
+                        f"Error: sandbox: could not save {access} access for {blocked.path}. "
+                        "The tool was not run. Check the sandbox grant files or allow this call only.",
+                    )
+                    return False
                 else:
                     if call_grant is not None:
                         call_grants.append(call_grant)

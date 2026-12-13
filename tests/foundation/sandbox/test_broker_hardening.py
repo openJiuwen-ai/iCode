@@ -474,7 +474,7 @@ def test_a_signal_before_the_command_started_still_reaches_it(tmp_path: Path) ->
     """The stub is what iCode holds: a stop sent to it at once must not be lost while the broker starts the command."""
     mine, theirs = socket.socketpair()
     stub = subprocess.Popen(
-        [sys.executable, "-I", "-S", str(RUNTIME / "stub.py"), str(theirs.fileno()), json.dumps({"argv": ["x"]})],
+        [sys.executable, "-I", "-S", str(RUNTIME / "stub.py"), str(theirs.fileno()), "{}", "x"],
         pass_fds=[theirs.fileno()],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -616,9 +616,9 @@ def test_stub_releases_command_pipes_before_command_exit(stream: str) -> None:
     mine, theirs = socket.socketpair()
     reader, writer = os.pipe()
     passed = [writer] if stream == "passed" else [1] if stream == "stdout-passed" else []
-    spec = {"argv": ["x"], "pass_fds": passed}
+    spec = {"pass_fds": passed}
     stub = subprocess.Popen(
-        [sys.executable, "-I", "-S", str(RUNTIME / "stub.py"), str(theirs.fileno()), json.dumps(spec)],
+        [sys.executable, "-I", "-S", str(RUNTIME / "stub.py"), str(theirs.fileno()), json.dumps(spec), "x"],
         pass_fds=[theirs.fileno(), *passed],
         stdin=subprocess.DEVNULL,
         stdout=writer if stream in {"stdout", "stdout-passed"} else subprocess.DEVNULL,

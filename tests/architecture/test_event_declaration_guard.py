@@ -50,6 +50,13 @@ _INVOCATION_PAYLOAD_IDS = {
 }
 
 
+def _invocation_payload_ids(name: str) -> set[str]:
+    # The extension names the producer of a context key. Only origin routes the update.
+    if name == "InvocationContextUpdate":
+        return _INVOCATION_PAYLOAD_IDS | {"extension_id"}
+    return _INVOCATION_PAYLOAD_IDS
+
+
 # Supported grammar (the finite declaration contract for foundation/events):
 # Module: string docstrings; Import/ImportFrom, with future annotations first;
 # at most one import-only if TYPE_CHECKING without else; top-level classes;
@@ -405,7 +412,7 @@ def _check_invocation_event_family(source: str) -> None:
         identities = {
             field for field in fields - (envelope & {"event_id", "session_id"}) if field.endswith(("_id", "_ids"))
         }
-        assert identities <= _INVOCATION_PAYLOAD_IDS, f"{name}: route facts through origin, not a second identity"
+        assert identities <= _invocation_payload_ids(name), f"{name}: route facts through origin, not a second identity"
         if name == "InvocationEvent" or "origin" in _declared_event_fields(node, classes):
             origins = [
                 field
@@ -620,7 +627,7 @@ def _check_runtime_invocation_event_family(module: ModuleType, classes: dict[str
                 for field in effective - (envelope & {"event_id", "session_id"})
                 if field.endswith(("_id", "_ids"))
             }
-            assert identities <= _INVOCATION_PAYLOAD_IDS, f"{name}: runtime second payload identity"
+            assert identities <= _invocation_payload_ids(name), f"{name}: runtime second payload identity"
         else:
             if name in _INVOCATION_COMMAND_FIELDS:
                 assert fields - envelope == _INVOCATION_COMMAND_FIELDS[name], f"{name}: runtime command fields"
@@ -1070,6 +1077,11 @@ class InvocationEvent(Event):
         ),
         pytest.param(
             '@dataclass\nclass Bare(InvocationEvent): sibling_id: str = ""', "second payload identity", id="payload-id"
+        ),
+        pytest.param(
+            '@dataclass\nclass Bare(InvocationEvent): extension_id: str = ""',
+            "second payload identity",
+            id="extension-id-outside-context-update",
         ),
         pytest.param(
             '@dataclass\nclass Mix: extra: str = ""\n'

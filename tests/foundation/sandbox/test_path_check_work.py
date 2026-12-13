@@ -27,6 +27,8 @@ def test_one_floor_decision_does_not_restat_the_candidate_for_each_protected_roo
     def stat(path, *args, **kwargs):
         if str(path) == str(candidate):
             counts["stat"] += 1
+        if str(path) == str(tmp_path):
+            counts["parent"] += 1
         return original_stat(path, *args, **kwargs)
 
     def lstat(path, *args, **kwargs):
@@ -37,7 +39,7 @@ def test_one_floor_decision_does_not_restat_the_candidate_for_each_protected_roo
     monkeypatch.setattr(confine.os, "stat", stat)
     monkeypatch.setattr(confine.os, "lstat", lstat)
     assert not policy.is_protected(str(candidate))
-    assert counts["stat"] <= 2, counts
+    assert counts["stat"] == counts["parent"] == 1, counts
     assert counts["lstat"] <= 1, counts
 
 
@@ -93,3 +95,25 @@ def test_batch_path_decisions_keep_single_pair_semantics(tmp_path: Path) -> None
     for a in paths:
         for b in paths:
             assert checks.same_or_nested(str(a), str(b)) == confine.same_or_nested(str(a), str(b)), (a, b)
+
+
+def test_shared_ancestors_are_scanned_once_per_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path.resolve()
+    monkeypatch.setattr(policy, "is_private", lambda p: Path(p).is_relative_to(base))
+    paths = [str(base / folder / f"file-{i}") for folder in ("a", "b") for i in range(10)]
+    project = base / "package.json"
+    original = policy.os.path.isfile
+    probes = 0
+
+    def is_file(path):
+        nonlocal probes
+        if path == str(project):
+            probes += 1
+        return original(path)
+
+    monkeypatch.setattr(policy.os.path, "isfile", is_file)
+    assert policy.ancestor_configs(paths) == []
+    assert probes == 1
+    project.write_text("{}", encoding="utf-8")
+    assert policy.ancestor_configs(paths) == [str(project)]
+    assert probes == 2

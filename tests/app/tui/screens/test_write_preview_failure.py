@@ -81,7 +81,7 @@ async def test_a_write_without_a_preview(name, saved, reads, asked, agent_engine
         if asked:
             await wait_for(lambda: s.app.screen is not s.main, pilot=s.pilot, description="the approval dialog")
             assert responses == []
-            s.main._handle_approval_response(requests[0].request_id, False, "no")
+            s.main._handle_approval_response(ApprovalResponse(request_id=requests[0].request_id, reason="no"))
         await turn_finished(s)
 
         (response,), (result,) = responses, results

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -46,3 +47,21 @@ def select_backend(
             return SandboxSelection("", False, "Both legacy sandboxes are enabled; select one sandbox.backend.")
         return SandboxSelection(SandboxBackend.PROCESS.value, True)
     return SandboxSelection(SandboxBackend.JIUWENBOX.value, enabled)
+
+
+def sandbox_paths(value: object, *, discarded: list[object] | None = None) -> list[str]:
+    """Parse legacy delimited text or a YAML sequence with one literal path per element."""
+    if isinstance(value, str):
+        parts = value.replace(os.pathsep, "\n").replace(",", "\n").splitlines()
+        return [part.strip() for part in parts if part.strip()]
+    paths = []
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, (str, os.PathLike)):
+                if (path := str(item)).strip():
+                    paths.append(path)
+            elif discarded is not None:
+                discarded.append(item)
+    elif discarded is not None and value is not None:
+        discarded.append(value)
+    return paths

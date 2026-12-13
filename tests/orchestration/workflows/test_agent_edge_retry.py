@@ -33,12 +33,16 @@ from tests.orchestration.workflows._hosting import (
 )
 from tests.support.acp_fixtures import STUB_SCRIPT
 from tests.support.event_capture import capture_event_sequence
+from tests.support.extensions import install_file_extension
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
-@pytest.mark.parametrize("backend", ["kernel", "acp"])
+@pytest.mark.parametrize(
+    ("backend", "store", "fail_restart"),
+    [("kernel", False, False), ("kernel", True, False), ("kernel", True, True), ("acp", False, False)],
+)
 async def test_successful_agent_keeps_activation_accounting_when_edge_evaluation_is_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, store: bool, fail_restart: bool
 ) -> None:
     project = make_workdir(tmp_path)
     reference = project / "reference.txt"
@@ -47,18 +51,58 @@ async def test_successful_agent_keeps_activation_accounting_when_edge_evaluation
     clients = [MockChatClient(responses=[])]
     trace = tmp_path / "transports.jsonl"
     if backend == "kernel":
+        install_file_extension(
+            monkeypatch,
+            "generation",
+            """from chrys.extensions import ContextUpdate, Extension
+extension = Extension()
+seen = []
+fail_restart = False
+
+@extension.before_tool
+async def guard(call):
+    pass
+
+@extension.before_model
+async def update(request):
+    return ContextUpdate("status", "current")
+
+class Resource:
+    async def aclose(self):
+        seen.append("close")
+
+@extension.runtime
+async def create(ctx):
+    if fail_restart:
+        raise RuntimeError("guard unavailable")
+    seen.append("open")
+    return Resource()
+
+@extension.on_history_change
+async def history(event):
+    seen.append(event.reason)
+
+@extension.on_user_input
+async def input(event):
+    seen.append(event.source)
+""",
+        )
+        profile.extensions = ["generation"]
         clients.append(
             MockChatClient(
                 responses=[
                     response
-                    for _ in range(2)
+                    for attempt in range(2)
                     for response in (
                         MockResponse(
+                            conversation_id=f"resp-{attempt}-tool" if store else "",
                             tool_calls=[("read_file", "reused", {"path": str(reference)})],
                             usage_details=UsageDetails(input_token_count=3, output_token_count=2),
                         ),
                         MockResponse(
-                            text="reviewed", usage_details=UsageDetails(input_token_count=2, output_token_count=1)
+                            conversation_id=f"resp-{attempt}-done" if store else "",
+                            text="reviewed",
+                            usage_details=UsageDetails(input_token_count=2, output_token_count=1),
                         ),
                     )
                 ]
@@ -111,17 +155,25 @@ async def test_successful_agent_keeps_activation_accounting_when_edge_evaluation
         return result
 
     monkeypatch.setattr(WorkflowAgentShell, "run", create_autospec(original_run, side_effect=observe))
-    host = make_host(tmp_path, project=project, profiles=profiles, allow_user_interaction=True)
+    host = make_host(
+        tmp_path,
+        project=project,
+        profiles=profiles,
+        allow_user_interaction=True,
+        chat_options=json.dumps({"store": store}),
+    )
 
     async def retry(event: WorkflowNodeStateChanged) -> None:
         if event.state == "awaiting_retry":
-            assert event.node_id == "node" and event.attempt == 1
+            assert event.node_id == "node" and event.attempt <= 2
+            if fail_restart and event.attempt == 1:
+                sys.modules["_chrys_extension_generation"].fail_restart = True
             await host.event_bus.publish(
                 WorkflowNodeRetryRequest(
                     run_id=event.run_id,
                     node_id=event.node_id,
                     activation_id=event.activation_id,
-                    request_id="retry-edge",
+                    request_id=f"retry-edge-{event.attempt}",
                     expected_failed_attempt=event.attempt,
                 )
             )
@@ -133,6 +185,15 @@ async def test_successful_agent_keeps_activation_accounting_when_edge_evaluation
             result, events = await asyncio.wait_for(
                 run(host, "review", input_text="Review"), timeout=ENGINE_TURN_TIMEOUT
             )
+        session_dir = host.workflow_session_dir
+        assert session_dir is not None
+        directory = run_dir(session_dir, result.run_id)
+        if fail_restart:
+            failed = read_node_transcript(directory, "node@iter#1", 2)
+            assert failed is not None and failed.status == "failed"
+            assert "guard unavailable" in failed.error
+            assert not failed.replay.messages
+            return
         assert result.outcome.value == "completed"
         assert len(starts) == 1 and starts[0].opening_prompt == "Review"
         assert [
@@ -149,9 +210,15 @@ async def test_successful_agent_keeps_activation_accounting_when_edge_evaluation
         else:
             assert first[1].local_answered.observed == 1
             assert second[1].local_answered.observed == 2
-        session_dir = host.workflow_session_dir
-        assert session_dir is not None
-        directory = run_dir(session_dir, result.run_id)
+            assert sys.modules["_chrys_extension_generation"].seen == [
+                "open",
+                "workflow",
+                "close",
+                "open",
+                "restart",
+                "workflow",
+                "close",
+            ]
         for attempt in (1, 2):
             usage = read_node_usage(directory, "node@iter#1", attempt)
             transcript = read_node_transcript(directory, "node@iter#1", attempt)

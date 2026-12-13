@@ -46,6 +46,7 @@ from chrys.foundation.trajectory.ids import is_valid_id, new_analytics_id
 from chrys.foundation.trajectory.usage import exchange_usage_payload
 from chrys.foundation.trajectory_timing import build_trajectory_timing, stamp_trajectory_timing
 from chrys.kernel import in_internal_side_call
+from chrys.kernel.client import CallUsage
 from chrys.kernel.instrumentation import _stream_abandoned, _stream_error_of
 from chrys.kernel.types import ChatResponse, Message, ResponseStream
 from chrys.service.agent_middleware.events.intermediate_text import intermediate_text_contents
@@ -217,7 +218,9 @@ def exchange_request_facts(options: Mapping[str, Any], *, stream: bool) -> dict[
     return facts
 
 
-def exchange_response_facts(response: ChatResponse[Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def exchange_response_facts(
+    response: ChatResponse[Any], usage: Mapping[str, Any] | None
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """``model.exchange.finished`` facts and measurements taken from a landed response."""
     payload: dict[str, Any] = {
         key: response.additional_properties[key]
@@ -231,7 +234,7 @@ def exchange_response_facts(response: ChatResponse[Any]) -> tuple[dict[str, Any]
         payload["response_model"] = str(response.model)[:_OPAQUE_ID_LIMIT]
     if response.finish_reason is not None:
         payload["finish_reason"] = str(response.finish_reason)
-    payload["usage"], measurements = exchange_usage_payload(response.usage_details)
+    payload["usage"], measurements = exchange_usage_payload(usage)
     return payload, measurements
 
 
@@ -251,11 +254,11 @@ class ExchangeRecorder:
     knows which one it was.
     """
 
-    __slots__ = ("_connection", "_owned", "_trace")
+    __slots__ = ("_connection", "_trace", "_usage")
 
     def __init__(self, trace: ExchangeTrace, *, owned: bool, connection: Mapping[str, str] | None = None) -> None:
         self._trace = trace
-        self._owned = owned
+        self._usage = CallUsage() if owned else None
         self._connection = connection
 
     @property
@@ -266,24 +269,34 @@ class ExchangeRecorder:
         self._trace.started(payload=exchange_request_facts(options, stream=stream), connection=self._connection)
 
     def finished(self, response: ChatResponse[Any]) -> None:
-        payload, measurements = exchange_response_facts(response)
+        usage = response.usage_details
+        if self._usage is not None:
+            self._usage.capture(usage)
+            usage = self._usage.details
+        payload, measurements = exchange_response_facts(response, usage)
         self._trace.finished(outcome=ExchangeOutcome.SUCCESS, payload=payload, measurements=measurements)
 
     def failed(self, exc: BaseException) -> None:
-        if not self._owned:
+        if self._usage is None:
             # The loop closes its own exchanges with the outcome it knows
             # (stalled, interrupted, retryable) while unwinding, and the
             # trace's first-close-wins guard would let this coarser verdict
             # beat it there.
             return
         outcome = ExchangeOutcome.CANCELLED if isinstance(exc, asyncio.CancelledError) else ExchangeOutcome.ERROR
+        self._finish_incomplete(outcome, exc)
+
+    def _finish_incomplete(self, outcome: str, exc: BaseException | None = None) -> None:
         payload: dict[str, Any] = {}
-        measurements: dict[str, dict[str, Any]] | None = None
-        if outcome == ExchangeOutcome.ERROR:
+        measurements = None
+        if outcome == ExchangeOutcome.ERROR and exc is not None:
             payload["error_code"] = type(exc).__name__
             payload["error_kind"] = classify_error(exc).kind
-            if isinstance(exc, ProviderResponseError) and exc.usage_details:
-                payload["usage"], measurements = exchange_usage_payload(exc.usage_details)
+        if self._usage is not None:
+            if isinstance(exc, ProviderResponseError):
+                self._usage.capture(exc.usage_details)
+            if self._usage.details:
+                payload["usage"], measurements = exchange_usage_payload(self._usage.details)
         self._trace.finished(outcome=outcome, payload=payload, measurements=measurements)
 
     def attach_stream(self, stream: ResponseStream[Any, ChatResponse[Any]]) -> None:
@@ -291,11 +304,13 @@ class ExchangeRecorder:
 
         def _observe(update: Any) -> Any:
             trace.chunk_observed(visible=_update_has_visible_text(update))
+            if self._usage is not None:
+                self._usage.observe(update)
             return update
 
         stream.with_transform_hook(_observe)
         stream.with_result_hook(self._finish_stream)
-        if self._owned:
+        if self._usage is not None:
             # A trace this client opened for itself (a side call below the
             # kernel) has nobody above it to close the exchange, so a stream
             # that dies before its final response has to report its own end.
@@ -316,7 +331,7 @@ class ExchangeRecorder:
         if error is not None:
             self.failed(error)
         elif _stream_abandoned(stream):
-            self._trace.abandon()
+            self._finish_incomplete(ExchangeOutcome.ABANDONED)
 
     def wrap_awaitable(self, awaitable: Awaitable[ChatResponse[Any]]) -> Awaitable[ChatResponse[Any]]:
         async def _observe() -> ChatResponse[Any]:

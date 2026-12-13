@@ -35,6 +35,10 @@ truncation would otherwise go unobserved.
 """
 
 
+tool_output_flags: ContextVar[set[str] | None] = ContextVar("tool_output_flags", default=None)
+"""Changes to the visible result, tracked only for a live execution observer."""
+
+
 def record_payload_truncation(
     original_text: str,
     *,
@@ -46,6 +50,8 @@ def record_payload_truncation(
     *original_bytes* stands in for *original_text*'s size when the tool saw
     more output than it kept.
     """
+    if (flags := tool_output_flags.get()) is not None:
+        flags.add("truncated")
     observation = tool_payload_observation.get(None)
     if observation is None:
         return

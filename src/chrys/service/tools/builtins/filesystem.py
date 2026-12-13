@@ -12,23 +12,36 @@ Shell execution tools are in shell.py as instance tools.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import secrets
 import stat
 import tempfile
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import Field
 
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.platform import get_platform
-from chrys.foundation.platform.files import replace_with_retry, surrogate_safe_text
+from chrys.foundation.platform.files import (
+    publish_file_no_replace,
+    replace_with_retry,
+    surrogate_safe_text,
+    unlink_with_retry,
+)
 from chrys.foundation.platform.paths import resolve_existing_path, resolve_workspace_path
 from chrys.foundation.text.images import MAX_IMAGE_BYTES, ImageProcessingError, load_image_file
 from chrys.foundation.text.lines import normalize_line_endings, split_lines
 from chrys.kernel import Content, FunctionTool
-from chrys.service.tools.approval_targets import ApprovedTargets, approved_write_path, file_write_target
+from chrys.service.tools.approval_targets import (
+    ApprovedTargets,
+    approved_create_only,
+    approved_write_path,
+    file_write_target,
+)
 from chrys.service.tools.kinds import KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE, tool
 from chrys.service.tools.result_metadata import tool_error
 from chrys.service.tools.session_artifacts import (
@@ -40,9 +53,9 @@ from chrys.service.tools.session_artifacts import (
 from chrys.service.tools.workspace_paths import missing_base_cwd_error
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from chrys.foundation.models.session_env import SessionEnvironment
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_TOKENS = 10000
 _DEFAULT_READ_OFFSET = 1
@@ -154,14 +167,21 @@ def _open_posix_atomic_temp(parent: str, mode: int) -> tuple[int, str]:
     raise FileExistsError("failed to allocate a unique atomic-write temporary file")
 
 
-def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str = "strict") -> None:
-    """Write *content* to *path* atomically via temp-file + rename.
+def _cleanup_write_temp(path: str) -> None:
+    """Cleanup must not change a successful publication or mask a write error."""
+    for attempt in range(2):
+        try:
+            unlink_with_retry(path)
+            return
+        except FileNotFoundError:
+            return  # An exclusive rename consumed the source.
+        except OSError as exc:
+            if attempt:
+                logger.warning("Could not remove temporary file after write (%s)", format_exception_log_summary(exc))
 
-    Writes to a temporary file in the same directory (same filesystem) and
-    then calls ``os.replace()`` which is atomic on POSIX and Windows/NTFS.
-    If the write or flush fails, the temp file is removed and the original
-    file is left untouched.
-    """
+
+def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str = "strict") -> None:
+    """Flush a same-directory temporary file, then publish it under the approved write policy."""
     path = approved_write_path(path)
     parent = os.path.dirname(path) or "."
     platform = get_platform()
@@ -189,14 +209,18 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
                     raise RuntimeError("A POSIX atomic write requires a target file mode.")
                 os.fchmod(f.fileno(), target_mode)
             os.fsync(f.fileno())
-        replace_with_retry(tmp_path, approved_write_path(path))
-    except BaseException:
-        # Clean up the temp file on any failure
+        destination = approved_write_path(path)
+        if approved_create_only():
+            # A concurrent creator must never turn a create approval into an overwrite.
+            publish_file_no_replace(Path(tmp_path), Path(destination))
+        else:
+            replace_with_retry(tmp_path, destination)
+            tmp_path = ""
+    finally:
         if fd is not None:
             os.close(fd)
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+        if tmp_path:
+            _cleanup_write_temp(tmp_path)
 
 
 def _detect_line_ending(raw: bytes, path: str = "") -> str:
@@ -357,7 +381,6 @@ def _read_file_impl(
     base_cwd: str | None = None,
     session_dir: Path | None = None,
 ) -> str:
-    from pathlib import Path
 
     from chrys.foundation.text.encoding import EncodingDetector
     from chrys.foundation.text.tokenizer import TOKEN_UNITS_PER_TOKEN, MixedLanguageTokenizer
@@ -537,8 +560,6 @@ def _view_image_impl(
     session_dir: Path | None = None,
     max_image_bytes: int = MAX_IMAGE_BYTES,
 ) -> list[Content]:
-    from pathlib import Path
-
     missing_base = missing_base_cwd_error(path, base_cwd)
     if missing_base is not None:
         return [Content.from_text(missing_base)]
@@ -763,7 +784,6 @@ def plan_edit_file(
     read_referent: str | None = None,
 ) -> EditFilePlan | FileToolPreviewError:
     """Prepare an ``edit_file`` operation in memory without writing the file."""
-    from pathlib import Path
 
     from chrys.foundation.text.encoding import EncodingDetector
 

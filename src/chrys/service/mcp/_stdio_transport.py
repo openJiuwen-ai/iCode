@@ -486,6 +486,22 @@ async def tolerant_stdio_client(
         await refresh(server.env.values())
         server = server.model_copy(update={"env": {name: substitute(value) for name, value in server.env.items()}})
 
+    def launch(command: str, env: Mapping[str, str] | None) -> contextlib.AbstractContextManager[None]:
+        from chrys.foundation import guard
+
+        def server_paths(paths: list[str] | None) -> list[str]:
+            # Preserve link/.. semantics by joining without lexical normalization.
+            return [os.path.join(server.cwd or ".", os.path.expanduser(path)) for path in paths or () if path]
+
+        return guard.current().launching_configured(
+            command,
+            list(server.args),
+            str(server.cwd) if server.cwd else None,
+            env=env,
+            reads=server_paths(sandbox_read_paths),
+            writes=server_paths(sandbox_write_paths),
+        )
+
     try:
         from mcp.client.stdio import (
             PROCESS_TERMINATION_TIMEOUT,
@@ -505,7 +521,10 @@ async def tolerant_stdio_client(
         stock_server = (
             server.model_copy(update={"env": _inherited_stdio_environment(server.env)}) if inherit_env else server
         )
-        async with stdio_client(stock_server, errlog=errlog) as streams:
+        # Limit this server's paths to creation of its child, not the client's lifetime.
+        async with contextlib.AsyncExitStack() as stack:
+            with launch(stock_server.command, stock_server.env):
+                streams = await stack.enter_async_context(stdio_client(stock_server, errlog=errlog))
             yield streams
         return
 
@@ -519,17 +538,9 @@ async def tolerant_stdio_client(
         env = _inherited_stdio_environment(server.env) if inherit_env else dict(server.env or {})
         command = _past_store_python_stub(server.command, _get_executable_command(server.command), env, server.cwd)
         diagnostics.record_spawn(resolved_executable=_resolve_spawn_executable(command, env), cwd=server.cwd)
-        # The SDK types ``errlog`` as ``TextIO`` but hands it straight to
-        # ``anyio.open_process`` / ``subprocess.Popen(stderr=...)`` on every
-        # platform path, so the ``PIPE`` sentinel is accepted at runtime.
-        from chrys.foundation import guard
-
-        # The person configured this server: under the sandbox it may read its own files.
-        reads = [os.path.expanduser(path) for path in sandbox_read_paths or ()]
-        writes = [os.path.expanduser(path) for path in sandbox_write_paths or ()]
-        with guard.current().launching_configured(
-            command, list(server.args), str(server.cwd) if server.cwd else None, reads=reads, writes=writes
-        ):
+        with launch(command, env):
+            # The SDK annotates errlog as TextIO, but passes it to the subprocess
+            # API which also accepts the PIPE sentinel.
             process = await _create_platform_compatible_process(
                 command=command,
                 args=server.args,

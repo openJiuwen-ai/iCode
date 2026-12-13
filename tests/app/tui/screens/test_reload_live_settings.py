@@ -150,6 +150,13 @@ LIVE_KEYS = (
     ),
     LiveKey("ui.editor.keymap", choose_keymap, lambda session: session.main._editor_mode.value, "vim", "emacs"),
     LiveKey(
+        "approval.baseline_learning_interval_replies",
+        choose_in_panel("approval.baseline_learning_interval_replies"),
+        lambda session: session.app.settings_handle.settings.approval_baseline_learning_interval_replies,
+        1,
+        3,
+    ),
+    LiveKey(
         "ui.approval.defer_while_judging",
         choose_in_panel("ui.approval.defer_while_judging"),
         lambda session: session.main._approval_defer_while_judging(),
@@ -164,7 +171,7 @@ LIVE_KEYS = (
 
 def test_the_table_covers_every_live_setting() -> None:
     assert {live.key for live in LIVE_KEYS} == {key for key, spec in SPECS.items() if spec.apply is Apply.LIVE}
-    assert len(LIVE_KEYS) == 14
+    assert len(LIVE_KEYS) == 15
 
 
 async def on_disk(session: Session, path: Path, key: str, value: Any) -> None:

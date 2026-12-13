@@ -75,6 +75,7 @@ from chrys.foundation.events.types import (
     InvocationCompactionFinished,
     InvocationCompactionStarted,
     InvocationContextPressure,
+    InvocationContextUpdate,
     InvocationEvent,
     InvocationPaused,
     InvocationProgress,
@@ -190,6 +191,7 @@ ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
     "chrys/tool_compacted",
     "chrys/context_compressed",
     "chrys/context_pressure",
+    "chrys/context_update",
     "chrys/sub_agent_invocation_start",
     "chrys/sub_agent_tool_call_start",
     "chrys/sub_agent_tool_call_result",
@@ -1631,6 +1633,20 @@ class ChrysAcpServer:
                 },
             )
             return True
+        if isinstance(event, InvocationContextUpdate):
+            await client.ext_notification(
+                "chrys/context_update",
+                {
+                    "sessionId": event_session_id,
+                    "invocationId": event.origin.invocation_id,
+                    "extensionId": event.extension_id,
+                    "key": event.key,
+                    "version": event.version,
+                    "action": event.action,
+                    "display": event.display,
+                },
+            )
+            return True
         if isinstance(event, InvocationContextPressure):
             await client.ext_notification(
                 "chrys/context_pressure",
@@ -2229,6 +2245,7 @@ class ChrysAcpServer:
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=False,
+                    outcome="error",
                     reason="This ACP client must be updated to handle requests that require human approval.",
                     session_id=event.session_id or session_id,
                 )
@@ -2271,11 +2288,13 @@ class ChrysAcpServer:
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=False,
+                    outcome="cancelled",
                     reason="ACP permission request was cancelled.",
                     session_id=event.session_id or session_id,
                 )
             )
             return
+        offer_session = event.presentation_kind in _SANDBOX_GRANT_KINDS and event.reuse_offer is not None
         request_task = asyncio.create_task(
             client.request_permission(
                 session_id=session_id,
@@ -2294,7 +2313,7 @@ class ChrysAcpServer:
                                 kind="allow_always",
                             )
                         ]
-                        if event.presentation_kind in _SANDBOX_GRANT_KINDS and event.reuse_offer is not None
+                        if offer_session
                         else []
                     ),
                     acp_schema.PermissionOption(
@@ -2306,6 +2325,7 @@ class ChrysAcpServer:
             )
         )
         self._pending_permission_tasks[cancel_key] = request_task
+        approved = False
         try:
             done, _pending = await asyncio.wait(
                 {request_task, cancel_future},
@@ -2314,37 +2334,44 @@ class ChrysAcpServer:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel_future in done:
-                approved = False
+                outcome = "cancelled"
                 reason_text = "ACP permission request was cancelled."
-            elif request_task in done:
+            elif request_task not in done:
+                outcome = "timeout"
+                reason_text = "ACP permission request timed out."
+            else:
                 try:
-                    response = request_task.result()
+                    choice = request_task.result().outcome
                 except asyncio.CancelledError:
-                    approved = False
+                    outcome = "cancelled"
                     reason_text = "ACP permission request failed or was cancelled."
                 else:
-                    allowed = isinstance(response.outcome, acp_schema.AllowedOutcome)
-                    approved = allowed and response.outcome.option_id == _ALLOW_OPTION_ID
-                    if (
-                        allowed
-                        and event.presentation_kind in _SANDBOX_GRANT_KINDS
-                        and event.reuse_offer is not None
-                        and response.outcome.option_id == _ALLOW_SESSION_OPTION_ID
-                    ):
-                        approved, remember = True, "EXACT_SESSION"
-                    if approved:
-                        reason_text = ""
-                    elif isinstance(response.outcome, acp_schema.DeniedOutcome):
+                    if isinstance(choice, acp_schema.DeniedOutcome):
+                        outcome = "cancelled"
                         reason_text = "ACP permission request was cancelled."
+                    elif (
+                        offer_session
+                        and isinstance(choice, acp_schema.AllowedOutcome)
+                        and choice.option_id == _ALLOW_SESSION_OPTION_ID
+                    ):
+                        outcome = "user"
+                        approved = True
+                        remember = "EXACT_SESSION"
+                        reason_text = ""
+                    elif isinstance(choice, acp_schema.AllowedOutcome) and choice.option_id in {
+                        _ALLOW_OPTION_ID,
+                        _REJECT_OPTION_ID,
+                    }:
+                        outcome = "user"
+                        approved = choice.option_id == _ALLOW_OPTION_ID
+                        reason_text = "" if approved else "Rejected by ACP client."
                     else:
-                        reason_text = "Rejected by ACP client."
-            else:
-                approved = False
-                reason_text = "ACP permission request timed out."
+                        outcome = "error"
+                        reason_text = "ACP client returned an unknown permission option."
         except asyncio.CancelledError:
             raise
         except Exception:
-            approved = False
+            outcome = "error"
             reason_text = "ACP permission request failed or was cancelled."
         finally:
             if self._pending_permission_cancels.get(cancel_key) is cancel_future:
@@ -2360,6 +2387,7 @@ class ChrysAcpServer:
             ApprovalResponse(
                 request_id=event.request_id,
                 approved=approved,
+                outcome=outcome,
                 reason=reason_text,
                 session_id=event.session_id or session_id,
                 remember_choice=remember,

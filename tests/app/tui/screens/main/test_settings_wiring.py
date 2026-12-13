@@ -289,6 +289,7 @@ async def test_human_approval_timeout_from_settings_rejects_and_closes_the_real_
         assert responses[0].request_id == "timeout"
         assert responses[0].approved is False
         assert responses[0].reason == "Human approval request timed out."
+        assert responses[0].outcome == "timeout"
         await wait_for(lambda: app.screen is main, pilot=pilot, description="timed-out approval closes")
         assert main._events._approval()._timeouts == {}
         assert main._events._approval().open_dialogs == {}
@@ -337,6 +338,7 @@ async def test_after_a_timeout_the_next_approval_still_delivers_the_users_answer
                 ("expires", False),
                 ("answered", True),
             ]
+            assert [event.outcome for event in responses] == ["timeout", "user"]
             await wait_for(lambda: showing("next"), pilot=pilot, description="third approval is shown")
     finally:
         await bus.unsubscribe(ApprovalResponse, collect)

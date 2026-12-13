@@ -147,8 +147,16 @@ def atomic_copy_file(source: Path, dest: Path) -> None:
     _common_atomic_write_bytes(dest, read_bytes_with_retry(source))
 
 
-def _atomic_write_text(path: Path, payload: str, *, encoding: str = "utf-8") -> bytes:
-    return _common_atomic_write_text(path, payload, encoding=encoding)
+def _atomic_write_text(path: Path, payload: str, *, encoding: str = "utf-8", create_parents: bool = True) -> bytes:
+    if os.name == "nt" and path.name == SESSION_FILE_NAME:
+        # A Windows token can default to a group owner. Approval history verifies
+        # the user SID on the primary checkpoint, including after save and fork.
+        # Support linked session directories without following a linked leaf.
+        target = path.parent.resolve() / path.name
+        return _common_atomic_write_text(
+            target, payload, encoding=encoding, create_parents=create_parents, windows_user_owned=True
+        )
+    return _common_atomic_write_text(path, payload, encoding=encoding, create_parents=create_parents)
 
 
 def dump_session_envelope(envelope: dict[str, Any]) -> str:
@@ -220,7 +228,7 @@ def migrate_session_envelopes(session_dir: Path, *, backup: BackupOriginal, on_r
                 raw, envelope = record
                 require_writable_file(path)
                 backup(path, raw)
-                _common_atomic_write_text(path, dump_session_envelope(envelope), create_parents=False)
+                _atomic_write_text(path, dump_session_envelope(envelope), create_parents=False)
                 changed = True
         except OSError, ValueError, TypeError, RecursionError:
             continue

@@ -15,6 +15,7 @@ from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import UserInjectResult
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import EXECUTION_FAILED_MESSAGE, HistoryMarkerKind
+from chrys.foundation.platform import get_platform
 from chrys.foundation.recovery import RecoveryPersistOutcome
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.event_types import TurnEndReason
@@ -22,6 +23,7 @@ from chrys.orchestration.engine.execution import CurrentRunScope
 from chrys.orchestration.engine.run import sub_agent_coordination as sub_agents
 from chrys.orchestration.engine.run.turn_hooks import TurnHookDispatcher
 from chrys.orchestration.engine.state.machine import Trigger
+from chrys.service.approval.auto_learning import save_counted_reply
 from chrys.service.context.providers.history import PRE_OUTPUT_HISTORY_LEN_STATE_KEY
 from chrys.service.trajectory.preparation import PreparationOutcome
 
@@ -100,6 +102,7 @@ class TurnFinalizer:
 
         if failed:
             self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
+            loaded.bindings.backend.finish_interrupted_context(retained=bool(partial_answer))
             approval_decisions = []
 
         await self._drain_abandoned_injections()
@@ -110,6 +113,9 @@ class TurnFinalizer:
         )
         self._clear_parent_sub_agent_state()
         self._apply_terminal_history_state(failed=failed, interrupted=interrupted)
+        edit, self._turn_state.extension_edit = self._turn_state.extension_edit, None
+        if failed and edit is not None:
+            edit.commit(self._history.state)
         turn_close_cancelled = await self._record_trajectory_turn_finished(failed=failed, interrupted=interrupted)
         response_outcome = "partial"
         drained_scopes: list[str] = []
@@ -197,6 +203,7 @@ class TurnFinalizer:
         self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
         self._persist_history_metadata(approval_decisions=[], metadata_start_index=metadata_start_index, failed=True)
         withdrawn = self._history.remove_trailing_answer()
+        loaded.bindings.backend.cancel_context_delivery()
         # History now holds the pass's loop messages: a checkpoint must not merge copies of them again.
         recorder.reset()
         self._clear_parent_sub_agent_state()
@@ -378,10 +385,36 @@ class TurnFinalizer:
         waited_hook_operation_ids: list[str],
     ) -> bool:
         """Save the session, fire after-turn hooks, then drain turn hooks."""
-        saved = await self._writer.save_current_session()
+        interval = self._settings_handle.settings.approval_baseline_learning_interval_replies
+        # A pause during the save or trajectory flush also invalidates this trigger.
+        paused = self._turn_state.baseline_learner.pause_signal
+        session_id = self._session.session_id
+        due = False
+        if not failed and interval > 0 and session_id is not None:
+            saved, due = await save_counted_reply(
+                self._history.state, session_id, interval, self._writer.save_current_session
+            )
+        else:
+            saved = await self._writer.save_current_session()
         if saved:
             self._turn_state.lease.record_current_run_final_save()
+        # Capture the triggering save before yielding, then let trajectory events flush as usual.
+        checkpoint = self._persistence.checkpoint_for(session_id) if due else None
+        profile = self._current.manifest.active_profile if due else None
         await self._record_trajectory_after_save()
+        if session_id is not None and checkpoint is not None and profile is not None and not paused.is_set():
+            store = self._persistence.state_store
+            if store is not None:
+                try:
+                    self._turn_state.baseline_learner.submit(
+                        get_platform().config_dir,
+                        store.session_dir(session_id),
+                        session_id,
+                        profile,
+                        content_hash=checkpoint.content_hash,
+                    )
+                except Exception:
+                    logger.exception("Could not schedule baseline learning for session %s", session_id)
         with trajectory_scope(self._trajectory_recorder.finished_turn_context()):
             await self._hooks.fire_after_turn(failed=failed)
         if self._session.hook_manager is not None:

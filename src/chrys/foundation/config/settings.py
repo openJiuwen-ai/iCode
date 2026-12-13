@@ -27,6 +27,7 @@ from chrys.foundation.config.coercion import (
     int_coercer,
     invalid,
     optional_int_coercer,
+    render_raw,
     text_coercer,
 )
 from chrys.foundation.config.context import EvalContext
@@ -49,7 +50,7 @@ from chrys.foundation.config.web_values import (
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.locale import SUPPORTED_LOCALES
 from chrys.foundation.platform.paths import real_path
-from chrys.foundation.sandbox.selection import BACKEND_CHOICES, SandboxSelection, select_backend
+from chrys.foundation.sandbox.selection import BACKEND_CHOICES, SandboxSelection, sandbox_paths, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -571,6 +572,23 @@ def _trace_mode_env_coercer() -> Coercer:
     return coerce
 
 
+def _sandbox_paths(raw: object) -> Coerced:
+    """Keep the settings field textual while comparing the same paths the startup guard uses."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return MISSING
+    if not isinstance(raw, (str, list, tuple)):
+        return invalid(raw, CoerceReason.EXPECTED_TEXT)
+    # Warn only about discarded entries. Startup still uses the valid paths,
+    # so changes to those paths must be reported as requiring a restart.
+    discarded: list[object] = []
+    value = "\n".join(sandbox_paths(raw, discarded=discarded))
+    if discarded:
+        return Coerced(
+            status=CoerceStatus.CLAMPED, value=value, raw=render_raw(discarded), reason=CoerceReason.EXPECTED_TEXT
+        )
+    return Coerced(status=CoerceStatus.VALID, value=value)
+
+
 def _theme_coercer() -> Coercer:
     """Coerce a theme name, following a retired built-in name to the one it goes by now.
 
@@ -733,6 +751,10 @@ _LABEL_UI_CHAT_IMAGE_GRAPHICS = msg("settings.ui.chat.image_graphics.label", fal
 _LABEL_UI_EDITOR_KEYMAP = msg("settings.ui.editor.keymap.label", fallback="Editor keymap")
 _LABEL_WORKSPACE_MRU_MAX_ENTRIES = msg(
     "settings.workspace.mru_max_entries.label", fallback="Recent working directories to keep"
+)
+_LABEL_BASELINE_LEARNING_INTERVAL_REPLIES = msg(
+    "settings.approval.baseline_learning_interval_replies.label",
+    fallback="Suggest rules every N saved main replies (0 = off, activate manually)",
 )
 _LABEL_APPROVAL_TIMEOUT_SECONDS = msg(
     "settings.approval.timeout_seconds.label", fallback="Human approval timeout (seconds)"
@@ -1258,6 +1280,19 @@ class Settings:
         ),
     )
 
+    approval_baseline_learning_interval_replies: int = field(
+        default=0,
+        metadata=spec(
+            key="approval.baseline_learning_interval_replies",
+            label=_LABEL_BASELINE_LEARNING_INTERVAL_REPLIES,
+            env="CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES",
+            coerce=int_coercer(minimum=0),
+            apply=Apply.LIVE,
+            group="approval",
+            kind=Kind.INT,
+        ),
+    )
+
     approval_timeout_seconds: int = field(
         default=DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         metadata=spec(
@@ -1780,6 +1815,7 @@ class Settings:
         default="refuse",
         metadata=spec(
             key="sandbox.files.on_unavailable",
+            env="CHRYS_FILE_SANDBOX_ON_UNAVAILABLE",
             label=_LABEL_SANDBOX_ON_UNAVAILABLE,
             coerce=choice_coercer(choices=("refuse", "warn")),
             choices=("refuse", "warn"),
@@ -1794,7 +1830,7 @@ class Settings:
         metadata=spec(
             key="sandbox.files.main.allow_paths",
             label=_LABEL_SANDBOX_MAIN_ALLOW,
-            coerce=text_coercer(),
+            coerce=_sandbox_paths,
             apply=Apply.RESTART,
             group="approval",
             kind=Kind.TEXT,
@@ -1807,7 +1843,7 @@ class Settings:
         metadata=spec(
             key="sandbox.files.commands.allow_paths",
             label=_LABEL_SANDBOX_COMMANDS_ALLOW,
-            coerce=text_coercer(),
+            coerce=_sandbox_paths,
             apply=Apply.RESTART,
             group="approval",
             kind=Kind.TEXT,
@@ -1820,7 +1856,7 @@ class Settings:
         metadata=spec(
             key="sandbox.files.commands.write_paths",
             label=_LABEL_SANDBOX_COMMANDS_WRITE,
-            coerce=text_coercer(),
+            coerce=_sandbox_paths,
             apply=Apply.RESTART,
             group="approval",
             kind=Kind.TEXT,
@@ -1833,7 +1869,7 @@ class Settings:
         metadata=spec(
             key="sandbox.files.floor.extra",
             label=_LABEL_SANDBOX_FLOOR_EXTRA,
-            coerce=text_coercer(),
+            coerce=_sandbox_paths,
             apply=Apply.RESTART,
             group="approval",
             kind=Kind.TEXT,

@@ -38,6 +38,102 @@ LINUX_PRIVATE_ROOTS = ("/home", "/root", "/mnt", "/media", "/run/media")
 MACOS_PRIVATE_ROOTS = ("/Volumes",)
 
 
+# Each process resolves these names against its own home directories.
+BUILTIN_FLOOR = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".config/gcloud",
+    ".config/gh",
+    ".netrc",
+    ".git-credentials",
+    ".password-store",
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Firefox",
+    "Library/Safari",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Arc",
+    "Library/Application Support/Vivaldi",
+    "Library/Application Support/com.operasoftware.Opera",
+    ".mozilla",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/vivaldi",
+    ".config/opera",
+    ".local/share/keyrings",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".gem/credentials",
+    ".pypirc",
+    ".npmrc",
+)
+
+# Startup scripts, program folders and other locations that must stay read-only.
+BUILTIN_WRITE_FLOOR = (
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".config/fish",
+    "Library/LaunchAgents",
+    ".config/systemd",
+    ".config/autostart",
+    ".config/environment.d",
+    ".gitconfig",
+    ".config/git",
+    ".cargo/config",
+    ".cargo/config.toml",
+    ".vimrc",
+    ".config/nvim",
+    ".local/bin",
+    ".cargo/bin",
+    "bin",
+    ".claude",
+    ".codex",
+    ".bash_aliases",
+    ".config/zsh",
+    ".oh-my-zsh",
+    ".tmux.conf",
+    ".vim",
+    ".emacs.d",
+    ".local/lib",
+    ".agents",
+    ".pyenv",
+    ".nvm",
+    "go/bin",
+    ".bun/bin",
+    ".config/pip",
+    ".config/uv",
+    ".ipython",
+    ".gradle/init.d",
+    ".m2/settings.xml",
+    "Library/Application Support/Code/User",
+    ".config/Code/User",
+    ".cursor",
+    ".gemini",
+    ".hgrc",
+    ".config/direnv",
+    ".hammerspoon",
+    "Library/Application Support/iTerm2/Scripts",
+    "Library/Application Support/Cursor/User",
+    ".config/Cursor/User",
+)
+
+
 class ConfineError(RuntimeError):
     """The kernel refused to install a profile, or it did not take effect."""
 
@@ -115,7 +211,17 @@ class Profile:
 
 def real(path: str) -> str:
     """Absolute, symlink-resolved path (missing tails are kept lexically)."""
-    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    # realpath makes relative names absolute itself. Running abspath first
+    # would fold "link/.." before the OS has followed the directory link.
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def is_hard_linked(path: str) -> bool:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink > 1
 
 
 def is_within(path: str, root: str) -> bool:
@@ -130,29 +236,25 @@ def overlaps(a: str, b: str) -> bool:
     return is_within(a, b) or is_within(b, a)
 
 
-def _ids(path: str) -> set[tuple[int, int]]:
-    """(device, inode) of *path* and each of its existing ancestors."""
-    found: set[tuple[int, int]] = set()
-    current = path
-    while True:
-        try:
-            info = os.stat(current)
-        except OSError:
-            pass
-        else:
-            found.add((info.st_dev, info.st_ino))
-        parent = os.path.dirname(current)
-        if parent == current:
-            return found
-        current = parent
-
-
 def _identity(path: str) -> tuple[int, int] | None:
     try:
         info = os.stat(path)
     except OSError:
         return None
     return info.st_dev, info.st_ino
+
+
+def _ids(path: str, identify: Callable[[str], tuple[int, int] | None] = _identity) -> set[tuple[int, int]]:
+    """(device, inode) of *path* and each of its existing ancestors."""
+    found: set[tuple[int, int]] = set()
+    current = path
+    while True:
+        if (identity := identify(current)) is not None:
+            found.add(identity)
+        parent = os.path.dirname(current)
+        if parent == current:
+            return found
+        current = parent
 
 
 def contains_path(parent: str, path: str) -> bool:
@@ -162,13 +264,7 @@ def contains_path(parent: str, path: str) -> bool:
     Use the same conservative macOS spelling rule as the protected floor,
     plus filesystem identities for aliases such as bind mounts.
     """
-    parent, path = real(parent), real(path)
-    if is_within(path, parent):
-        return True
-    if PLATFORM == "macos" and is_within(path.casefold(), parent.casefold()):
-        return True
-    parent_id = _identity(parent)
-    return parent_id is not None and parent_id in _ids(path)
+    return PathRelations().contains(parent, path)
 
 
 def same_or_nested(a: str, b: str) -> bool:
@@ -213,8 +309,18 @@ class PathRelations:
 
     def _ids(self, path: str) -> set[tuple[int, int]]:
         if path not in self._chains:
-            self._chains[path] = _ids(path)
+            # Sibling roots share most of their ancestors. Reuse the same
+            # per-decision identity lookup for each of those directories.
+            self._chains[path] = _ids(path, self._identity)
         return self._chains[path]
+
+    def contains(self, parent: str, path: str) -> bool:
+        """Directional containment with identities shared within this decision."""
+        parent, path = self._real(parent), self._real(path)
+        if is_within(path, parent) or (PLATFORM == "macos" and is_within(path.casefold(), parent.casefold())):
+            return True
+        parent_id = self._identity(parent)
+        return parent_id is not None and parent_id in self._ids(path)
 
     def same_or_nested(self, a: str, b: str) -> bool:
         a, b = self._real(a), self._real(b)

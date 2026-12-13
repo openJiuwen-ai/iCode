@@ -46,6 +46,8 @@ from chrys.foundation.trajectory.metadata import (
     ANALYTICS_ITEM_ID_KEY,
     ensure_analytics_item_id,
     read_analytics_item_id,
+    read_operation_id,
+    stamp_operation_id,
 )
 from chrys.kernel import TOOL_CALL_CONTENT_TYPES, TOOL_RESULT_CONTENT_TYPES, Content, Message
 from chrys.kernel.exchanges import (
@@ -58,6 +60,7 @@ from chrys.kernel.exchanges import (
     pair_results,
 )
 from chrys.kernel.images import is_image_content
+from chrys.service import extension_state
 from chrys.service.agent_middleware.events.tool_events import ToolBatchRecord
 from chrys.service.agent_middleware.injection import ConsumedInjection
 from chrys.service.session.message_metadata import (
@@ -363,6 +366,17 @@ class FreshTurnCleanup:
     retained_other_records: bool = False
 
 
+def _trailing_marker_start(messages: Sequence[Message]) -> int:
+    end = len(messages)
+    while (
+        end
+        and messages[end - 1].additional_properties.get(HistoryMarkerKind.KEY)
+        in HistoryMarkerKind.SESSION_COUNT_EXCLUDED
+    ):
+        end -= 1
+    return end
+
+
 def _user_item_ids(messages: Sequence[Message]) -> tuple[str, ...]:
     """The occurrence ids of the user messages in *messages*, in order."""
     item_ids: list[str] = []
@@ -522,6 +536,23 @@ class SessionHistoryManager:
         """Check if history ends with error/interrupted markers."""
         return self.trailing_status_marker() is not None
 
+    def _trim_turn_tail(self, start: int, *, keep_turn_markers: bool = False) -> tuple[str, ...]:
+        """Apply a fresh-turn or retry edit and keep its extension snapshot in sync."""
+        state = self.state
+        messages = self.messages
+        tail = messages[start:]
+        turns = [m for m in tail if m.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN]
+        retained = turns if keep_turn_markers else []
+        if len(tail) == len(retained):
+            return ()
+
+        removed = _user_item_ids(tail)
+        extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed)
+        messages[start:] = retained
+        if turns and not keep_turn_markers:
+            state["turn_counter"] = max(0, state.get("turn_counter", 0) - len(turns))
+        return removed
+
     def remove_trailing_markers(self) -> None:
         """Remove interrupted/error/awaiting markers and turn markers from end of history.
 
@@ -546,16 +577,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list):
             return
-        # SessionHistoryManager is the sole writer and stores kernel Messages.
-        typed_messages = cast("list[Message]", messages)
-        while typed_messages:
-            chrys_kind = typed_messages[-1].additional_properties.get(HistoryMarkerKind.KEY)
-            if chrys_kind in HistoryMarkerKind.SESSION_COUNT_EXCLUDED:
-                if chrys_kind == HistoryMarkerKind.TURN:
-                    state["turn_counter"] = max(0, state.get("turn_counter", 0) - 1)
-                typed_messages.pop()
-            else:
-                break
+        self._trim_turn_tail(_trailing_marker_start(messages))
 
     # ------------------------------------------------------------------
     # Sub-agent pause marker
@@ -642,13 +664,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list) or not messages:
             return FreshTurnCleanup()
-        end = len(messages)
-        while (
-            end
-            and messages[end - 1].additional_properties.get(HistoryMarkerKind.KEY)
-            in HistoryMarkerKind.SESSION_COUNT_EXCLUDED
-        ):
-            end -= 1
+        end = _trailing_marker_start(messages)
         start = current_turn_start(messages[:end])
         region = messages[start:end]
         has_work = any(
@@ -661,19 +677,11 @@ class SessionHistoryManager:
             for message in region
         )
         if not has_work and not other_records_present and any(opens_turn(message) for message in region):
-            removed_markers = sum(
-                message.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN
-                for message in messages[end:]
-            )
-            removed_item_ids = _user_item_ids(messages[start:])
-            del messages[start:]
-            state["turn_counter"] = max(0, state.get("turn_counter", 0) - removed_markers)
-            return FreshTurnCleanup(retired_previous_turn=True, removed_item_ids=removed_item_ids)
+            return FreshTurnCleanup(retired_previous_turn=True, removed_item_ids=self._trim_turn_tail(start))
 
         # A retry's unanswered guidance belongs to this turn, but is not work
         # for the next prompt to inherit. Keep the opener even when malformed
         # old histories lack its marker.
-        status_start = end
         # Reasoning after an unanswered note belongs to that note. Scan it
         # with the notes, but keep earlier reasoning that followed real work.
         tail = end
@@ -688,14 +696,8 @@ class SessionHistoryManager:
                 tail -= 1
             else:
                 break
-        removed_item_ids = _user_item_ids(messages[end:status_start])
-        state["messages"] = messages[:end] + [
-            message
-            for message in messages[status_start:]
-            if message.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN
-        ]
         return FreshTurnCleanup(
-            removed_item_ids=removed_item_ids,
+            removed_item_ids=self._trim_turn_tail(end, keep_turn_markers=True),
             retained_other_records=not has_work and other_records_present,
         )
 
@@ -1240,6 +1242,10 @@ class SessionHistoryManager:
 
                 err_text = _format_err(content.name, record)
                 result = Content.from_function_result(call_id=original_id, result=err_text)
+                # The repaired result closes this exact call, even when its
+                # paused record was lost or matched by a legacy name.
+                if operation_id := read_operation_id(content.additional_properties):
+                    stamp_operation_id(result.additional_properties, operation_id)
                 if record is not None:
                     record[SUB_AGENT_RESTORE_CONSUMED_KEY] = True
                     metadata = _sub_agent_result_metadata(record)
@@ -1563,7 +1569,7 @@ class SessionHistoryManager:
                 return decision
             return None
 
-        def _approval_for(content: Content, decision: dict[str, str]) -> dict[str, str]:
+        def _apply_approval(content: Content, decision: dict[str, str]) -> None:
             approval: dict[str, str] = {
                 "tool_name": decision.get("tool_name", ""),
                 "status": decision.get("status", ""),
@@ -1573,9 +1579,16 @@ class SessionHistoryManager:
                 approval["call_id"] = decision["call_id"]
             if decision.get("reason"):
                 approval["reason"] = decision["reason"]
+            for key in ("baseline_ids", "baseline_action", "arguments_modified", "authorization"):
+                if decision.get(key):
+                    approval[key] = decision[key]
             if decision.get("grant_ids"):
                 approval["grant_ids"] = decision["grant_ids"]
-            return approval
+            # A user may edit and then reject. Record whether the saved call
+            # actually changed independently of the attempted approval edit.
+            if decision.get("arguments_modified") or decision.get("modified_args"):
+                approval["arguments_replaced"] = "true" if _apply_modified_args(content, decision) else "false"
+            content.additional_properties["_approval"] = approval
 
         def _apply_modified_args(content: Content, decision: dict[str, str]) -> bool:
             raw = decision.get("modified_args")
@@ -1659,8 +1672,7 @@ class SessionHistoryManager:
                     and (content.name or "") == order_decision.get("tool_name")
                     and "_approval" not in content.additional_properties
                 ):
-                    content.additional_properties["_approval"] = _approval_for(content, order_decision)
-                    _apply_modified_args(content, order_decision)
+                    _apply_approval(content, order_decision)
                     _sync_message_approval_from_contents(msg)
                     used_decision_indexes.add(idx)
                     break
@@ -1680,8 +1692,7 @@ class SessionHistoryManager:
                     if decision is None:
                         decision = _pop_fallback(c.name or "")
                     if decision is not None:
-                        c.additional_properties["_approval"] = _approval_for(c, decision)
-                        _apply_modified_args(c, decision)
+                        _apply_approval(c, decision)
                         message_changed = True
             if message_changed:
                 # Preserve the legacy message-level field for existing

@@ -189,6 +189,17 @@ def test_serialize_state_drops_malformed_dict_valued_keys(key: str, malformed: o
     assert key not in restored
 
 
+@pytest.mark.parametrize("malformed", ["not-a-list", 42, {"a": 1}, True])
+def test_serialize_state_drops_malformed_list_valued_keys(malformed: object) -> None:
+    """A corrupted list-valued key degrades to absent instead of crashing or splitting chars."""
+    state = {"messages": [], "compressed_msgs": [], "agent_profile_switches": malformed}
+    data = serialize_state(state)
+    assert "agent_profile_switches" not in data
+
+    restored = deserialize_state({"messages": [], "compressed_msgs": [], "agent_profile_switches": malformed})
+    assert "agent_profile_switches" not in restored
+
+
 def test_serialize_state_without_chrys_mutations() -> None:
     """State without chrys_mutations serializes cleanly (no key added)."""
     state = {

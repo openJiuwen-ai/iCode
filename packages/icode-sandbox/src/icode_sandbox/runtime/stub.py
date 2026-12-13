@@ -12,7 +12,7 @@ fds, and reports the exit status, which the stub then exits with.
 
 Catchable signals are forwarded to the command's process group; if the stub is
 killed outright, the broker sees its socket close and kills the command.
-Started as ``python -I -S stub.py <sock-fd> <spec-json>``.
+Started as ``python -I -S stub.py <sock-fd> <metadata-json> <argv...>``.
 """
 
 # Every import here costs every command iCode runs under the sandbox, so the
@@ -142,7 +142,7 @@ def main() -> int:
         sock,
         {
             "op": "run",
-            "argv": spec["argv"],
+            "argv": sys.argv[3:],
             "program": spec.get("program"),
             "ctty": bool(spec.get("ctty")),
             "cwd": spec.get("cwd"),
