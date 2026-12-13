@@ -547,6 +547,8 @@ def test_safe_readonly_allows_ruff_check_only() -> None:
     assert not is_safe_readonly_command("ruff check --fix src")
     assert not is_safe_readonly_command("ruff check --fix-only src")
     assert not is_safe_readonly_command("ruff check --add-noqa src")
+    assert not is_safe_readonly_command("ruff check --no-cache --no-fix --add-ignore src")
+    assert not is_safe_readonly_command("ruff check --no-cache --no-fix --add-ignore=reason src")
     assert not is_safe_readonly_command("ruff check --output-file report.txt src")
     assert not is_safe_readonly_command("ruff format src")
     assert is_safe_readonly_command("ruff format --check -- src")
