@@ -80,6 +80,7 @@ class _ShellToken:
     quoted: bool = False
     dynamic: bool = False
     home_prefix: bool = False
+    fd_prefix: bool = False
 
 
 _SHELL_OPERATORS = (
@@ -163,10 +164,13 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
     home_prefix = False
     i = 0
 
-    def flush() -> None:
+    def flush(*, before_redirect: bool = False) -> None:
         nonlocal current_quoted, current_dynamic, home_prefix
         if current or current_quoted:
-            tokens.append(_ShellToken("".join(current), current_quoted, current_dynamic, home_prefix))
+            text = "".join(current)
+            # Only unquoted digits touching '<' or '>' form an IO number.
+            fd_prefix = posix and before_redirect and not current_quoted and text.isascii() and text.isdecimal()
+            tokens.append(_ShellToken(text, current_quoted, current_dynamic, home_prefix, fd_prefix))
             current.clear()
             current_quoted = current_dynamic = home_prefix = False
 
@@ -232,7 +236,7 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
             i += 1
             continue
 
-        if not in_single and not in_double:
+        if not in_single and not in_double and not (posix and ch == "\r"):
             if ch in "\r\n":
                 flush()
                 tokens.append(_ShellToken(";"))
@@ -246,7 +250,7 @@ def _operator_tokens(command: str, *, shell_name: str = "") -> list[_ShellToken]
 
             matched_operator = next((op for op in _SHELL_OPERATORS if command.startswith(op, i)), "")
             if matched_operator:
-                flush()
+                flush(before_redirect=matched_operator[0] in "<>")
                 tokens.append(_ShellToken(matched_operator))
                 i += len(matched_operator)
                 continue
