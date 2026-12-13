@@ -77,6 +77,15 @@ def _declaration_site() -> Optional[tuple[str, int]]:
     return None
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class Retry:
     """Retry policy; ``max_attempts`` counts the first execution, and ``backoff`` is in seconds."""
@@ -87,12 +96,7 @@ class Retry:
     def __post_init__(self) -> None:
         if not isinstance(self.max_attempts, int) or isinstance(self.max_attempts, bool) or self.max_attempts < 1:
             raise WorkflowValidationError("Retry.max_attempts must be an int >= 1 (it counts the first execution).")
-        if (
-            isinstance(self.backoff, bool)
-            or not isinstance(self.backoff, (int, float))
-            or not math.isfinite(self.backoff)
-            or self.backoff < 0
-        ):
+        if not _is_finite_number(self.backoff) or self.backoff < 0:
             raise WorkflowValidationError("Retry.backoff must be a finite non-negative number.")
 
 
@@ -366,6 +370,8 @@ class BuilderScope:
             raise WorkflowValidationError("model= must be a non-empty selector or None.", location=name)
         if instructions_suffix is not None and not isinstance(instructions_suffix, str):
             raise WorkflowValidationError("instructions_suffix= must be a str or None.", location=name)
+        if retry is not None and not isinstance(retry, Retry):
+            raise WorkflowValidationError("retry= must be a Retry instance or None.", location=name)
         return self._state.add_node(
             NodeDefinition(
                 node_id=name,
@@ -395,6 +401,8 @@ class BuilderScope:
         Timeout is in seconds per attempt, or None for no deadline.
         """
         _check_name(name)
+        if retry is not None and not isinstance(retry, Retry):
+            raise WorkflowValidationError("retry= must be a Retry instance or None.", location=name)
         arity, is_async = _callable_shape(
             fn,
             what=f"python node {name!r} body (value: WorkflowValue[, ctx: NodeContext])",
@@ -679,7 +687,7 @@ def _check_name(name: Any) -> None:
 def _check_timeout(timeout: Any, name: str) -> Optional[float]:
     if timeout is None:
         return None
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+    if not _is_finite_number(timeout) or timeout <= 0:
         raise WorkflowValidationError("timeout must be a finite positive number or None.", location=name)
     return float(timeout)
 
