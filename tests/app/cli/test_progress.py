@@ -910,3 +910,15 @@ def test_a_cancelled_node_shows_the_answer_text_it_held_before_its_state() -> No
     progress.handle(_node("cancelled", "fix", at=1))
 
     assert _lines(buffer) == ["▸ [fix] running", "  [fix] Writing the fix.", "· [fix] cancelled"]
+
+
+def test_extension_progress_keeps_context_out_of_the_answer():
+    from chrys.foundation.events.types import InvocationContextUpdate
+    from chrys.orchestration.session_host import allows_headless_event
+
+    progress, buffer = _turn()
+    for display in (None, "1 pending"):
+        event = InvocationContextUpdate(origin=TURN, extension_id="tracker", display=display)
+        assert allows_headless_event(event)
+        progress.handle(event)
+    assert _lines(buffer) == ["tracker · 1 pending"]

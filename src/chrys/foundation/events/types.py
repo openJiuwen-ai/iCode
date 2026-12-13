@@ -1140,6 +1140,18 @@ class CompactionFinished(Event):
 
 
 @dataclass
+class InvocationContextUpdate(InvocationEvent):
+    """A newly delivered extension version. Never includes the model-only body."""
+
+    agent_name: str = ""
+    extension_id: str = ""
+    key: str = ""
+    version: int = 0
+    action: str = ""
+    display: str | None = None
+
+
+@dataclass
 class InvocationContextPressure(InvocationEvent):
     """Phase 4 disabled after its attempt/progress/spend breaker tripped."""
 

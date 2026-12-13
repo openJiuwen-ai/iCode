@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from chrys.extensions import HistoryChange, ModelReply, ObservedCall, ObservedResult, UserInput
+from chrys.extensions import HistoryChange, ModelReply, ModelRequest, ObservedCall, ObservedResult, UserInput
 from chrys.foundation.hosted_tools import normalize_hosted_tool_status
 from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryMarkerKind
 from chrys.foundation.models.invocations import current_invocation_origin
@@ -33,7 +33,7 @@ from chrys.service.llm.reasoning_display import readable_reasoning
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from chrys.extensions import Observation, ObserverDeclaration
+    from chrys.extensions import ContextState, Observation, ObserverDeclaration, RequestMessage
     from chrys.kernel import ChatResponse, Content, Message
     from chrys.service.agent_middleware.events.hosted_tools import HostedToolView
     from chrys.service.extension_runtime import BoundRuntime
@@ -166,6 +166,38 @@ class ExtensionEvents:
             return None
         finally:
             self._budget -= loop.time() - started
+
+    @property
+    def producers(self) -> tuple[str, ...]:
+        return tuple(
+            bound.extension_id for bound in self._instances if any(c.event is ModelRequest for c in bound.observers)
+        )
+
+    async def request(
+        self, messages: tuple[RequestMessage, ...], incremental: bool, states: dict[str, tuple[ContextState, ...]]
+    ) -> list[tuple[str, Any]]:
+        origin = current_invocation_origin.get()
+        if origin is None or origin.kind == "side_question":
+            return []
+        await self.flush_changes()
+        self._start_step()
+        results = []
+        async with self._lock:
+            identity = new_analytics_id()
+            for bound, instance in self._instances.items():
+                for callback in bound.observers:
+                    if callback.event is ModelRequest:
+                        context = replace(
+                            bound.context,
+                            invocation_type=origin.kind,
+                            invocation_id=origin.invocation_id,
+                            runtime=instance,
+                        )
+                        event = ModelRequest(
+                            context, identity, self.version, messages, incremental, states.get(bound.extension_id, ())
+                        )
+                        results.append((bound.extension_id, await self._invoke(bound, callback, event)))
+        return results
 
     async def restore(self, record: dict[str, Any]) -> None:
         self.history = extension_state.EventHistory.load(record)

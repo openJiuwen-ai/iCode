@@ -4699,6 +4699,21 @@
         ["awaitable", "await super().before_run(agent=agent, session=session, context=context, state=state)", "unresolved"]
       ]
     },
+    "chrys.service.extension_context": {
+      "DynamicContext._notify": [
+        ["awaitable", "await self.publish(InvocationContextUpdate(origin=self.origin, session_id=self.origin.session_id, agent_name=self.agent_name, extension_id=target.extension, key=target.key, version=target.version, action=placement.action, display=target.display if placement.action == 'update' else None))", "unresolved"]
+      ],
+      "DynamicContext._refresh": [
+        ["awaitable", "await events.request(snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()})", "unresolved"]
+      ],
+      "DynamicContext.accepted": [
+        ["timeout", "async with asyncio.timeout(2)", "unresolved"],
+        ["wrapper", "await self._notify(projection)", "unresolved", "chrys.service.extension_context.DynamicContext._notify"]
+      ],
+      "DynamicContext.collect": [
+        ["wrapper", "await self._refresh(self.events, plan, messages, targets)", "unresolved", "chrys.service.extension_context.DynamicContext._refresh"]
+      ]
+    },
     "chrys.service.extension_events": {
       "ExtensionEvents._emit": [
         ["sync_primitive", "async with self._lock", "unresolved"],
@@ -4736,6 +4751,11 @@
         ["wrapper", "await self.flush_changes()", "unresolved", "chrys.service.extension_events.ExtensionEvents.flush_changes"],
         ["wrapper", "await self._emit(ModelReply, event_id=reply_id, text=''.join(text), reasoning=tuple(reasoning), summaries=tuple(summaries), calls=tuple(calls), fallback=fallback.text if fallback else None)", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"],
         ["wrapper", "await self._emit(ObservedResult, call=call, executed_arguments=None, text=view.result_text, status={'completed': 'success', 'failed': 'failed', 'interrupted': 'interrupted'}.get(status, 'unknown'), exit_code=view.metadata.get('exit_code'))", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
+      ],
+      "ExtensionEvents.request": [
+        ["wrapper", "await self.flush_changes()", "unresolved", "chrys.service.extension_events.ExtensionEvents.flush_changes"],
+        ["sync_primitive", "async with self._lock", "unresolved"],
+        ["wrapper", "await self._invoke(bound, callback, event)", "unresolved", "chrys.service.extension_events.ExtensionEvents._invoke"]
       ],
       "ExtensionEvents.restore": [
         ["wrapper", "await self.change('rebuild', reset=True)", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"],

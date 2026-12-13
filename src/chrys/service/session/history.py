@@ -1569,7 +1569,7 @@ class SessionHistoryManager:
                 return decision
             return None
 
-        def _approval_for(content: Content, decision: dict[str, str]) -> dict[str, str]:
+        def _apply_approval(content: Content, decision: dict[str, str]) -> None:
             approval: dict[str, str] = {
                 "tool_name": decision.get("tool_name", ""),
                 "status": decision.get("status", ""),
@@ -1584,7 +1584,11 @@ class SessionHistoryManager:
                     approval[key] = decision[key]
             if decision.get("grant_ids"):
                 approval["grant_ids"] = decision["grant_ids"]
-            return approval
+            # A user may edit and then reject. Record whether the saved call
+            # actually changed independently of the attempted approval edit.
+            if decision.get("arguments_modified") or decision.get("modified_args"):
+                approval["arguments_replaced"] = "true" if _apply_modified_args(content, decision) else "false"
+            content.additional_properties["_approval"] = approval
 
         def _apply_modified_args(content: Content, decision: dict[str, str]) -> bool:
             raw = decision.get("modified_args")
@@ -1668,8 +1672,7 @@ class SessionHistoryManager:
                     and (content.name or "") == order_decision.get("tool_name")
                     and "_approval" not in content.additional_properties
                 ):
-                    content.additional_properties["_approval"] = _approval_for(content, order_decision)
-                    _apply_modified_args(content, order_decision)
+                    _apply_approval(content, order_decision)
                     _sync_message_approval_from_contents(msg)
                     used_decision_indexes.add(idx)
                     break
@@ -1689,8 +1692,7 @@ class SessionHistoryManager:
                     if decision is None:
                         decision = _pop_fallback(c.name or "")
                     if decision is not None:
-                        c.additional_properties["_approval"] = _approval_for(c, decision)
-                        _apply_modified_args(c, decision)
+                        _apply_approval(c, decision)
                         message_changed = True
             if message_changed:
                 # Preserve the legacy message-level field for existing

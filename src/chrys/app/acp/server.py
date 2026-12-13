@@ -75,6 +75,7 @@ from chrys.foundation.events.types import (
     InvocationCompactionFinished,
     InvocationCompactionStarted,
     InvocationContextPressure,
+    InvocationContextUpdate,
     InvocationEvent,
     InvocationPaused,
     InvocationProgress,
@@ -183,6 +184,7 @@ ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
     "chrys/tool_compacted",
     "chrys/context_compressed",
     "chrys/context_pressure",
+    "chrys/context_update",
     "chrys/sub_agent_invocation_start",
     "chrys/sub_agent_tool_call_start",
     "chrys/sub_agent_tool_call_result",
@@ -1604,6 +1606,20 @@ class ChrysAcpServer:
                     **compressed_context_payload(
                         event.compressed_context_id, event.summary, event.freed_messages, event.turn_range, event.source
                     ),
+                },
+            )
+            return True
+        if isinstance(event, InvocationContextUpdate):
+            await client.ext_notification(
+                "chrys/context_update",
+                {
+                    "sessionId": event_session_id,
+                    "invocationId": event.origin.invocation_id,
+                    "extensionId": event.extension_id,
+                    "key": event.key,
+                    "version": event.version,
+                    "action": event.action,
+                    "display": event.display,
                 },
             )
             return True

@@ -11,6 +11,7 @@ enable it get what it declares, each an ``async def`` function:
 - ``@extension.context``: context the agent reads, asked for once per turn
   with a ``TurnContext``.
 - ``@extension.runtime``: an optional instance shared by tools, contexts and observers.
+- ``@extension.before_model``: scoped context updates computed for the next model request.
 - ``@extension.before_tool`` / ``@extension.after_tool``: hooks that see each
   tool call iCode runs for the agent (a ``ToolCall``) before it runs, to refuse
   or change it, and after, to read or change its result (a ``ToolResult``).
@@ -39,18 +40,24 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar, get_args, get_origin, overload
 
 __all__ = [
+    "ContextState",
+    "ContextUpdate",
     "Extension",
     "HistoryChange",
     "InvocationType",
     "ModelReply",
+    "ModelRequest",
     "ObservedCall",
     "ObservedResult",
+    "RequestMessage",
+    "RequestResult",
     "ToolCall",
     "ToolContext",
     "ToolError",
     "ToolResult",
     "TurnContext",
     "UserInput",
+    "withdraw",
 ]
 
 InvocationType = Literal["turn", "sub_agent", "workflow_node", "side_question"]
@@ -311,6 +318,8 @@ class ObservedCall:
     """JSON text supplied by the model, including malformed proposals."""
     hosted: bool = False
     discarded: bool = False
+    replay_arguments: str | None = None
+    """JSON from approval-edited history. In that case the original arguments are unavailable."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +348,64 @@ class HistoryChange(Observation):
     reason: str
     invalidated_ids: tuple[str, ...] = ()
     reset: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RequestResult:
+    call_id: str
+    execution_id: str | None
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class RequestMessage:
+    role: str
+    source: str
+    text: str
+    calls: tuple[ObservedCall, ...] = ()
+    results: tuple[RequestResult, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ContextState:
+    key: str
+    version: int
+    text: str | None
+    visible_version: int | None
+    confirmed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRequest(Observation):
+    """An immutable input snapshot before compaction, excluding internal reminders and compaction summaries."""
+
+    messages: tuple[RequestMessage, ...]
+    incremental: bool
+    states: tuple[ContextState, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ContextUpdate:
+    """Replace one key. Only display is eligible for presentation to the user."""
+
+    key: str
+    text: str | None
+    display: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", self.key):
+            raise ValueError("Context keys require 1 to 64 letters, digits, dots, underscores or hyphens.")
+        if self.text is not None and (not isinstance(self.text, str) or not self.text.strip()):
+            raise ValueError("Context text must be non-empty. Use withdraw(key) to remove it.")
+        if self.display is not None and (
+            not isinstance(self.display, str) or len(self.display) > 160 or not self.display.isprintable()
+        ):
+            raise ValueError("Context display must be one printable line of at most 160 characters.")
+
+
+def withdraw(key: str) -> ContextUpdate:
+    """Explicitly retire the active version of this extension's key."""
+    return ContextUpdate(key, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +455,19 @@ class Extension:
     ) -> Any:
         """Register an async observer taking a UserInput."""
         return self._observe(UserInput, func, timeout)
+
+    def before_model(
+        self,
+        func: Callable[
+            [ModelRequest], Awaitable[ContextUpdate | list[ContextUpdate] | tuple[ContextUpdate, ...] | None]
+        ]
+        | None = None,
+        /,
+        *,
+        timeout: float = 2.0,
+    ) -> Any:
+        """Return updates for this input version. Returning None preserves current targets."""
+        return self._observe(ModelRequest, func, timeout)
 
     def after_model(
         self, func: Callable[[ModelReply], Awaitable[None]] | None = None, /, *, timeout: float = 2.0

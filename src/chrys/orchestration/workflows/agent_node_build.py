@@ -616,6 +616,7 @@ async def _build_kernel_node(
         recipe=recipe,
     )
     backend = KernelConversation(
+        emitter=callbacks.emitter,
         owner=conversation,
         session=session,
         attempts=attempts,

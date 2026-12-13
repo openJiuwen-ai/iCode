@@ -98,6 +98,7 @@ from chrys.foundation.events.types import (
     InvocationContentDelta,
     InvocationContentFinished,
     InvocationContextPressure,
+    InvocationContextUpdate,
     InvocationMessage,
     InvocationPaused,
     InvocationProgress,
@@ -125,7 +126,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.hosted_tools import HostedToolStatus, normalize_hosted_tool_status
 from chrys.foundation.i18n import DisplayBlock, MessageRef, msg
-from chrys.foundation.i18n.formatting import format_message
+from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.text.draft_references import image_labels_to_paths
@@ -2023,6 +2024,15 @@ class BackendEventHandler:
         source_label = "auto" if event.source == "auto" else "agent"
         event_key = f"ContextCompressed:{event.source}" if event.source == "auto" else "ContextCompressed"
         s.debug(event_key, f"-{event.freed_messages:,} messages ({source_label})")
+
+    async def on_context_update(self, event: InvocationContextUpdate) -> None:
+        if not event.display or event.origin.root.kind != "turn":
+            return
+        line = f"{event.extension_id} · {event.display}"
+        if event.origin.kind == "sub_agent":
+            name = sanitize_legacy_scalar(event.agent_name) or event.origin.invocation_id
+            line = f"{name} · {line}"
+        await self._ui().add_system(line)
 
     async def on_context_pressure(self, event: InvocationContextPressure) -> None:
         """Surface a Phase-4 breaker trip instead of silently losing compaction."""

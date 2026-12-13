@@ -202,6 +202,31 @@ async def open_cache(ctx: ToolContext) -> Cache:
 
 必需的工具钩子初始化失败时，宿主会保留上次有效的扩展快照。下次成功激活时，`on_history_change` 会通知扩展这段时间内撤回的输入和回复。重试时，`on_user_input` 会先补发仍在历史中且未通知过的输入，再发送新的补充说明。
 
+### 在下一次模型请求前更新上下文
+
+`before_model` 在本轮追加输入已接纳、工具批次已结束后读取压缩前的只读消息。它也会在首次请求和收尾请求前运行。以下示例按工具输出约定保留最近的失败信息，无需额外调用模型。
+
+```python
+from chrys.extensions import ContextUpdate, Extension, ModelRequest, withdraw
+
+extension = Extension()
+
+@extension.before_model
+async def track_tests(request: ModelRequest):
+    for message in reversed(request.messages):
+        for result in reversed(message.results):
+            if result.text.startswith("FAILED "):
+                return ContextUpdate("tests", result.text[:500], "Tests failed")
+            if result.text == "All tests passed":
+                return withdraw("tests")
+```
+
+`request.messages` 提供消息来源、正文、工具提议和结果，可按 `execution_id` 关联。内部提醒和宿主生成的压缩摘要不会进入快照。审批修改覆盖历史中的原始提议后，快照用 `call.replay_arguments` 提供保存的 JSON，`call.arguments` 为 `None`。需要原始提议时，在 `after_model` 中记录。`incremental` 表示本次只发送增量。需要跟踪完整状态时，在 `on_tool_result` 中更新 `request.context.runtime` 对应的实例。
+
+返回单个更新、列表或元组。返回 `None` 保留原目标，`withdraw(key)` 显式撤回。key 在扩展内独立，限 1–64 个英文字母、数字、点、下划线或连字符。每条正文最多 4,000 token，空间不足时可能延后投递。`request.states` 只列出本扩展的目标版本、正文、当前可见版本和确认状态。相同输入的透明重试复用本次采集结果。
+
+可选的 `display` 最多 160 个可打印字符。新版本送达后，聊天界面显示这一行，省略时静默。TUI 会在子智能体的提示前标明其名称。无头事件 `InvocationContextUpdate` 和 ACP 通知 `chrys/context_update` 包含来源、key、版本、动作和展示文案，均不携带正文。重放已投递的版本不会重复通知。
+
 ### 示例：搜索团队的问题跟踪系统
 
 下面的 `tracker.py` 从环境变量读取令牌，在工作线程中请求 Web API，并将常见错误转换为模型可理解的 `ToolError`（使用时替换为实际接口与字段）：

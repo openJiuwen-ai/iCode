@@ -385,6 +385,20 @@ def test_importing_the_sdk_loads_no_other_icode_module() -> None:
     assert loaded.strip() == "['chrys', 'chrys.extensions']"
 
 
+def test_context_update_keys_text_and_presentation() -> None:
+    from chrys.extensions import ContextUpdate, withdraw
+
+    assert withdraw("results.1") == ContextUpdate("results.1", None)
+    for key in ("", "a/b", "a" * 65):
+        with pytest.raises(ValueError):
+            ContextUpdate(key, "status")
+    with pytest.raises(ValueError):
+        ContextUpdate("test", " ")
+    for display in ("line\nbreak", "x" * 161, "a\x1bb"):
+        with pytest.raises(ValueError):
+            ContextUpdate("test", "status", display)
+
+
 def test_runtime_factory_validation_and_injection(tmp_path: Path) -> None:
     extension = Extension()
 

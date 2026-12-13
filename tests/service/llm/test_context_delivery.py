@@ -463,9 +463,24 @@ async def test_interrupted_stream_keeps_only_retained_origin(retained):
         assert not position.confirmed and position.occurrence == snapshots[0].messages[-1].occurrence_id
     else:
         assert ledger == Ledger()
+    from chrys.foundation.models.invocations import InvocationOrigin
+    from chrys.service.extension_context import DynamicContext
+
+    notifications = []
+
+    async def publish(event):
+        notifications.append(event)
+
+    class Replay(DynamicContext):
+        async def collect(self, plan, messages):
+            return plan
+
+    delivery.source = Replay(None, InvocationOrigin("turn", "s", "turn", None), publish)
     replay = await _send(session, [*raw, _user("next")])
     assert sum("fail-A" in str(item) for item in replay) == int(retained)
     assert all(p.confirmed for p in Ledger.load(session.state["chrys_history"]).placements)
+    await _send(session, [*raw, _user("again")])
+    assert [(event.key, event.version) for event in notifications] == [("latest", 1)] * int(retained)
 
 
 async def test_unknown_prefix_cannot_silently_drop_a_withdrawal():

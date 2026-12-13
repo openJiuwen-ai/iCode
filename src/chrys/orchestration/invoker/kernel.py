@@ -29,7 +29,9 @@ from chrys.foundation.retry import HistorySnapshot
 from chrys.foundation.tool_result_metadata import tool_output_flags
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.kernel import AgentResponse, AgentSession, LoopRecorder
+from chrys.kernel.context_delivery import STATE_KEY, ContextDelivery
 from chrys.kernel.observation import current_observer, deliver_accepted
+from chrys.service.extension_context import DynamicContext
 from chrys.service.extension_runtime import current_extension_scope
 from chrys.service.tools.background import TaskScope, current_scope
 
@@ -53,12 +55,13 @@ from .contracts import (
     validate_request,
 )
 from .evidence import UNKNOWN_COUNT, Completeness, Count, PassEvidence, hosted_count
-from .origin import current_invocation_origin, invocation_routing_key
+from .origin import BoundEmitter, current_invocation_origin, invocation_routing_key
 from .resources import Conversation, PassResources
 from .usage import PassUsageProbe
 
 if TYPE_CHECKING:
     from chrys.service.context.compaction import UnifiedContextStrategy
+    from chrys.service.extension_events import ExtensionEvents
 
 
 class KernelPassObserver(Protocol):
@@ -123,6 +126,8 @@ class KernelConversation:
         start_hooks: tuple[Callable[[], None], ...],
         failure_disposition: FailureDisposition,
         parent_validity: ExecutionValidity | None = None,
+        emitter: Callable[[], BoundEmitter] | None = None,
+        agent_name: str = "",
     ) -> None:
         self.owner = owner
         self.session = session
@@ -139,6 +144,9 @@ class KernelConversation:
         self._start_hooks = start_hooks
         self._failure_disposition = failure_disposition
         self._parent_validity = parent_validity
+        self._emitter = emitter
+        self._agent_name = agent_name
+        self._extension_delivery: ContextDelivery | None = None
         self._active: _ActivePass | None = None
         self._generation = 0
         self._ordinals: dict[str, int] = {}
@@ -300,6 +308,21 @@ class KernelConversation:
     def clear_response_continuation(self) -> None:
         self.session.clear_response_continuation()
 
+    def _bind_context(self, origin: InvocationOrigin, events: ExtensionEvents | None) -> ContextDelivery | None:
+        if self._emitter is None or origin.kind == "side_question":
+            return None
+        delivery = self.session.context_delivery
+        if delivery is not self._extension_delivery:
+            # A host-supplied delivery owns its fixed targets independently.
+            return None
+        if delivery is None:
+            # Reopened history may need a withdrawal even with no active extensions.
+            if not (events and events.producers) and STATE_KEY not in self.session.state.get("chrys_history", {}):
+                return None
+            delivery = self.session.context_delivery = self._extension_delivery = ContextDelivery()
+        delivery.source = DynamicContext(events, origin, self._emitter().publish, agent_name=self._agent_name)
+        return delivery
+
     def finish_interrupted_context(self, *, retained: bool) -> None:
         if self.session.context_delivery is not None:
             self.session.context_delivery.finish_interrupted(self.session, retained=retained)
@@ -393,6 +416,7 @@ class KernelConversation:
         error: Exception | None = None
         cancellation: asyncio.CancelledError | None = None
         usage_probe = PassUsageProbe()
+        dynamic: ContextDelivery | None = None
         try:
             try:
                 try:
@@ -403,6 +427,7 @@ class KernelConversation:
                         history = self.history_state.get("messages", ())
                         await deliver_accepted(events.begin(request.messages, history=history))
                     if active.cause is None:
+                        dynamic = self._bind_context(request.origin, events)
                         run_kwargs = self._run_kwargs()
                         middleware = run_kwargs.get("middleware")
                         # Keep the kwargs identity: continuation observers are
@@ -520,6 +545,8 @@ class KernelConversation:
             current_invocation_origin.reset(origin_token)
             if scope is not None:
                 scope.running = False
+            if dynamic is not None:
+                dynamic.source = None
             current_observer.reset(observer_token)
             tool_output_flags.reset(output_token)
             current_extension_scope.reset(extension_token)

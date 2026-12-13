@@ -297,6 +297,8 @@ class KernelSubAgentPolicy:
         )
 
         self.backend = KernelConversation(
+            emitter=lambda: self._emitter,
+            agent_name=self._agent_name,
             owner=conversation,
             session=session,
             attempts=self._attempts,

@@ -202,6 +202,31 @@ Retry keeps the original input. When a new turn removes unanswered input, `on_hi
 
 If a required tool hook fails to initialize, the host preserves the last valid extension snapshots. On the next successful activation, `on_history_change` reports any inputs or replies withdrawn in the meantime. When a retry proceeds, `on_user_input` delivers any retained inputs the extension missed before the new retry note.
 
+### Update context before the next model request
+
+`before_model` sees a read-only snapshot before compaction, after any tool batch and additional input. It also runs for the first request and the final wrap-up. This example tracks the most recent failure using a tool's output conventions without calling another model.
+
+```python
+from chrys.extensions import ContextUpdate, Extension, ModelRequest, withdraw
+
+extension = Extension()
+
+@extension.before_model
+async def track_tests(request: ModelRequest):
+    for message in reversed(request.messages):
+        for result in reversed(message.results):
+            if result.text.startswith("FAILED "):
+                return ContextUpdate("tests", result.text[:500], "Tests failed")
+            if result.text == "All tests passed":
+                return withdraw("tests")
+```
+
+`request.messages` includes sources, text, tool proposals and results. Match calls and results by `execution_id`. The snapshot excludes internal reminders and host-generated compaction summaries. If an approval edit replaced the original proposal in history, the snapshot puts the saved JSON in `call.replay_arguments` and sets `call.arguments` to `None`. Capture the original proposal in `after_model` if you need it. When `incremental` is true, the request carries only a delta. To track state across deltas, update the shared runtime in `on_tool_result`.
+
+Return one update, a list or a tuple. Returning `None` keeps existing targets. Call `withdraw(key)` to retire one. Each extension owns its keys, which accept 1–64 ASCII letters, digits, dots, underscores or hyphens. Each body can use up to 4,000 tokens. Delivery may wait for room. Read `request.states` for your extension's target versions, text, visible versions and confirmations. Transparent retries of the same input reuse the collected updates.
+
+The optional `display` accepts up to 160 printable characters. Chat shows one line on delivery and stays silent when it is omitted. The TUI prefixes a sub-agent’s update with its name. The headless `InvocationContextUpdate` event and ACP `chrys/context_update` notification include the source, key, version, action and display, with no model-only body. Replaying a delivered version emits no duplicate notice.
+
 ### Example: search your team's issue tracker
 
 This `tracker.py` example reads a token from the environment, calls an HTTP API in a worker thread, and converts errors into `ToolError` messages (replace the URL and fields with your own):

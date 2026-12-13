@@ -105,13 +105,26 @@ async def check(call):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_observed_proposal_dispatch_and_result(make_pipeline_ctx, monkeypatch, stream):
-    install_file_extension(monkeypatch, "observe", _SOURCE)
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_observed_proposal_dispatch_and_result(make_pipeline_ctx, monkeypatch, stream, reopen):
+    install_file_extension(
+        monkeypatch,
+        "observe",
+        _SOURCE
+        + """
+requests = []
+
+@extension.before_model
+async def observe_request(request):
+    requests.append(request)
+""",
+    )
     ctx = await make_pipeline_ctx(
         [
             MockResponse(tool_calls=[("acme_echo", "c1", {"value": "first"})]),
             MockResponse(tool_calls=[("acme_echo", "c2", {"value": "second"})]),
             MockResponse(text="done", chunk_size=1, reasoning_text="visible"),
+            MockResponse(text="next"),
         ],
         extensions=["observe"],
         stream=stream,
@@ -122,7 +135,9 @@ async def test_observed_proposal_dispatch_and_result(make_pipeline_ctx, monkeypa
         ApprovalResponse(request_id=first.request_id, approved=True, modified_args={"value": "edited"})
     )
     _, second = await wait_for_event(ctx.events, ApprovalRequest, min_count=2, timeout=ENGINE_TURN_TIMEOUT)
-    await ctx.bus.publish(ApprovalResponse(request_id=second.request_id, approved=False))
+    await ctx.bus.publish(
+        ApprovalResponse(request_id=second.request_id, approved=False, modified_args={"value": "discarded"})
+    )
     await wait_for_idle(ctx)
     events = _module().events
     assert len({e.event_id for e in events}) == len({e.history_version for e in events}) == 6
@@ -135,6 +150,18 @@ async def test_observed_proposal_dispatch_and_result(make_pipeline_ctx, monkeypa
     assert next_model.calls == (denied.call,)
     assert denied.status == "rejected" and denied.executed_arguments is None
     assert final.text == "done" and final.reasoning == ("visible",)
+    assert _module().requests[1].messages[-2].calls == model.calls
+    if reopen:
+        from chrys.foundation.events.types import SessionNew
+
+        await ctx.bus.publish(SessionNew(), raise_handler_errors=True)
+        await ctx.engine.on_session_restore(SessionRestore(session_id=ctx.session_id, require_leave_confirmation=False))
+    await ctx.send_message("next")
+    edited, unchanged = [call for msg in _module().requests[-1].messages for call in msg.calls]
+    assert edited.execution_id == result.call.execution_id
+    assert edited.arguments is None
+    assert json.loads(edited.replay_arguments) == {"value": "edited"}
+    assert unchanged == denied.call
 
 
 async def test_interrupt_is_observed_after_dispatch(make_pipeline_ctx, monkeypatch):
@@ -334,7 +361,17 @@ async def test_filtered_duplicate_proposal_never_gets_an_interrupted_result(make
     install_file_extension(
         monkeypatch,
         "observe",
-        _SOURCE,
+        _SOURCE
+        + """
+from chrys.extensions import ContextUpdate
+proposals = []
+
+@extension.before_model
+async def track(event):
+    if any(message.results for message in event.messages):
+        proposals.extend(call for message in event.messages for call in message.calls)
+        return ContextUpdate("status", "finished once")
+""",
     )
     ctx = await make_pipeline_ctx(
         [MockResponse(tool_calls=[("acme_wait", "a", {}), ("acme_wait", "a", {})]), MockResponse(text="done")],
@@ -346,6 +383,8 @@ async def test_filtered_duplicate_proposal_never_gets_an_interrupted_result(make
     _, reply, result, final = _module().events
     assert reply.calls[0] == result.call and result.status == "success"
     assert reply.calls[1].discarded
+    assert tuple(_module().proposals) == reply.calls
+    assert "finished once" in ctx.mock_client.call_history[1][0][-1].text
     assert final.text == "done"
 
 

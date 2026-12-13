@@ -36,6 +36,9 @@ pytestmark = CI_LINUX_ONLY
 
 
 _EXCHANGE_WALKER_ALLOWLIST = {
+    # The SDK projects one message at a time and compares snapshots for retries.
+    # It preserves execution IDs verbatim. ContextPlan owns boundaries and pairing.
+    (Path("src/chrys/service/extension_context.py"), "_RequestSnapshot.capture"),
     # Annotation-occurrence scanner: walks persisted group-annotation runs, not
     # exchanges; result classification only delimits occurrence ends.
     (Path("src/chrys/kernel/compaction.py"), "_partial_tool_call_groups"),
