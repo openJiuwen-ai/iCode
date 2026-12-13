@@ -38,7 +38,8 @@ def _stores(config_dir: Path, session: str | None, *, shared_only: bool) -> list
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog=f"{APP_COMMAND} approval", description="Manage explicitly remembered approvals."
+        prog=f"{APP_COMMAND} approval",
+        description="Manage remembered approvals. Use 'approval baseline --help' for personalized rules.",
     )
     parser.add_argument(
         "action", nargs="?", choices=["list", "revoke", "clear"], default="list", help="What to do (default: list)"
@@ -54,6 +55,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    actual = argv if argv is not None else sys.argv[1:]
+    if actual[:1] == ["baseline"]:
+        from chrys.app.cli.approval_baselines import main as baseline_main
+
+        return baseline_main(actual[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if (args.action == "revoke") != bool(args.id):

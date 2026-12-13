@@ -21,11 +21,11 @@ from chrys.app.tui.screens.main.dialog_controllers import ApprovalQueueControlle
 from chrys.foundation.events.types import (
     ApprovalCancelled,
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     SetApprovalMode,
     UserMessage,
 )
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.tool_kinds import KIND_SKILL
 from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
@@ -330,15 +330,8 @@ class _DeferringApprovalPort:
     def update_tool_args(self, call_id: str, args: dict[str, Any]) -> None:
         self.surfaced.append(f"args {call_id}")
 
-    def handle_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> None:
-        self.surfaced.append(f"response {request_id}")
+    def handle_approval_response(self, response: ApprovalResponse) -> None:
+        self.surfaced.append(f"response {response.request_id}")
 
     def run_worker(self, awaitable: Awaitable[Any], *, group: str) -> None:
         self.surfaced.append(f"worker {group}")

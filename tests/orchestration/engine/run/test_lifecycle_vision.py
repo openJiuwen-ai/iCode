@@ -190,11 +190,15 @@ class _Executor:
         self.input_properties: dict[str, object] | None = None
         self.trajectory_context = None
         self.opening_item_ids: list[str | None] = []
+        self.guidance_refs: tuple[str | None, ...] = ()
         self.reset_counter_calls: list[bool] = []
         self.run_side_effect: Callable[[], Any] | None = None
 
     def set_opening_item_id(self, item_id: str | None) -> None:
         self.opening_item_ids.append(item_id)
+
+    def bind_guidance(self, turn_id: str, refs: list[str | None]) -> None:
+        self.guidance_refs = tuple(refs)
 
     def set_user_message(self, text: str) -> None:
         self.user_message = text
@@ -762,6 +766,7 @@ async def test_run_and_save_writes_rollback_snapshot_off_event_loop_before_execu
     assert len(host.rollback_snapshot_threads) == 1
     assert host.rollback_snapshot_threads[0] is not loop_thread
     assert host.rollback_snapshot_before_executor == [True]
+    assert host.current.loaded.bindings.guidance_refs == (host.current.loaded.bindings.opening_item_ids[-1],)
     assert len(host.current.loaded.bindings.run_calls) == 1
 
 

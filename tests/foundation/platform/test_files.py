@@ -729,6 +729,29 @@ def test_atomic_owner_only_write_cleans_secure_temp_on_failure(
     assert list(tmp_path.glob(".artifact.json.*.tmp")) == []
 
 
+def test_windows_checkpoint_verification_failure_preserves_previous_file(tmp_path, monkeypatch):
+    target = tmp_path / "session.json"
+    target.write_bytes(b"previous")
+    temp = tmp_path / "pending"
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        files, "_create_windows_owner_only_temp", lambda _: (os.open(temp, os.O_CREAT | os.O_WRONLY), temp)
+    )
+    checked = []
+
+    def fail_verification(path, *, read):
+        checked.append(path)
+        raise files.SecureFileError("verification failed")
+
+    monkeypatch.setattr(files, "secure_open_owner_only", fail_verification)
+    monkeypatch.setattr(files, "_windows_secure_unlink", lambda path, identity: path.unlink(missing_ok=True))
+    with pytest.raises(files.SecureFileError, match="verification failed"):
+        files.atomic_write_text(target, "next", windows_user_owned=True)
+    assert checked == [temp]
+    assert target.read_bytes() == b"previous"
+    assert not temp.exists()
+
+
 def test_windows_atomic_write_cleanup_deletes_only_through_verified_handles(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,

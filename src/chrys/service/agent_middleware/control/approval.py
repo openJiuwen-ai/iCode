@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -50,6 +51,8 @@ from chrys.foundation.tool_kinds import (
 )
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.trajectory.metadata import read_operation_id
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.kernel.middleware import FunctionMiddleware
@@ -69,6 +72,7 @@ from chrys.service.agent_middleware.events.hook_dispatch import (
     get_call_id,
     get_tool_invocation_order,
 )
+from chrys.service.approval.actions import BASELINE_TOOLS
 from chrys.service.approval.arbitration import ApprovalDecisionArbiter, ApprovalJudgeInput
 from chrys.service.approval.correlation import OneShotCorrelation
 from chrys.service.approval.evidence import build_local_approval_evidence
@@ -141,6 +145,11 @@ if TYPE_CHECKING:
     from chrys.service.approval.reuse import Candidate
     from chrys.service.approval.turn_context import TurnContextHolder
     from chrys.service.hooks.manager import HookManager
+
+
+def _args_digest(args: object) -> str:
+    payload = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 def _path_is_at_or_under(path: str, parent: str) -> bool:
@@ -277,6 +286,8 @@ class ApprovalRetrySnapshot:
     """Approval decisions that predate one retryable Agent.run attempt."""
 
     decisions: tuple[dict[str, str], ...]
+    guidance_turn: str | None = None
+    guidance_refs: tuple[str | None, ...] = ()
 
 
 class InvocationPublisher(Protocol):
@@ -369,6 +380,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._caller_name = caller_name
         self._decisions: list[dict[str, str]] = []
         self._turn_context = turn_context or TurnContextHolder()
+        self._guidance_turn: str | None = None
+        self._guidance_refs: list[str | None] = []
         self._approval_mode = approval_mode
         self._allow_git_writes = allow_git_writes
         self._approval_judge = approval_judge
@@ -396,6 +409,32 @@ class ApprovalMiddleware(FunctionMiddleware):
     def bind_pass(self, binding: PassExecutionBinding | None) -> None:
         """Bind the active pass's fixed validity and commit-task scope; cleared when the pass ends."""
         self._pass_binding = binding
+
+    def bind_guidance(self, turn_id: str, refs: list[str | None]) -> None:
+        self._guidance_turn = turn_id
+        self._guidance_refs = refs
+
+    def consume_guidance(self, item_id: str | None) -> None:
+        if item_id not in self._guidance_refs:
+            self._guidance_refs.append(item_id)
+
+    def _authorization(
+        self, context: FunctionInvocationContext, action: dict | None, source: str, outcome: str
+    ) -> dict[str, Any]:
+        origin = read_operation_id(context.metadata) or new_analytics_id()
+        return {
+            "schema_version": 1,
+            "origin_evidence_id": origin,
+            "origin_session_id": self._session_id or (self._reuse.session_id if self._reuse else None),
+            "call_id": context.metadata.get("call_id"),
+            "turn_id": self._guidance_turn,
+            "user_message_refs": list(self._guidance_refs),
+            "decision_source": source,
+            "decision": outcome,
+            "proposed_action": action,
+            "approved_action": action if outcome == "approved" else None,
+            "arguments_modified": False,
+        }
 
     def set_user_message(self, text: str) -> None:
         """Store the current user message for inclusion in approval requests."""
@@ -692,15 +731,21 @@ class ApprovalMiddleware(FunctionMiddleware):
                 )
             if git_write:
                 validity.require_valid()
-                self._decisions.append(
-                    _decision(
-                        request_id="",
-                        tool_name=tool_name,
-                        status="auto_approved",
-                        call_id=call_id,
-                        tool_order=tool_order,
-                    )
+                decision = _decision(
+                    request_id="", tool_name=tool_name, status="auto_approved", call_id=call_id, tool_order=tool_order
                 )
+                if self._reuse is not None and tool_name in BASELINE_TOOLS:
+                    action = await run_abandonable("icode-write-observation", self._reuse.action, context)
+                    validity.require_valid()
+                    observed = (
+                        self._reuse.observation(action)
+                        if action and file_targets is not None and file_targets.files == (action.target,)
+                        else None
+                    )
+                    if observed is not None:
+                        decision["baseline_action"] = json.dumps(observed)
+                    decision["authorization"] = json.dumps(self._authorization(context, observed, "auto", "approved"))
+                self._decisions.append(decision)
                 with approved_targets(file_targets):
                     await call_next()
                 return
@@ -759,15 +804,22 @@ class ApprovalMiddleware(FunctionMiddleware):
             reusable = shell_review is None and not (sensitive_filesystem_read or sensitive_filesystem_write)
             reuse = await asyncio.to_thread(binding.prepare, context, reusable=reusable, targets=file_targets)
             validity.require_valid()
-            if reuse.grant_ids:
+            if reuse.grant_ids or reuse.baseline_ids:
                 decision = _decision(
                     request_id="",
                     tool_name=tool_name,
-                    status="reuse_approved",
+                    status="baseline_approved" if reuse.baseline_ids else "reuse_approved",
                     call_id=call_id,
                     tool_order=tool_order,
                 )
-                decision["grant_ids"] = json.dumps(reuse.grant_ids)
+                if reuse.baseline_ids:
+                    decision["baseline_ids"] = json.dumps(reuse.baseline_ids)
+                    decision["baseline_action"] = json.dumps(reuse.observation)
+                    decision["authorization"] = json.dumps(
+                        self._authorization(context, reuse.observation, "baseline", "approved")
+                    )
+                else:
+                    decision["grant_ids"] = json.dumps(reuse.grant_ids)
                 self._decisions.append(decision)
                 with approved_targets(reuse.targets):
                     await call_next()
@@ -799,6 +851,13 @@ class ApprovalMiddleware(FunctionMiddleware):
             status="approval_pending",
             call_id=call_id,
             tool_order=tool_order,
+        )
+        if reuse is not None and reuse.observation is not None:
+            decision["baseline_action"] = json.dumps(reuse.observation)
+        authorization = (
+            self._authorization(context, reuse.observation if reuse else None, "unknown", "pending")
+            if self._reuse is not None and tool_name in BASELINE_TOOLS
+            else None
         )
         # Keep this dict in _decisions and mutate it after the approval
         # response so list order stays tied to invocation order, not response
@@ -921,6 +980,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                                     approved_value=ApprovalResponse(
                                         request_id=request_id,
                                         approved=True,
+                                        outcome="judge",
                                         session_id=self._session_id,
                                     ),
                                     log_dir=self._approval_log_dir,
@@ -979,12 +1039,31 @@ class ApprovalMiddleware(FunctionMiddleware):
             if not attempt.decided:
                 raise asyncio.CancelledError("approval attempt was not validly decided")
 
-            approved = response.approved
-            # Only a person's own answer can remember an approval, never the judge's.
-            remember_choice = response.remember_choice if approved and correlation.resolved_by_event else ""
+            # A frontend event can also close an unanswered wait. It denies this
+            # call without supplying a preference or permission to remember.
+            approved = response.approved and not attempt.unanswered
+            remember_choice = response.remember_choice if approved and response.outcome == "user" else ""
             reason = response.reason.strip()
-            modified_args = response.modified_args
+            modified_args = None if attempt.unanswered else response.modified_args
             attempt.set_resolution_details(reason=reason, arguments_modified=bool(modified_args))
+            if modified_args:
+                decision["arguments_modified"] = "true"
+            if authorization is not None:
+                authorization.update(
+                    decision_source=response.outcome,
+                    decision="interrupted" if attempt.unanswered else "approved" if approved else "rejected",
+                    arguments_modified=bool(modified_args),
+                    approved_action=authorization["proposed_action"] if approved else None,
+                )
+                if modified_args and approved and binding is not None:
+                    accepted = {**parsed_args, **modified_args}
+                    action = binding.action(context, arguments=accepted)
+                    authorization.update(
+                        approved_action=binding.observation(action) if action else None,
+                        proposed_args_sha256=_args_digest(parsed_args),
+                        approved_args_sha256=_args_digest(accepted),
+                    )
+                decision["authorization"] = json.dumps(authorization)
 
             if approved:
                 if modified_args:
@@ -1114,6 +1193,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                 # Set metadata flag so ToolEventMiddleware can detect rejection
                 # without string matching (decoupled from the user-facing message).
                 context.metadata[_APPROVAL_REJECTED_KEY] = True
+                if attempt.unanswered:
+                    message = reason or "Approval request ended without a decision."
+                    context.metadata[_REJECTION_SOURCE_KEY] = "approval_unanswered"
+                    context.metadata[_REJECTION_MESSAGE_KEY] = message
+                    context.result = f"Error: {message}"
+                    return
                 message = "Tool execution was rejected by user."
                 if reason:
                     message = f"{message} User reason: {reason}"
@@ -1196,11 +1281,15 @@ class ApprovalMiddleware(FunctionMiddleware):
 
     def snapshot_retry_state(self) -> ApprovalRetrySnapshot:
         """Capture completed decisions that must survive a later retry."""
-        return ApprovalRetrySnapshot(tuple(dict(decision) for decision in self._decisions))
+        return ApprovalRetrySnapshot(
+            tuple(dict(decision) for decision in self._decisions), self._guidance_turn, tuple(self._guidance_refs)
+        )
 
     def restore_retry_state(self, snapshot: ApprovalRetrySnapshot) -> None:
         """Drop failed-attempt decisions while preserving the prior baseline."""
         self._decisions = [dict(decision) for decision in snapshot.decisions]
+        if self._guidance_turn == snapshot.guidance_turn:
+            self._guidance_refs[:] = snapshot.guidance_refs
 
     def reset(self) -> None:
         """Clear per-run state."""

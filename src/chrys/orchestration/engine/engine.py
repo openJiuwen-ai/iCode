@@ -634,7 +634,10 @@ class AgentEngine:
     async def _release_resources(self) -> None:
         try:
             try:
-                await self._side_questions.close()
+                try:
+                    await self._turns.turn_state.baseline_learner.close()
+                finally:
+                    await self._side_questions.close()
             finally:
                 await self._lifecycle.shutdown()
         finally:

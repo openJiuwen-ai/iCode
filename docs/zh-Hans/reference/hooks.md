@@ -430,8 +430,8 @@ stdout 和 stderr 不作为操作决定解析，iCode 各保留首尾最多 256 
 | --- | --- |
 | `error` | 工具抛出异常时为 `true`；正常返回失败结果或被拒绝时为 `false`。 |
 | `failed` | 发生异常、返回失败结果（如非零退出码）或调用被拒绝时为 `true`。 |
-| `approval_rejected` | 调用被用户或钩子拒绝，或因审批后参数改写使原授权失效时为 `true`，否则为 `false`。 |
-| `rejection_source` | 仅被拒绝时出现：`user`（用户拒绝）、`hook`（钩子拒绝）或 `approval_invalidated`（审批后参数改写使原授权失效）。 |
+| `approval_rejected` | 工具调用在执行前被拒绝时为 `true`，包括未获得审批答复的情况。 |
+| `rejection_source` | 仅在拒绝调用时出现。可选值为 `user`（用户拒绝）、`hook`（钩子拒绝）、`approval_invalidated`（审批后参数改写使授权失效）或 `approval_unanswered`（超时、取消或请求失败）。 |
 | `hook_denied` | 仅被拒绝时出现：仅钩子拒绝为 `true`，其他拒绝来源均为 `false`。 |
 | `hook_confirmation` | 仅经钩子[请你确认](#请你确认)且未继续时出现：`declined`、`timed_out` 或 `unavailable`（此时 `rejection_source` 为 `hook`）。 |
 | `outcome` | 调用结果状态：`rejected`（未执行）、`errored`（抛异常）、`failed`（返回失败）或 `ok`（成功）。按调用计数请以 `tool.call_id` 去重或仅监听 `after_tool_call`。 |

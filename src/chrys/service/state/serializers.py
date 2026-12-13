@@ -17,6 +17,7 @@ from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POI
 from chrys.service.context.compaction.budgets import BOUNDARY_SUSPENDED_STATE_KEY, TURN_BOUNDARY_PENDING_STATE_KEY
 from chrys.service.context.providers.history import CompressedBlock
 from chrys.service.session.runtime_metadata import (
+    BASELINE_REPLY_COUNT_KEY,
     CONTEXT_CALIBRATION_KEY,
     LAST_USAGE_KEY,
     TOTAL_SESSION_CACHE_HIT_TOKENS_KEY,
@@ -35,6 +36,7 @@ _COPY_AS_DICT_KEYS = (
 )
 _COPY_AS_LIST_KEYS = ("agent_profile_switches",)
 _PASS_THROUGH_OPTIONAL_KEYS = (
+    BASELINE_REPLY_COUNT_KEY,
     "chrys_mutations",
     "chrys_workspace_baseline",
     # Session todo list — truthy filter drops empty lists (empty ≡ absent).

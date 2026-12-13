@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import Error, RollbackResult, SessionRestore, UserRollback, Warning
 from chrys.foundation.i18n import DisplayBlock, DisplayJoined, DisplayPath, MessageRef, msg
-from chrys.foundation.platform.files import atomic_write_text
 from chrys.foundation.util.async_tasks import await_task_quiescence
 from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
@@ -52,6 +51,7 @@ from chrys.service.mutations.workspace_changes import (
     format_partial_revert_notice,
     format_retained_changes_notice,
 )
+from chrys.service.state._session_files import _atomic_write_text as write_checkpoint
 from chrys.service.state.store import SESSION_BACKUP_FILE_NAME, SESSION_RECOVERY_FILE_NAME, recorded_surface
 from chrys.service.trajectory.state import turn_records
 from chrys.service.workspaces.paths import MissingWorkspacePrimary
@@ -942,14 +942,14 @@ class RollbackController:
             snapshot = read_rollback_snapshot(chosen, target_turn, sid, _read_session_overlays(primary))
             if snapshot is None:
                 return None
-            atomic_write_text(primary, snapshot.payload)
+            write_checkpoint(primary, snapshot.payload)
             self._permits.commit_session_transition(owner)
             if self._state_store is not None:
                 with contextlib.suppress(OSError):
                     self._state_store.discard_ignored_recovery_under_write_lock(sid)
             backup = primary.with_name(SESSION_BACKUP_FILE_NAME)
             try:
-                atomic_write_text(backup, snapshot.payload)
+                write_checkpoint(backup, snapshot.payload)
             except OSError:
                 with contextlib.suppress(OSError):
                     backup.unlink()

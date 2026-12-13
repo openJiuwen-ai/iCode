@@ -2204,6 +2204,7 @@ class ChrysAcpServer:
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=False,
+                    outcome="error",
                     reason="This ACP client must be updated to handle requests that require human approval.",
                     session_id=event.session_id or session_id,
                 )
@@ -2246,6 +2247,7 @@ class ChrysAcpServer:
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=False,
+                    outcome="cancelled",
                     reason="ACP permission request was cancelled.",
                     session_id=event.session_id or session_id,
                 )
@@ -2270,6 +2272,7 @@ class ChrysAcpServer:
             )
         )
         self._pending_permission_tasks[cancel_key] = request_task
+        approved = False
         try:
             done, _pending = await asyncio.wait(
                 {request_task, cancel_future},
@@ -2278,32 +2281,35 @@ class ChrysAcpServer:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel_future in done:
-                approved = False
+                outcome = "cancelled"
                 reason_text = "ACP permission request was cancelled."
-            elif request_task in done:
+            elif request_task not in done:
+                outcome = "timeout"
+                reason_text = "ACP permission request timed out."
+            else:
                 try:
-                    response = request_task.result()
+                    choice = request_task.result().outcome
                 except asyncio.CancelledError:
-                    approved = False
+                    outcome = "cancelled"
                     reason_text = "ACP permission request failed or was cancelled."
                 else:
-                    approved = (
-                        isinstance(response.outcome, acp_schema.AllowedOutcome)
-                        and response.outcome.option_id == _ALLOW_OPTION_ID
-                    )
-                    if approved:
-                        reason_text = ""
-                    elif isinstance(response.outcome, acp_schema.DeniedOutcome):
+                    if isinstance(choice, acp_schema.DeniedOutcome):
+                        outcome = "cancelled"
                         reason_text = "ACP permission request was cancelled."
+                    elif isinstance(choice, acp_schema.AllowedOutcome) and choice.option_id in {
+                        _ALLOW_OPTION_ID,
+                        _REJECT_OPTION_ID,
+                    }:
+                        outcome = "user"
+                        approved = choice.option_id == _ALLOW_OPTION_ID
+                        reason_text = "" if approved else "Rejected by ACP client."
                     else:
-                        reason_text = "Rejected by ACP client."
-            else:
-                approved = False
-                reason_text = "ACP permission request timed out."
+                        outcome = "error"
+                        reason_text = "ACP client returned an unknown permission option."
         except asyncio.CancelledError:
             raise
         except Exception:
-            approved = False
+            outcome = "error"
             reason_text = "ACP permission request failed or was cancelled."
         finally:
             if self._pending_permission_cancels.get(cancel_key) is cancel_future:
@@ -2319,6 +2325,7 @@ class ChrysAcpServer:
             ApprovalResponse(
                 request_id=event.request_id,
                 approved=approved,
+                outcome=outcome,
                 reason=reason_text,
                 session_id=event.session_id or session_id,
             )

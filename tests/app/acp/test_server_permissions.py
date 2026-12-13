@@ -175,6 +175,8 @@ async def test_human_only_permission_survives_the_acp_bridge(
 
     async def forward(_session_id, tool_call):
         decision = await parent.on_permission_request(tool_call, options)
+        if decision.action == "cancelled":
+            return acp_schema.RequestPermissionResponse(outcome=acp_schema.DeniedOutcome(outcome="cancelled"))
         assert decision.option_id is not None
         return acp_schema.RequestPermissionResponse(
             outcome=acp_schema.AllowedOutcome(outcome="selected", option_id=decision.option_id)
@@ -210,6 +212,7 @@ async def test_human_only_permission_survives_the_acp_bridge(
             {},
         )
         assert [event.approved for event in responses] == [expected]
+        assert responses[0].outcome == ("user" if expected else "cancelled" if not interactive else "error")
         assert len(shown) == int(expected)
         if client_name == "chrys" and not advertises_support:
             assert not client.permission_requests
@@ -288,6 +291,7 @@ async def test_auto_approval_judging_request_waits_for_flagged_review() -> None:
     assert responses[0].request_id == "r1"
     assert responses[0].approved is False
     assert responses[0].reason == "Rejected by ACP client."
+    assert responses[0].outcome == "user"
     assert responses[0].session_id == "s1"
 
 
@@ -346,6 +350,7 @@ async def test_cancel_interrupts_before_rejecting_pending_permission_and_allows_
         assert len(pending.responses) == 1
         assert pending.responses[0].approved is False
         assert pending.responses[0].reason == "ACP permission request was cancelled."
+        assert pending.responses[0].outcome == "cancelled"
         assert pending.server._pending_permission_cancels == {}
         assert pending.server._pending_permission_tasks == {}
 
@@ -443,6 +448,7 @@ async def test_wedged_permission_client_times_out_with_configured_seconds() -> N
     assert len(responses) == 1
     assert responses[0].approved is False
     assert responses[0].reason == "ACP permission request timed out."
+    assert responses[0].outcome == "timeout"
     assert server._pending_permission_cancels == {}
     assert server._pending_permission_tasks == {}
 
@@ -567,6 +573,7 @@ async def test_out_of_band_cancellation_tombstone_prevents_lost_early_cancel(kin
     if permission:
         assert responses[0].approved is False
         assert responses[0].reason == "ACP permission request was cancelled."
+        assert responses[0].outcome == "cancelled"
     else:
         assert responses[0].cancelled is True
     # The wait was already dead — the client must never see a request for it
@@ -809,6 +816,7 @@ async def test_cancelled_permission_request_rejects_tool_call() -> None:
     assert len(responses) == 1
     assert responses[0].approved is False
     assert responses[0].reason == "ACP permission request was cancelled."
+    assert responses[0].outcome == "cancelled"
 
 
 @pytest.mark.anyio
@@ -836,6 +844,7 @@ async def test_failed_permission_request_rejects_tool_call() -> None:
     assert len(responses) == 1
     assert responses[0].approved is False
     assert responses[0].reason == "ACP permission request failed or was cancelled."
+    assert responses[0].outcome == "error"
 
 
 @pytest.mark.anyio
@@ -978,3 +987,23 @@ async def test_permission_and_tool_updates_share_call_id_without_reusing_approva
     assert len(responses) == 1
     assert responses[0].request_id == "approval-456"
     assert responses[0].approved is (option_id == "allow")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("option_id", ["allow", "reject", "unrecognized"])
+async def test_permission_requires_a_recognized_choice_to_record_a_persons_decision(option_id: str) -> None:
+    host = _FakeHost(event_bus=EventBus())
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(_FakeClient(option_id=option_id))
+    responses: list[ApprovalResponse] = []
+
+    async def collect(event: ApprovalResponse) -> None:
+        responses.append(event)
+
+    await host.event_bus.subscribe(ApprovalResponse, collect)
+    await server._request_permission(
+        "s1", ApprovalRequest(request_id="req", tool_name="edit_file", args={"path": "guide.md"}, session_id="s1")
+    )
+    (response,) = responses
+    assert response.approved is (option_id == "allow")
+    assert response.outcome == ("error" if option_id == "unrecognized" else "user")
