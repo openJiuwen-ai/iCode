@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from chrys.service.rsi import validate_dataset_file
+from chrys.service.rsi import RsiDatasetInvalid, validate_dataset_file
+from chrys.service.rsi.dataset import parse_dataset
 
 
 def _validate(tmp_path: Path, expect: dict[str, object]) -> dict[str, object]:
@@ -64,3 +65,20 @@ def test_validate_accepts_well_formed_checks(tmp_path: Path) -> None:
         },
     )
     assert result["valid"] is True
+
+
+@pytest.mark.parametrize("bad_version", [True, False, 1.0, 1.9, "1", float("inf"), float("-inf"), float("nan")])
+def test_parse_dataset_rejects_non_int_schema_version(tmp_path: Path, bad_version: object) -> None:
+    payload = {
+        "schema_version": bad_version,
+        "dataset_id": "bad-version",
+        "cases": [
+            {
+                "case_id": "c1",
+                "prompt": "Do the thing",
+                "evaluation": {"method": "script_based", "expect": {"response_contains": ["ok"]}},
+            }
+        ],
+    }
+    with pytest.raises(RsiDatasetInvalid, match="schema_version"):
+        parse_dataset(payload, source_path=tmp_path / "dataset.json")

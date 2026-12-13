@@ -89,12 +89,10 @@ def load_dataset(path: str | Path) -> RsiDataset:
 def parse_dataset(payload: dict[str, Any], *, source_path: Path) -> RsiDataset:
     """Validate an in-memory dataset object."""
     version = payload.get("schema_version", SCHEMA_VERSION)
-    try:
-        version_i = int(version)
-    except (TypeError, ValueError) as exc:
-        raise RsiDatasetInvalid("schema_version must be an integer") from exc
-    if version_i != SCHEMA_VERSION:
-        raise RsiDatasetInvalid(f"unsupported schema_version: {version_i} (expected {SCHEMA_VERSION})")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise RsiDatasetInvalid("schema_version must be an integer")
+    if version != SCHEMA_VERSION:
+        raise RsiDatasetInvalid(f"unsupported schema_version: {version} (expected {SCHEMA_VERSION})")
 
     dataset_id = str(payload.get("dataset_id") or "").strip()
     if not dataset_id:
@@ -124,7 +122,7 @@ def parse_dataset(payload: dict[str, Any], *, source_path: Path) -> RsiDataset:
         dataset_id=dataset_id,
         cases=tuple(cases),
         source_path=source_path,
-        schema_version=version_i,
+        schema_version=version,
         support_files=_parse_support_files(payload.get("support_files"), dataset_dir=source_path.parent),
     )
 
