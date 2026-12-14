@@ -207,3 +207,79 @@ async def test_retry_during_first_turn_preparation_preserves_admitted_input(
     assert engine.turns.current_input.text == ""
     compute_notice.assert_not_called()
     capture_baseline.assert_not_called()
+
+
+async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Handoff state must not leak across retries, and post-handoff cancel must not finish handed-off traces."""
+    from types import SimpleNamespace
+
+    from chrys.service.trajectory.preparation import PreparationOutcome
+
+    class _FakePrep:
+        def __init__(self) -> None:
+            self.finished_outcomes: list[str] = []
+            self.finished_soon_outcomes: list[str] = []
+            self.finished_state = False
+
+        async def started(self) -> None:
+            return None
+
+        async def finished(self, *, outcome: str) -> None:
+            self.finished_outcomes.append(outcome)
+            self.finished_state = True
+
+        def finished_soon(self, *, outcome: str) -> None:
+            self.finished_soon_outcomes.append(outcome)
+            self.finished_state = True
+
+    class _FakeLease:
+        def __init__(self) -> None:
+            self.pending_retry = SimpleNamespace(preparation_trace=None)
+
+        async def refuse_while_workflow_active(self, _bus: object, _session_id: object) -> bool:
+            return False
+
+        def register_pre_admission_preparation(self, _entry: object) -> None:
+            return None
+
+        def deregister_pre_admission_preparation(self, _entry: object) -> None:
+            return None
+
+    coordinator = RetryCoordinator.__new__(RetryCoordinator)
+    coordinator._turn_state = SimpleNamespace(lease=_FakeLease())
+    coordinator._bus = object()
+    coordinator._session = SimpleNamespace(session_id="sess-1")
+
+    preps = [_FakePrep(), _FakePrep(), _FakePrep()]
+    prep_iter = iter(preps)
+    monkeypatch.setattr(coordinator, "_open_pre_turn_preparation", lambda: next(prep_iter))
+
+    # 1) First retry hands off its preparation and returns normally.
+    async def _handoff_ok(_event: UserRetry, *, preparation_tracker: object) -> None:
+        preparation_tracker.preparation_handed_off = True
+
+    monkeypatch.setattr(coordinator, "_handle_user_retry", _handoff_ok)
+    await coordinator.handle_user_retry(UserRetry())
+    assert preps[0].finished_outcomes == []
+    assert preps[0].finished_soon_outcomes == []
+
+    # 2) Second retry returns without handing off: its unfinished preparation must still be finalized.
+    async def _no_handoff(_event: UserRetry, *, preparation_tracker: object) -> None:
+        _ = preparation_tracker
+
+    monkeypatch.setattr(coordinator, "_handle_user_retry", _no_handoff)
+    await coordinator.handle_user_retry(UserRetry())
+    assert preps[1].finished_outcomes == [PreparationOutcome.PREPARATION_FAILED]
+
+    # 3) Third retry is cancelled AFTER handoff: must not mark the handed-off preparation as CANCELLED.
+    async def _cancel_after_handoff(_event: UserRetry, *, preparation_tracker: object) -> None:
+        preparation_tracker.preparation_handed_off = True
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(coordinator, "_handle_user_retry", _cancel_after_handoff)
+    with pytest.raises(asyncio.CancelledError):
+        await coordinator.handle_user_retry(UserRetry())
+    assert preps[2].finished_soon_outcomes == []
+    assert preps[2].finished_outcomes == []
