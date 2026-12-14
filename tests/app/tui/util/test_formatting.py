@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from itertools import pairwise
 
 import pytest
@@ -510,3 +511,79 @@ def test_cluster_widths_are_positive_and_add_up_to_the_whole(text: str) -> None:
     assert clusters[-1][1] == len(text), f"{text!r} does not end at its last cluster: {clusters}"
     assert all(earlier[1] == later[0] for earlier, later in pairwise(clusters)), f"the clusters leave a gap: {clusters}"
     assert sum(width for _start, _end, width in clusters) == _cell_width(text), clusters
+
+
+FLAG_SEPARATORS = ["\u200b", "\u200c", "\u200d"]
+"""Zero-width formats the renderer glues onto the character in front of them."""
+
+
+@pytest.mark.parametrize("separator", FLAG_SEPARATORS)
+def test_a_separator_between_flags_is_not_a_flag_half(separator: str) -> None:
+    """A lone indicator, a separator and a whole flag stay three clusters.
+
+    The separator used to glue onto the indicator, so the two halves on either
+    side of it paired up as one cluster and the whole flag that followed was left
+    to be cut down to a single lettered box.
+    """
+    text = f"🇨{separator}🇯🇵"
+
+    assert [cluster for cluster, _cells in iter_cell_graphemes(text)] == ["🇨", separator, "🇯🇵"]
+    assert take_cells(text, 2, tail=True).replace(separator, "") == "🇯🇵"
+
+
+def test_a_joiner_between_two_flags_keeps_both_whole() -> None:
+    """``🇨🇳\\u200d🇯🇵`` is two flags with a joiner between them, not halves paired across it.
+
+    Pairing at the span level read the second half of the first flag and the first
+    half of the second as one flag, so neither flag survived the split.
+    """
+    text = "🇨🇳\u200d🇯🇵"
+
+    assert [cluster for cluster, _cells in iter_cell_graphemes(text)] == ["🇨🇳", "\u200d", "🇯🇵"]
+
+
+def test_an_ascii_label_is_one_cell_per_character() -> None:
+    """The printable-ASCII fast path is the ordinary case for a node name."""
+    text = "build-output"
+
+    assert layout_grapheme_edges(text) == [(index, index + 1) for index in range(len(text))]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["🇨🇳\u200d🇯🇵工作", "👩\u200d🏌🏽x☀\ufe0f", "a\u200d中" * 3, "🇨🇳\ufe0f🇯🇵", "\u0915\u094d\u0937" * 2],
+)
+def test_each_edge_ends_on_the_width_rich_gives_that_prefix(text: str) -> None:
+    """The one-pass snapshot has to agree with measuring each prefix on its own.
+
+    ``rich`` carries one character of state -- a ZWJ swallows the character behind
+    it, a VS16 may widen the character it follows -- so the pass has to reproduce
+    that state, not just add up the clusters.
+    """
+    clusters = _display_clusters(text)
+    edges = layout_grapheme_edges(text)
+
+    assert len(edges) == len(clusters)
+    assert [edge[1] for edge in edges] == [Text(text[:end]).cell_len for _start, end, _width in clusters]
+
+
+def test_a_long_label_is_measured_in_one_pass() -> None:
+    """A workflow node name has no length limit, and a click must not take seconds.
+
+    Every prefix used to be handed to ``rich`` on its own, which is quadratic in
+    the label length: ten thousand CJK characters took tens of seconds.  A wall
+    clock bound is crude, but the linear pass leaves three orders of magnitude of
+    headroom, so only a return to per-prefix measuring can breach it.
+
+    The label is three thousand characters rather than ten thousand on purpose:
+    the quadratic version then overruns the bound in seconds and fails on the
+    assertion, instead of running into the suite's timeout and reporting a hang.
+    """
+    text = "构建输出目录" * 500
+
+    started = time.perf_counter()
+    edges = layout_grapheme_edges(text)
+    elapsed = time.perf_counter() - started
+
+    assert edges[-1][1] == Text(text).cell_len
+    assert elapsed < 2.0, f"a {len(text)}-character label took {elapsed:.1f}s"

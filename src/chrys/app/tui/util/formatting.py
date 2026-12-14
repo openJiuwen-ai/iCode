@@ -144,34 +144,24 @@ def format_elapsed(seconds: float) -> str:
 
 
 def iter_cell_graphemes(value: str) -> Iterator[tuple[str, int]]:
-    """Use the renderer's graphemes, keeping regional-indicator flag pairs together.
+    """Cut *value* where :func:`_display_clusters` cuts it, with each cluster's width.
 
-    Each cluster is charged the larger of the two width measures, never the one
-    ``split_graphemes`` reports alone: that one calls a leading ZWJ run zero cells,
-    so a 1-cell budget returned three, while the project's :func:`_cell_width` calls
-    a VS16 sequence after a combining mark one cell where a terminal spends two.  A
-    charge below either measure overruns the budget the caller prints against, so the
-    larger of the two is the only safe one.  The flag merge below only decides where
-    a cluster ends; what it spans is measured as everywhere else in this module.
+    One cluster algorithm serves the whole module.  This once re-derived clusters
+    from ``split_graphemes`` and merged the two halves of a flag on its own, which
+    drifted from :func:`_display_clusters` in precisely the cases the merge got
+    wrong: ``split_graphemes`` glues a zero-width format onto the character before
+    it, so ``🇨\\u200b🇯🇵`` read as "half flag, half flag" and a budget spent on
+    the merged pair cut the whole flag ``🇯🇵`` down to a lone ``🇵``.  Pairing at
+    the code-point level keeps a separator a separator and a flag a flag.
 
-    A flag is two regional indicators, and the second may carry a VS16: rich splits
-    ``🇨🇳\\ufe0f`` into a one-code-point ``🇨`` and a two-code-point ``🇳\\ufe0f``,
-    so pairing on "one code point each" left the two halves apart and a budget could
-    be cut between them.  Halves are recognised by :func:`_is_lone_regional_indicator`
-    instead, which ignores whatever trails the indicator.
+    A cluster is charged the larger of the two width measures, never ``rich``'s
+    alone: that one calls a leading ZWJ run zero cells, so a 1-cell budget returned
+    three.  A charge below either measure overruns the budget the caller prints
+    against, so the larger of the two is the only safe one.
     """
-    spans, _ = split_graphemes(value)
-    index = 0
-    while index < len(spans):
-        start, end, cells = spans[index]
-        if _is_lone_regional_indicator(value, start, end) and index + 1 < len(spans):
-            next_start, next_end, next_cells = spans[index + 1]
-            if _is_lone_regional_indicator(value, next_start, next_end):
-                end, cells = next_end, cells + next_cells
-                index += 1
+    for start, end, cells in _display_clusters(value):
         cluster = value[start:end]
-        yield cluster, max(cells, _cell_width(cluster))
-        index += 1
+        yield cluster, max(cells, cell_len(cluster))
 
 
 def take_cells(value: str, width: int, *, tail: bool = False) -> str:
@@ -231,20 +221,6 @@ ellipsis they join nothing, so they are stripped from the cut edge.
 def _is_regional_indicator(char: str) -> bool:
     """Return whether *char* is a regional indicator symbol (half a flag)."""
     return _REGIONAL_INDICATOR_LOW <= ord(char) <= _REGIONAL_INDICATOR_HIGH
-
-
-def _regional_indicator_count(text: str, start: int, end: int) -> int:
-    """How many regional indicator code points sit in ``text[start:end]``."""
-    return sum(1 for index in range(start, end) if _is_regional_indicator(text[index]))
-
-
-def _is_lone_regional_indicator(text: str, start: int, end: int) -> bool:
-    """Whether ``text[start:end]`` is a single regional indicator, a half flag.
-
-    A flag is a pair of regional indicators (the second may carry a variation
-    selector).  An unpaired one renders as a lettered box.
-    """
-    return _is_regional_indicator(text[start]) and _regional_indicator_count(text, start, end) == 1
 
 
 def _trailing_virama(text: str, start: int, end: int) -> str | None:
@@ -554,19 +530,78 @@ def layout_grapheme_edges(value: str) -> list[tuple[int, int]]:
     These edges are measured instead: each boundary is the width ``rich`` gives the
     prefix up to it, and that is the width the label was placed with.  Boundaries
     come from :func:`_display_clusters`, so an edge can never fall inside a flag or
-    an emoji sequence.  Measuring every prefix is quadratic in the label length, so
-    this is for a clicked page over a label of a few dozen characters -- never for
-    the rendering path.  The last edge ends on the whole string's width, and no edge
+    an emoji sequence.  The last edge ends on the whole string's width, and no edge
     is narrower than the one before it.
+
+    The prefix widths come from one pass of :func:`_prefix_widths` rather than one
+    measurement per boundary, because a workflow node name has no length limit and
+    a clicked page must not walk the label once per cluster.
     """
-    edges: list[tuple[int, int]] = []
+    clusters = _display_clusters(value)
+    if not clusters:
+        return []
+    if value.isascii() and value.isprintable():
+        # One cell per character, and the clusters already are the characters.
+        return [(index, index + 1) for index in range(len(value))]
+    widths = _prefix_widths(value, sorted({start for start, _end, _w in clusters} | {end for _s, end, _w in clusters}))
+    edge: list[tuple[int, int]] = []
     previous = 0
-    for start, end, _width in _display_clusters(value):
-        left = max(Text(value[:start]).cell_len, previous)
-        right = max(Text(value[:end]).cell_len, left)
-        edges.append((left, right))
+    for start, end, _width in clusters:
+        left = max(widths[start], previous)
+        right = max(widths[end], left)
+        edge.append((left, right))
         previous = right
-    return edges
+    return edge
+
+
+@lru_cache(maxsize=4096)
+def _widens_past_vs16(character: str) -> bool:
+    """Whether a VS16 directly after *character* adds a cell.
+
+    ``rich`` holds a ``narrow_to_wide`` set of exactly those characters and adds a
+    cell for each VS16 that follows one.  Asking both spellings through the public
+    API answers the same question without reaching into the cell table, and the
+    answer is remembered because the same few characters recur.
+    """
+    return cell_len(character + "\ufe0f") > cell_len(character)
+
+
+def _prefix_widths(value: str, boundaries: list[int]) -> dict[int, int]:
+    """``Text(value[:at]).cell_len`` for every boundary in *boundaries*.
+
+    Measuring each prefix on its own is quadratic in the label length.  ``rich``
+    carries only one character of state while it measures -- a ZWJ swallows the
+    character behind it, and a VS16 may widen the character it directly follows --
+    so a single forward pass that snapshots the running total at each boundary
+    yields the same numbers in linear time.
+    """
+    widths: dict[int, int] = {}
+    total = 0
+    last: str | None = None
+    pending = 0
+    index = 0
+    length = len(value)
+    while True:
+        while pending < len(boundaries) and boundaries[pending] <= index:
+            widths[boundaries[pending]] = total
+            pending += 1
+        if index >= length:
+            break
+        character = value[index]
+        if character == "\u200d":
+            index += 2
+        elif character == "\ufe0f":
+            if last is not None:
+                total += _widens_past_vs16(last)
+                last = None
+            index += 1
+        else:
+            size = cell_len(character)
+            if size:
+                total += size
+                last = character
+            index += 1
+    return widths
 
 
 def _side_text(text: str, clusters: list[tuple[int, int, int]], indices: list[int], *, keep_left: bool) -> str:
