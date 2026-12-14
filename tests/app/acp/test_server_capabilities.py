@@ -58,12 +58,12 @@ def _dispatched_methods() -> set[str]:
 
 
 def _dispatched_notifications() -> set[str]:
-    """Every first argument of an ``ext_notification("<literal>", ...)`` call."""
+    """Every notification name sent through the JSON helper or directly through the SDK."""
     notifications: set[str] = set()
     for node in ast.walk(ast.parse(inspect.getsource(server_module))):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
-        if node.func.attr != "ext_notification" or not node.args:
+        if node.func.attr not in {"_send_ext_notification", "ext_notification"} or not node.args:
             continue
         first = node.args[0]
         if isinstance(first, ast.Constant) and isinstance(first.value, str):
@@ -91,6 +91,7 @@ async def test_initialize_declares_the_extension_surface() -> None:
 
     chrys = response.agent_capabilities.field_meta["chrys"]
     assert chrys["apiVersion"] == ACP_EXTENSION_API_VERSION
+    assert chrys["pathKeys"] is True
     assert set(chrys["methods"]) == set(ACP_EXTENSION_METHODS)
     assert set(chrys["notifications"]) == set(ACP_EXTENSION_NOTIFICATIONS)
     # The request the server sends to the client is not a method it answers.

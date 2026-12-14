@@ -35,7 +35,14 @@ from chrys.app.acp.content import AcpContentError, ContentBlock, convert_prompt_
 from chrys.app.acp.errors import failure_fields, internal_error, invalid_params, turn_failed
 from chrys.app.acp.history import compressed_context_payload, replay_session_history, session_history_payload
 from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
-from chrys.app.acp.json_values import JsonValue, to_json_object
+from chrys.app.acp.json_values import (
+    JsonValue,
+    decode_wire_path_key,
+    encode_wire_path_key,
+    json_text,
+    to_json_object,
+    wire_profile_id,
+)
 from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager, ManagedSession, jsonable_dataclass
 from chrys.app.workspace_commands import (
     COMMAND_UNAVAILABLE_RUNNING,
@@ -105,7 +112,6 @@ from chrys.foundation.i18n import DisplayPath, MessageRef
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
-from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
 from chrys.service.mutations.types import FileMutationTextSnapshot
@@ -227,7 +233,7 @@ _MAX_SHELL_SNAPSHOT_SUMMARIES = 100
 _MAX_SHELL_SNAPSHOT_SUMMARY_BYTES = 256 * 1024
 
 
-def _sub_agent_result_metadata(metadata: Mapping[str, Any]) -> dict[str, JsonValue]:
+def _sub_agent_result_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
     """Project a sub-agent tool result's metadata for the ACP wire.
 
     File contents stay in-process: both sides of every edited file would ride
@@ -260,7 +266,7 @@ def _sub_agent_result_metadata(metadata: Mapping[str, Any]) -> dict[str, JsonVal
         projected[_SHELL_FILE_SNAPSHOTS_KEY] = summaries
         if len(entries) > len(summaries):
             projected[_SHELL_FILE_SNAPSHOTS_OMITTED_KEY] = len(entries) - len(summaries)
-    return to_json_object(projected)
+    return projected
 
 
 def _shell_snapshot_summary(path: str, snapshot: FileMutationTextSnapshot) -> dict[str, JsonValue]:
@@ -447,6 +453,7 @@ class ChrysAcpServer:
                         "apiVersion": ACP_EXTENSION_API_VERSION,
                         "methods": list(ACP_EXTENSION_METHODS),
                         "notifications": list(ACP_EXTENSION_NOTIFICATIONS),
+                        "pathKeys": True,
                         # File-access sandbox of this server process; refusals reach
                         # the client as the refused calls' results and as
                         # ``chrys/sandbox_denied``.
@@ -780,7 +787,7 @@ class ChrysAcpServer:
             session_id=session_id,
             update=acp_schema.AgentMessageChunk(
                 sessionUpdate="agent_message_chunk",
-                content=acp_schema.TextContentBlock(type="text", text=text),
+                content=acp_schema.TextContentBlock(type="text", text=json_text(text)),
                 messageId=str(uuid.uuid4()),
             ),
         )
@@ -968,7 +975,7 @@ class ChrysAcpServer:
         """
         chunk = acp_schema.AgentMessageChunk(
             sessionUpdate="agent_message_chunk",
-            content=acp_schema.TextContentBlock(type="text", text=f"Input rejected: {error.message}"),
+            content=acp_schema.TextContentBlock(type="text", text=json_text(f"Input rejected: {error.message}")),
             messageId=str(uuid.uuid4()),
         )
         chunk.field_meta = with_chrys_metadata(
@@ -1061,7 +1068,7 @@ class ChrysAcpServer:
         as the standard methods do, not with the SDK's bare "Internal error".
         """
         try:
-            return await self._dispatch_ext_method(method, params)
+            return to_json_object(await self._dispatch_ext_method(method, params))
         except RequestError:
             raise
         except Exception as exc:
@@ -1098,20 +1105,28 @@ class ChrysAcpServer:
         if method == "session/diff":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             path = _optional_string_param(params, "path")
+            path_key = _optional_string_param(params, "pathKey")
             turn = _optional_int_param(params, "turn")
             await self._refresh_mutation_attribution(session_id)
-            return self._diff_payload(session_id, path=path, turn=turn)
+            return self._diff_payload(session_id, path=path, path_key=path_key, turn=turn)
         if method == "session/rollback":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             target_turn = _int_param(params, "targetTurn")
             revert_changes = _bool_param(params, "revertChanges", default=False)
             selected_paths = _string_list_param(params, "selectedPaths")
+            selected_path_keys = _string_list_param(params, "selectedPathKeys")
+            resolved_selected_paths = self._resolve_rollback_selected_paths(
+                session_id,
+                target_turn=target_turn,
+                selected_paths=selected_paths,
+                selected_path_keys=selected_path_keys,
+            )
             try:
                 result = await self._manager.rollback(
                     session_id,
                     target_turn=target_turn,
                     revert_changes=revert_changes,
-                    selected_paths=selected_paths,
+                    selected_paths=resolved_selected_paths,
                     synchronize=self._synchronize_rollback,
                 )
             except Exception as exc:
@@ -1271,7 +1286,10 @@ class ChrysAcpServer:
             return {"models": self._manager.list_model_profiles()}
         if method == "profiles/models/read":
             profile_id = _string_param(params, "id") or _string_param(params, "profileId")
-            return {"profile": self._manager.read_model_profile(profile_id)}
+            try:
+                return {"profile": self._manager.read_model_profile(profile_id)}
+            except Exception as exc:
+                raise _request_error(exc) from exc
         if method == "profiles/models/write":
             profile = _dict_param(params, "profile")
             try:
@@ -1316,7 +1334,11 @@ class ChrysAcpServer:
                 "skillSources": details.get("skill_sources", {}),
                 "skillDetails": details.get("skill_details", []),
             }
-        raise RequestError.method_not_found(method)
+        raise RequestError.method_not_found(json_text(method))
+
+    async def _send_ext_notification(self, method: str, params: Mapping[str, object]) -> None:
+        """Project the whole notification, including typed text alongside free-form values."""
+        await self._client_or_error().ext_notification(method, to_json_object(params))
 
     async def _handle_event(
         self,
@@ -1333,7 +1355,7 @@ class ChrysAcpServer:
                 await self._request_permission(session_id, event)
             return
         if isinstance(event, SandboxAccessDenied):
-            await self._client_or_error().ext_notification(
+            await self._send_ext_notification(
                 "chrys/sandbox_denied",
                 {
                     "sessionId": session_id,
@@ -1350,7 +1372,7 @@ class ChrysAcpServer:
             if cancel_key in self._permission_cancel_tombstones:
                 pending_approvals.pop(event.request_id, None)
                 return
-            await self._client_or_error().ext_notification(
+            await self._send_ext_notification(
                 "chrys/approval_reviewed",
                 {
                     "sessionId": session_id,
@@ -1399,7 +1421,7 @@ class ChrysAcpServer:
         )
         if not message_ids:
             return
-        await self._client_or_error().ext_notification(
+        await self._send_ext_notification(
             "chrys/messages_retracted",
             {"sessionId": session_id, "turnId": turn_id, "messageIds": list(message_ids)},
         )
@@ -1413,7 +1435,7 @@ class ChrysAcpServer:
         standard update the event may also project.
         """
         if isinstance(event, TurnStarted):
-            await self._client_or_error().ext_notification(
+            await self._send_ext_notification(
                 "chrys/turn_started",
                 {
                     "sessionId": _event_session_id(event, session_id),
@@ -1430,7 +1452,7 @@ class ChrysAcpServer:
                 # History dropped these user messages: the notes a kept turn
                 # never answered, or a retired turn's, whose number the next
                 # turn reuses.
-                await self._client_or_error().ext_notification(
+                await self._send_ext_notification(
                     "chrys/user_messages_dropped",
                     {
                         "sessionId": _event_session_id(event, session_id),
@@ -1440,7 +1462,7 @@ class ChrysAcpServer:
                 )
             return True
         if isinstance(event, InvocationRetryAttempt) and event.origin.kind == "turn":
-            await self._client_or_error().ext_notification(
+            await self._send_ext_notification(
                 "chrys/retry_attempt",
                 {
                     "sessionId": _event_session_id(event, session_id),
@@ -1458,10 +1480,9 @@ class ChrysAcpServer:
     async def _handle_chrys_extension_event(self, session_id: str, event: Event) -> bool:
         if isinstance(event, InvocationEvent) and event.origin.root.kind in {"workflow_node", "side_question"}:
             return False
-        client = self._client_or_error()
         event_session_id = _event_session_id(event, session_id)
         if isinstance(event, AgentLoadStarted):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/agent_load_started",
                 {
                     "sessionId": event_session_id,
@@ -1474,7 +1495,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, AgentLoadProgress):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/agent_load_progress",
                 {
                     "sessionId": event_session_id,
@@ -1497,7 +1518,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, AgentLoadFinished):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/agent_load_finished",
                 {
                     "sessionId": event_session_id,
@@ -1508,7 +1529,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, AgentLoadFailed):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/agent_load_failed",
                 {
                     "sessionId": event_session_id,
@@ -1520,7 +1541,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, SessionReady):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/runtime_update",
                 {
                     "sessionId": event_session_id,
@@ -1528,20 +1549,22 @@ class ChrysAcpServer:
                         "sessionId": event_session_id,
                         "agentProfile": event.agent_profile,
                         "displayName": event.display_name,
-                        "modelProfileId": event.model_profile_id,
+                        "modelProfileId": wire_profile_id(event.model_profile_id)
+                        if event.model_profile_id is not None
+                        else None,
                         "maxContextTokens": event.max_context_tokens,
                         "toolNames": event.tool_names,
                         "toolKinds": event.tool_kinds,
                         "skillNames": event.skill_names,
                         "subAgentToolNames": event.sub_agent_tool_names,
                         "memoryFiles": event.memory_files,
-                        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+                        "runtimeDetails": _runtime_details_payload(event.runtime_details),
                     },
                 },
             )
             return True
         if isinstance(event, AgentRuntimeUpdated):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/runtime_update",
                 {
                     "sessionId": session_id,
@@ -1550,12 +1573,12 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, ProfileSwitched):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/profile_switched", _profile_switched_payload(event, session_id=session_id)
             )
             return True
         if isinstance(event, WorkspaceUpdated):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/workspace_updated",
                 {
                     "sessionId": event_session_id,
@@ -1566,7 +1589,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, UsageUpdate):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/usage_update",
                 {
                     "sessionId": event_session_id,
@@ -1589,7 +1612,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, SessionRestored):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/session_restored",
                 {
                     "sessionId": event_session_id,
@@ -1602,7 +1625,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, Error):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/error",
                 {
                     "sessionId": event_session_id,
@@ -1617,13 +1640,15 @@ class ChrysAcpServer:
             await self._send_warning(event_session_id, event)
             return True
         if isinstance(event, ApprovalModeUpdated):
-            await client.session_update(
+            await self._client_or_error().session_update(
                 session_id=event_session_id,
-                update=acp_schema.CurrentModeUpdate(sessionUpdate="current_mode_update", currentModeId=event.mode),
+                update=acp_schema.CurrentModeUpdate(
+                    sessionUpdate="current_mode_update", currentModeId=json_text(event.mode)
+                ),
             )
             return True
         if isinstance(event, ContextCompressed):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/context_compressed",
                 {
                     "sessionId": event_session_id,
@@ -1634,7 +1659,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, InvocationContextUpdate):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/context_update",
                 {
                     "sessionId": event_session_id,
@@ -1648,7 +1673,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, InvocationContextPressure):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/context_pressure",
                 {
                     "sessionId": event_session_id,
@@ -1662,7 +1687,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, ToolCompacted):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/tool_compacted",
                 {
                     "sessionId": event_session_id,
@@ -1677,7 +1702,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, CompactionStarted):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/compaction_started",
                 {
                     "sessionId": event_session_id,
@@ -1687,7 +1712,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, CompactionFinished):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/compaction_finished",
                 {
                     "sessionId": event_session_id,
@@ -1701,7 +1726,7 @@ class ChrysAcpServer:
             )
             return True
         if isinstance(event, UserInjectResult):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/user_inject_result",
                 {
                     "sessionId": event_session_id,
@@ -1722,7 +1747,7 @@ class ChrysAcpServer:
         # AcpEventBridge also project standard `session/update` tool-call progress
         # onto the parent tool call — so standard-only clients aren't regressed.
         if isinstance(event, InvocationStarted):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_invocation_start",
                 {
                     "sessionId": event_session_id,
@@ -1734,20 +1759,20 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationToolCallStart):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_tool_call_start",
                 {
                     "sessionId": event_session_id,
                     "agentName": event.agent_name,
                     "invocationId": event.origin.invocation_id,
                     "toolName": event.tool_name,
-                    "args": to_json_object(event.args),
+                    "args": event.args,
                     "callId": event.call_id,
                 },
             )
             return False
         if isinstance(event, InvocationToolCallResult):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_tool_call_result",
                 {
                     "sessionId": event_session_id,
@@ -1762,7 +1787,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationProgress):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_progress",
                 {
                     "sessionId": event_session_id,
@@ -1776,7 +1801,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationRetryAttempt):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_retry_attempt",
                 {
                     "sessionId": event_session_id,
@@ -1791,7 +1816,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationCompactionStarted):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_compaction_started",
                 {
                     "sessionId": event_session_id,
@@ -1803,7 +1828,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationCompactionFinished):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_compaction_finished",
                 {
                     "sessionId": event_session_id,
@@ -1820,7 +1845,7 @@ class ChrysAcpServer:
         if isinstance(event, InvocationCompactionCommitted):
             # Post-commit confirmation trailing finished(ok) — a finished-ok
             # round without this notification was abandoned (spill failure).
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_compaction_committed",
                 {
                     "sessionId": event_session_id,
@@ -1832,7 +1857,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationPaused):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_paused",
                 {
                     "sessionId": event_session_id,
@@ -1847,7 +1872,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationResumed):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_resumed",
                 {
                     "sessionId": event_session_id,
@@ -1857,7 +1882,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationAborted):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_aborted",
                 {
                     "sessionId": event_session_id,
@@ -1869,7 +1894,7 @@ class ChrysAcpServer:
             )
             return False
         if isinstance(event, InvocationCascadeAborted):
-            await client.ext_notification(
+            await self._send_ext_notification(
                 "chrys/sub_agent_cascade_aborted",
                 {
                     "sessionId": event_session_id,
@@ -1897,18 +1922,18 @@ class ChrysAcpServer:
         return acp_schema.SessionModelState(
             availableModels=[
                 acp_schema.ModelInfo(
-                    modelId=str(profile["id"]),
-                    name=str(profile.get("name") or profile["id"]),
+                    modelId=wire_profile_id(str(profile["id"])),
+                    name=json_text(str(profile.get("name") or profile["id"])),
                     description=_model_info_description(profile),
                 )
                 for profile in self._manager.list_model_profiles()
             ],
-            currentModelId=current,
+            currentModelId=wire_profile_id(current),
         )
 
     async def _send_session_restored(self, session_id: str) -> None:
         payload = {"sessionId": session_id}
-        await self._client_or_error().ext_notification("chrys/session_restored", payload)
+        await self._send_ext_notification("chrys/session_restored", payload)
 
     async def _synchronize_workspace(self, session: ManagedSession, updated: WorkspaceUpdated) -> None:
         try:
@@ -1920,7 +1945,7 @@ class ChrysAcpServer:
     async def _synchronize_rollback(self, session: ManagedSession, result: RollbackResult) -> None:
         session.answer_message_ids = {}
         try:
-            await self._client_or_error().ext_notification("chrys/rollback_result", _rollback_result_payload(result))
+            await self._send_ext_notification("chrys/rollback_result", _rollback_result_payload(result))
             if result.target_turn > 0:
                 session.answer_message_ids = await replay_session_history(
                     self._client_or_error(),
@@ -1997,14 +2022,14 @@ class ChrysAcpServer:
             payload["sessionId"] = session_id
         if warning.reason:
             payload["reason"] = warning.reason
-        await self._client_or_error().ext_notification("chrys/warning", payload)
+        await self._send_ext_notification("chrys/warning", payload)
 
     async def _send_runtime_update(self, session_id: str | ManagedSession) -> None:
         # Same envelope as the event-bridged senders (SessionReady /
         # AgentRuntimeUpdated): `chrys/runtime_update` is always
         # {sessionId, runtime: {...}} so a client handler reads one shape.
         session = session_id if isinstance(session_id, ManagedSession) else self._manager.get(session_id)
-        await self._client_or_error().ext_notification(
+        await self._send_ext_notification(
             "chrys/runtime_update",
             {"sessionId": session.session_id, "runtime": self._runtime_payload(session)},
         )
@@ -2020,7 +2045,7 @@ class ChrysAcpServer:
             "sessionId": session_id,
             "agentProfile": session.profile_name,
             "displayName": session.profile_name,
-            "modelProfileId": model.profile_id,
+            "modelProfileId": wire_profile_id(model.profile_id),
             "maxContextTokens": model.max_context_tokens,
             "inputTokens": usage.input_tokens,
             "outputTokens": usage.output_tokens,
@@ -2034,7 +2059,7 @@ class ChrysAcpServer:
             "localTokens": usage.local_tokens,
             "calibrationRatio": usage.calibration_ratio,
             "systemOverheadTokens": usage.system_overhead_tokens,
-            "runtimeDetails": jsonable_dataclass(details),
+            "runtimeDetails": _runtime_details_payload(details),
         }
 
     async def _refresh_mutation_attribution(self, session_id: str) -> None:
@@ -2127,6 +2152,7 @@ class ChrysAcpServer:
             "files": [
                 {
                     "path": path,
+                    "pathKey": encode_wire_path_key(path),
                     "beforeHash": diff.before,
                     "afterHash": diff.after,
                     "operation": _operation_from_hashes(diff.before, diff.after),
@@ -2145,15 +2171,71 @@ class ChrysAcpServer:
             ],
         }
 
-    def _diff_payload(self, session_id: str, *, path: str | None, turn: int | None) -> dict[str, Any]:
+    def _resolve_rollback_selected_paths(
+        self,
+        session_id: str,
+        *,
+        target_turn: int,
+        selected_paths: list[str] | None,
+        selected_path_keys: list[str] | None,
+    ) -> list[str] | None:
+        if selected_paths is not None and selected_path_keys is not None:
+            raise invalid_params({"details": "Pass selectedPathKeys or selectedPaths, not both."})
+        if selected_path_keys is not None:
+            try:
+                return [decode_wire_path_key(key) for key in selected_path_keys]
+            except ValueError as exc:
+                raise invalid_params({"details": str(exc)}) from exc
+        if selected_paths is None:
+            return None
+        tracker = self._manager.get(session_id).host.engine.mutation_tracker
+        if tracker is not None:
+            tracked = set(tracker.get_session_file_summary().keys())
+            for turn in tracker.get_all_turns():
+                for mutation in turn.mutations:
+                    tracked.add(mutation.path)
+                    if mutation.old_path is not None:
+                        tracked.add(mutation.old_path)
+            for req in selected_paths:
+                if any(path != req and json_text(path) == req for path in tracked):
+                    raise invalid_params({"details": "Ambiguous display path in selectedPaths; pass selectedPathKeys."})
+        return selected_paths
+
+    def _diff_payload(
+        self,
+        session_id: str,
+        *,
+        path: str | None,
+        path_key: str | None = None,
+        turn: int | None,
+    ) -> dict[str, Any]:
         session = self._manager.get(session_id)
         tracker = session.host.engine.mutation_tracker
         if tracker is None:
             return {"sessionId": session_id, "entries": []}
         summary = tracker.get_turn_file_summary(turn) if turn is not None else tracker.get_session_file_summary()
+        target_path: str | None = path
+        if path_key is not None:
+            try:
+                decoded = decode_wire_path_key(path_key)
+            except ValueError as exc:
+                raise invalid_params({"details": str(exc)}) from exc
+            if path is not None and path not in {decoded, json_text(decoded)}:
+                raise invalid_params({"details": "path and pathKey refer to different paths."})
+            target_path = decoded
+        elif path is not None:
+            diff_tracked = set(summary.keys())
+            for turn_entry in tracker.get_all_turns():
+                if turn is None or turn_entry.turn_id == turn:
+                    for mutation in turn_entry.mutations:
+                        diff_tracked.add(mutation.path)
+                        if mutation.old_path is not None:
+                            diff_tracked.add(mutation.old_path)
+            if any(file_path != path and json_text(file_path) == path for file_path in diff_tracked):
+                raise invalid_params({"details": "Ambiguous display path; pass pathKey instead."})
         entries = []
         for file_path, diff in sorted(summary.items()):
-            if path is not None and file_path != path:
+            if target_path is not None and file_path != target_path:
                 continue
             if diff.content_unavailable:
                 continue
@@ -2191,7 +2273,7 @@ class ChrysAcpServer:
         async def _request(params: dict[str, Any]) -> object | None:
             if cancel_future.done():
                 return None
-            request_task = asyncio.create_task(client.ext_method("chrys/request_input", params))
+            request_task = asyncio.create_task(client.ext_method("chrys/request_input", to_json_object(params)))
             try:
                 done, _pending = await asyncio.wait(
                     {request_task, cancel_future},
@@ -2254,19 +2336,19 @@ class ChrysAcpServer:
         display_args = event.args
         folder = ""
         if event.presentation_kind in _SANDBOX_GRANT_KINDS and event.reuse_offer and event.reuse_offer.targets:
-            folder = surrogate_safe_text(event.reuse_offer.targets[0])
+            folder = json_text(event.reuse_offer.targets[0])
             display_args = {**display_args, "grant_folder": folder}
         if event.file_referent is not None:
             display_args = {**display_args, "symlink_referent": event.file_referent}
         tool_call = acp_schema.ToolCallUpdate(
             # Approval responses correlate by request_id; the permission card
             # identifies the invocation call that owns its progress updates.
-            toolCallId=event.call_id or event.request_id,
+            toolCallId=json_text(event.call_id or event.request_id),
             title=tool_call_title(event.tool_name, event.tool_kind, event.args, intent_summary=event.intent_summary),
             kind=acp_tool_kind(event.tool_kind),
             status="pending",
             rawInput=to_json_object(display_args),
-            rawOutput=reason or None,
+            rawOutput=json_text(reason) or None,
             field_meta=with_chrys_metadata(
                 None,
                 {
@@ -2471,7 +2553,7 @@ def _workspace_markdown(message: MessageRef) -> str:
     args: dict[str, Any] = {}
     for key, value in message.args:
         if isinstance(value, DisplayPath):
-            text = sanitize_legacy_scalar(surrogate_safe_text(value.value))
+            text = sanitize_legacy_scalar(json_text(value.value))
             ticks = "`" * (1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
             args[key] = (
                 f"{ticks} {text} {ticks}" if text.startswith("`") or text.endswith("`") else f"{ticks}{text}{ticks}"
@@ -2514,7 +2596,7 @@ def _request_error(
             return exc
         data = dict(exc.data) if isinstance(exc.data, dict) else {}
         data.update(extra)
-        return RequestError(exc.code, str(exc), data)
+        return RequestError(exc.code, json_text(str(exc)), to_json_object(data))
     if isinstance(exc, AcpSessionError):
         payload: dict[str, object] = {"details": str(exc), **extra}
         # A long diagnostic keeps its whole text in ``details``; the shorter
@@ -2578,14 +2660,24 @@ def _observe_task_exception(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
+def _runtime_details_payload(details: object) -> dict[Any, Any]:
+    data = dict(jsonable_dataclass(details))
+    model = data.get("model")
+    if isinstance(model, dict):
+        raw_id = model.get("profile_id")
+        if isinstance(raw_id, str) and raw_id:
+            data["model"] = {**model, "profile_id": wire_profile_id(raw_id)}
+    return data
+
+
 def _runtime_update_payload(event: AgentRuntimeUpdated) -> dict[str, Any]:
     return {
-        "modelProfileId": event.model_profile_id,
+        "modelProfileId": wire_profile_id(event.model_profile_id) if event.model_profile_id is not None else None,
         "maxContextTokens": event.max_context_tokens,
         "toolNames": event.tool_names,
         "skillNames": event.skill_names,
         "memoryFiles": event.memory_files,
-        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+        "runtimeDetails": _runtime_details_payload(event.runtime_details),
     }
 
 
@@ -2602,6 +2694,7 @@ def _rollback_result_payload(event: RollbackResult) -> dict[str, Any]:
         "restoreResults": [
             {
                 "path": result.path,
+                "pathKey": encode_wire_path_key(result.path),
                 "outcome": result.outcome.value,
                 "reason": result.reason,
                 "changed": result.changed,
@@ -2611,7 +2704,9 @@ def _rollback_result_payload(event: RollbackResult) -> dict[str, Any]:
         ],
         # Files the rollback plan dropped, with a RollbackExclusionReason
         # value ("unrestorable" / "move_poisoned" / ...) — never silent.
-        "exclusions": [{"path": path, "reason": reason} for path, reason in event.exclusions],
+        "exclusions": [
+            {"path": path, "pathKey": encode_wire_path_key(path), "reason": reason} for path, reason in event.exclusions
+        ],
         # Advisory repo-level notices (plan warnings), plain strings.
         "warnings": list(event.warnings),
     }
@@ -2625,13 +2720,13 @@ def _profile_switched_payload(event: ProfileSwitched, *, session_id: str) -> dic
         "fromDisplayName": event.from_display_name,
         "toDisplayName": event.to_display_name,
         "messageCount": event.message_count,
-        "modelProfileId": event.model_profile_id,
+        "modelProfileId": wire_profile_id(event.model_profile_id) if event.model_profile_id is not None else None,
         "maxContextTokens": event.max_context_tokens,
         "toolNames": event.tool_names,
         "skillNames": event.skill_names,
         "subAgentToolNames": event.sub_agent_tool_names,
         "memoryFiles": event.memory_files,
-        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+        "runtimeDetails": _runtime_details_payload(event.runtime_details),
     }
 
 
@@ -2650,11 +2745,13 @@ def _turn_id_for_ordinal(records: Sequence[TurnRecord], turn_number: int) -> str
 def _mutation_payload(mutation: Any) -> dict[str, Any]:
     return {
         "path": mutation.path,
+        "pathKey": encode_wire_path_key(mutation.path),
         "operation": mutation.operation.value,
         "source": mutation.source.value,
         "toolCallId": mutation.tool_call_id,
         "timestamp": mutation.timestamp,
         "oldPath": mutation.old_path,
+        "oldPathKey": encode_wire_path_key(mutation.old_path) if mutation.old_path is not None else None,
         "beforeHash": mutation.before_hash,
         "afterHash": mutation.after_hash,
         # Why a side's content backup was withheld ("too_large" /
@@ -2684,6 +2781,7 @@ def _diff_entry_payload(tracker: Any, path: str, diff: FileHashDiff) -> dict[str
     after_text = "" if missing_blob or after_bytes is None or is_binary else decode_bytes(after_bytes)
     payload: dict[str, Any] = {
         "path": path,
+        "pathKey": encode_wire_path_key(path),
         "operation": _operation_from_hashes(diff.before, diff.after),
         "beforeHash": diff.before,
         "afterHash": diff.after,
@@ -2724,7 +2822,7 @@ def _event_session_id(event: Event, fallback: str) -> str:
 
 def _model_info_description(profile: dict[str, Any]) -> str | None:
     parts = [str(profile[key]) for key in ("provider", "modelId") if profile.get(key)]
-    return " · ".join(parts) or None
+    return json_text(" · ".join(parts)) or None
 
 
 def _string_param(params: dict[str, Any], key: str) -> str:

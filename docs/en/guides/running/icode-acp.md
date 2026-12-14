@@ -47,6 +47,8 @@ Append any of these options after `acp`:
 
 ## Interact through the client
 
+If a filename contains a byte that iCode cannot decode, tool cards, approval requests, and restored history show that byte as text such as `\udc80`. iCode still uses the original filename to run the tool. The displayed spelling may refer to a different file if you copy it into a command.
+
 - **Streaming and retries**: Replies and readable main-agent reasoning stream in real time (sub-agent reasoning is omitted). If a reply fails partway, partial text stays visible, and retrying continues or regenerates while keeping completed tool calls. Canceling from the client interrupts the active task.
 - **Errors and sub-agents**: Failures report the underlying cause (for example, `Error code: 402 - Insufficient Balance`) along with error category and retry hints. Sub-agent failures return to the main agent unless the client supports pausing for **Retry** / **Abort**.
 - **Image input**: With vision-capable models, prompts accept PNG, JPEG, GIF, or WebP images up to 32 MB each and about 35 MB total per prompt (other formats are rejected; exceeding the total limit breaks the connection). Images exceeding the configured size limit (256 KB by default) are automatically compressed before being sent to the model; see [Create a model profile](../configuration/models.md#create-a-model-profile).

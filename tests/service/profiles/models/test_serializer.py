@@ -352,3 +352,34 @@ def test_stream_round_trips_through_disk(fake_config_dir: Path, stream: bool) ->
 
     save_profile(loaded)
     assert yaml.safe_load(path.read_text(encoding="utf-8")) == raw
+
+
+def test_save_and_delete_profile_refuse_stem_collision_owned_by_another_id(fake_config_dir: Path) -> None:
+    from chrys.service.profiles.file_scan import is_filename_safe_profile_name
+    from chrys.service.profiles.models.serializer import profile_filename_stem
+
+    colliding_id = profile_filename_stem("m\udc80")
+    ordinary = ModelProfile(id=colliding_id, name="Ordinary")
+    ordinary_path = save_profile(ordinary)
+    ordinary_bytes = ordinary_path.read_bytes()
+
+    with pytest.raises(ValueError, match="belongs to another profile"):
+        save_profile(ModelProfile(id="m\udc80", name="Surrogate"))
+    assert ordinary_path.read_bytes() == ordinary_bytes
+
+    assert delete_profile("m\udc80") is False
+    assert ordinary_path.read_bytes() == ordinary_bytes
+
+    other_path = fake_config_dir / "models" / "custom.yaml"
+    other_path.write_text("id: custom-owner\nname: Custom\n", encoding="utf-8")
+    other_bytes = other_path.read_bytes()
+    with pytest.raises(ValueError, match="belongs to another profile"):
+        save_profile(ModelProfile(id="other-id", name="Other"), path=other_path)
+    assert other_path.read_bytes() == other_bytes
+    assert delete_profile("other-id", path=other_path) is False
+    assert other_path.read_bytes() == other_bytes
+
+    assert is_filename_safe_profile_name("m\ud83d\ude00") is True
+    assert is_filename_safe_profile_name("m\udc80") is True
+    for bad in ("../m\ud83d\ude00", "a\\b\udc80", "CON.\udc80", "a:b\ud83d\ude00"):
+        assert is_filename_safe_profile_name(bad) is False

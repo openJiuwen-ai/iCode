@@ -15,7 +15,7 @@ from acp.helpers import (
     update_tool_call,
 )
 
-from chrys.app.acp.json_values import to_json_object
+from chrys.app.acp.json_values import json_text, json_text_prefix, to_json_object
 from chrys.foundation.events.types import (
     Event,
     InvocationAborted,
@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from chrys.foundation.models.todos import TodoItem
+    from chrys.kernel import Content
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +88,7 @@ def with_chrys_metadata(meta: dict[str, Any] | None, chrys: dict[str, Any]) -> d
     metadata = dict(meta or {})
     existing = metadata.get("chrys")
     merged = dict(existing) if isinstance(existing, dict) else {}
-    merged.update(chrys)
+    merged.update(to_json_object(chrys))
     metadata["chrys"] = merged
     return metadata
 
@@ -119,12 +120,12 @@ def with_hosted_metadata[UpdateT: acp_schema.ToolCallStart | acp_schema.ToolCall
     return update
 
 
-def _hosted_image_blocks(image_contents: Sequence[Any]) -> list[Any]:
+def hosted_image_blocks(image_contents: Sequence[Content]) -> list[Any]:
     """Project hosted image contents into ACP content blocks."""
     blocks: list[Any] = []
     for image in image_contents:
-        uri = getattr(image, "uri", None) or ""
-        media_type = getattr(image, "media_type", None)
+        uri = json_text(image.uri or "")
+        media_type = json_text(image.media_type) if image.media_type is not None else None
         if uri.startswith("data:") and ";base64," in uri:
             prefix, data = uri.split(",", 1)
             mime = media_type or prefix.removeprefix("data:").removesuffix(";base64")
@@ -136,7 +137,7 @@ def _hosted_image_blocks(image_contents: Sequence[Any]) -> list[Any]:
                 tool_content(
                     acp_schema.ResourceContentBlock(
                         type="resource_link",
-                        name=getattr(image, "name", None) or getattr(image, "file_id", None) or "Hosted image",
+                        name=json_text(image.name or image.file_id or "Hosted image"),
                         uri=uri,
                         mimeType=media_type,
                     )
@@ -154,9 +155,9 @@ def _hosted_artifact_blocks(artifacts: Sequence[dict[str, Any]]) -> list[Any]:
     """
     blocks: list[Any] = []
     for artifact in artifacts:
-        uri = str(artifact.get("path") or "")
-        name = str(artifact.get("name") or "") or str(artifact.get("id") or "")
-        mime = str(artifact.get("mime") or "") or None
+        uri = json_text(str(artifact.get("path") or ""))
+        name = json_text(str(artifact.get("name") or artifact.get("id") or ""))
+        mime = json_text(str(artifact.get("mime") or "")) or None
         if not uri:
             label = name or "Hosted artifact"
             detail = f"{label} ({mime})" if mime else label
@@ -177,7 +178,7 @@ def _hosted_artifact_blocks(artifacts: Sequence[dict[str, Any]]) -> list[Any]:
     return blocks
 
 
-def _tool_result_content_blocks(event: InvocationToolCallResult) -> list[Any]:
+def _tool_result_content_blocks(event: InvocationToolCallResult, text: str) -> list[Any]:
     """Project a live result's structured payloads like persisted history does.
 
     Image-only hosted results (image generation, code-interpreter plots) have
@@ -186,11 +187,11 @@ def _tool_result_content_blocks(event: InvocationToolCallResult) -> list[Any]:
     images address the model, not the ACP client.
     """
     blocks: list[Any] = []
-    if event.result:
-        blocks.append(tool_content(acp_schema.TextContentBlock(type="text", text=event.result)))
+    if text:
+        blocks.append(_text_tool_content(text))
     if not event.provider_hosted:
         return blocks
-    blocks.extend(_hosted_image_blocks(event.image_contents))
+    blocks.extend(hosted_image_blocks(event.image_contents))
     blocks.extend(_hosted_artifact_blocks(event.artifacts))
     return blocks
 
@@ -204,7 +205,10 @@ def plan_update_for_todos(items: Sequence[TodoItem]) -> acp_schema.AgentPlanUpda
     """
     return acp_schema.AgentPlanUpdate(
         sessionUpdate="plan",
-        entries=[acp_schema.PlanEntry(content=item.content, priority="medium", status=item.status) for item in items],
+        entries=[
+            acp_schema.PlanEntry(content=json_text(item.content), priority="medium", status=item.status)
+            for item in items
+        ],
     )
 
 
@@ -219,7 +223,7 @@ def session_title_info_update(event: SessionTitleUpdated) -> acp_schema.SessionI
     """
     return acp_schema.SessionInfoUpdate(
         sessionUpdate="session_info_update",
-        title=event.display_title or None,
+        title=json_text(event.display_title) or None,
         updatedAt=event.timestamp.isoformat(),
     )
 
@@ -310,7 +314,7 @@ class AcpEventBridge:
             message_id = self._segment_message_ids[event.segment_id] = str(uuid.uuid4())
             if event.channel == "answer":
                 self._answer_message_ids[event.segment_id] = message_id
-        content = acp_schema.TextContentBlock(type="text", text=event.text)
+        content = acp_schema.TextContentBlock(type="text", text=json_text(event.text))
         chunk: acp_schema.AgentMessageChunk | acp_schema.AgentThoughtChunk
         if event.channel == "answer":
             chunk = acp_schema.AgentMessageChunk(
@@ -334,7 +338,7 @@ class AcpEventBridge:
         for call_id in call_ids:
             self._tool_kinds_by_call_id.pop(call_id, None)
             self._hosted_progress_images.pop(call_id, None)
-        return [update_tool_call(call_id, status="failed") for call_id in call_ids]
+        return [update_tool_call(json_text(call_id), status="failed") for call_id in call_ids]
 
     def _project_event(self, event: Event) -> list[SessionUpdate]:
         if isinstance(event, InvocationEvent):
@@ -357,7 +361,7 @@ class AcpEventBridge:
                 self._tool_kinds_by_call_id[event.call_id] = event.tool_kind
                 self._open_tool_calls[event.call_id] = None
             update = start_tool_call(
-                event.call_id,
+                json_text(event.call_id),
                 tool_call_title(event.tool_name, event.tool_kind, event.args),
                 kind=acp_tool_kind(event.tool_kind),
                 status="in_progress",
@@ -375,22 +379,22 @@ class AcpEventBridge:
                 )
             ]
         if isinstance(event, InvocationToolCallProgress):
-            text = "\n".join(event.lines)
+            text = json_text("\n".join(event.lines))
             blocks: list[Any] = []
             if text:
-                blocks.append(tool_content(acp_schema.TextContentBlock(type="text", text=text)))
+                blocks.append(_text_tool_content(text))
             if event.provider_hosted:
                 # Partial image snapshots must ship now: a transport failure
                 # after this point yields only a failed status update, never a
                 # terminal result carrying the images.
-                image_blocks = _hosted_image_blocks(event.image_contents)
+                image_blocks = hosted_image_blocks(event.image_contents)
                 if image_blocks:
                     self._hosted_progress_images[event.call_id] = image_blocks
                 else:
                     image_blocks = self._hosted_progress_images.get(event.call_id, [])
                 blocks.extend(image_blocks)
             update = update_tool_call(
-                event.call_id,
+                json_text(event.call_id),
                 status="in_progress",
                 raw_output=text,
                 content=blocks or None,
@@ -408,7 +412,7 @@ class AcpEventBridge:
             ]
         if isinstance(event, InvocationToolCallArgsUpdated):
             update = update_tool_call(
-                event.call_id,
+                json_text(event.call_id),
                 status="in_progress",
                 raw_input=to_json_object(event.args),
             )
@@ -433,7 +437,7 @@ class AcpEventBridge:
                 else "in_progress"
             )
             result_text = event.metadata.get("result_text")
-            text = result_text if isinstance(result_text, str) else ""
+            text = json_text(result_text) if isinstance(result_text, str) else ""
             preserved = (
                 self._hosted_progress_images.pop(event.call_id, [])
                 if acp_status != "in_progress"
@@ -445,7 +449,7 @@ class AcpEventBridge:
             provider_item_type = event.metadata.get("provider_item_type")
             provider_call_id = event.metadata.get("provider_call_id")
             update = update_tool_call(
-                event.call_id,
+                json_text(event.call_id),
                 status=acp_status,
                 raw_output=text or None,
                 content=status_blocks or None,
@@ -477,7 +481,8 @@ class AcpEventBridge:
                 )
                 else "completed"
             )
-            content_blocks = _tool_result_content_blocks(event)
+            text = json_text(event.result)
+            content_blocks = _tool_result_content_blocks(event, text)
             # The final parent update replaces the card's content too: attach
             # the owning invocation's accumulated hosted blocks before
             # dropping it.  call_id alone is ambiguous — per-run counters can
@@ -488,9 +493,9 @@ class AcpEventBridge:
                 self._sub_agent_parents.pop(invocation_id, None)
                 self._sub_agent_hosted_blocks.pop(invocation_id, None)
             update = update_tool_call(
-                event.call_id,
+                json_text(event.call_id),
                 status=status,
-                raw_output=event.result,
+                raw_output=text,
                 content=content_blocks or None,
             )
             return [
@@ -537,12 +542,13 @@ class AcpEventBridge:
     def _sub_agent_updates(self, event: Event) -> list[SessionUpdate]:
         if isinstance(event, InvocationStarted):
             self._sub_agent_parents[event.origin.invocation_id] = event.parent_call_id
+            text = json_text(f"Sub-agent {event.agent_name} started.")
             return [
                 update_tool_call(
-                    event.parent_call_id,
+                    json_text(event.parent_call_id),
                     status="in_progress",
-                    raw_output=f"Sub-agent {event.agent_name} started.",
-                    content=[_text_tool_content(f"Sub-agent {event.agent_name} started.")],
+                    raw_output=text,
+                    content=[_text_tool_content(text)],
                 )
             ]
         if isinstance(event, InvocationToolCallStart):
@@ -558,7 +564,7 @@ class AcpEventBridge:
         if isinstance(event, InvocationToolCallProgress):
             text = "\n".join(event.lines) or f"Sub-agent {event.agent_name} tool {event.tool_name} is running."
             if event.provider_hosted:
-                image_blocks = _hosted_image_blocks(event.image_contents)
+                image_blocks = hosted_image_blocks(event.image_contents)
                 if image_blocks:
                     self._sub_agent_hosted_blocks.setdefault(event.origin.invocation_id, {})[event.call_id] = (
                         image_blocks
@@ -574,7 +580,7 @@ class AcpEventBridge:
                 # The terminal payload is authoritative for its call: replace
                 # any partial snapshot, or clear it when nothing structured
                 # survived to the terminal result.
-                result_blocks = _hosted_image_blocks(event.image_contents) + _hosted_artifact_blocks(event.artifacts)
+                result_blocks = hosted_image_blocks(event.image_contents) + _hosted_artifact_blocks(event.artifacts)
                 calls = self._sub_agent_hosted_blocks.setdefault(event.origin.invocation_id, {})
                 if result_blocks:
                     calls[event.call_id] = result_blocks
@@ -667,13 +673,14 @@ class AcpEventBridge:
         parent_call_id = self._sub_agent_parents.get(invocation_id)
         if not parent_call_id:
             return []
+        text = json_text(text)
         # Every note replaces the parent card's whole content collection, so
         # the accumulated hosted blocks must ride along or this note wipes
         # them.  Scope strictly to this invocation: parent call_ids are
         # per-run counters and can collide across concurrent sub-agents.
         return [
             update_tool_call(
-                parent_call_id,
+                json_text(parent_call_id),
                 status=status,
                 raw_output=text,
                 content=[_text_tool_content(text), *self._sub_agent_blocks_for_invocation(invocation_id)],
@@ -695,7 +702,7 @@ _TITLE_MAX_CHARS = 160
 
 
 def _clamp_title(text: str) -> str:
-    return text if len(text) <= _TITLE_MAX_CHARS else text[: _TITLE_MAX_CHARS - 1] + "…"
+    return json_text_prefix(text, _TITLE_MAX_CHARS)
 
 
 def _result_preview(result: str) -> str:

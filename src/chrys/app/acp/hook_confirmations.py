@@ -38,6 +38,7 @@ from acp import schema as acp_schema
 from acp.helpers import update_tool_call
 
 from chrys.app.acp.bridge import acp_tool_kind
+from chrys.app.acp.json_values import json_text, to_json_object
 from chrys.foundation.events.types import HookConfirmationRequest, HookConfirmationResponse, HookConfirmationWithdrawn
 from chrys.foundation.models.hook_confirmations import HookArgumentChange, HookConfirmationAnswer
 from chrys.foundation.util.once_close import OnceClose, finish_close
@@ -58,7 +59,7 @@ _SETTLE_CARD_TIMEOUT_SECONDS = 5.0
 
 def confirmation_tool_call_id(request_id: str) -> str:
     """The ``toolCallId`` a confirmation is shown under: its own, never a tool card's."""
-    return f"hook-confirm-{request_id}"
+    return json_text(f"hook-confirm-{request_id}")
 
 
 def confirmation_tool_call(event: HookConfirmationRequest) -> acp_schema.ToolCallUpdate:
@@ -73,10 +74,6 @@ def confirmation_tool_call(event: HookConfirmationRequest) -> acp_schema.ToolCal
     asks = f"Hook '{event.hook_id}' asks: {event.reason}" if event.reason else f"Hook '{event.hook_id}' asks to confirm"
     if event.subject == "tool":
         tool = event.tool_name or "a tool"
-        try:
-            compact = json.dumps(event.arguments, ensure_ascii=False, default=str)
-        except TypeError, ValueError, RecursionError:
-            compact = str(event.arguments)
         shown, shortened = _shorten_arguments(event.arguments)
         more = "\n(Shortened; the whole arguments are in rawInput.)" if shortened else ""
         detail = f"Tool: {event.tool_name}\nArguments:\n{shown}{more}"
@@ -89,9 +86,10 @@ def confirmation_tool_call(event: HookConfirmationRequest) -> acp_schema.ToolCal
             detail = f"Asked again: the arguments changed after you allowed them.\nChanged:\n{listed}\n\n{detail}"
             title = f"Asked again: {asks} — run {tool} with {_changes_title(event.changed_arguments)}?"
         else:
+            compact = _one_line_json(event.arguments)
             title = f"{asks} — run {tool} {_one_line(compact)}?"
         kind = acp_tool_kind(event.tool_kind)
-        raw_input: dict[str, object] | None = {"tool": event.tool_name, "args": event.arguments}
+        raw_input = to_json_object({"tool": event.tool_name, "args": event.arguments})
     else:
         shown, cut = _clip_message(event.input_text)
         detail = f"Your message:\n{shown}{'…' if cut else ''}"
@@ -104,13 +102,13 @@ def confirmation_tool_call(event: HookConfirmationRequest) -> acp_schema.ToolCal
     return acp_schema.ToolCallUpdate(
         toolCallId=confirmation_tool_call_id(event.request_id),
         # One line: a reason a hook wrote may hold line breaks.
-        title=" ".join(title.split()),
+        title=json_text(" ".join(title.split())),
         kind=kind,
         status="pending",
         rawInput=raw_input,
         content=[
             acp_schema.ContentToolCallContent(
-                type="content", content=acp_schema.TextContentBlock(type="text", text=body)
+                type="content", content=acp_schema.TextContentBlock(type="text", text=json_text(body))
             )
         ],
     )
@@ -128,6 +126,7 @@ def _clip_message(text: str) -> tuple[str, bool]:
 
     A client shows the content in a permission dialog, where a long text is not read anyway.
     """
+    text = json_text(text)
     shown = "\n".join(text[:_MESSAGE_MAX_CHARS].split("\n")[:_MESSAGE_MAX_LINES])
     return shown, len(shown) < len(text)
 
@@ -142,7 +141,7 @@ def _shorten_arguments(arguments: dict[str, object]) -> tuple[str, bool]:
     lines: list[str] = []
     shortened = False
     for name, value in list(arguments.items())[:_MAX_ARGUMENTS]:
-        text = _one_line_json(value)
+        text = json_text(_one_line_json(value))
         if len(text) > _ARGUMENT_MAX_CHARS:
             shortened = True
             closing = '"' if text.startswith('"') else ""
@@ -176,7 +175,7 @@ def _changes_title(changes: tuple[HookArgumentChange, ...]) -> str:
 
 def _one_line(text: str, limit: int = _TITLE_SUBJECT_MAX_CHARS) -> str:
     """*text* on one line, cut to *limit* characters."""
-    line = " ".join(text.split())
+    line = json_text(" ".join(text.split()))
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
@@ -249,9 +248,9 @@ class AcpSessionHookConfirmations:
             question.task.cancel()
 
     async def _ask(self, question: _Question) -> None:
-        tool_call = confirmation_tool_call(question.event)
         answer: HookConfirmationAnswer
         try:
+            tool_call = confirmation_tool_call(question.event)
             response = await self._client().request_permission(
                 session_id=self._session_id, tool_call=tool_call, options=[_ALLOW, _REJECT]
             )

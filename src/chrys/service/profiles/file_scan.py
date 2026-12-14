@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from pathlib import Path, PurePath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -237,14 +237,15 @@ def is_filename_safe_profile_name(name: str) -> bool:
     """
     if not name or name != name.strip() or name in {".", ".."} or "\0" in name:
         return False
-    posix_path = PurePath(name)
-    windows_path = PureWindowsPath(name)
+    probe = "".join("x" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in name)
+    posix_path = PurePosixPath(probe)
+    windows_path = PureWindowsPath(probe)
     if (
         posix_path.is_absolute()
         or windows_path.is_absolute()
         or windows_path.drive
-        or posix_path.name != name
-        or windows_path.name != name
+        or posix_path.name != probe
+        or windows_path.name != probe
     ):
         return False
-    return not ntpath.isreserved(f"{name}.yaml")
+    return not ntpath.isreserved(f"{probe}.yaml")

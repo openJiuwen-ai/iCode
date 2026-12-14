@@ -173,3 +173,21 @@ def test_a_host_pin_outranks_the_registered_pointer(monkeypatch: pytest.MonkeyPa
 
     assert loaded.settings.model_profile == "pinned-model"
     assert loaded.source_for(MODEL_POINTER_KEY) == _origin(Source.SESSION)
+
+
+def test_pointer_preserves_surrogate_and_surrogateescape_values_across_write_and_restore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(MODEL_POINTER_ENV, raising=False)
+    for raw_id in ("m\udcc3\udca9", "m\ud83d\ude00"):
+        set_model_pointer(raw_id, origin=_origin(Source.PROCESS_RUNTIME))
+        assert get_model_pointer()[0] == raw_id
+        assert MODEL_POINTER_ENV not in os.environ
+
+        tok2 = set_model_pointer("plain-model", origin=_origin(Source.PROCESS_RUNTIME))
+        assert get_model_pointer()[0] == "plain-model"
+        assert restore_model_pointer(tok2) is True
+        assert get_model_pointer()[0] == raw_id
+        assert MODEL_POINTER_ENV not in os.environ
+
+        set_model_pointer(None, origin=_origin(Source.PROCESS_RUNTIME))

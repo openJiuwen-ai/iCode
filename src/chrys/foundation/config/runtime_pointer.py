@@ -59,6 +59,7 @@ class PointerToken:
 
 
 _lock: Final = threading.Lock()
+_registered_value: str | None = None
 _registered_origin: SettingOrigin | None = None
 _generation = 0
 
@@ -157,14 +158,41 @@ def session_model_decision(value: str, *, file_origin: SettingOrigin, exported: 
         return ModelFileChange(value, selected, origin, _generation)
 
 
-def _write_pointer(value: str | None, origin: SettingOrigin) -> None:
-    global _registered_origin, _generation
+def _can_round_trip_env_value(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return "\x00" not in value
+
+
+def _apply_pointer_value(value: str | None) -> None:
+    global _registered_value
     if value is None:
         os.environ.pop(MODEL_POINTER_ENV, None)
-        _registered_origin = None
+        _registered_value = None
+        return
+    if _can_round_trip_env_value(value):
+        try:
+            os.environ[MODEL_POINTER_ENV] = value
+        except UnicodeEncodeError, ValueError:
+            os.environ.pop(MODEL_POINTER_ENV, None)
+            _registered_value = value
+        else:
+            if os.environ.get(MODEL_POINTER_ENV) == value:
+                _registered_value = None
+            else:
+                os.environ.pop(MODEL_POINTER_ENV, None)
+                _registered_value = value
     else:
-        os.environ[MODEL_POINTER_ENV] = value
-        _registered_origin = origin
+        os.environ.pop(MODEL_POINTER_ENV, None)
+        _registered_value = value
+
+
+def _write_pointer(value: str | None, origin: SettingOrigin) -> None:
+    global _registered_origin, _generation
+    _apply_pointer_value(value)
+    _registered_origin = None if value is None else origin
     _generation += 1
 
 
@@ -179,7 +207,8 @@ def set_model_pointer(value: str | None, *, origin: SettingOrigin) -> PointerTok
     """
     global _launch_choice
     with _lock:
-        token = PointerToken(os.environ.get(MODEL_POINTER_ENV), _registered_origin, _generation)
+        current = os.environ.get(MODEL_POINTER_ENV) if MODEL_POINTER_ENV in os.environ else _registered_value
+        token = PointerToken(current, _registered_origin, _generation)
         if origin.layer is Source.CLI:
             _launch_choice = value or ""
         _write_pointer(value, origin)
@@ -202,10 +231,7 @@ def restore_model_pointer(token: PointerToken) -> bool:
     with _lock:
         if _generation != token.generation + 1:
             return False
-        if token.value is None:
-            os.environ.pop(MODEL_POINTER_ENV, None)
-        else:
-            os.environ[MODEL_POINTER_ENV] = token.value
+        _apply_pointer_value(token.value)
         _registered_origin = token.origin
         _generation += 1
         return True
@@ -222,12 +248,16 @@ def get_model_pointer() -> tuple[str, SettingOrigin | None]:
     ``Source.ENV`` itself.
     """
     with _lock:
-        return os.environ.get(MODEL_POINTER_ENV, ""), _registered_origin
+        env_value = os.environ.get(MODEL_POINTER_ENV, "")
+        if env_value:
+            return env_value, _registered_origin
+        return (_registered_value or ""), _registered_origin
 
 
 def _reset_model_pointer_for_tests() -> None:
-    global _registered_origin, _generation, _file_choice, _launch_choice
+    global _registered_value, _registered_origin, _generation, _file_choice, _launch_choice
     with _lock:
+        _registered_value = None
         _registered_origin = None
         _generation = 0
         _file_choice = ""

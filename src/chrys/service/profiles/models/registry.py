@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.service.profiles.models.loader import scan_profile_dir
+from chrys.service.profiles.models.serializer import profile_filename_stem
 
 if TYPE_CHECKING:
     from chrys.service.profiles.file_scan import ProfileDirScan
@@ -64,7 +65,10 @@ class ModelProfileRegistry:
         if source is not None:
             self.sources[source] = profile
         elif self._user_dir is not None:
-            self.sources[self._user_dir / f"{profile.id}.yaml"] = profile
+            candidate = self._user_dir / f"{profile_filename_stem(profile.id)}.yaml"
+            existing_owner = self.sources.get(candidate)
+            if existing_owner is None or existing_owner.id == profile.id:
+                self.sources[candidate] = profile
         self.revision += 1
 
     def get(self, profile_id: str) -> ModelProfile | None:

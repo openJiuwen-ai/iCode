@@ -12,7 +12,7 @@ import tempfile
 import threading
 import uuid
 from collections import Counter
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
@@ -23,7 +23,16 @@ from acp import schema as acp_schema
 
 from chrys.app.acp.errors import _MAX_MESSAGE_CHARS, fits_message
 from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
-from chrys.app.acp.json_values import JsonValue, json_text, to_json_object
+from chrys.app.acp.json_values import (
+    PROFILE_ID_KEY_PREFIX,
+    JsonValue,
+    decode_wire_profile_id,
+    json_text,
+    json_text_prefix,
+    json_text_suffix,
+    to_json_object,
+    wire_profile_id,
+)
 from chrys.app.features.session_title.updater import SessionTitleUpdater
 from chrys.app.workspace_commands import (
     ACP_ALREADY_IN_WORKSPACE,
@@ -97,7 +106,6 @@ from chrys.foundation.models.workspace import (
     WorkspaceConfirmation,
     same_directory,
 )
-from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.yaml_io import dump_yaml
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
@@ -192,6 +200,7 @@ _SUPPORTED_CONFIG_OPTIONS: tuple[AcpConfigOption, ...] = (
     AcpConfigOption("theme", "ui.theme", "CHRYS_THEME"),
     AcpConfigOption("rollback_snapshots_keep", "rollback.snapshots_keep", "CHRYS_ROLLBACK_SNAPSHOTS_KEEP"),
 )
+_MODEL_PROFILE_CONFIG_KEYS = frozenset({"model_profile", "approval_judge_model_profile"})
 
 
 class AcpSessionError(RuntimeError):
@@ -220,9 +229,6 @@ characters, not code points: an unpaired surrogate is spelled ``\\udcXX`` and
 costs six, so code points would hand the cut a budget the wire never had.
 """
 
-_SURROGATE_WIRE_COST = 6
-"""What ``json_text`` spends on one unpaired surrogate: the six characters of ``\\udcXX``."""
-
 
 def _wire_len(text: str) -> int:
     """How many characters *text* costs once ``json_text`` has spelled it for the wire.
@@ -234,28 +240,9 @@ def _wire_len(text: str) -> int:
     return len(json_text(text))
 
 
-def _character_wire_len(character: str) -> int:
-    """What one character costs on the wire; a surrogate in a ``str`` is always unpaired."""
-    return _SURROGATE_WIRE_COST if "\ud800" <= character <= "\udfff" else 1
-
-
-def _longest_run(characters: Iterable[str], room: int) -> list[str]:
-    """As many of *characters*, in order, as *room* wire characters can hold."""
-    kept: list[str] = []
-    used = 0
-    for character in characters:
-        cost = _character_wire_len(character)
-        if used + cost > room:
-            break
-        kept.append(character)
-        used += cost
-    return kept
-
-
 def _shown_selector(folded: str) -> str:
     """*folded*, cut to ``_SELECTOR_SHOWN`` wire characters with an ellipsis marking the cut."""
-    kept = _longest_run(folded, _SELECTOR_SHOWN - _wire_len("…"))
-    return folded if len(kept) == len(folded) else "".join(kept) + "…"
+    return json_text_prefix(folded, _SELECTOR_SHOWN)
 
 
 def _reason_tail(note: str, room: int) -> str:
@@ -264,7 +251,7 @@ def _reason_tail(note: str, room: int) -> str:
     A note reads ``<path> (<reason>)``, so the end is where the reason is: keeping
     the end of an over-long note is what keeps the part the reader cannot guess.
     """
-    return "".join(reversed(_longest_run(reversed(note), room)))
+    return json_text_suffix(note, room) if room > 0 else ""
 
 
 def _tail_note(ordered: Sequence[str], budget: int) -> tuple[str, ...]:
@@ -304,7 +291,7 @@ def _fitted(sentence: str, kind: str) -> str:
     """
     if fits_message(sentence):
         return sentence
-    return "".join(_longest_run(f'{kind} not found: "…".', _MAX_MESSAGE_CHARS))
+    return json_text_prefix(f'{kind} not found: "…".', _MAX_MESSAGE_CHARS, ellipsis="")
 
 
 def _compact_profile_miss(kind: str, selector: str, scan: ProfileDirScan[Any] | None) -> str:
@@ -387,7 +374,7 @@ def _agent_profile_not_found(name: str, registry: AgentProfileRegistry) -> AcpSe
     short form is built only when that sentence cannot survive the one-line cut,
     because the available list it drops is the only hint a typo gets.
     """
-    error = agent_profile_not_found(name, registry)
+    error = agent_profile_not_found(json_text(name), registry)
     user_dir = registry.user_directory
     # A second directory read, on purpose: `agent_profile_not_found` already scanned
     # the directory, but this is the error path — one extra listing buys a short form
@@ -641,6 +628,11 @@ class AcpSessionManager:
                 data["tools"][key] = serialized_tools[key]
         # Free-form YAML (``metadata``, web provider ``request``/``auth``) keeps
         # the dates and sets the parser made; the reply must be plain JSON.
+        model_data = data.get("model")
+        if isinstance(model_data, dict):
+            raw_model_id = model_data.get("profile_id")
+            if isinstance(raw_model_id, str) and raw_model_id:
+                model_data["profile_id"] = wire_profile_id(raw_model_id)
         return to_json_object(_redact_agent_profile_secrets(data))
 
     @staticmethod
@@ -708,6 +700,15 @@ class AcpSessionManager:
             acp_restoration = _restore_masked_acp_secrets(profile_data, existing)
         _reject_unresolved_masked_mcp_secrets(profile_data, restoration=mcp_restoration)
         _reject_unresolved_masked_acp_secrets(profile_data, restoration=acp_restoration)
+        raw_model = profile_data.get("model")
+        if isinstance(raw_model, dict):
+            model_data = dict(raw_model)
+            raw_model_id = model_data.get("profile_id")
+            if isinstance(raw_model_id, str):
+                stripped_model_id = raw_model_id.strip()
+                if stripped_model_id:
+                    model_data["profile_id"] = self._resolve_model_profile_id(stripped_model_id)
+            profile_data["model"] = model_data
         profile = _agent_profile_from_data(profile_data)
         profile.name = _safe_profile_file_stem(profile.name, field_name="agent profile name")
         ignored_fields: list[str] = []
@@ -812,13 +813,46 @@ class AcpSessionManager:
         self.load_registries()
         return [_model_profile_info(profile) for profile in self._model_registry.list_profiles()]
 
+    def _resolve_model_profile_id(self, profile_id: str) -> str:
+        matches = [p.id for p in self._model_registry.list_profiles() if wire_profile_id(p.id) == profile_id]
+        if len(matches) > 1:
+            raise AcpSessionError(f"Ambiguous model profile id: {json_text(profile_id)}")
+        if len(matches) == 1:
+            return matches[0]
+        if profile_id.startswith(PROFILE_ID_KEY_PREFIX):
+            try:
+                return decode_wire_profile_id(profile_id)
+            except ValueError as exc:
+                raise AcpSessionError(str(exc)) from exc
+        return profile_id
+
+    def _resolve_config_model_profile_value(self, value: str) -> str:
+        self.load_registries()
+        if value.startswith(PROFILE_ID_KEY_PREFIX):
+            try:
+                decoded = decode_wire_profile_id(value)
+            except ValueError as exc:
+                raise AcpSessionError(str(exc)) from exc
+            matches = [p.id for p in self._model_registry.list_profiles() if wire_profile_id(p.id) == value]
+            if len(matches) > 1:
+                raise AcpSessionError(f"Ambiguous model profile id: {json_text(value)}")
+            return matches[0] if len(matches) == 1 else decoded
+        matches = [p.id for p in self._model_registry.list_profiles() if wire_profile_id(p.id) == value]
+        if len(matches) > 1:
+            raise AcpSessionError(f"Ambiguous model profile id: {json_text(value)}")
+        return matches[0] if len(matches) == 1 else value
+
     def get_model_profile(self, profile_id: str) -> ModelProfile:
         """Look up the saved profile used by ACP reads and credential restoration."""
+        if not isinstance(profile_id, str):
+            msg = "model profile id must be a string."
+            raise AcpSessionError(msg)
         if not self._model_registry.list_ids():
             # Same reason as ``load_registries``: keep the directory this registry
             # owns instead of silently adopting the host default.
             self._model_registry.load_all(self._model_registry.user_directory)
-        profile = self._model_registry.get(profile_id)
+        resolved_id = self._resolve_model_profile_id(profile_id)
+        profile = self._model_registry.get(resolved_id)
         if profile is None:
             raise _model_profile_not_found(profile_id, self._model_registry)
         return profile
@@ -826,6 +860,7 @@ class AcpSessionManager:
     def read_model_profile(self, profile_id: str) -> dict[str, object]:
         """Return one model profile as JSON-like data without secrets."""
         data = jsonable_dataclass(self.get_model_profile(profile_id))
+        data["id"] = wire_profile_id(str(data["id"]))
         data["api_key"] = "***" if data.get("api_key") else ""
         # NOTE: only api_key is masked. ``http_headers`` and ``chat_options`` are
         # JSON strings that can also carry auth (e.g. an Authorization header or a
@@ -844,7 +879,15 @@ class AcpSessionManager:
         profile_data = dict(data)
         raw_id = profile_data.get("id")
         if raw_id is not None and raw_id != "":
-            profile_id = _safe_profile_file_stem(raw_id, field_name="model profile id")
+            if not isinstance(raw_id, str):
+                msg = "model profile id must be a string."
+                raise AcpSessionError(msg)
+            stripped_id = raw_id.strip()
+            if not stripped_id:
+                msg = "model profile id is required."
+                raise AcpSessionError(msg)
+            resolved_id = self._resolve_model_profile_id(stripped_id)
+            profile_id = _safe_profile_file_stem(resolved_id, field_name="model profile id")
             profile_data["id"] = profile_id
         else:
             profile_id = ""
@@ -871,14 +914,27 @@ class AcpSessionManager:
         profile_data["id"] = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
         profile = _model_profile_from_data(profile_data)
         profile.id = _safe_profile_file_stem(profile.id, field_name="model profile id")
-        path = save_model_profile(profile)
-        self._model_registry.register(profile)
+        target_path = _model_profile_save_target(profile.id, self._model_registry.source_paths(profile.id))
+        try:
+            path = (
+                save_model_profile(profile, path=target_path)
+                if target_path is not None
+                else save_model_profile(profile)
+            )
+        except ValueError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        self._model_registry.register(profile, source=path if isinstance(path, Path) else None)
         return {"profile": _model_profile_info(profile), "path": str(path)}
 
     def delete_model_profile(self, profile_id: str) -> dict[str, object]:
         """Delete a model profile from disk and registry."""
+        if not isinstance(profile_id, str):
+            msg = "model profile id must be a string."
+            raise AcpSessionError(msg)
         self.load_registries()
-        profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
+        resolved_id = self._resolve_model_profile_id(profile_id)
+        profile_id = _safe_profile_file_stem(resolved_id, field_name="model profile id")
+        registered = self._model_registry.get(profile_id) is not None
         source_paths = self._model_registry.source_paths(profile_id)
         deleted = False
         # The same id may be registered from several files (an edit-save writes the
@@ -888,13 +944,13 @@ class AcpSessionManager:
         for path in source_paths:
             if delete_model_profile(profile_id, path=path):
                 deleted = True
-        if not source_paths:
+        if not source_paths and registered:
             deleted = delete_model_profile(profile_id)
         # Always drop the in-memory entry.  The file may already be gone (deleted
         # externally), and leaving a stale entry keeps the profile selectable
         # until the next process restart.
         self._model_registry.remove(profile_id)
-        return {"id": profile_id, "deleted": deleted}
+        return {"id": wire_profile_id(profile_id), "deleted": deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:
         """Persist a supported Chrys config option to the user settings document.
@@ -917,6 +973,8 @@ class AcpSessionManager:
         """
         option = _config_option(key)
         text_value = "" if value is None else str(value)
+        if text_value and option.logical_key in _MODEL_PROFILE_CONFIG_KEYS:
+            text_value = self._resolve_config_model_profile_value(text_value)
         with self._global_settings_lock:
             result = (
                 persist({option.setting_key: text_value}) if text_value else persist({}, remove=(option.setting_key,))
@@ -935,7 +993,7 @@ class AcpSessionManager:
             "key": key,
             "envKey": option.env_alias,
             "settingKey": option.setting_key,
-            "value": _config_display_value(stored),
+            "value": _config_option_wire_value(option, stored),
         }
 
     def get_config_options(self, session_id: str | None = None) -> dict[str, object]:
@@ -973,12 +1031,12 @@ class AcpSessionManager:
                 "key": option.logical_key,
                 "envKey": option.env_alias,
                 "settingKey": option.setting_key,
-                "value": _config_display_value(values.get(option.setting_key, "")),
-                "baseValue": _config_display_value(base_values[fields[option.setting_key]]),
+                "value": _config_option_wire_value(option, values.get(option.setting_key, "")),
+                "baseValue": _config_option_wire_value(option, base_values[fields[option.setting_key]]),
                 "baseSource": base.source_for(option.setting_key).layer.name.lower(),
             }
             if session_loaded is not None:
-                entry["sessionValue"] = _config_display_value(session_values[fields[option.setting_key]])
+                entry["sessionValue"] = _config_option_wire_value(option, session_values[fields[option.setting_key]])
                 entry["sessionSource"] = session_loaded.source_for(option.setting_key).layer.name.lower()
             options.append(entry)
         payload: dict[str, object] = {"options": options}
@@ -1655,12 +1713,13 @@ class AcpSessionManager:
             self.load_registries()
             # Resolve through the shared lookup so a corrupt model file is named
             # with its path and parse reason here too, not just on read.
-            self.get_model_profile(profile_id)
+            profile = self.get_model_profile(profile_id)
+            resolved_id = profile.id
             return await self._await_runtime_mutation_locked(
                 session,
-                SetModelProfile(profile_id=profile_id, session_id=session.session_id),
+                SetModelProfile(profile_id=resolved_id, session_id=session.session_id),
                 ModelProfileSwitched,
-                timeout_message=f"Timed out waiting for model switch: {profile_id}",
+                timeout_message=f"Timed out waiting for model switch: {wire_profile_id(resolved_id)}",
                 failure_message="Model switch failed.",
             )
 
@@ -2225,7 +2284,7 @@ class AcpSessionManager:
         if cwd is None:
             if self._process_cwd is not None:
                 if not os.path.isdir(self._process_cwd):
-                    msg = f"working directory no longer exists: {surrogate_safe_text(self._process_cwd)}"
+                    msg = f"working directory no longer exists: {json_text(self._process_cwd)}"
                     raise AcpSessionError(msg)
                 return self._process_cwd
             msg = "cwd is required when this ACP process was not started with --workdir."
@@ -2323,7 +2382,7 @@ class AcpSessionManager:
                 raise AcpSessionError(str(MissingWorkspacePrimary(saved_cwd, workspace_name=workspace.name)))
             msg = (
                 f"working directory of session '{session_short_id(meta.session_id)}' no longer exists: "
-                f"{surrogate_safe_text(saved_cwd)}"
+                f"{json_text(saved_cwd)}"
             )
             raise AcpSessionError(msg)
         if not _workspace_cwd_matches(resolved, requested_cwd, has_workspace=workspace is not None):
@@ -2524,13 +2583,13 @@ def _resolve_dir(path: str, *, allow_missing: bool = False) -> str:
     except FileNotFoundError:
         if allow_missing:
             return os.fspath(expanded)
-        msg = f"cwd does not exist: {surrogate_safe_text(raw)}"
+        msg = f"cwd does not exist: {json_text(raw)}"
         raise AcpSessionError(msg) from None
     except NotADirectoryError:
-        msg = f"cwd does not exist: {surrogate_safe_text(raw)}"
+        msg = f"cwd does not exist: {json_text(raw)}"
         raise AcpSessionError(msg) from None
     except OSError:
-        msg = f"cwd is not accessible: {surrogate_safe_text(raw)}"
+        msg = f"cwd is not accessible: {json_text(raw)}"
         raise AcpSessionError(msg) from None
     if not resolved.is_dir():
         msg = f"cwd is not a directory: {resolved}"
@@ -2576,18 +2635,35 @@ def _agent_profile_directory() -> Path:
     return get_platform().config_dir / "agents"
 
 
+def _model_profile_directory() -> Path:
+    from chrys.foundation.platform import get_platform
+
+    return get_platform().config_dir / "models"
+
+
+def _model_profile_save_target(profile_id: str, source_paths: list[Path]) -> Path | None:
+    try:
+        profile_id.encode("utf-8")
+    except UnicodeEncodeError:
+        target_dir = _model_profile_directory()
+        for candidate in reversed(source_paths):
+            if candidate.parent == target_dir:
+                return candidate
+    return None
+
+
 def _agent_profile_from_data(data: dict[str, object]) -> AgentProfile:
     with tempfile.TemporaryDirectory(prefix="chrys-agent-profile-") as temp_dir:
-        stem = _safe_profile_file_stem(data.get("name", "profile"), field_name="agent profile name")
-        path = Path(temp_dir) / f"{stem}.yaml"
+        _safe_profile_file_stem(data.get("name", "profile"), field_name="agent profile name")
+        path = Path(temp_dir) / "profile.yaml"
         path.write_text(dump_yaml(data), encoding="utf-8")
         return load_agent_profile_from_yaml(path)
 
 
 def _model_profile_from_data(data: dict[str, object]) -> ModelProfile:
     with tempfile.TemporaryDirectory(prefix="chrys-model-profile-") as temp_dir:
-        stem = _safe_profile_file_stem(data.get("id", "model"), field_name="model profile id")
-        path = Path(temp_dir) / f"{stem}.yaml"
+        _safe_profile_file_stem(data.get("id", "model"), field_name="model profile id")
+        path = Path(temp_dir) / "model.yaml"
         path.write_text(dump_yaml(data), encoding="utf-8")
         return load_model_profile_from_yaml(path)
 
@@ -2636,6 +2712,13 @@ def _config_display_value(stored: object) -> str:
     if stored is True or stored is False:
         return "1" if stored else "0"
     return str(stored)
+
+
+def _config_option_wire_value(option: AcpConfigOption, stored: object) -> str:
+    text = _config_display_value(stored)
+    if text and option.logical_key in _MODEL_PROFILE_CONFIG_KEYS:
+        return wire_profile_id(text)
+    return text
 
 
 def _config_option(key: str) -> AcpConfigOption:
@@ -2847,19 +2930,21 @@ def _workspace_extra_dirs_match(requested: list[str], workspace: Workspace) -> b
 
 def _session_info(meta: ChatSessionMeta, cwd: str, roots: list[str]) -> acp_schema.SessionInfo:
     return acp_schema.SessionInfo(
-        sessionId=meta.session_id,
-        cwd=cwd,
-        title=meta.display_title or None,
+        sessionId=json_text(meta.session_id),
+        cwd=json_text(cwd),
+        title=json_text(meta.display_title) or None,
         updatedAt=meta.updated_at.isoformat(),
-        additionalDirectories=roots or None,
-        field_meta={
-            "agent_profile": meta.agent_profile,
-            "agent_display_name": meta.agent_display_name,
-            "message_count": meta.message_count,
-            "model_provider": meta.model_provider,
-            "model_api_style": meta.model_api_style,
-            "model_id": meta.model_id,
-        },
+        additionalDirectories=[json_text(root) for root in roots] if roots else None,
+        field_meta=to_json_object(
+            {
+                "agent_profile": meta.agent_profile,
+                "agent_display_name": meta.agent_display_name,
+                "message_count": meta.message_count,
+                "model_provider": meta.model_provider,
+                "model_api_style": meta.model_api_style,
+                "model_id": meta.model_id,
+            }
+        ),
     )
 
 
@@ -3109,7 +3194,7 @@ def _safe_profile_file_stem(value: object, *, field_name: str) -> str:
 
 def _model_profile_info(profile: ModelProfile) -> dict[str, object]:
     return {
-        "id": profile.id,
+        "id": wire_profile_id(profile.id),
         "name": profile.name,
         "provider": profile.provider,
         "apiStyle": profile.api_style,

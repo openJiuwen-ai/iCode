@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import MISSING, fields
 from pathlib import Path
@@ -55,23 +56,67 @@ def _require_filename_safe_id(profile_id: str) -> None:
         raise ValueError(msg)
 
 
-def save_profile(profile: ModelProfile) -> Path:
-    """Serialize *profile* to YAML and write to ``~/.chrys/models/{id}.yaml``.
+def profile_filename_stem(profile_id: str) -> str:
+    """Return a UTF-8 filesystem-safe stem for *profile_id*.
 
-    Returns the path written.
+    Normal UTF-8 IDs keep ``<id>.yaml``; IDs with surrogates hash to a stable
+    ASCII stem so platforms such as macOS APFS do not reject them.
+    """
+    try:
+        profile_id.encode("utf-8")
+    except UnicodeEncodeError:
+        digest = hashlib.sha256(profile_id.encode("utf-8", errors="surrogatepass")).hexdigest()
+        return f"profile-{digest[:16]}"
+    return profile_id
+
+
+def stored_profile_id(path: Path) -> str | None:
+    """Read the owner ID of *path*, or None if the file does not exist."""
+    from chrys.service.profiles.models.loader import ModelProfileLoadError, load_profile_from_yaml
+
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        raise ModelProfileLoadError(f"Cannot inspect model profile file {path}: {err}") from err
+    return load_profile_from_yaml(path).id
+
+
+def save_profile(profile: ModelProfile, *, path: Path | None = None) -> Path:
+    """Serialize *profile* to YAML and write to ``~/.chrys/models/{stem}.yaml``.
+
+    When *path* is given, it must live inside the user models directory and is
+    updated in place. Returns the path written.
 
     Raises:
-        ValueError: If ``profile.id`` is not filename-safe.
+        ValueError: If ``profile.id`` is not filename-safe or *path* escapes the directory.
     """
+    from chrys.service.profiles.models.loader import ModelProfileLoadError
+
     _require_filename_safe_id(profile.id)
     target_dir = _user_profiles_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
-    path = target_dir / f"{profile.id}.yaml"
+    if path is not None:
+        if path.parent != target_dir:
+            msg = f"Model profile path {path} must live inside {target_dir}"
+            raise ValueError(msg)
+        target_path = path
+    else:
+        target_path = target_dir / f"{profile_filename_stem(profile.id)}.yaml"
+    try:
+        owner_id = stored_profile_id(target_path)
+    except ModelProfileLoadError as err:
+        msg = f"Cannot verify ownership of model profile file {target_path.name}; refusing to overwrite it."
+        raise ValueError(msg) from err
+    if owner_id is not None and owner_id != profile.id:
+        msg = f"Model profile file {target_path.name} belongs to another profile; refusing to overwrite it."
+        raise ValueError(msg)
     data = profile_to_dict(profile)
     text = dump_yaml(data)
-    path.write_text(text, encoding="utf-8")
-    logger.debug("Saved model profile to %s", path)
-    return path
+    target_path.write_text(text, encoding="utf-8")
+    logger.debug("Saved model profile to %s", target_path)
+    return target_path
 
 
 def delete_profile(profile_id: str, *, path: Path | None = None) -> bool:
@@ -81,18 +126,26 @@ def delete_profile(profile_id: str, *, path: Path | None = None) -> bool:
     differ from the id (the loader accepts ``.yml`` files and an ``id`` field
     that does not match the filename stem).  The target must live in the user
     profiles directory; anything elsewhere is refused.  When *path* is omitted,
-    the canonical ``<id>.yaml`` name is used.
+    the canonical ``<stem>.yaml`` name is used.
 
     Returns True if the file existed and was removed, False otherwise.
 
     Raises:
         ValueError: If ``profile_id`` is not filename-safe.
     """
+    from chrys.service.profiles.models.loader import ModelProfileLoadError
+
     _require_filename_safe_id(profile_id)
     directory = _user_profiles_dir()
     if path is None:
-        path = directory / f"{profile_id}.yaml"
+        path = directory / f"{profile_filename_stem(profile_id)}.yaml"
     elif path.parent != directory:
+        return False
+    try:
+        owner_id = stored_profile_id(path)
+    except ModelProfileLoadError:
+        return False
+    if owner_id != profile_id:
         return False
     if path.is_file():
         path.unlink()

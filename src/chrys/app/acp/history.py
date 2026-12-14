@@ -59,7 +59,8 @@ from chrys.service.state.folds import FoldItem, message_properties
 from chrys.service.state.store import SessionTranscript, StateStore, normalize_transcript_message
 from chrys.service.trajectory.state import TurnRecord
 
-from .bridge import acp_tool_kind, with_chrys_metadata, with_hosted_metadata
+from .bridge import acp_tool_kind, hosted_image_blocks, with_chrys_metadata, with_hosted_metadata
+from .json_values import json_text, to_json_object, to_json_value
 from .tool_status import tool_result_failed
 
 # Replay streams every function call as a tool card, informational ones
@@ -270,11 +271,11 @@ def compressed_context_payload(
     source: str | None,
 ) -> dict[str, Any]:
     return {
-        "compressedContextId": context_id,
-        "summary": summary,
+        "compressedContextId": json_text(context_id),
+        "summary": json_text(summary),
         "freedMessages": freed_messages,
         "turnRange": list(turn_range),
-        "source": source,
+        "source": json_text(source) if source is not None else None,
     }
 
 
@@ -432,7 +433,7 @@ async def _replay_segment(
                     thought = (channel, str(uuid.uuid4()))
                 update = acp_schema.AgentThoughtChunk(
                     sessionUpdate="agent_thought_chunk",
-                    content=acp_schema.TextContentBlock(type="text", text=thought_text),
+                    content=acp_schema.TextContentBlock(type="text", text=json_text(thought_text)),
                     messageId=thought[1],
                 )
                 update.field_meta = with_chrys_metadata(update.field_meta, {"channel": channel, **turn_meta})
@@ -453,7 +454,7 @@ async def _replay_segment(
                         content_text = f"\n\n{content_text}"
                     update = acp_schema.AgentMessageChunk(
                         sessionUpdate="agent_message_chunk",
-                        content=acp_schema.TextContentBlock(type="text", text=content_text),
+                        content=acp_schema.TextContentBlock(type="text", text=json_text(content_text)),
                         messageId=answer_message_id,
                     )
                     if turn_meta:
@@ -623,7 +624,7 @@ def _labels_from_alignment(
         for index in range(start, min(end, message_count)):
             turn_for_message[index] = record
         if record.user_message_id:
-            opening_user_message[start] = record.user_message_id
+            opening_user_message[start] = json_text(record.user_message_id)
     return turn_for_message, opening_user_message
 
 
@@ -700,7 +701,7 @@ def _user_message_chunks(message: dict[str, object], text: str) -> list[acp_sche
     Both an ACP prompt and the TUI save a message's images after its text, as
     data contents holding the bytes.
     """
-    chunks = [update_user_message_text(text)] if text else []
+    chunks = [update_user_message_text(json_text(text))] if text else []
     for content in _contents(message):
         media_type = content.get("media_type")
         uri = content.get("uri")
@@ -712,7 +713,7 @@ def _user_message_chunks(message: dict[str, object], text: str) -> list[acp_sche
             and uri.startswith("data:")
             and ";base64," in uri
         ):
-            chunks.append(update_user_message(image_block(uri.split(",", 1)[1], media_type)))
+            chunks.append(update_user_message(image_block(json_text(uri.split(",", 1)[1]), json_text(media_type))))
     return chunks
 
 
@@ -742,10 +743,10 @@ def _tool_call_start(content: dict[str, object], replay_id: str, kind: str) -> a
     name = _tool_name(content)
     return start_tool_call(
         replay_id,
-        name.replace("_", " ").strip() or "Tool call",
+        json_text(name.replace("_", " ").strip()) or "Tool call",
         kind=acp_tool_kind(kind),
         status="in_progress",
-        raw_input=_tool_args(content),
+        raw_input=to_json_value(_tool_args(content)),
     )
 
 
@@ -787,10 +788,10 @@ def _hosted_tool_call_start(view: HostedToolView, replay_id: str) -> acp_schema.
     return with_hosted_metadata(
         start_tool_call(
             replay_id,
-            view.display_title or view.tool_name or "Hosted tool",
+            json_text(view.display_title or view.tool_name or "Hosted tool"),
             kind=_hosted_acp_kind(view.family),
             status="in_progress",
-            raw_input=view.arguments,
+            raw_input=to_json_object(view.arguments),
         ),
         provider_hosted=True,
         hosted_family=view.family,
@@ -802,6 +803,7 @@ def _hosted_tool_call_start(view: HostedToolView, replay_id: str) -> acp_schema.
 
 
 def _bounded_text(text: str) -> str:
+    text = json_text(text)
     return text if len(text) <= _TEXT_FALLBACK_LIMIT else f"{text[: _TEXT_FALLBACK_LIMIT - 1]}…"
 
 
@@ -809,25 +811,7 @@ def _hosted_tool_contents(view: HostedToolView) -> list[Any]:
     payloads: list[Any] = []
     if view.result_text:
         payloads.append(tool_content(acp_schema.TextContentBlock(type="text", text=_bounded_text(view.result_text))))
-    for image in view.image_contents:
-        uri = image.uri or ""
-        if uri.startswith("data:") and ";base64," in uri:
-            prefix, data = uri.split(",", 1)
-            mime = image.media_type or prefix.removeprefix("data:").removesuffix(";base64")
-            payloads.append(
-                tool_content(acp_schema.ImageContentBlock(type="image", data=data, mimeType=mime or "image/png"))
-            )
-        elif uri:
-            payloads.append(
-                tool_content(
-                    acp_schema.ResourceContentBlock(
-                        type="resource_link",
-                        name=image.name or image.file_id or "Hosted image",
-                        uri=uri,
-                        mimeType=image.media_type,
-                    )
-                )
-            )
+    payloads.extend(hosted_image_blocks(view.image_contents))
     for artifact in view.artifacts:
         uri = artifact.uri or ""
         if not uri:
@@ -842,9 +826,9 @@ def _hosted_tool_contents(view: HostedToolView) -> list[Any]:
             tool_content(
                 acp_schema.ResourceContentBlock(
                     type="resource_link",
-                    name=artifact.name or artifact.file_id or "Hosted artifact",
-                    uri=uri,
-                    mimeType=artifact.media_type,
+                    name=json_text(artifact.name or artifact.file_id or "Hosted artifact"),
+                    uri=json_text(uri),
+                    mimeType=json_text(artifact.media_type) if artifact.media_type is not None else None,
                     size=size if isinstance(size, int) and not isinstance(size, bool) else None,
                 )
             )
@@ -860,14 +844,14 @@ def _hosted_terminal_update(
     fallback_text: str = "",
 ) -> acp_schema.ToolCallProgress:
     content = _hosted_tool_contents(view)
-    text = _bounded_text(view.result_text or fallback_text)
+    text = json_text(view.result_text or fallback_text)
     if not content and text:
-        content = [tool_content(acp_schema.TextContentBlock(type="text", text=text))]
+        content = [tool_content(acp_schema.TextContentBlock(type="text", text=_bounded_text(text)))]
     return with_hosted_metadata(
         update_tool_call(
             replay_id,
             status="failed" if status in {"failed", "interrupted"} else "completed",
-            raw_output=view.result_text or fallback_text or None,
+            raw_output=text or None,
             content=content or None,
         ),
         provider_hosted=True,
@@ -890,11 +874,13 @@ def _tool_call_result(
 ) -> acp_schema.ToolCallProgress:
     result = content.get("result", "")
     result_text = result if isinstance(result, str) else str(result)
+    failed = _function_result_failed(content, result_text, tool_name, tool_kind)
+    text = json_text(result_text)
     return update_tool_call(
         replay_id,
-        status="failed" if _function_result_failed(content, result_text, tool_name, tool_kind) else "completed",
-        raw_output=result,
-        content=[tool_content(acp_schema.TextContentBlock(type="text", text=result_text))] if result_text else None,
+        status="failed" if failed else "completed",
+        raw_output=text if isinstance(result, str) else to_json_value(result),
+        content=[tool_content(acp_schema.TextContentBlock(type="text", text=text))] if text else None,
     )
 
 

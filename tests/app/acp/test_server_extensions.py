@@ -776,11 +776,13 @@ async def test_session_mutations_extension_returns_tracker_summary() -> None:
             "mutations": [
                 {
                     "path": "/workspace/a.py",
+                    "pathKey": "path-b64:L3dvcmtzcGFjZS9hLnB5",
                     "operation": "modify",
                     "source": "write_file",
                     "toolCallId": "tc1",
                     "timestamp": 1.0,
                     "oldPath": None,
+                    "oldPathKey": None,
                     "beforeHash": "before",
                     "afterHash": "after",
                     "beforeSkip": None,
@@ -794,6 +796,7 @@ async def test_session_mutations_extension_returns_tracker_summary() -> None:
     assert result["files"] == [
         {
             "path": "/workspace/a.py",
+            "pathKey": "path-b64:L3dvcmtzcGFjZS9hLnB5",
             "beforeHash": "before",
             "afterHash": "after",
             "operation": "modify",
@@ -908,6 +911,7 @@ async def test_session_diff_extension_returns_text_entries_and_filters() -> None
     assert session_diff["entries"] == [
         {
             "path": "/workspace/a.py",
+            "pathKey": "path-b64:L3dvcmtzcGFjZS9hLnB5",
             "operation": "modify",
             "beforeHash": "before",
             "afterHash": "after",
@@ -926,6 +930,7 @@ async def test_session_diff_extension_returns_text_entries_and_filters() -> None
         "entries": [
             {
                 "path": "/workspace/b.py",
+                "pathKey": "path-b64:L3dvcmtzcGFjZS9iLnB5",
                 "operation": "create",
                 "beforeHash": None,
                 "afterHash": "after",

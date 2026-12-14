@@ -488,6 +488,8 @@ async def test_a_failed_send_the_server_catches_is_still_reported(monkeypatch: p
 async def test_server_replies_are_checked_for_the_wire(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = _FakeManager(_FakeHost(event_bus=EventBus()))
     server = ChrysAcpServer(manager, initial_vision=False)  # type: ignore[arg-type]
+    # Bypass the extension reply conversion as well as the manager's profile conversion.
+    monkeypatch.setattr(server_module, "to_json_object", dict)
     monkeypatch.setattr(manager, "read_agent_profile", lambda name: {"metadata": {"created": date(2026, 10, 9)}})
 
     with pytest.raises(AssertionError, match="date is not JSON serializable"):
