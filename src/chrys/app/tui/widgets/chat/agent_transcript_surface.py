@@ -20,6 +20,7 @@ from textual.widget import Widget
 from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.util.bottom_follow import BottomFollow
 from chrys.app.tui.util.removal import remove_shielded
+from chrys.app.tui.util.stream_tokens import StreamTokens
 from chrys.app.tui.widgets.chat.fold_gap import show_fold_gaps
 from chrys.app.tui.widgets.chat.guide_fold import GuideFoldRequested
 from chrys.app.tui.widgets.chat.messages import (
@@ -42,7 +43,7 @@ from chrys.foundation.patches.textual_precompose import precompose_tree
 if TYPE_CHECKING:
     from textual.layout import Layout
 
-    from chrys.foundation.events.types import InvocationContentFinished
+    from chrys.foundation.events.types import CompactionSample, InvocationContentFinished
     from chrys.service.session.sub_agent_transcript import PersistedSubAgentTranscript
 
 
@@ -291,10 +292,19 @@ class AgentTranscriptJournal:
     def __init__(self) -> None:
         self._operations: list[AgentTranscriptOp] = []
         self._progress_positions: dict[str, int] = {}
+        self._compactions: dict[str, StreamTokens] = {}
         self._subscribers: WeakSet[AgentTranscriptSurface] = WeakSet()
         self._retention_released = False
         self._interrupted = False
         self._failed = False
+
+    def compaction_progress(self, compaction_id: str) -> StreamTokens | None:
+        return self._compactions.get(compaction_id)
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample) -> None:
+        # Open surfaces share this live window. Never queue a repaint or a journal entry per chunk.
+        if (progress := self._compactions.get(compaction_id)) is not None:
+            progress.observe(sample.units, sample.arrived_at)
 
     def record(self, operation: AgentTranscriptOp) -> None:
         """Retain and fan out one semantic operation."""
@@ -315,6 +325,12 @@ class AgentTranscriptJournal:
             self._operations.append(operation)
             if isinstance(operation, TranscriptToolProgressOp):
                 self._progress_positions[operation.call_id] = len(self._operations) - 1
+        if isinstance(operation, TranscriptCompactionStartOp):
+            self._compactions[operation.compaction_id] = StreamTokens()
+        elif isinstance(operation, TranscriptCompactionFinishedOp):
+            self._compactions.pop(operation.compaction_id, None)
+        elif isinstance(operation, (TranscriptErrorOp, TranscriptInterruptedOp)):
+            self._compactions.clear()
         if isinstance(operation, TranscriptToolResultOp):
             self._progress_positions.pop(operation.call_id, None)
         if isinstance(operation, TranscriptErrorOp):
@@ -368,6 +384,7 @@ class AgentTranscriptJournal:
         semantic tail preserves useful details in non-persistent environments.
         """
         self._retention_released = True
+        self._compactions.clear()
         if durable_replay_available:
             self._operations.clear()
         else:
@@ -808,7 +825,9 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
                 canonical_status=operation.canonical_status,
             )
         elif isinstance(operation, TranscriptCompactionStartOp):
-            await self._live.add_compaction_start(operation.compaction_id)
+            await self._live.add_compaction_start(
+                operation.compaction_id, progress=self._journal.compaction_progress(operation.compaction_id)
+            )
         elif isinstance(operation, TranscriptCompactionFinishedOp):
             self._live.complete_compaction(
                 operation.compaction_id,

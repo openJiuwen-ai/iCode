@@ -9,7 +9,7 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, TypeGuard
@@ -1731,13 +1731,17 @@ class ThinkingMessage(StreamedMarkdownMessage):
 
 
 def _stream_progress_detail(progress: StreamTokens | None) -> MessageRef | None:
+    return next(stream_progress_details(progress), None)
+
+
+def stream_progress_details(progress: StreamTokens | None) -> Iterator[MessageRef]:
+    """Offer the full detail first and the count alone when space is tight."""
     if progress is None or not (count := progress.tokens):
-        return None
+        return
     tokens = format_token_count(count)
-    speed = progress.speed(time.monotonic())
-    if speed is None:
-        return _THINKING_TOKENS.bind(count=count, tokens=tokens)
-    return _THINKING_SPEED.bind(count=count, tokens=tokens, speed=speed)
+    if (speed := progress.speed(time.monotonic())) is not None:
+        yield _THINKING_SPEED.bind(count=count, tokens=tokens, speed=speed)
+    yield _THINKING_TOKENS.bind(count=count, tokens=tokens)
 
 
 def folds_with_turn(widget: Widget) -> TypeGuard[ThinkingMessage | AgentMessage]:

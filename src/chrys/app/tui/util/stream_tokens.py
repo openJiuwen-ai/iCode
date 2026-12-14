@@ -26,12 +26,23 @@ class StreamTokens:
 
     def note(self, text: str, now: float) -> None:
         if text:
-            self._units += _TOKENIZER.count_token_units(text)
-            # A timestamp has one cumulative count, even when a burst arrives in several chunks.
-            if self._samples and self._samples[-1][0] == now:
-                self._samples.pop()
-            self._samples.append((now, self._units))
-            self._drop_old_samples(now)
+            self._record(self._units + _TOKENIZER.count_token_units(text), now)
+
+    def observe(self, units: int, arrived_at: float | None) -> None:
+        """A new request keeps the card's cumulative count but starts its own rate window."""
+        if arrived_at is None:
+            self._units = max(self._units, units)
+            self._samples.clear()
+        elif units > self._units:
+            self._record(units, arrived_at)
+
+    def _record(self, units: int, now: float) -> None:
+        self._units = units
+        # A timestamp has one cumulative count, even when a burst arrives in several chunks.
+        if self._samples and self._samples[-1][0] == now:
+            self._samples.pop()
+        self._samples.append((now, self._units))
+        self._drop_old_samples(now)
 
     @property
     def tokens(self) -> int:

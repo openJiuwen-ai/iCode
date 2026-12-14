@@ -275,6 +275,12 @@
       "OnceClose._run": [
         ["awaitable", "await self._close()", "unresolved"]
       ],
+      "close_after_failure": [
+        ["wrapper", "await finish_close(asyncio.create_task(close_and_log()))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+      ],
+      "close_after_failure.close_and_log": [
+        ["awaitable", "await close", "unresolved"]
+      ],
       "finish_close": [
         ["shield", "await asyncio.shield(work)", "unresolved"]
       ]
@@ -444,9 +450,14 @@
         ["awaitable", "await stream_response", "unresolved"]
       ],
       "_ClientLastWordsCompleter.complete_last_words": [
-        ["awaitable", "await result.with_transform_hook(_report_side_call_update).get_final_response()", "unresolved"],
+        ["wrapper", "await self.complete_last_words_with_updates(base_messages, instruction, max_output_tokens=max_output_tokens, on_usage=on_usage, keep_tool_choice=keep_tool_choice)", "unresolved", "chrys.kernel.client._ClientLastWordsCompleter.complete_last_words_with_updates"]
+      ],
+      "_ClientLastWordsCompleter.complete_last_words_with_updates": [
         ["awaitable", "await result", "unresolved"],
-        ["awaitable", "await awaited.with_transform_hook(_report_side_call_update).get_final_response()", "unresolved"]
+        ["async_iteration", "async for update in resolved", "unresolved"],
+        ["awaitable", "await on_update(update)", "unresolved"],
+        ["awaitable", "await resolved.get_final_response()", "unresolved"],
+        ["wrapper", "await close_after_failure(resolved.aclose())", "unresolved", "chrys.foundation.util.once_close.close_after_failure"]
       ]
     },
     "chrys.kernel.compaction": {
@@ -690,6 +701,7 @@
         ["awaitable", "await on_load_progress(phase=phase, message=message, server_name=server_name, current=current, total=total, failed=failed, status=status, subject=subject, detail=detail, **{'stage': stage, 'stage_subject': stage_subject, 'stage_status': stage_status} if stage else {})", "unresolved"]
       ],
       "build_agent._acquire._publish_compaction_status": [
+        ["awaitable", "await bus.publish(CompactionProgress(compaction_id=status.compaction_id, sample=status.sample, session_id=session_id))", "unresolved"],
         ["awaitable", "await bus.publish(CompactionStarted(compaction_id=status.compaction_id, session_id=session_id))", "unresolved"],
         ["awaitable", "await bus.publish(CompactionFinished(compaction_id=status.compaction_id, outcome=status.outcome, duration_ms=status.duration_ms, last_words=status.last_words, format_violation=status.format_violation, failure_reason=status.failure_reason, session_id=session_id))", "unresolved"]
       ],
@@ -2588,6 +2600,7 @@
         ["awaitable", "await emitter.publish(InvocationRetryAttempt(scope='compaction', origin=emitter.origin, agent_name=self.name, message=f'LAST_WORDS compaction: {info.reason}', attempt=info.attempt, max_attempts=info.max_attempts, delay_seconds=int(info.delay_seconds), session_id=emitter.origin.session_id, facts=info.facts))", "unresolved"]
       ],
       "ChildCompactionEvents.status": [
+        ["awaitable", "await emitter.publish(InvocationCompactionProgress(origin=emitter.origin, session_id=emitter.origin.session_id, compaction_id=status.compaction_id, sample=status.sample))", "unresolved"],
         ["awaitable", "await emitter.publish(InvocationCompactionStarted(origin=emitter.origin, agent_name=self.name, compaction_id=status.compaction_id, session_id=emitter.origin.session_id))", "unresolved"],
         ["awaitable", "await emitter.publish(InvocationCompactionCommitted(origin=emitter.origin, agent_name=self.name, compaction_id=status.compaction_id, session_id=emitter.origin.session_id))", "unresolved"],
         ["awaitable", "await emitter.publish(InvocationCompactionFinished(origin=emitter.origin, agent_name=self.name, compaction_id=status.compaction_id, outcome=status.outcome, duration_ms=status.duration_ms, format_violation=status.format_violation, failure_reason=status.failure_reason, session_id=emitter.origin.session_id))", "unresolved"]
@@ -3072,7 +3085,7 @@
         ["wrapper", "await self._publish_sub_agent_compaction_status(status, _tool_name, emitter)", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._publish_sub_agent_compaction_status"]
       ],
       "SubAgentTools._prepare._acquire._make_invocation_runtime._publish_last_words_retry": [
-        ["awaitable", "await emitter.publish(InvocationRetryAttempt(scope='compaction', origin=emitter.origin, agent_name=self._display_names.get(_tool_name, _tool_name), message=f'LAST_WORDS compaction: {info.reason}', attempt=info.attempt, max_attempts=info.max_attempts, delay_seconds=int(info.delay_seconds), session_id=self._session_id, facts=info.facts))", "unresolved"]
+        ["awaitable", "await emitter.publish(InvocationRetryAttempt(scope='compaction', origin=emitter.origin, agent_name=self._display_names.get(_tool_name, _tool_name), message=f'LAST_WORDS compaction: {info.reason}', attempt=info.attempt, max_attempts=info.max_attempts, delay_seconds=int(info.delay_seconds), session_id=emitter.origin.session_id, facts=info.facts))", "unresolved"]
       ],
       "SubAgentTools._prepare._acquire._mcp_progress": [
         ["awaitable", "await on_initialization_progress('mcp', config.name, status)", "unresolved"]
@@ -3084,12 +3097,13 @@
         ["wrapper", "await self._publish_sub_agent_compaction_status(status, _tool_name, self._emitter_for(invocation_id))", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._publish_sub_agent_compaction_status"]
       ],
       "SubAgentTools._prepare._acquire._publish_last_words_retry": [
-        ["awaitable", "await emitter.publish(InvocationRetryAttempt(scope='compaction', origin=emitter.origin, agent_name=self._display_names.get(_tool_name, _tool_name), message=f'LAST_WORDS compaction: {info.reason}', attempt=info.attempt, max_attempts=info.max_attempts, delay_seconds=int(info.delay_seconds), session_id=self._session_id, facts=info.facts))", "unresolved"]
+        ["awaitable", "await emitter.publish(InvocationRetryAttempt(scope='compaction', origin=emitter.origin, agent_name=self._display_names.get(_tool_name, _tool_name), message=f'LAST_WORDS compaction: {info.reason}', attempt=info.attempt, max_attempts=info.max_attempts, delay_seconds=int(info.delay_seconds), session_id=emitter.origin.session_id, facts=info.facts))", "unresolved"]
       ],
       "SubAgentTools._publish_sub_agent_compaction_status": [
-        ["awaitable", "await emitter.publish(InvocationCompactionStarted(origin=emitter.origin, agent_name=agent_name, compaction_id=status.compaction_id, session_id=self._session_id))", "unresolved"],
-        ["awaitable", "await emitter.publish(InvocationCompactionCommitted(origin=emitter.origin, agent_name=agent_name, compaction_id=status.compaction_id, session_id=self._session_id))", "unresolved"],
-        ["awaitable", "await emitter.publish(InvocationCompactionFinished(origin=emitter.origin, agent_name=agent_name, compaction_id=status.compaction_id, outcome=status.outcome, duration_ms=status.duration_ms, format_violation=status.format_violation, failure_reason=status.failure_reason, session_id=self._session_id))", "unresolved"]
+        ["awaitable", "await emitter.publish(InvocationCompactionProgress(origin=emitter.origin, session_id=emitter.origin.session_id, compaction_id=status.compaction_id, sample=status.sample))", "unresolved"],
+        ["awaitable", "await emitter.publish(InvocationCompactionStarted(origin=emitter.origin, agent_name=agent_name, compaction_id=status.compaction_id, session_id=emitter.origin.session_id))", "unresolved"],
+        ["awaitable", "await emitter.publish(InvocationCompactionCommitted(origin=emitter.origin, agent_name=agent_name, compaction_id=status.compaction_id, session_id=emitter.origin.session_id))", "unresolved"],
+        ["awaitable", "await emitter.publish(InvocationCompactionFinished(origin=emitter.origin, agent_name=agent_name, compaction_id=status.compaction_id, outcome=status.outcome, duration_ms=status.duration_ms, format_violation=status.format_violation, failure_reason=status.failure_reason, session_id=emitter.origin.session_id))", "unresolved"]
       ],
       "SubAgentTools._refresh_skill_catalog": [
         ["awaitable", "await provider.refresh_context()", "unresolved"],
@@ -4603,17 +4617,23 @@
       ]
     },
     "chrys.service.context.compaction.last_words": {
+      "LastWordsGenerator._complete_last_words": [
+        ["async_context", "async with progress.request()", "unresolved"],
+        ["awaitable", "await completer.complete_last_words_with_updates(messages, instruction, max_output_tokens=max_output_tokens, on_usage=self._report_side_call_usage, on_update=on_update, keep_tool_choice=keep_tool_choice)", "unresolved"],
+        ["awaitable", "await completer.complete_last_words(messages, instruction, max_output_tokens=max_output_tokens, on_usage=self._report_side_call_usage, **{'keep_tool_choice': True} if keep_tool_choice else {})", "unresolved"]
+      ],
       "LastWordsGenerator._generate": [
-        ["wrapper", "await self._generate_via_extension(completer, entry_messages, tokenizer=tokenizer, opener=_timeline_opener(scoped_groups, degraded_opener=degraded_opener), has_continuation_nudges=has_continuation_nudges, fixed_request_overhead_tokens=max(0, system_overhead_tokens, request_overhead_tokens, tool_definition_tokens), calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, affords_side_call_tokens=affords_side_call_tokens, format_state=format_state)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_extension"],
-        ["wrapper", "await self._generate_via_completer(completer, scoped_groups, tokenizer=tokenizer, has_continuation_nudges=has_continuation_nudges, system_overhead_tokens=system_overhead_tokens, tool_definition_tokens=tool_definition_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, format_state=format_state)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_completer"],
-        ["wrapper", "await self._generate_via_fallback(scoped_groups, previous_last_words, degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, spend_side_call_tokens=spend_side_call_tokens, format_state=format_state)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_fallback"]
+        ["wrapper", "await self._generate_via_extension(completer, entry_messages, tokenizer=tokenizer, opener=_timeline_opener(scoped_groups, degraded_opener=degraded_opener), has_continuation_nudges=has_continuation_nudges, fixed_request_overhead_tokens=max(0, system_overhead_tokens, request_overhead_tokens, tool_definition_tokens), calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, affords_side_call_tokens=affords_side_call_tokens, format_state=format_state, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_extension"],
+        ["wrapper", "await self._generate_via_completer(completer, scoped_groups, tokenizer=tokenizer, has_continuation_nudges=has_continuation_nudges, system_overhead_tokens=system_overhead_tokens, tool_definition_tokens=tool_definition_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, format_state=format_state, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_completer"],
+        ["wrapper", "await self._generate_via_fallback(scoped_groups, previous_last_words, degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, spend_side_call_tokens=spend_side_call_tokens, format_state=format_state, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_fallback"]
       ],
       "LastWordsGenerator._generate_once": [
         ["wrapper", "await self._get_client()", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._get_client"],
-        ["wrapper", "await get_final_response(client, messages, stream=self._profile.stream, options=options, timeout=self._profile.http_read_timeout)", "unresolved", "chrys.service.llm.one_shot.get_final_response"]
+        ["async_context", "async with progress.request()", "unresolved"],
+        ["wrapper", "await get_final_response(client, messages, on_update=on_update, stream=self._profile.stream, options=options, timeout=self._profile.http_read_timeout)", "unresolved", "chrys.service.llm.one_shot.get_final_response"]
       ],
       "LastWordsGenerator._generate_via_completer": [
-        ["awaitable", "await completer.complete_last_words(base_messages, instruction, max_output_tokens=wire_max_tokens, on_usage=self._report_side_call_usage)", "unresolved"],
+        ["wrapper", "await self._complete_last_words(completer, base_messages, instruction, max_output_tokens=wire_max_tokens, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._complete_last_words"],
         ["wrapper", "await self._publish_retry_attempt(reason, attempt + 1, _COMPLETER_MAX_RETRIES, delay, facts=failure_facts(exc))", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
         ["wrapper", "await self._sleep_for_retry(delay, reason_code=RetryReason.TRANSIENT_ERROR)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._sleep_for_retry"],
         ["wrapper", "await self._publish_retry_attempt(format_violation, attempt + 1, _COMPLETER_MAX_RETRIES, delay)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
@@ -4622,10 +4642,10 @@
         ["wrapper", "await self._sleep_for_retry(delay, reason_code=RetryReason.VALIDATION_REJECTED)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._sleep_for_retry"]
       ],
       "LastWordsGenerator._generate_via_extension": [
-        ["awaitable", "await completer.complete_last_words(entry_messages, instruction, max_output_tokens=wire_max_tokens, on_usage=self._report_side_call_usage, keep_tool_choice=True)", "unresolved"]
+        ["wrapper", "await self._complete_last_words(completer, entry_messages, instruction, max_output_tokens=wire_max_tokens, progress=progress, keep_tool_choice=True)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._complete_last_words"]
       ],
       "LastWordsGenerator._generate_via_fallback": [
-        ["wrapper", "await self._generate_once(list(candidate.messages), max_tokens=send_max_tokens)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_once"],
+        ["wrapper", "await self._generate_once(list(candidate.messages), max_tokens=send_max_tokens, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_once"],
         ["wrapper", "await self._publish_retry_attempt(reason, transient_attempt + 1, max_transient_retries, delay, facts=failure_facts(exc))", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
         ["wrapper", "await self._sleep_for_retry(delay, reason_code=RetryReason.TRANSIENT_ERROR)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._sleep_for_retry"],
         ["wrapper", "await self._publish_retry_attempt(format_violation, corrective_attempt + 1, max_corrective_retries, delay)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_retry_attempt"],
@@ -4654,7 +4674,7 @@
       ],
       "LastWordsGenerator.generate": [
         ["wrapper", "await self._publish_status_cancellable(CompactionStatus(compaction_id=compaction_id, stage='started'))", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_status_cancellable"],
-        ["wrapper", "await self._generate(scoped_groups, previous_last_words, degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, completer=completer, tokenizer=tokenizer or MixedLanguageTokenizer(), system_overhead_tokens=system_overhead_tokens, tool_definition_tokens=tool_definition_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, affords_side_call_tokens=affords_side_call_tokens, entry_messages=entry_messages)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate"],
+        ["wrapper", "await self._generate(scoped_groups, previous_last_words, progress=_NoteProgress(compaction_id, self._publish_status_cancellable if self._publish_status else None), degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, completer=completer, tokenizer=tokenizer or MixedLanguageTokenizer(), system_overhead_tokens=system_overhead_tokens, tool_definition_tokens=tool_definition_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, affords_side_call_tokens=affords_side_call_tokens, entry_messages=entry_messages)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate"],
         ["wrapper", "await self._publish_status_cancellable(finished)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_status_cancellable"]
       ],
       "LastWordsGenerator.publish_breaker_trip": [
@@ -4663,6 +4683,17 @@
       ],
       "LastWordsGenerator.publish_committed": [
         ["shield", "await asyncio.shield(publish)", "unresolved"]
+      ],
+      "_NoteProgress._report": [
+        ["awaitable", "await self._publish(CompactionStatus(self._id, 'progress', sample=CompactionSample(self._units, now)))", "unresolved"]
+      ],
+      "_NoteProgress.request": [
+        ["wrapper", "await self._report(None)", "unresolved", "chrys.service.context.compaction.last_words._NoteProgress._report"],
+        ["wrapper", "await self._report(None)", "unresolved", "chrys.service.context.compaction.last_words._NoteProgress._report"]
+      ],
+      "_NoteProgress.request.observe": [
+        ["wrapper", "await self._report(None)", "unresolved", "chrys.service.context.compaction.last_words._NoteProgress._report"],
+        ["wrapper", "await self._report(time.monotonic())", "unresolved", "chrys.service.context.compaction.last_words._NoteProgress._report"]
       ]
     },
     "chrys.service.context.compaction.strategy": {
@@ -5129,9 +5160,9 @@
         ["awaitable", "await client.get_response(messages, stream=False, options=options, **kwargs)", "unresolved"],
         ["wrapper", "await _await_with_timeout(client.get_response(messages, stream=True, options=options, **kwargs), timeout, 'LLM stream')", "unresolved", "chrys.service.llm.one_shot._await_with_timeout"],
         ["wrapper", "await _await_with_timeout(aiter.__anext__(), timeout, 'LLM stream update')", "unresolved", "chrys.service.llm.one_shot._await_with_timeout"],
+        ["awaitable", "await on_update(update)", "unresolved"],
         ["wrapper", "await _await_with_timeout(result.get_final_response(), timeout, 'LLM final response')", "unresolved", "chrys.service.llm.one_shot._await_with_timeout"],
-        ["wrapper", "await finish_close(close_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"],
-        ["wrapper", "await cleanup_response_stream(result)", "unresolved", "chrys.service.llm.one_shot.cleanup_response_stream"]
+        ["wrapper", "await close_after_failure(cleanup_response_stream(result))", "unresolved", "chrys.foundation.util.once_close.close_after_failure"]
       ]
     },
     "chrys.service.llm.openai_responses.client": {

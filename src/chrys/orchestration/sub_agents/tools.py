@@ -30,6 +30,7 @@ from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import (
     InvocationCompactionCommitted,
     InvocationCompactionFinished,
+    InvocationCompactionProgress,
     InvocationCompactionStarted,
     InvocationContextPressure,
     InvocationRetryAttempt,
@@ -840,7 +841,7 @@ class SubAgentTools:
                         attempt=info.attempt,
                         max_attempts=info.max_attempts,
                         delay_seconds=int(info.delay_seconds),
-                        session_id=self._session_id,
+                        session_id=emitter.origin.session_id,
                         facts=info.facts,
                     )
                 )
@@ -987,7 +988,7 @@ class SubAgentTools:
                             attempt=info.attempt,
                             max_attempts=info.max_attempts,
                             delay_seconds=int(info.delay_seconds),
-                            session_id=self._session_id,
+                            session_id=emitter.origin.session_id,
                             facts=info.facts,
                         )
                     )
@@ -2429,22 +2430,30 @@ class SubAgentTools:
     ) -> None:
         """Publish a Phase-4 compaction UX signal scoped to one invocation.
 
-        Callers guard bus/invocation-id availability; this only translates
-        the generator's :class:`CompactionStatus` into the sub-agent
-        started/finished bus events (note text deliberately not forwarded —
-        sub-agent cards only flip a status line).
+        All phases use the session bound to the invocation. Progress
+        carries only numeric samples, and the note stays with the child.
         """
         bus = self._bus
         if bus is None:
             return
         agent_name = self._display_names.get(tool_name, tool_name)
+        if status.sample is not None:
+            await emitter.publish(
+                InvocationCompactionProgress(
+                    origin=emitter.origin,
+                    session_id=emitter.origin.session_id,
+                    compaction_id=status.compaction_id,
+                    sample=status.sample,
+                )
+            )
+            return
         if status.stage == "started":
             await emitter.publish(
                 InvocationCompactionStarted(
                     origin=emitter.origin,
                     agent_name=agent_name,
                     compaction_id=status.compaction_id,
-                    session_id=self._session_id,
+                    session_id=emitter.origin.session_id,
                 )
             )
             return
@@ -2460,9 +2469,11 @@ class SubAgentTools:
                     origin=emitter.origin,
                     agent_name=agent_name,
                     compaction_id=status.compaction_id,
-                    session_id=self._session_id,
+                    session_id=emitter.origin.session_id,
                 )
             )
+            return
+        if status.stage != "finished":
             return
         await emitter.publish(
             InvocationCompactionFinished(
@@ -2473,7 +2484,7 @@ class SubAgentTools:
                 duration_ms=status.duration_ms,
                 format_violation=status.format_violation,
                 failure_reason=status.failure_reason,
-                session_id=self._session_id,
+                session_id=emitter.origin.session_id,
             )
         )
 

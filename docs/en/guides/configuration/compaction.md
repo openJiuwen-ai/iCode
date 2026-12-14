@@ -18,7 +18,7 @@ Compaction proceeds in three stages as needed:
 
 What you see in the TUI:
 
-- "Compacting conversation..." appears while compaction runs.
+- "Compacting conversation..." appears while compaction runs. During streaming, it shows estimated generated tokens, adding speed once enough data is available.
 - Compacted turns appear grayed out in the sidebar's **Chat** tab. Click the "Compressed" marker in the chat (or use `/fold`) to read the summary, or expand the compaction card to view Last Words.
 
 Compacted turns stay stored in the session so the agent can look up specific details by turn number on demand without reloading the entire history. Because summaries cannot guarantee every detail is preserved, keep durable project rules in [memory files](./memory.md) and write important outputs to files in your working directory rather than leaving them only in chat.

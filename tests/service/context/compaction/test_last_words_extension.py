@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from chrys.foundation.errors import ProviderResponseError
-from chrys.kernel import EXCLUDED_KEY, LastWordsToolCallError, Message, project_included_messages
+from chrys.kernel import EXCLUDED_KEY, LastWordsCompletion, LastWordsToolCallError, Message, project_included_messages
 from chrys.kernel.compaction import CompactionCallContext, estimate_message_tokens
 from chrys.service.context.compaction.last_words import _SLICE_SAFETY_MARGIN_TOKENS, LastWordsGenerator
 from chrys.service.context.compaction.scoped import ScopedGroup
@@ -31,7 +31,9 @@ from tests.service.context.compaction._last_words_helpers import (
     FakeCompleter,
     FallbackClient,
     generate,
+    long_structured_note,
     make_generator,
+    status_collector,
     structured_note,
     user,
 )
@@ -114,6 +116,42 @@ async def test_without_the_live_request_the_note_comes_from_the_slice_alone(tmp_
     assert call["keep_tool_choice"] is False
     assert [message.text for message in call["base_messages"] if message.role == "user"] == [_OPENER]
     assert "<current_task_request>" not in call["instruction"]
+
+
+@pytest.mark.parametrize("extend", [True, False], ids=["live-request", "scoped-slice"])
+async def test_legacy_completer_commits_the_note_with_room_for_one_request(tmp_path: Path, extend: bool) -> None:
+    note = long_structured_note()
+    calls: list[bool | None] = []
+
+    class LegacyCompleter:
+        async def complete_last_words(
+            self, base_messages, instruction, *, max_output_tokens, on_usage=None, keep_tool_choice=None
+        ) -> LastWordsCompletion:
+            # Distinguish an omitted keyword from False: slice-only clients never received it.
+            calls.append(keep_tool_choice)
+            return LastWordsCompletion(note)
+
+    statuses, publish = status_collector()
+    generator = make_generator(tmp_path, publish_status=publish)
+    fallback = FallbackClient()
+    generator._client = fallback
+    reminder = StubReminderMiddleware()
+    messages = _build_single_turn(4, result_size=1000)
+    strategy = _forced_phase4(
+        messages,
+        last_words_generator=generator,
+        reminder_middleware=reminder,
+        phase4_side_call_token_budget=4000,
+    )
+    context = CompactionCallContext(last_words_completer=LegacyCompleter(), last_words_extends_request=extend)
+
+    assert await strategy(messages, context)
+    assert calls == [True if extend else None]
+    assert fallback.calls == 0
+    assert reminder.last_words.get_last_words() == note
+    assert [status.stage for status in statuses] == ["started", "finished", "committed"]
+    assert statuses[1].outcome == "ok"
+    assert 0 < reminder.last_words.get_drop_round_breaker().side_call_tokens < 4000
 
 
 @pytest.mark.parametrize(
