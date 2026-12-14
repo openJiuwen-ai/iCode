@@ -138,6 +138,41 @@ async def test_restored_old_estimator_session_is_migrated_before_admission():
     assert admitted["max_tokens"] == 90_000
 
 
+@pytest.mark.parametrize("growth", [500, 5000])
+async def test_tool_growth_is_not_learned_again_as_tokenizer_drift(growth: int) -> None:
+    from chrys.service.agent_middleware.system_reminder import wrap_system_reminder
+    from tests.support.reminder_calls import request_views
+    from tests.support.reminder_stack import reminder_pair
+
+    memory = "project instructions " * 400
+    reminder, last_words = reminder_pair(memory_text=memory)
+    strategy = _make_strategy(reminder_middleware=reminder, last_words=last_words)
+    memory_cost = strategy.tokenizer.count_tokens(wrap_system_reminder(memory))
+
+    async def prepare(messages: list[Message]) -> list[Message]:
+        await strategy(messages, CompactionCallContext(request_overhead_tokens=2000))
+        raw = strategy.raw_included_tokens
+        strategy.calibrate(raw + 2000)
+        assert strategy.active_memory_overlap_tokens == memory_cost
+        for extra in (growth, growth, 0):
+            fixed = 2000 + extra
+            await strategy(messages, CompactionCallContext(request_overhead_tokens=fixed))
+            assert strategy.estimated_context_input_tokens == raw + fixed
+            strategy.calibrate(raw + fixed)
+            assert strategy.calibration_ratio == 1.0
+        # A conservative memory estimate must not discount later dense input.
+        smaller = raw + 2000 - memory_cost // 2
+        assert strategy.restore_calibration(smaller - (raw - memory_cost), 1.0)
+        strategy.calibrate(smaller)
+        assert strategy.calibration_ratio == 1.0
+        strategy.calibrate(raw + 2000 + 100)
+        assert strategy.calibration_ratio == pytest.approx((raw + 2100) / (raw + 2000))
+        return messages
+
+    reminder.prepare_turn()
+    await request_views(reminder, [_user("first")], prepare=prepare)
+
+
 async def test_calibrate_first_call_learns_overhead_only():
     """First calibrate() learns overhead and skips ratio (circular).
 

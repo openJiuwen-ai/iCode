@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.service.agent_middleware.reminders.archive_pointer import ArchivePointerSource
     from chrys.service.agent_middleware.reminders.profile_switch import ProfileSwitchSource
-    from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
+    from chrys.service.agent_middleware.system_reminder import ServiceCatalogs, SystemReminderMiddleware
     from chrys.service.context.compaction.last_words_state import LastWordsState
     from chrys.service.context.compaction.spill import SpillQuota
 
@@ -96,7 +96,7 @@ def warning_armed(stack: ReminderStack) -> bool:
     return stack.middleware.sources.context_warning.armed
 
 
-def held_catalogs(stack: ReminderStack) -> tuple[str, dict[str, str]] | None:
+def held_catalogs(stack: ReminderStack) -> ServiceCatalogs | None:
     """The catalogs a service-side conversation holds, keyed by its handle."""
     return stack.middleware._held_catalogs
 
@@ -113,7 +113,7 @@ def observe(stack: ReminderStack) -> dict[str, Any]:
         "pending_switch": stack.switch.snapshot_pending_switch(),
         "consumed_switch_to": stack.switch.consumed_switch_to,
         "warning_armed": warning_armed(stack),
-        "held": [held[0], list(held[1])] if held is not None else None,
+        "held": [held.handle, list(held.versions)] if held is not None else None,
         "last_words": stack.last_words.get_last_words(),
         "manifest": [
             [entry["relative_path"], entry["available"]] for entry in stack.last_words.get_last_words_manifest()

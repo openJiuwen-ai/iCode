@@ -373,7 +373,7 @@ async def test_engine_inserts_turn_markers(agent_engine, monkeypatch: pytest.Mon
 async def test_engine_multi_turn_then_compress(agent_engine, monkeypatch: pytest.MonkeyPatch) -> None:
     """Full pipeline: 3 rounds of conversation, then agent compresses at marker_2.
 
-    The mock agent's 4th response triggers a compress_context tool call.
+    The same batch tries a covered marker, then queues a later marker.
     """
     from chrys.foundation.config.settings import Settings
     from chrys.foundation.events.bus import EventBus
@@ -405,7 +405,9 @@ async def test_engine_multi_turn_then_compress(agent_engine, monkeypatch: pytest
                     "compress_context",
                     "cc1",
                     {"marker_id": "turn_2", "summary": "Covered turns 1 and 2"},
-                )
+                ),
+                ("compress_context", "cc2", {"marker_id": "turn_1", "summary": "Redundant"}),
+                ("compress_context", "cc3", {"marker_id": "turn_3", "summary": "Third turn"}),
             ]
         ),
         MockResponse(text="Compressed. Moving on."),
@@ -431,15 +433,24 @@ async def test_engine_multi_turn_then_compress(agent_engine, monkeypatch: pytest
 
     state = _history_state(engine)
 
-    # Should have 1 compressed block
-    compressed = state.get("compressed_msgs", [])
-    assert len(compressed) == 1
-    assert compressed[0].marker_id == "turn_2"
-    assert compressed[0].summary_text == "Covered turns 1 and 2"
+    compressed = state["compressed_msgs"]
+    assert [(b.marker_id, b.summary_text) for b in compressed] == [
+        ("turn_2", "Covered turns 1 and 2"),
+        ("turn_3", "Third turn"),
+    ]
 
-    # Summary message should be in active history
+    sent, _ = mock_client.call_history[-1]
+    results = [c.result for message in sent for c in message.contents if c.type == "function_result"]
+    assert len(results) == 3
+    assert f"compressed_context_id={compressed[0].compressed_context_id}" in results[0]
+    assert "3 visible message(s) and 1 compressed block(s)" in results[0]
+    assert results[1].startswith("Error:")
+    assert "compressed_context_id=" not in results[1]
+    assert f"compressed_context_id={compressed[1].compressed_context_id}" in results[2]
+    assert "2 visible message(s) and 2 compressed block(s)" in results[2]
+
     summaries = [m for m in state["messages"] if _is_compressed_summary(m)]
-    assert len(summaries) == 1
+    assert len(summaries) == 2
 
 
 @pytest.mark.asyncio

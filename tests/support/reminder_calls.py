@@ -42,7 +42,10 @@ async def establish_request(context: ChatContext, *, prepare: PrepareStep | None
         for observer in context.request_message_observers:
             observer(views)
 
-    return _prepare_provider_request_messages(prepared, _observe_prepared)
+    views = _prepare_provider_request_messages(prepared, _observe_prepared)
+    for final_observer in context.prepared_request_observers:
+        final_observer(views, context.options or {})
+    return views
 
 
 async def _run_call(

@@ -40,6 +40,7 @@ class _Executor:
         self.was_interrupted = True
         self.last_error = "interrupted"
         self.partial_answer = ()
+        self.pending_continuation_token = None
         self.service_session_id = "service-session"
         self.session = AgentSession()
         self.history_state = self.session.state.setdefault("chrys_history", {})
@@ -287,7 +288,11 @@ def test_checkpoint_withdrawal_preserves_the_pending_background_poll() -> None:
 async def test_failed_run_metadata_before_trim_and_injection_drain_before_transition() -> None:
     order: list[str] = []
     host = _Host(order)
-    reminder_scope = host.current.loaded.reminder_middleware.create_current_run_scope()
+    reminder = host.current.loaded.reminder_middleware
+    from chrys.service.agent_middleware.system_reminder import ServiceCatalogs
+
+    reminder.restore_prefix(ServiceCatalogs("service-session", {"memory": "previous"}))
+    reminder_scope = reminder.create_current_run_scope()
     run_scope = host._turn_state.lease.begin_current_run_scope(
         owner_admission_id=1,
         session_generation=1,
@@ -323,6 +328,7 @@ async def test_failed_run_metadata_before_trim_and_injection_drain_before_transi
     assert host._turn_state.lease.injection_admission_open is False
     assert host._turn_state.paused_sub_agents == set()
     assert host.current.loaded.bindings.backend.service_session_id == ""
+    assert reminder.catalog_checkpoint("service-session") is None
     assert host.saved is True
     assert host._turn_state.lease.was_run_task_finally_saved(owned_task) is True
     assert outcome.failed is True

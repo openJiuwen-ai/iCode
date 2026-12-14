@@ -18,6 +18,7 @@ from .context_usage import ContextWarningSource
 from .extension_context import ExtensionContextSource
 from .file_change import FileChangeSource
 from .mcp import McpSource
+from .memory import MemorySource
 from .profile_switch import ProfileSwitchSource
 from .runtime_env import RuntimeEnvSource
 from .skills import SkillsSource
@@ -45,6 +46,7 @@ class ReminderSources:
     turn_line: TurnLineSource
     context_warning: ContextWarningSource
     runtime_env: RuntimeEnvSource
+    memory: MemorySource | None
     sub_agents: SubAgentsSource
     todo: TodoSource
     background_tasks: BackgroundTasksSource
@@ -59,6 +61,7 @@ class ReminderSources:
 def build_sources(
     *,
     runtime: SessionEnvironment | None,
+    memory_text: str | None,
     max_context_tokens: int,
     warn_threshold_pct: float,
     automatic_compaction: bool,
@@ -88,6 +91,7 @@ def build_sources(
         runtime_env=RuntimeEnvSource(
             runtime, shell_tool_enabled=shell_tool_enabled, workspace_section=workspace_section
         ),
+        memory=MemorySource(memory_text) if memory_text is not None else None,
         sub_agents=SubAgentsSource(sub_agent_names),
         todo=TodoSource(todo_state_provider),
         background_tasks=BackgroundTasksSource(background_tasks_provider),

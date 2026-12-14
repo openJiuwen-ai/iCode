@@ -10,11 +10,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from chrys.kernel import ContextProvider
 from chrys.service.context.compaction.budgets import derive_compaction_budgets
 from chrys.service.context.middleware.usage import UsageTrackingMiddleware
-from chrys.service.context.providers.context_management import ContextManagementProvider
+from chrys.service.context.providers.context_management import ContextManagementProvider, ReminderInstructionsProvider
 from chrys.service.context.providers.history import CompressibleHistoryProvider
-from chrys.service.context.providers.memory import MemoryProvider
 from chrys.service.profiles.agents.schema import CompactionConfig
 from chrys.service.profiles.models.options import uses_responses_compact_continuation
 from chrys.service.profiles.models.schema import uses_responses_wire_dialect
@@ -83,7 +83,7 @@ class ContextManager:
         debug_log_dir: Path | None = None,
         compaction_config: CompactionConfig | None = None,
         include_context_management: bool = True,
-        memory_text: str = "",
+        standalone_reminder_instructions: bool = False,
         warn_threshold_pct: float = _DEFAULT_WARN_THRESHOLD_PCT,
         session_id: str | None = None,
         parent_session_id: str | None = None,
@@ -152,7 +152,11 @@ class ContextManager:
             if include_context_management
             else None
         )
-        self.memory_provider: MemoryProvider | None = MemoryProvider(memory_text) if memory_text else None
+        self.reminder_instructions_provider = (
+            ReminderInstructionsProvider()
+            if standalone_reminder_instructions and not include_context_management
+            else None
+        )
         self.usage_middleware = UsageTrackingMiddleware(
             max_context_tokens=profile.max_context_tokens,
             warn_threshold_pct=warn_threshold_pct,
@@ -162,15 +166,13 @@ class ContextManager:
         )
 
     @property
-    def providers(self) -> list:
-        """Context providers in correct order (context management, memory, history last)."""
-        result: list = []
-        if self.context_mgmt_provider is not None:
-            result.append(self.context_mgmt_provider)
-        if self.memory_provider is not None:
-            result.append(self.memory_provider)
-        result.append(self.history_provider)
-        return result
+    def providers(self) -> list[ContextProvider]:
+        """Reminder or context-management instructions, then history."""
+        return [
+            provider
+            for provider in (self.reminder_instructions_provider, self.context_mgmt_provider, self.history_provider)
+            if provider is not None
+        ]
 
     @property
     def middleware(self) -> list:

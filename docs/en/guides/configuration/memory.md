@@ -4,7 +4,7 @@ This guide explains how to configure memory for the main agent.
 
 ## Prepare memory content
 
-**Memory is added to the system prompt when the main agent loads.** iCode reads the main agent's configured memory files and sends them with model requests, which uses context window space. Do not put secrets such as API keys or access tokens in memory files.
+Memories are sent in the conversation as system reminders, count toward context, and have their original text saved locally in session history. Once an edit or clear takes effect, later requests stop replaying outdated text and keep a replacement or withdrawal notice instead, though content already sent cannot be undone. The system prompt stays stable, while the turn in which memories change may reduce history cache reuse. Start a new session when you want isolation, and do not store secrets in memory.
 
 **Sub-agents do not load memory.** Sub-agents neither inherit the main agent's memory nor load their own; agent nodes in [workflows](../running/workflows.md) do load their own configured memory.
 
@@ -30,9 +30,13 @@ Each configured folder scans up to two subfolder levels and loads up to 100 `.md
 
 ## Load and reload memory
 
-A file added both individually and through a folder is loaded only once. Combined memory across all sources is capped at 35,000 tokens—individual files load first, then folders. If adding a file would exceed the limit, it and any remaining files are skipped with a warning.
+Each file loads only once. iCode loads individually added files first, then files from folders. Combined memory has an estimated limit of 35,000 tokens, including Markdown headings. If adding a file would exceed the limit, it and any remaining files are skipped with a warning.
 
-Switching working directories or updating the active agent automatically reloads memory. After editing a memory file on disk, run `/reload` while idle so the next request picks up the updated content.
+Switching working directories or updating the active agent automatically reloads memory.
+
+After editing memory files, run `/reload` while idle. Changes take effect as a complete set, and removing all memory sources clears it. If compaction removes active memory from context, iCode resends it in the current or next request that includes a user message. If OpenAI Responses server-side storage is enabled, memory changes may end the existing continuation. iCode will notify you and continue from local history.
+
+Older sessions may lack a record of how much context the OpenAI Responses conversation uses. When a complete local history is available, iCode replays it once to budget the next reply. Later requests can resume server-side storage.
 
 ## Verify that memory is loaded
 

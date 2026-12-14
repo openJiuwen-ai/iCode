@@ -968,6 +968,7 @@ class LastWordsGenerator:
         spend_side_call_tokens: Callable[[int], bool] | None = None,
         affords_side_call_tokens: Callable[[int], bool] | None = None,
         entry_messages: Sequence[Message] | None = None,
+        entry_overhead_overlap_tokens: int = 0,
     ) -> str:
         """Produce an updated LAST_WORDS note, publishing UX status signals.
 
@@ -1031,6 +1032,7 @@ class LastWordsGenerator:
                 spend_side_call_tokens=spend_side_call_tokens,
                 affords_side_call_tokens=affords_side_call_tokens,
                 entry_messages=entry_messages,
+                entry_overhead_overlap_tokens=entry_overhead_overlap_tokens,
             )
             note = generated.text
             format_violation = generated.format_violation
@@ -1160,6 +1162,7 @@ class LastWordsGenerator:
         spend_side_call_tokens: Callable[[int], bool] | None,
         affords_side_call_tokens: Callable[[int], bool] | None = None,
         entry_messages: Sequence[Message] | None = None,
+        entry_overhead_overlap_tokens: int = 0,
     ) -> _GeneratedNote:
         """Generate from one scoped timeline, with the bounded reconstruction as terminal path."""
         format_state = _FormatRetryState([])
@@ -1176,6 +1179,7 @@ class LastWordsGenerator:
                 fixed_request_overhead_tokens=max(
                     0, system_overhead_tokens, request_overhead_tokens, tool_definition_tokens
                 ),
+                entry_overhead_overlap_tokens=entry_overhead_overlap_tokens,
                 calibration_ratio=calibration_ratio,
                 spend_side_call_tokens=spend_side_call_tokens,
                 affords_side_call_tokens=affords_side_call_tokens,
@@ -1190,7 +1194,9 @@ class LastWordsGenerator:
                 scoped_groups,
                 tokenizer=tokenizer,
                 has_continuation_nudges=has_continuation_nudges,
-                system_overhead_tokens=system_overhead_tokens,
+                # The scoped slice strips reminders, including any memory
+                # absorbed by calibration. The explicit fixed floor still applies.
+                system_overhead_tokens=max(0, system_overhead_tokens - entry_overhead_overlap_tokens),
                 tool_definition_tokens=tool_definition_tokens,
                 request_overhead_tokens=request_overhead_tokens,
                 calibration_ratio=calibration_ratio,
@@ -1582,6 +1588,7 @@ class LastWordsGenerator:
         opener: str,
         has_continuation_nudges: bool,
         fixed_request_overhead_tokens: int,
+        entry_overhead_overlap_tokens: int = 0,
         calibration_ratio: float,
         spend_side_call_tokens: Callable[[int], bool] | None,
         affords_side_call_tokens: Callable[[int], bool] | None,
@@ -1611,11 +1618,12 @@ class LastWordsGenerator:
             has_continuation_nudges=has_continuation_nudges,
             max_output_tokens=note_budget,
         )
-        estimated_input_tokens = (
+        entry_tokens = max(
+            0,
             sum(estimate_message_tokens(message, tokenizer) for message in entry_messages)
-            + tokenizer.count_tokens(instruction)
-            + fixed_request_overhead_tokens
+            - entry_overhead_overlap_tokens,
         )
+        estimated_input_tokens = entry_tokens + tokenizer.count_tokens(instruction) + fixed_request_overhead_tokens
         usable_raw = math.floor(
             (self._profile.max_context_tokens - wire_max_tokens - _SLICE_SAFETY_MARGIN_TOKENS) / calibration_ratio
         )

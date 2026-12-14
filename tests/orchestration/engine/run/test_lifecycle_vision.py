@@ -185,6 +185,7 @@ class _Executor:
         self.fail_run = False
         self.last_error = None
         self.partial_answer = ()
+        self.pending_continuation_token = None
         self.service_session_id = ""
         self.history_state: dict[str, object] = {}
         self.input_properties: dict[str, object] | None = None

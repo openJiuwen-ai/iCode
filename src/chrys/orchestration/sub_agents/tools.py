@@ -2151,6 +2151,7 @@ class SubAgentTools:
                     parent_event_call_id=parent_event_call_id,
                     sub_agent_log_file=log_writer.log_file_name if log_writer is not None and log_writer.active else "",
                     persist_dir=self._pending_dir(),
+                    reminder_middleware=invocation_reminder,
                     log_writer=log_writer,
                     log_stats=log_stats,
                     terminal_audit_callback=_record_terminal_audit,

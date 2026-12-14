@@ -177,10 +177,14 @@ class CurrentTurnDropRound:
         generator: LastWordsGeneratorLike,
         last_words: LastWordsState,
     ) -> str:
-        # max() folds the retained legacy ``tool_definition_tokens`` spelling.
-        request_overhead_tokens = (
-            max(context.request_overhead_tokens, context.tool_definition_tokens) if context is not None else 0
-        )
+        # Side calls share the instructions and tools, but do not run the
+        # main request's context projection or inherit its reserve.
+        request_overhead_tokens = 0
+        if context is not None:
+            fixed = context.uncalibrated_overhead_tokens
+            request_overhead_tokens = max(
+                context.request_overhead_tokens if fixed is None else fixed, context.tool_definition_tokens
+            )
         failure_recorded = False
         try:
             new_last_words = await generator.generate(
@@ -196,6 +200,7 @@ class CurrentTurnDropRound:
                 spend_side_call_tokens=self._breaker.spend_side_call_tokens,
                 affords_side_call_tokens=self._breaker.affords_side_call_tokens,
                 entry_messages=self._strategy._entry_request,
+                entry_overhead_overlap_tokens=self._strategy._plan.entry_memory_overlap_tokens,
             )
         except LastWordsSpendBudgetExceeded:
             breaker = self._breaker.record_no_progress("side_call_budget")

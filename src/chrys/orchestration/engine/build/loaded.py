@@ -80,9 +80,9 @@ class AgentManifest:
     skill_names: tuple[str, ...]
     memory_files: tuple[str, ...]
     instructions: str = ""
-    """The system prompt the installed build hands the model, kept so hooks can be shown it."""
+    """Profile and provider instructions at build time, without model-level instructions."""
     profile_instructions: str = ""
-    """The agent profile's own instructions, without memory or provider contributions."""
+    """The agent profile's own instructions, without provider contributions."""
     agent_profile_fingerprint: str
     model_profile_fingerprint: str
     runtime_details: AgentRuntimeDetails

@@ -81,7 +81,7 @@ iCode 分别从全局配置目录和当前工作目录各加载最多一个配�
 
 | 事件 | 触发时机 | 额外字段 |
 | --- | --- | --- |
-| `user_prompt_submit` | 提交主对话新消息、运行中补充消息或 `/btw` 顺便问时。 | `text`：提交的文本（顺便问不含 `/btw` 前缀）<br>`injected`：`true` 表示运行中向主轮次发送的补充消息；`false` 表示新主轮次消息或顺便问<br>`side_question`：顺便问为 `true`，主对话消息省略（按 `false` 处理）<br>`side_question_follow_up`：顺便问追问轮为 `true`，新顺便问省略（按 `false` 处理）<br>`usage`：token 用量（见下）<br>`system_prompt`：本轮模型调用的系统提示词（智能体指令与已渲染记忆文件，顺便问为该顺便问实际使用的提示词；智能体未加载时为空字符串） |
+| `user_prompt_submit` | 提交主对话新消息、运行中补充消息或 `/btw` 顺便问时。 | `text`：提交的文本（顺便问不含 `/btw` 前缀）<br>`injected`：`true` 表示运行中向主轮次发送的补充消息；`false` 表示新主轮次消息或顺便问<br>`side_question`：顺便问为 `true`，主对话消息省略（按 `false` 处理）<br>`side_question_follow_up`：顺便问追问轮为 `true`，新顺便问省略（按 `false` 处理）<br>`usage`：token 用量（见下）<br>`system_prompt`：包含系统指令和当前加载的记忆正文，不附加旧记忆。模型通过会话中的系统提醒接收记忆。没有加载智能体时为空。`/btw` 使用独立提示，追问时会包含适用的上下文裁剪说明 |
 | `user_interrupt` | 用户中断当前轮后。 | 无 |
 
 判断消息是否开启主对话新轮次时，请同时检查 `not payload.get("injected", False)` 和 `not payload.get("side_question", False)`。顺便问不触发 `before_turn` / `after_turn`；仅输入 `/btw` 查看已有顺便问也不触发 `user_prompt_submit`。

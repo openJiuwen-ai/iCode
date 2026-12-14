@@ -1033,6 +1033,14 @@ msgstr "找不到请求的 Agent 配置 {profile}。会话恢复已停止。"
 msgid "restore.service_session_incompatible"
 msgstr "此会话保存时使用了 OpenAI Responses 服务会话。当前智能体/模型配置、工作区、服务地址或存储模式与其不兼容，{app} 将仅从本地历史继续。"
 
+#. English: This session has no saved context size for the OpenAI Responses
+#. conversation. {app} will use local history to calculate the space available
+#. for the next reply.
+#. chrys-meta={"fingerprint":"5f7d7e42753d96b65e5ae05e23e83224e3d9209413b4230c7b04a37ee799f8a3","multiline":false,"placeholders":["app"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "restore.service_usage_unknown"
+msgstr "此会话未记录 OpenAI Responses 服务端已占用的上下文空间。{app} 将根据本地历史计算下一次回答的可用空间。"
+
 #. English: Cannot restore because the active session changed before
 #. installation.
 #. chrys-meta={"fingerprint":"20d28fe846ebe1e72479865204619f269fe570257a2b7822604ee70b087b7740","multiline":false,"placeholders":[]}
@@ -2860,13 +2868,14 @@ msgstr "+ 添加文件夹"
 msgid "tui.agent_config.memory.current_path"
 msgstr "当前：{path}{note}"
 
-#. English: Pre-load reference content into the agent's system prompt at
-#. session start. Files and folders can be absolute or relative to the working
-#. directory. Only .md and .txt files. Combined cap: 35,000 tokens.
-#. chrys-meta={"fingerprint":"17ca8e90d3648bfd171cdb535499db1d0a8b0b325a7c786707fa5be635e4ab5c","multiline":false,"placeholders":[]}
+#. English: When the agent loads, it reads the configured memory files and
+#. folders. Only .md and .txt files are supported. Paths may be absolute or
+#. relative to the working directory, with a combined limit of 35,000 estimated
+#. tokens. Loaded text is saved in local session history.
+#. chrys-meta={"fingerprint":"03c7000490c9f5bb64d8e05bbbba3cecf0a50044f351503acffd5b0bff370e26","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.description"
-msgstr "在会话开始时将参考内容预加载到智能体的系统提示词中。文件和文件夹可使用绝对路径或相对工作目录的路径。仅支持 .md 和 .txt 文件。总上限：35,000 个词元。"
+msgstr "智能体加载时会读取配置的记忆文件和文件夹，仅支持 .md 和 .txt，支持绝对路径和相对工作目录路径，所有文件合计上限为 35,000 个词元（估算）。已加载的正文会保存在本地会话历史中。"
 
 #. English: No memory files configured
 #. chrys-meta={"fingerprint":"46bbde694c685f3ec72e667bc0163f1cb9e67832d2ebc7a3a130b4e32d7a1c8f","multiline":false,"placeholders":[]}

@@ -418,6 +418,8 @@ Approval mode and model switching are **not** here — they use standard ACP
 
 **Rendering persisted history**
 
+`session/history` omits auto-loaded memory entries from message metadata in both top-level messages and compacted chunks. Original records stay in the local session file. Message bodies are not redacted.
+
 - `turns[]` lists all registered turns in start order as `{turnId, turnNumber, userMessageId, inheritedFrom?}`. The opening user message alone takes that turn's `userMessageId`, which may be `null`. `inheritedFrom` names the source session for a fork-inherited turn. Use `session/turns` for per-request timings and usage.
 - `compressedBlocks[]` is in replay order. Each entry has `{compressedContextId, summary, turnRange, freedMessages, markerId, createdAt, source, messages}`. For a stored block, `markerId` identifies its ending turn marker and `createdAt` is its compaction timestamp. A summary whose block is missing has `messages: []`, `freedMessages: 0`, `turnRange: [0, 0]`, and null `markerId` and `createdAt`; `session/history` also reports an unreadable block that way. `source` is null in persisted history.
 - The top-level `messages` list and each block's `messages` list contain entries of the form `{turnId, turnNumber, message}`, with null turn labels for unclaimed messages. All contain persisted message contents, with legacy plain-string contents converted to text blocks (or `{type: "legacy", raw}` for an old `Content(type=…)` repr). The top-level list omits messages flagged `_excluded`. Folded segments include their original `_excluded` messages and display them on replay.

@@ -88,7 +88,9 @@ from chrys.orchestration.engine.workspaces import (
 )
 from chrys.orchestration.invoker.contracts import AbortCause
 from chrys.orchestration.invoker.runtime import restore_phase4_state
+from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
 from chrys.service.context.compaction.spill import SpillReconciliationResult, reconcile_spill_storage
+from chrys.service.context.providers.history import CompressibleHistoryProvider
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.workspace_changes import WorkspaceChangeTracker
@@ -247,6 +249,13 @@ _RESTORE_SERVICE_SESSION_INCOMPATIBLE = msg(
         "This session was saved with an OpenAI Responses service session. "
         "The active agent/model profile, workspace, service endpoint, or storage mode "
         "is not compatible, so {app} will continue from local history only."
+    ),
+)
+_RESTORE_SERVICE_USAGE_UNKNOWN = msg(
+    "restore.service_usage_unknown",
+    fallback=(
+        "This session has no saved context size for the OpenAI Responses conversation. "
+        "{app} will use local history to calculate the space available for the next reply."
     ),
 )
 _RESTORE_SUB_AGENTS_DISCARDED = msg(
@@ -1520,6 +1529,36 @@ class SessionLifecycle:
             return False
         return self._current.loaded.bindings.backend.service_session_storage_enabled
 
+    def _restore_service_context(
+        self, loaded: LoadedAgent, state: dict[str, Any], meta: ChatSessionMeta | None, *, saved_workspace: bool
+    ) -> MessageRef | None:
+        """Restore a compatible prefix or explain why the next request will replay history."""
+        reminders = loaded.reminder_middleware
+        reminders.note_archived_memory(state)
+        backend = loaded.bindings.backend
+        if not state or not meta or not meta.service_session_id:
+            reminders.clear_service_catalogs()
+            backend.service_session_id = ""
+            return None
+        if self._can_restore_service_session(meta, saved_workspace=saved_workspace):
+            handle = meta.service_session_id
+            reminders.restore_catalog_checkpoint(handle, state)
+            prefix = reminders.confirmed_prefix(handle)
+            # Older saves have a handle but no occupancy. A delta alone
+            # cannot size that request. Never abandon the only full copy.
+            if (prefix and prefix.tokens) or not any(
+                isinstance(provider, CompressibleHistoryProvider) and provider.can_replay_history(state)
+                for provider in loaded.agent.context_providers
+            ):
+                backend.restore_service_session(handle)
+                return None
+            warning = _RESTORE_SERVICE_USAGE_UNKNOWN
+        else:
+            warning = _RESTORE_SERVICE_SESSION_INCOMPATIBLE
+        reminders.clear_service_catalogs()
+        backend.service_session_id = ""
+        return warning.bind(app=APP_DISPLAY_NAME)
+
     def _restore_terminal_fsm_from_history(self) -> None:
         """Rebuild runtime terminal state from persisted history markers."""
         if not self._history.is_bound:
@@ -1909,6 +1948,7 @@ class SessionLifecycle:
             if self._current.loaded is not None:
                 loaded = self._current.loaded
                 restore_phase4_state(loaded.reminder_middleware, loaded.last_words, state)
+                loaded.reminder_middleware.note_archived_memory(state)
             stamp_history_item_ids(self._current.loaded.bindings.backend.history_state)
             self._history.bind(self._current.loaded.bindings.backend.history_state)
 
@@ -3253,44 +3293,38 @@ class SessionLifecycle:
         for warning in restore_warnings:
             await self._bus.publish(replace(warning, session_id=self._session.session_id))
 
-        if (loaded := self._current.loaded) is not None and state:
-            if spill_reconciliation is not None:
+        if (loaded := self._current.loaded) is not None:
+            if state and spill_reconciliation is not None:
                 self._restore_history_state(loaded, state, spill_reconciliation)
-            if meta and meta.service_session_id:
-                if self._can_restore_service_session(meta, saved_workspace=saved_workspace_membership):
-                    loaded.bindings.backend.restore_service_session(meta.service_session_id)
-                else:
-                    loaded.bindings.backend.service_session_id = ""
-                    await self._bus.publish(
-                        Warning(
-                            code="service_session_incompatible",
-                            message=(
-                                "This session was saved with an OpenAI Responses service session. "
-                                "The active agent/model profile, workspace, service endpoint, or storage mode "
-                                "is not compatible, "
-                                f"so {APP_DISPLAY_NAME} will continue from local history only."
-                            ),
-                            display_message=_RESTORE_SERVICE_SESSION_INCOMPATIBLE.bind(app=APP_DISPLAY_NAME),
-                            session_id=event.session_id,
-                        )
-                    )
-            backend = self._current.require_loaded().bindings.backend
-            if prepared_build is None:
-                stamp_history_item_ids(backend.history_state)
-                self._history.bind(backend.history_state)
+            service_warning = self._restore_service_context(
+                loaded, state, meta, saved_workspace=saved_workspace_membership
+            )
+            if state:
+                state.pop(SERVICE_CATALOGS_KEY, None)
+                backend = loaded.bindings.backend
+                if prepared_build is None:
+                    stamp_history_item_ids(backend.history_state)
+                    self._history.bind(backend.history_state)
 
-            # ``engine.start`` above already hydrated the fresh strategy through
-            # ``_publish_results``; this covers the no-rebuild path (``profile is
-            # None``) where the surviving executor's strategy is the only target.
-            # The provenance gate makes the repeat call idempotent.
-            if (
-                self._session.runtime_meta.context_calibration is not None
-                and (strategy := backend.compaction_strategy) is not None
-            ):
-                self._session.runtime_meta.restore_context_calibration(
-                    strategy,
-                    model_profile_fingerprint=self._current.manifest.model_profile_fingerprint,
-                    agent_profile_fingerprint=self._current.manifest.agent_profile_fingerprint,
+                # A fresh strategy was hydrated by engine.start. The provenance
+                # gate makes this safe for both fresh and reused strategies.
+                if (
+                    self._session.runtime_meta.context_calibration is not None
+                    and (strategy := backend.compaction_strategy) is not None
+                ):
+                    self._session.runtime_meta.restore_context_calibration(
+                        strategy,
+                        model_profile_fingerprint=self._current.manifest.model_profile_fingerprint,
+                        agent_profile_fingerprint=self._current.manifest.agent_profile_fingerprint,
+                    )
+            if service_warning is not None:
+                await self._bus.publish(
+                    Warning(
+                        code="service_session_incompatible",
+                        message=format_message(service_warning),
+                        display_message=service_warning,
+                        session_id=event.session_id,
+                    )
                 )
 
         restored_history_changed = profile_switch is not None

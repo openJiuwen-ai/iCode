@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
     from chrys.service.agent_middleware.control.sleep import SleepMiddleware
     from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
+    from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
     from chrys.service.session.sub_agent_logs import SubAgentLogStats, SubAgentSessionLogWriter
 
 from .shell import SubAgentToolShell
@@ -157,6 +158,7 @@ class KernelSubAgentPolicy:
         backoff_schedule: tuple[int, ...] = TRANSIENT_RETRY_BACKOFF_SECONDS,
         persist_dir: Path | None = None,
         log_writer: SubAgentSessionLogWriter | None = None,
+        reminder_middleware: SystemReminderMiddleware | None = None,
         log_stats: SubAgentLogStats | None = None,
         terminal_audit_callback: Callable[[], None] | None = None,
         pending_record_finalizer: Callable[[Path | None], None] | None = None,
@@ -208,6 +210,7 @@ class KernelSubAgentPolicy:
         self._backoff = backoff_schedule
         self._persist_dir = persist_dir
         self._log_writer = log_writer
+        self._reminder_middleware = reminder_middleware
         self._log_stats = log_stats
         self._terminal_audit_callback = terminal_audit_callback
         self._pending_record_finalizer = pending_record_finalizer
@@ -621,6 +624,10 @@ class KernelSubAgentPolicy:
         failed (``active`` still False) — success there re-creates the log
         file rather than silently discarding the committed inner history.
         """
+        # A poll with no user input can confirm a rolled-back catalog.
+        # Repair live history even when this child has no audit log.
+        if self._reminder_middleware is not None:
+            self._reminder_middleware.reapply_confirmed_deliveries(self._history.messages())
         if self._log_writer is None or self._log_writer.path is None:
             return False
         if not ended and not self._log_writer.active:

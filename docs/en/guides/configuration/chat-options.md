@@ -45,7 +45,7 @@ Use the dedicated form controls instead of Chat Options for these settings:
 - **HTTP headers**: Use "HTTP Extra Headers" or an `extra_headers` JSON object. For Anthropic's `anthropic-beta` header, "HTTP Extra Headers" appends to iCode's default flags, while `extra_headers` replaces them (see [Anthropic](#anthropic)).
 - **Claude thinking settings**: Use `thinking_block_binding` and `auto_interleaved_thinking` in the profile file (see [Claude thinking settings](./models.md#claude-thinking-settings)).
 
-Messages, tools, and system prompts are managed by iCode, so reserved keys such as `messages` are rejected on save.
+Messages, tools, system prompts, and context truncation or compaction are managed by iCode, so reserved keys such as `messages`, `truncation`, and `context_management` are rejected on save in Model Configuration and ignored with a warning if present in profile files.
 
 ### Keep secrets out of the profile
 

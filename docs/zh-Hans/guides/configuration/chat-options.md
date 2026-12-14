@@ -45,7 +45,7 @@ iCode 会尽量按 JSON 解析填入的值：
 - **HTTP 请求头**：使用“HTTP 附加请求头”或 JSON 对象形式的 `extra_headers`。对于 Anthropic 的 `anthropic-beta` 请求头，“HTTP 附加请求头”会追加在默认标志之后，而 `extra_headers` 会替换默认标志（详见 [Anthropic](#anthropic)）。
 - **Claude 思考设置**：在配置文件中设置 `thinking_block_binding` 和 `auto_interleaved_thinking`（详见 [Claude 思考设置](./models.md#claude-思考设置)）。
 
-消息、工具和系统提示词由 iCode 自动构建，保存时会拒绝 `messages` 等保留字段。
+消息、工具、系统提示词以及上下文截断与压缩由 iCode 自动管理，在“模型配置”窗口保存时会拒绝 `messages`、`truncation`、`context_management` 等保留字段；若配置文件中已包含这些字段，加载时会忽略并发出警告。
 
 ### 不在配置中保存密钥
 

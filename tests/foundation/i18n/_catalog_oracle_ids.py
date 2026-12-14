@@ -182,6 +182,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "restore.agent_profile_unresolved_using_current",
     "restore.requested_agent_profile_unresolved",
     "restore.service_session_incompatible",
+    "restore.service_usage_unknown",
     "restore.session_cwd_missing",
     "restore.sub_agents_discarded",
     "retry.last_words_compaction",
