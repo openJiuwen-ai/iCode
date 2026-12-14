@@ -428,12 +428,14 @@ def _write_json_atomic_owner_only(path: Path, data: dict[str, Any]) -> None:
     try:
         _set_fd_owner_only(fd)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
             json.dump(data, f, indent=2)
         replace_with_retry(tmp, path)
         _chmod_owner_only(path)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise
