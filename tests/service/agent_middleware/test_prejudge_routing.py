@@ -54,13 +54,13 @@ from tests.support.prejudge import bound_bash_tool, require_grammars, set_fixtur
     ],
 )
 async def test_shell_allow_and_defer_follow_existing_approval(
-    tmp_path, monkeypatch, mode, suggestion, sandbox, expected_executions, expected_requests
+    tmp_path, monkeypatch, caplog, mode, suggestion, sandbox, expected_executions, expected_requests
 ):
     monkeypatch.setattr(approval_module, "load_policy", lambda _: Policy(mode, "pilot", ()))
     monkeypatch.setattr(
         approval_module,
         "route",
-        lambda cmd, dialect, policy: PreJudgeResult(suggestion, "test", (), (), policy.policy_id, "digest"),
+        lambda cmd, dialect, policy: PreJudgeResult(suggestion, "test", (), policy.policy_id, "digest"),
     )
     await set_fixture_search_path(monkeypatch, tmp_path)
     tool = bound_bash_tool()
@@ -84,12 +84,19 @@ async def test_shell_allow_and_defer_follow_existing_approval(
 
     async def execute():
         nonlocal executed
-        if sandbox:
-            assert isolated_shell_call.get() is None
+        assert (isolated_shell_call.get() is not None) is (expected_requests == 0)
         executed += 1
 
     try:
-        await middleware.process(context, execute)
+        logger = approval_module._prejudge_logger.name
+        with caplog.at_level(logging.INFO, logger=logger):
+            await middleware.process(context, execute)
+        (prediction,) = [record.getMessage() for record in caplog.records if record.name == logger]
+        launch = "none"
+        if not sandbox and suggestion is Route.ALLOW:
+            launch = "preview" if mode == "shadow" else "prepared"
+        assert "matches=none matches_truncated=false" in prediction
+        assert f"shell_review=none launch={launch}" in prediction
         assert executed == expected_executions
         assert len(requests) == expected_requests
     finally:
@@ -103,7 +110,7 @@ async def test_shell_allow_and_defer_follow_existing_approval(
 async def test_structured_allow_respects_commit_and_launch_lifetime(tmp_path, monkeypatch, outcome):
     require_grammars("tree_sitter", "tree_sitter_bash")
     command = "printf fixture"
-    policy = Policy("enforce", "pilot", (Rule("printf", Route.ALLOW, Matcher("argv_exact", ("printf", "fixture"))),))
+    policy = Policy("enforce", "pilot", (Rule("printf", Matcher("argv_exact", ("printf", "fixture"))),))
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     await set_fixture_search_path(monkeypatch, tmp_path)
     tool = bound_bash_tool()
@@ -238,7 +245,7 @@ async def test_approval_invalidation_source_is_persisted(monkeypatch):
     monkeypatch.setattr(
         approval_module,
         "route",
-        lambda cmd, dialect, policy: PreJudgeResult(Route.DEFER, "unmatched_unit", (), (), policy.policy_id, "digest"),
+        lambda cmd, dialect, policy: PreJudgeResult(Route.DEFER, "unmatched_unit", (), policy.policy_id, "digest"),
     )
 
     async def reply(request: ApprovalRequest) -> None:
@@ -289,7 +296,7 @@ async def test_enforce_defer_reads_non_dict_shell_arguments(monkeypatch, argumen
 
     def defer(cmd, dialect, policy):
         routed.append(cmd)
-        return PreJudgeResult(Route.DEFER, "unmatched_unit", (), (), policy.policy_id, "digest")
+        return PreJudgeResult(Route.DEFER, "unmatched_unit", (), policy.policy_id, "digest")
 
     monkeypatch.setattr(approval_module, "route", defer)
     tool = FunctionTool(name="bash")
@@ -506,6 +513,7 @@ async def test_decoded_target_requires_approval_in_all_modes(tmp_path, monkeypat
             (prediction,) = records
             assert f"{mode} route=defer reason=sensitive_target " in prediction
             assert f"policy_candidate={'allow' if matches else 'defer'} decoded_sensitive_target=true" in prediction
+            assert "shell_review=sensitive_target launch=none" in prediction
             assert command not in prediction
             assert ".env" not in prediction
         execute.assert_not_awaited()
@@ -584,7 +592,7 @@ async def test_literal_dollar_argv_preserves_readonly_approval(tmp_path, monkeyp
     require_grammars("tree_sitter", "tree_sitter_bash")
     argv = ("grep", "-F", "$DEMO_TOKEN", "README.md")
     command = f"grep -F {quote}$DEMO_TOKEN{quote} README.md"
-    rules = (Rule("grep", Route.ALLOW, Matcher("argv_exact", argv)),) if matches else ()
+    rules = (Rule("grep", Matcher("argv_exact", argv)),) if matches else ()
     policy = Policy(mode, "grep-literal", rules)
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     result = route(command, "bash", policy)
@@ -941,7 +949,7 @@ def test_stream_source_carrier_keeps_confirmed_sensitivity():
 @pytest.mark.parametrize("command", ["busybox cat fixture.txt", "printf '%s' 'source /dev/stdin'"])
 def test_stream_source_carrier_retains_ordinary_policy_match(command):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    rule = Rule("fixture", Route.ALLOW, Matcher("argv_first", (command.split()[0],)))
+    rule = Rule("fixture", Matcher("argv_first", (command.split()[0],)))
     result = route(command, "bash", Policy("enforce", "fixture", (rule,)))
     assert result.route is Route.ALLOW
     assert not result.sensitive
@@ -960,7 +968,7 @@ def test_child_source_input_keeps_confirmed_sensitivity():
 @pytest.mark.parametrize("command", ["busybox cat fixture.txt", "printf '%s' 'busybox sh'"])
 def test_child_source_input_keeps_non_shell_matching(command):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    rule = Rule("fixture", Route.ALLOW, Matcher("argv_first", (command.split()[0],)))
+    rule = Rule("fixture", Matcher("argv_first", (command.split()[0],)))
     result = route(command, "bash", Policy("enforce", "fixture", (rule,)))
     assert result.route is Route.ALLOW
     assert not result.sensitive
@@ -970,7 +978,7 @@ def test_child_source_input_keeps_non_shell_matching(command):
 @pytest.mark.parametrize("command", ["(printf fixture)", "{ printf fixture; }"])
 def test_top_level_compound_with_certified_commands_still_matches_policy(command):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    rules = (Rule("fixture", Route.ALLOW, Matcher("argv_exact", ("printf", "fixture"))),)
+    rules = (Rule("fixture", Matcher("argv_exact", ("printf", "fixture"))),)
     result = route(command, "bash", Policy("enforce", "fixture", rules))
     assert result.route is Route.ALLOW
     assert not result.unresolved_carrier
@@ -1110,7 +1118,7 @@ async def _assert_carrier_sensitivity(
     additional_uncertainty=False,
 ):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    rules = (Rule("carrier", Route.ALLOW, Matcher("argv_first", (head,))),) if matches else ()
+    rules = (Rule("carrier", Matcher("argv_first", (head,))),) if matches else ()
     policy = Policy(mode, "carrier-policy", rules)
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     observed = route(command, "bash", policy)
@@ -1150,6 +1158,13 @@ async def _assert_carrier_sensitivity(
             assert f"{mode} route=defer reason={reason}" in caplog.text
             assert f"decoded_sensitive_target={str(detected == 'decoded').lower()}" in caplog.text
             assert f"unresolved_carrier={str(unresolved).lower()}" in caplog.text
+            effective_review = ordinary_review
+            if mode == "enforce":
+                if observed.sensitive:
+                    effective_review = ShellReviewReason.SENSITIVE_TARGET
+                elif unresolved and ordinary_review is None:
+                    effective_review = ShellReviewReason.UNRESOLVED_SYNTAX
+            assert f"shell_review={effective_review or 'none'} launch=none" in caplog.text
             assert command not in caplog.text
     finally:
         await middleware.close()
@@ -1274,15 +1289,19 @@ async def test_bypass_to_manual_lazily_loads_one_session_snapshot(monkeypatch):
         await first.close()
 
 
-async def test_shadow_logs_spans_without_command_text(monkeypatch, caplog):
-    monkeypatch.setattr(approval_module, "load_policy", lambda _: Policy("shadow", "pilot", ()))
-    monkeypatch.setattr(
-        approval_module,
-        "route",
-        lambda command, dialect, policy: PreJudgeResult(
-            Route.DEFER, "unmatched_unit", (), ((0, 4),), policy.policy_id, "digest"
-        ),
+async def test_shadow_logs_bounded_node_matches_without_command_text(monkeypatch, caplog):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    argument = "x" * 510 + "hidden_suffix"
+    first = f"echo {argument}"
+    command = f"{first}; printf fixture"
+    rules = (
+        Rule("echo-first", Matcher("argv_first", ("echo",))),
+        Rule("echo-exact", Matcher("argv_exact", ("echo", argument))),
+        Rule("printf:one,two|three% four\n", Matcher("argv_first", ("printf",))),
+        Rule("printf-omitted", Matcher("argv_first", ("printf",))),
     )
+    monkeypatch.setattr(approval_module, "load_policy", lambda _: Policy("shadow", "pilot", rules))
+    monkeypatch.setattr(prejudge_v2, "_MATCH_DIAGNOSTIC_LIMIT", 3)
     bus = EventBus()
     tool = FunctionTool(name="bash")
     set_tool_kind(tool, KIND_SHELL)
@@ -1290,7 +1309,6 @@ async def test_shadow_logs_spans_without_command_text(monkeypatch, caplog):
         ApprovalPolicy(ApprovalConfig(default="skip"), tools=[tool]),
         bus,
     )
-    command = "echo " + "x" * 510 + "hidden_suffix"
     executed = False
 
     async def execute():
@@ -1298,12 +1316,17 @@ async def test_shadow_logs_spans_without_command_text(monkeypatch, caplog):
         executed = True
 
     try:
-        with caplog.at_level(logging.DEBUG, logger=approval_module._prejudge_logger.name):
+        logger = approval_module._prejudge_logger.name
+        with caplog.at_level(logging.INFO, logger=logger):
             await middleware.process(FunctionInvocationContext(tool, {"command": command}), execute)
         assert executed
-        info = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
-        assert any("shadow route=defer" in line and "spans=((0, 4),)" in line for line in info)
-        assert all("command=" not in line for line in info)
+        (prediction,) = [record.getMessage() for record in caplog.records if record.name == logger]
+        assert "shadow route=defer" in prediction
+        assert (
+            f"matches=0-{len(first)}:echo-first,echo-exact|{len(first) + 2}-{len(command)}:"
+            "printf%3Aone%2Ctwo%7Cthree%25%20four%0A matches_truncated=true policy_candidate=allow"
+        ) in prediction
+        assert "printf-omitted" not in caplog.text
         assert "command=" not in caplog.text
         assert command not in caplog.text
         assert "hidden_suffix" not in caplog.text
@@ -1431,7 +1454,6 @@ async def test_human_edited_command_does_not_reenter_prejudge(monkeypatch):
         return PreJudgeResult(
             Route.DEFER,
             "unmatched_unit",
-            (),
             (),
             policy.policy_id,
             "digest",

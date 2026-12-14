@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from chrys.service.approval.prejudge_v2 import Matcher, Policy, Route, Rule, analyze, load_policy, route
+from chrys.service.approval.prejudge_v2 import CommandMatch, Matcher, Policy, Route, Rule, analyze, load_policy, route
 from tests.support.prejudge import require_grammars
 
 require_grammars("tree_sitter", "tree_sitter_bash")
@@ -18,7 +18,7 @@ require_grammars("tree_sitter", "tree_sitter_bash")
     ("executable", "allowed"), [("fixture-tool", True), ("FIXTURE-TOOL", False), ("/usr/bin/fixture-tool", False)]
 )
 def test_yaml_authorization_matches_the_literal_executable(field, tokens, executable, allowed):
-    policy = Policy("enforce", "fixture", (Rule("fixture", Route.ALLOW, Matcher(field, tokens)),))
+    policy = Policy("enforce", "fixture", (Rule("fixture", Matcher(field, tokens)),))
     command = f"{executable} status"
     analysis = analyze(command, dialect="bash")
     assert analysis.coverage_complete
@@ -26,10 +26,45 @@ def test_yaml_authorization_matches_the_literal_executable(field, tokens, execut
     assert route(command, "bash", policy).route is (Route.ALLOW if allowed else Route.DEFER)
 
 
+def test_rule_matches_are_grouped_by_command_node():
+    rules = (
+        Rule("echo", Matcher("argv_first", ("echo",))),
+        Rule("echo-first", Matcher("argv_exact", ("echo", "one"))),
+    )
+    result = route("echo one; echo two", "bash", Policy("enforce", "fixture", rules))
+    assert result.route is Route.ALLOW
+    assert result.matches == (
+        CommandMatch((0, 8), ("echo", "echo-first")),
+        CommandMatch((10, 18), ("echo",)),
+    )
+    assert not result.matches_truncated
+
+
+@pytest.mark.parametrize(
+    ("last_command", "expected_candidate", "expected_route", "reason", "truncated"),
+    [
+        ("fixture-tool ok", Route.ALLOW, Route.ALLOW, "all_units_allowed", True),
+        ("unknown", Route.DEFER, Route.DEFER, "unmatched_unit", False),
+        ("fixture-tool .e'n'v", Route.ALLOW, Route.DEFER, "sensitive_target", True),
+    ],
+)
+def test_rule_match_budget_does_not_limit_routing(last_command, expected_candidate, expected_route, reason, truncated):
+    echo_rules = tuple(Rule(f"echo-{index}", Matcher("argv_first", ("echo",))) for index in range(32))
+    rules = (*echo_rules, Rule("fixture", Matcher("argv_first", ("fixture-tool",))))
+    result = route(f"echo ok; {last_command}", "bash", Policy("enforce", "fixture", rules))
+    assert result.policy_candidate is expected_candidate
+    assert result.route is expected_route
+    assert result.reason_code == reason
+    assert result.matches == (CommandMatch((0, 7), tuple(rule.id for rule in echo_rules)),)
+    assert result.matches_truncated is truncated
+    if expected_route is Route.ALLOW:
+        assert result.executables == ("echo", "fixture-tool")
+
+
 @pytest.mark.parametrize("dialect", ["bash", "git_bash"])
 @pytest.mark.parametrize("source", ["printf -v label sample", "printf -vlabel sample", "printf '%n' label"])
 def test_bash_stateful_printf_defers_even_with_a_matching_rule(dialect, source):
-    policy = Policy("enforce", "fixture", (Rule("printf", Route.ALLOW, Matcher("argv_first", ("printf",))),))
+    policy = Policy("enforce", "fixture", (Rule("printf", Matcher("argv_first", ("printf",))),))
     assert route(source, dialect, policy).reason_code == "opaque_carrier"
 
 
@@ -101,7 +136,7 @@ def test_nested_executables_do_not_allow_unsupported_syntax(cmd):
     policy = Policy(
         "enforce",
         "nested",
-        tuple(Rule(name, Route.ALLOW, Matcher("argv_first", (name,))) for name in ("rm", "echo", "true", "export")),
+        tuple(Rule(name, Matcher("argv_first", (name,))) for name in ("rm", "echo", "true", "export")),
     )
     assert route(cmd, "bash", policy).route is Route.DEFER
 
@@ -149,7 +184,7 @@ def test_expansions_never_mistaken_for_static_exact_argv(command, argv):
     from chrys.service.approval.prejudge_v2 import Matcher, Policy, Rule
 
     # Structured matching must not confuse shell expansion with literal argv.
-    policy = Policy("enforce", "regression", (Rule("allow", Route.ALLOW, Matcher("argv_exact", argv)),))
+    policy = Policy("enforce", "regression", (Rule("allow", Matcher("argv_exact", argv)),))
     assert route(command, "bash", policy).route is not Route.ALLOW
 
 
@@ -160,7 +195,7 @@ def test_ansi_c_literals_match_complete_argv(command):
     policy = Policy(
         "enforce",
         "regression",
-        (Rule("allow-rm", Route.ALLOW, Matcher("argv_exact", ("rm", "x"))),),
+        (Rule("allow-rm", Matcher("argv_exact", ("rm", "x"))),),
     )
     analysis = analyze(command)
     assert analysis.syntax_valid
@@ -173,7 +208,7 @@ def test_ansi_c_literals_match_complete_argv(command):
 def test_quoted_tilde_remains_literal():
     from chrys.service.approval.prejudge_v2 import Matcher, Policy, Rule
 
-    policy = Policy("enforce", "regression", (Rule("allow", Route.ALLOW, Matcher("argv_exact", ("echo", "~"))),))
+    policy = Policy("enforce", "regression", (Rule("allow", Matcher("argv_exact", ("echo", "~"))),))
     assert route("echo '~'", "bash", policy).route is Route.ALLOW
 
 
@@ -183,7 +218,7 @@ def test_assignment_prefix_cannot_certify_complete_argv():
     allow = Policy(
         "enforce",
         "regression",
-        (Rule("allow-rm", Route.ALLOW, Matcher("argv_exact", ("rm", "fixture"))),),
+        (Rule("allow-rm", Matcher("argv_exact", ("rm", "fixture"))),),
     )
     result = analyze("FOO=1 rm fixture")
     assert any(node.prefix[:1] == ("rm",) for node in result.executable_nodes)
@@ -208,7 +243,7 @@ def test_malformed_command_always_defers(command):
     policy = Policy(
         "enforce",
         "regression",
-        (Rule("allow-rm", Route.ALLOW, Matcher("argv_exact", ("rm", "x"))),),
+        (Rule("allow-rm", Matcher("argv_exact", ("rm", "x"))),),
     )
     result = analyze(command)
     assert not result.syntax_valid

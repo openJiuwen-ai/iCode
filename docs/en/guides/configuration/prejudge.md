@@ -76,4 +76,4 @@ Structured `ALLOW` triggers only when syntax coverage is complete, no sensitive 
 - **TUI**: Search for `shadow route=` in `logs/debug.log` under the iCode configuration directory.
 - **ACP**: Set `CHRYS_OTEL=true` (leaving telemetry endpoints and sensitive-data collection unset) and inspect `otel/logs.jsonl` in the session directory.
 
-In the logs, `policy_candidate` indicates whether rules matched, `route` shows whether structured `ALLOW` applies, and `decoded_sensitive_target=true` or `unresolved_carrier=true` indicates a detected sensitive target or uninspectable wrapper/subshell (which requires normal approval in `enforce` mode).
+In the logs, `policy_candidate` indicates whether rules matched, `route` shows whether structured `ALLOW` applies, and `decoded_sensitive_target=true` or `unresolved_carrier=true` indicates a detected sensitive target or uninspectable wrapper/subshell (which requires normal approval in `enforce` mode). `shell_review` shows why the shell command needs review, and `launch` shows whether iCode prepared an isolated launch or only previewed it in Shadow mode.

@@ -14,6 +14,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
+from urllib.parse import quote
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -142,6 +143,7 @@ if TYPE_CHECKING:
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
     from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
     from chrys.service.approval.policy import ApprovalPolicy
+    from chrys.service.approval.prejudge_v2 import PreJudgeResult
     from chrys.service.approval.reuse import Candidate
     from chrys.service.approval.turn_context import TurnContextHolder
     from chrys.service.hooks.manager import HookManager
@@ -150,6 +152,41 @@ if TYPE_CHECKING:
 def _args_digest(args: object) -> str:
     payload = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def _log_prejudge_decision(
+    mode: str,
+    observed: PreJudgeResult,
+    *,
+    reason: str,
+    shell_review: ShellReviewReason | None,
+    launch_prepared: bool,
+) -> None:
+    launch = "none"
+    if launch_prepared:
+        launch = "preview" if mode == "shadow" else "prepared"
+    # Rule IDs may contain delimiters or line breaks. Escape each ID before grouping.
+    matches = []
+    for match in observed.matches:
+        start, end = match.source_span
+        ids = ",".join(quote(rid, safe="", errors="surrogatepass") for rid in match.rule_ids)
+        matches.append(f"{start}-{end}:{ids}")
+    _prejudge_logger.info(
+        "%s route=%s reason=%s policy=%s digest=%s matches=%s matches_truncated=%s "
+        "policy_candidate=%s decoded_sensitive_target=%s unresolved_carrier=%s shell_review=%s launch=%s",
+        mode,
+        Route.ALLOW if launch_prepared else Route.DEFER,
+        reason,
+        observed.policy_id,
+        observed.analysis_digest,
+        "|".join(matches) or "none",
+        "true" if observed.matches_truncated else "false",
+        observed.policy_candidate,
+        "true" if observed.decoded_sensitive_target else "false",
+        "true" if observed.unresolved_carrier else "false",
+        shell_review or "none",
+        launch,
+    )
 
 
 def _path_is_at_or_under(path: str, parent: str) -> bool:
@@ -627,19 +664,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                             )
                             if prepared_shell is None:
                                 reason = "untrusted_launch_context"
-                    _prejudge_logger.info(
-                        "%s route=%s reason=%s policy=%s digest=%s rules=%s spans=%s "
-                        "policy_candidate=%s decoded_sensitive_target=%s unresolved_carrier=%s",
+                    _log_prejudge_decision(
                         prejudge_mode,
-                        Route.ALLOW if prepared_shell is not None else Route.DEFER,
-                        reason,
-                        observed.policy_id,
-                        observed.analysis_digest,
-                        observed.matched_rule_ids,
-                        observed.matched_node_spans,
-                        observed.policy_candidate,
-                        "true" if observed.decoded_sensitive_target else "false",
-                        "true" if observed.unresolved_carrier else "false",
+                        observed,
+                        reason=reason,
+                        shell_review=shell_review,
+                        launch_prepared=prepared_shell is not None,
                     )
                 except Exception as exc:
                     prepared_shell = None

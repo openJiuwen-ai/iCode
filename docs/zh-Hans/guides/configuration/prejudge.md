@@ -76,4 +76,4 @@ rules:
 - **TUI**：在配置目录的 `logs/debug.log` 中搜索 `shadow route=`。
 - **ACP**：开启 `CHRYS_OTEL=true`（保持遥测端点和敏感数据采集未配置），在会话目录的 `otel/logs.jsonl` 中查看。
 
-日志中的 `policy_candidate` 表示规则本身是否匹配，`route` 表示最终是否符合结构化放行，`decoded_sensitive_target=true` 或 `unresolved_carrier=true` 表示发现敏感目标或无法确认的子命令来源（在 `enforce` 模式下会要求常规审批）。
+日志中的 `policy_candidate` 表示规则本身是否匹配，`route` 表示最终是否符合结构化放行，`decoded_sensitive_target=true` 或 `unresolved_carrier=true` 表示发现敏感目标或无法确认的子命令来源（在 `enforce` 模式下会要求常规审批）。`shell_review` 表示 Shell 命令需要审批的原因，`launch` 表示是否已准备好隔离启动，或仅在 Shadow 模式下进行预演。

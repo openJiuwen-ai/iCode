@@ -64,14 +64,23 @@ class Route(StrEnum):
     DEFER = "defer"
 
 
+_MATCH_DIAGNOSTIC_LIMIT = 32
+
+
+@dataclass(frozen=True, slots=True)
+class CommandMatch:
+    source_span: tuple[int, int]
+    rule_ids: tuple[str, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class PreJudgeResult:
     route: Route
     reason_code: str
-    matched_rule_ids: tuple[str, ...]
-    matched_node_spans: tuple[tuple[int, int], ...]
+    matches: tuple[CommandMatch, ...]
     policy_id: str
     analysis_digest: str
+    matches_truncated: bool = False
     executables: tuple[str, ...] = ()
     sensitive: bool = False
     decoded_sensitive_target: bool = False
@@ -93,7 +102,6 @@ class Matcher:
 @dataclass(frozen=True, slots=True)
 class Rule:
     id: str
-    effect: Literal[Route.ALLOW]
     match: Matcher
 
 
@@ -503,7 +511,7 @@ def _compile_enabled_policy(content: dict[str, Any], mode: str) -> Policy:
         except _PolicyValidationError as exc:
             raise _PolicyValidationError(f"rule {position}: {exc}") from None
         seen.add(rid)
-        rules.append(Rule(rid, Route.ALLOW, matcher))
+        rules.append(Rule(rid, matcher))
     return Policy(mode, ident, tuple(rules))
 
 
@@ -580,12 +588,13 @@ def _opaque(argv: tuple[str, ...]) -> bool:
 def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
     digest = _digest(command, dialect)
     if policy.mode == "off":
-        return PreJudgeResult(Route.DEFER, "off", (), (), policy.policy_id, digest)
+        return PreJudgeResult(Route.DEFER, "off", (), policy.policy_id, digest)
     analysis = analyze(command, dialect=dialect)
     if dialect not in _BASH_DIALECTS:
         _warn_unsupported_dialect(dialect)
-    matched: list[str] = []
-    spans: list[tuple[int, int]] = []
+    matches: list[CommandMatch] = []
+    remaining_hits = _MATCH_DIAGNOSTIC_LIMIT
+    matches_truncated = False
     all_allowed = analysis.coverage_complete
     reason = analysis.unsupported[0] if analysis.unsupported else "unmatched_unit"
     raw = prejudge_source_may_access_sensitive_data(
@@ -595,15 +604,21 @@ def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
     argv_sensitive = False
     unresolved_carrier = raw is None
     for node in analysis.executable_nodes:
+        node_rule_ids: list[str] = []
         allowed = False
         for rule in policy.rules:
             # ALLOW requires complete argv, never only a static prefix.
             if _matches(rule.match, node):
-                matched.append(rule.id)
-                spans.append(node.source_span)
                 allowed = True
-        if not allowed:
-            all_allowed = False
+                if remaining_hits == 0:
+                    # Further matches on this node cannot change its coverage.
+                    matches_truncated = True
+                    break
+                node_rule_ids.append(rule.id)
+                remaining_hits -= 1
+        if node_rule_ids:
+            matches.append(CommandMatch(node.source_span, tuple(node_rule_ids)))
+        all_allowed &= allowed
         classified = shell_argv_may_access_sensitive_data(
             node.argv or node.prefix,
             shell_name=dialect,
@@ -618,15 +633,15 @@ def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
         all_allowed = False
         reason = "sensitive_target" if sensitive else "unresolved_carrier"
     return PreJudgeResult(
-        Route.ALLOW if all_allowed else Route.DEFER,
-        "all_units_allowed" if all_allowed else reason,
-        tuple(matched),
-        tuple(spans),
-        policy.policy_id,
-        digest,
-        tuple(node.argv[0] for node in analysis.executable_nodes if node.argv) if all_allowed else (),
-        sensitive,
-        argv_sensitive and not raw_sensitive,
-        policy_candidate,
-        unresolved_carrier,
+        route=Route.ALLOW if all_allowed else Route.DEFER,
+        reason_code="all_units_allowed" if all_allowed else reason,
+        matches=tuple(matches),
+        policy_id=policy.policy_id,
+        analysis_digest=digest,
+        matches_truncated=matches_truncated,
+        executables=tuple(node.argv[0] for node in analysis.executable_nodes if node.argv) if all_allowed else (),
+        sensitive=sensitive,
+        decoded_sensitive_target=argv_sensitive and not raw_sensitive,
+        policy_candidate=policy_candidate,
+        unresolved_carrier=unresolved_carrier,
     )

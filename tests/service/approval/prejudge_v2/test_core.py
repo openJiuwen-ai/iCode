@@ -14,7 +14,7 @@ def _policy(*rules: pj.Rule) -> pj.Policy:
 
 
 def _rule(rid: str, field: pj.MatcherField, *tokens: str) -> pj.Rule:
-    return pj.Rule(rid, pj.Route.ALLOW, pj.Matcher(field, tuple(tokens)))
+    return pj.Rule(rid, pj.Matcher(field, tuple(tokens)))
 
 
 def _command(argv: list[str] | None, prefix: list[str] | None = None) -> pj.CommandNode:
@@ -69,7 +69,7 @@ def test_every_executable_must_match_an_allow_rule(monkeypatch):
     rules = _policy(_rule("A-echo", "argv_first", "echo"))
     result = pj.route("echo rm; rm file", "bash", rules)
     assert result.route is pj.Route.DEFER
-    assert result.matched_rule_ids == ("A-echo",)
+    assert result.matches == (pj.CommandMatch((0, 12), ("A-echo",)),)
     complete = _policy(*rules.rules, _rule("A-rm", "argv_exact", "rm", "file"))
     assert pj.route("echo rm; rm file", "bash", complete).route is pj.Route.ALLOW
 
