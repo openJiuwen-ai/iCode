@@ -19,6 +19,7 @@ set once the change returns); widening starts the new one first.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import errno as errno_mod
@@ -34,11 +35,12 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from chrys.foundation.guard import SANDBOX_EVENTS_FILE as SESSION_EVENTS_FILE
 from chrys.foundation.guard import GuardStatus as Status
 from chrys.foundation.platform.files import publish_file_no_replace
 from chrys.foundation.util.session_ids import session_short_id
@@ -47,7 +49,6 @@ from icode_sandbox.grants import Grant, GrantAccess, GrantKind, GrantStore
 from icode_sandbox.runtime import confine
 
 RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
-SESSION_EVENTS_FILE = "sandbox_events.jsonl"
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 _FD_LESS_OPS = frozenset({"mkdir", "unlink", "rmdir", "rename", "symlink"})
@@ -62,6 +63,12 @@ current_scope: contextvars.ContextVar[policy.Scope | None] = contextvars.Context
 wants_controlling_tty: contextvars.ContextVar[bool] = contextvars.ContextVar("sandbox_ctty", default=False)
 """Set while iCode starts a program on a terminal it should control (the TUI's own terminal)."""
 
+launch_error_socket: contextvars.ContextVar[socket.socket | None] = contextvars.ContextVar(
+    "sandbox_launch_error_socket", default=None
+)
+launch_workspace: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "sandbox_launch_workspace", default=()
+)
 launch_writes: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("sandbox_launch_writes", default=())
 """Paths the program started in this context, and no other, may also change."""
 launch_reads: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("sandbox_launch_reads", default=())
@@ -530,6 +537,7 @@ class Runtime:
             self._holders.pop(key, None)
             self._retire_bound_scope(key)
             ended = self.grants.end_turn(key)
+            self.grants.unload_session(key)
             # Keep root removal in the ownership lock so a new owner's roots
             # cannot be removed by the previous owner's delayed close.
             self.unregister_roots(f"workspace:{key}")
@@ -594,10 +602,11 @@ class Runtime:
 
     def access_set(self, scope: policy.Scope) -> policy.AccessSet:
         allowed = self._grant_check()
+        reads, writes = self.grants.paths_by_access(scope.key, scope.workdir_root)
         return policy.AccessSet(
             roots=[path for path in map(confine.real, scope.roots) if allowed(path)],
-            grants=[g for g in self.grants.paths(scope.key, scope.workdir_root, "read") if allowed(g)],
-            write_grants=[g for g in self.grants.paths(scope.key, scope.workdir_root, "write") if allowed(g)],
+            grants=[g for g in reads if allowed(g)],
+            write_grants=[g for g in writes if allowed(g)],
         )
 
     def is_write_protected(self, path: str, *, holding_install: bool = False) -> bool:
@@ -669,11 +678,15 @@ class Runtime:
             self._child_write_sets[(roots, extra)] = cached
         return cached
 
-    def _served_access(self, cwd: str | None) -> policy.AccessSet:
+    def _served_access(self, cwd: str | None, roots: list[str] | None = None) -> policy.AccessSet:
         """A command iCode starts outside any tool call may change the workspace it runs in, no other."""
-        with self._state_lock:
-            served = {p for roots in self._service_roots.values() for p in roots}
-        return policy.AccessSet(roots=sorted(r for r in served if cwd and confine.is_within(confine.real(cwd), r)))
+        if not cwd:
+            return policy.AccessSet()
+        if roots is None:
+            with self._state_lock:
+                roots = sorted({p for paths in self._service_roots.values() for p in paths})
+        directory = confine.real(cwd)
+        return policy.AccessSet(roots=[r for r in roots if confine.is_within(directory, r)])
 
     def _helper_paths(self, scope: policy.Scope) -> tuple[frozenset[str], frozenset[str]]:
         # Reads and writes must describe the same snapshot of the grants.
@@ -864,8 +877,17 @@ class Runtime:
     # -------------------------------------------------------------- commands
 
     def child_profile(self, scope: policy.Scope | None, cwd: str | None = None) -> confine.Profile:
-        access = self._served_access(cwd) if scope is None else self.access_set(scope)
-        roots = self.service_paths() if scope is None else access.paths()
+        if candidate := launch_workspace.get():
+            # An MCP connection can be built before its workspace commits.
+            # Read the candidate folders, write only within the one hosting cwd.
+            roots, _ = self._partition_roots(candidate)
+            access = self._served_access(cwd, roots)
+        elif scope is None:
+            access = self._served_access(cwd)
+            roots = self.service_paths()
+        else:
+            access = self.access_set(scope)
+            roots = access.paths()
         extra = [p for p in launch_reads.get() if not policy.is_protected(p, self.settings.floor_extra)]
         writable_extra = self._write_extras(launch_writes.get())
         git_dirs = self._git_dirs(access.roots)
@@ -1167,15 +1189,39 @@ def controlling_terminal() -> Generator[None]:
 
 
 @contextlib.contextmanager
-def launching_configured(paths: list[str], *, writes: list[str] | tuple[str, ...] = ()) -> Generator[None]:
+def _exec_status() -> Generator[Callable[[], Awaitable[None]]]:
+    """Wait asynchronously for the real exec, independently of the program's exit status."""
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        reader.setblocking(False)
+
+        async def check() -> None:
+            writer.close()
+            # One byte carries the native Linux/macOS errno. EOF leaves the
+            # protocol handshake responsible for any later failure.
+            data = await asyncio.get_running_loop().sock_recv(reader, 1)
+            if data:
+                raise OSError(data[0], os.strerror(data[0]))
+
+        with launch_error_socket.set(writer):
+            yield check
+
+
+@contextlib.contextmanager
+def launching_configured(
+    paths: list[str],
+    *,
+    writes: list[str] | tuple[str, ...] = (),
+    workspace_roots: tuple[str, ...] = (),
+    verify_exec: bool = False,
+) -> Generator[Callable[[], Awaitable[None]] | None]:
     """Commands started in this block may also read *paths* and change *writes* (the floors still apply)."""
-    token = launch_reads.set(tuple(paths))
-    write_token = launch_writes.set(tuple(writes))
-    try:
-        yield
-    finally:
-        launch_writes.reset(write_token)
-        launch_reads.reset(token)
+    with launch_workspace.set(workspace_roots), launch_reads.set(tuple(paths)), launch_writes.set(tuple(writes)):
+        if verify_exec and runtime() is not None:
+            with _exec_status() as check:
+                yield check
+        else:
+            yield None
 
 
 @contextlib.contextmanager

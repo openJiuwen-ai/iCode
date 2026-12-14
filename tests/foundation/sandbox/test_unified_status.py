@@ -46,6 +46,15 @@ def test_status_reports_the_selected_scope_without_claiming_a_session_is_guarded
     assert report["scope"] == ("file_and_command_access" if backend == "process" else "shell_commands")
     assert report["works"] is (True if backend == "process" else None)
     assert probes == ["probe"]
+    assert cli.main(["status", "--session", "example", "--json"]) == 0
+    detailed = json.loads(capsys.readouterr().out)
+    assert detailed["session"] == "example"
+    assert detailed["backend"] == "process" and detailed["scope"] == "file_and_command_access"
+    assert detailed["works"] is True
+    for key in ("selected_backend", "enabled_at_next_start", "selected_enabled"):
+        assert detailed[key] == report[key]
+    assert cli.main(["status", "--session", "example"]) == 0
+    assert f"sandbox ON ({backend}," in capsys.readouterr().out
 
 
 def test_invalid_status_selection_does_not_emit_a_misleading_off_report(
@@ -413,3 +422,38 @@ def test_requested_but_inactive_has_one_display_and_wire_format(monkeypatch: pyt
         == {"requested": True, "state": "inactive", "mechanism": "", "reasons": ["one", "two", "three"]}
     )
     assert guard.status_line() == client.status_line() == "Sandbox: requested-not-active: one; two; three"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_status_uses_restored_workdir_settings(tmp_path, monkeypatch, capsys, enabled, legacy):
+    from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR
+    from chrys.foundation.util.session_ids import session_short_id
+    from tests.service.state._store_helpers import legacy_envelope
+
+    monkeypatch.delenv(SESSION_ROOT_DIR_ENV_VAR, raising=False)
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    config = tmp_path / "config"
+    sessions = config / "sessions"
+    sessions.mkdir(parents=True)
+    plant_owner_only_bytes(config / "settings.yaml", b"workdir.config_enabled: true\n")
+    target, query = tmp_path / "target", tmp_path / "query"
+    for directory, value in ((target, enabled), (query, not enabled)):
+        (directory / ".chrys").mkdir(parents=True)
+        (directory / ".chrys/settings.yaml").write_text(f"sandbox.files.enabled: {value}\n", encoding="utf-8")
+    session = "12345678-90ab-cdef-1234-567890abcdef"
+    envelope = (
+        legacy_envelope(session)
+        if legacy
+        else legacy_envelope(session, primary_cwd=str(target), working_dirs=[str(target)])
+    )
+    plant_owner_only_bytes(sessions / f"{session_short_id(session)}.json", json.dumps(envelope).encode())
+    monkeypatch.chdir(target if legacy else query)
+    monkeypatch.setattr(cli, "_config_dir", lambda: config)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "checked"))
+    assert cli.main(["status", "--session", session_short_id(session), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["selected_enabled"] is report["enabled_at_next_start"] is enabled
+    assert report["backend"] == "process"
+    assert report["selected_backend"] == ("process" if enabled else "jiuwenbox")

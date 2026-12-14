@@ -14,6 +14,7 @@ from textual import events, on
 from textual.binding import Binding
 from textual.containers import HorizontalGroup, VerticalGroup
 from textual.content import Content
+from textual.geometry import Size
 from textual.screen import ModalScreen
 from textual.widgets import Button, Collapsible, RadioButton, RadioSet, Static, TextArea
 
@@ -193,8 +194,26 @@ class _ApprovalButton(Button, inherit_bindings=False):
     BINDINGS: ClassVar[list] = []
 
 
+class _ReuseScope(RadioSet):
+    """Keep every scope visible even when the translated labels no longer fit."""
+
+    def on_resize(self, event: events.Resize) -> None:
+        buttons = self.query(RadioButton)
+        required = sum(button.render().cell_length + button.styles.margin.right for button in buttons)
+        self.set_class(required > event.size.width, "-stacked")
+        if self.has_focus:
+            self.call_after_refresh(self.scroll_visible, animate=False, immediate=True, top=True)
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        event.pressed.scroll_visible(animate=False, top=True)
+
+
 class _ApprovalRadioButton(RadioButton):
     """Distinguish the selected scope by its mark as well as its color."""
+
+    def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
+        # Textual's ToggleButton assumes a single row, including in a vertical set.
+        return self.render().get_height(self.styles.get_rules(), max(1, width))
 
     def render(self) -> Content:
         return Content.assemble(
@@ -390,7 +409,7 @@ class ApprovalDialog(
                 yield Static(Text(render_str(localizer, _REUSE_ONCE_HINT.bind()), style="dim"), id="reuse-once-hint")
             with VerticalGroup(id="reuse-options") as options:
                 options.display = False
-                with RadioSet(id="reuse-scope", compact=True):
+                with _ReuseScope(id="reuse-scope", compact=True):
                     if offer.kind in _SANDBOX_OFFERS:
                         yield _ApprovalRadioButton(
                             Text(render_str(localizer, _REUSE_TURN.bind())),

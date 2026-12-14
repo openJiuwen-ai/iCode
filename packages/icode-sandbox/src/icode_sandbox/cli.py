@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -102,8 +103,21 @@ def _status(args: argparse.Namespace) -> int:
 
     freeze_process_env()
     config_dir = _config_dir()
+    sessions_dir = resolve_sessions_dir(config_dir, create=False)
+    report: StatusReport = {}
+    roots: list[str] = []
+    if args.session:
+        unreadable: set[Path] = set()
+        store = GrantStore(config_dir / "sandbox", on_unreadable=unreadable.add)
+        session_id, workdir = _resolve_session_scope(sessions_dir, args.session, store)
+        roots = [workdir] if workdir else []
+        report["session"] = session_id
+        report["grants"] = [g.__dict__ for g in store.entries(session_id, workdir)]
+        _warn_unreadable(unreadable)
     try:
-        _, decision = core_guard.decide([], config_dir)
+        _, decision = core_guard.decide(
+            [], config_dir, resolve_launch_roots=(lambda _: roots) if args.session else None
+        )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -121,11 +135,11 @@ def _status(args: argparse.Namespace) -> int:
     warnings = list(decision.configuration_warnings)
     if decision.settings_problem:
         warnings.append(f"settings not read: {decision.settings_problem}")
-    report: StatusReport = {
-        "backends": capabilities,
-        "selected_backend": decision.backend,
-        "selected_enabled": decision.selected_enabled,
-    }
+    report["backends"] = capabilities
+    report["selected_backend"] = decision.backend
+    report["selected_enabled"] = decision.selected_enabled
+    if args.session:
+        report["events"] = _session_events(config_dir, report["session"], limit=args.limit)
     if warnings:
         if args.json:
             report["warnings"] = warnings
@@ -153,7 +167,6 @@ def _status(args: argparse.Namespace) -> int:
             print(report["live_check"])
             print(f"process: supported={ok}, works={live_ok} ({mechanism}; {live})")
         return 0
-    sessions_dir = resolve_sessions_dir(config_dir, create=False)
     settings = settings_for(decision, config_dir)
     report.update(
         {
@@ -165,7 +178,7 @@ def _status(args: argparse.Namespace) -> int:
             "mechanism": mechanism,
             "works": live_ok,
             "live_check": live,
-            "enabled_at_next_start": settings.enabled,
+            "enabled_at_next_start": decision.selected_enabled,
             "decided_by": settings.source,
             "on_unavailable": settings.on_unavailable,
             "private_roots": policy.private_roots(),
@@ -176,30 +189,24 @@ def _status(args: argparse.Namespace) -> int:
             "write_floor": policy.write_floor(config_dir, (str(sessions_dir),)),
         }
     )
-    if args.session:
-        unreadable: set[Path] = set()
-        store = GrantStore(config_dir / "sandbox", on_unreadable=unreadable.add)
-        session_id, workdir = _resolve_session_scope(sessions_dir, args.session, store)
-        report["session"] = session_id
-        report["grants"] = [g.__dict__ for g in store.entries(session_id, workdir)]
-        _warn_unreadable(unreadable)
-        report["events"] = _session_events(config_dir, session_id, limit=args.limit)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     print(f"Backend:        {SandboxBackend.PROCESS} (file and command access)")
-    print(f"Selected:       {decision.backend}")
+    selected_scope = " (Shell commands only)" if decision.backend == SandboxBackend.JIUWENBOX else ""
+    print(f"Selected:       {decision.backend}{selected_scope}")
     print(
         f"Platform:       {report['platform']} ({'supported: ' + mechanism if ok else 'NOT supported: ' + mechanism})"
     )
     print(f"Live check:     {'OK' if live_ok else 'FAILED'} ({live})")
-    print(f"Next start:     {'sandbox ON' if settings.enabled else 'sandbox off'} (decided by {settings.source})")
+    state = "sandbox ON" if decision.selected_enabled else "sandbox off"
+    print(f"Next start:     {state} ({decision.backend}, decided by {settings.source})")
     print(f"If unavailable: {settings.on_unavailable}")
     print("Private roots:  " + ", ".join(report["private_roots"]))
     print("Never granted:  " + ", ".join(report["floor"]))
     print("Never writable: " + ", ".join(report["write_floor"]))
     if args.session:
-        print(f"\nSession {report['session']}")
+        print(f"\nSession {report['session']} (process grants and events)")
         for grant in report["grants"]:
             print(f"  grant {grant['id']}  {grant['kind']:8} {grant.get('access', 'read'):5} {grant['path']}")
         if not report["grants"]:
@@ -226,7 +233,10 @@ def _resolve_session_scope(sessions_dir: Path, selector: str, store: GrantStore)
         except OSError, ValueError:
             meta = None
         if meta is not None:
-            _, primary = resolve_restored_workspace(meta)
+            try:
+                _, primary = resolve_restored_workspace(meta)
+            except OSError:
+                primary = ""
             return meta.session_id, primary
     # Fall back to persisted grant scope keys when only sandbox state exists.
     short = cleaned.lower()
@@ -247,16 +257,17 @@ def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[
 
     from chrys.foundation.config.settings import resolve_sessions_dir
     from chrys.foundation.util.session_ids import session_short_id
-    from icode_sandbox.client import SESSION_EVENTS_FILE
 
     path = config_dir / "sandbox" / "audit.jsonl"
     try:
-        own = resolve_sessions_dir(config_dir, create=False) / session_short_id(session) / SESSION_EVENTS_FILE
+        own = (
+            resolve_sessions_dir(config_dir, create=False) / session_short_id(session) / core_guard.SANDBOX_EVENTS_FILE
+        )
     except OSError:
         own = None
     if own is not None and own.is_file():
         path = own
-    events: list[dict[str, Any]] = []
+    events: deque[dict[str, Any]] = deque(maxlen=min(limit, sys.maxsize))
     try:
         with path.open(encoding="utf-8") as stream:
             for line in stream:
@@ -264,11 +275,11 @@ def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if record.get("scope") == session:
+                if isinstance(record, dict) and record.get("scope") == session:
                     events.append(record)
     except OSError:
         return []
-    return events[-limit:]
+    return list(events)
 
 
 def _warn_unreadable(paths: set[Path]) -> None:

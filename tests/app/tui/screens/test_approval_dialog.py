@@ -1598,3 +1598,54 @@ async def test_sandbox_persistent_selection_keeps_workdir_scope() -> None:
         await click_when_settled(pilot, "#reuse-workdir")
         await click_when_settled(pilot, "#approval-yes")
         assert dialog.remember_choice == "EXACT_WORKDIR"
+
+
+@pytest.mark.parametrize(
+    ("locale", "width", "label"),
+    [
+        ("zh-Hans", 40, "此工作目录"),
+        ("en", 56, "This working directory"),
+        ("en", 40, "This working directory"),
+        ("en", 32, "This working directory"),
+    ],
+)
+async def test_keyboard_grant_scope_remains_visible_on_resize(locale, width, label):
+    from chrys.app.tui.i18n import LocaleController
+    from chrys.foundation.i18n import Localizer
+
+    class TestApp(App):
+        locale_controller = LocaleController(localizer=Localizer(locale))
+
+    dialog = ApprovalDialog(
+        caller_name="",
+        tool_name="read_file",
+        tool_kind="sandbox.read",
+        presentation_kind="sandbox.read",
+        args={"path": "/outside/file"},
+        reuse_offer=ApprovalReuseOffer(kind="read_folder", targets=("/outside",)),
+    )
+    async with TestApp().run_test(size=(width, 24)) as pilot:
+        await pilot.app.push_screen(dialog)
+        dialog.query_one("#reuse-remember").focus()
+        await pilot.press("space")
+        dialog.query_one("#reuse-scope").focus()
+        await pilot.press("down", "down", "space")
+        assert dialog._selected_reuse_choice() == "EXACT_WORKDIR"
+
+        def visible_scope() -> str:
+            region = dialog.query_one("#reuse-workdir").region
+            rows = dialog._compositor.render_strips()
+            return " ".join(row.crop(region.x, region.right).text.strip() for row in rows[region.y : region.bottom])
+
+        for columns, height in ((width, 24), (120, 32), (width, 24)):
+            await pilot.resize_terminal(columns, height)
+            await wait_for(
+                lambda columns=columns: (
+                    visible_scope() == f"(*) {label}"
+                    and (dialog.query_one("#reuse-scope").size.height == 1) is (columns == 120)
+                ),
+                pilot=pilot,
+                description="selected scope fully visible after reflow",
+            )
+        await pilot.press("y")
+        assert dialog.remember_choice == "EXACT_WORKDIR"

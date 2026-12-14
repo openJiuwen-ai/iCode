@@ -114,7 +114,7 @@ tools:
 ## 查看沙箱状态
 
 - 沙箱生效时底栏显示 **🛡**，保护降级或不可用时会显示警告。用 `icode sandbox status --session ID` 查看会话授权，用 `icode sandbox grants --revoke ID` 撤销已保存的授权。
-- `icode sandbox status` 显示这台电脑是否支持沙箱（并实际检查能否生效），以及下次启动是否会启用。加上 `--session ID` 可查看会话的授权和沙箱事件。工作目录授权以恢复会话时使用的工作区为准。`--limit 0` 隐藏事件，正整数限制显示的事件条数。文本模式会将配置警告写入标准错误流，`--json` 模式会在有警告时返回 `warnings` 数组。
+- `icode sandbox status` 显示这台电脑是否支持沙箱（并实际检查能否生效），以及下次启动是否会启用。加上 `--session ID` 可查看会话的授权和沙箱事件。下次启动的沙箱选择和工作目录授权均以恢复该会话时的工作区为准。同时指定 `--session` 和 `--json` 时，`selected_backend` 和 `enabled_at_next_start` 表示下次启动的选择。即使选用了 jiuwenbox，检查对象 `backend`、授权和事件仍属于 process 后端。派生会话会单独记录事件。`--limit 0` 隐藏事件，正整数限制显示的事件条数。文本模式会将配置警告写入标准错误流，`--json` 模式会在有警告时返回 `warnings` 数组。
 - 要求开启沙箱时，`icode run` 和 `icode workflow run` 会输出一行说明沙箱是否生效；通过 ACP 连接的编辑器可在服务端能力信息中看到同样的状态。
 - `icode sandbox grants` 列出已记住的授权；`icode sandbox grants --revoke ID` 删除一条。如果授权文件无法读取或解析，系统会拒绝修改并保留原文件。列出授权、查看会话和撤销授权时都会跳过整个异常文件，向标准错误流输出警告，其他文件仍可正常使用。如果保存授权失败，iCode 会停止本次工具调用并提示错误。
 - `icode sandbox probe` 启动一个受沙箱限制的进程，实际检查每一条边界。

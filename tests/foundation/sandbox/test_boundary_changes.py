@@ -502,3 +502,45 @@ asyncio.run(main())
     assert result["sandbox_read_paths"] == "STORY", result
     assert result["sandbox_write_paths"] == "wrote", result
     assert (sandbox.other / "data" / "story.txt").read_text(encoding="utf-8") == "UPDATED"
+
+
+def test_mcp_launch_uses_candidate_workspace_and_rekeys_on_reference_changes(sandbox: Sandbox) -> None:
+    (sandbox.ws / "server.py").write_text(MCP_SERVER, encoding="utf-8")
+    result = sandbox.run(
+        r"""
+import asyncio
+from chrys.service.mcp.adapter import MCPAdapter
+from chrys.service.mcp.cache import MCPConnectionCache
+from chrys.service.profiles.agents.schema import MCPServerConfig
+
+async def main():
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="probe", transport="stdio", command=sys.executable, args=[os.path.join(WS, "server.py")])
+    adapters = []
+    async def connect(roots):
+        adapter = MCPAdapter(cache=cache, stdio_cwd=OTHER, workspace_roots=roots)
+        adapters.append(adapter)
+        await adapter.connect_all([config])
+        return adapter._servers["probe"]
+    try:
+        first = await connect((OTHER, GRANT))
+        RT.prepare_workspace_activation("same-session", [OTHER, GRANT])()
+        results["reused"] = first is await connect((OTHER, GRANT))
+        results["replaced"] = first is not await connect((OTHER,))
+        for tool in first.functions:
+            name = tool.name.split("_")[-1]
+            path = "out.txt" if name == "put" else os.path.join(GRANT, "f.txt")
+            reply = await tool.invoke(arguments={"path": path})
+            results[name] = reply[0].text
+    finally:
+        for adapter in adapters:
+            await adapter.disconnect_all()
+        await cache.close_all()
+
+asyncio.run(main())
+"""
+    )
+    assert result["reused"] and result["replaced"]
+    assert result["cat"] == "GRANTED"
+    assert result["put"] == "wrote"
+    assert (sandbox.other / "out.txt").read_text(encoding="utf-8") == "UPDATED"

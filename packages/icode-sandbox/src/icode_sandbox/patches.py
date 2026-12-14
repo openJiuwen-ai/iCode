@@ -803,6 +803,10 @@ def _patched_execute_child(self, args, executable, preexec_fn, close_fds, pass_f
         # The stub leads a session of its own but leaves the terminal to the command.
         spec["ctty"] = True
         preexec_fn = cast(Any, os).setsid
+    if not unconfined and (channel := sandbox_client.launch_error_socket.get()) is not None and channel.fileno() >= 0:
+        # Carry the launcher's close-on-exec channel through the existing fd map.
+        spec["exec_error_fd"] = channel.fileno()
+        spec["pass_fds"].append(channel.fileno())
     stub_argv = [
         sys.executable,
         "-I",
@@ -824,7 +828,7 @@ def _patched_execute_child(self, args, executable, preexec_fn, close_fds, pass_f
             sys.executable,
             preexec_fn,
             close_fds,
-            (*pass_fds, stub_sock.fileno()),
+            (*spec["pass_fds"], stub_sock.fileno()),
             None,
             env,
             *rest,

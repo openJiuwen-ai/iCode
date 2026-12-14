@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
 ENTRY_POINT_GROUP = "chrys.runtime_guards"
 DISTRIBUTION = "icode-tui"
+SANDBOX_EVENTS_FILE = "sandbox_events.jsonl"
 ENV_ENABLED = "CHRYS_FILE_SANDBOX"
 ENV_ON_UNAVAILABLE = "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE"
 EXIT_UNAVAILABLE = 78
@@ -209,7 +210,11 @@ class Guard(Protocol):
         env: Mapping[str, str] | None = None,
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
-    ) -> contextlib.AbstractContextManager[None]: ...
+        workspace_roots: tuple[str, ...] = (),
+        verify_exec: bool = False,
+    ) -> contextlib.AbstractContextManager[Callable[[], Awaitable[None]] | None]:
+        """When verifying exec, await the returned check after spawn and before leaving the block."""
+        ...
 
     def controlling_terminal(self) -> contextlib.AbstractContextManager[None]: ...
 
@@ -261,7 +266,9 @@ class _NoGuard:
         env: Mapping[str, str] | None = None,
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
-    ) -> contextlib.AbstractContextManager[None]:
+        workspace_roots: tuple[str, ...] = (),
+        verify_exec: bool = False,
+    ) -> contextlib.AbstractContextManager[Callable[[], Awaitable[None]] | None]:
         return contextlib.nullcontext()
 
     def controlling_terminal(self) -> contextlib.AbstractContextManager[None]:
@@ -531,8 +538,11 @@ def decide(
     workdir_dirs = roots() if as_bool(doc.get("workdir.config_enabled")) is True else ()
     workdir_enabled = None
     if workdir_dirs:
-        workdir_doc = settings_doc(Path(workdir_dirs[0]) / ".chrys" / "settings.yaml")
-        workdir_enabled = as_bool(workdir_doc.get("sandbox.files.enabled"))
+        from chrys.foundation.platform.runtime_paths import is_same_entry
+
+        candidate = Path(workdir_dirs[0]) / ".chrys" / "settings.yaml"
+        if not is_same_entry(candidate, config_dir / "settings.yaml"):
+            workdir_enabled = as_bool(settings_doc(candidate).get("sandbox.files.enabled"))
         if workdir_enabled is False:
             decision.workdir_off_ignored = True
     policy_coercer = choice_coercer(choices=("refuse", "warn"))

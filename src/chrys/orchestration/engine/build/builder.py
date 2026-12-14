@@ -767,6 +767,7 @@ async def build_agent(
                 session_id=session_id,
                 cache=mcp_cache,
                 stdio_cwd=runtime.cwd,
+                workspace_roots=tuple(workspace_roots),
                 session_dir=effective_session_dir,
                 reserved_tool_names=reserved_tool_names,
             )

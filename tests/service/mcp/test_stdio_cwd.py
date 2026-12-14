@@ -649,6 +649,7 @@ async def test_stock_fallback_uses_server_paths_only_during_spawn(tmp_path: Path
                 env=server.env,
                 reads=[str(tmp_path / ".." / "data")],
                 writes=[str(tmp_path / "logs")],
+                workspace_roots=(),
             )
             launch.launching_configured.return_value.__exit__.assert_called_once()
 

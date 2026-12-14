@@ -4017,10 +4017,14 @@
         ["multi_wait", "await asyncio.wait({task}, timeout=_STDERR_DRAIN_TIMEOUT_SECONDS)", "unresolved"],
         ["future", "await task", "unresolved"]
       ],
-      "spawn_acp_process": [
-        ["wrapper", "await spawn_managed_stdio_process(command, *args, cwd=cwd, env=env, limit=ACP_STDIO_LIMIT_BYTES, parent_env=parent_env)", "unresolved", "chrys.foundation.platform.process.spawn_managed_stdio_process"],
+      "_close_failed_spawn": [
         ["timeout", "await asyncio.wait_for(process.wait(), timeout=2)", "unresolved"],
         ["subprocess", "process.wait()", "unresolved"]
+      ],
+      "spawn_acp_process": [
+        ["wrapper", "await spawn_managed_stdio_process(command, *args, cwd=cwd, env=env, limit=ACP_STDIO_LIMIT_BYTES, parent_env=parent_env)", "unresolved", "chrys.foundation.platform.process.spawn_managed_stdio_process"],
+        ["awaitable", "await check_exec()", "unresolved"],
+        ["wrapper", "await _close_failed_spawn(process)", "unresolved", "chrys.service.acp_client.spawn._close_failed_spawn"]
       ],
       "with_fresh_tokens": [
         ["wrapper", "await refresh(values)", "unresolved", "chrys.service.command_credentials.refresh"]
@@ -5254,8 +5258,7 @@
     },
     "chrys.service.mcp.adapter": {
       "MCPAdapter._acquire_new": [
-        ["sync_primitive", "await self._cache.acquire(config, stdio_cwd=self._stdio_cwd)", "unresolved"],
-        ["sync_primitive", "await self._cache.acquire(config, stdio_cwd=self._stdio_cwd, acquisition_scope=acquisition_scope)", "unresolved"],
+        ["sync_primitive", "await self._cache.acquire(config, stdio_cwd=self._stdio_cwd, workspace_roots=self._workspace_roots, acquisition_scope=acquisition_scope)", "unresolved"],
         ["wrapper", "await self._release_unregistered_lease(config.name, lease)", "unresolved", "chrys.service.mcp.adapter.MCPAdapter._release_unregistered_lease"],
         ["sync_primitive", "async with self._lock", "unresolved"],
         ["wrapper", "await self._release_unregistered_lease(config.name, lease)", "unresolved", "chrys.service.mcp.adapter.MCPAdapter._release_unregistered_lease"],

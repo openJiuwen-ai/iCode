@@ -96,3 +96,32 @@ results["out"] = {"ok": True, "value": [out, err]}
 """
     )
     assert "AGENT-RAN" in r["out"]["value"][0], r
+
+
+def test_acp_missing_interpreter_is_a_spawn_error_but_exit_127_is_not(sandbox: Sandbox) -> None:
+    launcher = sandbox.ws / "stale-agent"
+    launcher.write_text("#!/missing-icode-interpreter\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    result = sandbox.run(
+        r"""
+import asyncio
+from pathlib import Path
+from chrys.service.acp_client.errors import AcpSpawnError
+from chrys.service.acp_client.spawn import spawn_acp_process
+from chrys.service.acp_client.spec import AcpAgentSpec
+
+async def main():
+    for name, command, args in (("missing", os.path.join(WS, "stale-agent"), ()), ("exit", "/bin/sh", ("-c", "exit 127"))):
+        spec = AcpAgentSpec(command=command, args=args, cwd=WS, stderr_log_path=Path(WS) / "agent.log")
+        try:
+            spawned = await spawn_acp_process(spec)
+        except AcpSpawnError as exc:
+            results[name] = type(exc.__cause__).__name__
+        else:
+            results[name] = await spawned.process.wait()
+            spawned.process.close_transports()
+asyncio.run(main())
+"""
+    )
+    assert result["missing"] == "FileNotFoundError"
+    assert result["exit"] == 127

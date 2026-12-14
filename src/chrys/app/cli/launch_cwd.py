@@ -107,7 +107,7 @@ def resolve_restored_workspace(meta: SessionMeta) -> tuple[Workspace | None, str
     """Resolve the current registered workspace and primary for a saved session."""
     workspace = WorkspaceRegistry().snapshot().session_workspace(meta.session_id)
     if workspace is None:
-        return None, meta.primary_cwd
+        return None, meta.primary_cwd or os.getcwd()
     return workspace, resolve_workspace_directory(workspace.primary_cwd) or workspace.primary_cwd
 
 
@@ -150,7 +150,6 @@ def restored_launch_roots(selector: str, *, workdir: str | None = None) -> list[
                 return [target]
             workspace, _missing = resolve_reference_dirs(workspace)
             return list(dict.fromkeys((target or primary, *(item.path for item in workspace.working_dirs))))
-        primary = primary or os.getcwd()
         if target is not None and target != primary:
             return [target]
         return list(dict.fromkeys((target or primary, *meta.working_dirs)))

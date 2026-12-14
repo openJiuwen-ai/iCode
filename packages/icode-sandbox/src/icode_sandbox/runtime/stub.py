@@ -145,6 +145,7 @@ def main() -> int:
             "argv": sys.argv[3:],
             "program": spec.get("program"),
             "ctty": bool(spec.get("ctty")),
+            "exec_error_fd": spec.get("exec_error_fd"),
             "cwd": spec.get("cwd"),
             "env": dict(os.environ),
             "fd_targets": targets,

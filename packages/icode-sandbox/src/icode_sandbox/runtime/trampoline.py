@@ -10,6 +10,7 @@ puts the caller's extra fds back on the numbers the caller expects. Stdio (0-2)
 is already in place.
 """
 
+import errno
 import fcntl
 import json
 import os
@@ -41,8 +42,11 @@ def main() -> int:
     spec = json.loads(sys.argv[1])
     argv = sys.argv[2:]
     program = str(spec.get("program") or argv[0])
+    error_fd = spec.get("exec_error_fd")
     try:
         _place_fds(spec.get("fd_map", []))
+        if error_fd is not None:
+            os.set_inheritable(error_fd, False)
         if spec.get("ctty"):
             # A terminal program: this process leads its own session (the broker
             # started it so), and takes the terminal on its stdin as that
@@ -59,6 +63,9 @@ def main() -> int:
             os.execve(program, argv, os.environ)
         os.execvpe(program, argv, os.environ)
     except OSError as exc:
+        if error_fd is not None:
+            os.write(error_fd, bytes([exc.errno if exc.errno and 0 < exc.errno < 256 else errno.EIO]))
+            return _EXEC_FAILED
         os.write(2, f"sandbox: {program}: {exc.strerror or exc}\n".encode(errors="replace"))
     return _EXEC_FAILED
 

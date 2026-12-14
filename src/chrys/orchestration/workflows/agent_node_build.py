@@ -314,6 +314,7 @@ async def _build_kernel_node(
         mcp_adapter = MCPAdapter(
             cache=res.mcp_cache,
             stdio_cwd=environment.cwd,
+            workspace_roots=tuple(workspace_roots),
             session_dir=res.session_dir,
             reserved_tool_names=reserved_names,
         )

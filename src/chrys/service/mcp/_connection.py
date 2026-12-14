@@ -153,7 +153,7 @@ def _create_mcp_tool(config: MCPServerConfig) -> MCPTool:
             "sandbox_read_paths": config.read_paths,
             "sandbox_write_paths": config.write_paths,
         }
-        cwd = _STDIO_CWD_OVERRIDE.get()
+        cwd, kwargs["workspace_roots"] = _STDIO_CWD_OVERRIDE.get()
         if cwd is not None:
             kwargs["cwd"] = cwd
         return _SafeStdioTool(**kwargs)
@@ -185,6 +185,7 @@ def _create_tool_with_timeout_floor(
     *,
     resolved_stdio_env: dict[str, str] | None = None,
     stdio_cwd: str | None = None,
+    workspace_roots: tuple[str, ...] = (),
     resolved_http_headers: dict[str, str] | None = None,
 ) -> Any:
     """Build the MCP tool, injecting the timeout floor when none is configured.
@@ -208,7 +209,7 @@ def _create_tool_with_timeout_floor(
         dataclasses.replace(config, request_timeout=default_timeout) if config.request_timeout is None else config
     )
     env_token = _STDIO_ENV_OVERRIDE.set(resolved_stdio_env)
-    cwd_token = _STDIO_CWD_OVERRIDE.set(stdio_cwd)
+    cwd_token = _STDIO_CWD_OVERRIDE.set((stdio_cwd, workspace_roots))
     headers_token = _HTTP_HEADERS_OVERRIDE.set(resolved_http_headers)
     complete_token = _STDIO_ENV_IS_COMPLETE.set(resolved_stdio_env is not None)
     try:

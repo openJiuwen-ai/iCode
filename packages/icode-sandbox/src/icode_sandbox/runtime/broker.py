@@ -374,7 +374,12 @@ class Broker:
         env["CHRYS_FILE_SANDBOX_INHERITED"] = "1"
         target = argv
         if not direct or (confine.PLATFORM == "macos" and program not in (None, argv[0])):
-            spec = {"program": program, "fd_map": extra, "ctty": bool(request.get("ctty"))}
+            spec = {
+                "program": program,
+                "fd_map": extra,
+                "ctty": bool(request.get("ctty")),
+                "exec_error_fd": request.get("exec_error_fd"),
+            }
             target = [self.python, "-I", "-S", os.path.join(_HERE, "trampoline.py"), json.dumps(spec), *argv]
         if confine.PLATFORM == "macos":
             return [_SANDBOX_EXEC, "-p", confine.seatbelt_profile(profile), *target], None, -1

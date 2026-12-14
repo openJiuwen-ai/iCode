@@ -68,7 +68,9 @@ MAX_STDIO_STDERR_PREVIEW_LINES = 10
 # Display cap for filesystem-derived paths (executable, cwd) in error messages.
 MAX_STDIO_PATH_DISPLAY_CHARS = 512
 _STDIO_ENV_OVERRIDE: ContextVar[dict[str, str] | None] = ContextVar("mcp_stdio_env_override", default=None)
-_STDIO_CWD_OVERRIDE: ContextVar[str | None] = ContextVar("mcp_stdio_cwd_override", default=None)
+_STDIO_CWD_OVERRIDE: ContextVar[tuple[str | None, tuple[str, ...]]] = ContextVar(
+    "mcp_stdio_cwd_override", default=(None, ())
+)
 _STDIO_ENV_IS_COMPLETE: ContextVar[bool] = ContextVar("mcp_stdio_env_is_complete", default=False)
 
 
@@ -405,6 +407,7 @@ async def tolerant_stdio_client(
     inherit_env: bool = True,
     sandbox_read_paths: list[str] | None = None,
     sandbox_write_paths: list[str] | None = None,
+    workspace_roots: tuple[str, ...] = (),
 ) -> AsyncGenerator[tuple[Any, Any]]:
     """``mcp.client.stdio.stdio_client`` variant that ignores banner lines.
 
@@ -486,7 +489,7 @@ async def tolerant_stdio_client(
         await refresh(server.env.values())
         server = server.model_copy(update={"env": {name: substitute(value) for name, value in server.env.items()}})
 
-    def launch(command: str, env: Mapping[str, str] | None) -> contextlib.AbstractContextManager[None]:
+    def launch(command: str, env: Mapping[str, str] | None) -> contextlib.AbstractContextManager[object]:
         from chrys.foundation import guard
 
         def server_paths(paths: list[str] | None) -> list[str]:
@@ -500,6 +503,7 @@ async def tolerant_stdio_client(
             env=env,
             reads=server_paths(sandbox_read_paths),
             writes=server_paths(sandbox_write_paths),
+            workspace_roots=workspace_roots,
         )
 
     try:
@@ -753,6 +757,7 @@ class _SafeStdioTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPSt
         env_is_complete: bool = False,
         sandbox_read_paths: list[str] | None = None,
         sandbox_write_paths: list[str] | None = None,
+        workspace_roots: tuple[str, ...] = (),
         **kwargs: Any,
     ) -> None:
         self._errlog_file: io.TextIOWrapper | None = None
@@ -761,6 +766,7 @@ class _SafeStdioTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPSt
         self._env_is_complete = env_is_complete
         self._sandbox_read_paths = sandbox_read_paths
         self._sandbox_write_paths = sandbox_write_paths
+        self._workspace_roots = workspace_roots
         super().__init__(*args, **kwargs)
 
     def get_mcp_client(self) -> Any:
@@ -787,6 +793,7 @@ class _SafeStdioTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPSt
             inherit_env=not self._env_is_complete,
             sandbox_read_paths=self._sandbox_read_paths,
             sandbox_write_paths=self._sandbox_write_paths,
+            workspace_roots=self._workspace_roots,
         )
 
     def _devnull_errlog(self) -> io.TextIOWrapper:

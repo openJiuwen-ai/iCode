@@ -874,3 +874,11 @@ def test_watcher_start_failure_reaps_the_child_before_reporting(broker, monkeypa
     child.wait.assert_called_once()
     assert child.pid not in module._live and instance.slot_pid(slot) == 0
     assert reply["exit"] != 0 and "monitor" in reply["error"]
+
+
+def test_user_settings_at_home_are_not_a_workdir_override(tmp_path: Path) -> None:
+    config = tmp_path / ".chrys"
+    config.mkdir()
+    _settings_dir(config, "workdir.config_enabled: true\nsandbox.files.enabled: false\n")
+    _, settings = bootstrap.resolve_settings(["-C", str(tmp_path), "--sandbox"], config, env={})
+    assert settings.enabled and not settings.workdir_off_ignored

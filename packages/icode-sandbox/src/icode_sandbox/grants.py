@@ -277,18 +277,29 @@ class GrantStore:
 
     def paths(self, scope_key: str, workdir_root: str = "", access: GrantAccess | None = None) -> list[str]:
         """Directory/file grants (``turn``, ``session``, ``workdir``) of a scope, optionally of one access."""
+        reads, writes = self.paths_by_access(scope_key, workdir_root)
+        if access is None:
+            return sorted(set(reads).union(writes))
+        return writes if access == "write" else reads
+
+    def paths_by_access(self, scope_key: str, workdir_root: str) -> tuple[list[str], list[str]]:
+        """Partition one refresh so a concurrent revocation cannot split the snapshot."""
         workdir = confine.real(workdir_root) if workdir_root else ""
+        reads: set[str] = set()
+        writes: set[str] = set()
         with self._lock:
             self._ensure_loaded(scope_key)
-            return sorted(
-                {
-                    grant.path
-                    for grant in self._grants.values()
-                    if grant.kind != "once"
-                    and (access is None or grant.access == access)
-                    and self._matches(grant, scope_key, workdir)
-                }
-            )
+            for grant in self._grants.values():
+                if grant.kind != "once" and self._matches(grant, scope_key, workdir):
+                    (writes if grant.access == "write" else reads).add(grant.path)
+        return sorted(reads), sorted(writes)
+
+    def unload_session(self, scope_key: str) -> None:
+        """Only evict grants that can be reloaded from the session file."""
+        with self._lock:
+            if self._session_file(scope_key) is not None:
+                self._session_sigs.pop(scope_key, None)
+                self._sync_memory_for_kind("session", scope_key, [])
 
     def take_once(self, scope_key: str, path: str) -> Grant | None:
         """Consume a ``once`` grant for exactly *path*, if one is pending."""

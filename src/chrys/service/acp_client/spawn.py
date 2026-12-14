@@ -231,9 +231,10 @@ async def spawn_acp_process(spec: AcpAgentSpec) -> AcpSpawnResult:
     env = build_child_environment(spec)
     from chrys.foundation import guard
 
+    process = None
     try:
         # The person configured this agent: under the sandbox it may read its own files.
-        with guard.current().launching_configured(command, args, cwd, env=env):
+        with guard.current().launching_configured(command, args, cwd, env=env, verify_exec=True) as check_exec:
             process = await spawn_managed_stdio_process(
                 command,
                 *args,
@@ -242,25 +243,29 @@ async def spawn_acp_process(spec: AcpAgentSpec) -> AcpSpawnResult:
                 limit=ACP_STDIO_LIMIT_BYTES,
                 parent_env=parent_env,
             )
-    except asyncio.CancelledError:
-        raise
-    except AcpClientError:
-        raise
-    except BaseException as exc:
-        raise classify_spawn_error(exc) from exc
-
-    capture = StderrCapture(process.stderr, spec.stderr_log_path)
-    try:
-        capture.start()
-    except BaseException as exc:
-        process.kill_tree()
+            if check_exec is not None:
+                await check_exec()
+        capture = StderrCapture(process.stderr, spec.stderr_log_path)
         try:
-            # Cancellation during this wait must still release the transports:
-            # the caller has no AcpSpawnResult yet, so its rollback cannot
-            # reach the process handles this function still owns.
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(process.wait(), timeout=2)
-        finally:
-            process.close_transports()
-        raise AcpConfigError("The ACP stderr log could not be created securely.", cause=exc) from exc
+            capture.start()
+        except BaseException as exc:
+            raise AcpConfigError("The ACP stderr log could not be created securely.", cause=exc) from exc
+    except BaseException as exc:
+        if process is not None:
+            await _close_failed_spawn(process)
+        if isinstance(exc, asyncio.CancelledError | AcpClientError):
+            raise
+        raise classify_spawn_error(exc) from exc
     return AcpSpawnResult(process=process, stderr=capture)
+
+
+async def _close_failed_spawn(process: ManagedStdioProcess) -> None:
+    process.kill_tree()
+    try:
+        # Cancellation during this wait must still release the transports:
+        # the caller has no AcpSpawnResult yet, so its rollback cannot
+        # reach the process handles this function still owns.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(process.wait(), timeout=2)
+    finally:
+        process.close_transports()

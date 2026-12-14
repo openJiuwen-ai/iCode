@@ -82,7 +82,7 @@ from chrys.foundation.config.yaml_store import (
 )
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef
 from chrys.foundation.models.workspace import path_identity
-from chrys.foundation.platform.runtime_paths import same_path
+from chrys.foundation.platform.runtime_paths import is_same_entry
 from chrys.foundation.sandbox.selection import SandboxBackend, SandboxSelection, select_backend
 
 logger = logging.getLogger(__name__)
@@ -863,14 +863,6 @@ def _holds_skill(directory: Path, depth: int = 0) -> bool:
     return any(_holds_skill(child, depth + 1) for child in children)
 
 
-def _is_same_entry(left: Path, right: Path) -> bool:
-    """Whether two spellings name one file or folder; on a caseless disk they may differ in case."""
-    try:
-        return left.samefile(right)
-    except OSError:
-        return same_path(left, right)
-
-
 def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[DormantWorkdirSource, ...]:
     """The working directory hooks and skills *workdir* holds that their setting keeps unloaded.
 
@@ -881,7 +873,7 @@ def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[Dormant
     try:
         if not settings.workdir_hooks_enabled:
             hooks_dir = workdir / ".chrys" / "hooks"
-            if not _is_same_entry(hooks_dir, user_settings_path().parent / "hooks"):
+            if not is_same_entry(hooks_dir, user_settings_path().parent / "hooks"):
                 hooks_file = next(
                     (hooks_dir / name for name in _WORKDIR_HOOKS_FILE_NAMES if (hooks_dir / name).is_file()), None
                 )
@@ -889,7 +881,7 @@ def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[Dormant
                     found.append(DormantWorkdirSource(key="workdir.hooks_enabled", path=hooks_file))
         if not settings.workdir_skills_enabled:
             skills_dir = workdir / ".agents" / "skills"
-            if skills_dir.is_dir() and not _is_same_entry(skills_dir, Path.home() / ".agents" / "skills"):
+            if skills_dir.is_dir() and not is_same_entry(skills_dir, Path.home() / ".agents" / "skills"):
                 from chrys.foundation import guard
 
                 # The new workspace may still be a preview. Scope the reader
@@ -979,7 +971,7 @@ def _read_file_layers(
         # It remains the trusted USER layer; reading it a second time as an
         # untrusted WORKDIR layer would reject preferences and, with the gate
         # off, report the user's own settings as dormant working directory configuration.
-        if not _is_same_entry(candidate, yaml_path):
+        if not is_same_entry(candidate, yaml_path):
             workdir_yaml_path = workdir / ".chrys" / "settings.yaml"
             # Same empty-on-unparseable rule as the user document, read without
             # lock, backup or repair — the file lives in someone's working tree.

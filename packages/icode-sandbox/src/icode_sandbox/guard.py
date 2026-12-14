@@ -17,7 +17,7 @@ from chrys.foundation import guard as core_guard
 from icode_sandbox import client as sandbox_client
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
     from pathlib import Path
 
     from chrys.foundation.guard import Decision, ToolCallHost, ToolCalls
@@ -73,9 +73,13 @@ class SandboxGuard:
         env: Mapping[str, str] | None = None,
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
-    ) -> contextlib.AbstractContextManager[None]:
+        workspace_roots: tuple[str, ...] = (),
+        verify_exec: bool = False,
+    ) -> contextlib.AbstractContextManager[Callable[[], Awaitable[None]] | None]:
         paths = sandbox_client.configured_program_paths(command, args, cwd, env=env) if command else []
-        return sandbox_client.launching_configured([*paths, *reads], writes=writes)
+        return sandbox_client.launching_configured(
+            [*paths, *reads], writes=writes, workspace_roots=workspace_roots, verify_exec=verify_exec
+        )
 
     def controlling_terminal(self) -> contextlib.AbstractContextManager[None]:
         return sandbox_client.controlling_terminal()

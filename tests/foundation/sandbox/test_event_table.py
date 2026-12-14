@@ -431,3 +431,27 @@ def test_an_existing_turn_grant_becoming_hard_linked_does_not_disable_the_worksp
     target.with_name("copy.txt").hardlink_to(target)
     assert _helper(rt, scope).paths == {str(home / "ws")}
     assert first.closed
+
+
+def test_grants_refresh_once_and_reload_after_last_owner(rt, home, monkeypatch):
+    scope = _scope(home, "ws")
+    rt.hold_scope(scope.key)
+    rt.hold_scope(scope.key)
+    saved = rt.grant(scope, "session", str(home / "other"))
+    assert saved is not None
+    seen = []
+    original = rt.grants._file_sig
+
+    def observe(path):
+        seen.append(path.name)
+        return original(path)
+
+    monkeypatch.setattr(rt.grants, "_file_sig", observe)
+    assert saved.path in _reads(rt, scope)
+    assert seen == [f"{scope.key}.json", "workdirs.json"]
+    rt.release_scope(scope.key)
+    assert saved in rt.grants.entries()
+    rt.release_scope(scope.key)
+    assert scope.key not in rt.grants._session_sigs
+    assert saved not in rt.grants.entries()
+    assert saved.path in _reads(rt, scope)

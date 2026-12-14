@@ -404,12 +404,15 @@ async def test_sub_agents_sharing_one_failing_server_connect_once(
         config: MCPServerConfig,
         *,
         stdio_cwd: str | None = None,
+        workspace_roots: tuple[str, ...] = (),
         acquisition_scope: MCPAcquisitionScope | None = None,
     ) -> MCPConnectionLease:
         arrived.append(config.name)
         if len(arrived) == len(entries):
             all_arrived.set()
-        return await acquire(config, stdio_cwd=stdio_cwd, acquisition_scope=acquisition_scope)
+        return await acquire(
+            config, stdio_cwd=stdio_cwd, workspace_roots=workspace_roots, acquisition_scope=acquisition_scope
+        )
 
     monkeypatch.setattr(cache, "acquire", _counting_acquire)
 

@@ -687,6 +687,7 @@ class SubAgentTools:
                     session_id=self._session_id,
                     cache=self._mcp_cache,
                     stdio_cwd=runtime_cwd,
+                    workspace_roots=tuple(self._workspace_roots),
                     session_dir=self._session_dir,
                     reserved_tool_names=reserved_tool_names,
                 )
