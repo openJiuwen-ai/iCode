@@ -22,13 +22,19 @@ import ast
 import asyncio
 import contextlib
 import dataclasses
+import importlib
 import inspect
 import json
 import os
+import platform
 import subprocess
 import sys
 import textwrap
+import threading
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from importlib.abc import Loader
+from importlib.machinery import ModuleSpec
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
@@ -954,20 +960,6 @@ def _fresh_interpreter_output(code: str, tmp_path: Any) -> str:
 
 _PRINT_PROVIDER_SDKS = "import sys\nprint(sorted(name for name in ('openai', 'anthropic') if name in sys.modules))\n"
 
-_BUILD_CLIENTS = textwrap.dedent(
-    """
-    import asyncio
-    from chrys.service.llm.clients import create_client
-    from chrys.service.profiles.models.schema import ModelProfile
-
-    async def build(*providers):
-        for provider in providers:
-            profile = ModelProfile(id="p", name="p", provider=provider, model_id="m", api_key="k")
-            client = await create_client(profile)
-            await client.aclose()
-    """
-)
-
 
 def test_importing_the_llm_package_loads_no_provider_sdk(tmp_path: Any) -> None:
     code = "import chrys.service.llm\nimport chrys.service.llm.clients\n" + _PRINT_PROVIDER_SDKS
@@ -980,75 +972,76 @@ def test_module_imports_in_a_fresh_interpreter(module: str, tmp_path: Any) -> No
     _fresh_interpreter_output(f"import {module}", tmp_path)
 
 
-_RECORD_FIRST_THREADS = textwrap.dedent(
-    """
-    import platform, sys, threading
+class _SdkImports(Loader):
+    """Record the thread resolving each SDK package, reusing the worker's real SDK objects."""
 
-    class FirstThreads:
-        # Notes the thread that first imports each SDK module, and finds nothing.
-        on_main_thread = {}
+    packages = ("anthropic", "openai", "openai.resources", "openai.resources.responses")
 
-        @classmethod
-        def note(cls, name):
-            cls.on_main_thread.setdefault(name, threading.current_thread() is threading.main_thread())
+    def __init__(self) -> None:
+        self.cached = {name: sys.modules[name] for name in self.packages if name in sys.modules}
+        self.on_main_thread: dict[str, bool] = {}
 
-        def find_spec(self, name, path=None, target=None):
-            if name in ("anthropic", "openai", "openai.resources", "openai.resources.responses"):
-                self.note(name)
-            return None
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> ModuleSpec | None:
+        if fullname in self.packages:
+            self.on_main_thread.setdefault(fullname, threading.current_thread() is threading.main_thread())
+        if fullname in self.cached:
+            return ModuleSpec(fullname, self, is_package=True)
+        # A genuinely cold import goes through the normal loaders.
+        return None
 
-    def platform_name(*args, **kwargs):
-        # The real one first runs `uname -p` and `file -b`, which would make
-        # this probe three process starts.
-        FirstThreads.note("platform.platform")
-        return "Probe-1.0"
-
-    real_uname = platform.uname
-
-    def uname():
-        # Queries WMI on Windows the first time.
-        FirstThreads.note("platform.uname")
-        return real_uname()
-
-    platform.platform = platform_name
-    platform.uname = uname
-    sys.meta_path.insert(0, FirstThreads())
-    """
-)
+    def exec_module(self, module: ModuleType) -> None:
+        # Preserve class identity for clients already imported by the test suite.
+        sys.modules[module.__name__] = self.cached[module.__name__]
 
 
 @pytest.mark.parametrize(
-    ("provider", "first_threads"),
+    ("provider", "expected"),
     [
-        # Not the OpenAI SDK: close to a thousand modules, which a cold start
-        # imports while the agent builds.
-        ("anthropic", [("anthropic", False), ("platform.uname", False)]),
-        # The OpenAI client imports its resources on first use: a build that
-        # leaves them to the first request freezes the TUI there instead.
-        (
-            "openai",
-            [
-                ("openai", False),
-                ("openai.resources", False),
-                ("openai.resources.responses", False),
-                ("platform.platform", False),
-                ("platform.uname", False),
-            ],
-        ),
+        ("anthropic", {"anthropic"}),
+        # Lazy resource imports left to the first request would stall the TUI there.
+        ("openai", {"openai", "openai.resources", "openai.resources.responses"}),
     ],
 )
-def test_building_a_client_imports_only_its_sdk_and_asks_the_os_off_the_event_loop(
-    provider: str, first_threads: list[tuple[str, bool]], tmp_path: Any
-) -> None:
-    # Imported on the event loop, an SDK froze the TUI for as long as it took,
-    # and so did the processes the OS lookup runs. One SDK per interpreter:
-    # both at once took a loaded macOS runner past what a process start gets.
-    code = (
-        _BUILD_CLIENTS
-        + _RECORD_FIRST_THREADS
-        + f"asyncio.run(build({provider!r}))\nprint(sorted(FirstThreads.on_main_thread.items()))\n"
-    )
-    assert _fresh_interpreter_output(code, tmp_path) == str(first_threads)
+async def test_building_a_client_imports_only_its_sdk_off_the_event_loop(provider: str, expected: set[str]) -> None:
+    # Force cache misses for the observed packages. Re-executing thousands of SDK
+    # modules in a new interpreter could exhaust the process deadline on busy CI.
+    probe = _SdkImports()
+    profile = ModelProfile(id="p", name="p", provider=provider, model_id="m", api_key="k")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "meta_path", [probe, *sys.meta_path])
+        for name in probe.cached:
+            patch.delitem(sys.modules, name)
+        client = await create_client(profile)
+        await client.aclose()
+
+    assert probe.on_main_thread == dict.fromkeys(expected, False)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+async def test_building_a_client_asks_the_os_off_the_event_loop(provider: str) -> None:
+    sdk = await asyncio.to_thread(importlib.import_module, f"{provider}._base_client")
+    profile = ModelProfile(id="p", name="p", provider=provider, model_id="m", api_key="k")
+    on_main_thread: dict[str, bool] = {}
+    real_uname = platform.uname
+
+    def uname() -> platform.uname_result:
+        on_main_thread.setdefault("uname", threading.current_thread() is threading.main_thread())
+        return real_uname()
+
+    def platform_name(*args: Any, **kwargs: Any) -> str:
+        on_main_thread.setdefault("platform", threading.current_thread() is threading.main_thread())
+        return "Probe-1.0"
+
+    with pytest.MonkeyPatch.context() as patch:
+        # Bypass the SDK's process-wide header cache for this build only.
+        patch.setattr(sdk, "platform_headers", inspect.unwrap(sdk.platform_headers))
+        patch.setattr(platform, "uname", uname)
+        patch.setattr(platform, "platform", platform_name)
+        client = await create_client(profile)
+        await client.aclose()
+
+    expected = {"uname": False, "platform": False} if provider == "openai" else {"uname": False}
+    assert on_main_thread == expected
 
 
 def test_every_combo_is_a_distinct_pair() -> None:
