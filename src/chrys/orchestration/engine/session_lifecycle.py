@@ -87,6 +87,7 @@ from chrys.orchestration.engine.workspaces import (
 )
 from chrys.orchestration.invoker.contracts import AbortCause
 from chrys.orchestration.invoker.runtime import restore_phase4_state
+from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
 from chrys.service.context.compaction.spill import SpillReconciliationResult, reconcile_spill_storage
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
@@ -1790,6 +1791,7 @@ class SessionLifecycle:
             if self._current.loaded is not None:
                 loaded = self._current.loaded
                 restore_phase4_state(loaded.reminder_middleware, loaded.last_words, state)
+                loaded.reminder_middleware.note_archived_memory(state)
             stamp_history_item_ids(self._current.loaded.bindings.backend.history_state)
             self._history.bind(self._current.loaded.bindings.backend.history_state)
 
@@ -2974,13 +2976,23 @@ class SessionLifecycle:
         for warning in restore_warnings:
             await self._bus.publish(replace(warning, session_id=self._session.session_id))
 
+        if (loaded := self._current.loaded) is not None and not state:
+            loaded.reminder_middleware.clear_service_catalogs()
+            loaded.reminder_middleware.note_archived_memory({})
         if (loaded := self._current.loaded) is not None and state:
             if spill_reconciliation is not None:
                 self._restore_history_state(loaded, state, spill_reconciliation)
-            if meta and meta.service_session_id:
-                if self._can_restore_service_session(meta, saved_workspace=saved_workspace_membership):
-                    loaded.bindings.backend.restore_service_session(meta.service_session_id)
-                else:
+            loaded.reminder_middleware.note_archived_memory(state)
+            if (
+                meta
+                and meta.service_session_id
+                and self._can_restore_service_session(meta, saved_workspace=saved_workspace_membership)
+            ):
+                loaded.bindings.backend.restore_service_session(meta.service_session_id)
+                loaded.reminder_middleware.restore_catalog_checkpoint(meta.service_session_id, state)
+            else:
+                loaded.reminder_middleware.clear_service_catalogs()
+                if meta and meta.service_session_id:
                     loaded.bindings.backend.service_session_id = ""
                     await self._bus.publish(
                         Warning(
@@ -2995,6 +3007,7 @@ class SessionLifecycle:
                             session_id=event.session_id,
                         )
                     )
+            state.pop(SERVICE_CATALOGS_KEY, None)
             backend = self._current.require_loaded().bindings.backend
             if prepared_build is None:
                 stamp_history_item_ids(backend.history_state)

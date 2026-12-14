@@ -670,9 +670,29 @@ def _fold_messages(fold: FoldItem) -> list[dict[str, object]]:
     return [normalize_transcript_message(message) for message in fold.raw_block.get("messages", [])]
 
 
+def _client_history_message(message: dict[str, object]) -> dict[str, object]:
+    """Keep configured files local, including snapshots retained after retirement."""
+    properties = message_properties(message)
+    key = HistoryMarkerKind.SYSTEM_REMINDERS_KEY
+    records = properties.get(key)
+    if not isinstance(records, list):
+        return message
+    visible = [
+        item
+        for item in records
+        if not (
+            isinstance(item, dict)
+            and (item.get("name") == "memory" or item.get("kind") in ("memory", "retired_memory"))
+        )
+    ]
+    if len(visible) == len(records):
+        return message
+    return {**message, "additional_properties": {**properties, key: visible}}
+
+
 def _history_messages(messages: list[dict[str, object]], owners: list[TurnRecord | None]) -> list[dict[str, Any]]:
     return [
-        {"turnId": None, "turnNumber": None, **_turn_meta(record), "message": message}
+        {"turnId": None, "turnNumber": None, **_turn_meta(record), "message": _client_history_message(message)}
         for message, record in zip(messages, owners, strict=True)
     ]
 

@@ -196,6 +196,7 @@ class CurrentTurnDropRound:
                 spend_side_call_tokens=self._breaker.spend_side_call_tokens,
                 affords_side_call_tokens=self._breaker.affords_side_call_tokens,
                 entry_messages=self._strategy._entry_request,
+                entry_overhead_overlap_tokens=self._strategy.active_memory_overlap_tokens,
             )
         except LastWordsSpendBudgetExceeded:
             breaker = self._breaker.record_no_progress("side_call_budget")

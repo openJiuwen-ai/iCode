@@ -87,6 +87,14 @@ def _is_compressed_summary(msg: Message) -> bool:
     return msg.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.SUMMARY
 
 
+def fold_start_index(messages: list[Message]) -> int:
+    """The first position after the last summary, shared by fold planning and commit."""
+    for index in range(len(messages) - 1, -1, -1):
+        if _is_compressed_summary(messages[index]):
+            return index + 1
+    return 0
+
+
 def _uses_service_side_context(
     context: SessionContext,
     default_options: Mapping[str, Any] | None = None,
@@ -129,6 +137,11 @@ def _refresh_pre_output_history_len_from_anchors(state: dict[str, Any], anchors:
             return
 
 
+def render_compressed_summary(compressed_context_id: str, summary_text: str) -> str:
+    """The exact summary text counted for archiving and stored in history."""
+    return f"[Compressed context: {compressed_context_id}]\nSummary: {summary_text}"
+
+
 def _compress_state(
     state: dict[str, Any],
     marker_id: str,
@@ -146,27 +159,7 @@ def _compress_state(
         ValueError: If the marker is not found or invalid.
     """
     messages: list[Message] = state.get("messages", [])
-    if not messages:
-        raise ValueError("Nothing to compress — history is empty.")
-
-    # Find the target marker
-    marker_idx: int | None = None
-    for i, msg in enumerate(messages):
-        if msg.additional_properties.get(_TURN_ID_KEY) == marker_id:
-            marker_idx = i
-            break
-
-    if marker_idx is None:
-        raise ValueError(f"Marker '{marker_id}' not found in history.")
-
-    # Find fold_start: first message after the last compressed summary
-    fold_start = 0
-    for i, msg in enumerate(messages):
-        if _is_compressed_summary(msg):
-            fold_start = i + 1
-
-    if fold_start > marker_idx:
-        raise ValueError(f"Marker '{marker_id}' is already within or before an existing compressed block.")
+    fold_start, marker_idx = _compression_bounds(messages, marker_id)
 
     # Determine turn range from markers in the fold range
     turn_indices = []
@@ -198,10 +191,7 @@ def _compress_state(
     compressed.append(block)
 
     # Create summary message
-    summary_msg = Message(
-        "assistant",
-        [f"[Compressed context: {compressed_context_id}]\nSummary: {summary_text}"],
-    )
+    summary_msg = Message("assistant", [render_compressed_summary(compressed_context_id, summary_text)])
     summary_msg.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.SUMMARY
     summary_msg.additional_properties[_BLOCK_ID_KEY] = compressed_context_id
     summary_msg.additional_properties[SUMMARY_COVERS_MESSAGE_COUNT_KEY] = len(replaced)
@@ -228,7 +218,12 @@ def _compress_state_validate(state: dict[str, Any], marker_id: str) -> int:
     Raises:
         ValueError: If the marker is not found or invalid.
     """
-    messages: list[Message] = state.get("messages", [])
+    fold_start, marker_idx = _compression_bounds(state.get("messages", []), marker_id)
+    return marker_idx + 1 - fold_start
+
+
+def _compression_bounds(messages: list[Message], marker_id: str) -> tuple[int, int]:
+    """Locate the inclusive state range for a fold ending at a named marker."""
     if not messages:
         raise ValueError("Nothing to compress — history is empty.")
 
@@ -240,14 +235,11 @@ def _compress_state_validate(state: dict[str, Any], marker_id: str) -> int:
     if marker_idx is None:
         raise ValueError(f"Marker '{marker_id}' not found in history.")
 
-    fold_start = 0
-    for i, msg in enumerate(messages):
-        if _is_compressed_summary(msg):
-            fold_start = i + 1
+    fold_start = fold_start_index(messages)
     if fold_start > marker_idx:
         raise ValueError(f"Marker '{marker_id}' is already within or before an existing compressed block.")
 
-    return marker_idx + 1 - fold_start
+    return fold_start, marker_idx
 
 
 class CompressibleHistoryProvider(HistoryProvider):
@@ -298,7 +290,8 @@ class CompressibleHistoryProvider(HistoryProvider):
     # ---- HistoryProvider abstract methods ----
 
     @staticmethod
-    def _replayable(message: Message) -> bool:
+    def is_replayable(message: Message) -> bool:
+        """Whether a stored message belongs in the model's replayed history."""
         # Filter out turn markers (structural metadata), excluded messages
         # (compacted tool-call groups whose summaries replace them), and
         # crash-leftover synthetic ``continue`` nudges — a state-RESIDENT
@@ -315,14 +308,14 @@ class CompressibleHistoryProvider(HistoryProvider):
         )
 
     def _has_replayable_messages(self, state: dict[str, Any]) -> bool:
-        return any(self._replayable(m) for m in state.get("messages", ()))
+        return any(self.is_replayable(m) for m in state.get("messages", ()))
 
     async def get_messages(
         self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
     ) -> list[Message]:
         if state is None:
             return []
-        return [m for m in state.get("messages", ()) if self._replayable(m)]
+        return [m for m in state.get("messages", ()) if self.is_replayable(m)]
 
     async def save_messages(
         self,
@@ -562,7 +555,7 @@ class CompressibleHistoryProvider(HistoryProvider):
         return ctx_id
 
     @staticmethod
-    def list_compressed(state: dict[str, Any]) -> dict[str, Any]:
+    def list_compressed(state: dict[str, Any], *, queued_prefix_length: int = 0) -> dict[str, Any]:
         """Return metadata about all compressed blocks and available fold markers.
 
         Returns:
@@ -584,16 +577,13 @@ class CompressibleHistoryProvider(HistoryProvider):
             for b in compressed
         ]
 
-        # Available fold markers (markers that are after the last summary)
+        # Only markers beyond both the last summary and any queued folds remain available.
         messages: list[Message] = state.get("messages", [])
-        last_summary_idx = -1
-        for i, msg in enumerate(messages):
-            if _is_compressed_summary(msg):
-                last_summary_idx = i
+        fold_start = fold_start_index(messages) + queued_prefix_length
 
         markers = []
         for i, msg in enumerate(messages):
-            if i <= last_summary_idx:
+            if i < fold_start:
                 continue
             if _is_turn_marker(msg):
                 markers.append(
@@ -620,13 +610,7 @@ def _auto_summary(state: dict[str, Any], marker_position: int, *, max_context_to
     """
     messages: list[Message] = state.get("messages", [])
 
-    # Find fold_start (after last compressed summary)
-    fold_start = 0
-    for i, msg in enumerate(messages):
-        if _is_compressed_summary(msg):
-            fold_start = i + 1
-
     return build_fold_summary(
-        messages[fold_start : marker_position + 1],
+        messages[fold_start_index(messages) : marker_position + 1],
         turn_chars=fold_summary_turn_chars(max_context_tokens),
     )

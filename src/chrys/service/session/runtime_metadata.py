@@ -16,7 +16,8 @@ TOTAL_SESSION_INPUT_TOKENS_KEY = "total_session_input_tokens"
 TOTAL_SESSION_OUTPUT_TOKENS_KEY = "total_session_output_tokens"
 TOTAL_SESSION_CACHE_HIT_TOKENS_KEY = "total_session_cache_hit_tokens"
 CONTEXT_CALIBRATION_KEY = "context_calibration"
-CONTEXT_CALIBRATION_VERSION = 2
+# Earlier samples included configured memory in fixed overhead instead of messages.
+CONTEXT_CALIBRATION_VERSION = 3
 
 
 class LastUsageDetails(TypedDict, total=False):

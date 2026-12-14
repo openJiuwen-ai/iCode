@@ -12,7 +12,7 @@ sub-agent registration, skills, middleware chain, and Agent/TurnBindings creatio
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -65,6 +65,7 @@ from chrys.orchestration.invoker.runtime import (
     MainRecipe,
     ReminderInputs,
     SharedRuntime,
+    assembled_system_prompt,
     create_approval,
     create_ask_user,
     create_context,
@@ -213,35 +214,6 @@ class LoadProgressCallback(Protocol):
     ) -> Awaitable[None]: ...
 
 
-def _system_prompt(
-    profile: AgentProfile,
-    memory_text: str,
-    providers: Sequence[ContextProvider] = (),
-) -> str:
-    """The text this build puts at the top of every model call, as one string.
-
-    The profile's own instructions, then the memory block the context layer renders
-    (``AGENTS.md`` and the like), then what each context provider appends on every
-    call (skills, context management, documentation) — the same order and content
-    the model receives. A guard shown only the first two is looking at a fraction of
-    what the model treats as its instructions.
-    """
-    parts = [text for text in (profile.instructions, memory_text) if text]
-    parts.extend(_provider_instructions(providers))
-    return chr(10).join(parts)
-
-
-def _provider_instructions(providers: Sequence[ContextProvider]) -> list[str]:
-    """What each context provider contributes to every call's instructions, in run order.
-
-    Providers fix these strings when they are built, so each is asked through its
-    public ``contributed_instructions`` method.  Running ``before_run`` would re-enter
-    the session for what is only a read; the method exists on the base class so the
-    type checker can verify it without a ``getattr`` probe.
-    """
-    return [text for provider in providers if isinstance((text := provider.contributed_instructions()), str) and text]
-
-
 @dataclass
 class AgentBuildResult:
     """Everything produced by ``build_agent``."""
@@ -267,12 +239,12 @@ class AgentBuildResult:
     compaction_strategy: Any
     active_profile: ModelProfile
     instructions: str = ""
-    """The system prompt this build hands the model: the profile's instructions plus memory text.
+    """The system prompt composed by the built agent and its context providers.
 
     Defaulted and last, so existing constructors that predate it keep working.
     """
     profile_instructions: str = ""
-    """The agent profile's own instructions only, without memory or provider contributions."""
+    """The agent profile's own instructions only, without provider contributions."""
 
 
 async def build_agent(
@@ -536,7 +508,6 @@ async def build_agent(
             spill_quota=spill_quota,
             debug_log_dir=last_words_log_dir,
             compaction_config=profile.compaction,
-            memory_text=memory_text,
             warn_threshold_pct=settings.warn_threshold_pct,
             session_id=context_recall_session_id,
             parent_session_id=session_id,
@@ -909,6 +880,7 @@ async def build_agent(
         # message with <system-reminder> tags before each LLM call.
         # Placed last so it runs closest to the LLM.
         reminder_inputs = ReminderInputs(
+            memory_text=memory_text,
             runtime=runtime,
             max_context_tokens=active_profile.max_context_tokens,
             warn_threshold_pct=settings.warn_threshold_pct,
@@ -1138,7 +1110,7 @@ async def build_agent(
             tool_kinds=tool_kinds,
             skill_names=skill_names,
             memory_files=memory_content.loaded_files,
-            instructions=_system_prompt(profile, memory_text, context_providers),
+            instructions=assembled_system_prompt(profile.instructions, agent.context_providers),
             profile_instructions=profile.instructions or "",
             agent_profile_fingerprint=agent_profile_fingerprint,
             model_profile_fingerprint=model_profile_fingerprint,

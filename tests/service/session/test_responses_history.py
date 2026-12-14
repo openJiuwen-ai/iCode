@@ -531,6 +531,7 @@ async def test_post_run_clears_in_memory_service_session_after_failed_turn() -> 
 
     executor = SimpleNamespace(
         state=SimpleNamespace(run_failed=True, was_interrupted=False, last_error="network failed", partial_answer=()),
+        inputs=SimpleNamespace(pending_continuation_token=None),
         backend=SimpleNamespace(service_session_id="resp_incomplete", finish_interrupted_context=lambda **kwargs: None),
         approval=SimpleNamespace(drain_decisions=list, end_turn=lambda: None),
         tool_events=SimpleNamespace(drain_batch_records=list),

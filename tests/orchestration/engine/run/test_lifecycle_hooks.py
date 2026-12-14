@@ -284,6 +284,8 @@ class _History:
 
 
 class _Reminder:
+    memory_for_review = None
+
     def __init__(self) -> None:
         self.queued: list[tuple[list[str], bool]] = []
         self._next_scope_id = 1
@@ -1904,7 +1906,7 @@ async def test_user_retry_rechecks_working_dir_after_waiting_for_the_previous_ru
 def test_system_prompt_matches_what_the_running_agent_will_send(model_instructions: str | None) -> None:
     """The gate hands the guard exactly the instructions the agent will assemble.
 
-    ``manifest.instructions`` already includes profile + memory + skills; using it
+    ``manifest.instructions`` already includes profile and provider instructions; using it
     as the base would cause those two to appear twice. The gate starts from the
     profile's own instructions and appends each live provider's contribution, which
     is the same assembly the agent uses.
@@ -1921,7 +1923,7 @@ def test_system_prompt_matches_what_the_running_agent_will_send(model_instructio
         def contributed_instructions(self) -> str:
             return self._text
 
-    memory_provider = _FakeProvider("## Project rules")
+    reminder_provider = _FakeProvider("## Memory")
     skills_provider = _FakeProvider("## Skills")
     doc_provider = _FakeProvider("## Docs")
 
@@ -1936,9 +1938,9 @@ def test_system_prompt_matches_what_the_running_agent_will_send(model_instructio
         )
     manifest = SimpleNamespace(profile_instructions="You are Code.", active_profile=profile)
     agent = SimpleNamespace(
-        context_providers=[memory_provider, skills_provider, doc_provider],
+        context_providers=[reminder_provider, skills_provider, doc_provider],
     )
-    loaded = SimpleNamespace(agent=agent)
+    loaded = SimpleNamespace(agent=agent, reminder_middleware=_Reminder())
     current = SimpleNamespace(loaded=loaded, manifest=manifest)
 
     gate = object.__new__(PromptSubmitGate)
@@ -1946,11 +1948,10 @@ def test_system_prompt_matches_what_the_running_agent_will_send(model_instructio
 
     result = gate.system_prompt()
 
-    expected = "\n".join(["You are Code.", "## Project rules", "## Skills", "## Docs"])
+    expected = "\n".join(["You are Code.", "## Memory", "## Skills", "## Docs"])
     if model_instructions is not None:
         expected += "\n" + model_instructions
     assert result == expected
-    # Must NOT contain manifest.instructions; that string already has memory + skills baked in.
     # The separate profile instructions appear exactly once.
     assert result.count("You are Code.") == 1
 

@@ -415,7 +415,8 @@ async def test_held_catalogs_clear_for_the_call_and_survive_only_a_poll() -> Non
         seen.append(held_catalogs(stack))
 
     await _call(stack, [u1], answer="resp_1")
-    assert held_catalogs(stack) == ("resp_1", {"skills": SKILLS})
+    confirmed = require(held_catalogs(stack))
+    assert (confirmed.handle, confirmed.versions) == ("resp_1", {"skills": SKILLS})
 
     await _call(stack, [u1], options={"conversation_id": "resp_1"}, fail=True, during=_see)
     assert seen == [None]

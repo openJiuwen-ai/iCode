@@ -348,6 +348,11 @@ class ContextPlan:
     def _anchors(messages: Sequence[Message]) -> Iterable[str]:
         return (key for m in included_messages(messages) if not _LIVE.has_marker(m) and (key := _known_anchor(m)))
 
+    @property
+    def remote_tokens(self) -> int:
+        """The stored part of both the preview and the final window cost."""
+        return self.remote.native_tokens + sum(p.cost(self.count) for p in self.remote.placements)
+
     def reserve(self, messages: Sequence[Message]) -> int:
         return self._project(self._anchors(messages), preview=True).tokens
 
@@ -385,8 +390,8 @@ class ContextPlan:
         local = self._local(anchors)
         visible = self.remote.placements + local
         local_cost = sum(p.cost(self.count) for p in local)
-        extension_cost = local_cost + sum(p.cost(self.count) for p in self.remote.placements)
-        window_cost = self.remote.native_tokens + extension_cost
+        window_cost = self.remote_tokens + local_cost
+        extension_cost = window_cost - self.remote.native_tokens
         remaining = max(0, self.budget - extension_cost)
         if window is None:
             limits = ContextWindow(remaining, remaining)

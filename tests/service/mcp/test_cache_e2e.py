@@ -318,12 +318,14 @@ async def test_real_stdio_parent_and_sub_agent_share_connection_but_not_wrappers
             self.providers: list[object] = []
             self.middleware: list[object] = []
             self.compaction_strategy = _FakeCompactionStrategy()
+            self.use_local_context_estimate_for_hosted_usage = False
             self.context_mgmt_provider = None
 
     class _FakeAgent:
         def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
             self.tools = kwargs["tools"]
+            self.context_providers = kwargs["context_providers"]
             self.exited = False
 
         async def __aenter__(self) -> _FakeAgent:
@@ -471,12 +473,14 @@ async def test_real_build_wires_mcp_instructions_provider(tmp_path: Path) -> Non
             self.providers: list[object] = []
             self.middleware: list[object] = []
             self.compaction_strategy = _FakeCompactionStrategy()
+            self.use_local_context_estimate_for_hosted_usage = False
             self.context_mgmt_provider = None
 
     class _FakeAgent:
         def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
             self.tools = kwargs["tools"]
+            self.context_providers = kwargs["context_providers"]
 
         async def __aenter__(self) -> _FakeAgent:
             return self
