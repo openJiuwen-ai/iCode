@@ -14,6 +14,7 @@ from chrys.app.cli import app, run
 from chrys.foundation import guard
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.platform import get_platform
+from chrys.foundation.sandbox import startup
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.service.workspaces.registry import WorkspaceRegistry
 from tests.service.state._store_helpers import legacy_envelope
@@ -54,7 +55,7 @@ def test_guard_reads_restored_session_root_before_runtime(monkeypatch, tmp_path,
         decisions.append(decision)
         return guard._NoGuard(guard.GuardStatus(state="active", requested=True))
 
-    monkeypatch.setattr(guard, "_load_plugin", lambda: SimpleNamespace(install=install))
+    monkeypatch.setattr(guard, "_load_process_guard", lambda: SimpleNamespace(install=install))
     app._enable_sandbox([*command, "--session", selector])
     assert len(decisions) == 1
     assert decisions[0].source == "workdir"
@@ -85,7 +86,7 @@ def test_registered_workspace_overrides_stale_session_directory(monkeypatch, tmp
         decisions.append(decision)
         return guard._NoGuard(guard.GuardStatus(state="active", requested=True))
 
-    monkeypatch.setattr(guard, "_load_plugin", lambda: SimpleNamespace(install=install))
+    monkeypatch.setattr(guard, "_load_process_guard", lambda: SimpleNamespace(install=install))
     app._enable_sandbox(["run", "-s", _SESSION])
     assert len(decisions) == 1
     assert decisions[0].launch_roots[0] == str(selected)
@@ -110,8 +111,8 @@ def test_information_commands_do_not_require_guard(monkeypatch, argv):
     def missing():
         raise LookupError("test guard unavailable")
 
-    monkeypatch.setattr(guard, "_load_plugin", missing)
-    assert app._enable_sandbox(argv) == guard.strip_flags(argv)[0]
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
+    assert app._enable_sandbox(argv) == startup.strip_flags(argv)[0]
     assert guard.status().requested is False
 
 
@@ -130,7 +131,7 @@ def test_execution_commands_and_help_text_payload_still_require_guard(monkeypatc
     def missing():
         raise LookupError("test guard unavailable")
 
-    monkeypatch.setattr(guard, "_load_plugin", missing)
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
     with pytest.raises(SystemExit) as stopped:
         app._enable_sandbox(argv)
     assert stopped.value.code == guard.EXIT_UNAVAILABLE
@@ -143,7 +144,7 @@ def test_restored_workdir_unavailable_guard_warns_before_dispatch(monkeypatch, t
     def missing():
         raise LookupError("test guard unavailable")
 
-    monkeypatch.setattr(guard, "_load_plugin", missing)
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
 
     def runtime(argv):
         assert guard.status().requested is True
@@ -167,7 +168,7 @@ def test_real_headless_restore_keeps_saved_directory_policy(monkeypatch, tmp_pat
     def missing():
         raise LookupError("test guard unavailable")
 
-    monkeypatch.setattr(guard, "_load_plugin", missing)
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
     monkeypatch.setattr(sys, "argv", ["icode", "run", "-s", _SESSION, "-a", "Headless", "hello", "--json"])
     assert app.main() == 0
     output = capsys.readouterr()
@@ -225,3 +226,41 @@ def test_guard_matches_run_parser_session_abbreviations(tmp_path, flag):
     args = [flag, _SESSION, "-a", "Headless", "hello"]
     assert run.build_parser().parse_args(args).session == _SESSION
     assert app._sandbox_launch_roots(["run", *args]) == [str(saved)]
+
+
+@pytest.mark.parametrize("requested", [False, True, None], ids=["off", "on", "missing"])
+def test_tui_bootstrap_uses_saved_session_policy(monkeypatch, tmp_path, requested):
+    from chrys.app.tui import app as tui
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.orchestration import startup as runtime
+
+    _user_settings("workdir.config_enabled: true\n")
+    saved = _saved_session(tmp_path)
+    launch = tmp_path / "launch"
+    (launch / ".chrys").mkdir(parents=True)
+    if not requested:
+        (saved / ".chrys/settings.yaml").rename(launch / ".chrys/settings.yaml")
+    selector = session_short_id(_SESSION) if requested is not None else "aaaaaaaabbbb"
+    monkeypatch.chdir(launch)
+
+    def install(argv, decision, config_dir):
+        return guard._NoGuard(guard.GuardStatus(state="active", requested=True))
+
+    class Bootstrapped(Exception):
+        pass
+
+    def bootstrap(*, workdir):
+        assert workdir == (saved if requested is not None else None)
+        assert load_settings(workdir=workdir).settings.sandbox_selection().enabled is bool(requested)
+        raise Bootstrapped
+
+    monkeypatch.setattr(guard, "_load_process_guard", lambda: SimpleNamespace(install=install))
+    monkeypatch.setattr(runtime, "bootstrap_runtime", bootstrap)
+    monkeypatch.setattr(runtime, "configure_utf8_stdio", lambda: None)
+    monkeypatch.setattr(tui, "configure_debug_logging", lambda _path: None)
+    monkeypatch.setattr(tui, "stop_debug_logging", lambda _handle: None)
+    monkeypatch.setattr("chrys.app.tui.screens.logs.install_log_handler", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["icode", "-s", selector])
+    with pytest.raises(Bootstrapped):
+        app.main()
+    assert guard.status().requested is bool(requested)

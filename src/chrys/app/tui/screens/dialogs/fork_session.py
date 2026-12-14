@@ -19,9 +19,11 @@ from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.terminal.fork_tab import TAB_UNAVAILABLE, ForkTabTarget
 from chrys.app.tui.terminal.launcher import TerminalLaunchError, launch_new_chrys_window
 from chrys.app.tui.widgets import ChrysLoadingIndicator, DialogButtonRow, DialogButtonSpec
+from chrys.foundation import guard
 from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
+from chrys.foundation.sandbox.selection import SandboxBackend
 from chrys.foundation.util.session_ids import session_short_id
 
 if TYPE_CHECKING:
@@ -43,6 +45,10 @@ _FORK_SWITCH = msg("tui.fork_session.button.switch", fallback="Switch")
 _FORK_OPEN_NEW_WINDOW = msg("tui.fork_session.button.open_new_window", fallback="Open in New Window")
 _FORK_NEW_TAB = msg("tui.fork_session.button.new_tab", fallback="Open in New Tab")
 _FORK_COPY = msg("tui.fork_session.button.copy_command", fallback="Copy Resume Command")
+_FORK_RESUME_HINT = msg(
+    "tui.fork_session.resume_hint",
+    fallback="The command uses settings from the new terminal. If {backend} is enabled there, omit --sandbox.",
+)
 _FORK_STAY = msg("tui.fork_session.button.stay", fallback="Stay")
 _FORK_OK = msg("tui.fork_session.button.ok", fallback="Ok")
 
@@ -109,6 +115,10 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
                     )
                 )
                 yield Static(id="fork-session-tab-reason")
+                yield Static(
+                    Text(self._render_message(_FORK_RESUME_HINT.bind(backend=SandboxBackend.JIUWENBOX.value))),
+                    id="fork-session-resume-hint",
+                )
                 yield Static(id="fork-session-command")
                 with HorizontalGroup(id="fork-session-copy-row"):
                     yield Button(Text(self._render_message(_FORK_COPY.bind())), id="fork-session-copy", compact=True)
@@ -172,6 +182,7 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
         if self._open_error is not None:
             reason.update(Text(self._render_message(self._open_error)))
         command = self.query_one("#fork-session-command", Static)
+        self.query_one("#fork-session-resume-hint").display = success
         command.display = success
         command.update(Text(self._resume_command))
         self.query_one("#fork-session-copy-row", HorizontalGroup).display = success
@@ -205,7 +216,15 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
 
     @property
     def _resume_command(self) -> str:
-        return f"{APP_COMMAND} -s {self._fork_id}"
+        # A portable command uses public options only. Preserve a requested
+        # process sandbox even when the next terminal has a different environment.
+        selection = self._sandbox_selection
+        command = f"{APP_COMMAND} -s {self._fork_id}"
+        if selection is not None and selection.backend == SandboxBackend.PROCESS and selection.enabled:
+            return f"{command} --sandbox"
+        if guard.startup_file_flag() is False:
+            return f"{command} --no-sandbox"
+        return command
 
     @on(Button.Pressed, "#fork-session-copy")
     def _on_copy(self, event: Button.Pressed) -> None:

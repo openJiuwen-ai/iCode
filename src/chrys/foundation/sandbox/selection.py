@@ -14,6 +14,7 @@ class SandboxBackend(StrEnum):
     JIUWENBOX = "jiuwenbox"
 
 
+SANDBOX_KEYS = ("sandbox.backend", "sandbox.enabled", "sandbox.files.enabled")
 BACKEND_CHOICES = ("", *(backend.value for backend in SandboxBackend))
 
 
@@ -36,8 +37,13 @@ def select_backend(
     """
     if backend and backend not in SandboxBackend:
         return SandboxSelection("", False, "sandbox.backend must select a supported backend.")
-    if backend == SandboxBackend.PROCESS and legacy_process_flag is not None:
-        return SandboxSelection(backend, legacy_process_flag)
+    if legacy_process_flag is not None:
+        if backend == SandboxBackend.PROCESS:
+            return SandboxSelection(backend, legacy_process_flag)
+        # Off retains the previous backend. An explicit one-shot request
+        # can select process, but never displace an enabled jiuwenbox.
+        if legacy_process_flag and backend == SandboxBackend.JIUWENBOX and not enabled:
+            return SandboxSelection(SandboxBackend.PROCESS.value, True)
     if backend:
         if files_enabled and (backend != SandboxBackend.PROCESS or not enabled):
             return SandboxSelection(backend, False, "sandbox.files.enabled conflicts with sandbox.backend/enabled.")

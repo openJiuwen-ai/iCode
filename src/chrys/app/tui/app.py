@@ -1720,7 +1720,12 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
 
         install_log_handler()
 
-        bootstrap = bootstrap_runtime(workdir=Path(workspace_cwd or os.getcwd()))
+        # A restored session can have a different workdir policy than the
+        # terminal. Reuse the guard's lookup before freezing restart settings.
+        from chrys.foundation.guard import startup_session_workdir
+
+        root = startup_session_workdir() if args.session and not workspace_cwd else Path(workspace_cwd or os.getcwd())
+        bootstrap = bootstrap_runtime(workdir=root)
 
         bus = EventBus()
         registry = AgentProfileRegistry()

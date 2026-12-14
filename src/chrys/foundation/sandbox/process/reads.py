@@ -2,7 +2,7 @@
 
 """Read and write access of model-directed file tools under the file-access sandbox.
 
-Every tool call runs in its session's *scope* (see ``icode_sandbox.policy``):
+Every tool call runs in its session's *scope* (see ``chrys.foundation.sandbox.process.policy``):
 the kernel lets it read the workspace and the session's grants, nothing else in
 the private roots. This module adds the user-facing half, before the tool
 runs:
@@ -41,16 +41,16 @@ from typing import Any
 
 from chrys.foundation.models.approval_reuse import ApprovalReuseOffer
 from chrys.foundation.platform.paths import resolve_workspace_path
+from chrys.foundation.sandbox.process import client as sandbox_client
+from chrys.foundation.sandbox.process import policy
+from chrys.foundation.sandbox.process.grants import GrantAccess
+from chrys.foundation.sandbox.process.runtime import confine
 from chrys.foundation.tool_kinds import (
     KIND_DOC_CONVERTER,
     KIND_FILESYSTEM_READ,
     KIND_FILESYSTEM_WRITE,
     KIND_SEARCH,
 )
-from icode_sandbox import client as sandbox_client
-from icode_sandbox import policy
-from icode_sandbox.grants import GrantAccess
-from icode_sandbox.runtime import confine
 
 TOOL_KIND = "sandbox.read"
 """``ApprovalRequest.tool_kind`` of a read-grant request (no policy rule can match it)."""

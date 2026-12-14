@@ -93,7 +93,7 @@ def test_invalid_backend_stops_before_tools_or_private_reads(tmp_path: Path) -> 
 
 def test_startup_warning_survives_status_snapshots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from chrys.foundation import guard
-    from icode_sandbox import bootstrap, client
+    from chrys.foundation.sandbox.process import bootstrap, client
 
     monkeypatch.setattr(guard, "_current", guard._NoGuard())
     monkeypatch.setattr(guard, "_launch_decision", None)
@@ -184,7 +184,7 @@ def test_missing_launch_directory_keeps_absolute_operations(tmp_path: Path, oper
 import os, sys, subprocess
 from pathlib import Path
 from chrys.foundation import guard
-from icode_sandbox import client, policy
+from chrys.foundation.sandbox.process import client, policy
 work = Path(sys.argv[1])
 os.mkdir("gone")
 os.chdir("gone")

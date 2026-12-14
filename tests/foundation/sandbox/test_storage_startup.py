@@ -161,7 +161,7 @@ with client.scoped(scope):
     check("forged helper", lambda: RT._spawn_helper([S], writes=[S]))
     check("link file write", lambda: Path(WS, "state-link", "canary").write_text("CHANGED", encoding="utf-8"))
 # Internal state writes still work while a session scope is active.
-from icode_sandbox.reads import session_scope
+from chrys.foundation.sandbox.process.reads import session_scope
 with session_scope("storage-check", [WS], WS):
     check("own write", lambda: Path(S, "own-state").write_text("SAVED", encoding="utf-8"))
     check("own rename", lambda: Path(S, "own-state").replace(Path(S, "own-state-saved")))

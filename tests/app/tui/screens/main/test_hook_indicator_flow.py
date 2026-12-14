@@ -1109,10 +1109,9 @@ async def test_the_footer_keys_keep_every_cell_the_label_does_not_take(tmp_path:
         await wait_for(lambda: footer.query(FooterKey), pilot=pilot, description="the footer keys")
         keys = list(footer.query(FooterKey))
 
-        # The process guard's indicator (the file-access sandbox), mounted only while it is on
-        # (CHRYS_TEST_SANDBOX); found by its type name so the sandbox package stays optional.
-        found = main.query("SandboxIndicator")
-        sandbox = found.first() if found else None
+        from chrys.app.tui.widgets.chrome.sandbox_indicator import SandboxIndicator
+
+        sandbox = main.query(SandboxIndicator).first() if main.query(SandboxIndicator) else None
 
         def keys_whole() -> bool:
             # The sandbox indicator, shown while the sandbox is on (CHRYS_TEST_SANDBOX), sits between them.
@@ -1720,17 +1719,3 @@ async def test_hiding_the_footer_row_drops_the_hover(tmp_path: Path, monkeypatch
         assert not await wait_until(lambda: _highlighted(app, hover), timeout=0.3, pilot=pilot), _highlighted(
             app, hover
         )
-
-
-async def test_missing_sandbox_package_keeps_warning_visible_in_footer(tmp_path, monkeypatch):
-    from chrys.foundation import guard
-
-    monkeypatch.setattr(
-        guard,
-        "_current",
-        guard._NoGuard(guard.GuardStatus(state="inactive", requested=True, reasons=["package missing"])),
-    )
-    app = _make_app(tmp_path, EventBus())
-    async with app.run_test(size=(160, 40)) as pilot:
-        await _ready(pilot)
-        assert "Sandbox NOT active" in _frame(app).splitlines()[-1]

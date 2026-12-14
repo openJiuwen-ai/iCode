@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,8 +15,8 @@ import psutil
 import pytest
 
 from chrys.foundation.platform import process
-from icode_sandbox import client, patches, policy, reads
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process import client, policy, reads, spawn
+from chrys.foundation.sandbox.process.runtime import confine
 from tests.support.waiting import wait_for
 
 from .conftest import Sandbox, needs_kernel
@@ -24,6 +25,59 @@ from .test_broker_hardening import broker as broker
 from .test_event_table import home as home
 from .test_event_table import rt as rt
 from .test_execution_lifetime import _middleware
+
+
+@pytest.mark.skipif(not hasattr(socket, "recv_fds"), reason="needs POSIX socket transport")
+@pytest.mark.parametrize("ready", [False, True])
+def test_disconnected_file_helper_closes_its_socket(ready: bool) -> None:
+    from chrys.foundation.sandbox.process.file_helper import FileHelper, HelperGone
+
+    local, remote = socket.socketpair()
+    with local, remote:
+        helper = FileHelper(local, frozenset(), 1)
+        helper.ready = ready
+        remote.close()
+        with pytest.raises(HelperGone):
+            helper.request({"op": "open"})
+        assert helper.closed and local.fileno() == -1
+        helper.retire()
+
+
+@pytest.mark.skipif(not hasattr(socket, "send_fds"), reason="needs POSIX socket transport")
+def test_broker_disconnect_closes_control_and_reports_once(rt: client.Runtime) -> None:
+    local, remote = socket.socketpair()
+    with local, remote:
+        rt._control = local
+        rt.status.state = "active"
+        remote.close()
+        for _ in range(2):
+            with pytest.raises(confine.ConfineError):
+                rt._call({"op": "ping"})
+        assert local.fileno() == -1 and rt._control is None
+        snapshot = rt.status_snapshot()
+        assert snapshot.state == "degraded"
+        assert len(snapshot.reasons) == 1
+
+
+@pytest.mark.parametrize("operation", ["start", "slot"])
+def test_failed_broker_setup_closes_both_sockets(
+    rt: client.Runtime, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    pair = socket.socketpair()
+    monkeypatch.setattr(socket, "socketpair", lambda: pair)
+
+    def fail(*args, **kwargs):
+        raise OSError("process unavailable")
+
+    with pair[0], pair[1]:
+        if operation == "start":
+            monkeypatch.setattr(client.subprocess, "Popen", fail)
+            with pytest.raises(OSError, match="process unavailable"):
+                rt.start_broker()
+        else:
+            with pytest.raises(confine.ConfineError):
+                rt.reserve_slot(None, unconfined=True)
+        assert all(sock.fileno() == -1 for sock in pair)
 
 
 @needs_kernel
@@ -92,7 +146,7 @@ def test_evicted_slot_of_finished_stub_is_retired(rt: client.Runtime, monkeypatc
     monkeypatch.setattr(rt, "slot_pid", lambda slot: 0)
     owner = SimpleNamespace(returncode=0)
     # The runtime's hook owns a Popen; this explicit double avoids stealing a child watcher's waitpid.
-    patches._link_session(os.getpid(), rt, 5000, lambda: owner)
+    spawn._link_session(os.getpid(), rt, 5000, lambda: owner)
     assert process._linked_session(os.getpid()) == 0
     assert os.getpid() not in process._linked_sessions
 
@@ -103,9 +157,9 @@ def test_finished_stub_preserves_live_command_descendants(
 ) -> None:
     monkeypatch.setattr(process, "_linked_sessions", {})
     monkeypatch.setattr(rt, "slot_pid", lambda slot: 4321)
-    monkeypatch.setattr(patches, "_still_the_command", lambda pid, parent: live_command)
+    monkeypatch.setattr(spawn, "_still_the_command", lambda pid, parent: live_command)
     owner = SimpleNamespace(returncode=0)
-    patches._link_session(os.getpid(), rt, 1, lambda: owner)
+    spawn._link_session(os.getpid(), rt, 1, lambda: owner)
     assert process._linked_session(os.getpid()) == (4321 if live_command else 0)
     assert (os.getpid() in process._linked_sessions) is live_command
 
@@ -113,8 +167,8 @@ def test_finished_stub_preserves_live_command_descendants(
 def test_reused_stub_pid_cannot_reach_the_old_command(rt: client.Runtime, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(process, "_linked_sessions", {})
     monkeypatch.setattr(rt, "slot_pid", lambda slot: 4321)
-    monkeypatch.setattr(patches, "_still_the_command", lambda pid, parent: True)
-    patches._link_session(os.getpid(), rt, 1)
+    monkeypatch.setattr(spawn, "_still_the_command", lambda pid, parent: True)
+    spawn._link_session(os.getpid(), rt, 1)
     assert process._linked_session(os.getpid()) == 4321
     monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: -1))
     assert process._linked_session(os.getpid()) == 0
@@ -126,8 +180,9 @@ async def test_runtime_reaps_its_broker_after_control_closes(rt: client.Runtime)
     await asyncio.to_thread(rt.start_broker)
     child = psutil.Process(rt.broker_pid())
     assert rt._control is not None
-    rt._control.close()
-    rt._control = None
+    control = rt._control
+    rt.close_control()
+    assert control.fileno() == -1
     await wait_for(lambda: not child.is_running())
 
 
@@ -153,7 +208,7 @@ def test_link_does_not_keep_a_runtime_alive(rt: client.Runtime, monkeypatch: pyt
     monkeypatch.setattr(process, "_linked_sessions", {})
     runtime = client.Runtime(config_dir=rt.config_dir, settings=rt.settings)
     ref = weakref.ref(runtime)
-    patches._link_session(os.getpid(), runtime, 1)
+    spawn._link_session(os.getpid(), runtime, 1)
     del runtime
     assert ref() is None
     assert process._linked_session(os.getpid()) == 0

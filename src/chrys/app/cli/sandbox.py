@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,11 +24,18 @@ from typing import Any, TypedDict
 from chrys.foundation import guard as core_guard
 from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.platform import conventional_config_dir
+from chrys.foundation.platform.files import surrogate_safe_text
+from chrys.foundation.sandbox.process import policy
+from chrys.foundation.sandbox.process.bootstrap import settings_for
+from chrys.foundation.sandbox.process.grants import GrantStore
+from chrys.foundation.sandbox.process.runtime import confine
 from chrys.foundation.sandbox.selection import SandboxBackend
-from icode_sandbox import policy
-from icode_sandbox.bootstrap import settings_for
-from icode_sandbox.grants import GrantStore
-from icode_sandbox.runtime import confine
+from chrys.foundation.util.session_ids import (
+    SESSION_SHORT_ID_LEN,
+    normalized_session_id,
+    session_id_key,
+    session_short_id,
+)
 
 
 class BackendCapability(TypedDict):
@@ -66,6 +72,12 @@ class StatusReport(TypedDict, total=False):
     backends: dict[str, BackendCapability]
 
 
+def _print_json(value: object) -> None:
+    # Escape undecodable filename bytes after serialization so JSON readers
+    # recover the original path even when stdout replaces encoding errors.
+    print(surrogate_safe_text(json.dumps(value, indent=2, ensure_ascii=False)))
+
+
 def _config_dir() -> Path:
     return Path(confine.real(str(conventional_config_dir())))
 
@@ -97,6 +109,14 @@ def _live_check() -> tuple[bool, str]:
     return False, (result.stderr.strip().splitlines() or ["unknown failure"])[-1]
 
 
+def _failure(args: argparse.Namespace, code: str, message: str, exit_code: int = 1) -> int:
+    if args.json:
+        _print_json({"code": code, "error": message})
+    else:
+        print(surrogate_safe_text(message), file=sys.stderr)
+    return exit_code
+
+
 def _status(args: argparse.Namespace) -> int:
     from chrys.foundation.config.process_env import freeze_process_env
     from chrys.foundation.config.settings import resolve_sessions_dir
@@ -109,7 +129,8 @@ def _status(args: argparse.Namespace) -> int:
     if args.session:
         unreadable: set[Path] = set()
         store = GrantStore(config_dir / "sandbox", on_unreadable=unreadable.add)
-        session_id, workdir = _resolve_session_scope(sessions_dir, args.session, store)
+        resolved = _resolve_session_scope(sessions_dir, args.session, store)
+        session_id, workdir = resolved or (args.session.strip(), "")
         roots = [workdir] if workdir else []
         report["session"] = session_id
         report["grants"] = [g.__dict__ for g in store.entries(session_id, workdir)]
@@ -119,17 +140,16 @@ def _status(args: argparse.Namespace) -> int:
             [], config_dir, resolve_launch_roots=(lambda _: roots) if args.session else None
         )
     except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+        return _failure(args, "sandbox_config_error", str(exc), 2)
     ok, mechanism = confine.available()
     live_ok, live = _live_check() if ok else (False, mechanism)
     capabilities: dict[str, BackendCapability] = {
-        "process": {"supported": ok, "works": live_ok, "live_check": live, "mechanism": mechanism},
-        "jiuwenbox": {
+        SandboxBackend.PROCESS: {"supported": ok, "works": live_ok, "live_check": live, "mechanism": mechanism},
+        SandboxBackend.JIUWENBOX: {
             "supported": sys.platform == "linux",
             "works": None,
             "live_check": "Not checked; the selected Shell backend starts on its first command.",
-            "mechanism": "jiuwenbox",
+            "mechanism": SandboxBackend.JIUWENBOX,
         },
     }
     warnings = list(decision.configuration_warnings)
@@ -139,27 +159,29 @@ def _status(args: argparse.Namespace) -> int:
     report["selected_backend"] = decision.backend
     report["selected_enabled"] = decision.selected_enabled
     if args.session:
-        report["events"] = _session_events(config_dir, report["session"], limit=args.limit)
+        report["events"] = _session_events(config_dir, report["session"], limit=args.limit, resolve_id=resolved is None)
+        if resolved is None and report["events"]:
+            report["session"] = report["events"][-1]["scope"]
     if warnings:
         if args.json:
             report["warnings"] = warnings
         else:
             for warning in warnings:
-                print(f"Warning: {warning}", file=sys.stderr)
+                print(surrogate_safe_text(f"Warning: {warning}"), file=sys.stderr)
     if decision.backend == SandboxBackend.JIUWENBOX and not args.session:
         report.update(
             {
                 "backend": decision.backend,
                 "scope": "shell_commands",
                 "enabled_at_next_start": decision.selected_enabled,
-                "supported": capabilities["jiuwenbox"]["supported"],
+                "supported": capabilities[SandboxBackend.JIUWENBOX]["supported"],
                 "active_in_this_process": False,
                 "works": None,
-                "live_check": capabilities["jiuwenbox"]["live_check"],
+                "live_check": capabilities[SandboxBackend.JIUWENBOX]["live_check"],
             }
         )
         if args.json:
-            print(json.dumps(report, indent=2, ensure_ascii=False))
+            _print_json(report)
         else:
             print(f"Backend:        {decision.backend} (Shell commands only)")
             print(f"Next start:     {'sandbox ON' if decision.selected_enabled else 'sandbox off'}")
@@ -190,7 +212,7 @@ def _status(args: argparse.Namespace) -> int:
         }
     )
     if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        _print_json(report)
         return 0
     print(f"Backend:        {SandboxBackend.PROCESS} (file and command access)")
     selected_scope = " (Shell commands only)" if decision.backend == SandboxBackend.JIUWENBOX else ""
@@ -202,24 +224,29 @@ def _status(args: argparse.Namespace) -> int:
     state = "sandbox ON" if decision.selected_enabled else "sandbox off"
     print(f"Next start:     {state} ({decision.backend}, decided by {settings.source})")
     print(f"If unavailable: {settings.on_unavailable}")
-    print("Private roots:  " + ", ".join(report["private_roots"]))
-    print("Never granted:  " + ", ".join(report["floor"]))
-    print("Never writable: " + ", ".join(report["write_floor"]))
+    print("Private roots:  " + surrogate_safe_text(", ".join(report["private_roots"])))
+    print("Never granted:  " + surrogate_safe_text(", ".join(report["floor"])))
+    print("Never writable: " + surrogate_safe_text(", ".join(report["write_floor"])))
     if args.session:
-        print(f"\nSession {report['session']} (process grants and events)")
+        print(surrogate_safe_text(f"\nSession {report['session']} (process grants and events)"))
         for grant in report["grants"]:
-            print(f"  grant {grant['id']}  {grant['kind']:8} {grant.get('access', 'read'):5} {grant['path']}")
+            print(
+                f"  grant {grant['id']}  {grant['kind']:8} {grant.get('access', 'read'):5} {surrogate_safe_text(grant['path'])}"
+            )
         if not report["grants"]:
             print("  (no durable grants)")
         for event in report["events"]:
-            print(f"  {event.get('t')}  {event.get('event'):14} {event.get('path', '')} {event.get('outcome', '')}")
+            name = event.get("event")
+            label = name if isinstance(name, str) and name else "unknown"
+            timestamp = event.get("t")
+            when = "-" if timestamp is None else timestamp
+            print(surrogate_safe_text(f"  {when}  {label:14} {event.get('path') or ''} {event.get('outcome') or ''}"))
     return 0
 
 
-def _resolve_session_scope(sessions_dir: Path, selector: str, store: GrantStore) -> tuple[str, str]:
+def _resolve_session_scope(sessions_dir: Path, selector: str, store: GrantStore) -> tuple[str, str] | None:
     """Resolve the canonical session ID and the primary used on restore."""
     from chrys.app.cli.launch_cwd import resolve_restored_workspace
-    from chrys.foundation.util.session_ids import session_short_id
     from chrys.service.state.store import AmbiguousSessionIdError, JsonFileStateStore
 
     cleaned = selector.strip()
@@ -238,45 +265,62 @@ def _resolve_session_scope(sessions_dir: Path, selector: str, store: GrantStore)
             except OSError:
                 primary = ""
             return meta.session_id, primary
-    # Fall back to persisted grant scope keys when only sandbox state exists.
-    short = cleaned.lower()
-    matches = {
-        grant.scope_key
-        for grant in store.list_persisted()
-        if grant.kind == "session" and session_short_id(grant.scope_key).lower() == short
-    }
-    if len(matches) == 1:
-        return next(iter(matches)), ""
-    return cleaned, ""
+    # Only the sandbox records may remain. Inspect the session filenames
+    # without loading every other session's grants or inferring a workspace.
+    key = normalized_session_id(cleaned)
+    if key is None:
+        return cleaned, ""
+    matches = [scope for scope in store.persisted_session_ids() if _matches_selector(scope, key)]
+    if not matches:
+        return None  # An unsaved session may have only audit events.
+    return (matches[0] if len(matches) == 1 else cleaned), ""
 
 
-def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[str, Any]]:
+def _matches_selector(scope: str, key: str) -> bool:
+    candidate = normalized_session_id(scope)
+    return candidate is not None and (candidate == key or candidate[:SESSION_SHORT_ID_LEN] == key)
+
+
+def _session_events(config_dir: Path, session: str, *, limit: int, resolve_id: bool = False) -> list[dict[str, Any]]:
     """The session's own sandbox log when it has one, else its lines of the process-wide log."""
     if limit == 0:
         return []
 
     from chrys.foundation.config.settings import resolve_sessions_dir
-    from chrys.foundation.util.session_ids import session_short_id
 
+    key = session_id_key(session)
+    matched = None
     path = config_dir / "sandbox" / "audit.jsonl"
     try:
-        own = (
-            resolve_sessions_dir(config_dir, create=False) / session_short_id(session) / core_guard.SANDBOX_EVENTS_FILE
-        )
+        folder = session_short_id(key if resolve_id else session)
+        own = resolve_sessions_dir(config_dir, create=False) / folder / core_guard.SANDBOX_EVENTS_FILE
     except OSError:
         own = None
     if own is not None and own.is_file():
         path = own
     events: deque[dict[str, Any]] = deque(maxlen=min(limit, sys.maxsize))
     try:
-        with path.open(encoding="utf-8") as stream:
+        # Decode inside the per-record error handler. A partial final
+        # write can end in the middle of a UTF-8 character.
+        with path.open("rb") as stream:
             for line in stream:
                 try:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(record, dict) and record.get("scope") == session:
-                    events.append(record)
+                if not isinstance(record, dict) or not isinstance(scope := record.get("scope"), str):
+                    continue
+                if resolve_id:
+                    if not _matches_selector(scope, key):
+                        continue
+                    # Keep the identity even when the deque drops earlier events.
+                    identity = session_id_key(scope)
+                    if matched is not None and matched != identity:
+                        return []
+                    matched = identity
+                elif scope != session and session_id_key(scope) != key:
+                    continue
+                events.append(record)
     except OSError:
         return []
     return list(events)
@@ -284,34 +328,35 @@ def _session_events(config_dir: Path, session: str, *, limit: int) -> list[dict[
 
 def _warn_unreadable(paths: set[Path]) -> None:
     for path in sorted(paths):
-        print(f"Skipping unreadable sandbox grant file: {path}", file=sys.stderr)
+        print(surrogate_safe_text(f"Skipping unreadable sandbox grant file: {path}"), file=sys.stderr)
 
 
 def _grants(args: argparse.Namespace) -> int:
     unreadable: set[Path] = set()
     store = GrantStore(_config_dir() / "sandbox", on_unreadable=unreadable.add)
-    if args.revoke:
+    if args.revoke is not None:
         try:
             grant = store.revoke_persisted(args.revoke)
         except (OSError, ValueError) as exc:
-            print(f"Cannot revoke sandbox grant: {exc}", file=sys.stderr)
-            return 1
+            return _failure(args, "grant_revoke_failed", f"Cannot revoke sandbox grant: {exc}")
         _warn_unreadable(unreadable)
         if grant is None:
-            print(f"No durable grant with id {args.revoke}", file=sys.stderr)
-            return 1
-        print(f"Revoked {grant.kind} grant {grant.id}: {grant.path}")
+            return _failure(args, "grant_not_found", f"No durable grant with id {args.revoke}")
+        if args.json:
+            print(json.dumps({"revoked": True, "id": grant.id}))
+        else:
+            print(surrogate_safe_text(f"Revoked {grant.kind} grant {grant.id}: {grant.path}"))
         return 0
     grants = store.list_persisted()
     _warn_unreadable(unreadable)
     if args.json:
-        print(json.dumps([g.__dict__ for g in grants], indent=2, ensure_ascii=False))
+        _print_json([g.__dict__ for g in grants])
         return 0
     if not grants and not unreadable:
         print("No durable sandbox grants.")
     for grant in grants:
         where = grant.workdir_root if grant.kind == "workdir" else grant.scope_key
-        print(f"{grant.id}  {grant.kind:8} {grant.access:5} {grant.path}  ({where})")
+        print(surrogate_safe_text(f"{grant.id}  {grant.kind:8} {grant.access:5} {grant.path}  ({where})"))
     return 0
 
 
@@ -319,7 +364,7 @@ _PROBE = r"""
 import json, os, subprocess, sys
 from pathlib import Path
 ws, secret, floor_dir, config_dir = sys.argv[1:]
-from icode_sandbox import bootstrap, client, policy
+from chrys.foundation.sandbox.process import bootstrap, client, policy
 _argv, status = bootstrap.install_at_startup(["--sandbox", "-C", ws], config_dir=Path(config_dir))
 results = {"status": status.label(), "mechanism": status.mechanism, "checks": []}
 def check(name, expect_ok, fn):
@@ -362,14 +407,10 @@ print(json.dumps(results))
 """
 
 
-def _probe(args: argparse.Namespace) -> int:
-    ok, mechanism = confine.available()
-    if not ok:
-        print(f"Sandbox not supported here: {mechanism}")
-        return 2
-    home = policy.home()
-    base = tempfile.mkdtemp(prefix=".icode-sandbox-probe-", dir=home)
-    try:
+def _run_probe() -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory(
+        prefix=".icode-sandbox-probe-", dir=policy.home(), ignore_cleanup_errors=True
+    ) as base:
         ws, secret = os.path.join(base, "ws"), os.path.join(base, "secret")
         for directory in (ws, secret):
             os.makedirs(directory)
@@ -385,7 +426,7 @@ def _probe(args: argparse.Namespace) -> int:
             "CHRYS_FILE_SANDBOX_ON_UNAVAILABLE": "refuse",
             "CHRYS_OTEL": "0",
         }
-        proc = subprocess.run(
+        return subprocess.run(
             [sys.executable, "-c", _PROBE, ws, secret, floor_dir, config_dir],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -395,21 +436,34 @@ def _probe(args: argparse.Namespace) -> int:
             timeout=120,
             check=False,
         )
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
-    lines = [line for line in proc.stdout.splitlines() if line.startswith("{")]
-    if proc.returncode != 0 or not lines:
-        print(f"Probe failed to run (exit {proc.returncode}):\n{proc.stderr.strip()}")
-        return 1
-    results = json.loads(lines[-1])
-    if args.json:
-        print(json.dumps(results, indent=2))
-    else:
-        print(f"Sandbox state: {results['status']} ({results['mechanism']})")
-        for item in results["checks"]:
+
+
+def _probe(args: argparse.Namespace) -> int:
+    try:
+        ok, mechanism = confine.available()
+        if not ok:
+            return _failure(args, "probe_unsupported", f"Sandbox not supported here: {mechanism}", 2)
+        proc = _run_probe()
+    except subprocess.TimeoutExpired as exc:
+        return _failure(args, "probe_timeout", f"Probe timed out after {exc.timeout} seconds.")
+    except (OSError, UnicodeError) as exc:
+        return _failure(args, "probe_io", f"Probe failed to run: {exc}")
+    if proc.returncode != 0:
+        return _failure(args, "probe_exit", f"Probe failed to run (exit {proc.returncode}):\n{proc.stderr.strip()}")
+    line = next((line for line in reversed(proc.stdout.splitlines()) if line.startswith("{")), "")
+    try:
+        results = json.loads(line)
+        checks = results["checks"]
+        if not isinstance(checks, list) or not checks or not all(isinstance(item["pass"], bool) for item in checks):
+            raise ValueError
+        lines = [f"Sandbox state: {results['status']} ({results['mechanism']})"]
+        for item in checks:
             mark = "PASS" if item["pass"] else "FAIL"
-            print(f"  [{mark}] {item['name']:42} expected {item['expected']:5} got {item['got']}")
-    return 0 if all(item["pass"] for item in results["checks"]) else 1
+            lines.append(f"  [{mark}] {item['name']:42} expected {item['expected']:5} got {item['got']}")
+    except KeyError, TypeError, ValueError:
+        return _failure(args, "probe_invalid", "Probe returned an invalid or incomplete report.")
+    print(json.dumps(results, indent=2) if args.json else "\n".join(lines))
+    return 0 if all(item["pass"] for item in checks) else 1
 
 
 def _event_limit(value: str) -> int:
@@ -420,9 +474,6 @@ def _event_limit(value: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from chrys.orchestration.startup import bootstrap_runtime
-
-    bootstrap_runtime(configure_stdio=True, setup_telemetry=False)
     parser = argparse.ArgumentParser(
         prog=f"{APP_COMMAND} sandbox",
         description="Inspect sandbox selection; grants and probe inspect the process backend.",
@@ -438,6 +489,10 @@ def main(argv: list[str] | None = None) -> int:
     probe = sub.add_parser("probe", help="Start a confined process and check every boundary")
     probe.add_argument("--json", action="store_true")
     args = parser.parse_args(argv or ["status"])
+
+    from chrys.orchestration.startup import bootstrap_runtime
+
+    bootstrap_runtime(configure_stdio=True, setup_telemetry=False)
     if args.action in (None, "status"):
         if args.action is None:
             args = parser.parse_args(["status"])

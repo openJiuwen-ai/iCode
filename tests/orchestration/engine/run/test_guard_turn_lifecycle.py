@@ -8,14 +8,14 @@ import asyncio
 
 import pytest
 
-from chrys.foundation import guard
 from chrys.foundation.events.types import UserInterrupt, UserMessage
 from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.service.sandbox import tool_calls
 from tests.orchestration.engine.run.test_steer import _STEER_EVENTS, _HeldTool, _start, _wait_entered
 from tests.support.waiting import await_run_task_chain, wait_for
 
 
-class RecordingCalls(guard._NoToolCalls):
+class RecordingCalls(tool_calls._NoToolCalls):
     def __init__(self):
         self.events = []
 
@@ -33,13 +33,12 @@ class RecordingCalls(guard._NoToolCalls):
 def record_calls(monkeypatch):
     owners = []
 
-    class RecordingGuard(guard._NoGuard):
-        def tool_calls(self, host):
-            calls = RecordingCalls()
-            owners.append(calls)
-            return calls
+    def record(host):
+        calls = RecordingCalls()
+        owners.append(calls)
+        return calls
 
-    monkeypatch.setattr(guard, "_current", RecordingGuard())
+    monkeypatch.setattr(tool_calls, "attach", record)
     return owners
 
 

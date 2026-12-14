@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from icode_sandbox.runtime import wire
+from chrys.foundation.sandbox.process.runtime import wire
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor passing")
@@ -24,7 +24,7 @@ def test_trampoline_preserves_each_target_fd(tmp_path: Path, targets: tuple[int,
         f"TARGETS={targets!r}\n"
         r"""
 import json, os
-from icode_sandbox.runtime.trampoline import _place_fds
+from chrys.foundation.sandbox.process.runtime.trampoline import _place_fds
 pairs=[]
 for i, target in enumerate(TARGETS):
     r,w=os.pipe(); os.write(w,bytes([65+i])); os.close(w); pairs.append([r,target])

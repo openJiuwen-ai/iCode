@@ -4,6 +4,12 @@ One user file, `~/.chrys/settings.yaml` (`%APPDATA%\chrys\settings.yaml` on Wind
 
 By default the sandbox is off. Shell commands then run on the host with [live output and background support](./tools.md#commands-that-keep-running-in-the-background).
 
+Press **F10** and open **Safety → Sandbox**, or enter `/settings safety`. Choose **Off**, **process · files and commands** (macOS and Linux) or **jiuwenbox · Shell only** (Linux). Confirm to save your user settings. Restart iCode after switching backends or toggling process protection. With jiuwenbox already selected, toggling it applies on closing Settings, after the current turn finishes. The selector is read-only when launch options, environment variables or the working directory control the selection. The footer shield shows current process protection only.
+
+If you select **Off** before restarting, iCode cancels the pending backend switch and turns off the original backend on its usual schedule.
+
+After you edit the file, run `/reload`. F10 shows the saved choice for the next launch. The footer continues to show the current process state.
+
 ```yaml
 sandbox:
   enabled: true
@@ -35,13 +41,19 @@ Without `sandbox.backend`, `sandbox.enabled: true` retains its jiuwenbox meaning
 
 `CHRYS_SANDBOX_BACKEND` and `CHRYS_SANDBOX_ENABLED` override the common file settings. `--sandbox`, `--no-sandbox` and `CHRYS_FILE_SANDBOX` retain their process-only meaning; they do not enable or disable jiuwenbox. An explicit `--no-sandbox` or `CHRYS_FILE_SANDBOX=0` overrides a legacy `sandbox.files.enabled: true` for startup and runtime loading, including new terminal windows. Do not combine a process request with enabled jiuwenbox. Working-directory configuration may request process protection only when the user file or environment has not selected the common backend or enable switch (including an explicit off value). It cannot override that selection or weaken a user request.
 
+When jiuwenbox is off, `--sandbox` or `CHRYS_FILE_SANDBOX=1` can select process for a launch without changing your file. For `icode -s ID`, the TUI uses the saved session’s primary directory to load the sandbox settings.
+
 Changing the effective backend always needs a restart, including changes made through legacy switches. The old backend and its enable state remain in force together until restart. Process enable/disable also needs a restart: confinement cannot be removed from a live process. The same jiuwenbox backend keeps its existing agent-reload behavior. An inherited confined process cannot start jiuwenbox, including a remote service; start a fresh unconfined iCode process to switch.
 
 Backend changes or conflicts keep the running backend and its enable state until restart. For the same jiuwenbox backend, an invalid `sandbox.enabled` value rejects subsequent Shell commands until a valid value is reloaded; it never silently disables protection. A new terminal window preserves an environment-selected jiuwenbox backend and its enable state even when the terminal host does not inherit the environment.
 
-A chat opened in a new terminal via `/fork` inherits the originating chat’s sandbox backend and enable state. Switching models or working directories keeps that selection. To apply a change to the same jiuwenbox backend in the forked chat, edit `sandbox.enabled` in the user `settings.yaml` and run `/reload`. An explicit `--sandbox` or `--no-sandbox` choice for the process backend also stays in effect after `/reload` in the new window. Changes to the process backend in the settings file require a restart.
+A chat opened in a new terminal via `/fork` inherits the originating chat’s sandbox backend and enable state. Switching models or working directories keeps that selection. F10 marks the inherited choice as read-only. Run `/reload` to read the settings file again. To apply a change to the same jiuwenbox backend in the forked chat, edit `sandbox.enabled` in the user `settings.yaml` and run `/reload`. An explicit `--sandbox` or `--no-sandbox` choice for the process backend also stays in effect after `/reload` in the new window. Changes to the process backend in the settings file require a restart.
+
+The **Copy Resume Command** action includes `--sandbox` for an enabled process sandbox and preserves an explicit `--no-sandbox`. The command reads the destination terminal’s environment and settings at launch. If jiuwenbox is enabled there, omit `--sandbox` to resume with jiuwenbox. The `--no-sandbox` flag only disables process. Use **Open in New Window** or **Open in New Tab** to carry over the complete backend selection.
 
 `icode sandbox status --json` reports the selected backend, its scope and the next-start enable state. For process it runs a throwaway confinement check; this does not mean the inspecting process or another session is protected. For jiuwenbox it reports `works: null`: no server is started or contacted by status, and readiness is established by the actual Shell command. `grants` and `probe` inspect the process backend only.
+
+`icode sandbox probe --json` returns a report with `checks` when the probe completes. If it cannot produce a report, it returns an object with `code` and `error`. The exit code is 0 on success, 2 on unsupported platforms, and 1 for other failures.
 
 While a backend switch awaits restart, the running sandbox keeps its entire configuration together: backend, enable bit, URL, token, network policy and validation state. Unrelated reloadable settings still apply. A same-backend jiuwenbox reload can still change its connection and network settings.
 

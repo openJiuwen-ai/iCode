@@ -45,18 +45,21 @@ def test_restored_workspace_roots_agree(monkeypatch, tmp_path, short_selector, s
     mock_headless_workspace_restore(monkeypatch, JsonFileStateStore())
     launch, runtime = [], []
 
-    class RecordingGuard(guard._NoGuard):
-        def tool_calls(self, host):
-            runtime.append(list(host.workspace_roots))
-            return super().tool_calls(host)
+    from chrys.service.sandbox import tool_calls
+
+    def record(host):
+        runtime.append(list(host.workspace_roots))
+        return tool_calls._NoToolCalls()
+
+    monkeypatch.setattr(tool_calls, "attach", record)
 
     def install(argv, decision, config_dir):
         launch.extend(decision.launch_roots)
-        return RecordingGuard(guard.GuardStatus(state="active", requested=True))
+        return guard._NoGuard(guard.GuardStatus(state="active", requested=True))
 
     monkeypatch.setattr(guard, "_current", guard._NoGuard())
     monkeypatch.setattr(guard, "_launch_decision", None)
-    monkeypatch.setattr(guard, "_load_plugin", lambda: SimpleNamespace(install=install))
+    monkeypatch.setattr(guard, "_load_process_guard", lambda: SimpleNamespace(install=install))
     monkeypatch.chdir(tmp_path)
     extra = {
         "omitted": [],

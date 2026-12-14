@@ -667,7 +667,7 @@ def test_guard_reads_the_selected_workspace_policy_before_startup(tmp_path, monk
     def missing():
         raise LookupError("test guard unavailable")
 
-    monkeypatch.setattr(guard, "_load_plugin", missing)
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
     args = [selector, "Selected"] if selector == "--workspace" else [selector + "Selected"]
     rest = cli_app._enable_sandbox(["run", *args, "hello"])
     assert rest == ["run", *args, "hello"]
@@ -690,6 +690,6 @@ def test_guard_workdir_alias_reads_the_same_policy_as_the_command(tmp_path, monk
     def missing():
         raise LookupError("test guard unavailable")
 
-    monkeypatch.setattr(guard, "_load_plugin", missing)
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
     cli_app._enable_sandbox(["run", option, str(selected), "hello"])
     assert guard.current().status().requested is True

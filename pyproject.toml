@@ -88,9 +88,6 @@ Releases = "https://github.com/openJiuwen-ai/iCode/releases"
 [project.scripts]
 icode = "chrys.app.cli.app:main"
 
-[project.entry-points."chrys.runtime_guards"]
-sandbox = "icode_sandbox.guard"
-
 [tool.uv]
 # uv rebuilds the editable install, whose build hook (hatch_build.py) compiles
 # the gitignored zh-Hans MO, when a file key's mtime changes (a fresh checkout,
@@ -147,7 +144,7 @@ packages = ["src/chrys"]
 [tool.hatch.build.targets.wheel.hooks.custom]
 # hatch_build.py compiles locales/zh-Hans/LC_MESSAGES/chrys.po into the wheel's
 # chrys/foundation/i18n/_catalogs/zh-Hans/LC_MESSAGES/chrys.mo, and force-includes
-# both sandbox implementations for a standard wheel.
+# the vendored jiuwenbox engine for a standard wheel.
 
 [tool.hatch.build]
 # Include vendored assets that are gitignored (downloaded at build time)
@@ -188,7 +185,7 @@ markers = [
 [tool.ruff]
 target-version = "py314"
 line-length = 120
-src = ["src", "tests", "packages/icode-sandbox/src"]
+src = ["src", "tests"]
 fix = true
 
 [tool.ruff.per-file-target-version]
@@ -238,10 +235,10 @@ ignore = [
 # Platform utilities — subprocess calls to system tools are safe
 "src/chrys/foundation/platform/__init__.py" = ["S603", "S607", "PLW1510"]
 # Sandbox runtime — starts its own confined processes from fixed argv; exec is the trampoline's job
-"packages/icode-sandbox/src/icode_sandbox/runtime/*" = ["S603", "S606"]
-"packages/icode-sandbox/src/icode_sandbox/*" = ["S603", "S606"]
+"src/chrys/foundation/sandbox/process/runtime/*" = ["S603", "S606"]
+"src/chrys/foundation/sandbox/process/*" = ["S603", "S606"]
 # Sandbox CLI — print is its output
-"packages/icode-sandbox/src/icode_sandbox/cli.py" = ["T20", "S603"]
+"src/chrys/app/cli/sandbox.py" = ["T20", "S603"]
 # Installer CLI — print is correct output, subprocess calls are platform setup
 "src/chrys/app/installer.py" = ["T20", "S603", "S607", "PLW1510"]
 # Wheel check — prints its progress and runs uv, git and the installed commands

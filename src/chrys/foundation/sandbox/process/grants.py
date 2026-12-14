@@ -23,21 +23,16 @@ import contextlib
 import json
 import math
 import os
-import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
-from icode_sandbox.runtime import confine
-
-if sys.platform != "win32":
-    import fcntl
-else:
-    fcntl = None  # type: ignore[assignment]
+from chrys.foundation.sandbox.process.runtime import confine
+from chrys.foundation.util.lock import FileLock
 
 GrantKind = Literal["once", "call", "turn", "session", "workdir"]
 GrantAccess = Literal["read", "write"]
@@ -73,10 +68,17 @@ class Grant:
         return grant
 
 
+class GrantStoreBusy(TimeoutError):
+    """The writer lock was unavailable before any part of the update ran."""
+
+
 class GrantStore:
     """Thread-safe grant registry with JSON persistence for durable kinds."""
 
-    def __init__(self, state_dir: Path | None, *, on_unreadable: Callable[[Path], None] | None = None) -> None:
+    def __init__(
+        self, state_dir: Path | None, *, on_unreadable: Callable[[Path], None] | None = None, lock_timeout: float = 2
+    ) -> None:
+        self._lock_timeout = lock_timeout
         self._on_unreadable = on_unreadable
         # Reentrant: persisting a grant opens files, and open hooks may ask back.
         self._lock = threading.RLock()
@@ -138,18 +140,15 @@ class GrantStore:
     @contextlib.contextmanager
     def _file_lock(self, path: Path) -> Generator[None]:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path = path.with_suffix(path.suffix + ".lock")
-        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
+        lock = FileLock(path.with_suffix(path.suffix + ".lock"), timeout=self._lock_timeout)
         try:
-            if fcntl is not None:
-                cast(Any, fcntl).flock(fd, cast(Any, fcntl).LOCK_EX)
+            lock.acquire()
+        except TimeoutError as exc:
+            raise GrantStoreBusy(str(exc)) from exc
+        try:
             yield
         finally:
-            try:
-                if fcntl is not None:
-                    cast(Any, fcntl).flock(fd, cast(Any, fcntl).LOCK_UN)
-            finally:
-                os.close(fd)
+            lock.release()
 
     def _update_persisted_file(
         self, path: Path, mutator: Callable[[list[Grant]], list[Grant]]
@@ -357,6 +356,12 @@ class GrantStore:
         if self._dir is not None:
             yield from sorted((self._dir / "sessions").glob("*.json"))
             yield self._dir / "workdirs.json"
+
+    def persisted_session_ids(self) -> Generator[str]:
+        """UUID spellings are preserved in session filenames, even after the chat was removed."""
+        if self._dir is not None:
+            for path in (self._dir / "sessions").glob("*.json"):
+                yield path.stem
 
     def list_persisted(self) -> list[Grant]:
         """Every durable grant on disk, for the CLI (no session needs to be live)."""

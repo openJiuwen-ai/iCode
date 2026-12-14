@@ -11,11 +11,13 @@ is already in place.
 """
 
 import errno
-import fcntl
 import json
 import os
 import sys
 from typing import Any, cast
+
+if sys.platform != "win32":
+    import fcntl
 
 _EXEC_FAILED = 127
 

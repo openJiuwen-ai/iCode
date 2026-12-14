@@ -9,19 +9,19 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from chrys.foundation import guard
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.execution_validity import CommitTaskGroup, ExecutionValidityLatch, PassExecutionBinding
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalPolicy
 from chrys.service.profiles.agents.schema import ApprovalConfig
+from chrys.service.sandbox.tool_calls import ToolCalls
 from tests.support.waiting import wait_for
 
 
 @pytest.mark.parametrize("owner", ["pass", "fallback", "both"])
 @pytest.mark.parametrize("failure", ["none", "oserror", "cancel"], ids=["normal", "adapter-error", "caller-cancel"])
 async def test_close_waits_for_accepted_commits(monkeypatch, owner, failure):
-    calls = create_autospec(guard.ToolCalls, instance=True, spec_set=True)
+    calls = create_autospec(ToolCalls, instance=True, spec_set=True)
     entered_close = asyncio.Event()
 
     def adapter_close():

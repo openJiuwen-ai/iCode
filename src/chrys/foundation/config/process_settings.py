@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from chrys.foundation.config.settings import Settings
     from chrys.foundation.config.settings_store import LoadedSettings
     from chrys.foundation.config.spec import SettingOrigin
+    from chrys.foundation.sandbox.selection import SandboxSelection
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,12 +147,11 @@ def install_process_settings(loaded: LoadedSettings) -> None:
     default, and one whose typo was sealed out at bootstrap would lose the only
     explanation of why their file is being ignored.
     """
-    from chrys.foundation import guard
     from chrys.foundation.sandbox.selection import SandboxBackend
 
     global _installed
     keys = _snapshot_keys()
-    inherited = guard.startup_fork_selection()
+    inherited = loaded.inherited_sandbox_selection
     _installed = _Installed(
         settings=ProcessSettings.from_settings(loaded.settings),
         provenance={key: loaded.provenance[key] for key in keys if key in loaded.provenance},
@@ -235,6 +235,24 @@ def _hold(
     )
 
 
+def running_sandbox_selection(settings: Settings) -> SandboxSelection:
+    """The installed backend for restart routing and the settings panel.
+
+    A reload can repair a rejected enable value. Execution still checks
+    rejection seals through Settings.sandbox_selection().
+    """
+    from chrys.foundation import guard
+    from chrys.foundation.sandbox.selection import select_backend
+
+    return guard.runtime_selection(
+        select_backend(
+            backend=settings.sandbox_backend,
+            enabled=settings.sandbox_enabled,
+            files_enabled=settings.sandbox_files_enabled,
+        )
+    )
+
+
 def route_restart_settings(
     candidate: LoadedSettings, in_force: LoadedSettings
 ) -> tuple[LoadedSettings, tuple[str, ...]]:
@@ -266,19 +284,9 @@ def route_restart_settings(
     # The process backend cannot be enabled/disabled after confinement. A
     # deferred backend switch must also hold its enable bit, or it could
     # accidentally enable the old backend. jiuwenbox-only changes still reload.
-    from chrys.foundation import guard
-    from chrys.foundation.sandbox.selection import SandboxBackend, select_backend
+    from chrys.foundation.sandbox.selection import SANDBOX_KEYS, SandboxBackend, select_backend
 
-    # Routing needs the installed backend even while a reloadable enable value
-    # is rejected. Execution still consults the rejection on Settings; ignoring
-    # it here lets a later valid reload recover instead of holding it forever.
-    running_selection = guard.runtime_selection(
-        select_backend(
-            backend=in_force.settings.sandbox_backend,
-            enabled=in_force.settings.sandbox_enabled,
-            files_enabled=in_force.settings.sandbox_files_enabled,
-        )
-    )
+    running_selection = running_sandbox_selection(in_force.settings)
     candidate_selection = select_backend(
         backend=candidate.settings.sandbox_backend,
         enabled=candidate.settings.sandbox_enabled,
@@ -286,12 +294,13 @@ def route_restart_settings(
     )
     # A fork can inherit process protection from a parent launched with a
     # flag alone. An unchanged, absent selector is not a switch to jiuwenbox.
-    selectors = {"sandbox.backend", "sandbox.enabled", "sandbox.files.enabled"}
-    if (
+    selectors = frozenset(SANDBOX_KEYS)
+    inherited_default = (
         _installed.inherited_process_default
         and selectors.isdisjoint(candidate.provenance)
         and selectors.isdisjoint(candidate.sealed_keys)
-    ):
+    )
+    if inherited_default:
         candidate_selection = running_selection
     # A pending backend change is one transaction: do not feed the old backend
     # the new backend's URL, network policy, enable bit or rejection seals.
@@ -328,7 +337,26 @@ def route_restart_settings(
     # them from YAML only needs a restart if the effective selection changed.
     same_selection = not backend_change and candidate_selection == running_selection
     candidate_values = asdict(candidate.settings)
+    # The panel must see a coherent next launch, even if the same backend
+    # was expressed with different keys or a project took over the choice.
     routed_values = asdict(routed.settings)
+    if candidate.inherited_sandbox_selection is not None and in_force.sandbox_next_start:
+        # Ordinary reloads replay the parent choice. Keep the user's most
+        # recent explicit projection while a switch is pending.
+        next_start = in_force.sandbox_next_start
+    else:
+        # A fresh launch does not inherit a fork's synthetic process default.
+        # Only rejected edits lack a usable next-start selection.
+        rejected = candidate_selection.problem or not selectors.isdisjoint(candidate.sealed_keys)
+        saved = routed_values if rejected else candidate_values
+        next_start = {
+            entry.key: (saved[name], candidate.controlling_source_for(entry.key))
+            for name, entry in specs.items()
+            if entry.key in selectors
+        }
+    # Workspace staging carries the last acknowledged write. Only a settings
+    # reload can advance it to the revision captured before its own read.
+    routed = replace(routed, sandbox_next_start=next_start, sandbox_write_revision=in_force.sandbox_write_revision)
     deferred = tuple(
         entry.key
         for name, entry in specs.items()

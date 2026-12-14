@@ -7,7 +7,7 @@ One :class:`Runtime` exists per confined iCode process. It owns
 - the control socket to the broker (started before the process confined itself),
 - the *service* file helper, whose read set is the union of every workspace this
   process currently serves — iCode's own code falls back to it when the kernel
-  refuses a direct read (see :mod:`icode_sandbox.patches`),
+  refuses a direct read (see :mod:`chrys.foundation.sandbox.process.patches`),
 - one *scope* helper per scope key (a session), whose read set is that
   session's workspace plus its grants — model-directed reads go through it,
 - slots for commands: a broker-side reservation a stub process redeems.
@@ -19,7 +19,6 @@ set once the change returns); widening starts the new one first.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import contextvars
 import errno as errno_mod
@@ -35,7 +34,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Generator, Mapping
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -43,15 +42,15 @@ from typing import Any
 from chrys.foundation.guard import SANDBOX_EVENTS_FILE as SESSION_EVENTS_FILE
 from chrys.foundation.guard import GuardStatus as Status
 from chrys.foundation.platform.files import publish_file_no_replace
+from chrys.foundation.sandbox.process import launch, policy
+from chrys.foundation.sandbox.process.file_helper import FileHelper, HelperGone
+from chrys.foundation.sandbox.process.grants import Grant, GrantAccess, GrantKind, GrantStore
+from chrys.foundation.sandbox.process.runtime import confine
 from chrys.foundation.util.session_ids import session_short_id
-from icode_sandbox import policy
-from icode_sandbox.grants import Grant, GrantAccess, GrantKind, GrantStore
-from icode_sandbox.runtime import confine
 
 RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-_FD_LESS_OPS = frozenset({"mkdir", "unlink", "rmdir", "rename", "symlink"})
 _AUDIT_PATH_FIELDS = frozenset({"path", "paths", "write_paths", "revoked", "main_allow", "private_roots"})
 
 # The runtime's own bookkeeping must never go through the read hooks it serves.
@@ -60,24 +59,11 @@ _raw_os_open = os.open
 current_scope: contextvars.ContextVar[policy.Scope | None] = contextvars.ContextVar("sandbox_scope", default=None)
 """The scope whose read set applies to model-directed work in this context."""
 
-wants_controlling_tty: contextvars.ContextVar[bool] = contextvars.ContextVar("sandbox_ctty", default=False)
-"""Set while iCode starts a program on a terminal it should control (the TUI's own terminal)."""
-
-launch_error_socket: contextvars.ContextVar[socket.socket | None] = contextvars.ContextVar(
-    "sandbox_launch_error_socket", default=None
-)
-launch_workspace: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
-    "sandbox_launch_workspace", default=()
-)
-launch_writes: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("sandbox_launch_writes", default=())
-"""Paths the program started in this context, and no other, may also change."""
-launch_reads: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("sandbox_launch_reads", default=())
-"""Extra paths a program *the person configured* (an ACP agent, an MCP server)
-may read when iCode starts it: its own files. Never set for model-chosen commands."""
-
 user_reading: contextvars.ContextVar[bool] = contextvars.ContextVar("sandbox_user_reading", default=False)
 """Set while iCode reads a file the *person* chose (an attached image): such a
 read goes through a one-shot helper for exactly that file, floor still applied."""
+
+skill_resource_path: contextvars.ContextVar[str | None] = contextvars.ContextVar("sandbox_skill_resource", default=None)
 
 workdir_config_paths: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "sandbox_workdir_config_paths", default=()
@@ -101,10 +87,6 @@ class SandboxDenied(PermissionError):
             what = "write" if writing else "read"
             message = reason or f"sandbox: {what} of {path} denied (outside the workspace and grants)"
         super().__init__(errno_mod.EACCES, message, path)
-
-
-class HelperGone(ConnectionError):
-    """The helper was retired or died; the caller should retry with the current one."""
 
 
 @dataclass
@@ -143,64 +125,6 @@ def _running_binary() -> str:
         return sys.executable
 
 
-class _Helper:
-    """One confined file helper and the read set it was started with."""
-
-    def __init__(
-        self, sock: socket.socket, paths: frozenset[str], version: int, writes: frozenset[str] = frozenset()
-    ) -> None:
-        self.sock = sock
-        self.paths = paths
-        self.writes = writes
-        self.version = version
-        self.lock = threading.Lock()
-        self.ready = False
-        self.closed = False
-        self.pid = 0
-
-    def _await_ready(self) -> None:
-        if self.ready:
-            return
-        message, _fds = confine.recv(self.sock)
-        if not message or not message.get("ready"):
-            self.closed = True
-            raise HelperGone((message or {}).get("error", "file helper failed to start"))
-        self.ready = True
-        self.pid = int(message.get("pid", 0))
-
-    def request(self, message: dict[str, Any]) -> int:
-        with self.lock:
-            if self.closed:
-                raise HelperGone("retired")
-            try:
-                self._await_ready()
-                confine.send(self.sock, message)
-                reply, fds = confine.recv(self.sock)
-            except (OSError, ConnectionError) as exc:
-                self.closed = True
-                raise HelperGone(str(exc)) from exc
-            if reply is None:
-                self.closed = True
-                raise HelperGone("file helper exited")
-            if reply.get("ok") and not fds and message.get("op") in _FD_LESS_OPS:
-                return -1
-            if not reply.get("ok") or not fds:
-                for fd in fds:
-                    os.close(fd)
-                code = int(reply.get("errno") or errno_mod.EACCES)
-                raise OSError(code, reply.get("error") or os.strerror(code), message.get("path"))
-            for extra in fds[1:]:
-                os.close(extra)
-            return fds[0]
-
-    def retire(self) -> None:
-        with self.lock:
-            if not self.closed:
-                self.closed = True
-                with contextlib.suppress(OSError):
-                    self.sock.close()
-
-
 class Runtime:
     """The sandbox as seen from the confined main process."""
 
@@ -211,16 +135,17 @@ class Runtime:
             confine.real(str(sessions_dir if sessions_dir is not None else self.config_dir / "sessions"))
         )
         self.status = Status(requested=True)
-        self.grants = GrantStore(self.config_dir / "sandbox")
+        # Approval runs on the event loop. Its owner retries a busy writer asynchronously.
+        self.grants = GrantStore(self.config_dir / "sandbox", lock_timeout=0)
         self._broker_cwd: os.stat_result | None = None
         self._control: socket.socket | None = None
         self._control_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._service_roots: dict[str, tuple[str, ...]] = {}
         self._refused_roots: dict[str, frozenset[str]] = {}
-        self._service_helper: _Helper | None = None
+        self._service_helper: FileHelper | None = None
         self._scopes: dict[str, policy.Scope] = {}
-        self._scope_helpers: dict[str, _Helper] = {}
+        self._scope_helpers: dict[str, FileHelper] = {}
         self._holders: dict[str, int] = {}
         self.readable_tops: list[str] = []
         self._version = 0
@@ -243,7 +168,6 @@ class Runtime:
         policy.freeze_home()
         with contextlib.suppress(OSError):
             self._broker_cwd = os.stat(".")
-        mine, theirs = socket.socketpair()
         config = {
             "python": sys.executable,
             "python_binary": _running_binary(),
@@ -254,6 +178,7 @@ class Runtime:
             # A workflow worker's own bytecode cache, given only to the worker it serves.
             "write_exceptions": [str(self.config_dir / "workflows" / ".pycache")],
         }
+        mine, theirs = socket.socketpair()
         try:
             proc = subprocess.Popen(
                 [
@@ -274,8 +199,10 @@ class Runtime:
             except BaseException:
                 proc.kill()
                 proc.wait()
-                mine.close()
                 raise
+        except BaseException:
+            mine.close()
+            raise
         finally:
             theirs.close()
         self._control = mine
@@ -324,19 +251,34 @@ class Runtime:
             try:
                 confine.send(self._control, message, fds or [])
                 reply, got = confine.recv(self._control)
-            except (OSError, ConnectionError) as exc:
-                self._broker_lost(str(exc))
-                raise confine.ConfineError(f"sandbox broker connection failed: {exc}") from exc
-            if reply is None:
-                self._broker_lost("broker exited")
-                raise confine.ConfineError("sandbox broker exited")
-            return reply, got
+                if reply is not None:
+                    return reply, got
+                failure = None
+            except OSError as exc:
+                failure = exc
+            self._close_control_locked()
+        # Helper creation can hold _state_lock while making a broker call.
+        # Release _control_lock before updating diagnostics in the reverse direction.
+        self._broker_lost(str(failure) if failure is not None else "broker exited")
+        if failure is not None:
+            raise confine.ConfineError(f"sandbox broker connection failed: {failure}") from failure
+        raise confine.ConfineError("sandbox broker exited")
+
+    def _close_control_locked(self) -> None:
+        control, self._control = self._control, None
+        if control is not None:
+            with contextlib.suppress(OSError):
+                control.close()
+
+    def close_control(self) -> None:
+        with self._control_lock:
+            self._close_control_locked()
 
     def _broker_lost(self, why: str) -> None:
-        self._control = None
-        if self.status.state == "active":
-            self.status.state = "degraded"
-        self.status.reasons.append(f"broker lost: {why}")
+        with self._state_lock:
+            if self.status.state == "active":
+                self.status.state = "degraded"
+            self.status.reasons.append(f"broker lost: {why}")
         self.audit("broker_lost", reason=why)
 
     def broker_pid(self) -> int:
@@ -345,7 +287,7 @@ class Runtime:
     def floor_from_broker(self) -> list[str]:
         return list(self._call({"op": "ping"}).get("floor", []))
 
-    def _spawn_helper(self, paths: list[str], *, writes: list[str]) -> _Helper:
+    def _spawn_helper(self, paths: list[str], *, writes: list[str]) -> FileHelper:
         profile = confine.Profile(mode="only", allow=paths, write=writes)
         reply, fds = self._call_fds({"op": "helper", "profile": json.loads(profile.to_json())})
         if not reply.get("ok") or not fds:
@@ -356,11 +298,11 @@ class Runtime:
             raise confine.ConfineError(reply.get("error", "broker refused to start a file helper"))
         self._version += 1
         self.audit("helper_started", paths=paths, write_paths=writes, version=self._version)
-        return _Helper(socket.socket(fileno=fds[0]), frozenset(paths), self._version, frozenset(writes))
+        return FileHelper(socket.socket(fileno=fds[0]), frozenset(paths), self._version, frozenset(writes))
 
     # -------------------------------------------------------------- service
 
-    def _needs_read_helper(self, path: str) -> bool:
+    def is_private(self, path: str) -> bool:
         return any(confine.is_within(path, root) for root in self.private_roots)
 
     def _partition_roots(self, roots: list[str] | tuple[str, ...]) -> tuple[list[str], list[str]]:
@@ -384,15 +326,13 @@ class Runtime:
         the candidate as a service root or change the paths of child processes.
         """
         accepted, _ = self._partition_roots(roots)
-        pending = [
-            p for p in accepted if self._needs_read_helper(p) and not self.service_covers(p) and os.path.isdir(p)
-        ]
+        pending = [p for p in accepted if self.is_private(p) and not self.service_covers(p) and os.path.isdir(p)]
         if not pending:
             yield
             return
-        helper: _Helper | None = None
+        helper: FileHelper | None = None
 
-        def pick() -> _Helper:
+        def pick() -> FileHelper:
             nonlocal helper
             if helper is None or helper.closed:
                 helper = self._spawn_helper(pending, writes=[])
@@ -479,7 +419,7 @@ class Runtime:
 
     def _served_roots(self) -> list[str]:
         with self._state_lock:
-            return sorted({p for roots in self._service_roots.values() for p in roots if self._needs_read_helper(p)})
+            return sorted({p for roots in self._service_roots.values() for p in roots if self.is_private(p)})
 
     def service_paths(self) -> list[str]:
         """What iCode's own code may read through the service helper: served roots and their ancestors' configs."""
@@ -492,23 +432,27 @@ class Runtime:
             old.retire()
             self._service_helper = None  # started lazily on first use
 
-    def _service(self) -> _Helper:
+    def _service(self) -> FileHelper:
         with self._state_lock:
             helper = self._service_helper
             if helper is None or helper.closed:
                 paths = self.service_paths()
                 if not paths:
                     raise SandboxDenied("", reason="sandbox: no workspace is being served")
-                helper = self._spawn_helper(paths, writes=self._writable_only(paths))
+                # Ancestor configs are read inputs, even if a link names a file
+                # outside the served workspace.
+                helper = self._spawn_helper(paths, writes=self._writable_only(self._served_roots()))
                 self._service_helper = helper
             return helper
 
-    def service_covers(self, path: str) -> bool:
+    def service_covers(self, path: str, *, given: str | None = None) -> bool:
         # Most lookups are inside a workspace. Only an ancestor config can
         # require a fresh scan and a wider or narrower helper between loads.
         if any(confine.is_within(path, root) for root in self._served_roots()):
             return True
-        if os.path.basename(path) not in policy.ANCESTOR_CONFIG_NAMES:
+        if os.path.basename(path) not in policy.ANCESTOR_CONFIG_NAMES and (
+            given is None or os.path.basename(given) not in policy.ANCESTOR_CONFIG_NAMES
+        ):
             return False
         with self._state_lock:
             paths = self.service_paths()
@@ -586,22 +530,23 @@ class Runtime:
                 self._forget_git_roots(previous.roots)
             self._refresh_scope(scope.key)
 
-    def _grant_check(self) -> Callable[[str], bool]:
+    def _grant_check(self, protected: Callable[[str], bool] | None = None) -> Callable[[str], bool]:
         """Share path observations only within one decision, never across calls."""
-        checks = confine.PathRelations()
-        protected = policy.floor(self.settings.floor_extra)
+        overlaps_floor = protected or policy.floor_check(self.settings.floor_extra)
 
         def allowed(path: str) -> bool:
             return not (
                 confine.is_hard_linked(path)
-                or any(checks.same_or_nested(path, entry) for entry in protected)
+                or overlaps_floor(path)
                 or policy.contains_private_root(path, self.private_roots)
             )
 
         return allowed
 
     def access_set(self, scope: policy.Scope) -> policy.AccessSet:
-        allowed = self._grant_check()
+        return self._access_set(scope, self._grant_check())
+
+    def _access_set(self, scope: policy.Scope, allowed: Callable[[str], bool]) -> policy.AccessSet:
         reads, writes = self.grants.paths_by_access(scope.key, scope.workdir_root)
         return policy.AccessSet(
             roots=[path for path in map(confine.real, scope.roots) if allowed(path)],
@@ -688,13 +633,12 @@ class Runtime:
         directory = confine.real(cwd)
         return policy.AccessSet(roots=[r for r in roots if confine.is_within(directory, r)])
 
-    def _helper_paths(self, scope: policy.Scope) -> tuple[frozenset[str], frozenset[str]]:
+    def _helper_paths(self, access: policy.AccessSet) -> tuple[frozenset[str], frozenset[str]]:
         # Reads and writes must describe the same snapshot of the grants.
-        access = self.access_set(scope)
         # One unusable command output must not prevent the helper from
         # opening unrelated workspace files. Check after the write-set cache.
         writes = frozenset(p for p in self._scope_writes(access) if not confine.is_hard_linked(p))
-        paths = frozenset(p for p in access.paths() if self._needs_read_helper(p))
+        paths = frozenset(p for p in access.paths() if self.is_private(p))
         return paths | writes, writes
 
     def _refresh_scope(self, key: str) -> None:
@@ -706,14 +650,17 @@ class Runtime:
                 if scope is not None:
                     self._git_dirs(self.access_set(scope).roots)
                 return
-            if scope is not None and (old.paths, old.writes) == self._helper_paths(scope):
+            if scope is not None and (old.paths, old.writes) == self._helper_paths(self.access_set(scope)):
                 return
             old.retire()
             self._scope_helpers.pop(key, None)
 
-    def _scope_helper(self, scope: policy.Scope) -> _Helper | None:
+    def _scope_helper(
+        self, scope: policy.Scope, *, protected: Callable[[str], bool] | None = None
+    ) -> FileHelper | None:
         with self._state_lock:
-            needed_paths, needed_writes = self._helper_paths(scope)
+            access = self._access_set(scope, self._grant_check(protected))
+            needed_paths, needed_writes = self._helper_paths(access)
             helper = self._scope_helpers.get(scope.key)
             if helper is not None and not helper.closed:
                 if helper.paths == needed_paths and helper.writes == needed_writes:
@@ -733,16 +680,16 @@ class Runtime:
         """Commit a validated turn's selections together, without yielding between them."""
         if not paths:
             return
-        covered = set(self.access_set(scope).paths())
-        covered.add(str(self.sessions_dir))
         allowed = self._grant_check()
+        covered = set(self._access_set(scope, allowed).paths())
+        covered.add(str(self.sessions_dir))
         changed = False
         try:
             for path in paths:
                 # Check ancestors, not every previous mention in a large batch.
                 if path in covered or any(str(parent) in covered for parent in Path(path).parents):
                     continue
-                if not self._needs_read_helper(path) or confine.real(path) != path or not allowed(path):
+                if not self.is_private(path) or confine.real(path) != path or not allowed(path):
                     continue
                 grant = self._add_grant(scope, "turn", path, "mention", "read")
                 changed = True
@@ -808,24 +755,37 @@ class Runtime:
     def opendir_service(self, path: str) -> int:
         return self._with_retry(self._service, {"op": "list", "path": path})
 
+    def _checked_reader(self, scope: policy.Scope, path: str, tool: str) -> Callable[[], FileHelper | None]:
+        """Check the target before consuming a one-use grant. Reuse the check only for the first helper."""
+        protected = policy.floor_check(self.settings.floor_extra)
+        if protected(path):
+            self.record_denial(path, scope.key, tool, "protected")
+            raise SandboxDenied(path, protected=True)
+
+        first_attempt = True
+
+        def pick() -> FileHelper | None:
+            nonlocal first_attempt
+            check = protected if first_attempt else None
+            first_attempt = False
+            return self._scope_helper(scope, protected=check)
+
+        return pick
+
     def open_scoped(self, scope: policy.Scope, path: str, flags: int, mode: int = 0o666, *, tool: str = "") -> int:
         """Open *path* for model-directed work in *scope* (kernel-checked)."""
         resolved = confine.real(path)
         if flags & _O_DIRECTORY and self._on_way_to_config(resolved):
             # iCode's own secure path walk retries from a shallower folder; not a refusal of anything.
             raise SandboxDenied(resolved)
-        if policy.is_protected(resolved, self.settings.floor_extra):
-            self.record_denial(resolved, scope.key, tool, "protected")
-            raise SandboxDenied(resolved, protected=True)
+        pick = self._checked_reader(scope, resolved, tool)
         once = None if flags & _WRITE_FLAGS else self.grants.take_once(scope.key, resolved)
         if once is not None:
             fd = self._open_once(resolved, flags)
             self.audit("once_used", scope=scope.key, path=resolved)
             return fd
         try:
-            return self._with_retry(
-                lambda: self._scope_helper(scope), {"op": "open", "path": resolved, "flags": flags, "mode": mode}
-            )
+            return self._with_retry(pick, {"op": "open", "path": resolved, "flags": flags, "mode": mode})
         except PermissionError as exc:
             self.record_denial(resolved, scope.key, tool, "denied", access="write" if flags & _WRITE_FLAGS else "read")
             raise SandboxDenied(resolved, writing=bool(flags & _WRITE_FLAGS)) from exc
@@ -845,11 +805,9 @@ class Runtime:
         resolved = confine.real(path)
         if self._on_way_to_config(resolved):
             raise SandboxDenied(resolved)
-        if policy.is_protected(resolved, self.settings.floor_extra):
-            self.record_denial(resolved, scope.key, tool, "protected")
-            raise SandboxDenied(resolved, protected=True)
+        pick = self._checked_reader(scope, resolved, tool)
         try:
-            return self._with_retry(lambda: self._scope_helper(scope), {"op": "list", "path": resolved})
+            return self._with_retry(pick, {"op": "list", "path": resolved})
         except PermissionError as exc:
             self.record_denial(resolved, scope.key, tool, "denied")
             raise SandboxDenied(resolved) from exc
@@ -877,7 +835,7 @@ class Runtime:
     # -------------------------------------------------------------- commands
 
     def child_profile(self, scope: policy.Scope | None, cwd: str | None = None) -> confine.Profile:
-        if candidate := launch_workspace.get():
+        if candidate := launch.launch_workspace.get():
             # An MCP connection can be built before its workspace commits.
             # Read the candidate folders, write only within the one hosting cwd.
             roots, _ = self._partition_roots(candidate)
@@ -888,8 +846,8 @@ class Runtime:
         else:
             access = self.access_set(scope)
             roots = access.paths()
-        extra = [p for p in launch_reads.get() if not policy.is_protected(p, self.settings.floor_extra)]
-        writable_extra = self._write_extras(launch_writes.get())
+        extra = [p for p in launch.launch_reads.get() if not policy.is_protected(p, self.settings.floor_extra)]
+        writable_extra = self._write_extras(launch.launch_writes.get())
         git_dirs = self._git_dirs(access.roots)
         roots = [
             *roots,
@@ -923,12 +881,14 @@ class Runtime:
             else:
                 message = {"op": "slot", "profile": json.loads(self.child_profile(scope, cwd).to_json())}
             reply = self._call(message, [mine.fileno()])
+            if not reply.get("ok"):
+                raise confine.ConfineError(reply.get("error", "broker refused the command"))
+            return theirs, int(reply.get("slot", 0))
+        except BaseException:
+            theirs.close()
+            raise
         finally:
             mine.close()
-        if not reply.get("ok"):
-            theirs.close()
-            raise confine.ConfineError(reply.get("error", "broker refused the command"))
-        return theirs, int(reply.get("slot", 0))
 
     def slot_pid(self, slot_id: int) -> int:
         """The pid of the command a slot started (its session id too), 0 if not started yet."""
@@ -1021,7 +981,7 @@ class Runtime:
         """
         logged = {name: self._logged_field(name, value) for name, value in fields.items()}
         record = {"t": round(time.time(), 3), "pid": os.getpid(), "version": self._version, "event": event, **logged}
-        line = (json.dumps(record, ensure_ascii=False) + "\n").encode()
+        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
         self._append_line(self.audit_path, line)
         scope = fields.get("scope")
         if isinstance(scope, str) and scope:
@@ -1125,103 +1085,6 @@ def _readable_tops(rt: Runtime) -> list[str]:
     Computed before confinement (``/`` can't be listed afterwards).
     """
     return rt.readable_tops
-
-
-def find_program(command: str, cwd: str, env: Mapping[str, str] | None) -> str | None:
-    """Resolve bare commands using the child's PATH, including relative and empty entries."""
-    import shutil
-
-    search = os.pathsep.join(p if os.path.isabs(p) else os.path.join(cwd, p) for p in os.get_exec_path(env))
-    return shutil.which(command, path=search)
-
-
-def configured_program_paths(
-    command: str,
-    args: tuple[str, ...] | list[str] = (),
-    cwd: str | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> list[str]:
-    """The program's own folder, the files its arguments name and its chosen working directory."""
-
-    found: list[str] = []
-
-    def add_path(path: str, *, program: bool = False) -> None:
-        # "." may still exist after the launch directory has been unlinked.
-        # Ignore unnamed paths without losing the other absolute arguments.
-        try:
-            target = confine.real(path)
-        except FileNotFoundError:
-            return
-        found.append(os.path.dirname(target) if program or not os.path.isdir(target) else target)
-
-    if cwd and os.path.isdir(cwd):
-        add_path(cwd)
-    # Resolve relative names only when needed. An absolute command works
-    # even when the launch directory no longer has a name.
-    base = cwd if cwd is not None else "."
-    if os.sep in command:
-        resolved = command if os.path.isabs(command) else os.path.join(base, command)
-    else:
-        resolved = find_program(command, base, env)
-    if resolved:
-        add_path(resolved, program=True)
-    for arg in args:
-        candidate = arg if os.path.isabs(arg) or cwd is None else os.path.join(cwd, arg)
-        if os.path.exists(candidate):
-            add_path(candidate)
-    return found
-
-
-@contextlib.contextmanager
-def controlling_terminal() -> Generator[None]:
-    """The program started in this block takes its stdin terminal as controlling terminal.
-
-    Outside the sandbox the caller's ``preexec_fn`` does that in the child;
-    under it the child iCode holds is a stub, so the real program — a session
-    leader in the broker — must take the terminal instead, and the stub must not.
-    """
-    token = wants_controlling_tty.set(True)
-    try:
-        yield
-    finally:
-        wants_controlling_tty.reset(token)
-
-
-@contextlib.contextmanager
-def _exec_status() -> Generator[Callable[[], Awaitable[None]]]:
-    """Wait asynchronously for the real exec, independently of the program's exit status."""
-    reader, writer = socket.socketpair()
-    with reader, writer:
-        reader.setblocking(False)
-
-        async def check() -> None:
-            writer.close()
-            # One byte carries the native Linux/macOS errno. EOF leaves the
-            # protocol handshake responsible for any later failure.
-            data = await asyncio.get_running_loop().sock_recv(reader, 1)
-            if data:
-                raise OSError(data[0], os.strerror(data[0]))
-
-        with launch_error_socket.set(writer):
-            yield check
-
-
-@contextlib.contextmanager
-def launching_configured(
-    paths: list[str],
-    *,
-    writes: list[str] | tuple[str, ...] = (),
-    workspace_roots: tuple[str, ...] = (),
-    verify_exec: bool = False,
-) -> Generator[Callable[[], Awaitable[None]] | None]:
-    """Commands started in this block may also read *paths* and change *writes* (the floors still apply)."""
-    with launch_workspace.set(workspace_roots), launch_reads.set(tuple(paths)), launch_writes.set(tuple(writes)):
-        if verify_exec and runtime() is not None:
-            with _exec_status() as check:
-                yield check
-        else:
-            yield None
 
 
 @contextlib.contextmanager

@@ -14,8 +14,8 @@ from rich.text import Text
 
 from chrys.app.tui.i18n import render_str, widget_locale_controller, widget_localizer
 from chrys.app.tui.widgets.selection import NonSelectableStatic
+from chrys.foundation import guard
 from chrys.foundation.i18n import msg
-from icode_sandbox import client as sandbox_client
 
 # Use one glyph for active protection so the footer keys keep their room.
 # Trouble states spell themselves out.
@@ -42,6 +42,7 @@ class SandboxIndicator(NonSelectableStatic):
     DEFAULT_CSS = """
     SandboxIndicator {
         width: auto;
+        max-width: 100%;
         height: 1;
         padding: 0 1;
         background: $footer-item-background;
@@ -68,7 +69,8 @@ class SandboxIndicator(NonSelectableStatic):
         self.refresh_state()
         # The state changes rarely (a lost broker, a degraded start); the tick
         # repaints only when it did.
-        self.set_interval(2.0, self.refresh_state)
+        if guard.current().active:
+            self.set_interval(2.0, self.refresh_state)
 
     def on_unmount(self) -> None:
         if self._locale_controller is not None:
@@ -79,7 +81,7 @@ class SandboxIndicator(NonSelectableStatic):
         self.refresh_state()
 
     def refresh_state(self) -> None:
-        status = sandbox_client.status()
+        status = guard.status()
         key = (status.label(), status.mechanism, tuple(status.reasons[-3:]))
         if key == self._shown:
             return

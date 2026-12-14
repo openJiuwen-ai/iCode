@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from icode_sandbox import client as sandbox_client
-from icode_sandbox import policy
+from chrys.foundation.sandbox.process import client as sandbox_client
+from chrys.foundation.sandbox.process import policy
 from tests.support import sandbox_harness
 
 pytestmark = pytest.mark.skipif(

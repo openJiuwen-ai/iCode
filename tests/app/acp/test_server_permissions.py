@@ -1046,6 +1046,12 @@ async def test_folder_permission_requires_a_reuse_offer(kind: str, has_offer: bo
     can_remember = has_offer and kind in {"sandbox.read", "sandbox.write"}
     options = [option.option_id for option in client.permission_requests[0].options]
     assert options == (["allow", "allow_session", "reject"] if can_remember else ["allow", "reject"])
+    request = client.permission_requests[0]
+    if can_remember:
+        assert request.tool_call.raw_input["grant_folder"] == "/folder"
+        assert "/folder" in request.options[1].name
+    else:
+        assert "grant_folder" not in request.tool_call.raw_input
     assert len(responses) == 1
     assert responses[0].approved is (answer == "allow" or (answer == "allow_session" and can_remember))
     assert responses[0].remember_choice == ("EXACT_SESSION" if answer == "allow_session" and can_remember else "")

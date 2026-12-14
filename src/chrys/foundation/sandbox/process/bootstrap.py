@@ -27,12 +27,11 @@ from pathlib import Path
 from typing import Any, cast
 
 from chrys.foundation import guard as core_guard
+from chrys.foundation.sandbox import startup
+from chrys.foundation.sandbox.process import client as sandbox_client
+from chrys.foundation.sandbox.process.runtime import confine
 from chrys.foundation.sandbox.selection import sandbox_paths
-from icode_sandbox import client as sandbox_client
-from icode_sandbox.runtime import confine
 
-ENV_ENABLED = core_guard.ENV_ENABLED
-ENV_ON_UNAVAILABLE = core_guard.ENV_ON_UNAVAILABLE
 ENV_INHERITED = core_guard.ENV_INHERITED
 EXIT_UNAVAILABLE = core_guard.EXIT_UNAVAILABLE
 
@@ -47,7 +46,7 @@ def resolve_settings(
 
 def settings_for(decision: core_guard.Decision, config_dir: Path) -> sandbox_client.SandboxSettings:
     """The sandbox's settings for a start iCode decided on."""
-    doc = core_guard.settings_doc(config_dir / "settings.yaml", owned=True)
+    doc = startup.settings_doc(config_dir / "settings.yaml", owned=True)
     return sandbox_client.SandboxSettings(
         enabled=decision.enabled,
         source=decision.source,
@@ -57,11 +56,8 @@ def settings_for(decision: core_guard.Decision, config_dir: Path) -> sandbox_cli
         shell_allow=sandbox_paths(doc.get("sandbox.files.commands.allow_paths")),
         shell_write=sandbox_paths(doc.get("sandbox.files.commands.write_paths")),
         floor_extra=sandbox_paths(doc.get("sandbox.files.floor.extra")),
-        audit_redact_paths=core_guard.as_bool(doc.get("sandbox.files.audit.redact_paths")) is True,
+        audit_redact_paths=startup.as_bool(doc.get("sandbox.files.audit.redact_paths")) is True,
     )
-
-
-launch_dirs = core_guard.launch_dirs
 
 
 def _fail(settings: sandbox_client.SandboxSettings, reason: str, *, json_stderr: bool = False) -> sandbox_client.Status:
@@ -77,19 +73,8 @@ def _fail(settings: sandbox_client.SandboxSettings, reason: str, *, json_stderr:
     return status
 
 
-def install_at_startup(argv: list[str], *, config_dir: Path | None = None) -> tuple[list[str], sandbox_client.Status]:
-    """Decide and, when wanted, enable the sandbox in this process (tests and tools; iCode goes through its guard)."""
-    if config_dir is None:
-        from chrys.foundation.platform import conventional_config_dir
-
-        config_dir = conventional_config_dir()
-    rest, decision = core_guard.decide(argv, config_dir)
-    st = start(rest, decision, config_dir)
-    if decision.enabled:
-        from icode_sandbox.guard import GUARD
-
-        core_guard.set_current(GUARD)
-    return rest, st
+# Diagnostics and test subprocesses follow exactly the same startup path as iCode.
+install_at_startup = core_guard.install_at_startup
 
 
 def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> sandbox_client.Status:
@@ -116,7 +101,7 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
         return sandbox_client.status()
 
     if settings.workdir_off_ignored:
-        core_guard.emit_startup_warning(
+        startup.emit_startup_warning(
             "iCode: this working directory's settings ask to turn the sandbox off; they cannot, so it stays on.\n",
             as_json=decision.json_stderr,
             code="sandbox_workdir_off_ignored",
@@ -132,7 +117,7 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
             json_stderr=decision.json_stderr,
         )
 
-    from icode_sandbox import patches
+    from chrys.foundation.sandbox.process import patches
 
     patches.remember_cwd()
     from chrys.foundation.config.process_env import freeze_process_env
@@ -149,7 +134,7 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
     try:
         rt.start_broker()
         rt.register_roots(
-            "launch", list(decision.launch_roots) if decision.launch_roots is not None else launch_dirs(rest)
+            "launch", list(decision.launch_roots) if decision.launch_roots is not None else startup.launch_dirs(rest)
         )
         rt.confine_main()
     except (OSError, confine.ConfineError) as exc:
@@ -157,7 +142,7 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
         if rt.main_confined:
             # Confined, but the check after it failed and no hook is in place: neither
             # sandboxed nor free. Whatever ``on_unavailable`` says, stop.
-            core_guard.emit_startup_error(
+            startup.emit_startup_error(
                 f"iCode: the sandbox failed after confining this process: {exc}\n",
                 as_json=decision.json_stderr,
                 code="sandbox_failed_after_confine",
@@ -183,7 +168,7 @@ def start(rest: list[str], decision: core_guard.Decision, config_dir: Path) -> s
         # running on would look unsandboxed while being half so. Whatever
         # ``on_unavailable`` says, stop.
         _kill_broker(rt)
-        core_guard.emit_startup_error(
+        startup.emit_startup_error(
             f"iCode: the sandbox failed after confining this process: {exc}\n",
             as_json=decision.json_stderr,
             code="sandbox_failed_after_confine",
@@ -199,3 +184,4 @@ def _kill_broker(rt: sandbox_client.Runtime) -> None:
     if rt.broker_pid():
         with contextlib.suppress(OSError):
             os.kill(rt.broker_pid(), cast(Any, signal).SIGKILL)
+    rt.close_control()

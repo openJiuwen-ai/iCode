@@ -37,9 +37,9 @@ def is_confined() -> bool:
 
 def controlling_terminal() -> contextlib.AbstractContextManager[None]:
     """Keep the installed broker's terminal handoff when a test resets logical policy."""
-    from icode_sandbox import client as sandbox_client
+    from chrys.foundation.sandbox.process import launch
 
-    return sandbox_client.controlling_terminal()
+    return launch.controlling_terminal()
 
 
 def wanted(config: object) -> bool:
@@ -61,9 +61,9 @@ def confine_this_process() -> None:
     global _confined
 
     from chrys.foundation.platform import conventional_config_dir
-    from icode_sandbox import client as sandbox_client
-    from icode_sandbox import patches
-    from icode_sandbox.runtime import confine
+    from chrys.foundation.sandbox.process import client as sandbox_client
+    from chrys.foundation.sandbox.process import patches
+    from chrys.foundation.sandbox.process.runtime import confine
 
     ok, mechanism = confine.available()
     if not ok:

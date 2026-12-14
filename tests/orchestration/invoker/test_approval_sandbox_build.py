@@ -11,13 +11,13 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from chrys.foundation import guard
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
 from chrys.orchestration.invoker.resources import Conversation, PreparedClosed
 from chrys.orchestration.invoker.runtime import ApprovalInputs, create_approval
 from chrys.service.approval.policy import ApprovalPolicy
 from chrys.service.profiles.agents.schema import ApprovalConfig
+from chrys.service.sandbox import tool_calls
 from tests.service.agent_middleware.test_approval import _ctx
 
 
@@ -30,11 +30,10 @@ async def test_shared_build_preserves_resolved_roots_sandbox_policy_and_owned_cl
     archive = tmp_path / "archive"
     workspace.mkdir()
     archive.mkdir()
-    calls = create_autospec(guard.ToolCalls, instance=True, spec_set=True)
-    backend = create_autospec(guard.Guard, instance=True, spec_set=True)
-    hosts: list[guard.ToolCallHost] = []
+    calls = create_autospec(tool_calls.ToolCalls, instance=True, spec_set=True)
+    hosts: list[tool_calls.ToolCallHost] = []
 
-    def attach(host: guard.ToolCallHost) -> guard.ToolCalls:
+    def attach(host: tool_calls.ToolCallHost) -> tool_calls.ToolCalls:
         hosts.append(host)
         # The backend sees the final roots when it is constructed, not only later.
         assert host.workspace_roots == [str(workspace.resolve())]
@@ -44,9 +43,8 @@ async def test_shared_build_preserves_resolved_roots_sandbox_policy_and_owned_cl
     async def proceed(_context: Any, next_call: Callable[[], Awaitable[None]]) -> None:
         await next_call()
 
-    backend.tool_calls.side_effect = attach
     calls.run.side_effect = proceed
-    monkeypatch.setattr(guard, "_current", backend)
+    monkeypatch.setattr(tool_calls, "attach", attach)
     inputs = ApprovalInputs(
         approval_policy=ApprovalPolicy(ApprovalConfig(default="skip")),
         event_bus=EventBus(),

@@ -20,7 +20,7 @@ from tests.support.ci import CI_LINUX_ONLY
 
 from .conftest import Sandbox, needs_kernel
 
-PACKAGE = Path(__file__).resolve().parents[3] / "packages" / "icode-sandbox" / "src" / "icode_sandbox"
+PACKAGE = Path(__file__).resolve().parents[3] / "src" / "chrys" / "foundation" / "sandbox" / "process"
 
 ACCOUNTED = {
     "patches.py _original_listdir": "lists the folder fd a confined helper opened and passed back: the kernel already decided",
@@ -86,7 +86,7 @@ def test_a_failure_after_confining_stops_icode_even_with_warn(tmp_path: Path) ->
     code = (
         "import sys\n"
         "from pathlib import Path\n"
-        "from icode_sandbox import bootstrap, patches\n"
+        "from chrys.foundation.sandbox.process import bootstrap, patches\n"
         "def broken():\n"
         "    raise RuntimeError('hooks would not install')\n"
         "patches.install = broken\n"
@@ -124,7 +124,7 @@ def test_the_inherited_marker_alone_is_not_believed(tmp_path: Path) -> None:
     code = (
         "import pathlib, sys\n"
         "from chrys.foundation import guard\n"
-        "from icode_sandbox import bootstrap, client\n"
+        "from chrys.foundation.sandbox.process import bootstrap, client\n"
         "rest, decision = guard.decide(['run'], pathlib.Path(sys.argv[1]), env={'CHRYS_FILE_SANDBOX': '0'})\n"
         "st = bootstrap.start(rest, decision, pathlib.Path(sys.argv[1]))\n"
         "print(st.state, st.inherited)\n"

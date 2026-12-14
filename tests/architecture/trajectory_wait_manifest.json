@@ -60,11 +60,6 @@
         ["queue", "await self._queue.get()", "unresolved"]
       ]
     },
-    "chrys.foundation.guard": {
-      "_NoToolCalls.run": [
-        ["awaitable", "await proceed()", "unresolved"]
-      ]
-    },
     "chrys.foundation.models.execution_validity": {
       "CommitTaskGroup.drain": [
         ["shield", "await asyncio.shield(task)", "unresolved"]
@@ -206,6 +201,25 @@
         ["awaitable", "await attempt_fn()", "unresolved"],
         ["awaitable", "await self._publish_retry(err_msg, retry_attempt, retry_max_attempts, delay, last_exc)", "unresolved"],
         ["awaitable", "await self._sleep(delay)", "unresolved"]
+      ]
+    },
+    "chrys.foundation.sandbox.process.client": {
+      "Runtime.start_broker": [
+        ["subprocess", "proc.wait()", "unresolved"]
+      ]
+    },
+    "chrys.foundation.sandbox.process.launch": {
+      "_exec_status.check": [
+        ["awaitable", "await asyncio.get_running_loop().sock_recv(reader, 1)", "unresolved"]
+      ]
+    },
+    "chrys.foundation.sandbox.process.runtime.broker": {
+      "Broker._reap_helper": [
+        ["subprocess", "proc.wait()", "unresolved"]
+      ],
+      "Broker._run_slot": [
+        ["subprocess", "proc.wait()", "unresolved"],
+        ["subprocess", "proc.wait()", "unresolved"]
       ]
     },
     "chrys.foundation.trajectory.writer": {
@@ -5820,6 +5834,30 @@
         ["async_context", "async with _new_client(**kwargs)", "unresolved"]
       ]
     },
+    "chrys.service.sandbox.process_calls": {
+      "SandboxToolCalls._admit": [
+        ["awaitable", "await host.ask(context, path=blocked.path, tool_name=tool_name, kind=kind, intent=f'Allow {verb} {blocked.path} (outside the workspace)', offer=offer)", "unresolved"],
+        ["wrapper", "await self._apply_answer(scope, blocked.path, remember, access, offer, validity)", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._apply_answer"]
+      ],
+      "SandboxToolCalls._apply_answer": [
+        ["sleep", "await asyncio.sleep(min(0.05, remaining))", "unresolved"]
+      ],
+      "SandboxToolCalls._grant_mentions": [
+        ["thread_pool", "await asyncio.to_thread(sandbox_reads.mentioned_paths, messages, host.workspace_cwd)", "unresolved"]
+      ],
+      "SandboxToolCalls._report": [
+        ["awaitable", "await host.publish(SandboxAccessDenied(session_id=host.session_id, path=denial.path, tool=tool, outcome=denial.outcome, access=denial.access, tool_call_id=call_id))", "unresolved"]
+      ],
+      "SandboxToolCalls.run": [
+        ["thread_pool", "await asyncio.to_thread(sandbox_reads.candidate_paths, tool_kind, context.arguments, host.workspace_cwd)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(sandbox_reads.write_targets, tool_kind, context.arguments, host.workspace_cwd)", "unresolved"],
+        ["wrapper", "await self._grant_mentions(scope, tool_name, validity)", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._grant_mentions"],
+        ["wrapper", "await self._admit(context, scope, blocked, tool_name, call_grants, validity)", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._admit"],
+        ["wrapper", "await self._admit(context, scope, blocked, tool_name, call_grants, validity, access='write')", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._admit"],
+        ["awaitable", "await proceed()", "unresolved"],
+        ["wrapper", "await self._report(tuple(denials), tool_name, call_id)", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._report"]
+      ]
+    },
     "chrys.service.sandbox.runtime_hold": {
       "RuntimeHold.release": [
         ["wrapper", "await release_external_sandboxes()", "unresolved", "chrys.service.sandbox.backend.release_external_sandboxes"],
@@ -5925,6 +5963,11 @@
         ["wrapper", "await _shutdown(unless)", "unresolved", "chrys.service.sandbox.supervisor._shutdown"]
       ]
     },
+    "chrys.service.sandbox.tool_calls": {
+      "_NoToolCalls.run": [
+        ["awaitable", "await proceed()", "unresolved"]
+      ]
+    },
     "chrys.service.session.persistence": {
       "SessionPersistence.delete_session": [
         ["awaitable", "await self._state_store.delete_session(session_id, allow_active=allow_active)", "unresolved"]
@@ -6010,7 +6053,7 @@
         ["wrapper", "await self._run_skill_script_chrys(self._skills, skill_name, script_name, args, arguments, cwd, max_tokens)", "unresolved", "chrys.service.skills.provider.ChrysSkillsProvider._run_skill_script_chrys"]
       ],
       "ChrysSkillsProvider._read_skill_resource": [
-        ["thread_pool", "await asyncio.to_thread(is_contained_skill_path, resource.full_path, skill.path)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(checked_skill_resource_path, resource.full_path, skill.path)", "unresolved"],
         ["awaitable", "await resource.read()", "unresolved"]
       ],
       "ChrysSkillsProvider._reload": [

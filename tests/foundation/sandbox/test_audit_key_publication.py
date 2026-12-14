@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from icode_sandbox import client
+from chrys.foundation.sandbox.process import client
 from tests.support.secure_files import plant_owner_only_bytes
 
 

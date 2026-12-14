@@ -15,12 +15,13 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, SandboxAccessDenied
 from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
+from chrys.foundation.sandbox.process import client, reads
+from chrys.foundation.sandbox.process.grants import GrantAccess, GrantStore, GrantStoreBusy
+from chrys.foundation.sandbox.process.guard import GUARD
+from chrys.foundation.util.lock import FileLock
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalPolicy
 from chrys.service.profiles.agents.schema import ApprovalConfig
-from icode_sandbox import client, reads
-from icode_sandbox.grants import GrantAccess, GrantStore
-from icode_sandbox.guard import GUARD
 from tests.service.agent_middleware.test_approval import _ctx
 
 from .test_event_table import home as home
@@ -152,8 +153,57 @@ async def test_cancellation_after_accepted_grant_cleans_call_grants_and_keeps_du
         await mw.close()
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_contended_grant_yields_and_rechecks_the_original_pass(rt, home, monkeypatch, cancel):
+    mw, bus, latch = _middleware(rt, home, monkeypatch)
+    state = home / "config" / "sandbox"
+    state.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(state / "workdirs.json.lock")
+    original = reads.apply_answer
+    events = []
+
+    def resume():
+        events.append("released")
+        if cancel:
+            latch.invalidate("cancelled_while_waiting")
+            fresh = ExecutionValidityLatch()
+            mw.bind_pass(PassExecutionBinding(validity=fresh.validity, pass_handle=fresh.pass_handle))
+        lock.release()
+
+    def apply(*args):
+        events.append("attempt")
+        try:
+            return original(*args)
+        except GrantStoreBusy:
+            asyncio.get_running_loop().call_soon(resume)
+            raise
+
+    async def reply(request):
+        await bus.publish(
+            ApprovalResponse(request_id=request.request_id, approved=True, remember_choice="EXACT_WORKDIR")
+        )
+
+    async def run():
+        events.append("ran")
+
+    await bus.subscribe(ApprovalRequest, reply)
+    monkeypatch.setattr(reads, "apply_answer", apply)
+    ctx = _ctx("read_file", "filesystem.read", {"path": str(home / "other" / "f.txt")})
+    try:
+        with lock:
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await mw.process(ctx, run)
+            else:
+                await mw.process(ctx, run)
+        assert events == ["attempt", "released"] + ([] if cancel else ["attempt", "ran"])
+        assert len(GrantStore(state).list_persisted()) == (0 if cancel else 1)
+    finally:
+        await mw.close()
+
+
 @pytest.mark.parametrize("choice", ["EXACT_WORKDIR", "EXACT_SESSION"])
-@pytest.mark.parametrize("failure", ["read", "write"])
+@pytest.mark.parametrize("failure", ["read", "write", "busy"])
 async def test_failed_remember_reports_error_and_stops_tool(rt, home, monkeypatch, choice, failure):
     mw, bus, _ = _middleware(rt, home, monkeypatch)
     errors = []
@@ -162,6 +212,15 @@ async def test_failed_remember_reports_error_and_stops_tool(rt, home, monkeypatc
     path.parent.mkdir(parents=True, exist_ok=True)
     if failure == "read":
         path.write_bytes(b'{"grants": [')
+    elif failure == "busy":
+        from chrys.service.sandbox import process_calls
+
+        monkeypatch.setattr(process_calls, "_GRANT_WAIT_SECONDS", 0)
+
+        def busy(_):
+            raise GrantStoreBusy
+
+        monkeypatch.setattr(rt.grants, "_file_lock", busy)
     else:
 
         def fail_write(*_args):

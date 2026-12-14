@@ -13,12 +13,14 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 from tests.support.ci import CI_LINUX_ONLY
 
 from .conftest import Sandbox, needs_kernel
 from .test_tools_and_attacks import TOOLS
 
-SANDBOX = Path(__file__).resolve().parents[3] / "packages" / "icode-sandbox" / "src" / "icode_sandbox"
+SANDBOX = Path(__file__).resolve().parents[3] / "src" / "chrys" / "foundation" / "sandbox" / "process"
 LOADER_MODULES = ("chrys.foundation.config.settings_store", "chrys.foundation.config.process_settings")
 
 
@@ -35,23 +37,29 @@ def test_sandbox_policy_does_not_read_reloadable_settings_directly() -> None:
 
 
 @needs_kernel
-def test_after_a_settings_reload_the_sandbox_is_still_on_and_as_narrow(sandbox: Sandbox) -> None:
+@pytest.mark.parametrize("flags", [(), ("--sandbox",)], ids=["settings", "cli"])
+def test_after_a_settings_reload_the_sandbox_is_still_on_and_as_narrow(
+    sandbox: Sandbox, flags: tuple[str, ...]
+) -> None:
     # The loader and sandbox must use the same isolated config, never the developer's home.
     (sandbox.root / ".chrys").symlink_to(sandbox.root / "config", target_is_directory=True)
+    (sandbox.root / "config" / "settings.yaml").write_text("sandbox.files.enabled: true\n", encoding="utf-8")
     r = sandbox.run(
         TOOLS
         + """
 import yaml
 from chrys.foundation.config.process_env import freeze_process_env
 from chrys.foundation.config.settings_store import load_settings
-from icode_sandbox import client as sandbox_client
+from chrys.foundation.sandbox.process import client as sandbox_client
 
 before = sandbox_client.status().state
 with open(os.path.join(CONFIG, "settings.yaml"), "w", encoding="utf-8") as stream:
     yaml.safe_dump({"sandbox.files.enabled": False, "sandbox.files.commands.allow_paths": OTHER}, stream)
 freeze_process_env()
 loaded = load_settings(manual_reload=True)
-assert loaded.settings.sandbox_files_enabled is False
+# An explicit CLI switch survives reload. A file-only launch sees the
+# new setting, but the current runtime remains active in either case.
+results["loaded"] = {"ok": True, "value": loaded.settings.sandbox_files_enabled}
 assert loaded.settings.sandbox_files_commands_allow_paths == OTHER
 
 async def scenario():
@@ -60,7 +68,9 @@ async def scenario():
 run(scenario)
 results["state"] = {"ok": True, "value": [before, sandbox_client.status().state]}
 """,
+        flags=flags,
         env={"HOME": str(sandbox.root), "USERPROFILE": str(sandbox.root), "APPDATA": str(sandbox.root)},
     )
+    assert r["loaded"]["value"] is bool(flags)
     assert r["state"]["value"] == ["active", "active"], r["state"]
     assert "OTHER" not in r["cat other"]["value"], r["cat other"]

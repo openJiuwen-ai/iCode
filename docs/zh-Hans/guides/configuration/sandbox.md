@@ -4,6 +4,12 @@
 
 沙箱默认关闭。此时 Shell 命令直接在宿主机运行，支持[实时输出和后台执行](./tools.md#在后台继续运行的命令)。
 
+按 **F10** 打开**安全管控 → 沙箱**，或输入 `/settings safety`。选择**关闭**、**process · 文件和命令**（macOS、Linux）或 **jiuwenbox · 仅 Shell 命令**（Linux），确认后保存到用户设置。切换后端或更改 process 开关需要重启 iCode。同一 jiuwenbox 后端的开关会在关闭设置后重载，正在执行的回合会先结束。启动参数、环境变量或工作目录控制沙箱时，选择框为只读。底栏盾牌只反映当前进程的文件访问保护。
+
+重启前选择**关闭**会取消尚未生效的后端切换，原后端仍按自身的重载或重启规则关闭。
+
+手动修改配置文件后，执行 `/reload`。F10 会显示下次启动时的选择，底栏仍显示当前进程的状态。
+
 ```yaml
 sandbox:
   enabled: true
@@ -35,13 +41,19 @@ process 后端的路径授权只允许访问该路径，不等于批准工具操
 
 `CHRYS_SANDBOX_BACKEND`、`CHRYS_SANDBOX_ENABLED` 优先于文件中的公共设置。`--sandbox`、`--no-sandbox` 和 `CHRYS_FILE_SANDBOX` 仍只控制 process，不会启用或关闭 jiuwenbox。显式 `--no-sandbox` 或 `CHRYS_FILE_SANDBOX=0` 会在启动和运行时加载中覆盖旧的 `sandbox.files.enabled: true`，包括新终端窗口。不要把 process 请求与已启用的 jiuwenbox 混用。只有用户文件和环境变量均未指定公共后端或公共开关时，工作目录的旧配置才可请求 process 保护；显式关闭也属于用户选择，项目不能覆盖，更不能削弱用户已有要求。
 
+jiuwenbox 已关闭时，可用 `--sandbox` 或 `CHRYS_FILE_SANDBOX=1` 临时选择 process，配置文件保持不变。执行 `icode -s ID` 恢复会话时，TUI 按目标会话的主工作目录读取沙箱配置。
+
 更换实际选中的后端必须重启，包括通过旧开关切换。重启之前，原后端及其启用状态会一起保留。process 的启用和关闭也必须重启，因为运行中进程的限制无法解除。保持 jiuwenbox 后端不变时，沿用其已有的智能体重载行为。继承了进程限制的子进程也不能启动 jiuwenbox（含远程服务）；切换时应启动一个新的、未受限的 iCode 进程。
 
 后端更换或冲突时，原后端及启用状态保留至重启。对于同一个 jiuwenbox 后端，非法的 `sandbox.enabled` 会拒绝后续 Shell 命令，直到重载有效值；不会悄悄关闭保护。新终端窗口会保留通过环境变量选择的 jiuwenbox 后端及启用状态，即使终端宿主不继承原进程环境。
 
-通过 `/fork` 在新终端打开的会话会继承原会话的沙箱后端和启用状态。切换模型或工作目录会保留这一选择。若要在派生会话中更改同一 jiuwenbox 后端的启用状态，请修改用户 `settings.yaml` 中的 `sandbox.enabled`，然后执行 `/reload`。如果原会话通过 `--sandbox` 或 `--no-sandbox` 显式指定了进程沙箱的开关，新窗口执行 `/reload` 后仍保留该选择。配置文件中对进程沙箱开关的更改需要重启后才能生效。
+通过 `/fork` 在新终端打开的会话会继承原会话的沙箱后端和启用状态。切换模型或工作目录会保留这一选择。F10 会将继承的选项标为只读。执行 `/reload` 可重新读取配置文件。若要在派生会话中更改同一 jiuwenbox 后端的启用状态，请修改用户 `settings.yaml` 中的 `sandbox.enabled`，然后执行 `/reload`。如果原会话通过 `--sandbox` 或 `--no-sandbox` 显式指定了进程沙箱的开关，新窗口执行 `/reload` 后仍保留该选择。配置文件中对进程沙箱开关的更改需要重启后才能生效。
+
+“复制恢复命令”会在 process 已开启时带上 `--sandbox`，也会保留显式指定的 `--no-sandbox`。命令启动时会重新读取目标终端的环境变量和配置。若目标终端已启用 jiuwenbox，请去掉 `--sandbox` 以使用 jiuwenbox 恢复会话。`--no-sandbox` 只会关闭 process。需要完整继承当前后端选择时，请使用“在新窗口中打开”或“在新标签页打开”。
 
 `icode sandbox status --json` 报告所选后端、保护范围及下次启动开关。process 会通过一次性子进程检查真实隔离，但不表示检查进程或其他会话已经受保护。jiuwenbox 返回 `works: null`：状态查询不会启动或连接服务，真实可用性在执行 Shell 时验证。`grants` 和 `probe` 只检查 process 后端。
+
+`icode sandbox probe --json` 完成检查后返回包含 `checks` 的报告。无法生成报告时，返回包含 `code` 和 `error` 的对象。检查通过时退出码为 0，平台不支持时为 2，其他失败为 1。
 
 后端切换等待重启时，运行中的沙箱完整保留当前配置：后端、开关、URL、令牌、网络策略和校验状态。其他可重载设置仍正常生效。同一 jiuwenbox 后端的连接和网络配置仍可重载。
 

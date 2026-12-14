@@ -9,6 +9,7 @@ pin the bookkeeping that the real-kernel tests then exercise.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -17,10 +18,10 @@ import pytest
 
 from chrys.foundation import guard
 from chrys.foundation.platform import files
-from icode_sandbox import client, policy, reads
-from icode_sandbox.grants import GrantKind
-from icode_sandbox.guard import GUARD
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process import client, policy, reads
+from chrys.foundation.sandbox.process.grants import GrantKind
+from chrys.foundation.sandbox.process.guard import GUARD
+from chrys.foundation.sandbox.process.runtime import confine
 from tests.support.symlinks import symlink_or_skip
 
 
@@ -43,6 +44,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (root / name).mkdir()
     (root / "other" / "f.txt").write_text("x", encoding="utf-8")
     (root / "other" / "g.txt").write_text("y", encoding="utf-8")
+    # Starting a broker freezes HOME in place. Keep that snapshot local
+    # to the fixture just like the environment it came from.
+    monkeypatch.setattr(policy, "_frozen_home", [])
     monkeypatch.setenv("HOME", str(root))
     monkeypatch.setattr(policy, "private_roots", lambda: [str(root)])
     monkeypatch.setattr(policy, "is_private", lambda p: confine.is_within(p, str(root)))
@@ -80,6 +84,28 @@ def _helper(rt: client.Runtime, scope: policy.Scope) -> _Helper:
         helper.scratch_dropped = True
         helper.paths = frozenset(helper.paths - (set(rt.write_set(scope)) - set(access.paths())))
     return helper
+
+
+def test_scoped_io_checks_the_floor_once_per_operation(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scope = _scope(home, "ws")
+    rt._scope_helper(scope)  # Warm the write policy before counting read checks.
+    monkeypatch.setattr(_Helper, "request", lambda self, message: 42, raising=False)
+    calls = 0
+
+    def floor(extra):
+        nonlocal calls
+        calls += 1
+        return [str(home / ("other" if calls <= 2 else "ws"))]
+
+    monkeypatch.setattr(policy, "floor", floor)
+    assert rt.opendir_scoped(scope, str(home / "ws")) == 42
+    assert calls == 1
+    assert rt.open_scoped(scope, str(home / "ws" / "input"), os.O_RDONLY) == 42
+    assert calls == 2
+    with pytest.raises(client.SandboxDenied):
+        rt.opendir_scoped(scope, str(home / "ws"))
 
 
 def test_session_start_sets_the_workspace(rt: client.Runtime, home: Path) -> None:
@@ -218,6 +244,13 @@ def test_redacted_logs_keep_paths_out_and_digests_stable(home: Path) -> None:
     assert key.st_mode & 0o077 == 0
     again = client.Runtime(config_dir=home / "config", settings=settings)
     assert again.logged_path(str(home / "other")) == digest
+
+
+def test_audit_preserves_undecodable_filename_bytes(rt: client.Runtime) -> None:
+    path = "/workspace/文件-\udcff"
+    rt.record_denial(path, "s1", "read_file", "refused")
+    record = json.loads(rt.audit_path.read_text(encoding="utf-8"))
+    assert record["path"] == path
 
 
 def test_logs_hold_paths_when_redaction_is_off(rt: client.Runtime, home: Path) -> None:
@@ -378,7 +411,7 @@ def test_rollback_scope_retires_only_its_own_resources(
 
 
 def test_public_read_denial_is_reported_without_a_preflight(rt, home, monkeypatch, tmp_path_factory):
-    from icode_sandbox import patches
+    from chrys.foundation.sandbox.process import patches
 
     monkeypatch.setattr(client, "_runtime", rt)
     path = confine.real(str(tmp_path_factory.mktemp("public")))

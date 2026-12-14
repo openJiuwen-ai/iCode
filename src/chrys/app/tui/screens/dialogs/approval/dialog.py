@@ -29,7 +29,7 @@ from chrys.app.tui.widgets import Checkbox, ChrysLoadingIndicator, EnhancedTextA
 from chrys.app.tui.widgets.text_area import NEWLINE_SHORTCUT_KEYS
 from chrys.app.tui.widgets.value_box import VALUE_DISPLAY_MAX_CHARS, ValueText, shown_line, value_box
 from chrys.foundation.i18n import MessageDef, msg
-from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_block
+from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_block, sanitize_legacy_scalar
 from chrys.foundation.models.approval_reuse import ApprovalReuseOffer, ReuseChoice
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE, KIND_SHELL
 
@@ -267,6 +267,8 @@ class ApprovalDialog(
         verdict: JudgeVerdict | None = None,
     ) -> None:
         self._ready_callbacks: list[Callable[[], None]] = []
+        if reuse_offer and reuse_offer.kind in _SANDBOX_OFFERS and not reuse_offer.targets:
+            reuse_offer = None
         self._reuse_offer = reuse_offer
         self.remember_choice: ReuseChoice = ""
         self._tool_name = tool_name
@@ -409,6 +411,9 @@ class ApprovalDialog(
                 yield Static(Text(render_str(localizer, _REUSE_ONCE_HINT.bind()), style="dim"), id="reuse-once-hint")
             with VerticalGroup(id="reuse-options") as options:
                 options.display = False
+                if offer.kind in _SANDBOX_OFFERS:
+                    folder = mark_hidden_format(sanitize_legacy_scalar(offer.targets[0]))
+                    yield Static(Text(folder, style="bold"), id="reuse-folder")
                 with _ReuseScope(id="reuse-scope", compact=True):
                     if offer.kind in _SANDBOX_OFFERS:
                         yield _ApprovalRadioButton(
@@ -447,6 +452,8 @@ class ApprovalDialog(
     @on(Checkbox.Changed, "#reuse-remember")
     def _on_reuse_remember_changed(self, event: Checkbox.Changed) -> None:
         self.query_one("#reuse-options").display = event.value
+        if self._reuse_offer is not None and self._reuse_offer.kind in _SANDBOX_OFFERS:
+            self.query_one("#reuse-once-hint").display = not event.value
         if not event.value and self._reuse_offer is not None and self._reuse_offer.prefix:
             # Opting out must not leave a broader hidden permission selected.
             self.query_one("#reuse-extra-args", Checkbox).value = False

@@ -127,7 +127,7 @@ from chrys.orchestration.session_host import ChrysSessionHost
 from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.llm.mock import MockChatClient
 from chrys.service.profiles.agents.schema import MemoryConfig
-from icode_sandbox import client
+from chrys.foundation.sandbox.process import client
 
 _enable_sandbox(["--sandbox"])
 start = bootstrap_runtime(workdir=Path.cwd(), setup_telemetry=False)
@@ -171,6 +171,22 @@ async def exercise(patch):
 with pytest.MonkeyPatch.context() as patch:
     asyncio.run(exercise(patch))
 """
+
+
+@pytest.mark.parametrize("name", ["pyproject.toml", "custom.toml"])
+def test_linked_ancestor_config_is_readable_by_main_and_commands(sandbox: Sandbox, name: str) -> None:
+    target = sandbox.root / "dotfiles" / name
+    target.parent.mkdir()
+    target.write_text("shared", encoding="utf-8")
+    (sandbox.root / "pyproject.toml").symlink_to(target.relative_to(sandbox.root))
+    result = sandbox.run(r"""
+config = os.path.join(ROOT, "pyproject.toml")
+check("main", lambda: open(config).read())
+check("child", lambda: cat(config))
+results["writes"] = list(RT._service().writes)
+""")
+    assert result["main"] == result["child"] == {"ok": True, "value": "shared"}, result
+    assert str(target) not in result["writes"]
 
 
 @pytest.mark.parametrize("kind", ["hardlink", "extra"])

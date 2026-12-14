@@ -137,6 +137,7 @@ from chrys.app.tui.widgets.chrome.input_bar import (
 )
 from chrys.app.tui.widgets.chrome.prompt_card import PromptCard
 from chrys.app.tui.widgets.chrome.prompt_draft import ExpandedDraft, expand_draft
+from chrys.app.tui.widgets.chrome.sandbox_indicator import SandboxIndicator
 from chrys.app.tui.widgets.chrome.status_bar import STATUS_RESUMING, StatusBar
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.app.tui.widgets.editor import MESSAGE_EDITOR_MAX_CHARACTERS, EditorBufferSnapshot, EditorMode
@@ -1441,12 +1442,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # while a hook it shows runs.
         with Horizontal(id="footer-row"):
             yield footer
-            if (indicator := guard.current().indicator()) is not None:
-                yield indicator
-            elif guard.status().requested and guard.status().state == "inactive":
-                from chrys.app.tui.widgets.chrome.sandbox_warning import SandboxWarning
-
-                yield SandboxWarning(locale_controller=self._locale_controller)
+            if guard.status().requested:
+                yield SandboxIndicator()
             yield HookIndicator(locale_controller=self._locale_controller)
 
     async def _load_sub_agent_transcript(self, log_file: str) -> PersistedSubAgentTranscript | None:

@@ -34,7 +34,7 @@ def test_empty_workdir_matches_actual_cli_restore(monkeypatch, tmp_path, capsys,
     roots = app._sandbox_launch_roots(argv)
     assert app._sandbox_launch_roots(["run", "-s", selector]) == [str(saved)]
     # Kernel confinement belongs in isolated child-process tests, never this pytest worker.
-    monkeypatch.setattr(guard, "_load_plugin", _unavailable)
+    monkeypatch.setattr(guard, "_load_process_guard", _unavailable)
     monkeypatch.setattr(sys, "argv", ["icode", *argv])
     assert app.main() == 0, capsys.readouterr()
     restored = JsonFileStateStore(sessions).resolve_startup_session_sync(_SESSION)

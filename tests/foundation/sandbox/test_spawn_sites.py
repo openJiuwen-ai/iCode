@@ -17,7 +17,6 @@ from pathlib import Path
 from tests.support.ci import CI_LINUX_ONLY
 
 SRC = Path(__file__).resolve().parents[3] / "src" / "chrys"
-PACKAGE = Path(__file__).resolve().parents[3] / "packages" / "icode-sandbox" / "src" / "icode_sandbox"
 
 OS_SPAWNERS = {
     "fork",
@@ -32,8 +31,8 @@ MODULE_SPAWNERS = {("pty", "fork"), ("pty", "spawn"), ("_posixsubprocess", "fork
 FORBIDDEN_IMPORTS = {"multiprocessing", "_posixsubprocess"}
 
 ACCOUNTED = {
-    ("icode_sandbox/runtime/trampoline.py", "os.execve"): "the sandbox's own launcher, already confined",
-    ("icode_sandbox/runtime/trampoline.py", "os.execvpe"): "the sandbox's own launcher, already confined",
+    ("foundation/sandbox/process/runtime/trampoline.py", "os.execve"): "the sandbox's own launcher, already confined",
+    ("foundation/sandbox/process/runtime/trampoline.py", "os.execvpe"): "the sandbox's own launcher, already confined",
     ("foundation/platform/process.py", "CreateProcessW"): "Windows only; the sandbox does not run there yet",
     ("app/tui/terminal/pty_process.py", "pty.spawn"): "Windows ConPTY (pywinpty); not run there yet",
 }
@@ -67,7 +66,6 @@ def spawn_sites(root: Path = SRC) -> dict[str, list[str]]:
 @CI_LINUX_ONLY
 def test_every_way_to_start_a_program_is_accounted_for() -> None:
     found = {(path, call) for path, calls in spawn_sites().items() for call in calls}
-    found |= {(f"icode_sandbox/{path}", call) for path, calls in spawn_sites(PACKAGE).items() for call in calls}
     assert set(ACCOUNTED) <= found, f"no longer starts programs, drop it: {set(ACCOUNTED) - found}"
     unknown = sorted(found - set(ACCOUNTED))
     assert not unknown, f"starts a program without subprocess.Popen, so unconfined: {unknown}"
@@ -92,6 +90,7 @@ UNHOOKED_FILE_CALLS = {
 NATIVE_RENAME_HELPERS = {"publish_file_no_replace", "atomic_create_text"}
 
 ACCOUNTED_FILE_CALLS = {
+    ("foundation/sandbox/process/client.py", "publish_file_no_replace"): "audit key in the user config directory",
     ("foundation/platform/files.py", "libc.renamex_np"): "publish_file_no_replace, below",
     ("foundation/platform/files.py", "libc.renameat2"): "publish_file_no_replace, below",
     ("foundation/platform/files.py", "publish_file_no_replace"): "its own definition and atomic create",

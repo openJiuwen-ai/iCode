@@ -1,46 +1,27 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The footer's sandbox status and warning indicator, in the real app.
-
-The process under test is not confined: the sandbox status is set directly,
-the way ``icode_sandbox/bootstrap.py`` leaves it.
-"""
+"""The native footer reflects the process guard without importing its backend."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from chrys.app.tui.widgets.chrome.sandbox_indicator import SandboxIndicator
 from chrys.foundation import guard as core_guard
 from chrys.foundation.events.bus import EventBus
-from icode_sandbox import client as sandbox_client
-from icode_sandbox.guard import GUARD
-from icode_sandbox.tui.indicator import SandboxIndicator
 from tests.support.waiting import wait_for
 
 from .test_hook_indicator_flow import _frame, _make_app, _ready
 
 
-@pytest.fixture
-def sandbox_status() -> Iterator[None]:
-    """Shows a made-up status; under ``CHRYS_TEST_SANDBOX`` the live runtime comes back afterwards."""
-    live, saved, installed = sandbox_client.runtime(), sandbox_client.status(), core_guard.current()
-    yield
-    sandbox_client._set_runtime(live, saved)
-    core_guard.set_current(installed)
-
-
 def _set(state: str, *, requested: bool, reasons: list[str] | None = None) -> None:
-    sandbox_client._set_runtime(
-        None, sandbox_client.Status(state=state, requested=requested, mechanism="Seatbelt", reasons=reasons or [])
-    )
-    # iCode installs the package's guard only when the sandbox was asked for.
-    core_guard.set_current(GUARD if requested else core_guard._NoGuard())
+    status = core_guard.GuardStatus(state=state, requested=requested, mechanism="Seatbelt", reasons=reasons or [])
+    core_guard.set_current(core_guard._NoGuard(status))
 
 
-async def test_hidden_when_the_sandbox_is_off(tmp_path: Path, sandbox_status: None) -> None:
+async def test_hidden_when_the_sandbox_is_off(tmp_path: Path) -> None:
     _set("inactive", requested=False)
     app = _make_app(tmp_path, EventBus())
     async with app.run_test(size=(160, 40)) as pilot:
@@ -57,9 +38,7 @@ async def test_hidden_when_the_sandbox_is_off(tmp_path: Path, sandbox_status: No
         ("inactive", True, "Sandbox NOT active"),
     ],
 )
-async def test_every_requested_state_is_visible(
-    tmp_path: Path, sandbox_status: None, state: str, requested: bool, shown: str
-) -> None:
+async def test_every_requested_state_is_visible(tmp_path: Path, state: str, requested: bool, shown: str) -> None:
     _set(state, requested=requested, reasons=["probe"])
     app = _make_app(tmp_path, EventBus())
     async with app.run_test(size=(160, 40)) as pilot:
@@ -69,9 +48,7 @@ async def test_every_requested_state_is_visible(
         )
 
 
-async def test_indicator_explains_unavailable_sandbox_without_opening_a_panel(
-    tmp_path: Path, sandbox_status: None
-) -> None:
+async def test_indicator_explains_unavailable_sandbox_without_opening_a_panel(tmp_path: Path) -> None:
     reason = "Landlock is not available in this kernel"
     _set("inactive", requested=True, reasons=[reason])
     app = _make_app(tmp_path, EventBus())
@@ -85,7 +62,7 @@ async def test_indicator_explains_unavailable_sandbox_without_opening_a_panel(
         assert app.screen is main
 
 
-async def test_degraded_indicator_refreshes_on_language_change(tmp_path: Path, sandbox_status: None) -> None:
+async def test_degraded_indicator_refreshes_on_language_change(tmp_path: Path) -> None:
     _set("degraded", requested=True)
     app = _make_app(tmp_path, EventBus())
     async with app.run_test(size=(160, 40)) as pilot:

@@ -30,6 +30,7 @@ def main() -> None:
     from chrys.foundation import guard
     from chrys.foundation.config.settings import resolve_sessions_dir
     from chrys.foundation.platform import get_platform
+    from chrys.foundation.sandbox.process import client as sandbox_client
     from chrys.foundation.util.session_ids import session_short_id
     from chrys.orchestration.engine.build import builder
     from chrys.orchestration.session_host import ChrysSessionHost
@@ -37,7 +38,6 @@ def main() -> None:
     from chrys.service.profiles.agents.schema import ToolsConfig
     from chrys.service.state.store import JsonFileStateStore
     from chrys.service.workspaces.registry import WorkspaceRegistry
-    from icode_sandbox import client as sandbox_client
     from tests.orchestration import _session_host_helpers as helpers
     from tests.service.state._store_helpers import legacy_envelope
     from tests.support.secure_files import plant_owner_only_bytes

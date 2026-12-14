@@ -95,7 +95,7 @@ def test_helper_profile_forbids_exec_network_and_writes(tmp_path: Path) -> None:
     (allowed / "f").write_text("ok", encoding="utf-8")
     script = f"""
 import os, socket, subprocess, sys
-sys.path.insert(0, {str(Path(__file__).resolve().parents[3] / "packages" / "icode-sandbox" / "src" / "icode_sandbox" / "runtime")!r})
+sys.path.insert(0, {str(Path(__file__).resolve().parents[3] / "src" / "chrys" / "foundation" / "sandbox" / "process" / "runtime")!r})
 import confine
 confine.apply(confine.Profile(mode="only", allow=[{str(allowed)!r}]))
 out = {{}}
@@ -209,9 +209,9 @@ def test_self_check_failure_refuses_to_start(sandbox: Sandbox) -> None:
     script = """
 import sys
 from pathlib import Path
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process.runtime import confine
 confine.apply = lambda profile: None   # simulate a kernel that silently ignores the profile
-from icode_sandbox import bootstrap
+from chrys.foundation.sandbox.process import bootstrap
 bootstrap.install_at_startup(["--sandbox", "-C", sys.argv[1]], config_dir=Path(sys.argv[2]))
 print("STARTED")
 """
@@ -234,7 +234,7 @@ def test_linux_refuses_when_threads_already_run(sandbox: Sandbox) -> None:
 import sys, threading, time
 from pathlib import Path
 threading.Thread(target=time.sleep, args=(5,), daemon=True).start()
-from icode_sandbox import bootstrap
+from chrys.foundation.sandbox.process import bootstrap
 bootstrap.install_at_startup(["--sandbox", "-C", sys.argv[1]], config_dir=Path(sys.argv[2]))
 print("STARTED")
 """
@@ -253,9 +253,9 @@ def test_unavailable_with_warn_starts_unconfined_and_says_so(sandbox: Sandbox) -
     script = """
 import builtins, sys
 from pathlib import Path
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process.runtime import confine
 confine.available = lambda: (False, "simulated: no backend")
-from icode_sandbox import bootstrap, client
+from chrys.foundation.sandbox.process import bootstrap, client
 _, status = bootstrap.install_at_startup(["--sandbox", "-C", sys.argv[1]], config_dir=Path(sys.argv[2]))
 print(status.label(), client.runtime() is None, client.status_line())
 """
@@ -277,7 +277,7 @@ def test_off_means_untouched(sandbox: Sandbox) -> None:
 import builtins, io, os, subprocess, sys
 from pathlib import Path
 originals = (builtins.open, os.open, os.listdir, subprocess.Popen._execute_child)
-from icode_sandbox import bootstrap, client
+from chrys.foundation.sandbox.process import bootstrap, client
 _, status = bootstrap.install_at_startup(["--no-sandbox", "-C", sys.argv[1]], config_dir=Path(sys.argv[2]))
 same = originals == (builtins.open, os.open, os.listdir, subprocess.Popen._execute_child)
 kids = subprocess.run(["pgrep", "-P", str(os.getpid())], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.split()
@@ -296,12 +296,14 @@ print(status.label(), client.runtime() is None, same, len(kids) <= 1, open(sys.a
 def test_probe_reports_an_unsupported_platform(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from icode_sandbox import cli as sandbox_cli
-    from icode_sandbox.runtime import confine
+    from chrys.app.cli import sandbox as sandbox_cli
+    from chrys.foundation.sandbox.process.runtime import confine
 
     monkeypatch.setattr(confine, "available", lambda: (False, "simulated: no backend"))
     assert sandbox_cli._probe(type("Args", (), {"json": False})()) == 2
-    assert "not supported" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "not supported" in captured.err
+    assert not captured.out
 
 
 def test_sessions_are_isolated_from_each_other(sandbox: Sandbox) -> None:
@@ -331,7 +333,7 @@ check("released scope stops serving", lambda: "B" in RT._scope_helpers)
 def test_dev_alarm_names_a_bypassing_opener(sandbox: Sandbox) -> None:
     r = sandbox.run(
         """
-from icode_sandbox import patches
+from chrys.foundation.sandbox.process import patches
 scope = policy.Scope(key="alarm", roots=(WS,))
 with client.scoped(scope):
     check("managed", lambda: open(os.path.join(OTHER, "f.txt")).read())
@@ -355,7 +357,8 @@ os.chdir(gone)
 check("cwd in workspace", lambda: os.getcwd())
 shutil.rmtree(gone)
 check("cwd deleted", lambda: os.getcwd())
-check("paths", lambda: client.configured_program_paths("/bin/echo", [".", WS]))
+from chrys.foundation.sandbox.process import launch
+check("paths", lambda: launch.configured_program_paths("/bin/echo", [".", WS]))
 os.chdir(OTHER)   # absolute: must work although the old directory is gone
 check("cwd in private dir", lambda: os.getcwd())
 os.chdir("..")
@@ -386,7 +389,8 @@ from chrys.app.tui.terminal._pty_backend import kill_posix_process, prepare_chil
 import pty
 def spawn(code):
     master, slave = pty.openpty()
-    with client.controlling_terminal():
+    from chrys.foundation.sandbox.process import launch
+    with launch.controlling_terminal():
         proc = subprocess.Popen([sys.executable, "-c", code], stdin=slave, stdout=slave, stderr=slave,
                                 preexec_fn=partial(prepare_child_pty, slave))
     os.close(slave)

@@ -294,7 +294,7 @@ def test_a_workdir_asking_to_turn_it_off_is_told_no_at_startup(sandbox: Sandbox)
     (sandbox.ws / ".chrys" / "settings.yaml").write_text("sandbox.files.enabled: false\n", encoding="utf-8")
     script = f"""
 import pathlib
-from icode_sandbox import bootstrap, client
+from chrys.foundation.sandbox.process import bootstrap, client
 _, status = bootstrap.install_at_startup(["-C", {str(sandbox.ws)!r}], config_dir=pathlib.Path({str(config)!r}))
 print("STATE", status.label())
 try:

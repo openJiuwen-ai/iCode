@@ -24,6 +24,7 @@ from chrys.app.tui.screens.settings.layout import (
     tab_by_id,
 )
 from chrys.app.tui.screens.settings.panes.notifications import NotificationsPane
+from chrys.app.tui.screens.settings.panes.sandbox import SandboxRow
 from chrys.app.tui.screens.settings.panes.sessions import SessionRootRow
 from chrys.app.tui.screens.settings.rows import SettingRow, row_class_for
 from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
@@ -172,6 +173,8 @@ class SettingsDialog(BaseDialog[None]):
         from chrys.app.tui.app import ChrysApp
 
         spec = self._specs[row.key]
+        if row.key == "sandbox.backend":
+            return SandboxRow(spec, row, self._ports)
         if row.special is RowKind.SESSION_ROOT:
             return SessionRootRow(spec, row, self._ports)
         widget = row_class_for(spec, row)(spec, row, self._ports)

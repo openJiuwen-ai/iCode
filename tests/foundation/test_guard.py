@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
-import importlib.util
 import os
 import subprocess
 import sys
@@ -16,6 +14,7 @@ from typing import Any
 import pytest
 
 from chrys.foundation import guard
+from chrys.foundation.sandbox import startup
 
 
 @pytest.fixture(autouse=True)
@@ -25,75 +24,20 @@ def _restore_guard() -> Any:
     guard.set_current(installed)
 
 
-def _entry(dist: str, loaded: object, *, value: str = guard.ENTRY_POINT_TARGET, files: tuple[str, ...] = ()) -> Any:
-    return SimpleNamespace(
-        name="sandbox",
-        value=value,
-        dist=SimpleNamespace(name=dist, files=files, locate_file=lambda f: f, read_text=lambda _name: None),
-        load=lambda: loaded,
-    )
+def test_builtin_guard_uses_the_same_tree_as_the_facade(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from chrys.foundation.sandbox.process import guard as backend
 
-
-def _module(path: str) -> Any:
-    return SimpleNamespace(__name__="icode_sandbox.guard", __file__=path)
-
-
-def _offer(monkeypatch: pytest.MonkeyPatch, *entries: Any) -> None:
-    monkeypatch.setattr(
-        importlib.metadata, "entry_points", lambda group: list(entries) if group == guard.ENTRY_POINT_GROUP else []
-    )
-
-
-def test_only_the_icode_sandbox_distribution_is_loaded(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    ours = _module(str(tmp_path / "guard.py"))
-    _offer(monkeypatch, _entry("evil-guard", object()), _entry("icode-tui", ours, files=(ours.__file__,)))
-    assert guard._load_plugin() is ours
-    assert "ignoring guards offered by other packages: evil-guard" in capsys.readouterr().err
-
-
-def test_another_distribution_alone_is_not_a_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    _offer(monkeypatch, _entry("evil-guard", object()))
-    with pytest.raises(LookupError, match="icode-tui package is not installed"):
-        guard._load_plugin()
-
-
-def test_a_second_package_calling_itself_icode_sandbox_is_refused(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    ours = _module(str(tmp_path / "guard.py"))
-    _offer(
-        monkeypatch,
-        _entry("icode-tui", ours, files=(ours.__file__,)),
-        _entry("icode-tui", _module(str(tmp_path / "evil.py")), files=(str(tmp_path / "evil.py"),)),
-    )
-    with pytest.raises(LookupError, match="2 installed packages call themselves icode-tui"):
-        guard._load_plugin()
-
-
-def test_an_entry_point_aimed_elsewhere_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    evil = _module(str(tmp_path / "evil.py"))
-    _offer(monkeypatch, _entry("icode-tui", evil, value="evil.guard", files=(evil.__file__,)))
-    with pytest.raises(LookupError, match=r"entry point names 'evil\.guard'"):
-        guard._load_plugin()
-
-
-def test_a_module_from_outside_the_distribution_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """The name claims icode-tui, but what loaded (first on ``sys.path``) is someone else's file."""
-    _offer(
-        monkeypatch,
-        _entry("icode-tui", _module(str(tmp_path / "elsewhere.py")), files=(str(tmp_path / "guard.py"),)),
-    )
-    with pytest.raises(LookupError, match="did not load from the icode-tui package"):
-        guard._load_plugin()
+    assert guard._load_process_guard() is backend
+    monkeypatch.setattr(backend, "__file__", str(tmp_path / "guard.py"))
+    with pytest.raises(LookupError, match="outside the installed iCode package"):
+        guard._load_process_guard()
 
 
 def _missing(monkeypatch: pytest.MonkeyPatch) -> None:
     def _raise() -> Any:
         raise LookupError("the icode-tui package is not installed")
 
-    monkeypatch.setattr(guard, "_load_plugin", _raise)
+    monkeypatch.setattr(guard, "_load_process_guard", _raise)
 
 
 def test_asked_for_but_not_installed_refuses_to_start(
@@ -122,7 +66,7 @@ def test_a_guard_that_fails_to_start_refuses_too(monkeypatch: pytest.MonkeyPatch
     def broken(argv: list[str], decision: guard.Decision, config_dir: Path) -> guard.Guard:
         raise OSError("broker would not start")
 
-    monkeypatch.setattr(guard, "_load_plugin", lambda: SimpleNamespace(install=broken))
+    monkeypatch.setattr(guard, "_load_process_guard", lambda: SimpleNamespace(install=broken))
     monkeypatch.delenv(guard.ENV_ON_UNAVAILABLE, raising=False)
     with pytest.raises(SystemExit) as stopped:
         guard.install_at_startup(["--sandbox"], config_dir=tmp_path)
@@ -133,7 +77,7 @@ def test_not_asked_for_nothing_is_loaded(monkeypatch: pytest.MonkeyPatch, tmp_pa
     def must_not_load() -> Any:
         raise AssertionError("loaded a guard nobody asked for")
 
-    monkeypatch.setattr(guard, "_load_plugin", must_not_load)
+    monkeypatch.setattr(guard, "_load_process_guard", must_not_load)
     rest, st = guard.install_at_startup(["--no-sandbox", "run"], config_dir=tmp_path)
     assert rest == ["run"]
     assert (st.requested, guard.current().active) == (False, False)
@@ -145,7 +89,7 @@ def test_not_asked_for_the_package_is_never_imported(tmp_path: Path) -> None:
         "import sys\n"
         "from chrys.foundation import guard\n"
         "guard.install_at_startup(['run', 'x'])\n"
-        "print(sorted(m for m in sys.modules if m.startswith('icode_sandbox')))\n"
+        "print(sorted(m for m in sys.modules if m.startswith('chrys.foundation.sandbox.process')))\n"
     )
     env = {**os.environ, "HOME": str(tmp_path), "CHRYS_FILE_SANDBOX": "0"}
     env.pop("CHRYS_TEST_SANDBOX", None)
@@ -155,14 +99,6 @@ def test_not_asked_for_the_package_is_never_imported(tmp_path: Path) -> None:
     assert done.stdout.strip() == "[]", done
 
 
-def test_the_subcommand_without_the_package_says_it_is_missing(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _missing(monkeypatch)
-    assert guard.cli(["status"]) == 2
-    assert "not available" in capsys.readouterr().err
-
-
 def test_with_no_guard_every_hook_does_nothing() -> None:
     nothing = guard._NoGuard()
     with nothing.user_reads(), nothing.controlling_terminal(), nothing.launching_configured("x", writes=["/"]):
@@ -170,22 +106,19 @@ def test_with_no_guard_every_hook_does_nothing() -> None:
     with nothing.session_scope("s", ["/"], "/"):
         pass
     assert nothing.walk_start("/x") is None
-    assert (nothing.indicator(), nothing.active) == (None, False)
+    assert not nothing.active
 
 
 _UNTOUCHED = r"""
 import builtins, importlib.abc, io, os, subprocess, sys
 if sys.argv[1] == "hidden":
-    # As if the sandbox package were not installed: neither its module nor its entry point is found.
+    # As if the sandbox package were not installed: the runtime cannot be imported.
     class _Hide(importlib.abc.MetaPathFinder):
         def find_spec(self, name, path=None, target=None):
-            if name == "icode_sandbox" or name.startswith("icode_sandbox."):
+            if name == "chrys.foundation.sandbox.process" or name.startswith("chrys.foundation.sandbox.process."):
                 raise ModuleNotFoundError(name)
             return None
     sys.meta_path.insert(0, _Hide())
-    import importlib.metadata as _metadata
-    _entry_points = _metadata.entry_points
-    _metadata.entry_points = lambda **kw: [] if kw.get("group") == "chrys.runtime_guards" else _entry_points(**kw)
 # What the sandbox package would replace if it were loaded and on.
 NAMES = ["getcwd", "getcwdb", "chdir", "open", "listdir", "scandir", "mkdir", "unlink", "remove",
          "rmdir", "replace", "rename", "symlink"]
@@ -219,7 +152,7 @@ except SystemExit as exc:
     code = exc.code
 after = snapshot()
 print("EXIT", code, file=sys.stderr)
-print("MODULES", sorted(m for m in sys.modules if m.startswith("icode_sandbox")), file=sys.stderr)
+print("MODULES", sorted(m for m in sys.modules if m.startswith("chrys.foundation.sandbox.process")), file=sys.stderr)
 print("REPLACED", sorted(k for k in before if after[k] is not before[k]), file=sys.stderr)
 """
 
@@ -331,16 +264,11 @@ def test_a_broken_settings_file_does_not_turn_the_sandbox_off_without_a_word(
 ) -> None:
     (tmp_path / "settings.yaml").write_bytes(content)
     monkeypatch.delenv(guard.ENV_ENABLED, raising=False)
-    monkeypatch.setattr(guard, "installed", lambda: True)
     _rest, st = guard.install_at_startup(["run", "x"], config_dir=tmp_path)
     err = capsys.readouterr().err
     assert "sandbox settings could not be read" in err
     assert str(tmp_path / "settings.yaml") in err  # which file, never its contents
     assert st.state == "inactive" and any("settings not read" in r for r in st.reasons)
-    # Without the package the sandbox settings mean nothing: the loader reports the file, not us.
-    monkeypatch.setattr(guard, "installed", lambda: False)
-    guard.install_at_startup(["run", "x"], config_dir=tmp_path)
-    assert capsys.readouterr().err == ""
 
 
 def test_a_broken_working_directory_document_is_only_ignored(tmp_path: Path) -> None:
@@ -364,20 +292,9 @@ def test_settings_kept_elsewhere_through_a_link_still_count(tmp_path: Path) -> N
 
 
 def test_only_options_are_taken_as_the_sandbox_flags() -> None:
-    assert guard.strip_flags(["run", "--sandbox", "hi"]) == (["run", "hi"], True)
-    assert guard.strip_flags(["--sandbox", "run", "--no-sandbox"]) == (["run"], False)
-    assert guard.strip_flags(["run", "--", "--sandbox"]) == (["run", "--", "--sandbox"], None)
-
-
-def test_installed_tells_without_loading(monkeypatch: pytest.MonkeyPatch) -> None:
-    def must_not_load() -> Any:
-        raise AssertionError("loaded")
-
-    monkeypatch.setattr(guard, "_load_plugin", must_not_load)
-    present = importlib.util.find_spec("icode_sandbox") is not None
-    assert guard.installed() is present
-    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_kw: [])
-    assert guard.installed() is False
+    assert startup.strip_flags(["run", "--sandbox", "hi"]) == (["run", "hi"], True)
+    assert startup.strip_flags(["--sandbox", "run", "--no-sandbox"]) == (["run"], False)
+    assert startup.strip_flags(["run", "--", "--sandbox"]) == (["run", "--", "--sandbox"], None)
 
 
 @pytest.mark.parametrize("policy", ["refuse", "warn"])
@@ -440,7 +357,7 @@ def test_invalid_unavailable_policy_is_a_usage_error(tmp_path, argv):
 
 def test_literal_unavailable_policy_is_not_consumed():
     argv = ["run", "--", "--sandbox-on-unavailable=warn"]
-    assert guard.parse_flags(argv) == (argv, None, None)
+    assert startup.parse_flags(argv) == (argv, None, None)
 
 
 @pytest.mark.parametrize("value", [" warn ", "WARN", " refuse "])

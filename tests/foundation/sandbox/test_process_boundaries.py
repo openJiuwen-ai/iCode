@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from icode_sandbox import client
 from tests.support.secure_files import plant_owner_only_bytes
 
 from .conftest import Sandbox, needs_kernel
@@ -31,8 +30,8 @@ from chrys.foundation.config.settings import Settings
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
 from chrys.service.tools.builtins.shell import ShellTools
-from icode_sandbox import client
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process import client
+from chrys.foundation.sandbox.process.runtime import confine
 _, st = guard.install_at_startup(['--sandbox', '-C', os.getcwd()], config_dir=Path('nested-config'))
 assert st.inherited and st.state == 'active' and st.requested
 assert confine.looks_confined() and client.runtime() is None
@@ -136,7 +135,9 @@ def test_configured_program_paths_use_the_requested_cwd(
     (tmp_path / "target" / "bin").mkdir(parents=True)
     (tmp_path / "target" / "bin" / "server").touch()
     cwd = "target" if relative_cwd else str(tmp_path / "target")
-    paths = client.configured_program_paths("./bin/server", cwd=cwd)
+    from chrys.foundation.sandbox.process import launch
+
+    paths = launch.configured_program_paths("./bin/server", cwd=cwd)
     assert str(tmp_path / "target" / "bin") in paths
     assert str(tmp_path / "bin") not in paths
 
@@ -307,7 +308,7 @@ def test_shell_starts_when_custom_floor_overlaps_a_default_cache(sandbox: Sandbo
 
     result = sandbox.run(
         r"""
-from icode_sandbox import reads
+from chrys.foundation.sandbox.process import reads
 
 scope = reads.scope_for("floor", [WS], WS)
 with client.scoped(scope):
@@ -365,7 +366,7 @@ check("read_after", lambda: (project / ".chrys/settings.yaml").read_text())
 def test_running_confined_window_enforces_cli_workdir_grant_revocation(sandbox: Sandbox) -> None:
     result = sandbox.run(
         r"""
-from icode_sandbox.grants import GrantStore
+from chrys.foundation.sandbox.process.grants import GrantStore
 
 scope = policy.Scope(key='live-window', roots=(WS,), workdir_root=WS)
 target = os.path.join(OTHER, 'f.txt')
@@ -484,6 +485,40 @@ check("scan", lambda: sorted(item.name for item in os.scandir(None)))
 
 
 @needs_kernel
+def test_scandir_constructs_only_consumed_entries_and_preserves_paths(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        r"""
+from chrys.foundation.sandbox.process import patches
+
+built = []
+original = patches._Entry
+def counted(*args):
+    entry = original(*args)
+    built.append(entry.name)
+    return entry
+
+class BytePath:
+    def __fspath__(self):
+        return os.fsencode(WS)
+
+with client.scoped(policy.Scope(key="scan", roots=(WS,))):
+    patches._Entry = counted
+    with os.scandir(WS) as entries:
+        first = next(entries)
+        results["lazy"] = built == [first.name]
+    results["closed"] = next(entries, None) is None
+    results["after_close"] = first.stat().st_ino == os.stat(os.path.join(WS, first.name)).st_ino
+    results["names"] = sorted(os.listdir(BytePath())) == [b"f.txt", b"sub"]
+    with os.scandir(BytePath()) as entries:
+        results["bytes"] = sorted(entry.path for entry in entries) == [
+            os.fsencode(os.path.join(WS, name)) for name in ("f.txt", "sub")
+        ]
+"""
+    )
+    assert all(result[key] for key in ("lazy", "closed", "after_close", "bytes", "names")), result
+
+
+@needs_kernel
 def test_directory_cleanup_handles_symlinks_as_entries(sandbox: Sandbox) -> None:
     folder = sandbox.ws / "build"
     folder.mkdir()
@@ -493,7 +528,7 @@ def test_directory_cleanup_handles_symlinks_as_entries(sandbox: Sandbox) -> None
     result = sandbox.run(
         r"""
 import shutil
-from icode_sandbox.reads import session_scope
+from chrys.foundation.sandbox.process.reads import session_scope
 folder = os.path.join(WS, "build")
 with session_scope("cleanup", [WS], WS):
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
@@ -524,7 +559,8 @@ file = directory / 'story.txt'
 file.write_text('STORY')
 print(file.read_text())
 '''
-with client.launching_configured([], writes=[output]):
+from chrys.foundation.sandbox.process import launch
+with launch.launching_configured([], writes=[output]):
     proc = subprocess.run([sys.executable, "-c", script, output], capture_output=True, text=True)
     results["read"] = proc.stdout.strip()
     results["error"] = proc.stderr
@@ -632,7 +668,8 @@ current = Path(WS) / "current"
 for version in ("v1", "v2"):
     current.unlink(missing_ok=True)
     current.symlink_to(Path(OTHER) / version / "run", target_is_directory=True)
-    with client.launching_configured([str(current)], writes=[str(current / ".." / "data")]):
+    from chrys.foundation.sandbox.process import launch
+    with launch.launching_configured([str(current)], writes=[str(current / ".." / "data")]):
         proc = subprocess.run(
             ["/bin/sh", "-c", 'echo "$1" > ../data/output && cat ../data/output', "save", version],
             cwd=current, text=True, capture_output=True, stdin=subprocess.DEVNULL,
@@ -796,7 +833,7 @@ def test_scoped_create_only_publishes_once_and_keeps_concurrent_content(sandbox:
         f"NATIVE={native!r}\n"
         r"""
 import errno
-from icode_sandbox import patches
+from chrys.foundation.sandbox.process import patches
 from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets, file_write_target
 from chrys.service.tools.builtins import filesystem
 target = os.path.join(WS, "new.md")

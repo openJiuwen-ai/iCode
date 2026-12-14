@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process.runtime import confine
 
 SUPPORTED, MECHANISM = confine.available()
 # Under CHRYS_TEST_SANDBOX the runner itself is confined, and a confined
@@ -36,8 +36,8 @@ PRELUDE = r"""
 import json, os, subprocess, sys
 ROOT = sys.argv[1]
 WS, OTHER, GRANT, CONFIG = (os.path.join(ROOT, d) for d in ("ws", "other", "granted", "config"))
-from icode_sandbox import bootstrap, client, policy
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process import bootstrap, client, policy
+from chrys.foundation.sandbox.process.runtime import confine
 results = {}
 def check(name, fn):
     try:
@@ -48,7 +48,7 @@ def check(name, fn):
         results[name] = {"ok": False, "error": type(exc).__name__, "detail": str(exc)[:200]}
 def cat(path, **kw):
     return subprocess.run(["cat", path], capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL, **kw).stdout
-_argv, STATUS = bootstrap.install_at_startup(["--sandbox", "-C", WS], config_dir=__import__("pathlib").Path(CONFIG))
+_argv, STATUS = bootstrap.install_at_startup([*sys.argv[2:], "-C", WS], config_dir=__import__("pathlib").Path(CONFIG))
 RT = client.runtime()
 """
 
@@ -74,7 +74,14 @@ class Sandbox:
     def granted(self) -> Path:
         return self.root / "granted"
 
-    def run(self, body: str, *, env: dict[str, str] | None = None, timeout: float = 60) -> dict:
+    def run(
+        self,
+        body: str,
+        *,
+        env: dict[str, str] | None = None,
+        timeout: float = 60,
+        flags: tuple[str, ...] = ("--sandbox",),
+    ) -> dict:
         script = PRELUDE + body + EPILOGUE
         home = Path((env or {}).get("HOME", str(self.root / "home")))
         home.mkdir(parents=True, exist_ok=True)
@@ -98,7 +105,7 @@ class Sandbox:
         # Sessions live under the scenario's config dir, where the sandbox's session log is looked for.
         full_env.pop("CHRYS_SESSION_ROOT_DIR", None)
         proc = subprocess.run(
-            [sys.executable, "-c", script, str(self.root)],
+            [sys.executable, "-c", script, str(self.root), *flags],
             capture_output=True,
             text=True,
             env=full_env,

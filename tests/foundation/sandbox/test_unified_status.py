@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from chrys.app.cli import sandbox as cli
 from chrys.foundation import guard
 from chrys.foundation.config.process_env import freeze_process_env
 from chrys.foundation.config.user_settings import user_settings_path
-from icode_sandbox import cli
 from tests.support.secure_files import plant_owner_only_bytes
 
 
@@ -65,6 +65,13 @@ def test_invalid_status_selection_does_not_emit_a_misleading_off_report(
     plant_owner_only_bytes(tmp_path / "settings.yaml", b"sandbox.backend: typo\nsandbox.enabled: true\n")
     monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
     assert cli.main(["status", "--json"]) == 2
+    captured = capsys.readouterr()
+    error = json.loads(captured.out)
+    assert set(error) == {"code", "error"}
+    assert error["code"] == "sandbox_config_error"
+    assert "sandbox.backend" in error["error"]
+    assert not captured.err
+    assert cli.main(["status"]) == 2
     captured = capsys.readouterr()
     assert not captured.out
     assert "sandbox.backend" in captured.err
@@ -127,9 +134,9 @@ def test_status_session_short_id_resolves_grants_and_events(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR
+    from chrys.foundation.sandbox.process.client import SESSION_EVENTS_FILE
+    from chrys.foundation.sandbox.process.grants import GrantStore
     from chrys.foundation.util.session_ids import session_short_id
-    from icode_sandbox.client import SESSION_EVENTS_FILE
-    from icode_sandbox.grants import GrantStore
     from tests.service.state._store_helpers import legacy_envelope
 
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
@@ -171,6 +178,61 @@ def test_status_session_short_id_resolves_grants_and_events(
     assert len(short_report["events"]) == 1
 
 
+def test_session_log_accepts_equivalent_uuid_but_not_another_session_with_same_prefix(tmp_path, monkeypatch):
+    from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR
+    from chrys.foundation.util.session_ids import session_short_id
+
+    monkeypatch.delenv(SESSION_ROOT_DIR_ENV_VAR, raising=False)
+    session = "abcdef01-2345-6789-abcd-ef0123456789"
+    directory = tmp_path / "sessions" / session_short_id(session)
+    directory.mkdir(parents=True)
+    event = {"scope": session.replace("-", ""), "event": "deny"}
+    other = {"scope": session[:-1] + "a", "event": "deny"}
+    (directory / cli.core_guard.SANDBOX_EVENTS_FILE).write_text(
+        json.dumps(event) + "\n" + json.dumps(other) + "\n", encoding="utf-8"
+    )
+    assert cli._session_events(tmp_path, session, limit=1) == [event]
+    assert cli._session_events(tmp_path, session.upper(), limit=1, resolve_id=True) == [event]
+
+
+@pytest.mark.parametrize("with_grant", [False, True])
+def test_status_accepts_uuid_spellings_when_only_sandbox_records_remain(tmp_path, monkeypatch, capsys, with_grant):
+    from chrys.foundation.sandbox.process.grants import GrantStore
+    from chrys.foundation.util.session_ids import session_short_id
+
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "test"))
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    session = "abcdef01-2345-6789-abcd-ef0123456789"
+    state = tmp_path / "sandbox"
+    state.mkdir()
+    if with_grant:
+        GrantStore(state).add(session, "session", str(tmp_path / "data"))
+    audit = state / "audit.jsonl"
+    event = {"scope": session, "event": "deny"}
+    audit.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    for selector in (session, session.upper(), session.replace("-", ""), session_short_id(session).upper()):
+        assert cli.main(["status", "--session", selector, "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["session"] == session
+        assert report["events"] == [event]
+        assert [grant["scope_key"] for grant in report["grants"]] == ([session] if with_grant else [])
+
+
+def test_status_does_not_guess_an_event_only_session_from_an_ambiguous_prefix(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "test"))
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    short = "abcdef012345"
+    audit = tmp_path / "sandbox" / "audit.jsonl"
+    audit.parent.mkdir()
+    audit.write_text("".join(json.dumps({"scope": short + digit * 20}) + "\n" for digit in "12"), encoding="utf-8")
+    assert cli.main(["status", "--session", short, "--limit", "1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["events"] == []
+
+
 @pytest.mark.parametrize("short_selector", [True, False], ids=["short-id", "full-id"])
 def test_status_session_uses_the_registered_workspace_after_move(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], short_selector: bool
@@ -178,9 +240,9 @@ def test_status_session_uses_the_registered_workspace_after_move(
     from chrys.app.cli.launch_cwd import restored_launch_roots
     from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR, resolve_sessions_dir
     from chrys.foundation.platform import get_platform
+    from chrys.foundation.sandbox.process.grants import GrantStore
     from chrys.foundation.util.session_ids import session_short_id
     from chrys.service.workspaces.registry import WorkspaceRegistry
-    from icode_sandbox.grants import GrantStore
     from tests.service.state._store_helpers import legacy_envelope
 
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
@@ -217,6 +279,24 @@ def test_status_session_uses_the_registered_workspace_after_move(
     assert {grant["id"] for grant in report["grants"]} == {current.id, own.id}
 
 
+def test_revoke_json_reports_success_and_missing_id(monkeypatch, tmp_path, capsys):
+    from chrys.foundation.sandbox.process.grants import GrantStore
+
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    store = GrantStore(tmp_path / "sandbox")
+    grant = store.add("one", "session", str(tmp_path / "sample"))
+    args = ["grants", "--revoke", grant.id, "--json"]
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"revoked": True, "id": grant.id}
+    assert store.list_persisted() == []
+    assert cli.main(args) == 1
+    error = json.loads(capsys.readouterr().out)
+    assert error["code"] == "grant_not_found"
+    assert grant.id in error["error"]
+
+
 def test_grants_cli_reports_revocation_blocked_by_corrupt_store(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
     monkeypatch.setenv("PYTHONUTF8", "1")
@@ -230,7 +310,56 @@ def test_grants_cli_reports_revocation_blocked_by_corrupt_store(monkeypatch, tmp
     output = capsys.readouterr()
     assert not output.out
     assert "Cannot revoke sandbox grant" in output.err
+    assert cli.main(["grants", "--revoke", "saved-id", "--json"]) == 1
+    error = json.loads(capsys.readouterr().out)
+    assert error["code"] == "grant_revoke_failed"
+    assert "saved-id" in error["error"]
     assert path.read_bytes() == corrupt
+
+
+def test_status_text_handles_incomplete_event_records(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "checked"))
+    audit = tmp_path / "sandbox" / "audit.jsonl"
+    audit.parent.mkdir()
+    audit.write_text(
+        '{"scope":"example","path":"first","outcome":null,"t":null}\n'
+        '{"scope":"example","event":null,"path":"second"}\n'
+        '{"scope":"example","event":"deny","path":"third"}\n',
+        encoding="utf-8",
+    )
+    assert cli.main(["status", "--session", "example"]) == 0
+    output = capsys.readouterr().out
+    assert "first" in output and "second" in output and "third" in output
+    assert "unknown" in output and "None" not in output.split("(process grants and events)")[-1]
+
+
+def test_sandbox_reports_do_not_replace_undecodable_path_bytes(monkeypatch, tmp_path, capsys):
+    from chrys.foundation.sandbox.process.grants import GrantStore
+
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setattr(cli, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "checked"))
+    path = str(tmp_path / "文件-\udcff")
+    grant = GrantStore(tmp_path / "sandbox").add("example", "session", path)
+    for command in (["grants"], ["status", "--session", "example"]):
+        assert cli.main([*command, "--json"]) == 0
+        output = capsys.readouterr().out
+        report = json.loads(output.encode("utf-8"))
+        grants = report if isinstance(report, list) else report["grants"]
+        assert grants[0]["path"] == grant.path
+
+
+def test_session_events_preserve_complete_lines_before_truncated_utf8(tmp_path):
+    audit = tmp_path / "sandbox" / "audit.jsonl"
+    audit.parent.mkdir()
+    event = {"scope": "example", "path": "文件"}
+    line = json.dumps(event, ensure_ascii=False).encode()
+    audit.write_bytes(line + b"\n" + line[:-3])
+    assert cli._session_events(tmp_path, "example", limit=1) == [event]
 
 
 @pytest.mark.parametrize("limit", [0, 2, -1])
@@ -262,8 +391,8 @@ def test_status_session_ambiguous_short_id_does_not_guess_from_grants(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR
+    from chrys.foundation.sandbox.process.grants import GrantStore
     from chrys.foundation.util.session_ids import session_short_id
-    from icode_sandbox.grants import GrantStore
     from tests.service.state._store_helpers import legacy_envelope
 
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
@@ -304,7 +433,7 @@ def test_status_session_ambiguous_short_id_does_not_guess_from_grants(
 
 @pytest.mark.parametrize("kind", ["session", "workdir"])
 def test_revoke_skips_unrelated_corrupt_file(tmp_path, monkeypatch, capsys, kind):
-    from icode_sandbox.grants import GrantStore
+    from chrys.foundation.sandbox.process.grants import GrantStore
 
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
     monkeypatch.setenv("PYTHONUTF8", "1")
@@ -353,7 +482,7 @@ def test_status_shows_startup_configuration_warnings(tmp_path, monkeypatch, caps
 
 @pytest.mark.parametrize("damage", ["partial", "truncated", "bad_timestamp", "bad_id"])
 def test_list_and_session_skip_damaged_grants_consistently(tmp_path, monkeypatch, capsys, damage):
-    from icode_sandbox.grants import GrantStore
+    from chrys.foundation.sandbox.process.grants import GrantStore
 
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
     monkeypatch.setenv("PYTHONUTF8", "1")
@@ -410,8 +539,8 @@ def test_unsupported_status_has_no_platform_private_roots(
 
 
 def test_requested_but_inactive_has_one_display_and_wire_format(monkeypatch: pytest.MonkeyPatch) -> None:
-    from icode_sandbox import client
-    from icode_sandbox.guard import GUARD
+    from chrys.foundation.sandbox.process import client
+    from chrys.foundation.sandbox.process.guard import GUARD
 
     monkeypatch.setattr(client, "_runtime", None)
     monkeypatch.setattr(client, "_status", client.Status(requested=True, reasons=["one", "two", "three"]))

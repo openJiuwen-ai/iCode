@@ -519,7 +519,7 @@ async def spawn_managed_stdio_process(
     )
 
 
-# Under the file-access sandbox (``icode-sandbox``) a command runs in a
+# Under the file-access sandbox a command runs in a
 # session of its own, started by the broker, behind a stub process that iCode
 # spawned and holds. The stub's session (and group: it leads both) is *linked*
 # to the command's, so everything below — liveness, CPU, stopped members,

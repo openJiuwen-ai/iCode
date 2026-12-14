@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process.runtime import confine
 
 BUILTIN_WRITE_FLOOR = confine.BUILTIN_WRITE_FLOOR
 BUILTIN_FLOOR = confine.BUILTIN_FLOOR
@@ -174,12 +174,13 @@ def ancestor_configs(roots: list[str] | tuple[str, ...], floor_extra: list[str] 
                 candidate = os.path.join(parent, name)
                 # Optional project files must be individually grantable. A rejected
                 # ancestor must not prevent creation of the whole workspace helper.
-                if (
-                    os.path.isfile(candidate)
-                    and not confine.is_hard_linked(candidate)
-                    and not is_protected(candidate, floor_extra)
-                ):
-                    found.add(candidate)
+                if not os.path.isfile(candidate):
+                    continue
+                target = confine.real(candidate)
+                if target != candidate and not is_private(target):
+                    continue
+                if not confine.is_hard_linked(target) and not is_protected(target, floor_extra):
+                    found.add(target)
             resolved, parent = parent, os.path.dirname(parent)
     return sorted(found)
 
@@ -260,28 +261,27 @@ def extra_protects(path: str, extra: list[str] | tuple[str, ...]) -> bool:
     return any(confine.contains_path(root, path) for root in extra)
 
 
+def floor_check(extra: list[str] | tuple[str, ...]) -> Callable[[str], bool]:
+    """Share resolved paths and identities within a single access decision."""
+    checks = confine.PathRelations()
+    protected = floor(extra)
+
+    def overlaps_floor(path: str) -> bool:
+        return any(checks.same_or_nested(path, entry) for entry in protected)
+
+    return overlaps_floor
+
+
 def is_protected(path: str, extra: list[str] | tuple[str, ...] = ()) -> bool:
     """True when *path* overlaps a floor path (so it can never be granted)."""
-    checks = confine.PathRelations()
-    return any(checks.same_or_nested(path, f) for f in floor(extra))
+    return floor_check(extra)(path)
 
 
-def installed_packages() -> list[str]:
-    """The folders of iCode's code and of this package: ``.../chrys`` and ``.../icode_sandbox``.
-
-    Found from the modules themselves, not from this file's depth: in a wheel
-    install both sit in site-packages, in the source checkout under ``src/`` and
-    ``packages/icode-sandbox/src/``.
-    """
+def install_directory() -> str:
+    """The chrys package, including the built-in process runtime."""
     from chrys import foundation
 
-    chrys_dir = os.path.dirname(os.path.dirname(os.path.abspath(foundation.__file__)))
-    return [chrys_dir, os.path.dirname(os.path.abspath(__file__))]
-
-
-def package_roots() -> list[str]:
-    """The folders holding those packages (site-packages, or the checkout's source roots)."""
-    return sorted({os.path.dirname(p) for p in installed_packages()})
+    return os.path.dirname(os.path.dirname(os.path.abspath(foundation.__file__)))
 
 
 def main_allow(config_dir: Path, extra: list[str] | tuple[str, ...] = ()) -> list[str]:
@@ -292,7 +292,7 @@ def main_allow(config_dir: Path, extra: list[str] | tuple[str, ...] = ()) -> lis
         confine.real(sys.prefix),
         confine.real(sys.base_prefix),
         confine.real(sys.exec_prefix),
-        *(confine.real(root) for root in package_roots()),
+        confine.real(os.path.dirname(install_directory())),
         *(confine.real(os.path.join(base, p)) for p in GIT_CONFIG_PATHS),
         *(confine.real(p) for p in extra),
     }
@@ -347,7 +347,7 @@ def write_floor(config_dir: Path | str | None = None, extra: list[str] | tuple[s
 
 def install_paths() -> list[str]:
     """iCode's own code and interpreter: the broker refuses a writable path under them."""
-    return sorted({confine.real(p) for p in (*installed_packages(), sys.prefix, sys.base_prefix, sys.exec_prefix)})
+    return sorted({confine.real(p) for p in (install_directory(), sys.prefix, sys.base_prefix, sys.exec_prefix)})
 
 
 def is_write_protected(
@@ -513,7 +513,7 @@ def child_allow(
     configured = {confine.real(p) for p in (*roots, *extra)}
     # iCode's own install: its vendored tools (ripgrep) run as commands.
     candidates = {
-        *(confine.real(root) for root in package_roots()),
+        confine.real(os.path.dirname(install_directory())),
         confine.real(os.path.join(config, "skills")),
         confine.real(os.path.join(config, "hooks")),
         # A workflow worker runs from here: the person's workflows, the injected SDK, its bytecode cache.

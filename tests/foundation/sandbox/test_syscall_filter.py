@@ -19,7 +19,7 @@ import sys
 
 import pytest
 
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process.runtime import confine
 
 from .conftest import Sandbox, needs_kernel
 

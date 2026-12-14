@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 
 from chrys.foundation.i18n import MessageDef, msg
+from chrys.foundation.sandbox.selection import SANDBOX_KEYS
 
 # ── Tab titles ─────────────────────────────────────────────────────────
 _TAB_GENERAL = msg("tui.settings.tab.general", fallback="General")
@@ -33,6 +34,11 @@ _SECTION_AGENT = msg("tui.settings.section.agent", fallback="Agent")
 _SECTION_MODEL_ROLES = msg("tui.settings.section.model_roles", fallback="Model roles")
 _SECTION_LLM = msg("tui.settings.section.llm", fallback="LLM")
 _SECTION_APPROVAL = msg("tui.settings.section.approval", fallback="Approval")
+_SECTION_SANDBOX = msg("tui.settings.section.sandbox", fallback="Sandbox")
+_HINT_SANDBOX = msg(
+    "tui.settings.hint.sandbox",
+    fallback="Restart after switching backends or changing process protection.",
+)
 _SECTION_WORKDIR_TRUST = msg("tui.settings.section.workdir_trust", fallback="Working directory trust")
 _SECTION_CREDENTIALS = msg("tui.settings.section.credentials", fallback="Credentials")
 _SECTION_DIAGNOSTICS = msg("tui.settings.section.diagnostics", fallback="Diagnostics")
@@ -408,6 +414,7 @@ TABS: tuple[SettingsTab, ...] = (
                     SettingRowSpec("ui.approval.defer_while_judging", hint=_HINT_APPROVAL_DEFER_WHILE_JUDGING),
                 ),
             ),
+            SettingsSection(_SECTION_SANDBOX, (SettingRowSpec("sandbox.backend", hint=_HINT_SANDBOX),)),
             SettingsSection(
                 _SECTION_WORKDIR_TRUST,
                 (
@@ -582,16 +589,13 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "mutations.coordination.enabled",
         "mutations.parallel_implicit_tools",
         "workspace.change_notice.max_entries",
-        # Sandbox selection and policy are configured in user YAML.
-        "sandbox.backend",
-        "sandbox.files.enabled",
+        # Advanced sandbox policy stays in the user YAML.
         "sandbox.files.on_unavailable",
         "sandbox.files.audit.redact_paths",
         "sandbox.files.main.allow_paths",
         "sandbox.files.commands.allow_paths",
         "sandbox.files.floor.extra",
         "sandbox.files.commands.write_paths",
-        "sandbox.enabled",
         "sandbox.url",
         "sandbox.token",
         "sandbox.network",
@@ -607,7 +611,7 @@ def rendered_row_specs() -> tuple[SettingRowSpec, ...]:
 
 
 def rendered_keys() -> frozenset[str]:
-    return frozenset(row.key for row in rendered_row_specs())
+    return frozenset(row.key for row in rendered_row_specs()) | frozenset(SANDBOX_KEYS)
 
 
 def tab_by_id(tab_id: str) -> SettingsTab | None:

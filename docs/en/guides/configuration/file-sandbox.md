@@ -6,7 +6,7 @@ The sandbox is off by default. It works on macOS and Linux (kernel 5.19 or later
 
 ## Turn it on
 
-The sandbox is decided when iCode starts and stays that way until iCode exits. Changing the setting in a running session takes effect at the next start.
+The sandbox is decided when iCode starts and stays that way until iCode exits. Press **F10**, open **Safety → Sandbox**, choose **process · files and commands**, confirm, and restart iCode.
 
 - For one start: `icode --sandbox` (also `icode run --sandbox …` and `icode acp --sandbox`). `--no-sandbox` turns it off for one start.
 - For one start, from the environment: `CHRYS_FILE_SANDBOX=1`.
@@ -14,11 +14,11 @@ The sandbox is decided when iCode starts and stays that way until iCode exits. C
 
 A working directory's own settings (used only if you turned on working directory settings) can switch the sandbox on, but not off. If they try to switch it off, iCode says so at startup and the sandbox stays on.
 
-If the sandbox is requested but this computer can't provide it, iCode does not start and tells you why. To start without it instead, set **If the sandbox is unavailable** to `warn` (or `CHRYS_FILE_SANDBOX_ON_UNAVAILABLE=warn`); iCode then shows **⚠ Sandbox NOT active** in the footer for the whole session.
+If the sandbox is requested but this computer can't provide it, iCode does not start and tells you why. If you set `sandbox.files.on_unavailable: warn` or `CHRYS_FILE_SANDBOX_ON_UNAVAILABLE=warn`, iCode prints a warning at startup and continues without the sandbox.
 
 The process backend ships in the main iCode installation and loads only when requested. For the common `sandbox.enabled` / `sandbox.backend: process` configuration and legacy switch compatibility, see [Configure a sandbox](./sandbox.md). A working-directory-only request still warns rather than stopping startup if protection is unavailable; it cannot weaken a request in the user settings.
 
-A user-owned `settings.yaml` symlink is supported, including its path allowances, extra protected paths and audit redaction settings. This does not make working-directory settings symlinks trusted.
+A user-owned `settings.yaml` symlink is supported, including its path allowances, extra protected paths and audit redaction settings. Reload follows the link. Saving from Settings replaces the link with a local settings file and leaves the external file unchanged. This does not make working-directory settings symlinks trusted.
 
 Whole private roots (such as the home folder, `/Volumes` or `/mnt`) and their ancestors cannot be granted or used as workspace/command allowances. Alternate spellings and filesystem aliases follow the same rule. Old grants covering these roots are ignored. A specific file directly below such a root can still be approved for one call, but its entire parent folder cannot be remembered; ordinary subdirectory grants are unchanged.
 
@@ -30,6 +30,8 @@ Whole private roots (such as the home folder, `/Volumes` or `/mnt`) and their an
 | System folders, installed programs, `/tmp` | Readable |
 | Your home folder and external volumes, everywhere else | Not readable, unless you grant it |
 | Credentials and browser data (`~/.ssh`, `~/.aws`, `~/.gnupg`, keychains, cookies and similar) | Never readable; cannot be granted |
+
+For skills installed in `~/.chrys/skills`, iCode can read the documents listed by each skill through `read_skill_resource`. To use shared skills in `~/.agents/skills`, add that folder to `sandbox.files.main.allow_paths` and restart iCode. If you also want commands to run scripts from those skills, include the folder in `sandbox.files.commands.allow_paths`.
 
 Commands (the shell, `grep`, `glob`, scripts) also see common toolchain folders in your home, such as `~/.cache`, `~/.cargo/registry` or `~/.npm`, and project files such as `pyproject.toml` or `package.json` in the folders above your workspace, so builds and test runners keep working. On Linux, a toolchain folder that doesn't exist yet when iCode starts stays unreadable to commands until the next start (`~/.cache` and `~/.local/share/uv` are created for you). Files that hold credentials, such as `~/.npmrc`, `~/.pypirc` and `~/.cargo/credentials.toml`, stay unreadable; a tool that reads its settings from another file in those folders may need that file added under `sandbox.files.commands.allow_paths`.
 
@@ -69,6 +71,8 @@ Closing the last owner of a session releases its file helpers and pending logs f
 
 ## When the model needs another folder
 
+iCode can reuse your remembered tool approvals and active approval baselines while the sandbox is on. A remembered tool approval leaves the sandbox’s file permissions unchanged. You may still see a separate request for access to a folder.
+
 In a session where iCode asks you before running tools (manual approval), a read outside the working folders opens an approval dialog naming the file:
 
 - **Approve**: the model may read that one path, for this request only.
@@ -77,6 +81,10 @@ In a session where iCode asks you before running tools (manual approval), a read
 - **→ This working directory**: the folder is readable in every session in this working directory.
 
 If granting access to the whole folder would include protected files, the dialog only offers to approve this read once.
+
+After granting folder access, you can review the diff before approving an edit or overwrite of an existing text file outside your workspace.
+
+When you tick the box to remember access, the dialog shows the exact folder above the duration options. For a new file in a directory that does not yet exist, check the nearest existing parent shown there. Access applies to the entire displayed folder.
 
 When a file tool wants to change something outside what's listed above, the dialog asks for that instead. Reading a folder never allows changing it. Approve covers that folder for this one request, and you can also keep it for the turn or the session; a write grant never lasts longer than the session. Commands can't open the dialog: they just get "Operation not permitted", and can write there once a grant is in place. A grant to read or write is refused outright for the locations above that are never changeable, and for a folder that holds one of them, such as your home or `~/.config`.
 - **Decline**: the model is told you declined.
@@ -113,13 +121,15 @@ When a turn is stopped, steered or replaced, pending sandbox access requests bel
 
 ## See what the sandbox is doing
 
-- The footer shows **🛡** while the sandbox is active and a warning when protection is degraded or unavailable. Use `icode sandbox status --session ID` to inspect a session and `icode sandbox grants --revoke ID` to revoke a saved grant.
-- `icode sandbox status` shows whether this computer supports the sandbox (and checks that it works), and whether the next start will use it. Add `--session ID` to see a session's grants and its sandbox events. The next-start selection and working-directory grants use the workspace that session would restore. With `--session ID --json`, `selected_backend` and `enabled_at_next_start` describe that choice. The inspected `backend`, grants, and events describe process, even when jiuwenbox is selected. A fork starts its own event log. Use `--limit 0` to omit events, or pass a positive number to cap the event count. Configuration warnings appear on stderr in text mode and in the optional `warnings` array with `--json`.
+- The footer shows **🛡** while process protection is active. A persistent warning appears if protection is degraded or was requested but is unavailable. Hover over the indicator for details.
+- `icode sandbox status` shows whether this computer supports the sandbox (and checks that it works), and whether the next start will use it. Add `--session ID` to see a session's grants and sandbox events. Use its 12-character short ID or a full UUID with or without hyphens. If the short ID is ambiguous, use the full UUID. The next-start selection and working-directory grants use the workspace that session would restore. With `--session ID --json`, `selected_backend` and `enabled_at_next_start` describe that choice. The inspected `backend`, grants, and events describe process, even when jiuwenbox is selected. A fork starts its own event log. Use `--limit 0` to omit events, or pass a positive number to cap the event count. Configuration warnings appear on stderr in text mode and in the optional `warnings` array with `--json`.
 - `icode run` and `icode workflow run` print one line saying whether the sandbox is active when it was asked for; an editor connected over ACP gets the same in the server's capabilities.
-- `icode sandbox grants` lists remembered grants; `icode sandbox grants --revoke ID` removes one. If a grant file cannot be read or parsed, changes to that file are rejected and the file is preserved. Listing, inspecting a session and revoking skip the entire unreadable file and warn on stderr. Other files remain usable. If saving a grant fails, iCode stops the tool call and reports the error.
+- `icode sandbox grants` lists remembered grants; `icode sandbox grants --revoke ID` removes one. With `--json`, listing returns an array. Revoking returns `{"revoked": true, "id": "…"}` on success or an object with `code` and `error` and a nonzero exit status on failure. If a grant file cannot be read or parsed, changes to that file are rejected and the file is preserved. Listing, inspecting a session and revoking skip the entire unreadable file and warn on stderr. Other files remain usable. When another window is saving a grant, iCode retries for up to two seconds. If saving fails, iCode stops the tool call and reports the error.
 - `icode sandbox probe` starts a sandboxed process and checks every boundary for real.
 - `icode run`, `icode workflow run` and each session's trajectory record a read iCode refused for a tool (`sandbox.access.denied`). An editor connected over ACP also receives `chrys/sandbox_denied`. When a command's own read is refused, the operating system answers the command directly, so only the command's error output shows it.
 - **Keep paths out of the sandbox's logs.** Set `sandbox.files.audit.redact_paths: true` in your user `settings.yaml` and restart iCode. The logs then record a keyed digest for each path. The same path keeps the same digest, so you can still follow it through a log.
+
+If a configuration error prevents a status report or the probe cannot run, the command exits with a nonzero status. It writes the error to stderr in text mode. With `--json` it writes an object with `code` and `error` to stdout.
 
 The process probe uses a temporary home and empty configuration, independently of the selected backend and sandbox environment overrides. Its checks do not enable a sandbox in the calling session or change your sandbox selection.
 

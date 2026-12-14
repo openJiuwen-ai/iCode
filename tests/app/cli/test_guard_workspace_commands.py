@@ -31,7 +31,7 @@ def _requested_unavailable(monkeypatch):
     def missing():
         raise LookupError("test guard unavailable")
 
-    monkeypatch.setattr(guard, "_load_plugin", missing)
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
 
 
 @pytest.mark.parametrize("command", ["workspace", "workspaces"])

@@ -94,6 +94,99 @@ def settings_path() -> Path:
     return path
 
 
+async def test_reload_projects_next_start_sandbox_even_before_first_panel_open(agent_engine, tmp_path, monkeypatch):
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+
+    path = settings_path()
+    activate_model_profile(MAIN_MODEL)
+    loaded = load_settings(model_profile=MAIN_MODEL)
+    install_process_settings(loaded)
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=loaded.settings) as session:
+        path.write_text("sandbox.backend: process\nsandbox.enabled: true\n", encoding="utf-8")
+        await reload_report(session)
+        panel = session.main._settings_coordinator()
+        assert panel.projected_value("sandbox.backend") == "process"
+        assert panel.projected_value("sandbox.enabled") is True
+        assert panel.restart_pending_keys() == {"sandbox.backend"}
+        assert not session.engine.settings.sandbox_selection().enabled
+
+        path.write_text("session.title.auto: false\n", encoding="utf-8")
+        await reload_report(session)
+        assert not panel.projected_value("sandbox.enabled")
+        assert not panel.restart_pending_keys()
+
+
+@pytest.mark.parametrize(
+    "backend, undo, manual",
+    [("process", False, False), ("jiuwenbox", False, False), ("jiuwenbox", True, False), ("jiuwenbox", True, True)],
+)
+async def test_panel_save_during_reload_survives_the_older_snapshot(
+    agent_engine, tmp_path, monkeypatch, backend, undo, manual
+):
+    from threading import Event
+
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.orchestration.engine.state import controls
+
+    path = settings_path()
+    if backend == "jiuwenbox" and not undo:
+        path.write_text("sandbox.backend: jiuwenbox\nsandbox.enabled: true\n", encoding="utf-8")
+    activate_model_profile(MAIN_MODEL)
+    loaded = load_settings(model_profile=MAIN_MODEL)
+    install_process_settings(loaded)
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=loaded.settings) as session:
+        panel = session.main._settings_coordinator()
+        read, release = Event(), Event()
+
+        def hold_first_snapshot(**kwargs):
+            snapshot = load_settings(**kwargs)
+            if not read.is_set():
+                read.set()
+                assert release.wait(ENGINE_TURN_TIMEOUT)
+            return snapshot
+
+        monkeypatch.setattr(controls, "load_settings", hold_first_snapshot)
+        if manual:
+            path.write_text("sandbox.backend: jiuwenbox\nsandbox.enabled: true\n", encoding="utf-8")
+            await slash_reload(session)
+        else:
+            first = {"sandbox.backend": "jiuwenbox", "sandbox.enabled": True} if undo else {"session.title.auto": False}
+            panel.schedule_persist(first)
+            panel.on_dialog_closed()
+        enabled = backend == "process"
+        try:
+            await wait_for(read.is_set, pilot=session.pilot, description="first settings snapshot read")
+            panel.schedule_persist(
+                {"sandbox.backend": backend, "sandbox.enabled": enabled, "sandbox.files.enabled": False}
+            )
+            await session.main._settings_persistence().flush()
+            assert panel.projected_value("sandbox.enabled") is enabled
+            panel.on_dialog_closed()
+            if manual:
+                assert await panel.wait_for_finalize(panel.finalize_failures) is None
+        finally:
+            release.set()
+        await wait_for(
+            lambda: bool(session.seen.of(ev.SettingsReloaded)) and panel._finalize_task is None,
+            pilot=session.pilot,
+            description="panel saves applied",
+        )
+        assert panel.projected_value("sandbox.backend") == backend
+        assert panel.projected_value("sandbox.enabled") is enabled
+        assert bool(panel.restart_pending_keys()) is enabled
+        assert not session.engine.settings.sandbox_selection().enabled
+        assert len(session.seen.of(ev.SettingsReloaded)) == (1 if enabled else 2)
+        assert not panel.reload_dirty()
+
+        # A later explicit reload can still supersede a pending restart.
+        path.write_text("session.title.auto: false\n", encoding="utf-8")
+        await reload_report(session)
+        assert not panel.projected_value("sandbox.enabled")
+        assert not panel.restart_pending_keys()
+
+
 async def test_broken_settings_and_subsequent_repair_leave_chat_usable(agent_engine, tmp_path, monkeypatch):
     path = settings_path()
     activate_model_profile(MAIN_MODEL)
@@ -599,6 +692,89 @@ async def test_deferred_backend_reload_keeps_the_fork_selection(
         assert session.engine.settings.sandbox_url == "http://127.0.0.1:9877"
         assert session.engine.settings.sandbox_token == "next-token"
         assert session.engine.settings.sandbox_network == "guarded"
+
+
+async def test_fork_panel_can_cancel_a_deferred_switch(agent_engine, tmp_path, monkeypatch, forked_remote_sandbox):
+    from chrys.foundation import guard
+    from chrys.foundation.config.spec import Source
+
+    path, initial = forked_remote_sandbox
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial) as session:
+        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: true\n")
+        await reload_report(session)
+        panel = session.main._settings_coordinator()
+        assert panel.projected_value("sandbox.backend") == "process"
+        await session.main._config_actions.on_model_picked(FAST_MODEL)
+        assert panel.projected_value("sandbox.backend") == "process"
+        assert panel.loaded.next_source_for("sandbox.backend").layer is Source.USER
+        assert session.engine.settings.sandbox_enabled
+        panel.schedule_persist(
+            {"sandbox.backend": "jiuwenbox", "sandbox.enabled": False, "sandbox.files.enabled": False}
+        )
+        panel.on_dialog_closed()
+        assert await panel.wait_for_finalize(panel.finalize_failures) is None
+        assert not session.engine.settings.sandbox_enabled
+        assert not panel.restart_pending_keys()
+        assert guard.startup_fork_selection() is None
+        staged = await session.engine.lifecycle.stage_workspace_settings(str(tmp_path))
+        assert staged.sandbox_write_revision == panel.loaded.sandbox_write_revision == 1
+
+
+async def test_forked_process_keeps_saved_off_across_model_changes(agent_engine, tmp_path, monkeypatch):
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.config.spec import Source
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from tests.support.secure_files import plant_owner_only_bytes
+
+    path = settings_path()
+    plant_owner_only_bytes(path, b"sandbox.backend: process\nsandbox.enabled: true\n")
+    monkeypatch.setattr(guard, "_fork_selection", SandboxSelection("process", True))
+    _, child = guard.decide(["--sandbox"], path.parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", child)
+    activate_model_profile(MAIN_MODEL)
+    loaded = load_settings()
+    install_process_settings(loaded)
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=loaded.settings) as session:
+        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: false\n")
+        await reload_report(session)
+        await session.main._config_actions.on_model_picked(FAST_MODEL)
+        panel = session.main._settings_coordinator()
+        assert session.engine.settings.sandbox_selection().enabled
+        assert not panel.projected_value("sandbox.enabled")
+        assert panel.loaded.next_source_for("sandbox.enabled").layer is Source.USER
+        assert panel.restart_pending_keys() == {"sandbox.backend"}
+
+
+@pytest.mark.parametrize("forked", [False, True])
+async def test_fresh_invalid_selector_retires_an_older_panel_choice(agent_engine, tmp_path, monkeypatch, forked):
+    from chrys.foundation import guard
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.config.spec import Source
+    from chrys.foundation.sandbox.selection import SandboxSelection
+
+    path = settings_path()
+    if forked:
+        monkeypatch.setattr(guard, "_fork_selection", SandboxSelection("jiuwenbox", False))
+    activate_model_profile(MAIN_MODEL)
+    loaded = load_settings(model_profile=MAIN_MODEL)
+    install_process_settings(loaded)
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=loaded.settings) as session:
+        panel = session.main._settings_coordinator()
+        if not forked:
+            panel.schedule_persist(
+                {"sandbox.backend": "process", "sandbox.enabled": True, "sandbox.files.enabled": False}
+            )
+            panel.on_dialog_closed()
+            assert await panel.wait_for_finalize(panel.finalize_failures) is None
+            assert panel.restart_pending_keys()
+        path.write_text("sandbox.backend: invalid\n", encoding="utf-8")
+        await reload_report(session)
+        assert panel.loaded.next_source_for("sandbox.backend").layer is Source.USER
+        assert not panel.projected_value("sandbox.enabled")
+        assert not panel.restart_pending_keys()
 
 
 @pytest.mark.parametrize("during_flush", [False, True], ids=["awaiting-finalizer", "flushing-writes"])

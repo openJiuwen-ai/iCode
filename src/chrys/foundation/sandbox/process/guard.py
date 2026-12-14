@@ -1,26 +1,23 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The file-access sandbox as iCode's process guard (``chrys.foundation.guard.Guard``).
-
-iCode finds :func:`install` through the ``chrys.runtime_guards`` entry point of
-this distribution and calls it first thing at startup, once it has decided the
-sandbox is wanted.
-"""
+"""Adapt the built-in file-access runtime to the process guard interface."""
 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from chrys.foundation import guard as core_guard
-from icode_sandbox import client as sandbox_client
+from chrys.foundation.sandbox.process import client as sandbox_client
+from chrys.foundation.sandbox.process import launch
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping
     from pathlib import Path
 
-    from chrys.foundation.guard import Decision, ToolCallHost, ToolCalls
+    from chrys.foundation.guard import Decision
 
 
 class SandboxGuard:
@@ -35,24 +32,34 @@ class SandboxGuard:
 
     def status(self) -> core_guard.GuardStatus:
         st = sandbox_client.status()
-        from icode_sandbox.backends import current_backend
+        from chrys.foundation.sandbox.process.backends import current_backend
 
         return replace(st, reasons=list(st.reasons), capabilities=dict(current_backend().capabilities))
-
-    def tool_calls(self, host: ToolCallHost) -> ToolCalls:
-        rt = sandbox_client.runtime()
-        if rt is None:
-            return core_guard._NoToolCalls()
-        from icode_sandbox.tool_calls import SandboxToolCalls
-
-        return SandboxToolCalls(rt, host)
 
     def session_scope(
         self, session_id: str | None, roots: list[str], cwd: str | None
     ) -> contextlib.AbstractContextManager[None]:
-        from icode_sandbox.reads import session_scope
+        from chrys.foundation.sandbox.process.reads import session_scope
 
         return session_scope(session_id, roots, cwd)
+
+    def approval_preview_context(self) -> contextvars.Context:
+        """Carry only this tool call's file scope into the preview thread."""
+        context = contextvars.Context()
+        context.run(sandbox_client.current_scope.set, sandbox_client.current_scope.get())
+        return context
+
+    @contextlib.contextmanager
+    def approval_storage(self) -> Generator[None]:
+        """Only iCode's grant and baseline stores run as the host, never tool callbacks."""
+        with sandbox_client.current_scope.set(None):
+            yield
+
+    @contextlib.contextmanager
+    def skill_resource_read(self, path: Path | None) -> Generator[None]:
+        """Identify the single catalog resource passed to the reader thread."""
+        with sandbox_client.skill_resource_path.set(str(path) if path is not None else None):
+            yield
 
     def user_reads(self) -> contextlib.AbstractContextManager[None]:
         return sandbox_client.user_reads()
@@ -76,26 +83,16 @@ class SandboxGuard:
         workspace_roots: tuple[str, ...] = (),
         verify_exec: bool = False,
     ) -> contextlib.AbstractContextManager[Callable[[], Awaitable[None]] | None]:
-        paths = sandbox_client.configured_program_paths(command, args, cwd, env=env) if command else []
-        return sandbox_client.launching_configured(
-            [*paths, *reads], writes=writes, workspace_roots=workspace_roots, verify_exec=verify_exec
+        paths = launch.configured_program_paths(command, args, cwd, env=env) if command else []
+        return launch.launching_configured(
+            [*paths, *reads], writes=writes, workspace_roots=workspace_roots, verify_exec=verify_exec and self.active
         )
 
     def controlling_terminal(self) -> contextlib.AbstractContextManager[None]:
-        return sandbox_client.controlling_terminal()
+        return launch.controlling_terminal()
 
     def walk_start(self, directory: str) -> str | None:
         return sandbox_client.walk_start(directory)
-
-    def cli(self, argv: list[str]) -> int:
-        from icode_sandbox.cli import main
-
-        return main(argv)
-
-    def indicator(self) -> Any:
-        from icode_sandbox.tui.indicator import SandboxIndicator
-
-        return SandboxIndicator()
 
 
 GUARD = SandboxGuard()
@@ -103,7 +100,7 @@ GUARD = SandboxGuard()
 
 def install(argv: list[str], decision: Decision, config_dir: Path) -> SandboxGuard:
     """Start the sandbox for this process (iCode decided it is wanted); the guard to install."""
-    from icode_sandbox import bootstrap
+    from chrys.foundation.sandbox.process import bootstrap
 
     # status() returns snapshots. Attach diagnostics to the live status once.
     status = bootstrap.start(argv, decision, config_dir)

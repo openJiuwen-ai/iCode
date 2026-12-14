@@ -69,7 +69,7 @@ def _unavailable():
 def test_guard_lookup_uses_runtime_storage_sources(monkeypatch, tmp_path, capsys, source, command, selector):
     saved, sessions = _configured_session(monkeypatch, tmp_path, source)
     assert process_env_snapshot() is None
-    monkeypatch.setattr(guard, "_load_plugin", _unavailable)
+    monkeypatch.setattr(guard, "_load_process_guard", _unavailable)
     app._enable_sandbox([*command, "-s", selector])
     assert guard.status().requested is True
     assert "sandbox requested but NOT active" in capsys.readouterr().err
@@ -88,7 +88,7 @@ def test_real_bootstrap_and_engine_restore_custom_storage(monkeypatch, tmp_path,
     monkeypatch.setattr(
         run, "ChrysSessionHost", partial(ChrysSessionHost, agent_registry=profiles, model_registry=models)
     )
-    monkeypatch.setattr(guard, "_load_plugin", _unavailable)
+    monkeypatch.setattr(guard, "_load_process_guard", _unavailable)
     monkeypatch.setattr(sys, "argv", ["icode", "run", "-s", _SESSION, "-a", "Headless", "hello", "--json"])
     assert process_env_snapshot() is None
     assert app.main() == 0

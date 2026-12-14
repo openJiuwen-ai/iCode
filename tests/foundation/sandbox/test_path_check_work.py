@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from icode_sandbox import policy
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process import policy
+from chrys.foundation.sandbox.process.runtime import confine
 from tests.support.symlinks import symlink_or_skip
 
 

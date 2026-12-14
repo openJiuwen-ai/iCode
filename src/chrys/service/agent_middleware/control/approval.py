@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-from chrys.foundation import guard
 from chrys.foundation.events.types import (
     ApprovalCancelled,
     ApprovalRequest,
@@ -88,6 +87,7 @@ from chrys.service.approval.safety_classifier import (
     shell_arg_review_reason,
     target_may_access_sensitive_data,
 )
+from chrys.service.sandbox import tool_calls
 from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
@@ -411,7 +411,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             ApprovalRoots.resolve([workspace_cwd] if workspace_cwd else None, None).workspace
         )
         self._session_archive_read_roots: list[str] = list(resolved.archive)
-        self._guard_calls = guard.current().tool_calls(self)
+        self._guard_calls = tool_calls.attach(self)
 
     def bind_publisher(self, publisher: InvocationPublisher | None) -> None:
         """Bind future tool callbacks; in-flight approvals retain their publisher."""
@@ -543,7 +543,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             self._guard_validity.reset(guard_token)
             current_approval_evidence.reset(token)
 
-    # ── chrys.foundation.guard.ToolCallHost: what the guard may use ──
+    # ── chrys.service.sandbox.tool_calls.ToolCallHost: what the guard may use ──
 
     @property
     def session_id(self) -> str | None:

@@ -132,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  agent       List available agent profiles\n"
             "  model       List available model profiles\n"
             "  approval    List, revoke or clear remembered approvals\n"
+            "  sandbox     Inspect sandbox status, manage grants or run a probe\n"
             "  hook        List hooks and check hook configuration files\n"
             "  workflow    List, validate and run workflows headlessly\n"
             "  workspace   List, create, edit or delete workspaces\n"
@@ -170,17 +171,12 @@ def build_parser() -> argparse.ArgumentParser:
     workspace_flags = tui_options.add_mutually_exclusive_group()
     workspace_flags.add_argument("--workspace", metavar="WORKSPACE", help="Open a workspace by name or ID prefix")
     workspace_flags.add_argument(*WORKDIR_OPTIONS, metavar="DIR", help="Start the TUI in the given working directory")
-    from chrys.foundation import guard
-
-    if guard.installed():  # offered only when it can work: without the package, --sandbox refuses to start
-        tui_options.add_argument(
-            "--sandbox",
-            action="store_true",
-            help="Confine file reads to the workspace and granted folders for this run (also: CHRYS_FILE_SANDBOX=1)",
-        )
-        tui_options.add_argument(
-            "--no-sandbox", action="store_true", help="Run without the file-access sandbox this time"
-        )
+    tui_options.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Confine file reads to the workspace and granted folders for this run (also: CHRYS_FILE_SANDBOX=1)",
+    )
+    tui_options.add_argument("--no-sandbox", action="store_true", help="Run without the file-access sandbox this time")
 
     tui_options.add_argument(
         "--sandbox-on-unavailable",
@@ -214,7 +210,7 @@ def _sandbox_launch_roots(argv: list[str]) -> list[str]:
     import os
     from pathlib import Path
 
-    from chrys.foundation.guard import launch_dirs, strip_flags
+    from chrys.foundation.sandbox.startup import launch_dirs, strip_flags
 
     argv, _wanted = strip_flags(argv)
     # Match the command parsers' accepted long-option abbreviations.
@@ -283,7 +279,7 @@ def _enable_sandbox(argv: list[str]) -> list[str]:
     Runs before anything else in the process — the sandbox confines only
     threads started after it — and decides once: see ``foundation/guard.py``.
     """
-    from chrys.foundation.guard import parse_flags, startup_flags
+    from chrys.foundation.sandbox.startup import parse_flags, startup_flags
 
     if argv and argv[0] == _TUI_SUBPROCESS_COMMAND:
         from chrys.foundation.guard import restore_fork_selection
@@ -295,7 +291,7 @@ def _enable_sandbox(argv: list[str]) -> list[str]:
         # The HTTP server stays unconfined; every browser session decides at startup.
         return ["serve", *startup_flags(wanted, policy), *rest[1:]]
     if command in _UNSANDBOXED_COMMANDS or _sandbox_information_only(rest):
-        from chrys.foundation.guard import strip_flags
+        from chrys.foundation.sandbox.startup import strip_flags
 
         return strip_flags(argv)[0]
     # _SANDBOXED_COMMANDS and anything else (passed to the TUI) are confined.
@@ -309,9 +305,12 @@ def main() -> int:
     """Dispatch ``chrys`` entrypoint modes."""
     argv = _enable_sandbox(sys.argv[1:])
     if argv and argv[0] == "sandbox":
-        from chrys.foundation import guard
-
-        return guard.cli(argv[1:])
+        try:
+            from chrys.app.cli import sandbox
+        except ImportError as exc:
+            sys.stderr.write(f"{APP_DISPLAY_NAME}: the file-access sandbox is not available: {exc}\n")
+            return 2
+        return sandbox.main(argv[1:])
     if argv and argv[0] == _TUI_SUBPROCESS_COMMAND:
         return _run_tui(argv[1:])
     if argv in (["--version"], ["-v"]):

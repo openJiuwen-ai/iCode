@@ -34,6 +34,39 @@ def _child(home: Path, body: str, extra_env: dict[str, str] | None = None) -> di
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
+def test_linked_user_settings_load_reload_and_save_after_confinement(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for name in (".chrys", "workspace", "dotfiles"):
+        (home / name).mkdir(parents=True)
+    path = home / ".chrys/settings.yaml"
+    target = home / "dotfiles/preferences.yaml"
+    original = b"sandbox.backend: process\nsandbox.enabled: true\nsession.title.auto: false\n"
+    plant_owner_only_bytes(target, original)
+    symlink_or_skip(path, target)
+    result = _child(
+        home,
+        r"""
+import json
+from pathlib import Path
+from chrys.foundation import guard
+from chrys.foundation.config.settings_store import load_settings, persist
+from chrys.orchestration.startup import bootstrap_runtime
+
+guard.install_at_startup(["run", "test"])
+initial = bootstrap_runtime(workdir=Path.cwd(), setup_telemetry=False).loaded
+result = {"active": guard.current().active, "clean": initial.document_error is None,
+          "initial": initial.settings.session_title_auto}
+result["reload"] = load_settings(manual_reload=True).settings.session_title_auto
+result["saved"] = persist({"session.title.auto": True}).ok
+result["after"] = load_settings(manual_reload=True).settings.session_title_auto
+print(json.dumps(result))
+""",
+    )
+    assert result == {"active": True, "clean": True, "initial": False, "reload": False, "saved": True, "after": True}
+    assert not path.is_symlink()
+    assert target.read_bytes() == original
+
+
 def test_linked_user_policy_enforces_floor_and_explicit_command_paths(tmp_path: Path) -> None:
     home = tmp_path / "home"
     for name in (".chrys", "workspace", "main", "commands", "write", "extra-floor"):
@@ -60,7 +93,7 @@ from pathlib import Path
 from chrys.foundation import guard
 home = Path.home()
 guard.install_at_startup(['run', 'test'])
-from icode_sandbox import client, policy
+from chrys.foundation.sandbox.process import client, policy
 rt = client.runtime()
 result = {'active': guard.current().active, 'redacted': rt.settings.audit_redact_paths}
 result['main_read'] = (home / 'main/file').read_text()

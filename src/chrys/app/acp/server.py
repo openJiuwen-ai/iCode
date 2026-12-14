@@ -2252,6 +2252,10 @@ class ChrysAcpServer:
             )
             return
         display_args = event.args
+        folder = ""
+        if event.presentation_kind in _SANDBOX_GRANT_KINDS and event.reuse_offer and event.reuse_offer.targets:
+            folder = surrogate_safe_text(event.reuse_offer.targets[0])
+            display_args = {**display_args, "grant_folder": folder}
         if event.file_referent is not None:
             display_args = {**display_args, "symlink_referent": event.file_referent}
         tool_call = acp_schema.ToolCallUpdate(
@@ -2294,7 +2298,6 @@ class ChrysAcpServer:
                 )
             )
             return
-        offer_session = event.presentation_kind in _SANDBOX_GRANT_KINDS and event.reuse_offer is not None
         request_task = asyncio.create_task(
             client.request_permission(
                 session_id=session_id,
@@ -2309,11 +2312,11 @@ class ChrysAcpServer:
                         [
                             acp_schema.PermissionOption(
                                 optionId=_ALLOW_SESSION_OPTION_ID,
-                                name="Allow this folder for the session",
+                                name=f"Allow this folder for the session ({sanitize_legacy_scalar(folder)})",
                                 kind="allow_always",
                             )
                         ]
-                        if offer_session
+                        if folder
                         else []
                     ),
                     acp_schema.PermissionOption(
@@ -2350,7 +2353,7 @@ class ChrysAcpServer:
                         outcome = "cancelled"
                         reason_text = "ACP permission request was cancelled."
                     elif (
-                        offer_session
+                        folder
                         and isinstance(choice, acp_schema.AllowedOutcome)
                         and choice.option_id == _ALLOW_SESSION_OPTION_ID
                     ):

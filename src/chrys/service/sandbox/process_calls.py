@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The sandbox's part in one agent's tool calls (``chrys.foundation.guard.ToolCalls``).
+"""The sandbox's part in one agent's tool calls (``chrys.service.sandbox.tool_calls.ToolCalls``).
 
 Each call runs in its session's scope: files it opens and programs it starts
 are confined to the workspace and the session's grants. A path the call names
@@ -17,18 +17,23 @@ import contextlib
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import SandboxAccessDenied
+from chrys.foundation.sandbox.process import client as sandbox_client
+from chrys.foundation.sandbox.process import reads as sandbox_reads
+from chrys.foundation.sandbox.process.grants import GrantStoreBusy
 from chrys.foundation.trajectory.context import current_tool_operation_id, current_trajectory
 from chrys.foundation.trajectory.event_types import EventType
-from icode_sandbox import client as sandbox_client
-from icode_sandbox import reads as sandbox_reads
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from chrys.foundation.guard import ToolCallHost
+    from chrys.foundation.models.approval_reuse import ApprovalReuseOffer
     from chrys.foundation.models.execution_validity import ExecutionValidity
-    from icode_sandbox.grants import GrantAccess
-    from icode_sandbox.policy import Scope
+    from chrys.foundation.sandbox.process.grants import GrantAccess
+    from chrys.foundation.sandbox.process.policy import Scope
+    from chrys.service.sandbox.tool_calls import ToolCallHost
+
+
+_GRANT_WAIT_SECONDS = 2.0
 
 
 class SandboxToolCalls:
@@ -151,6 +156,32 @@ class SandboxToolCalls:
                 )
             )
 
+    async def _apply_answer(
+        self,
+        scope: Scope,
+        path: str,
+        remember: str,
+        access: GrantAccess,
+        offer: ApprovalReuseOffer | None,
+        validity: ExecutionValidity,
+    ) -> str | None:
+        # Only lock acquisition may be retried. A cancelled pass must never
+        # leave behind a queued writer, or commit for a different folder.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _GRANT_WAIT_SECONDS
+        while True:
+            try:
+                return sandbox_reads.apply_answer(scope, path, remember, access)
+            except GrantStoreBusy:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise
+                await asyncio.sleep(min(0.05, remaining))
+                validity.require_valid()
+                self._require_host()
+                if sandbox_reads.offer_for(path, access) != offer:
+                    raise
+
     async def _admit(
         self,
         context: Any,
@@ -183,13 +214,12 @@ class SandboxToolCalls:
                 offer=offer,
             )
             # Use the call-entry lifetime even if the host has bound a new pass.
-            # No await may separate this check from committing the grant.
             validity.require_valid()
             self._require_host()
             if response is not None and response.approved:
                 remember = response.remember_choice if offer is not None else ""
                 try:
-                    call_grant = sandbox_reads.apply_answer(scope, blocked.path, remember, access)
+                    call_grant = await self._apply_answer(scope, blocked.path, remember, access, offer, validity)
                 except sandbox_client.SandboxDenied:
                     blocked = sandbox_reads.Blocked(blocked.path, protected=True)
                 except OSError, ValueError:

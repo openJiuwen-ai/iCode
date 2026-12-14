@@ -12,7 +12,8 @@ import pytest
 import yaml
 
 from chrys.foundation import guard
-from icode_sandbox.bootstrap import settings_for
+from chrys.foundation.sandbox import startup
+from chrys.foundation.sandbox.process.bootstrap import settings_for
 from tests.support.secure_files import plant_owner_only_bytes
 from tests.support.symlinks import symlink_or_skip
 
@@ -45,7 +46,7 @@ sandbox.files.commands.write_paths: ["/command-writable"]
     assert settings.shell_allow == ["/command-allowed"]
     assert settings.shell_write == ["/command-writable"]
     # A project symlink is still untrusted; only the owner-controlled user file follows links.
-    assert guard.settings_doc(config / "settings.yaml") == {}
+    assert startup.settings_doc(config / "settings.yaml") == {}
 
 
 @needs_kernel
@@ -70,7 +71,11 @@ def test_process_probe_is_independent_of_user_selection(
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CHRYS_", "OTEL_"))}
     env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0", **overrides)
     child = subprocess.run(
-        [sys.executable, "-c", 'from icode_sandbox.cli import main; raise SystemExit(main(["probe", "--json"]))'],
+        [
+            sys.executable,
+            "-c",
+            'from chrys.app.cli.sandbox import main; raise SystemExit(main(["probe", "--json"]))',
+        ],
         cwd=home,
         env=env,
         capture_output=True,

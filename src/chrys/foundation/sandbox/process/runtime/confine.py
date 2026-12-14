@@ -2,7 +2,7 @@
 
 """Kernel confinement primitives shared by the main process, the broker and its children.
 
-This module is imported two ways: as ``icode_sandbox.runtime.confine``
+This module is imported two ways: as ``chrys.foundation.sandbox.process.runtime.confine``
 inside iCode, and as a plain ``confine`` module by the standalone broker, file
 helper, stub and exec trampoline, which run as ``python -I -S <script>`` and never
 import chrys. It must therefore depend on the standard library only.
@@ -836,7 +836,7 @@ def _add_rule(
 # --------------------------------------------------------------------------- wire
 
 if __package__:  # inside the chrys package
-    from icode_sandbox.runtime.wire import HEADER, MAX_FDS, MAX_MESSAGE, recv, send
+    from .wire import HEADER, MAX_FDS, MAX_MESSAGE, recv, send
 else:  # a standalone process: its own directory leads ``sys.path``
     from wire import HEADER, MAX_FDS, MAX_MESSAGE, recv, send  # ty: ignore[unresolved-import]
 

@@ -1791,10 +1791,9 @@ class Settings:
         ),
     )
 
-    # File-access sandbox (the ``icode-sandbox`` package). Read once, at process start,
-    # straight from the user document by ``foundation/guard.py`` and the package
-    # (before this loader exists); declared here so the panel shows the keys
-    # and the loader does not report them as unknown. A working directory can't
+    # File-access sandbox. Read once, at process start,
+    # straight from the user document by the sandbox startup code before
+    # this loader exists. A working directory can't
     # touch them, except to switch the sandbox on: a repository must not be able
     # to switch its own sandbox off.
     sandbox_files_enabled: bool = field(

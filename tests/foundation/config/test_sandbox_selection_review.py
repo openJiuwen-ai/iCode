@@ -210,6 +210,32 @@ def test_fork_reload_reports_only_effective_process_changes(monkeypatch: pytest.
         reset_process_settings()
 
 
+def test_fork_without_parent_environment_releases_the_synthetic_cli_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.foundation.config.spec import Source
+
+    config = get_platform().config_dir
+    freeze_process_env()
+    monkeypatch.setattr(guard, "_fork_selection", None)
+    _, parent = guard.decide([], config, env={"CHRYS_FILE_SANDBOX": "1"})
+    monkeypatch.setattr(guard, "_launch_decision", parent)
+    _, child = guard.decide(guard.restore_fork_selection(guard.fork_flags()), config, env={})
+    monkeypatch.setattr(guard, "_launch_decision", child)
+    current = load_settings()
+    try:
+        install_process_settings(current)
+        active, deferred = route_restart_settings(load_settings(manual_reload=True), current)
+        assert not deferred
+        assert active.settings.sandbox_selection() == current.settings.sandbox_selection()
+        assert active.next_source_for("sandbox.backend").layer is Source.DEFAULT
+        assert active.next_source_for("sandbox.files.enabled").layer is Source.DEFAULT
+        assert active.settings.sandbox_selection().enabled
+        assert active.sandbox_next_start["sandbox.files.enabled"][0] is False
+        assert active.sandbox_next_start["sandbox.enabled"][0] is False
+        assert not active.sandbox_next_start["sandbox.backend"][0]
+    finally:
+        reset_process_settings()
+
+
 @pytest.mark.parametrize("manual", [True, False])
 @pytest.mark.parametrize(
     "document,flag",
@@ -242,3 +268,35 @@ def test_fork_preserves_explicit_process_flag_on_reload(
         assert not deferred
     finally:
         reset_process_settings()
+
+
+@pytest.mark.parametrize("source", ["cli", "env"])
+def test_temporary_process_request_after_disabling_jiuwenbox(monkeypatch, source):
+    config = get_platform().config_dir
+    config.mkdir(parents=True, exist_ok=True)
+    path = config / "settings.yaml"
+    saved = b"sandbox:\n  backend: jiuwenbox\n  enabled: false\n  files:\n    enabled: false\n"
+    plant_owner_only_bytes(path, saved)
+    argv = ["--sandbox"] if source == "cli" else []
+    env = {"CHRYS_FILE_SANDBOX": "1"} if source == "env" else {}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    freeze_process_env()
+    _, decision = guard.decide(argv, config, env=env)
+    assert decision.backend == "process" and decision.enabled
+    monkeypatch.setattr(guard, "_launch_decision", decision)
+    for manual in (False, True):
+        loaded = load_settings(manual_reload=manual)
+        selection = loaded.settings.sandbox_selection()
+        assert (selection.backend, selection.enabled, selection.problem) == ("process", True, "")
+        assert loaded.provenance["sandbox.backend"] == loaded.provenance["sandbox.files.enabled"]
+    _, regular = guard.decide([], config, env={})
+    assert regular.backend == "jiuwenbox" and not regular.selected_enabled
+
+
+@pytest.mark.parametrize("enabled,argv", [(True, ["--sandbox"]), (False, [])])
+def test_jiuwenbox_still_rejects_simultaneous_or_conflicting_file_choices(tmp_path, enabled, argv):
+    document = f"sandbox.backend: jiuwenbox\nsandbox.enabled: {str(enabled).lower()}\nsandbox.files.enabled: true\n"
+    plant_owner_only_bytes(tmp_path / "settings.yaml", document.encode())
+    with pytest.raises(ValueError, match="conflicts"):
+        guard.decide(argv, tmp_path, env={})

@@ -723,7 +723,10 @@ JSON-RPC error.
 A sandbox grant request (`toolCall._meta.chrys.toolKind` is `sandbox.read` or
 `sandbox.write`: reading or changing a path outside the workspace) offers a third
 option, `allow_session`, of kind `allow_always`: ACP has no session-scoped kind,
-and the grant lasts only for that session.
+and the grant lasts only for that session. The option label and
+`rawInput.grant_folder` identify the folder covered by this choice. For a file
+inside a directory that has yet to be created, this is the nearest existing
+parent directory.
 
 Standard `session/request_permission` callbacks use `approval.timeout_seconds`
 (`CHRYS_APPROVAL_TIMEOUT_SECONDS`), shared with TUI human approvals. The default

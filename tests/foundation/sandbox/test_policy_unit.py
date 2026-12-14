@@ -21,11 +21,11 @@ from pathlib import Path
 
 import pytest
 
-from icode_sandbox import bootstrap, policy
-from icode_sandbox import reads as sandbox_reads
-from icode_sandbox.client import _running_binary
-from icode_sandbox.grants import GrantKind, GrantStore
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process import bootstrap, policy, spawn
+from chrys.foundation.sandbox.process import reads as sandbox_reads
+from chrys.foundation.sandbox.process.client import _running_binary
+from chrys.foundation.sandbox.process.grants import GrantKind, GrantStore
+from chrys.foundation.sandbox.process.runtime import confine
 
 RUNTIME = Path(confine.__file__).resolve().parent
 
@@ -442,17 +442,12 @@ def test_refusal_messages_tell_the_model_what_to_do() -> None:
 
 
 def test_icode_s_own_code_is_its_install_wherever_it_is_installed() -> None:
-    """``chrys`` and ``icode_sandbox`` are found from their modules: a source checkout keeps them in two trees."""
     import chrys.foundation
-    import icode_sandbox
 
     chrys_dir = confine.real(str(Path(chrys.foundation.__file__).resolve().parent.parent))
-    sandbox_dir = confine.real(str(Path(icode_sandbox.__file__).resolve().parent))
-    assert {chrys_dir, sandbox_dir} <= set(policy.install_paths())
+    assert chrys_dir in policy.install_paths()
     assert policy.is_write_protected(os.path.join(chrys_dir, "foundation", "guard.py"))
-    assert policy.is_write_protected(os.path.join(sandbox_dir, "policy.py"))
-    roots = {confine.real(root) for root in policy.package_roots()}
-    assert {str(Path(chrys_dir).parent), str(Path(sandbox_dir).parent)} <= roots
+    assert policy.is_write_protected(policy.__file__)
 
 
 @pytest.mark.skipif(
@@ -464,7 +459,7 @@ def test_uninstall_restores_every_function_install_replaces(monkeypatch: pytest.
     import io
     import subprocess
 
-    from icode_sandbox import patches
+    from chrys.foundation.sandbox.process import patches
 
     names: list[tuple[object, str]] = [(os, n) for n in ("getcwd", "getcwdb", "chdir", "open", "listdir", "scandir", "mkdir", "unlink",
                                "remove", "rmdir", "replace", "rename", "symlink", "link", "truncate", "chmod",
@@ -489,16 +484,14 @@ def test_a_linked_command_lasts_while_its_session_has_a_member() -> None:
     import subprocess
     import sys
 
-    from icode_sandbox import patches
-
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
     try:
-        assert patches._still_the_command(child.pid, os.getpid())
-        assert not patches._still_the_command(os.getpid(), os.getppid())  # not a session leader
+        assert spawn._still_the_command(child.pid, os.getpid())
+        assert not spawn._still_the_command(os.getpid(), os.getppid())  # not a session leader
     finally:
         child.kill()
         child.wait()
-    assert not patches._still_the_command(child.pid, os.getpid())  # gone
+    assert not spawn._still_the_command(child.pid, os.getpid())  # gone
     # A leader that exits leaving a process in its session: the session is still there.
     leader = subprocess.Popen(
         [
@@ -510,7 +503,7 @@ def test_a_linked_command_lasts_while_its_session_has_a_member() -> None:
     )
     leader.wait()
     try:
-        assert patches._still_the_command(leader.pid, os.getpid())
+        assert spawn._still_the_command(leader.pid, os.getpid())
     finally:
         import psutil
 
@@ -524,7 +517,7 @@ def test_a_linked_command_lasts_while_its_session_has_a_member() -> None:
 def test_linux_needs_landlock_abi_2(monkeypatch: pytest.MonkeyPatch, abi: int, ok: bool) -> None:
     """ABI 1 refuses every move into another folder from a confined process: tools that rename their
     files into place (uv, pip, cargo) fail. The sandbox says it is unavailable there, with the reason."""
-    from icode_sandbox.runtime import confine as c
+    from chrys.foundation.sandbox.process.runtime import confine as c
 
     monkeypatch.setattr(c, "PLATFORM", "linux")
     monkeypatch.setattr(c, "_landlock_abi", lambda: abi)
@@ -554,7 +547,7 @@ def test_toolchain_folders_of_the_account_home_count_when_home_points_elsewhere(
 def test_private_root_boundaries_match_grants_roots_profiles_and_read_offers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ancestor: bool
 ) -> None:
-    from icode_sandbox import client
+    from chrys.foundation.sandbox.process import client
 
     private = tmp_path / "private"
     child = private / "child"
@@ -595,7 +588,7 @@ def test_private_root_boundaries_match_grants_roots_profiles_and_read_offers(
 
 
 def test_private_root_alias_cannot_bypass_grant_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from icode_sandbox import client
+    from chrys.foundation.sandbox.process import client
     from tests.support.symlinks import symlink_or_skip
 
     root = tmp_path / "private"
@@ -685,7 +678,7 @@ def test_grant_store_preserves_workdir_grants_across_two_real_processes(tmp_path
     # Process B starts first and loads an empty GrantStore cache, then waits on stdin
     # until Process A finishes persisting a workdir grant.
     proc_b_code = (
-        "import sys; from pathlib import Path; from icode_sandbox.grants import GrantStore; "
+        "import sys; from pathlib import Path; from chrys.foundation.sandbox.process.grants import GrantStore; "
         "store = GrantStore(Path(sys.argv[1])); "
         "store.entries('sess-b'); "
         "print('READY', flush=True); "
@@ -694,7 +687,7 @@ def test_grant_store_preserves_workdir_grants_across_two_real_processes(tmp_path
         "store.add('sess-b', 'workdir', sys.argv[3], workdir_root=sys.argv[4])"
     )
     proc_a_code = (
-        "import sys; from pathlib import Path; from icode_sandbox.grants import GrantStore; "
+        "import sys; from pathlib import Path; from chrys.foundation.sandbox.process.grants import GrantStore; "
         "store = GrantStore(Path(sys.argv[1])); "
         "store.add('sess-a', 'workdir', sys.argv[2], workdir_root=sys.argv[3])"
     )
@@ -749,7 +742,7 @@ def test_running_grant_store_observes_cross_process_add_and_cli_revoke(tmp_path:
             sys.executable,
             "-c",
             (
-                "import sys; from pathlib import Path; from icode_sandbox.grants import GrantStore; "
+                "import sys; from pathlib import Path; from chrys.foundation.sandbox.process.grants import GrantStore; "
                 "g = GrantStore(Path(sys.argv[1])).add('sess-other', 'workdir', sys.argv[2], workdir_root=sys.argv[3]); "
                 "print(g.id)"
             ),
@@ -772,7 +765,7 @@ def test_running_grant_store_observes_cross_process_add_and_cli_revoke(tmp_path:
             sys.executable,
             "-c",
             (
-                "import sys; from pathlib import Path; from icode_sandbox.grants import GrantStore; "
+                "import sys; from pathlib import Path; from chrys.foundation.sandbox.process.grants import GrantStore; "
                 "assert GrantStore(Path(sys.argv[1])).revoke_persisted(sys.argv[2]) is not None"
             ),
             str(config),

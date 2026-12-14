@@ -24,8 +24,8 @@ from pathlib import Path
 import psutil
 import pytest
 
-from icode_sandbox.client import _running_binary
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process.client import _running_binary
+from chrys.foundation.sandbox.process.runtime import confine
 from tests.support.waiting import DEFAULT_WAIT_TIMEOUT
 
 from .conftest import Sandbox, needs_kernel

@@ -4838,7 +4838,7 @@ msgstr "修改这些文件不再询问"
 #. chrys-meta={"fingerprint":"ddaa2127124ef3f1d5be8ea7e4abf0d15ffc89bb969b009f073f9432f2f4b724","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.reuse.once_hint"
-msgstr "只点批准，仅允许这一次请求；勾选下方选项可在更长时间内允许整个文件夹。"
+msgstr "只点批准仅允许这一次请求。勾选后可延长对整个文件夹的授权。"
 
 #. English: Dangerous extra flags (such as --force) will also run without
 #. asking.
@@ -7703,6 +7703,13 @@ msgstr "已创建分支 {fork_short_id}。"
 msgid "tui.fork_session.creating"
 msgstr "正在创建会话分支..."
 
+#. English: The command uses settings from the new terminal. If {backend} is
+#. enabled there, omit --sandbox.
+#. chrys-meta={"fingerprint":"84022a175d3d9232cfbd62542c232e162ba450175c727aa3305004aee26f257e","multiline":false,"placeholders":["backend"]}
+#: src/chrys/app/tui/screens/dialogs/fork_session.py
+msgid "tui.fork_session.resume_hint"
+msgstr "命令会读取新终端的配置。若已启用 {backend}，请去掉 --sandbox。"
+
 #. English: macOS denied permission to control the terminal.
 #. chrys-meta={"fingerprint":"11a4a2110d21bd176b512e784b7999949f68a031022cc5714ce09c3cf1aa5d2d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/terminal/fork_tab.py
@@ -7750,12 +7757,6 @@ msgstr "正在派生会话"
 #: src/chrys/app/tui/screens/dialogs/fork_session.py
 msgid "tui.fork_session.title.success"
 msgstr "会话已派生"
-
-#. English: ⚠ Sandbox NOT active
-#. chrys-meta={"fingerprint":"a905410d53795fcb82bc49f6fee2a8bd94e8002bb7c01453cbd90cd0c92dc62c","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/widgets/chrome/sandbox_warning.py
-msgid "tui.guard.unavailable"
-msgstr "⚠ 沙箱未启用"
 
 #. English: Language
 #. chrys-meta={"fingerprint":"069c539d6372dc4257c89640a609eca0013e26dc53aa15417e68e7a44b16c955","multiline":false,"placeholders":[]}
@@ -12071,25 +12072,25 @@ msgstr "工具"
 
 #. English: 🛡
 #. chrys-meta={"fingerprint":"f67703b76f26ff71091ef8c2039b03d76dee08d23db5b2ba51a1b95712864e62","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+#: src/chrys/app/tui/widgets/chrome/sandbox_indicator.py
 msgid "tui.sandbox.indicator.active"
 msgstr "🛡"
 
 #. English: 🛡 Sandbox: degraded
 #. chrys-meta={"fingerprint":"75a7cd42cf875eee126d4f52ab4ab042bec0004b7d2b1d5a25200017d5eeb869","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+#: src/chrys/app/tui/widgets/chrome/sandbox_indicator.py
 msgid "tui.sandbox.indicator.degraded"
 msgstr "🛡 沙箱：已降级"
 
 #. English: ⚠ Sandbox NOT active
 #. chrys-meta={"fingerprint":"a905410d53795fcb82bc49f6fee2a8bd94e8002bb7c01453cbd90cd0c92dc62c","multiline":false,"placeholders":[]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+#: src/chrys/app/tui/widgets/chrome/sandbox_indicator.py
 msgid "tui.sandbox.indicator.off"
 msgstr "⚠ 沙箱未生效"
 
 #. English: File-access sandbox: {state} ({mechanism})
 #. chrys-meta={"fingerprint":"8fcacb3759952ceef1d168bc46e891f214e7f41731b887d2d7ab1e86ca6dcaba","multiline":false,"placeholders":["mechanism","state"]}
-#: packages/icode-sandbox/src/icode_sandbox/tui/indicator.py
+#: src/chrys/app/tui/widgets/chrome/sandbox_indicator.py
 msgid "tui.sandbox.indicator.tooltip_state"
 msgstr "文件访问沙箱：{state}（{mechanism}）"
 
@@ -12906,6 +12907,12 @@ msgstr "在遥测数据中记录提示词、模型回复、工具参数和工具
 msgid "tui.settings.hint.rollback.snapshots_keep"
 msgstr "为 /rollback 保留的每轮快照数；默认 {default}。"
 
+#. English: Restart after switching backends or changing process protection.
+#. chrys-meta={"fingerprint":"15216ce613dc0cb2885d8e0faadb32659c380a84e1ef58bf68611204fea98e87","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.sandbox"
+msgstr "切换后端或更改进程沙箱的开关后，请重启应用。"
+
 #. English: Update the session title after each successful turn.
 #. chrys-meta={"fingerprint":"407e817daab632ba1d7c8a6e5aa8088608abb29e921b5fe8787b73433fe4ab19","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
@@ -13210,6 +13217,55 @@ msgstr "请先关闭主题编辑器，再重新加载设置。"
 msgid "tui.settings.reload_workflow_busy"
 msgstr "请等工作流运行结束后再刷新设置。"
 
+#. English: Change sandbox protection to {mode}? This affects all workspaces.
+#. chrys-meta={"fingerprint":"ac5ba3c1f69cf44c6d1ffd3f8aa948fbeb5b204352f8419aa5d4e5336bc3004c","multiline":false,"placeholders":["mode"]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.confirm"
+msgstr "将沙箱保护更改为“{mode}”？此设置影响所有工作区。"
+
+#. English: Inherited from the parent window. Use /reload to read settings.
+#. Restart to switch backends or change process protection.
+#. chrys-meta={"fingerprint":"3cbb87444c7b9e9eebb7b9b4cd1c60b4ce9e86bbb063a07a9d379626a35a9d74","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.inherited"
+msgstr "沙箱设置继承自父窗口。执行 /reload 可重新读取配置。切换后端或更改进程沙箱开关需要重启。"
+
+#. English: Protection
+#. chrys-meta={"fingerprint":"4f1ab633b569cfc6c52c3361c98997bc765aeccc84d1b1a0d61b3fdaed47901e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.label"
+msgstr "保护范围"
+
+#. English: Off
+#. chrys-meta={"fingerprint":"47b5cc9919b18a330b1f5973edf0ae7bdb82c4f73839fddff4a2f8fe768ca25e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.off"
+msgstr "关闭"
+
+#. English: The launch options control the sandbox for this session.
+#. chrys-meta={"fingerprint":"6c00e060e2de0a3aaf8dfde6f26a4e25b56cc6ae6d5a7d6c41096d27bd455ce8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.pinned"
+msgstr "本次会话的沙箱由启动参数控制。"
+
+#. English: {backend} · files and commands
+#. chrys-meta={"fingerprint":"f98286dbc740582799b893589a4b7d048fd7e24f057877ce78f8e1a2eeff79b7","multiline":false,"placeholders":["backend"]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.process"
+msgstr "{backend} · 文件和命令"
+
+#. English: {backend} · Shell only
+#. chrys-meta={"fingerprint":"9161b169f4ef7b55f24def80cad462272f62497c61da204ae0e26a5683ee2787","multiline":false,"placeholders":["backend"]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.shell"
+msgstr "{backend} · 仅 Shell 命令"
+
+#. English: No local sandbox is available on this platform.
+#. chrys-meta={"fingerprint":"7d5b6ac6b5f4b2e230a3856fddddeda464b3cb68a3d419836728591776bc80f8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.unsupported"
+msgstr "当前平台不支持本地沙箱。"
+
 #. English: Could not save settings; the store rejected: {keys}.
 #. chrys-meta={"fingerprint":"16a74971b57de5711328da353dbee3a64d24fe1089f8b419d04f51f960848eac","multiline":false,"placeholders":["keys"]}
 #: src/chrys/app/tui/screens/main/screen.py
@@ -13311,6 +13367,12 @@ msgstr "通知"
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.rollback"
 msgstr "回滚"
+
+#. English: Sandbox
+#. chrys-meta={"fingerprint":"2d57328c39be50e23df01174d7439ad822b0913f10edadfb271b429952ecf62f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.section.sandbox"
+msgstr "沙箱"
 
 #. English: Titles
 #. chrys-meta={"fingerprint":"47add99d0e640fc949af8fa44411743e7ec3fc5a802546d1268f54a20763a073","multiline":false,"placeholders":[]}

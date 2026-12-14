@@ -75,6 +75,94 @@ def _run(sandbox: Sandbox, body: str) -> dict:
     return sandbox.run(TOOLS + body)
 
 
+@pytest.mark.parametrize("workspace_id", ["ws1", None])
+def test_remembered_approval_and_baseline_are_available_inside_tool_calls(
+    sandbox: Sandbox, workspace_id: str | None
+) -> None:
+    r = _run(
+        sandbox,
+        f"workspace_id = {workspace_id!r}\n"
+        """
+from chrys.service.approval.baseline_rules import Rule, path_pattern
+from chrys.service.approval.reuse_binding import ApprovalReuseBinding
+
+async def scenario():
+    def binding_for(session, workspace):
+        return ApprovalReuseBinding(env, list(TOOLSET.values()), session_id=session, workspace_id=workspace)
+
+    def manual(binding):
+        return ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default="require")), BUS, session_id=binding.session_id,
+                                  workspace_roots=[WS], workspace_cwd=WS, approval_mode=ApprovalMode.MANUAL, reuse=binding)
+
+    binding = binding_for("sess-1", workspace_id)
+    selector = "sub/g.txt"
+    rule = Rule(WS, workspace_id or "", "file.overwrite", selector, path_pattern(selector), "candidate", ("test",))
+    binding.baselines.propose([rule])
+    binding.baselines.activate(rule.id)
+    first = manual(binding)
+    second = manual(binding_for("sess-2", workspace_id))
+    ANSWER.update(approved=True, remember="EXACT_WORKSPACE")
+    for index, (mw, name) in enumerate(((first, "f.txt"), (second, "f.txt"), (second, selector))):
+        results[str(index)] = await call(mw, "write_file", path=os.path.join(WS, name),
+                                         content=str(index), overwrite=True)
+    results["asked"] = [item["path"] for item in ASKED]
+    ANSWER.update(approved=False, remember="")
+    different = manual(binding_for("sess-3", "ws2"))
+    await call(different, "write_file", path=os.path.join(WS, "f.txt"), content="other", overwrite=True)
+    results["requests"] = len(ASKED)
+    results["denials"] = [d.path for d in RT.denials]
+    results["rules"] = [item.scope for item in binding.service.rules()]
+run(scenario)
+""",
+    )
+    assert all(r[str(i)].startswith("Written") for i in range(3)), r
+    assert r["asked"] == [str(sandbox.ws / "f.txt")], r
+    assert r["requests"] == 2 and (sandbox.ws / "f.txt").read_text(encoding="utf-8") == "1"
+    assert r["rules"] == ["WORKSPACE" if workspace_id else "WORKDIR"]
+    assert not r["denials"], r
+
+
+@pytest.mark.parametrize("link", ["none", "skills", "demo"])
+def test_user_skill_resource_is_readable_only_by_the_resource_reader(sandbox: Sandbox, link: str) -> None:
+    root = sandbox.root / "config" / "skills"
+    if link == "skills":
+        target = root.with_name("my-skills")
+        target.mkdir()
+        root.symlink_to(target, target_is_directory=True)
+    skill = root / "demo"
+    if link == "demo":
+        target = root / "shared" / "nested" / "demo"
+        target.mkdir(parents=True)
+        skill.symlink_to(target, target_is_directory=True)
+    (skill / "references").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: demo\ndescription: Example.\n---\nSample\n", encoding="utf-8")
+    (skill / "references" / "note.md").write_text("NOTE", encoding="utf-8")
+    r = _run(
+        sandbox,
+        """
+from chrys.service.skills.loader import discover_file_skills
+from chrys.service.skills.provider import ChrysSkillsProvider
+
+async def scenario():
+    root = os.path.realpath(os.path.join(CONFIG, "skills"))
+    skills, _ = discover_file_skills([os.path.join(root, "demo")], script_extensions=())
+    async def load():
+        return skills
+    provider = ChrysSkillsProvider(load)
+    await provider.initialize()
+    TOOLSET.update({tool.name: tool for tool in provider._chrys_tools})
+    results["read"] = await call(middleware(), "read_skill_resource", skill_name="demo", resource_name="references/note.md")
+    results["asked"] = ASKED
+    with client.scoped(policy.Scope(key="sess-1", roots=(WS,))):
+        check("ordinary", lambda: open(skills[0].resources[0].full_path).read())
+run(scenario)
+""",
+    )
+    assert r["read"] == "NOTE", r
+    assert r["asked"] == []
+    assert not r["ordinary"]["ok"]
+
+
 def test_injected_read_outside_workspace_is_asked_then_refused(sandbox: Sandbox) -> None:
     r = _run(
         sandbox,

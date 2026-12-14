@@ -1,13 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The core meets the file-access sandbox only through ``chrys.foundation.guard``.
-
-The sandbox remains a separate module (``packages/icode-sandbox``), bundled
-in the main wheel and loaded lazily through that distribution's entry point.
-These guards keep it that way: no core module names
-the package, and the facade itself holds no sandbox logic (paths, platforms,
-kernel calls), so disabled protection does not load or activate the backend.
-"""
+"""Only the guard, CLI diagnostics and service adapter need the process runtime."""
 
 from __future__ import annotations
 
@@ -18,21 +11,20 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "chrys"
 FACADE = SRC / "foundation" / "guard.py"
 
 
-def test_no_core_module_names_the_sandbox_package() -> None:
+def test_process_runtime_stays_behind_its_adapters() -> None:
     files = sorted(SRC.rglob("*.py"))
-    assert len(files) > 500, "scanned nothing"
-    # The facade names the entry point's target to check it, and never imports it.
-    naming = [
-        str(f.relative_to(SRC)) for f in files if f != FACADE and "icode_sandbox" in f.read_text(encoding="utf-8")
+    assert len(files) > 500
+    runtime = SRC / "foundation/sandbox/process"
+    adapters = {FACADE, SRC / "app/cli/sandbox.py", SRC / "service/sandbox/process_calls.py"}
+    assert runtime.is_dir() and all(path.is_file() for path in adapters)
+    unexpected = [
+        file.relative_to(SRC).as_posix()
+        for file in files
+        if not file.is_relative_to(runtime)
+        and file not in adapters
+        and "chrys.foundation.sandbox.process" in file.read_text(encoding="utf-8")
     ]
-    assert naming == [], f"core modules import the sandbox directly; go through chrys.foundation.guard: {naming}"
-    facade_imports = [
-        node.lineno
-        for node in ast.walk(ast.parse(FACADE.read_text(encoding="utf-8")))
-        if (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("icode_sandbox"))
-        or (isinstance(node, ast.Import) and any(a.name.startswith("icode_sandbox") for a in node.names))
-    ]
-    assert facade_imports == [], f"the facade imports the package at lines {facade_imports}; it loads it by entry point"
+    assert not unexpected, f"use the guard or service adapter: {unexpected}"
 
 
 def test_the_facade_holds_no_sandbox_logic() -> None:

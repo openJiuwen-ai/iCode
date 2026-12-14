@@ -16,12 +16,10 @@ from pathlib import Path
 
 import pytest
 
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process.runtime import confine
 
 RUNTIME = Path(confine.__file__).resolve().parent
 SIBLINGS = {p.stem for p in RUNTIME.glob("*.py")}
-# confine.py re-exports wire.py: by package name inside chrys, by file next door.
-ALLOWED_PACKAGE_IMPORT = ("confine.py", "icode_sandbox.runtime.wire")
 
 
 @pytest.mark.parametrize("script", sorted(p.name for p in RUNTIME.glob("*.py") if p.name != "__init__.py"))
@@ -31,12 +29,13 @@ def test_runtime_scripts_import_only_stdlib_and_siblings(script: str) -> None:
         if isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
-            names = [node.module or ""]
+            assert node.level <= 1
+            names = [node.module] if node.module else [alias.name for alias in node.names]
         else:
             continue
         for name in names:
             top = name.split(".")[0]
-            if (script, name) == ALLOWED_PACKAGE_IMPORT or top == "__future__":
+            if top == "__future__":
                 continue
             assert top in sys.stdlib_module_names or top in SIBLINGS, f"{script} imports {name}"
 
@@ -69,3 +68,14 @@ def test_the_broker_refuses_to_import_after_startup() -> None:
         check=False,
     )
     assert "REFUSED" in proc.stdout, proc.stderr
+
+
+def test_package_imports_leave_the_application_import_path_unchanged() -> None:
+    code = """
+import sys
+before = sys.path.copy()
+from chrys.foundation.sandbox.process.runtime import broker, confine, helper, trampoline
+assert sys.path == before
+assert broker.confine is helper.confine is confine
+"""
+    subprocess.run([sys.executable, "-I", "-c", code], stdin=subprocess.DEVNULL, check=True)

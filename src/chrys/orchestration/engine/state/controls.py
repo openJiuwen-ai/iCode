@@ -46,6 +46,7 @@ from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace, same_directory
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.platform.files import surrogate_safe_text
+from chrys.foundation.sandbox.selection import SANDBOX_KEYS
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.reload_resources import (
@@ -752,6 +753,12 @@ class RuntimeControls:
                     pins["session_scoped_model"] = event.session_scoped_model
                 # Before the read: a choice confirmed after it may be newer than what was read.
                 confirmed = self._settings_handle.confirmed_overrides() if event.manual else {}
+                sandbox_revision = self._settings_handle.sandbox_write_revision
+                # A confirmed F10 edit can cancel a switch deferred by /reload.
+                # Read it without the parent window's startup overlay.
+                sandbox_edited = sandbox_revision > (old_loaded.sandbox_write_revision or 0)
+                if sandbox_edited:
+                    pins["reload_sandbox"] = True
                 candidate = await asyncio.to_thread(
                     load_settings,
                     workdir=self._session_workdir(),
@@ -802,11 +809,10 @@ class RuntimeControls:
                     reattribute_command_line(candidate, old_loaded),
                     old_loaded,
                 )
-                consume_fork_selection = event.manual and not {
-                    "sandbox.backend",
-                    "sandbox.enabled",
-                    "sandbox.files.enabled",
-                }.intersection(deferred_keys)
+                loaded = dataclasses.replace(loaded, sandbox_write_revision=sandbox_revision)
+                consume_fork_selection = (event.manual or sandbox_edited) and set(deferred_keys).isdisjoint(
+                    SANDBOX_KEYS
+                )
                 # A reload is the moment a user finds out their edit did not take.
                 # Startup already reports these; dropping them here would make the
                 # same bad value silent from the second read onwards.

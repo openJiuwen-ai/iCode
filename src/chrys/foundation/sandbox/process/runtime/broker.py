@@ -18,7 +18,7 @@ control socket is closed and no command it started is still running.
 """
 
 import array  # noqa: F401 — loaded before ``_no_late_imports`` is armed
-import fcntl  # noqa: F401
+import contextlib
 import json
 import os
 import signal
@@ -30,15 +30,18 @@ import time
 from functools import partial
 from typing import Any, cast
 
-with __import__("contextlib").suppress(ImportError):
+if sys.platform != "win32":
+    import fcntl  # noqa: F401
+
+with contextlib.suppress(ImportError):
     import pwd  # noqa: F401
     import termios  # noqa: F401
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-import contextlib
-
-import confine  # ty: ignore[unresolved-import]
+if __package__:
+    from . import confine
+else:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import confine  # ty: ignore[unresolved-import]
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _live: dict[int, subprocess.Popen] = {}

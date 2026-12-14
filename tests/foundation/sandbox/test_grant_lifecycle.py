@@ -196,6 +196,40 @@ run(scenario)
     assert (sandbox.granted / "f.txt").read_text() == "NEXT"
 
 
+@pytest.mark.parametrize("remember", ["", "EXACT_SESSION"])
+def test_external_write_approval_previews_existing_content(sandbox, remember):
+    result = sandbox.run(
+        TOOLS
+        + f"REMEMBER = {remember!r}\n"
+        + r"""
+from chrys.app.tui.screens.dialogs.approval import create_approval_body
+previews = []
+async def _respond(event):
+    if event.presentation_kind == "sandbox.write":
+        await BUS.publish(ApprovalResponse(request_id=event.request_id, approved=True, remember_choice=REMEMBER))
+        return
+    body = await create_approval_body(event.tool_name, event.tool_kind, event.args,
+                                     workspace_cwd=event.workspace_cwd, file_referent=event.file_referent)
+    previews.append([event.tool_name, body.no_preview if body else "missing", bool(body and body.widgets)])
+    await BUS.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+async def scenario():
+    mw = middleware()
+    path = os.path.join(GRANT, "f.txt")
+    try:
+        await call(mw, "edit_file", path=path, old_string="GRANTED", new_string="edited")
+        await call(mw, "write_file", path=path, content="updated", overwrite=True)
+        results["previews"] = previews
+    finally:
+        await mw.close()
+
+run(scenario)
+"""
+    )
+    assert result["previews"] == [["edit_file", "", True], ["write_file", "", True]], result
+    assert (sandbox.granted / "f.txt").read_text() == "updated"
+
+
 def test_read_approval_for_a_file_whose_parent_cannot_be_remembered(sandbox) -> None:
     result = sandbox.run(
         TOOLS

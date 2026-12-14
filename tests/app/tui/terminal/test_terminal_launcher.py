@@ -653,7 +653,7 @@ def test_a_warned_parent_preserves_warning_policy_in_its_fork(tmp_path, monkeypa
     def missing():
         raise LookupError("missing test package")
 
-    monkeypatch.setattr(guard, "_load_plugin", missing)
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
     monkeypatch.setenv(guard.ENV_ON_UNAVAILABLE, "warn" if source == "cli" else "refuse")
     try:
         parent = ["--sandbox"] if source == "cli" else []

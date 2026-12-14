@@ -352,7 +352,7 @@ def build_tui_command(
     session_id: str | None = None, *, sandbox: bool | None = None, on_unavailable: str | None = None
 ) -> str:
     """Return the shell command used by textual-serve to launch the Chrys TUI."""
-    from chrys.foundation.guard import startup_flags
+    from chrys.foundation.sandbox.startup import startup_flags
 
     argv = [*_entrypoint_argv(), _TUI_SUBPROCESS_COMMAND, *startup_flags(sandbox, on_unavailable)]
     if session_id is not None:

@@ -1551,7 +1551,7 @@ async def test_sandbox_grant_dialog_says_which_access_and_how_long(
         tool_name="write_file",
         tool_kind=kind,
         presentation_kind=kind,
-        args={"path": "/x/y", "tool": "write_file"},
+        args={"path": "/x/new/project/y", "tool": "write_file"},
         reuse_offer=ApprovalReuseOffer(kind=offer_kind, targets=("/x",)),
     )
 
@@ -1572,6 +1572,11 @@ async def test_sandbox_grant_dialog_says_which_access_and_how_long(
         remember.value = True
         await pilot.pause()
         assert dialog.remember_choice == "" and dialog._selected_reuse_choice() == "EXACT_TURN"
+        folder = dialog.query_one("#reuse-folder", Static)
+        assert folder.region.height > 0
+        region = folder.region
+        rows = dialog._compositor.render_strips()[region.y : region.bottom]
+        assert "".join(row.crop(region.x, region.right).text.strip() for row in rows) == "/x"
         dialog.query_one("#reuse-session", RadioButton).value = True
         await pilot.pause()
         assert dialog._selected_reuse_choice() == "EXACT_SESSION"

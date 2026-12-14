@@ -67,18 +67,9 @@ from tests.support.quarantine import apply_quarantine_markers, enforce_quarantin
 from tests.support.stall_diagnostics import StallSampler, TestPhase, start_stall_sampler_from_environment
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
-
-def _sandbox_package_installed() -> bool:
-    import importlib.util
-
-    return importlib.util.find_spec("icode_sandbox") is not None
-
-
-if not _sandbox_package_installed() or sys.platform == "win32":
-    # Source snapshots without the bundled backend cannot run its native tests.
-    # Standard editable and wheel installs both include it.
+if sys.platform == "win32":
     # It has no Windows backend: there its runtime (fcntl, symlinks, Seatbelt/Landlock) isn't there either.
-    collect_ignore_glob = ["foundation/sandbox", "app/tui/screens/main/test_sandbox_indicator_flow.py"]
+    collect_ignore_glob = ["foundation/sandbox"]
 
 if TYPE_CHECKING:
     from tests.support.notifications import RecordingNotificationDriver

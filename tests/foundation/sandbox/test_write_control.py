@@ -17,9 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from icode_sandbox import policy
-from icode_sandbox.client import _running_binary
-from icode_sandbox.runtime import confine
+from chrys.foundation.sandbox.process import policy
+from chrys.foundation.sandbox.process.client import _running_binary
+from chrys.foundation.sandbox.process.runtime import confine
 
 from . import conftest as sandbox_fixtures
 from .conftest import Sandbox, needs_kernel
@@ -376,7 +376,7 @@ with client.scoped(scope):
 def test_a_workdir_cannot_add_write_paths(tmp_path: Path) -> None:
     from chrys.foundation.config.settings import Settings
     from chrys.foundation.config.spec import METADATA_KEY, WorkdirMerge
-    from icode_sandbox import bootstrap
+    from chrys.foundation.sandbox.process import bootstrap
 
     spec = Settings.__dataclass_fields__["sandbox_files_commands_write_paths"].metadata[METADATA_KEY]
     assert spec.workdir_merge is WorkdirMerge.DENY
@@ -993,7 +993,7 @@ results["as a workspace"] = {{"ok": True, "value": policy.child_write(RT.config_
 
 
 def test_a_stored_workdir_write_grant_counts_for_nothing(tmp_path: Path) -> None:
-    from icode_sandbox.grants import GrantStore
+    from chrys.foundation.sandbox.process.grants import GrantStore
 
     (tmp_path / "state").mkdir()
     stored = {
@@ -1095,7 +1095,7 @@ ROLLBACK = r"""
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.types import MutationOp, MutationSource
 from chrys.service.mutations.tracker import MutationTracker
-from icode_sandbox.reads import session_scope
+from chrys.foundation.sandbox.process.reads import session_scope
 
 def outcome(results):
     return {os.path.relpath(r.path, WS): [r.outcome.value, r.reason or ""] for r in results}

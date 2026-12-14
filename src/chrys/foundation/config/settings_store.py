@@ -83,7 +83,7 @@ from chrys.foundation.config.yaml_store import (
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef
 from chrys.foundation.models.workspace import path_identity
 from chrys.foundation.platform.runtime_paths import is_same_entry
-from chrys.foundation.sandbox.selection import SandboxBackend, SandboxSelection, select_backend
+from chrys.foundation.sandbox.selection import SANDBOX_KEYS, SandboxBackend, SandboxSelection, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -210,8 +210,23 @@ class LoadedSettings:
     have overtaken: see :meth:`SettingsHandle.confirmed_overrides`.
     """
 
+    inherited_sandbox_selection: SandboxSelection | None = None
+    """The parent window's startup choice, only on loads where it masks the selector."""
+
     requested_sandbox_selection: SandboxSelection | None = None
     """The effective request before a fork snapshot masks it, or None if no selector was specified."""
+
+    sandbox_next_start: Mapping[str, tuple[Any, SettingOrigin]] = field(default_factory=dict)
+    """Selector values and sources before restart routing holds the running backend."""
+
+    sandbox_write_revision: int | None = None
+    """Writes confirmed before this reload read the files. Unset on snapshots outside the reload path."""
+
+    def next_source_for(self, key: str) -> SettingOrigin:
+        """Source of a saved choice in the settings panel, including a deferred switch."""
+        if key in self.sandbox_next_start:
+            return self.sandbox_next_start[key][1]
+        return self.controlling_source_for(key)
 
     def overlay(self, layer: Source, **values: Any) -> LoadedSettings:
         """Return a copy carrying *values*, credited to *layer*.
@@ -322,6 +337,7 @@ class SettingsHandle:
         "_runtime",
         "_runtime_revision",
         "_runtime_versions",
+        "_sandbox_write_revision",
         "_session",
     )
 
@@ -333,6 +349,7 @@ class SettingsHandle:
         self._session: dict[str, Any] = {}
         self._runtime: dict[str, Any] = {}
         self._runtime_revision = 0
+        self._sandbox_write_revision = loaded.sandbox_write_revision or 0
         self._runtime_versions: dict[str, int] = {}
         self._confirmed: dict[str, int] = {}
         self._effective = loaded
@@ -490,14 +507,21 @@ class SettingsHandle:
             self._confirmed.pop(name, None)
         self._reapply()
 
-    def confirm_written(self, written: Mapping[str, Any]) -> None:
-        """Note which live choices reached the file: *written* maps dotted keys to the values stored.
+    @property
+    def sandbox_write_revision(self) -> int:
+        """The backend and both enable flags form one saved choice."""
+        return self._sandbox_write_revision
 
-        Checked key by key against the choice in force, so a write that a newer
-        choice has overtaken confirms nothing, and a batch can confirm part of
-        what it carried. Only the LIVE tier counts: other overrides describe a
-        launch default rather than the screen, and no reload lets go of them.
+    def confirm_written(self, written: Mapping[str, Any]) -> None:
+        """Note which sandbox and live choices reached the file: *written* maps dotted keys to the values stored.
+
+        Track the sandbox selector as one batch so a reload can retire it
+        only after reading the saved choice. Check LIVE overrides individually
+        against the choice in force. A newer edit can overtake part of a batch
+        and only matching values confirm their runtime overrides.
         """
+        if not written.keys().isdisjoint(SANDBOX_KEYS):
+            self._sandbox_write_revision += 1
         for key, value in written.items():
             name = _LIVE_FIELDS.get(key)
             if name in self._runtime and self._runtime[name] == value:
@@ -577,23 +601,32 @@ class SettingsHandle:
 def _apply_legacy_process_file_flag(
     values: dict[str, Any], provenance: dict[str, SettingOrigin], sealed: set[str], pins: Mapping[str, Any]
 ) -> None:
-    # Attribute the shared selector's legacy override to the flag that supplied it.
-    # An invalid common value or a caller pin still owns the enable setting.
+    # Normalize explicit process overrides with the same precedence as startup.
+    backend = values.get("sandbox_backend", "")
     file_origin = provenance.get("sandbox.files.enabled")
     if (
-        values.get("sandbox_backend") == "process"
-        and file_origin is not None
-        and file_origin.layer in {Source.CLI, Source.ENV}
-        and "sandbox_enabled" not in pins
-        and "sandbox.enabled" not in sealed
+        not backend
+        or file_origin is None
+        or file_origin.layer not in {Source.CLI, Source.ENV}
+        or "sandbox_enabled" in pins
+        or "sandbox.enabled" in sealed
     ):
-        selection = select_backend(
-            backend=values["sandbox_backend"],
-            enabled=values.get("sandbox_enabled", False),
-            legacy_process_flag=values["sandbox_files_enabled"],
-        )
-        values["sandbox_enabled"] = selection.enabled
-        provenance["sandbox.enabled"] = file_origin
+        return
+    selection = select_backend(
+        backend=backend,
+        enabled=values.get("sandbox_enabled", False),
+        files_enabled=values["sandbox_files_enabled"],
+        legacy_process_flag=values["sandbox_files_enabled"],
+    )
+    if selection.problem or selection.backend != SandboxBackend.PROCESS:
+        return
+    if selection.backend != backend:
+        if "sandbox_backend" in pins or "sandbox.backend" in sealed:
+            return
+        values["sandbox_backend"] = selection.backend
+        provenance["sandbox.backend"] = file_origin
+    values["sandbox_enabled"] = selection.enabled
+    provenance["sandbox.enabled"] = file_origin
 
 
 def load_settings(
@@ -602,6 +635,7 @@ def load_settings(
     eval_context: EvalContext = DEFAULT_EVAL_CONTEXT,
     env: Mapping[str, str] | None = None,
     manual_reload: bool = False,
+    reload_sandbox: bool = False,
     session_scoped_model: bool = False,
     session_default_model: SessionDefaultModel | None = None,
     **pins: Any,
@@ -622,6 +656,8 @@ def load_settings(
             production passes nothing.
         manual_reload: Read the files strictly, judge an external model edit and
             read the sandbox selection without the inherited fork overlay.
+        reload_sandbox: Read a saved sandbox edit without the inherited fork
+            selection, leaving model and profile reload behavior unchanged.
         session_scoped_model: With ``manual_reload``, decide the default model
             for this session from the launch and the file, without reading or
             racing the process pointer.
@@ -733,6 +769,7 @@ def load_settings(
                         )
                     )
 
+    fork_selection = None
     requested_sandbox_selection = None
     if real_process:
         from chrys.foundation import guard
@@ -742,8 +779,9 @@ def load_settings(
             if flag is not None:
                 values["sandbox_files_enabled"] = flag
                 provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
-        fork_selection = guard.startup_fork_selection()
-        if fork_selection is not None and not manual_reload:
+        if not (manual_reload or reload_sandbox):
+            fork_selection = guard.startup_fork_selection()
+        if fork_selection is not None:
             # Restart routing needs the request before the inherited selector masks it.
             _apply_legacy_process_file_flag(values, provenance, sealed, pins)
             backend = values.get("sandbox_backend", "")
@@ -823,6 +861,7 @@ def load_settings(
     return LoadedSettings(
         settings=settings,
         workdir_identity=workdir_identity,
+        inherited_sandbox_selection=fork_selection,
         requested_sandbox_selection=requested_sandbox_selection,
         file_values=file_values,
         file_model=file_model,
