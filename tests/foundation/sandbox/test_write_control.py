@@ -452,19 +452,37 @@ def test_a_subfolder_commits_once_the_repository_is_opened_to_reads(sandbox: San
     assert done[0] == 0, done
 
 
-def test_git_commits_in_a_linked_worktree(sandbox: Sandbox, home: Path) -> None:
+@pytest.mark.parametrize(("bare", "spelling"), [(False, "wt"), (True, "wt"), (False, "WT")])
+def test_git_commits_in_a_linked_worktree(sandbox: Sandbox, home: Path, bare: bool, spelling: str) -> None:
     repo = sandbox.root / "repo"
     repo.mkdir()
     (repo / "tracked").write_text("a\n", encoding="utf-8")
     _git(repo, "init", "-q")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "first")
+    if bare:
+        _git(sandbox.root, "clone", "--bare", "--no-hardlinks", "-q", str(repo), "project.git")
+        repo = sandbox.root / "project.git"
     _git(repo, "worktree", "add", "-q", str(sandbox.root / "wt"), "-b", "wt")
-    assert _commit_in(sandbox, home, sandbox.root / "wt")[0] == 0
+    workspace = sandbox.root / spelling
+    if spelling != "wt" and (not workspace.is_dir() or not workspace.samefile(sandbox.root / "wt")):
+        pytest.skip("requires a case-insensitive directory")
+    done = _commit_in(sandbox, home, workspace)
+    assert done[0] == 0, done
 
 
-@pytest.mark.parametrize("nested", [False, True])
-def test_git_commits_in_a_submodule(sandbox: Sandbox, home: Path, nested: bool) -> None:
+@pytest.mark.parametrize(
+    ("location", "name"),
+    [
+        ("root", "mod"),
+        ("subfolder", "mod"),
+        ("worktree", "mod"),
+        ("alias", "mod"),
+        ("root", "app#1"),
+        ("root", "mod;name"),
+    ],
+)
+def test_git_commits_in_a_submodule(sandbox: Sandbox, home: Path, location: str, name: str) -> None:
     source = sandbox.root / "source"
     source.mkdir()
     (source / "tracked").write_text("a\n", encoding="utf-8")
@@ -474,9 +492,17 @@ def test_git_commits_in_a_submodule(sandbox: Sandbox, home: Path, nested: bool) 
     repo = sandbox.root / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
-    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "mod")
-    workspace = repo / "mod"
-    if nested:
+    if location == "worktree":
+        _git(repo, "commit", "--allow-empty", "-qm", "first")
+        _git(repo, "worktree", "add", "-q", str(sandbox.root / "wt"), "-b", "wt")
+        repo = sandbox.root / "wt"
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), name)
+    workspace = repo / name
+    if location == "alias":
+        workspace = repo / name.upper()
+        if not workspace.is_dir() or not workspace.samefile(repo / name):
+            pytest.skip("requires a case-insensitive directory")
+    if location == "subfolder":
         _config_settings(sandbox, f"sandbox.files.commands.allow_paths: ['{workspace.resolve()}']\n")
         workspace = workspace / "sub"
         workspace.mkdir()

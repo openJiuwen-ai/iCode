@@ -66,8 +66,8 @@ read goes through a one-shot helper for exactly that file, floor still applied."
 
 skill_resource_path: contextvars.ContextVar[str | None] = contextvars.ContextVar("sandbox_skill_resource", default=None)
 
-workdir_config_paths: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
-    "sandbox_workdir_config_paths", default=()
+_workdir_config_path: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "sandbox_workdir_config_path", default=None
 )
 
 
@@ -1136,8 +1136,8 @@ def walk_start(directory: str) -> str | None:
         return None
     target = confine.real(directory)
     readable = [*rt.main_allow, *rt.service_paths(), *_readable_tops(rt)]
-    candidates = [p for p in readable if confine.is_within(target, p) and os.path.isdir(p)]
-    return max(candidates, key=len) if candidates else None
+    candidates = (prefix for p in readable if (prefix := confine.matching_root(target, p)) and os.path.isdir(prefix))
+    return max(candidates, key=len, default=None)
 
 
 def _readable_tops(rt: Runtime) -> list[str]:
@@ -1163,11 +1163,23 @@ def workdir_config_reads(path: Path) -> Generator[None]:
     """Read the settings of a prospective workdir without binding it to the running session."""
     # The settings reader checks the file relative to an opened parent directory.
     # Keep both names unresolved so a link out of the project cannot qualify.
-    token = workdir_config_paths.set((str(path), str(path.parent)))
+    token = _workdir_config_path.set(path)
     try:
         yield
     finally:
-        workdir_config_paths.reset(token)
+        _workdir_config_path.reset(token)
+
+
+def is_workdir_config_path(path: str) -> bool:
+    """Match only the prospective settings file and its parent directory."""
+    config = _workdir_config_path.get()
+    if config is None:
+        return False
+    # macOS F_GETPATH can return the on-disk spelling of the opened parent
+    # when the settings reader subsequently opens the file relative to its fd.
+    parent, name = os.path.split(path)
+    expected = str(config.parent)
+    return path == expected or (name == config.name and confine.same_directory(parent, expected))
 
 
 @contextlib.contextmanager

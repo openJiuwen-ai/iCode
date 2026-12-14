@@ -96,6 +96,9 @@ def test_registered_workspace_overrides_stale_session_directory(monkeypatch, tmp
     "argv",
     [
         ["run", "--help"],
+        ["run", "-qh"],
+        ["run", "-hello"],
+        ["workflow", "run", "-hq"],
         ["--sandbox", "--version"],
         ["--sandbox", "--help"],
         ["workflow", "list"],
@@ -122,6 +125,8 @@ def test_information_commands_do_not_require_guard(monkeypatch, argv):
         ["workflow", "validate", "example.py"],
         ["workflow", "run", "example"],
         ["run", "-a", "Code", "--", "--help"],
+        ["run", "-qahelp", "--", "-qh"],
+        ["workflow", "--", "run", "--", "-qh"],
         ["workflow", "run", "example", "--input=--help"],
     ],
 )
@@ -226,6 +231,54 @@ def test_guard_matches_run_parser_session_abbreviations(tmp_path, flag):
     args = [flag, _SESSION, "-a", "Headless", "hello"]
     assert run.build_parser().parse_args(args).session == _SESSION
     assert app._sandbox_launch_roots(["run", *args]) == [str(saved)]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-a", "Headless", "hello", "-qC", "selected"],
+        ["-qaCode", "hello", "-C", "selected"],
+        ["-qmModel", "-a", "Headless", "hello", "-C", "selected"],
+        ["-qtfile", "-a", "Headless", "-C", "selected"],
+        ["-a", "Headless", "hello", "-qqCselected"],
+    ],
+)
+def test_quiet_workdir_cluster_uses_selected_directory(monkeypatch, tmp_path, args):
+    monkeypatch.chdir(tmp_path)
+    parsed = run.build_parser().parse_args(args)
+    assert parsed.quiet and parsed.cwd == "selected"
+    assert app._sandbox_launch_roots(["run", *args]) == [str(tmp_path / parsed.cwd)]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["run", "-qs", _SESSION, "-a", "Headless", "hello"],
+        ["workflow", "run", "demo", f"-qs{_SESSION}"],
+        ["workflows", "--", "run", "demo", "-qs", _SESSION, "--json"],
+    ],
+)
+def test_quiet_session_cluster_uses_saved_policy(monkeypatch, tmp_path, argv):
+    from chrys.app.cli import workflow
+
+    saved = _saved_session(tmp_path)
+    _user_settings("workdir.config_enabled: true\n")
+    parser = run.build_parser() if argv[0] == "run" else workflow.build_parser()
+    parsed = parser.parse_args(argv[1:])
+    assert parsed.quiet and parsed.session == _SESSION
+    decisions = []
+
+    def install(args, decision, config_dir):
+        decisions.append(decision)
+        return guard._NoGuard(guard.GuardStatus(state="active", requested=True))
+
+    monkeypatch.setattr(guard, "_load_process_guard", lambda: SimpleNamespace(install=install))
+    dispatched = app._enable_sandbox(argv)
+    assert parser.parse_args(dispatched[1:]) == parsed
+    assert len(decisions) == 1
+    assert decisions[0].source == "workdir"
+    assert decisions[0].launch_roots == (str(saved),)
+    assert decisions[0].json_stderr is parsed.json
 
 
 @pytest.mark.parametrize("requested", [False, True, None], ids=["off", "on", "missing"])

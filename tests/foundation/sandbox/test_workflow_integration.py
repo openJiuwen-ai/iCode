@@ -20,6 +20,21 @@ pytestmark = needs_kernel
 _ENV = {"PYTHONPATH": str(Path(__file__).resolve().parents[3])}
 
 
+def test_workflow_entry_through_alternate_workspace_spelling(sandbox: Sandbox) -> None:
+    alias = sandbox.ws.with_name("WS")
+    if not alias.is_dir() or not alias.samefile(sandbox.ws):
+        pytest.skip("requires a case-insensitive directory")
+    plant_owner_only_bytes(sandbox.ws / "sub" / "demo.py", b"# demo")
+    results = sandbox.run(r"""
+from pathlib import Path
+from chrys.service.workflows.discovery import SOURCE_KIND_WORKDIR, read_entry_bytes
+
+source = Path(WS).with_name("WS") / "sub" / "demo.py"
+results["source"] = read_entry_bytes(source, SOURCE_KIND_WORKDIR).decode()
+""")
+    assert results["source"] == "# demo"
+
+
 @pytest.mark.parametrize("kind", ["write_file", "additional", "shell", "acp", "acp_external"])
 def test_workflow_effects_in_selected_workspace(sandbox: Sandbox, kind: str) -> None:
     from tests.orchestration.workflows._hosting import PROFILE, write_workflow
@@ -326,14 +341,32 @@ asyncio.run(run())
     assert not list((hooks / "tmp").iterdir())
 
 
-@pytest.mark.parametrize("tool", ["write_file", "edit_file", "shell", "shell_sibling", "shell_git", "shell_configured"])
-def test_approved_external_file_rolls_back_each_turn(sandbox: Sandbox, tool: str) -> None:
-    configured = tool == "shell_configured"
-    target = (sandbox.ws if configured else sandbox.granted) / "note.txt"
+@pytest.mark.parametrize(
+    ("tool", "alternate_case"),
+    [
+        ("write_file", False),
+        ("edit_file", False),
+        ("shell", False),
+        ("shell_sibling", False),
+        ("shell_git", False),
+        ("shell_configured", False),
+        ("shell_sibling", True),
+        ("shell_git", True),
+        ("shell_configured", True),
+        ("shell_workspace", True),
+    ],
+)
+def test_approved_external_file_rolls_back_each_turn(sandbox: Sandbox, tool: str, alternate_case: bool) -> None:
+    directory = sandbox.ws if tool == "shell_workspace" else sandbox.granted
+    command_dir = directory.with_name(directory.name.capitalize()) if alternate_case else directory
+    if alternate_case and (not command_dir.is_dir() or not command_dir.samefile(directory)):
+        pytest.skip("requires a case-insensitive directory")
+    external_grant = tool not in {"shell_configured", "shell_workspace"}
+    target = (sandbox.granted if external_grant else sandbox.ws) / "note.txt"
     target.write_bytes(b"original")
-    sibling = sandbox.granted / "second.txt"
+    sibling = directory / "second.txt"
     sibling.write_bytes(b"untouched")
-    if configured:
+    if tool == "shell_configured":
         (sandbox.root / "config" / "settings.yaml").write_text(
             f"sandbox:\n  files:\n    commands:\n      write_paths: [{json.dumps(str(sandbox.granted))}]\n",
             encoding="utf-8",
@@ -359,8 +392,9 @@ from tests.orchestration.workflows._hosting import make_host, make_profile, patc
 
 async def main():
     tool = os.environ["FILE_TOOL"]
-    target = Path(WS if tool == "shell_configured" else GRANT) / "note.txt"
-    second = Path(GRANT) / "second.txt" if tool.startswith("shell_") else target
+    target = Path(os.environ["FIRST_FILE"])
+    command_dir = os.environ["COMMAND_DIR"]
+    second = Path(command_dir) / "second.txt" if tool.startswith("shell_") else target
     calls = [
         ("write_file", "first", {"path": str(target), "content": "writing", "overwrite": True}),
         ("write_file", "second", {"path": str(second), "content": "done", "overwrite": True}),
@@ -372,7 +406,7 @@ async def main():
         args = {"command": "printf done > " + shlex.quote(str(second)), "reason": "Edit note"}
         if tool == "shell_git":
             # The script's target is invisible to the command-line detector.
-            args.update(command="sh update.sh", workdir=GRANT)
+            args.update(command="sh update.sh", workdir=command_dir)
         calls[1] = (get_platform().shell.name, "second", args)
     responses = [response for call in calls for response in (MockResponse(tool_calls=[call]), MockResponse(text="ok"))]
     with pytest.MonkeyPatch.context() as patch:
@@ -409,10 +443,10 @@ async def main():
 
 asyncio.run(main())
 """,
-        env={**_ENV, "FILE_TOOL": tool},
+        env={**_ENV, "FILE_TOOL": tool, "FIRST_FILE": str(target), "COMMAND_DIR": str(command_dir)},
     )
     second_kind = "shell" if tool.startswith("shell") else "filesystem.write"
-    sandbox_prompts = [] if configured else ["sandbox.write"]
+    sandbox_prompts = ["sandbox.write"] if external_grant else []
     assert results["prompts"] == [*sandbox_prompts, "filesystem.write", second_kind]
     separate_files = tool.startswith("shell_")
     assert results["plans"] == [[1, []], [2 if separate_files else 1, []]]

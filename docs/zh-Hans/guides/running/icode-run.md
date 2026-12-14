@@ -76,6 +76,8 @@ icode run "为最近的改动撰写发布说明" --agent QA > notes.md
 icode run "概述这个项目" --agent QA --quiet
 ```
 
+可以将 `-q` 与 `-C` 或 `-s` 合写。`-qC DIR` 和 `-qs SESSION` 使用的目录和沙箱设置分别与 `-q -C DIR` 和 `-q -s SESSION` 相同。
+
 ## 指定工作目录
 
 通过 `-C` / `--workdir` 指定工作目录（支持绝对路径或相对路径，目录必须已存在）：

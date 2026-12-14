@@ -334,7 +334,7 @@ class GrantStore:
     def _matches(grant: Grant, scope_key: str, workdir: str) -> bool:
         if grant.kind == "workdir":
             # Working directory grants are read-only, even if the file says otherwise.
-            return bool(workdir) and grant.workdir_root == workdir and grant.access == "read"
+            return bool(workdir) and grant.access == "read" and confine.same_directory(grant.workdir_root, workdir)
         return grant.scope_key == scope_key
 
     def entries(self, scope_key: str | None = None, workdir_root: str = "") -> list[Grant]:

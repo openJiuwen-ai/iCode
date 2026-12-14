@@ -219,6 +219,10 @@ def _sandbox_launch_roots(argv: list[str]) -> list[str]:
     selectors.add_argument(*WORKDIR_OPTIONS, dest="workdir")
     selectors.add_argument("--workspace")
     add_startup_session_option(parser)
+    # argparse can group the headless quiet flag with a selector (-qC, -qs).
+    # Unknown short flags otherwise hide the rest of the group from this pass.
+    if argv and argv[0] in {"run", "workflow", "workflows"}:
+        parser.add_argument("-q", action="store_true")
     try:
         selected, _unknown = parser.parse_known_args(argv)
     except argparse.ArgumentError:
@@ -262,7 +266,9 @@ def _sandbox_information_only(argv: list[str]) -> bool:
     validation executes user code and must go through the guard, like run.
     """
     options = argv[: argv.index("--")] if "--" in argv else argv
-    if any(arg in {"-h", "--help"} for arg in options):
+    # Only quiet can precede help in a short-option group. Other switches
+    # consume the remaining characters as their value (for example -qahelp).
+    if any(arg == "--help" or (arg.startswith("-") and arg[1:].lstrip("q").startswith("h")) for arg in options):
         return True
     if argv in (["--version"], ["-v"]):
         return True
@@ -290,10 +296,19 @@ def _enable_sandbox(argv: list[str]) -> list[str]:
     if command == "serve":
         # The HTTP server stays unconfined; every browser session decides at startup.
         return ["serve", *startup_flags(wanted, policy), *rest[1:]]
+    # The workflow subparser starts a fresh option list after the command
+    # name, even in "workflow -- run". Keep any separator inside that list.
+    if (
+        command in {"workflow", "workflows"}
+        and len(rest) > 2
+        and rest[1] == "--"
+        and rest[2] in {"run", "validate", "list"}
+    ):
+        argv = argv.copy()
+        argv.remove("--")
+        rest, _, _ = parse_flags(argv)
     if command in _UNSANDBOXED_COMMANDS or _sandbox_information_only(rest):
-        from chrys.foundation.sandbox.startup import strip_flags
-
-        return strip_flags(argv)[0]
+        return rest
     # _SANDBOXED_COMMANDS and anything else (passed to the TUI) are confined.
     from chrys.foundation.guard import install_at_startup
 

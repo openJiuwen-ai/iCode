@@ -430,14 +430,54 @@ def _read_small(path: str) -> str:
 
 def _worktree_names_back(linked: str, marker: str, read: Callable[[str], str]) -> bool:
     backlink = read(os.path.join(linked, "gitdir")).strip()
-    return bool(backlink) and confine.real(os.path.join(linked, backlink)) == confine.real(marker)
+    if not backlink or "\x00" in backlink:
+        return False
+    location, name = os.path.split(confine.real(os.path.join(linked, backlink)))
+    workspace, expected = os.path.split(confine.real(marker))
+    return name == expected and confine.same_directory(location, workspace)
+
+
+def _worktree_common_dir(linked: Path, read: Callable[[str], str]) -> str | None:
+    """Git stores each worktree under <common>/worktrees/<id>, including in bare repositories."""
+    if linked.parent.name != "worktrees":
+        return None
+    common = str(linked.parent.parent)
+    target = read(str(linked / "commondir")).strip()
+    if not target or "\x00" in target or not confine.same_directory(confine.real(os.path.join(linked, target)), common):
+        return None
+    return common if _looks_like_git_dir(common) else None
+
+
+def _git_config_path(value: str) -> str:
+    """Read the single-line paths Git writes, quoting values that contain '#' or ';'."""
+    if value.startswith('"'):
+        if len(value) < 2 or not value.endswith('"'):
+            return ""
+        value = value[1:-1]
+    elif "#" in value or ";" in value:
+        return ""
+    escapes = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "b": "\b"}
+    chars = iter(value)
+    path = []
+    for char in chars:
+        if char == "\\":
+            char = escapes.get(next(chars, ""), "")
+            if not char:
+                return ""
+        elif char in {'"', "\x00"}:
+            return ""
+        path.append(char)
+    return "".join(path)
 
 
 def _module_names_back(linked: str, marker: str, read: Callable[[str], str]) -> bool:
     for line in read(os.path.join(linked, "config")).splitlines():
         key, _, value = line.partition("=")
         if key.strip() == "worktree" and value.strip():
-            return confine.real(os.path.join(linked, value.strip())) == confine.real(os.path.dirname(marker))
+            target = _git_config_path(value.strip())
+            return bool(target) and confine.same_directory(
+                confine.real(os.path.join(linked, target)), confine.real(os.path.dirname(marker))
+            )
     return False
 
 
@@ -447,25 +487,19 @@ def _linked_git_dirs(marker: str, read: Callable[[str], str]) -> list[str]:
         return []
     named = text.removeprefix("gitdir:").strip()
     linked = confine.real(os.path.join(os.path.dirname(marker), named))
-    parts = linked.split("/")
-    # ``<repo>/.git/worktrees/<name>`` or ``<repo>/.git/modules/<name>...``; nothing else is git's own.
-    try:
-        index = len(parts) - 1 - parts[::-1].index(".git")
-    except ValueError:
+    directory = Path(linked)
+    if not (directory / "HEAD").exists():
         return []
-    kind = parts[index + 1] if index + 1 < len(parts) else ""
-    if (
-        kind not in ("worktrees", "modules")
-        or len(parts) <= index + 2
-        or not os.path.exists(os.path.join(linked, "HEAD"))
-    ):
-        return []
-    common = "/".join(parts[: index + 1])
-    if not _looks_like_git_dir(common):
-        return []
-    if kind == "worktrees":
+    if common := _worktree_common_dir(directory, read):
         return [common] if _worktree_names_back(linked, marker, read) else []
-    return [linked] if _module_names_back(linked, marker, read) else []
+    # A submodule belongs to the checkout that initialized it. In a linked
+    # checkout its modules folder is under that worktree's own metadata.
+    for parent in directory.parents:
+        if parent.name == "modules":
+            owner = parent.parent
+            if (owner.name == ".git" and _looks_like_git_dir(str(owner))) or _worktree_common_dir(owner, read):
+                return [linked] if _module_names_back(linked, marker, read) else []
+    return []
 
 
 def child_write(

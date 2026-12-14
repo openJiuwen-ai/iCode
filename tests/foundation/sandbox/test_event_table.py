@@ -186,6 +186,8 @@ def test_a_workdir_grant_reaches_other_sessions_of_the_workdir_only(rt: client.R
     rt.grant(scope, "workdir", str(home / "other"))
     assert str(home / "other") in _reads(rt, _scope(home, "ws", key="s2"))
     assert str(home / "other") not in _reads(rt, _scope(home, "ws2", key="s3"))
+    if confine.PLATFORM == "macos" and (home / "WS").exists() and (home / "WS").samefile(home / "ws"):
+        assert str(home / "other") in _reads(rt, _scope(home, "WS", key="s4"))
 
 
 def test_session_end_stops_the_helper_after_its_last_owner(rt: client.Runtime, home: Path) -> None:

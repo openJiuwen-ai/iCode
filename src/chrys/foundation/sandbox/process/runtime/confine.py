@@ -27,6 +27,7 @@ import stat
 import struct
 import sys
 import threading
+import unicodedata
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
@@ -224,16 +225,47 @@ def is_hard_linked(path: str) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_nlink > 1
 
 
+def _within_spelling(path: str, root: str) -> bool:
+    return root == "/" or path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def same_directory(a: str, b: str) -> bool:
+    """Compare resolved directory names, including verified macOS spelling variants."""
+    if a == b:
+        return True
+    # realpath on macOS preserves the caller's case and Unicode spelling.
+    # A spelling match alone means nothing on case-sensitive volumes.
+    if PLATFORM != "macos" or unicodedata.normalize("NFD", a.casefold()) != unicodedata.normalize("NFD", b.casefold()):
+        return False
+    try:
+        info = os.lstat(a)
+        return stat.S_ISDIR(info.st_mode) and os.path.samestat(info, os.lstat(b))
+    except OSError, ValueError:
+        return False
+
+
+def matching_root(path: str, root: str) -> str | None:
+    """Return the containing root in the resolved path's spelling for component walks."""
+    if _within_spelling(path, root):
+        return root
+    if PLATFORM != "macos":
+        return None
+    # Compare only the directory prefix. The leaf may not exist yet and
+    # equivalent Unicode spellings can have different character counts.
+    root = root.rstrip("/")
+    depth = root.count("/") + 1
+    prefix = "/".join(path.split("/", depth)[:depth])
+    return prefix if same_directory(root, prefix) else None
+
+
 def is_within(path: str, root: str) -> bool:
     """True when *path* is *root* or lies below it (both already resolved)."""
-    if root == "/":
-        return True
-    return path == root or path.startswith(root.rstrip("/") + "/")
+    return matching_root(path, root) is not None
 
 
 def overlaps(a: str, b: str) -> bool:
     """True when one path contains the other."""
-    return is_within(a, b) or is_within(b, a)
+    return _within_spelling(a, b) or _within_spelling(b, a)
 
 
 def _identity(path: str) -> tuple[int, int] | None:
@@ -317,7 +349,9 @@ class PathRelations:
     def contains(self, parent: str, path: str) -> bool:
         """Directional containment with identities shared within this decision."""
         parent, path = self._real(parent), self._real(path)
-        if is_within(path, parent) or (PLATFORM == "macos" and is_within(path.casefold(), parent.casefold())):
+        if _within_spelling(path, parent) or (
+            PLATFORM == "macos" and _within_spelling(path.casefold(), parent.casefold())
+        ):
             return True
         parent_id = self._identity(parent)
         return parent_id is not None and parent_id in self._ids(path)

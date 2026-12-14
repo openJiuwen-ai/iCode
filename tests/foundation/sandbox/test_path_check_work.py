@@ -117,3 +117,29 @@ def test_shared_ancestors_are_scanned_once_per_decision(tmp_path: Path, monkeypa
     project.write_text("{}", encoding="utf-8")
     assert policy.ancestor_configs(paths) == [str(project)]
     assert probes == 2
+
+
+@pytest.mark.parametrize("alternate", ["CAFÉ", "Cafe\u0301"])
+def test_alternate_directory_spelling_requires_matching_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alternate: str
+) -> None:
+    root = tmp_path / "Café"
+    root.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    alias = f"/project/{alternate}"
+    candidate = f"{alias}/missing/file.txt"
+    # Exercise both kinds of macOS volumes without depending on the CI disk.
+    monkeypatch.setattr(confine, "PLATFORM", "macos")
+    lstat = confine.os.lstat
+    spelling = {"/project/Café": root, alias: root}
+
+    def lookup(path, *args, **kwargs):
+        return lstat(spelling.get(path, path), *args, **kwargs)
+
+    monkeypatch.setattr(confine.os, "lstat", lookup)
+    assert confine.matching_root(candidate, "/project/Café") == alias
+    assert confine.is_within(candidate, "/project/Café")
+    spelling[alias] = other
+    assert not confine.is_within(candidate, "/project/Café")
+    assert not confine.is_within("/project/Caféteria", "/project/Café")

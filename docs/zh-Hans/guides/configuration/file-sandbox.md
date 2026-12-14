@@ -59,7 +59,7 @@ process 后端随 iCode 主安装包提供，只有请求保护时才加载。�
 
 所以有些命令在沙箱里会报 Operation not permitted，比如 `git config --global`、`cargo install`，请你在 iCode 之外自己运行。如果构建工具需要别的文件夹，在 `~/.chrys/settings.yaml` 的 **`sandbox.files.commands.write_paths`** 里添加；上面"永远不可改"的位置加了也不生效。你配置的 MCP 服务可以用 `write_paths` 单独放行自己的文件夹，写法和下面的 `read_paths` 相同。
 
-你批准写入工作区外的文件后，iCode 会在授权有效期内保存写入前后的快照。如果你授权本轮或本会话写入某个目录，或在 `sandbox.files.commands.write_paths` 中列出该目录，iCode 也会为检测到的 Shell 文件改动保存快照。这包括在已授权仓库内运行脚本时，Git 检测到的改动。保存快照不会延长授权。
+你批准写入工作区外的文件后，iCode 会在授权有效期内保存写入前后的快照。如果你授权本轮或本会话写入某个目录，或在 `sandbox.files.commands.write_paths` 中列出该目录，iCode 也会为检测到的 Shell 文件改动保存快照。这包括在已授权仓库内运行脚本时，Git 检测到的改动。在 macOS 上，如果大小写或 Unicode 拼写不同的路径指向同一个目录，iCode 也能识别。保存快照不会延长授权。
 
 回滚一个回合也遵守同样的规则：文件只会恢复到智能体现在能改动的位置。如果它路径上的某个文件夹后来被换成了指向外面的链接，这个文件不会被恢复，回滚结果会写明原因。
 
@@ -69,7 +69,7 @@ process 后端随 iCode 主安装包提供，只有请求保护时才加载。�
 
 启用 Shell 写入追踪时，iCode 为每条命令分配临时文件，处理完追踪记录后将其删除。如果无法创建临时文件，命令会继续执行并跳过本次追踪。
 
-git 在仓库根目录、linked worktree 和 submodule 里都能用。如果工作文件夹是仓库的一个子目录，git 还要读仓库的其他部分，默认不开放；需要的话把仓库根目录加入 `sandbox.files.commands.allow_paths`。
+Git 支持仓库根目录、关联工作树和子模块，包括裸仓库的关联工作树和关联工作树中的子模块。如果工作文件夹是仓库的一个子目录，git 还要读仓库的其他部分，默认不开放；需要的话把仓库根目录加入 `sandbox.files.commands.allow_paths`。
 
 在 `sandbox.files` 下，建议用 YAML 列表配置 `main.allow_paths`、`commands.allow_paths`、`commands.write_paths` 和 `floor.extra`。每一项代表一条完整路径，路径中的逗号会保留。原有的分隔文本写法仍然有效。修改后执行 `/reload` 会提示需要重启。
 

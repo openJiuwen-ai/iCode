@@ -207,7 +207,7 @@ def _fallback_fd(path: str, flags: int, mode: int = 0o666, *, given: str | None 
     if not flags & _WRITE_BITS:
         if sandbox_client.user_reading.get():
             return rt.open_user(path, flags=flags)
-        if path in sandbox_client.workdir_config_paths.get():
+        if sandbox_client.is_workdir_config_path(path):
             # A prospective workspace still needs the one-off reader. Reloads
             # of an installed workspace can reuse its existing service helper.
             if sandbox_client.current_scope.get() is None and rt.service_covers(path):

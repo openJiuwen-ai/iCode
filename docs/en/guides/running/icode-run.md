@@ -76,6 +76,8 @@ To show only warnings, errors, and the final response, pass `-q` / `--quiet`:
 icode run "Summarize this project" --agent QA --quiet
 ```
 
+You can combine `-q` with `-C` or `-s`. For example, `-qC DIR` and `-qs SESSION` use the same directory and sandbox settings as `-q -C DIR` and `-q -s SESSION`.
+
 ## Specify a working directory
 
 Pass `-C` / `--workdir` with an existing absolute or relative directory:

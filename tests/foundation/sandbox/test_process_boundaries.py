@@ -327,9 +327,15 @@ with client.scoped(scope):
 
 
 @needs_kernel
-def test_workspace_settings_load_in_a_new_private_project_without_leaving_access(sandbox: Sandbox) -> None:
+@pytest.mark.parametrize("spelling", ["new-project", "New-Project"])
+def test_workspace_settings_load_in_a_new_private_project_without_leaving_access(
+    sandbox: Sandbox, spelling: str
+) -> None:
     target = sandbox.root / "home" / "new-project" / ".chrys"
     target.mkdir(parents=True)
+    project = target.parent.with_name(spelling)
+    if not project.is_dir() or not project.samefile(target.parent):
+        pytest.skip("requires a case-insensitive directory")
     target.parent.with_name("project-link").symlink_to(target.parent, target_is_directory=True)
     broken = target.parent.with_name("broken-project") / ".chrys"
     broken.mkdir(parents=True)
@@ -344,19 +350,21 @@ def test_workspace_settings_load_in_a_new_private_project_without_leaving_access
 from pathlib import Path
 from chrys.foundation.config.settings_store import load_settings
 
-project = Path.home() / "new-project"
+project = Path.home() / os.environ["PROJECT_SPELLING"]
 broken = Path.home() / "broken-project"
 before = RT.service_paths()
 assert load_settings(workdir=Path(WS)).settings.session_title_auto is True
 results["target"] = load_settings(workdir=project).settings.session_title_auto
+results["reload"] = load_settings(workdir=project, manual_reload=True).settings.session_title_auto
 results["alias"] = load_settings(workdir=Path.home() / "project-link").settings.session_title_auto
 check("broken", lambda: load_settings(workdir=broken, manual_reload=True))
 results["same_roots"] = RT.service_paths() == before
 check("read_after", lambda: (project / ".chrys/settings.yaml").read_text())
-"""
+""",
+        env={"PROJECT_SPELLING": spelling},
     )
     assert result["__status__"]["value"] == "active"
-    assert result["target"] is result["alias"] is False
+    assert result["target"] is result["reload"] is result["alias"] is False
     assert result["broken"]["error"] == "ConfigDocumentError"
     assert result["same_roots"]
     assert not result["read_after"]["ok"]

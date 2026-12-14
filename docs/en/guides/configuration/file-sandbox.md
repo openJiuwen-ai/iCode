@@ -59,7 +59,7 @@ If an automatic scratch or cache directory contains the running iCode installati
 
 So some commands stop working under the sandbox, and tell you so with "Operation not permitted": `git config --global` and `cargo install`, for example. Run those yourself, outside iCode. If a build tool needs another folder, add it under **`sandbox.files.commands.write_paths`** in `~/.chrys/settings.yaml`; what's listed above as never changeable stays that way. An MCP server you configured can be given its own folders with `write_paths`, as with `read_paths` below.
 
-When you approve a write outside the workspace, iCode takes the before and after snapshots while that approval is active. iCode also takes snapshots of changes it detects from Shell commands in folders you allow for the turn or session, or list in `sandbox.files.commands.write_paths`. This includes changes Git detects when a script runs in an approved repository. Taking a snapshot does not extend the approval.
+When you approve a write outside the workspace, iCode takes the before and after snapshots while that approval is active. iCode also takes snapshots of changes it detects from Shell commands in folders you allow for the turn or session, or list in `sandbox.files.commands.write_paths`. This includes changes Git detects when a script runs in an approved repository. On macOS, iCode recognizes alternate capitalization and Unicode spellings when they refer to the same directory. Taking a snapshot does not extend the approval.
 
 Rolling back a turn follows the same rules: a file is put back only where the agent may change files now. If a folder on its path has since been turned into a link to somewhere outside, that file isn't restored, and the rollback says why.
 
@@ -69,7 +69,7 @@ Hooks, skill scripts and MCP servers run under the same limits: a hook that writ
 
 When Shell write tracing is available, iCode uses a temporary file for each command and removes it after processing the trace. If it cannot reserve the file, the command runs without tracing.
 
-Git works in a repository's root, a linked worktree and a submodule. If your working folder is a subfolder of a repository, git also has to read the rest of the repository. That isn't open by default; add the repository's root under `sandbox.files.commands.allow_paths` if you want git to work there.
+Git works in a repository's root, a linked worktree and a submodule. This includes worktrees of bare repositories and submodules inside linked worktrees. If your working folder is a subfolder of a repository, git also has to read the rest of the repository. That isn't open by default; add the repository's root under `sandbox.files.commands.allow_paths` if you want git to work there.
 
 Under `sandbox.files`, use a YAML list for `main.allow_paths`, `commands.allow_paths`, `commands.write_paths` and `floor.extra`. Each item is one path, even when it contains a comma. Delimited text still works. After changing these settings, `/reload` reports that a restart is required.
 

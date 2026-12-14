@@ -808,9 +808,10 @@ def test_grant_cache_refreshes_after_an_interleaved_persisted_add(
 
 
 @pytest.mark.parametrize("relative", [True, False])
-def test_worktree_backlink_is_relative_to_its_metadata(tmp_path: Path, relative: bool) -> None:
+@pytest.mark.parametrize("repository", ["repo/.git", "project.git"])
+def test_worktree_backlink_is_relative_to_its_metadata(tmp_path: Path, relative: bool, repository: str) -> None:
     root = tmp_path.resolve()
-    common = root / "repo" / ".git"
+    common = root / repository
     linked = common / "worktrees" / "topic"
     for directory in (linked, common / "objects", common / "refs", root / "topic"):
         directory.mkdir(parents=True)
@@ -818,6 +819,7 @@ def test_worktree_backlink_is_relative_to_its_metadata(tmp_path: Path, relative:
         (directory / "HEAD").write_text("ref: refs/heads/topic", encoding="utf-8")
     marker = root / "topic" / ".git"
     marker.write_text("gitdir: " + os.path.relpath(linked, marker.parent), encoding="utf-8")
+    (linked / "commondir").write_text(os.path.relpath(common, linked) if relative else str(common), encoding="utf-8")
     backlink = linked / "gitdir"
     backlink.write_text(os.path.relpath(marker, linked) if relative else str(marker), encoding="utf-8")
     assert policy.git_write_paths(str(marker.parent)) == [str(common)]
@@ -825,8 +827,24 @@ def test_worktree_backlink_is_relative_to_its_metadata(tmp_path: Path, relative:
     subdir.mkdir()
     assert policy.git_write_paths(str(subdir)) == []
     assert policy.git_write_paths(str(subdir), opened=[str(marker.parent)]) == [str(common)]
+    backlink.write_text(str(marker.with_name(".GIT")), encoding="utf-8")
+    assert policy.git_write_paths(str(marker.parent)) == []
     backlink.write_text("../other/.git", encoding="utf-8")
     assert policy.git_write_paths(str(marker.parent)) == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (r'"../../../app#1\"copy"', '../../../app#1"copy'),
+        (r"../../../mod\\name", "../../../mod\\name"),
+        (r'"../../../bad\q"', ""),
+        ('"../../../unfinished', ""),
+        ("../../../name # comment", ""),
+    ],
+)
+def test_git_config_path(raw: str, expected: str) -> None:
+    assert policy._git_config_path(raw) == expected
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX socket descriptors")
