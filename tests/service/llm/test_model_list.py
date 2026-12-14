@@ -611,6 +611,11 @@ async def test_invalid_ids_are_dropped() -> None:
         "中文模型",
         " leading",
         "tab\tinside",
+        # The save form strips on save, so an edge Unicode space would select
+        # a different model; the list must drop it like the form does.
+        "模型A\u3000",
+        # C1 controls ride neither the body nor the header.
+        "gpt\x9b4o",
         42,
     ]
     recorder = Recorder(always(lambda: httpx.Response(200, json={"data": data})))

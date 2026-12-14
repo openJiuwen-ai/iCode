@@ -115,6 +115,9 @@ def test_model_id_rejects_empty() -> None:
         ("gpt\n4o", "U+000A"),
         ("gpt\t4o", "U+0009"),
         ("gpt\x7f4o", "U+007F"),
+        # C1 controls are as unusable as C0 ones and must not ride a header.
+        ("gpt\x9b4o", "U+009B"),
+        ("gpt\x854o", "U+0085"),
     ],
 )
 def test_model_id_rejects_control_characters(value: str, fragment: str) -> None:
@@ -140,12 +143,17 @@ def test_model_id_rejects_a_lone_surrogate() -> None:
 @pytest.mark.parametrize(
     ("value", "fragment"),
     [
-        (" gpt-4o", "starts with a space"),
-        ("gpt-4o ", "ends with a space"),
-        (" ", "starts with a space"),
+        (" gpt-4o", "starts with whitespace"),
+        ("gpt-4o ", "ends with whitespace"),
+        (" ", "starts with whitespace"),
+        # The form strips on save, so a Unicode space at either edge would
+        # silently turn the id into a different model.
+        ("模型A\u3000", "ends with whitespace"),
+        ("\u3000模型A", "starts with whitespace"),
+        ("gpt-4o\u00a0", "ends with whitespace"),
     ],
 )
-def test_model_id_rejects_outer_spaces(value: str, fragment: str) -> None:
+def test_model_id_rejects_outer_whitespace(value: str, fragment: str) -> None:
     message = model_id_charset_error(value)
 
     assert message is not None
@@ -164,6 +172,11 @@ def test_model_id_rejects_outer_spaces(value: str, fragment: str) -> None:
         "org:model@rev#tag?x=1",
         "/models/local.gguf",
         "key=value;flag",
+        # A literal percent sign in an ASCII id is sent as-is: encoding is
+        # reserved for ids that cannot ride the header otherwise, so a
+        # gateway that always decodes would change this name.
+        "org%2Fmodel",
+        "100%-model",
     ],
 )
 def test_model_id_header_value_keeps_printable_ascii_byte_identical(value: str) -> None:

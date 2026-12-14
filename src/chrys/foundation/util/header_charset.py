@@ -49,7 +49,7 @@ def find_non_printable_ascii(value: str) -> int | None:
 
 def _describe_char(char: str) -> str:
     code = ord(char)
-    if code < 0x20 or code == 0x7F:
+    if code < 0x20 or 0x7F <= code <= 0x9F:
         return f"a control character (U+{code:04X})"
     return f"unsupported character {char!r} (U+{code:04X})"
 
@@ -64,6 +64,20 @@ def _describe_outer_space(value: str) -> str | None:
         return "starts with a space"
     if value.endswith(" "):
         return "ends with a space"
+    return None
+
+
+def _describe_model_id_outer_space(value: str) -> str | None:
+    """Describe leading/trailing whitespace in a model id, else ``None``.
+
+    A model id is typed into the form, and the form strips it on save, so
+    any Unicode space at either end would silently change the id a gateway
+    knows.  The plain space that h11 rejects is only one of them.
+    """
+    if value[0].isspace():
+        return "starts with whitespace"
+    if value[-1].isspace():
+        return "ends with whitespace"
     return None
 
 
@@ -113,18 +127,19 @@ def model_id_charset_error(value: str) -> str | None:
     Model ids travel verbatim in the JSON request body and percent-encoded
     in the ``Chrys-Model-Id`` header (see :func:`model_id_header_value`),
     so a non-ASCII gateway model name is accepted.  What still fails is
-    what no representation can carry safely: a control character (CR/LF
-    would let a header value smuggle a field, and no gateway names a
-    model with one), a lone surrogate (not encodable as UTF-8 at all),
-    and leading or trailing whitespace, which h11 rejects in field
-    values.  Not a secret — the offending character is described so the
-    fix is obvious.
+    what no representation can carry safely: a control character (C0, DEL
+    or a C1 character; CR/LF would let a header value smuggle a field, and
+    no gateway names a model with one), a lone surrogate (not encodable as
+    UTF-8 at all), and leading or trailing whitespace — including a
+    Unicode space such as U+3000, which the form's strip would silently
+    remove and change the id.  Not a secret — the offending character is
+    described so the fix is obvious.
     """
     if not value:
         return "Model ID is empty."
     for index, char in enumerate(value):
         code = ord(char)
-        if code < 0x20 or code == 0x7F:
+        if code < 0x20 or 0x7F <= code <= 0x9F:
             return (
                 f"Model ID contains {_describe_char(char)} at position {index + 1}; "
                 "control characters are not supported."
@@ -134,7 +149,7 @@ def model_id_charset_error(value: str) -> str | None:
                 f"Model ID contains a lone surrogate (U+{code:04X}) at position {index + 1}; "
                 "it cannot be encoded as UTF-8."
             )
-    outer_space = _describe_outer_space(value)
+    outer_space = _describe_model_id_outer_space(value)
     if outer_space is not None:
         return f"Model ID {outer_space}; HTTP header values cannot carry leading or trailing whitespace."
     return None
