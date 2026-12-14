@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -35,8 +36,36 @@ class CommandNode:
 
 
 @dataclass(frozen=True, slots=True)
+class LiteralHeredoc:
+    """Byte ranges for a verified quoted redirect and its body through the closing delimiter."""
+
+    redirect_span: tuple[int, int]
+    body_span: tuple[int, int]
+
+
+class SourceCoverage(StrEnum):
+    """How much source the parser accounts for with supported syntax and static argv."""
+
+    UNPARSED = "unparsed"
+    PARTIAL = "partial"
+    COMPLETE = "complete"
+
+
+@dataclass(frozen=True, slots=True)
 class Analysis:
-    syntax_valid: bool
-    coverage_complete: bool
+    coverage: SourceCoverage
     executable_nodes: tuple[CommandNode, ...]
     unsupported: tuple[str, ...]
+    literal_heredocs: tuple[LiteralHeredoc, ...] = ()
+
+    @property
+    def syntax_valid(self) -> bool:
+        return self.coverage is not SourceCoverage.UNPARSED
+
+    @property
+    def source_complete(self) -> bool:
+        return self.coverage is SourceCoverage.COMPLETE
+
+    @property
+    def coverage_complete(self) -> bool:
+        return self.source_complete and not self.unsupported

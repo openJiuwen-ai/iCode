@@ -59,6 +59,7 @@ Verify the installed versions in that environment with `python -c "from importli
 Structured `ALLOW` triggers only when syntax coverage is complete, no sensitive target is touched, and **every executable command** matches an `ALLOW` rule:
 
 - Dynamic expansions, redirections, globs, most control-flow constructs, wrappers (such as `command`, `env`, `time`, `eval`, or child shells), and directory-changing compound commands (such as `cd sub && git status`) all `DEFER` to ordinary approval (the existing read-only shortcut still applies after `DEFER`).
+- For a quoted Bash here-document with clear boundaries, Pre-Judge treats the body as literal input and still checks the header and any commands that follow.
 - Eligible commands run via `bash --noprofile --norc` with `BASH_ENV`, `ENV`, and `BASH_FUNC_*` stripped, so commands relying on shell startup scripts or inherited functions may behave differently.
 - If any `PATH` entry or target executable is relative or inside a workspace (such as an activated project `.venv` or using your home directory as a workspace), structured `ALLOW` is skipped (`reason=untrusted_launch_context`) and the call falls back to normal approval. Keep trusted executables and search directories outside paths the agent can modify.
 

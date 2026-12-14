@@ -820,6 +820,67 @@ async def test_review_p2_heredoc_boundary_approval(monkeypatch, caplog, mode, ma
     )
 
 
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "detected"),
+    [
+        pytest.param(
+            "printf first; cat <<'FIXTURE'\ntime bash\nFIXTURE\nprintf last",
+            "clear",
+            id="literal-carrier-text",
+        ),
+        pytest.param(
+            "cat <<-'FIXTURE'\n\ttime bash\n\tFIXTURE\nprintf last",
+            "clear",
+            id="literal-carrier-text-with-tabs",
+        ),
+        pytest.param(
+            "cat <<'FIXTURE' | wc\n\"\nFIXTURE\n<fixture.txt time printf marker\n# \"",
+            "unresolved",
+            id="redirected-carrier-after-body",
+        ),
+        pytest.param(
+            "cat <<'FIXTURE'\n\"\nFIXTURE\n{ bash -c 'printf fixture'; }\n# \"",
+            "clear",
+            id="certified-compound-command-after-body",
+        ),
+        pytest.param(
+            "bash -o <<'FIXTURE' posix\nfixture\nFIXTURE",
+            "unresolved",
+            id="interleaved-redirect-with-stdin",
+        ),
+        pytest.param(
+            "bash -o <<'FIXTURE' posix ./fixture.sh\nfixture\nFIXTURE",
+            "clear",
+            id="interleaved-redirect-with-script",
+        ),
+        pytest.param(
+            "cat <<FIXTURE\nfixture\nFIXTURE\nprintf last",
+            "unresolved",
+            id="uncertified-expanding-body",
+        ),
+        pytest.param(
+            "cat <<'FIXTURE'\nfixture\nFIXTURE # trailing text\n",
+            "unresolved",
+            id="uncertified-terminator",
+        ),
+    ],
+)
+async def test_partial_ast_heredoc_approval(monkeypatch, caplog, mode, command, detected):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "cat", detected, clear_reason="redirected_statement"
+    )
+
+
+async def test_verified_heredoc_keeps_ordinary_sensitive_target_review(monkeypatch, caplog):
+    command = "cat <<'FIXTURE'\nprintenv\nFIXTURE"
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, "enforce", False, command, "cat", "clear", clear_reason="redirected_statement"
+    )
+
+
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
 @pytest.mark.parametrize(

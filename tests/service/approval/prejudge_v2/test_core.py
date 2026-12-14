@@ -60,8 +60,7 @@ def test_every_executable_must_match_an_allow_rule(monkeypatch):
         pj,
         "analyze",
         lambda *a, **kw: pj.Analysis(
-            True,
-            True,
+            pj.SourceCoverage.COMPLETE,
             (_command(["echo", "rm"]), _command(["rm", "file"])),
             (),
         ),
@@ -79,8 +78,7 @@ def test_unknown_command_must_defer(monkeypatch):
         pj,
         "analyze",
         lambda *a, **kw: pj.Analysis(
-            True,
-            True,
+            pj.SourceCoverage.COMPLETE,
             (_command(["git", "status"]), _command(["unknown"])),
             (),
         ),
@@ -93,7 +91,7 @@ def test_incomplete_argv_defers_even_when_the_static_head_matches(monkeypatch):
     monkeypatch.setattr(
         pj,
         "analyze",
-        lambda *a, **kw: pj.Analysis(True, False, (_command(None, ["rm"]),), ("dynamic_word",)),
+        lambda *a, **kw: pj.Analysis(pj.SourceCoverage.PARTIAL, (_command(None, ["rm"]),), ("dynamic_word",)),
     )
     allow = _rule("A", "argv_first", "rm")
     assert pj.route('rm "$X"', "bash", _policy(allow)).route is pj.Route.DEFER
@@ -103,7 +101,7 @@ def test_quoted_argument_is_not_an_executable(monkeypatch):
     monkeypatch.setattr(
         pj,
         "analyze",
-        lambda *a, **kw: pj.Analysis(True, True, (_command(["echo", "rm"]),), ()),
+        lambda *a, **kw: pj.Analysis(pj.SourceCoverage.COMPLETE, (_command(["echo", "rm"]),), ()),
     )
     policy = _policy(_rule("echo", "argv_exact", "echo", "rm"))
     assert pj.route('echo "rm"', "bash", policy).route is pj.Route.ALLOW
@@ -115,8 +113,7 @@ def test_unsupported_syntax_never_auto_allows(monkeypatch):
         pj,
         "analyze",
         lambda *a, **kw: pj.Analysis(
-            True,
-            False,
+            pj.SourceCoverage.PARTIAL,
             (_command(["echo", "ok"]),),
             ("command_substitution",),
         ),
@@ -211,8 +208,7 @@ def test_actual_yaml_rule_load_and_route(tmp_path, monkeypatch):
         pj,
         "analyze",
         lambda *a, **kw: pj.Analysis(
-            True,
-            True,
+            pj.SourceCoverage.COMPLETE,
             (_command(["git", "status"]),),
             (),
         ),
@@ -296,7 +292,7 @@ def test_structured_route_does_not_invoke_legacy_checker(monkeypatch):
 
     monkeypatch.setattr(old, "is_safe_readonly_command", lambda *a, **kw: pytest.fail("Legacy checker invoked"))
     node = pj.CommandNode((0, 2), ("ls",), ("ls",), "ls")
-    monkeypatch.setattr(pj, "analyze", lambda *a, **kw: pj.Analysis(True, True, (node,), ()))
+    monkeypatch.setattr(pj, "analyze", lambda *a, **kw: pj.Analysis(pj.SourceCoverage.COMPLETE, (node,), ()))
     assert pj.route("ls", "bash", _policy()).route is pj.Route.DEFER
     assert pj.route("ls", "bash", _policy(_rule("ls", "argv_exact", "ls"))).route is pj.Route.ALLOW
 

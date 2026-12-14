@@ -554,7 +554,7 @@ def test_review_p2_leading_redirection_source(command, expected):
     analysis = analyze(command)
     assert not analysis.executable_nodes
     assert analysis.unsupported == ("unsupported_input",)
-    assert prejudge_source_may_access_sensitive_data(command, shell_name="bash", missing_ast=True) is expected
+    assert prejudge_source_may_access_sensitive_data(command, shell_name="bash", analysis=analysis) is expected
 
 
 def test_uncertified_child_source_preserves_approval_on_parser_failure(monkeypatch):

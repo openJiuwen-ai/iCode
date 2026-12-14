@@ -1,0 +1,57 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Verify Pre-Judge source coverage with the pinned Bash grammar."""
+
+from __future__ import annotations
+
+import pytest
+
+from chrys.service.approval.prejudge_v2 import SourceCoverage, analyze
+from tests.support.prejudge import require_grammars
+
+require_grammars("tree_sitter", "tree_sitter_bash")
+
+
+@pytest.mark.parametrize(
+    ("source", "coverage", "argv_covered"),
+    [
+        ("printf fixture", SourceCoverage.COMPLETE, True),
+        ("bash ./fixture.sh", SourceCoverage.COMPLETE, False),
+        ('printf fixture; echo "$FIXTURE"', SourceCoverage.PARTIAL, False),
+        ("printf café", SourceCoverage.UNPARSED, False),
+        ("printf fixture &&", SourceCoverage.UNPARSED, False),
+    ],
+)
+def test_source_coverage_and_rule_eligibility(source, coverage, argv_covered):
+    analysis = analyze(source)
+    assert analysis.coverage is coverage
+    assert analysis.coverage_complete is argv_covered
+
+
+def test_non_ascii_prefix_prevents_using_heredoc_byte_offsets_as_string_indices():
+    analysis = analyze("printf café; cat <<'TAG'\nfixture\nTAG\nprintf last")
+    assert analysis.coverage is SourceCoverage.UNPARSED
+    assert not analysis.literal_heredocs
+
+
+def test_partial_ast_keeps_verified_heredoc_boundaries():
+    source = "printf first; cat 3<<-'ONE' | wc\n\tfixture one\n\tONE\ncat <<\"TWO\"\nfixture two\nTWO\nprintf last"
+    analysis = analyze(source)
+    assert analysis.coverage is SourceCoverage.PARTIAL
+    assert analysis.executable_nodes[-1].argv == ("printf", "last")
+    assert [
+        (source[slice(*heredoc.redirect_span)], source[slice(*heredoc.body_span)])
+        for heredoc in analysis.literal_heredocs
+    ] == [("3<<-'ONE'", "\tfixture one\n\tONE"), ('<<"TWO"', "fixture two\nTWO")]
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["cat <<TAG\nfixture\nTAG\n", "cat <<'TAG'\nfixture\nTAG # trailing text\n"],
+    ids=["expanding-body", "terminator-is-not-an-entire-line"],
+)
+def test_partial_ast_leaves_unverified_heredoc_source_visible(source):
+    analysis = analyze(source)
+    assert analysis.coverage is SourceCoverage.PARTIAL
+    assert analysis.executable_nodes
+    assert not analysis.literal_heredocs

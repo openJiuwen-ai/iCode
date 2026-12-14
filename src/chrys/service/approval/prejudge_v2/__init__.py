@@ -30,7 +30,8 @@ from chrys.service.approval.safety_classifier import (
 
 from ._analysis import Analysis as Analysis
 from ._analysis import CommandNode as CommandNode
-from ._analysis import covered
+from ._analysis import LiteralHeredoc, covered
+from ._analysis import SourceCoverage as SourceCoverage
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,7 @@ _HORIZONTAL = b" \t"
 _LAYOUT = b" \t\n"
 _CONTROL = re.compile(rb"[^\x20-\x7e\t\n]")
 _ESCAPED_LAYOUT = re.compile(rb"\\[ \t\n]")
+_QUOTED_HEREDOC = re.compile(rb"""[0-9]*(<<-?)[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2""")
 _CONTAINER_PUNCTUATION = {
     "program": {b";"},
     "list": {b"&&", b"||"},
@@ -352,12 +354,14 @@ def _bash_word_shape(node: Any, data: bytes) -> bool:
     return True
 
 
-def _parse_command(node: Any, data: bytes) -> CommandNode:
-    text = data[node.start_byte : node.end_byte].decode("utf-8")
+def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None = None) -> CommandNode:
+    end = heredoc_arguments[-1].end_byte if heredoc_arguments else node.end_byte
+    text = data[node.start_byte : end].decode("utf-8")
     head = node.child_by_field_name("name")
     if head is None:
         return CommandNode((node.start_byte, node.end_byte), None, (), text)
-    children = node.children
+    argv_children = node.children
+    children = argv_children + (heredoc_arguments or [])
     complete = bool(children and children[0].id == head.id and covered(node, data, _HORIZONTAL))
     prefix: list[str] = []
     trailing_literals: list[str] = []
@@ -366,7 +370,7 @@ def _parse_command(node: Any, data: bytes) -> CommandNode:
         if (
             not word.is_named
             or word.type not in _QUOTED
-            or node.field_name_for_child(index) != field
+            or (index < len(argv_children) and node.field_name_for_child(index) != field)
             or (index and word.start_byte <= children[index - 1].end_byte)
             or not _bash_word_shape(word, data)
         ):
@@ -381,12 +385,57 @@ def _parse_command(node: Any, data: bytes) -> CommandNode:
         else:
             trailing_literals.append(token)
     return CommandNode(
-        (node.start_byte, node.end_byte),
+        (node.start_byte, end),
         tuple(prefix) if complete else None,
         tuple(prefix),
         text,
         tuple(trailing_literals),
     )
+
+
+def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
+    """Require the AST and the physical lines to agree on the quoted body."""
+    children = node.children
+    if len(children) < 4:
+        return None
+    opener = next((child for child in children if child.type == "heredoc_start"), None)
+    body, end = children[-2:]
+    if opener is None or body.type != "heredoc_body" or body.children or end.type != "heredoc_end":
+        return None
+    opener_end = opener.end_byte
+    match = _QUOTED_HEREDOC.fullmatch(data, node.start_byte, opener_end)
+    if (
+        match is None
+        or opener_end >= len(data)
+        or data[opener_end] not in b" \t\n;&|()<>"
+        or data[end.end_byte : end.end_byte + 1] not in {b"", b"\n"}
+    ):
+        return None
+    header_end = data.find(b"\n", opener_end, end.start_byte)
+    if header_end == -1 or children[-3].end_byte > header_end:
+        return None
+    body_start = header_end + 1
+    *lines, closing = data[body_start : end.end_byte].split(b"\n")
+    delimiter = match[3]
+    if match[1] == b"<<-":
+        lines = [line.lstrip(b"\t") for line in lines]
+        closing = closing.lstrip(b"\t")
+    if closing != delimiter or delimiter in lines:
+        return None
+    return LiteralHeredoc((node.start_byte, opener_end), (body_start, end.end_byte))
+
+
+def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes) -> list[Any]:
+    """Use arguments after the redirect when they account for the rest of a simple header."""
+    offset = literal.redirect_span[1]
+    arguments = node.children_by_field_name("argument")
+    for argument in arguments:
+        if offset >= argument.start_byte or data[offset : argument.start_byte].strip(_HORIZONTAL):
+            return []
+        offset = argument.end_byte
+    if data[offset : literal.body_span[0] - 1].strip(_HORIZONTAL):
+        return []
+    return arguments
 
 
 @lru_cache(maxsize=1)
@@ -399,19 +448,19 @@ def _language() -> Any:
 
 def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     if dialect not in _BASH_DIALECTS:
-        return Analysis(False, False, (), ("unsupported_dialect",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("unsupported_dialect",))
     try:
         data = command.encode("utf-8")
     except UnicodeError:
-        return Analysis(False, False, (), ("parse_error",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("parse_error",))
     if len(data) > 65536:
-        return Analysis(False, False, (), ("limit_exceeded",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("limit_exceeded",))
     if _CONTROL.search(data):
-        return Analysis(False, False, (), ("unsupported_input",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("unsupported_input",))
     if _ESCAPED_LAYOUT.search(data):
-        return Analysis(False, False, (), ("line_continuation",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("line_continuation",))
     if b'$"' in data:
-        return Analysis(False, False, (), ("locale_translation",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("locale_translation",))
     try:
         from tree_sitter import Parser
     except ImportError as exc:
@@ -419,9 +468,11 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     tree = Parser(_language()).parse(data)
     root = tree.root_node
     if root.has_error:
-        return Analysis(False, False, (), ("parse_error",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("parse_error",))
     nodes: list[CommandNode] = []
     unsupported: list[str] = []
+    literal_heredocs: list[LiteralHeredoc] = []
+    heredoc_arguments: dict[int, list[Any]] = {}
     if (data[: root.start_byte] + data[root.end_byte :]).strip(_LAYOUT):
         unsupported.append("unaccounted_source")
     pending = [(root, 0)]
@@ -430,7 +481,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         node, depth = pending.pop()
         count += 1
         if count > 20000 or depth > 128:
-            return Analysis(True, False, tuple(nodes), ("limit_exceeded",))
+            return Analysis(SourceCoverage.PARTIAL, tuple(nodes), ("limit_exceeded",))
         if node.type in {"ERROR", "MISSING"} or node.is_missing:
             # Recovered syntax is not reliable executable evidence.
             continue
@@ -438,12 +489,23 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
             if node.has_error:
                 unsupported.append("parse_error")
                 continue
-            nodes.append(_parse_command(node, data))
+            nodes.append(_parse_command(node, data, heredoc_arguments.get(node.id)))
             continue
         if node.type not in _CONTAINERS:
             unsupported.append(node.type)
         elif not covered(node, data, _LAYOUT):
             unsupported.append("unaccounted_source")
+        if node.type == "redirected_statement":
+            redirect = node.child_by_field_name("redirect")
+            body = node.child_by_field_name("body")
+            if (
+                redirect is not None
+                and redirect.type == "heredoc_redirect"
+                and (literal := _literal_heredoc(redirect, data)) is not None
+            ):
+                literal_heredocs.append(literal)
+                if body is not None and body.type == "command" and len(node.children) == 2:
+                    heredoc_arguments[body.id] = _heredoc_arguments(redirect, literal, data)
         allowed = _CONTAINER_PUNCTUATION.get(node.type, ())
         for child in reversed(node.children):
             if child.is_named:
@@ -455,9 +517,10 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         unsupported.append("no_commands")
     if any(n.argv is None for n in nodes):
         unsupported.append("dynamic_word")
+    coverage = SourceCoverage.PARTIAL if unsupported else SourceCoverage.COMPLETE
     if any(_opaque(n.prefix) for n in nodes):
         unsupported.append("opaque_carrier")
-    return Analysis(not root.has_error, not unsupported, tuple(nodes), tuple(dict.fromkeys(unsupported)))
+    return Analysis(coverage, tuple(nodes), tuple(dict.fromkeys(unsupported)), tuple(literal_heredocs))
 
 
 def _ensure_bash_parser() -> None:
@@ -597,9 +660,7 @@ def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
     matches_truncated = False
     all_allowed = analysis.coverage_complete
     reason = analysis.unsupported[0] if analysis.unsupported else "unmatched_unit"
-    raw = prejudge_source_may_access_sensitive_data(
-        command, shell_name=dialect, missing_ast=not analysis.executable_nodes
-    )
+    raw = prejudge_source_may_access_sensitive_data(command, shell_name=dialect, analysis=analysis)
     raw_sensitive = raw is True
     argv_sensitive = False
     unresolved_carrier = raw is None

@@ -9,11 +9,14 @@ import os
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.service.tools.builtins.shell_filter import approval_shell_words
+
+if TYPE_CHECKING:
+    from chrys.service.approval.prejudge_v2 import Analysis, CommandNode
 
 _SENSITIVE_TARGET_RE = re.compile(
     r"""(?ix)
@@ -176,6 +179,7 @@ _LITERAL_HEREDOC_HEADER_RE = re.compile(
     rf"""<<(?P<tabs>-?)[ \t]*(?P<quote>['"])(?P<delimiter>{_NAME})(?P=quote)"""
     r"(?:[ \t]+[\w./:=+%-]+)*[ \t]*"
 )
+_COMPOUND_PREFIX_RE = re.compile(r"(?:[(!{][ \t]*|(?:if|elif|then|else|do|while|until)[ \t]+)*")
 _CARRIER_OPTIONS = {
     "builtin": (set(), set()),
     "command": ({"-p", "-v", "-V"}, set()),
@@ -352,10 +356,14 @@ def _literal_heredoc_bounds(command: str, start: int, operator: int) -> tuple[in
 
 
 def _posix_source_parts(
-    command: str, *, decoded_carriers: bool, missing_ast: bool = False
-) -> tuple[list[str], list[str | None]]:
+    command: str,
+    *,
+    decoded_carriers: bool,
+    uncovered_source: bool = False,
+    known_commands: Mapping[int, CommandNode] | None = None,
+) -> tuple[list[tuple[str, bool]], list[str | None]]:
     """Find substitutions and, for Pre-Judge, split at unquoted command boundaries."""
-    segments: list[str] = []
+    segments: list[tuple[str, bool]] = []
     payloads: list[str | None] = []
     in_single = False
     in_double = False
@@ -365,6 +373,22 @@ def _posix_source_parts(
     heredoc_uncertain = False
     index = 0
     start = 0
+
+    def append_segment(end: int) -> None:
+        segment = command[start:end]
+        node = known_commands.get(start + len(segment.rstrip(" \t"))) if known_commands else None
+        if node is None or not node.argv:
+            segments.append((segment, False))
+            return
+        left = start + len(segment) - len(segment.lstrip(" \t"))
+        head = node.source_span[0]
+        if left == head and not _is_potential_carrier(normalize_executable_name(node.argv[0])):
+            return
+        # Only a complete AST command occupying the rest of the segment can
+        # establish where the compound prefix leads.
+        known_position = left <= head and _COMPOUND_PREFIX_RE.fullmatch(command, left, head) is not None
+        segments.append((segment, known_position))
+
     while index < len(command):
         char = command[index]
         if escaped:
@@ -425,13 +449,13 @@ def _posix_source_parts(
 
         if decoded_carriers and not in_double:
             if char == "#" and at_word_start:
-                segments.append(command[start:index])
+                append_segment(index)
                 end = command.find("\n", index)
                 index = len(command) if end == -1 else end + 1
                 start = index
                 continue
             if (
-                missing_ast
+                uncovered_source
                 and not heredoc_uncertain
                 and command.startswith("<<", index)
                 and command[index - 1 : index] != "<"
@@ -445,7 +469,7 @@ def _posix_source_parts(
                     # Else separate the recognized redirect before decoding argv.
                     if _LEADING_REDIRECTIONS_RE.match(header) is None:
                         header = command[start:index] + " " + command[delimiter_end:header_end]
-                    segments.append(header)
+                    segments.append((header, False))
                     index = start = body_end
                     at_word_start = True
                     continue
@@ -456,12 +480,12 @@ def _posix_source_parts(
             if char in ";|\r\n" or (
                 char == "&" and command[index - 1 : index] not in {"<", ">"} and command[index + 1 : index + 2] != ">"
             ):
-                segments.append(command[start:index])
+                append_segment(index)
                 start = index + 1
             at_word_start = char in " \t\r\n;|&<>"
         index += 1
     if decoded_carriers:
-        segments.append(command[start:index])
+        append_segment(index)
     return segments, payloads
 
 
@@ -674,7 +698,7 @@ def _is_potential_carrier(head: str) -> bool:
 
 
 def _carrier_after_compound_prefix(segment: Sequence[str], *, redirected: bool = False) -> bool:
-    """Recognize carrier evidence in a possible command position when no AST was available."""
+    """Recognize carrier evidence when the AST has not established the command position."""
     compound = redirected
     for word in segment:
         if word in {"!", "{", "if", "elif", "then", "else", "do", "while", "until"}:
@@ -1005,11 +1029,7 @@ def _certified_child_source_may_access_sensitive_data(command: str, *, shell_nam
     except Exception:
         # A failed boundary check is uncertainty, never a negative finding.
         return None
-    unresolved = (
-        not analysis.syntax_valid
-        or not analysis.executable_nodes
-        or any(reason != "opaque_carrier" for reason in analysis.unsupported)
-    )
+    unresolved = not analysis.source_complete
     for node in analysis.executable_nodes:
         complete = node.argv is not None
         classified = _decoded_argv_may_access_sensitive_data(
@@ -1026,7 +1046,13 @@ def _certified_child_source_may_access_sensitive_data(command: str, *, shell_nam
 
 
 def _posix_command_indirection_may_access_sensitive_data(
-    command: str, *, shell_name: str, depth: int, decoded_carriers: bool, missing_ast: bool
+    command: str,
+    *,
+    shell_name: str,
+    depth: int,
+    decoded_carriers: bool,
+    uncovered_source: bool = False,
+    known_commands: Mapping[int, CommandNode] | None = None,
 ) -> bool | None:
     """Return True if shell indirection executes sensitive env access."""
     if depth >= _MAX_SHELL_SENSITIVE_RECURSION:
@@ -1034,16 +1060,19 @@ def _posix_command_indirection_may_access_sensitive_data(
     if len(command) > _MAX_SHELL_INDIRECTION_ANALYSIS_CHARS:
         return True
     source_segments, substitutions = _posix_source_parts(
-        command, decoded_carriers=decoded_carriers, missing_ast=missing_ast
+        command,
+        decoded_carriers=decoded_carriers,
+        uncovered_source=uncovered_source,
+        known_commands=known_commands,
     )
     if decoded_carriers:
         segments: list[list[str]] = []
-        for segment in source_segments:
+        for segment, known_position in source_segments:
             if depth > 0 and re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*\s+\(\s*\)", segment):
                 # A spaced function declaration also hides its command positions.
                 substitutions.append(None)
                 continue
-            redirections = _LEADING_REDIRECTIONS_RE.match(segment) if missing_ast else None
+            redirections = _LEADING_REDIRECTIONS_RE.match(segment) if uncovered_source else None
             source = segment[redirections.end() :] if redirections else segment
             lexer = shlex.shlex(source, posix=True, punctuation_chars="<>")
             lexer.whitespace_split = True
@@ -1059,7 +1088,11 @@ def _posix_command_indirection_may_access_sensitive_data(
             else:
                 if redirections is None:
                     segments.append(words)
-                if missing_ast and _carrier_after_compound_prefix(words, redirected=redirections is not None):
+                if (
+                    uncovered_source
+                    and not known_position
+                    and _carrier_after_compound_prefix(words, redirected=redirections is not None)
+                ):
                     substitutions.append(None)
     else:
         segments = _posix_command_segments(command)
@@ -1093,7 +1126,7 @@ def _source_has_sensitive_target(command: str, *, shell_name: str, posix_env_acc
 
 
 def _shell_command_may_access_sensitive_data(
-    command: str, *, shell_name: str, depth: int, decoded_carriers: bool = False, missing_ast: bool = False
+    command: str, *, shell_name: str, depth: int, decoded_carriers: bool = False
 ) -> bool | None:
     """Recursive implementation for shell sensitive-data classification."""
     posix_env_access = (
@@ -1105,21 +1138,51 @@ def _shell_command_may_access_sensitive_data(
         return True
     if posix_env_access:
         return _posix_command_indirection_may_access_sensitive_data(
-            command, shell_name=shell_name, depth=depth, decoded_carriers=decoded_carriers, missing_ast=missing_ast
+            command, shell_name=shell_name, depth=depth, decoded_carriers=decoded_carriers
         )
     return False
 
 
+def _blank_source_spans(command: str, spans: Iterable[tuple[int, int]]) -> str:
+    """Hide verified ASCII regions while retaining layout and source offsets."""
+    # analyze() rejects non-ASCII input via _CONTROL before producing any
+    # spans. Only then are Tree-sitter byte offsets also Python str indices.
+    parts: list[str] = []
+    offset = 0
+    for start, end in sorted(spans):
+        parts.append(command[offset:start])
+        parts.append(re.sub(r"[^\n]", " ", command[start:end]))
+        offset = end
+    parts.append(command[offset:])
+    return "".join(parts)
+
+
 def prejudge_source_may_access_sensitive_data(
-    command: str, *, shell_name: str, missing_ast: bool = False
+    command: str, *, shell_name: str, analysis: Analysis | None = None
 ) -> bool | None:
-    """Inspect source with Pre-Judge's carrier rules and preserve uncertainty."""
-    return _shell_command_may_access_sensitive_data(
-        command,
+    """Inspect source using any verified AST boundaries supplied by Pre-Judge."""
+    bash = shell_name in {"bash", "git_bash"}
+    if analysis is None or not bash:
+        return _shell_command_may_access_sensitive_data(command, shell_name=shell_name, depth=0, decoded_carriers=bash)
+    source = _blank_source_spans(command, (heredoc.body_span for heredoc in analysis.literal_heredocs))
+    if _source_has_sensitive_target(source, shell_name=shell_name, posix_env_access=True):
+        return True
+    if len(command) > _MAX_SHELL_INDIRECTION_ANALYSIS_CHARS:
+        return True
+    if analysis.coverage_complete:
+        return False
+
+    # An AST-proven redirect is not an argv token. Keep other header text
+    # available for the fallback, including arguments after the redirect.
+    fallback = _blank_source_spans(source, (heredoc.redirect_span for heredoc in analysis.literal_heredocs))
+    known_commands = {node.source_span[1]: node for node in analysis.executable_nodes if node.argv}
+    return _posix_command_indirection_may_access_sensitive_data(
+        fallback,
         shell_name=shell_name,
         depth=0,
-        decoded_carriers=shell_name in {"bash", "git_bash"},
-        missing_ast=missing_ast,
+        decoded_carriers=True,
+        uncovered_source=not analysis.source_complete,
+        known_commands=known_commands,
     )
 
 
