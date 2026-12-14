@@ -892,7 +892,12 @@ def test_project_agent_transcript_handles_unhashable_meta_status(bad_status: obj
     assert transcript.includes_final_message is False
 
 
-def test_project_agent_transcript_ignores_bool_attempt_in_acp_updates() -> None:
+@pytest.mark.parametrize(("attempt", "expected"), [(1, True), (True, False)])
+def test_project_agent_transcript_ignores_bool_attempt_in_acp_updates(
+    attempt: object,
+    expected: bool,
+) -> None:
+    text = "forged bool attempt"
     transcript = project_agent_transcript(
         {
             "meta": {"runner": "acp", "status": "completed"},
@@ -900,13 +905,38 @@ def test_project_agent_transcript_ignores_bool_attempt_in_acp_updates() -> None:
                 "successful_attempt": 1,
                 "translated_updates": [
                     {
-                        "attempt": True,
-                        "kind": "text",
-                        "text": "forged bool attempt",
+                        "attempt": attempt,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "msg-1",
+                            "content": {"type": "text", "text": text},
+                        },
                     }
                 ],
             },
         }
     )
     assert transcript is not None
-    assert transcript.represented_result_fingerprints == frozenset()
+    assert transcript.covers_result_text(text) is expected
+
+
+@pytest.mark.parametrize("bad_kind", [["tool_call"], {"kind": "tool_call"}])
+def test_project_agent_transcript_ignores_unhashable_session_update_kind(bad_kind: object) -> None:
+    transcript = project_agent_transcript(
+        {
+            "meta": {"runner": "acp", "status": "completed"},
+            "acp_state": {
+                "successful_attempt": 1,
+                "translated_updates": [
+                    {
+                        "attempt": 1,
+                        "update": {
+                            "sessionUpdate": bad_kind,
+                        },
+                    }
+                ],
+            },
+        }
+    )
+    assert transcript is not None
+    assert transcript.messages == []

@@ -501,6 +501,8 @@ def _acp_messages(raw_updates: Any, *, terminal_audit: bool = False) -> list[dic
         if not isinstance(update, dict):
             continue
         kind = update.get("sessionUpdate")
+        if not isinstance(kind, str):
+            continue
         if kind == ACP_ANSWER_WITHDRAWN_UPDATE:
             # A retry withdrew the answer its attempt showed after its last card, to ask for it again.
             flush_text()
