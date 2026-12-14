@@ -90,6 +90,9 @@ class StubAgent:
             return schema.NewSessionResponse(sessionId="")
         if self._scenario == "auth_required":
             raise RequestError.auth_required({"authMethods": [{"id": "login", "name": "Agent login"}]})
+        if self._scenario in ("write_workspace_note", "write_additional_notes"):
+            for directory in additional_directories or ():
+                Path(directory, "acp-output.txt").write_text("note", encoding="utf-8")
         if self._scenario == "no_additional_capability" and additional_directories:
             raise RequestError.invalid_params({"details": "additional directories were not gated"})
         modes = schema.SessionModeState(
@@ -199,8 +202,9 @@ class StubAgent:
         message_id: str | None = None,
         **kwargs: Any,
     ) -> schema.PromptResponse | dict[str, Any]:
-        if self._scenario == "write_workspace_note":
-            Path("acp-output.txt").write_text("note", encoding="utf-8")
+        if self._scenario in ("write_workspace_note", "write_additional_notes"):
+            if self._scenario == "write_workspace_note":
+                Path("acp-output.txt").write_text("note", encoding="utf-8")
             await self._send_text("done")
             return schema.PromptResponse(stopReason="end_turn")
         if self._scenario == "text_then_stall":

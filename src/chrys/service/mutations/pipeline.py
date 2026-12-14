@@ -10,14 +10,17 @@ duplicated mutation-tracking code.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.guard import workspace_observer
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.util.once_close import finish_close
@@ -40,6 +43,7 @@ from chrys.service.mutations.types import (
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Generator
     from contextvars import Token
 
     from chrys.service.mutations.coordination import MutationCoordinator
@@ -64,6 +68,7 @@ class MutationContext:
 
     tool_operation_id: str | None = None
     file_mutation: FileMutation | None = None
+    capture_at_publication: bool = False
     # True for calls whose writes only implicit detection can observe
     # (shell / implicit write tools).  Every artifact below is optional —
     # coordination off, non-Git cwd, no heuristic targets, fsatrace
@@ -157,6 +162,58 @@ def _track_file_mutation_before(
         op = MutationOp.MODIFY
         source = MutationSource.EDIT_FILE
     return tracker.record(resolved, op, source, call_id, tool_operation_id=tool_operation_id)
+
+
+_publication_observer: ContextVar[Callable[[str], contextlib.AbstractContextManager[None]] | None] = ContextVar(
+    "file_publication_observer", default=None
+)
+
+
+def observe_publication(path: str) -> contextlib.AbstractContextManager[None]:
+    """Run inside the filesystem tool's write lock and active path grant."""
+    observer = _publication_observer.get()
+    return observer(path) if observer else contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def observe_file_writes(
+    ctx: MutationContext | None, tracker: MutationTracker | None, tool_name: str, call_id: str
+) -> Generator[None]:
+    """Bind snapshots to the actual publication without extending a tool grant."""
+    if ctx is None or tracker is None or not (ctx.capture_at_publication or ctx.file_mutation is not None):
+        with _publication_observer.set(None):
+            yield
+        return
+
+    @contextlib.contextmanager
+    def capture(path: str) -> Generator[None]:
+        mutation = ctx.file_mutation or _track_file_mutation_before(
+            tracker, tool_name, {"path": path}, call_id, ctx.workspace_cwd, ctx.tool_operation_id
+        )
+        if mutation is None:
+            yield
+            return
+        ctx.file_mutation = mutation
+        mutation.t_start = mutation.timestamp
+        try:
+            yield
+        except OSError:
+            # A failed atomic publication left the destination untouched. In
+            # particular, a competing creator's file must never be rolled back.
+            mutation.t_end = time.time()
+            tracker.settle_failed_publication(mutation)
+            raise
+        else:
+            mutation.t_end = time.time()
+            try:
+                tracker.record_after(mutation, settled=True)
+            except OSError:
+                # The write has already completed. Leave the endpoint unsettled
+                # for the normal finalizer without changing the tool's result.
+                logger.warning("Could not save the file snapshot at publication", exc_info=True)
+
+    with _publication_observer.set(capture):
+        yield
 
 
 def _track_shell_scan_before(
@@ -595,7 +652,10 @@ async def prepare_mutation_tracking(
                 ctx.trace_token = shell_trace_argv.set(tuple(wrapper_prefix))
 
         # File mutation snapshot (write_file / edit_file)
-        if tool_name in _FILE_TOOLS:
+        # A sandboxed tool can receive its path grant after preparation and
+        # release it before finalization. Choose the capture site once per call.
+        ctx.capture_at_publication = tool_name in _FILE_TOOLS and guard.current().active
+        if tool_name in _FILE_TOOLS and not ctx.capture_at_publication:
             ctx.file_mutation = await loop.run_in_executor(
                 None,
                 workspace_observer(_track_file_mutation_before),
@@ -649,13 +709,11 @@ async def finalize_mutation_tracking(
 
     # Capture after-content for file mutations (for DiffView replay)
     if ctx.file_mutation is not None:
-        # The tool has returned, so this endpoint is final.
-        await loop.run_in_executor(
-            None, workspace_observer(partial(tracker.record_after, ctx.file_mutation, settled=True))
-        )
-        # Tight write-interval upper bound: the disk write happened
-        # during tool execution, strictly before this stamp.
-        ctx.file_mutation.t_end = time.time()
+        if not ctx.file_mutation.settled:
+            await loop.run_in_executor(
+                None, workspace_observer(partial(tracker.record_after, ctx.file_mutation, settled=True))
+            )
+            ctx.file_mutation.t_end = time.time()
         result.file_changed_at = ctx.file_mutation.changed_at
         before_text, after_text, before_missing, after_missing = await loop.run_in_executor(
             None, workspace_observer(_read_file_snapshot_with_status), tracker, ctx.file_mutation
@@ -947,7 +1005,7 @@ def abort_mutation_tracking(
         may_have_run = ctx.shell_capture.accepted
         if not may_have_run:
             ctx.shell_capture.discarded = True
-    if tracker is not None and ctx.file_mutation is not None:
+    if tracker is not None and ctx.file_mutation is not None and not ctx.file_mutation.settled:
         try:
             if may_have_run:
                 tracker.record_after(ctx.file_mutation)

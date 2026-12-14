@@ -621,6 +621,27 @@ class MutationTracker:
             mutation.after_skip = mutation.before_skip
             mutation.settled = True
 
+    def settle_failed_publication(self, mutation: FileMutation) -> None:
+        """A failed atomic create cannot establish absence for a later edit."""
+        with self._state_lock:
+            self.settle_unexecuted(mutation)
+            period = self.current_period
+            if period is None or mutation.operation is not MutationOp.CREATE:
+                return
+            key = MutationLog.snapshot_key(mutation.path, period.period_index)
+            snapshot = self._log.snapshots.get(key)
+            if snapshot is None or snapshot.existed:
+                return
+            # Keep any earlier write's rollback baseline, including a move source.
+            if any(m is not mutation and mutation.path in (m.path, m.old_path) for m in period.mutations):
+                return
+            for index, row in enumerate(period.mutations):
+                if row is mutation:
+                    del period.mutations[index]
+                    del self._log.snapshots[key]
+                    self._snapshotted.discard(key)
+                    break
+
     def record_after(self, mutation: FileMutation, *, settled: bool = False) -> None:
         """Snapshot the file AFTER mutation and store the hash.
 

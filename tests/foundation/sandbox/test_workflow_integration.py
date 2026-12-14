@@ -20,11 +20,13 @@ pytestmark = needs_kernel
 _ENV = {"PYTHONPATH": str(Path(__file__).resolve().parents[3])}
 
 
-@pytest.mark.parametrize("kind", ["write_file", "additional", "shell", "acp"])
+@pytest.mark.parametrize("kind", ["write_file", "additional", "shell", "acp", "acp_external"])
 def test_workflow_effects_in_selected_workspace(sandbox: Sandbox, kind: str) -> None:
     from tests.orchestration.workflows._hosting import PROFILE, write_workflow
 
-    profile = "External" if kind == "acp" else PROFILE
+    if kind == "acp_external":
+        (sandbox.root / "external").mkdir()
+    profile = "External" if kind.startswith("acp") else PROFILE
     write_workflow(
         sandbox.other,
         "demo",
@@ -42,7 +44,7 @@ def test_workflow_effects_in_selected_workspace(sandbox: Sandbox, kind: str) -> 
             ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample"],
         ):
             subprocess.run(["git", *args], cwd=sandbox.other, check=True)
-    if kind == "acp":
+    if kind.startswith("acp"):
         hooks = sandbox.root / "config" / "hooks"
         hooks.mkdir()
         config = {
@@ -80,7 +82,7 @@ from tests.orchestration.workflows.test_agent_node_retry import _acp_profile
 
 async def run():
     kind = os.environ["RUN_KIND"]
-    workspace = Workspace(OTHER, [WorkingDir(GRANT)] if kind == "additional" else [])
+    workspace = Workspace(OTHER, [WorkingDir(GRANT)] if kind in ("additional", "acp", "acp_external") else [])
     target = Path(GRANT if kind == "additional" else OTHER) / "target.txt"
     if kind == "shell":
         call = (get_platform().shell.name, "update", {"command": "printf after > target.txt", "reason": "Edit sample"})
@@ -90,8 +92,12 @@ async def run():
         client = MockChatClient(responses=[MockResponse(tool_calls=[call]), MockResponse(text="done")])
         patch_runtime(patch, [MockChatClient(responses=[]), client], builtin_tools=True)
         profiles = [make_profile(builtins=["shell" if kind == "shell" else "filesystem.write"])]
-        if kind == "acp":
-            profiles.append(_acp_profile("write_workspace_note"))
+        if kind.startswith("acp"):
+            from dataclasses import replace
+            profile = _acp_profile("write_additional_notes" if kind == "acp_external" else "write_workspace_note")
+            if kind == "acp_external":
+                profile.acp = replace(profile.acp, cwd=os.environ["EXTERNAL_CWD"], allow_external_cwd=True)
+            profiles.append(profile)
         host = make_host(Path(CONFIG), project=Path(WS), profiles=profiles)
         replies = []
         async def receive(event):
@@ -104,7 +110,7 @@ async def run():
             host.confirm_workflow(preview)
             outcome = await host.run_workflow_until_final(preview, input_text="Go")
             results["outcome"] = outcome.outcome.value
-            if kind != "acp":
+            if not kind.startswith("acp"):
                 results["changed_size"] = target.stat().st_size
                 async def rollback(request_id, token=""):
                     await host.event_bus.publish(WorkflowRollbackRequest(
@@ -121,11 +127,12 @@ async def run():
 
 asyncio.run(run())
 """,
-        env={**_ENV, "RUN_KIND": kind},
+        env={**_ENV, "RUN_KIND": kind, "EXTERNAL_CWD": str(sandbox.root / "external")},
     )
     assert results["outcome"] == "completed"
     assert results["roots"] == []
-    if kind == "acp":
+    if kind.startswith("acp"):
+        assert (sandbox.granted / "acp-output.txt").read_bytes() == b"note"
         for name in ("acp-output.txt", "workflow_run_start.txt", "session_end.txt"):
             assert (sandbox.other / name).read_bytes() == b"note"
             # Host shutdown ends both sessions. Only the workflow has an ACP node and run hooks.
@@ -296,3 +303,137 @@ asyncio.run(run())
     hooks = sandbox.root / "config" / "hooks"
     assert sum(path.read_text().count("ran-once") for path in (hooks / "logs").rglob("*.log")) == 1
     assert not list((hooks / "tmp").iterdir())
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+def test_approved_external_file_rolls_back_each_turn(sandbox: Sandbox, tool: str) -> None:
+    target = sandbox.granted / "note.txt"
+    target.write_bytes(b"original")
+    results = sandbox.run(
+        r"""
+import asyncio, pytest
+from pathlib import Path
+from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, RollbackResult, UserRollback
+from chrys.service.approval.policy import ApprovalMode
+from chrys.service.llm.mock import MockChatClient, MockResponse
+from tests.orchestration.workflows._hosting import make_host, make_profile, patch_runtime
+
+async def main():
+    target = Path(GRANT) / "note.txt"
+    tool = os.environ["FILE_TOOL"]
+    responses = []
+    for old, new in [("original", "writing"), ("writing", "done")]:
+        args = {"content": new, "overwrite": True} if tool == "write_file" else {"old_string": old, "new_string": new}
+        responses.extend([MockResponse(tool_calls=[(tool, new, {"path": str(target), **args})]), MockResponse(text="ok")])
+    with pytest.MonkeyPatch.context() as patch:
+        patch_runtime(patch, [MockChatClient(responses=responses)], builtin_tools=True)
+        profile = make_profile(builtins=["filesystem.write", "filesystem.read"])
+        host = make_host(Path(CONFIG), project=Path(WS), profiles=[profile],
+                         approval_mode=ApprovalMode.MANUAL, allow_user_interaction=True)
+        results.update(prompts=[], rollbacks=[], sizes=[])
+        async def approve(event):
+            results["prompts"].append(event.presentation_kind or event.tool_kind)
+            choice = "EXACT_SESSION" if event.presentation_kind == "sandbox.write" else ""
+            await host.event_bus.publish(ApprovalResponse(request_id=event.request_id, approved=True, remember_choice=choice))
+        async def reverted(event):
+            results["rollbacks"].append([event.reached_target, event.files_reverted, len(event.exclusions)])
+        await host.event_bus.subscribe(ApprovalRequest, approve)
+        await host.event_bus.subscribe(RollbackResult, reverted)
+        try:
+            await host.start()
+            for i in range(2):
+                await host.run_until_final(f"Update note {i}", timeout=20)
+                results["sizes"].append(target.stat().st_size)
+            for turn in (1, 0):
+                await host.event_bus.publish(UserRollback(target_turn=turn, revert_changes=True), raise_handler_errors=True)
+                results["sizes"].append(target.stat().st_size)
+        finally:
+            await host.shutdown()
+
+asyncio.run(main())
+""",
+        env={**_ENV, "FILE_TOOL": tool},
+    )
+    assert results["prompts"] == ["sandbox.write", "filesystem.write", "filesystem.write"]
+    assert results["rollbacks"] == [[True, 1, 0], [True, 1, 0]]
+    assert results["sizes"] == [7, 4, 7, 8]
+    assert target.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize(("mode", "detach"), [("async", False), ("fire_and_forget", True)])
+def test_outbox_waits_for_original_workspace(sandbox: Sandbox, mode: str, detach: bool) -> None:
+    from chrys.service.hooks.outbox import Outbox
+
+    hooks = sandbox.root / "config" / "hooks"
+    hooks.mkdir()
+    script = """
+import json, os
+from pathlib import Path
+payload = json.loads(Path(os.environ["CHRYS_HOOK_PAYLOAD_FILE"]).read_text())
+Path(payload["session_id"] + ".txt").write_text("completed")
+"""
+    config = {
+        "version": 1,
+        "settings": {"outbox_retry_age_seconds": 0},
+        "hooks": [
+            {
+                "id": "recover-note",
+                "event": "session_end",
+                "run": {"type": "command", "argv": [sys.executable, "-c", script]},
+                "execution": {"mode": mode, "delivery": "durable", "detach": detach},
+            }
+        ],
+    }
+    source = hooks / "hooks.yaml"
+    plant_owner_only_bytes(source, json.dumps(config).encode())
+    box = Outbox(hooks / "outbox")
+    job = box.write_pending(
+        hook_id="recover-note",
+        event="session_end",
+        payload={"cwd": str(sandbox.other), "event": "session_end", "session_id": "old"},
+        hook_source="global",
+        hook_source_path=str(source),
+    )
+    pending = box.root / "pending" / f"{job.job_id}.json"
+    original = pending.read_bytes()
+    malformed = [
+        box.write_pending(hook_id="recover-note", event="session_end", payload={"cwd": cwd})
+        for cwd in (True, 123, ["dir"], "relative", "/invalid\0cwd")
+    ]
+    startup = r"""
+import asyncio, pytest
+from pathlib import Path
+from chrys.foundation import guard
+from chrys.service.llm.mock import MockChatClient
+from tests.orchestration.workflows._hosting import make_host, make_profile, patch_runtime
+
+async def main():
+    with pytest.MonkeyPatch.context() as patch:
+        patch_runtime(patch, [MockChatClient(responses=[])])
+        host = make_host(Path(CONFIG), project=Path(os.environ["PROJECT"]), profiles=[make_profile()])
+        try:
+            await host.start()
+            task = host.engine.session.outbox_recovery_task
+            assert task is not None
+            results["queued"] = await task
+        finally:
+            await host.shutdown()
+        results["roots"] = list(guard.workspace_roots())
+        async with asyncio.timeout(15):
+            pending = Path(CONFIG) / "hooks" / "outbox" / "pending"
+            while any(p.stem != os.environ["KEEP_PENDING"] for p in pending.glob("*.json")):
+                await asyncio.sleep(0.02)
+
+asyncio.run(main())
+"""
+    skipped = sandbox.run(startup, env={**_ENV, "PROJECT": str(sandbox.ws), "KEEP_PENDING": job.job_id})
+    assert skipped["queued"] == 0 and skipped["roots"] == []
+    assert pending.read_bytes() == original
+    for invalid in malformed:
+        assert (box.root / "failed" / f"{invalid.job_id}.json").is_file()
+    assert not (sandbox.ws / "old.txt").exists()
+    recovered = sandbox.run(startup, env={**_ENV, "PROJECT": str(sandbox.other), "KEEP_PENDING": ""})
+    assert recovered["queued"] == 1 and recovered["roots"] == []
+    done = json.loads((box.root / "done" / pending.name).read_bytes())
+    assert (done["exit_code"], done["retries"]) == (0, 1)
+    assert (sandbox.other / "old.txt").read_bytes() == b"completed"

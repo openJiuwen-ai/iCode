@@ -234,7 +234,14 @@ async def spawn_acp_process(spec: AcpAgentSpec) -> AcpSpawnResult:
     process = None
     try:
         # The person configured this agent: under the sandbox it may read its own files.
-        with guard.current().launching_configured(command, args, cwd, env=env, verify_exec=True) as check_exec:
+        # A workflow ACP node runs outside a tool call. Its session may include
+        # several working folders, even when the process starts elsewhere.
+        # Only use folders admitted by this workflow, never an external cwd.
+        admitted = {os.path.realpath(root) for root in guard.workspace_roots()}
+        writes = tuple(root for root in spec.additional_directories if root in admitted)
+        with guard.current().launching_configured(
+            command, args, cwd, env=env, writes=writes, verify_exec=True
+        ) as check_exec:
             process = await spawn_managed_stdio_process(
                 command,
                 *args,

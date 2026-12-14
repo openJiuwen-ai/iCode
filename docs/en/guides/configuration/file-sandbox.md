@@ -59,6 +59,8 @@ If an automatic scratch or cache directory contains the running iCode installati
 
 So some commands stop working under the sandbox, and tell you so with "Operation not permitted": `git config --global` and `cargo install`, for example. Run those yourself, outside iCode. If a build tool needs another folder, add it under **`sandbox.files.commands.write_paths`** in `~/.chrys/settings.yaml`; what's listed above as never changeable stays that way. An MCP server you configured can be given its own folders with `write_paths`, as with `read_paths` below.
 
+When you approve a write outside the workspace, iCode takes the before and after snapshots while that approval is active. The snapshots do not extend the approval.
+
 Rolling back a turn follows the same rules: a file is put back only where the agent may change files now. If a folder on its path has since been turned into a link to somewhere outside, that file isn't restored, and the rollback says why.
 
 Session storage follows `CHRYS_SESSION_ROOT_DIR` or `storage.session_root_dir`, including when the sandbox is active. iCode resolves the location before confinement, so new sessions and restored sessions can save there. Only the `sessions/` directory is opened for iCode's internal storage, not the entire configured parent folder. Commands and file tools cannot change that internal storage, even through a write grant or `sandbox.files.commands.write_paths`. Changes to the storage location take effect at the next start.
@@ -153,7 +155,7 @@ The process probe uses a temporary home and empty configuration, independently o
 
 When opening a named workspace with `--workspace`, the sandbox uses its primary folder and additional working folders. The “This working directory” read grant remains tied to the primary folder, including in named workspaces; it is not a grant to every folder that may later join the workspace. Write grants last at most for the session.
 
-A workflow can use a different workspace from the chat. Rollback snapshots before the first write, ACP nodes, and lifecycle hooks all use the workspace selected for that workflow.
+A workflow can use a different workspace from the chat. Rollback snapshots before the first write, ACP nodes, and lifecycle hooks all use the workspace selected for that workflow. ACP nodes can write to the primary and additional working folders. Starting an agent in an external directory does not grant write access to that directory.
 
 When you switch workspaces, iCode reads the new workspace’s instructions and any enabled skills and hooks before the first tool call. These temporary reads do not add a workspace to other sessions. After a successful switch, `@` file suggestions and the built-in terminal can use the new workspace immediately.
 

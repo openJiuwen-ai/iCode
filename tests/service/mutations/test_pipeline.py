@@ -15,6 +15,7 @@ from chrys.service.mutations.pipeline import (
     _read_file_snapshot_with_status,
     _read_shell_snapshots,
     finalize_mutation_tracking,
+    observe_file_writes,
     prepare_mutation_tracking,
 )
 from chrys.service.mutations.store import SnapshotStore
@@ -88,6 +89,59 @@ def test_read_file_snapshot_with_status_blob_missing_returns_empty() -> None:
     mutation = _make_mutation(before_hash="missing", after_hash="also_missing")
     result = _read_file_snapshot_with_status(tracker, mutation)
     assert result == ("", "", True, True)
+
+
+@pytest.mark.parametrize("sandboxed", [False, True])
+@pytest.mark.parametrize("workflow", [False, True])
+@pytest.mark.parametrize("retry", [False, True])
+async def test_failed_exclusive_publication_does_not_claim_concurrent_file(
+    tmp_path, monkeypatch, retry: bool, workflow: bool, sandboxed: bool
+) -> None:
+    from chrys.foundation import guard
+    from chrys.foundation.models.mutation_scope import WorkflowRunScope
+    from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets, file_write_target
+    from chrys.service.tools.builtins import filesystem
+
+    target = tmp_path / "new.txt"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    if workflow:
+        tracker.start_workflow_run("run")
+    else:
+        tracker.start_turn(1)
+    monkeypatch.setattr(guard, "current", lambda: SimpleNamespace(active=sandboxed))
+    args = {"path": str(target)}
+    ctx = await prepare_mutation_tracking(tracker, "write_file", args, "race", is_shell=False)
+    assert ctx.capture_at_publication is sandboxed
+    approved = ApprovedTargets(files=(file_write_target(str(target)),), existed=False)
+    publish = filesystem.publish_file_no_replace
+
+    def competing_create(source, destination):
+        destination.write_bytes(b"concurrent")
+        publish(source, destination)
+
+    monkeypatch.setattr(filesystem, "publish_file_no_replace", competing_create)
+    with (
+        pytest.raises(FileExistsError),
+        observe_file_writes(ctx, tracker, "write_file", "race"),
+        approved_targets(approved),
+    ):
+        filesystem._atomic_write(str(target), "ours")
+
+    result = await finalize_mutation_tracking(tracker, ctx, "race", tool_errored=True)
+    assert result.file_bytes_changed is False
+    if retry:
+        edit = await prepare_mutation_tracking(tracker, "edit_file", args, "retry", is_shell=False)
+        with observe_file_writes(edit, tracker, "edit_file", "retry"):
+            filesystem._atomic_write(str(target), "edited")
+        await finalize_mutation_tracking(tracker, edit, "retry")
+        assert target.read_bytes() == b"edited"
+    if workflow:
+        plan = tracker.get_rollback_plan_for_periods({WorkflowRunScope("run")})
+        restored = tracker.restore_files(plan)
+    else:
+        restored = tracker.rollback_turns({1})
+    assert len(restored) == int(retry)
+    assert target.read_bytes() == b"concurrent"
 
 
 async def test_finalize_mutation_tracking_reports_file_operation(tmp_path) -> None:

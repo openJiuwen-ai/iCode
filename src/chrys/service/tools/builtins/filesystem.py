@@ -36,6 +36,7 @@ from chrys.foundation.platform.paths import resolve_existing_path, resolve_works
 from chrys.foundation.text.images import MAX_IMAGE_BYTES, ImageProcessingError, load_image_file
 from chrys.foundation.text.lines import normalize_line_endings, split_lines
 from chrys.kernel import Content, FunctionTool
+from chrys.service.mutations.pipeline import observe_publication
 from chrys.service.tools.approval_targets import (
     ApprovedTargets,
     approved_create_only,
@@ -210,12 +211,13 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
                 os.fchmod(f.fileno(), target_mode)
             os.fsync(f.fileno())
         destination = approved_write_path(path)
-        if approved_create_only():
-            # A concurrent creator must never turn a create approval into an overwrite.
-            publish_file_no_replace(Path(tmp_path), Path(destination))
-        else:
-            replace_with_retry(tmp_path, destination)
-            tmp_path = ""
+        with observe_publication(destination):
+            if approved_create_only():
+                # A concurrent creator must never turn a create approval into an overwrite.
+                publish_file_no_replace(Path(tmp_path), Path(destination))
+            else:
+                replace_with_retry(tmp_path, destination)
+                tmp_path = ""
     finally:
         if fd is not None:
             os.close(fd)

@@ -49,6 +49,15 @@ def workspace_context(roots: tuple[str, ...]) -> Generator[None]:
         yield
 
 
+def matches_workspace(cwd: str) -> bool:
+    """Check a saved working directory against this sandbox's primary root."""
+    roots = workspace_roots()
+    try:
+        return os.path.samefile(cwd, roots[0] if roots else os.getcwd())
+    except OSError, ValueError:
+        return False
+
+
 def workspace_observer[**P, T](observe: Callable[P, T]) -> Callable[P, T]:
     """Carry only the selected workspace through run_in_executor, including Git reads."""
     roots = workspace_roots()

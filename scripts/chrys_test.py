@@ -395,7 +395,10 @@ REGULAR_RULES = (
         (
             "src/chrys/app/cli/workflow.py",
             "src/chrys/foundation/guard.py",
+            "src/chrys/orchestration/engine/loader.py",
             "src/chrys/orchestration/workflows/**",
+            "src/chrys/service/agent_middleware/events/**",
+            "src/chrys/service/tools/builtins/filesystem.py",
             "src/chrys/service/acp_client/**",
             "src/chrys/service/hooks/**",
             "src/chrys/service/mutations/**",
