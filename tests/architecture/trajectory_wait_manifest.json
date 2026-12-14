@@ -3267,7 +3267,7 @@
         ["awaitable", "await res.bus.publish(warning)", "unresolved"],
         ["wrapper", "await create_skills_provider(profile.skills, runtime=environment, session_dir=res.session_dir, workdir_skills_enabled=res.settings.workdir_skills_enabled, discovery_scope=initialization.skills)", "unresolved", "chrys.service.skills.adapter.create_skills_provider"],
         ["awaitable", "await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))", "unresolved"],
-        ["wrapper", "await run_abandonable('icode-workspace-folders', load_memory_content, profile.memory, workspace_cwd=res.workspace.primary_cwd)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', read_node_memory)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await res.bus.publish(memory_truncated_warning(memory_content, session_id=session_id))", "unresolved"],
         ["awaitable", "await agent.__aenter__()", "unresolved"],
         ["awaitable", "await conversation.own_or_release(lambda: agent.__aexit__(None, None, None))", "unresolved"],

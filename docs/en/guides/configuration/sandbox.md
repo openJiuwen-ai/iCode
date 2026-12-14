@@ -47,7 +47,7 @@ Changing the effective backend always needs a restart, including changes made th
 
 Backend changes or conflicts keep the running backend and its enable state until restart. For the same jiuwenbox backend, an invalid `sandbox.enabled` value rejects subsequent Shell commands until a valid value is reloaded; it never silently disables protection. A new terminal window preserves an environment-selected jiuwenbox backend and its enable state even when the terminal host does not inherit the environment.
 
-If `/reload` reports a sandbox conflict, correct the settings before restarting. In F10, choose **Off** or a supported backend to replace an invalid saved choice.
+Automatic reloads in a forked window and manual `/reload` both report conflicting sandbox settings. Correct the saved settings before restarting. If the selector in F10 is editable, choose **Off** or a supported backend. Otherwise, edit `settings.yaml` and run `/reload`.
 
 When the process sandbox is active, use **Switch** after `/fork` or copy the resume command into a separate terminal. iCode cannot open a separate terminal from that session.
 

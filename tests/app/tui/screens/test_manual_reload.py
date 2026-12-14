@@ -893,3 +893,45 @@ async def test_fork_reload_does_not_label_a_saved_switch_as_overridden(
         report = await reload_report(session)
         assert "sandbox.backend" in report["controls.settings_restart_required"]
         assert "sandbox.backend" not in report.get("controls.reload_shadowed", "")
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        "sandbox.enabled: true\nsandbox.files.enabled: true\n",
+        "sandbox.backend: unknown\n",
+        "sandbox.enabled: maybe\n",
+    ],
+)
+async def test_fork_implicit_reload_reports_invalid_file_without_recommending_restart(
+    agent_engine, tmp_path, monkeypatch, forked_remote_sandbox, document
+):
+    from chrys.foundation.config.settings_store import load_settings
+
+    path, initial = forked_remote_sandbox
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial) as session:
+        session.engine.settings_handle.install(load_settings(model_profile=MAIN_MODEL))
+        panel = session.main._settings_coordinator()
+
+        async def save_unrelated_setting(enabled):
+            panel.schedule_persist({"session.title.auto": enabled})
+            panel.on_dialog_closed()
+            assert await panel.wait_for_finalize(panel.finalize_failures) is None
+
+        # Include an earlier reload, so the inherited next-start snapshot exists.
+        await save_unrelated_setting(False)
+        path.write_text(document, encoding="utf-8")
+        await save_unrelated_setting(True)
+        assert panel.loaded.sandbox_next_invalid
+        assert session.engine.settings.sandbox_enabled
+        assert session.engine.settings.sandbox_backend == "jiuwenbox"
+        messages = [text for _, text in notices(session.app)]
+        assert not any("Restart to apply" in text for text in messages)
+        if "sandbox.files.enabled" in document:
+            assert any("Sandbox settings conflict" in text for text in messages)
+        else:
+            assert any(w.key == document.split(":")[0] for w in panel.loaded.warnings)
+
+        path.write_text("sandbox.backend: jiuwenbox\nsandbox.enabled: true\n", encoding="utf-8")
+        await save_unrelated_setting(False)
+        assert not panel.loaded.sandbox_next_invalid

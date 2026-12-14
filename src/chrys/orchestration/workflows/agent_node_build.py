@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation import guard
 from chrys.foundation.events.types import Warning
 from chrys.foundation.models.approval_evidence import InheritedApprovalContext
 from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
@@ -73,7 +74,7 @@ from chrys.service.approval.policy import ApprovalPolicy
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME, sub_agent_dropped_turn_relative_path
 from chrys.service.context.compaction.strategy import UnifiedContextStrategy
-from chrys.service.context.memory_loader import load_memory_content, memory_truncated_warning
+from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
 from chrys.service.context.middleware.usage import UsageTrackingMiddleware
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
@@ -344,10 +345,14 @@ async def _build_kernel_node(
     )
     for warn in skill_warnings:
         await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
-    # Read once per activation, like the chat agent reads once per build.
-    memory_content = await run_abandonable(
-        "icode-workspace-folders", load_memory_content, profile.memory, workspace_cwd=res.workspace.primary_cwd
-    )
+
+    def read_node_memory() -> MemoryContent:
+        # The node's workspace can differ from the chat's. Open the reader
+        # on the background thread that owns it, including during cancellation.
+        with guard.current().workspace_reads(tuple(workspace_roots)):
+            return load_memory_content(profile.memory, workspace_cwd=res.workspace.primary_cwd)
+
+    memory_content = await run_abandonable("icode-workspace-folders", read_node_memory)
     if memory_content.truncated:
         await res.bus.publish(memory_truncated_warning(memory_content, session_id=session_id))
     instructions = profile.instructions

@@ -340,15 +340,23 @@ def route_restart_settings(
     # The panel must see a coherent next launch, even if the same backend
     # was expressed with different keys or a project took over the choice.
     routed_values = asdict(routed.settings)
-    if candidate.inherited_sandbox_selection is not None and in_force.sandbox_next_start:
+    # A fork masks the file values with its inherited choice, but the saved
+    # request still determines whether a restart would succeed.
+    rejected = (
+        bool(candidate_selection.problem)
+        or not selectors.isdisjoint(candidate.sealed_keys)
+        or (requested is not None and (not requested.backend or bool(requested.problem)))
+    )
+    if (
+        candidate.inherited_sandbox_selection is not None
+        and in_force.sandbox_next_start
+        and not in_force.sandbox_next_invalid
+        and not rejected
+    ):
         # Ordinary reloads replay the parent choice. Keep the user's most
         # recent explicit projection while a switch is pending.
         next_start = in_force.sandbox_next_start
-        rejected = in_force.sandbox_next_invalid
     else:
-        # A fresh launch does not inherit a fork's synthetic process default.
-        # Only rejected edits lack a usable next-start selection.
-        rejected = bool(candidate_selection.problem) or not selectors.isdisjoint(candidate.sealed_keys)
         saved = routed_values if rejected else candidate_values
         next_start = {
             entry.key: (saved[name], candidate.controlling_source_for(entry.key))

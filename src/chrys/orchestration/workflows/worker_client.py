@@ -44,7 +44,7 @@ from chrys.foundation.platform.process import (
 from chrys.foundation.trajectory.keys import ensure_owner_only_directory
 from chrys.service.workflows import protocol
 from chrys.service.workflows.asks import answers_to_wire, questions_from_wire
-from chrys.service.workflows.environment import PreparedEnvironment
+from chrys.service.workflows.environment import PreparedEnvironment, venv_read_paths
 from chrys.service.workflows.graph import ManifestError, manifest_warnings
 from chrys.service.workflows.protocol import (
     LIMITS,
@@ -419,7 +419,10 @@ class WorkflowWorkerClient:
 
         try:
             # Its compiled bytecode: this worker's alone, no command the model starts may change it.
-            with guard.current().launching_configured(writes=[str(bytecode_cache)], workspace_roots=(str(workspace),)):
+            reads = venv_read_paths(environment.executable) if environment.mode == "byo" else ()
+            with guard.current().launching_configured(
+                reads=reads, writes=[str(bytecode_cache)], workspace_roots=(str(workspace),)
+            ):
                 process = await spawn_managed_stdio_process(
                     environment.executable,
                     str(host_path),

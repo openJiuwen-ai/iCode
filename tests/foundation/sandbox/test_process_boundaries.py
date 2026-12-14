@@ -931,14 +931,14 @@ check("scratch", lambda: subprocess.check_output(["/bin/sh", "-c",
 
 
 @needs_kernel
-@pytest.mark.parametrize("package", [False, True])
-def test_workflow_uses_its_own_workspace_from_preview_through_run_and_delete(sandbox: Sandbox, package: bool) -> None:
+@pytest.mark.parametrize("kind", ["file", "package", "venv", "venv-bin"])
+def test_workflow_uses_its_own_workspace_from_preview_through_run_and_delete(sandbox: Sandbox, kind: str) -> None:
     import shlex
 
-    from tests.support.workflow_workers import python_workflow
+    from tests.support.workflow_workers import create_venv, python_workflow
 
     folder = sandbox.other / ".chrys" / "workflows"
-    if package:
+    if kind == "package":
         folder /= "my-demo"
     folder.mkdir(parents=True)
     code = python_workflow(
@@ -948,11 +948,18 @@ def test_workflow_uses_its_own_workspace_from_preview_through_run_and_delete(san
         "    return 'ok'\n",
         "fn",
     )
-    if package:
+    if kind == "package":
         python = sandbox.other / "python"
         python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
         python.chmod(0o700)
         code = b'# /// script\n# [tool.chrys]\n# python = "../../../python"\n# ///\n' + code
+    elif kind in {"venv", "venv-bin"}:
+        venv = create_venv(sandbox.root / "home" / "venvs" / "my-wf")
+        site = next(venv.glob("lib/python*/site-packages"))
+        (site / "workflow_fixture.py").write_text("VALUE = 'selected'\n")
+        interpreter = venv if kind == "venv" else venv / "bin" / "python"
+        header = f"# /// script\n# [tool.chrys]\n# python = {json.dumps(str(interpreter))}\n# ///\n"
+        code = header.encode() + b"from workflow_fixture import VALUE\n" + code
     entry = folder / "my-demo.py"
     entry.write_bytes(code)
     result = sandbox.run(
@@ -995,3 +1002,53 @@ asyncio.run(run())
     assert not entry.exists()
     assert (sandbox.other / "output.txt").read_text() == "OTHER"
     assert not (sandbox.ws / "output.txt").exists()
+
+
+@needs_kernel
+def test_workflow_agent_reads_the_selected_workspace_memory(sandbox: Sandbox) -> None:
+    from tests.orchestration.workflows._hosting import PROFILE
+
+    (sandbox.ws / "NOTES.md").write_text("CHAT-NOTES")
+    (sandbox.other / "NOTES.md").write_text("WORKFLOW-NOTES")
+    folder = sandbox.other / ".chrys" / "workflows"
+    folder.mkdir(parents=True)
+    (folder / "demo.py").write_text(
+        "from chrys.workflows import WorkflowBuilder\nwf = WorkflowBuilder('agent')\n"
+        f"node = wf.agent('node', profile={PROFILE!r})\nwf.start(node)\nwf.output(node)\nworkflow = wf.build()\n"
+    )
+    result = sandbox.run(
+        r"""
+import asyncio
+import pytest
+from pathlib import Path
+from chrys.foundation.models.workspace import Workspace
+from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.service.profiles.agents.schema import MemoryConfig
+from tests.orchestration.workflows._hosting import make_host, make_profile, patch_runtime
+
+async def run():
+    with pytest.MonkeyPatch.context() as patch:
+        node = MockChatClient(responses=[MockResponse(text="done")])
+        patch_runtime(patch, [MockChatClient(responses=[]), node])
+        profile = make_profile()
+        profile.memory = MemoryConfig(files=["NOTES.md"])
+        host = make_host(Path(CONFIG), project=Path(WS), profiles=[profile])
+        try:
+            await host.start()
+            target = host.workflow_target("demo", new_session=True, workspace=Workspace(OTHER))
+            prepared = await host.preview_workflow(target, trust=True)
+            host.confirm_workflow(prepared)
+            outcome = await host.run_workflow_until_final(prepared, input_text="Go")
+            results["outcome"] = outcome.outcome.value
+            instructions = node.call_history[-1][1]["instructions"]
+            results["workflow"] = "WORKFLOW-NOTES" in instructions
+            results["chat"] = "CHAT-NOTES" in instructions
+        finally:
+            await host.shutdown()
+
+asyncio.run(run())
+""",
+        env={"PYTHONPATH": str(Path(__file__).resolve().parents[3])},
+    )
+    assert result["outcome"] == "completed"
+    assert result["workflow"] and not result["chat"]

@@ -38,12 +38,14 @@ from chrys.orchestration.workflows.worker_client import (
 from chrys.service.workflows.admission import spec_digest
 from chrys.service.workflows.discovery import WORKFLOWS_DIR_NAME, WorkflowSource, read_entry_bytes
 from chrys.service.workflows.environment import (
+    ByoPlan,
     EnvironmentPlan,
     PreparedEnvironment,
     WorkflowEnvironmentError,
     WorkflowEnvironmentManager,
     parse_environment_request,
     plan_environment,
+    venv_read_paths,
 )
 from chrys.service.workflows.graph import ManifestWarning, manifest_warnings
 from chrys.service.workflows.ledger import LedgerEntry
@@ -206,7 +208,8 @@ async def prepare_workflow_environment(
     try:
         request = parse_environment_request(source.source)
         plan = plan_environment(request, entry_path=Path(source.canonical_path))
-        with guard.current().launching_configured(workspace_roots=(str(workspace),)):
+        reads = venv_read_paths(plan.interpreter) if isinstance(plan, ByoPlan) else ()
+        with guard.current().launching_configured(reads=reads, workspace_roots=(str(workspace),)):
             return await WorkflowEnvironmentManager(sdk_digest=sdk.digest).prepare(plan)
     except WorkflowEnvironmentError as exc:
         raise WorkflowPreviewError(PREVIEW_ENVIRONMENT_ERROR, _located(exc)) from exc

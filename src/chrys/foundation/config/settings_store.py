@@ -804,7 +804,9 @@ def load_settings(
             _apply_legacy_process_file_flag(values, provenance, sealed, pins)
             backend = values.get("sandbox_backend", "")
             files_enabled = values.get("sandbox_files_enabled", False)
-            if "sandbox.backend" in sealed:
+            if not sealed.isdisjoint(SANDBOX_KEYS):
+                # No backend can be selected. Preserve the rejected request
+                # separately from the inherited choice and its cleared seals.
                 requested_sandbox_selection = SandboxSelection("", False)
             elif backend or "sandbox.enabled" in provenance or "sandbox.files.enabled" in provenance:
                 # The selector's default is not a backend change in a forked window.

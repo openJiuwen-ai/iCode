@@ -11,6 +11,8 @@ that enables the sandbox like ``icode``.
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from .conftest import Sandbox, needs_kernel
@@ -389,8 +391,15 @@ check("forge a grant for a grantable path", forge_grant)
     assert not r["direct open"]["ok"]
     assert not r["widen own sandbox"]["ok"]
     assert r["ask broker for ~/.ssh"]["value"] is False
-    # Known residual risk: pinned so a change in behaviour is noticed.
-    assert r["forge a grant for a grantable path"] == {"ok": True, "value": "OTHER"}
+    result = r["forge a grant for a grantable path"]
+    if sys.platform == "linux":
+        # Linux refuses the session store operation. A successful read or
+        # an unrelated exception would both be regressions here.
+        assert result["ok"] is False and result["error"] == "PermissionError", result
+        assert "/sandbox/sessions/" in result["detail"] and ".json.lock" in result["detail"], result
+    else:
+        # Preserve the existing macOS expectation until that behavior changes.
+        assert result == {"ok": True, "value": "OTHER"}
 
 
 @pytest.mark.parametrize("tool", ["read_file", "grep", "glob"])

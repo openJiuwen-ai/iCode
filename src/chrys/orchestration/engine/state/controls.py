@@ -824,10 +824,9 @@ class RuntimeControls:
                 if loaded.sandbox_next_invalid:
                     # Retain the fork snapshot, but never recommend restarting
                     # into an invalid selector. Individual errors already warn.
-                    deferred_keys = tuple(key for key in deferred_keys if key not in SANDBOX_KEYS)
-                    if candidate.settings.sandbox_selection().problem and candidate.sealed_keys.isdisjoint(
-                        SANDBOX_KEYS
-                    ):
+                    deferred_keys = tuple(key for key in deferred_keys if not key.startswith("sandbox."))
+                    request = candidate.requested_sandbox_selection or candidate.settings.sandbox_selection()
+                    if request.problem and candidate.sealed_keys.isdisjoint(SANDBOX_KEYS):
                         conflict = _SANDBOX_CONFLICT.bind()
                         if event.manual:
                             report.append(conflict)

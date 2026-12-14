@@ -97,6 +97,10 @@ Files and folders you name yourself with `@` in your message are readable for th
 
 With automatic approval, and in `icode run`, nobody is there to ask, so such reads are refused; the model is told to work inside the workspace or to ask you to add the folder as a working directory. Sub-agents use the grants of the session that started them but can't ask for new ones.
 
+## Workflow workspaces and Python environments
+
+An agent node reads its configured project memory from the workflow's selected workspace, even if the chat is open in a different folder. When a trusted workflow selects a Python virtual environment with `[tool.chrys] python`, the interpreter check and the worker can read that environment's Python executable, `pyvenv.cfg` and package directories (`lib` and a separate `lib64`, if present). You can keep the environment outside the workspace. The sandbox's protected path rules still apply.
+
 ## MCP servers that need other folders
 
 An MCP server you configured can read its own program's folder and the workspace. To let one server read more, add `read_paths` to it in the agent profile; other servers don't get them, and credential folders stay unreadable:
