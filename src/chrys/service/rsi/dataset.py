@@ -320,16 +320,18 @@ def _ensure_script_inside_dataset(dataset_dir: Path, script_rel: str, *, case_id
     try:
         candidate = safe_relpath_under(dataset_dir, script_rel, field="evaluation.script")
     except ValueError as exc:
-        raise RsiDatasetInvalid(f"case {case_id}: script escapes dataset directory") from exc
+        raise RsiDatasetInvalid(f"case {case_id}: {exc}") from exc
     if not candidate.is_file():
         raise RsiDatasetInvalid(f"case {case_id}: script not found: {script_rel}")
 
 
 def _validate_workdir_relpath(rel: str, *, field: str, case_id: str) -> str:
     cleaned = str(rel).strip().replace("\\", "/")
-    if not cleaned or is_forbidden_absolute_relpath(cleaned) or ".." in Path(cleaned).parts:
-        raise RsiDatasetInvalid(f"case {case_id}: {field} path is invalid: {rel!r}")
-    if any(part in {"", ".", ".."} for part in Path(cleaned).parts):
+    if (
+        not cleaned
+        or is_forbidden_absolute_relpath(cleaned)
+        or any(part in {"", ".", ".."} for part in cleaned.split("/"))
+    ):
         raise RsiDatasetInvalid(f"case {case_id}: {field} path is invalid: {rel!r}")
     return cleaned
 

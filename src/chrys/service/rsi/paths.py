@@ -78,9 +78,11 @@ def safe_relpath_under(root: Path, relative: str, *, field: str = "path") -> Pat
     should use ``relative_to(root.resolve())`` on the result.
     """
     cleaned = str(relative or "").strip().replace("\\", "/")
-    if not cleaned or is_forbidden_absolute_relpath(cleaned) or ".." in Path(cleaned).parts:
-        raise ValueError(f"invalid {field}: {relative!r}")
-    if any(part in {"", ".", ".."} for part in Path(cleaned).parts):
+    if (
+        not cleaned
+        or is_forbidden_absolute_relpath(cleaned)
+        or any(part in {"", ".", ".."} for part in cleaned.split("/"))
+    ):
         raise ValueError(f"invalid {field}: {relative!r}")
     base = Path(root).resolve()
     candidate = (base / cleaned).resolve()
