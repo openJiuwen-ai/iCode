@@ -322,7 +322,7 @@ def _ensure_script_inside_dataset(dataset_dir: Path, script_rel: str, *, case_id
     try:
         candidate = safe_relpath_under(dataset_dir, script_rel, field="evaluation.script")
     except ValueError as exc:
-        raise RsiDatasetInvalid(f"case {case_id}: script escapes dataset directory") from exc
+        raise RsiDatasetInvalid(f"case {case_id}: {exc}") from exc
     if not candidate.is_file():
         raise RsiDatasetInvalid(f"case {case_id}: script not found: {script_rel}")
 
