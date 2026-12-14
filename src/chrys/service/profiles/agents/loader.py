@@ -314,7 +314,8 @@ def _parse_mcp_servers(raw: object) -> list[MCPServerConfig]:
             else _string_list_field(entry.get("allowed_tools"), "tools.mcp.allowed_tools")
         )
         use_progressive_disclosure = coerce_bool(entry.get("use_progressive_disclosure"), default=False)
-        tool_name_prefix = entry.get("tool_name_prefix", "")
+        raw_tool_name_prefix = entry.get("tool_name_prefix")
+        tool_name_prefix = "" if raw_tool_name_prefix is None else raw_tool_name_prefix
         prefix_error = validate_mcp_tool_name_prefix(
             tool_name_prefix,
             generated_suffixes=MCP_PROGRESSIVE_CONTROL_TOOL_NAMES if use_progressive_disclosure else (),
