@@ -570,6 +570,41 @@ def _read_shell_snapshots(
 # ---------------------------------------------------------------------------
 
 
+async def _acquire_for_prepare[T](acquire: Callable[[], T | None], release: Callable[[T], None]) -> T | None:
+    """Transfer a resource from the executor to preparation, or release it on cancellation.
+
+    Cancelling the await leaves a running worker alone. Whichever side sees
+    both the resource and the cancellation owns cleanup, outside the lock.
+    """
+    lock = threading.Lock()
+    abandoned = False
+    result: T | None = None
+
+    def worker() -> T | None:
+        nonlocal result
+        value = acquire()
+        with lock:
+            if not abandoned:
+                result = value
+                return value
+        if value is not None:
+            release(value)
+        return None
+
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, worker)
+    except BaseException:
+        with lock:
+            abandoned = True
+            orphan = result
+        if orphan is not None:
+            try:
+                release(orphan)
+            except Exception:
+                logger.debug("Could not release abandoned mutation tracking resource", exc_info=True)
+        raise
+
+
 async def prepare_mutation_tracking(
     tracker: MutationTracker | None,
     tool_name: str,
@@ -602,37 +637,9 @@ async def prepare_mutation_tracking(
         cwd = resolve_workspace_path(raw_cwd, base_cwd=workspace_cwd) if raw_cwd else resolve_workspace_path(".")
         scope = _git_calibration_scope_paths(cwd, workspace_cwd)
         ctx.window_opened_at = time.time()
-        # A cancellation landing exactly on this await abandons the
-        # executor call, but the thread may still open (or already have
-        # opened) the window — with the id lost to every abort path, it
-        # would advertise a live command until shutdown.  The handshake
-        # makes exactly one side close it: the thread publishes the id
-        # under the lock unless the await was abandoned first, in which
-        # case the thread closes its own window.
-        window_lock = threading.Lock()
-        window_state: dict[str, str | bool | None] = {"id": None, "abandoned": False}
-
-        def _open_window() -> str | None:
-            wid = coordinator.open_window(scope, fallback_root=workspace_cwd)
-            with window_lock:
-                if not window_state["abandoned"]:
-                    window_state["id"] = wid
-                    return wid
-            coordinator.close_window(wid)
-            return None
-
-        try:
-            ctx.window_id = await loop.run_in_executor(None, _open_window)
-        except BaseException:
-            with window_lock:
-                window_state["abandoned"] = True
-                orphaned = window_state["id"]
-            if isinstance(orphaned, str):
-                try:
-                    coordinator.close_window(orphaned)
-                except Exception:
-                    logger.debug("Orphaned window close failed", exc_info=True)
-            raise
+        ctx.window_id = await _acquire_for_prepare(
+            partial(coordinator.open_window, scope, fallback_root=workspace_cwd), coordinator.close_window
+        )
 
     # Everything below the window open runs guarded: a cancellation
     # landing on any of these awaits would propagate before the caller
@@ -645,7 +652,10 @@ async def prepare_mutation_tracking(
         # untouched).  ShellTools has no session-dir access — this is the
         # handoff point.  The first call pays a one-shot binary probe.
         if is_shell:
-            allocation = await loop.run_in_executor(None, allocate_trace_file, tracker.store.mutations_dir)
+            allocation = await _acquire_for_prepare(
+                partial(allocate_trace_file, tracker.store.mutations_dir),
+                lambda reserved: discard_trace_file(reserved[1]),
+            )
             if allocation is not None:
                 wrapper_prefix, trace_file = allocation
                 ctx.trace_file = trace_file

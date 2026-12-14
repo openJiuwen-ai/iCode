@@ -50,8 +50,8 @@ class SandboxGuard:
         return context
 
     @contextlib.contextmanager
-    def approval_storage(self) -> Generator[None]:
-        """Only iCode's grant and baseline stores run as the host, never tool callbacks."""
+    def host_storage(self) -> Generator[None]:
+        """Restore the caller's scope as soon as the host's storage operation returns."""
         with sandbox_client.current_scope.set(None):
             yield
 
@@ -81,11 +81,16 @@ class SandboxGuard:
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
         workspace_roots: tuple[str, ...] = (),
+        agent_directories: tuple[str, ...] = (),
         verify_exec: bool = False,
     ) -> contextlib.AbstractContextManager[Callable[[], Awaitable[None]] | None]:
         paths = launch.configured_program_paths(command, args, cwd, env=env) if command else []
         return launch.launching_configured(
-            [*paths, *reads], writes=writes, workspace_roots=workspace_roots, verify_exec=verify_exec and self.active
+            [*paths, *reads],
+            writes=writes,
+            workspace_roots=workspace_roots,
+            agent_directories=agent_directories,
+            verify_exec=verify_exec and self.active,
         )
 
     def controlling_terminal(self) -> contextlib.AbstractContextManager[None]:

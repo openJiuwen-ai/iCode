@@ -318,6 +318,28 @@ def test_public_workspace_is_a_command_workdir_without_a_read_helper(
     assert public not in rt.child_profile(None, cwd=public).write_allow
 
 
+@pytest.mark.parametrize("workflow", [False, True])
+def test_agent_working_directories_follow_only_the_current_launch(
+    rt: client.Runtime, home: Path, workflow: bool
+) -> None:
+    primary, extra, external = (confine.real(str(home / p)) for p in ("ws", "extra", "external"))
+
+    def working_dirs() -> set[str]:
+        return {primary, extra, external}.intersection(rt.child_profile(None, cwd=primary).write_allow)
+
+    if not workflow:
+        rt.prepare_workspace_activation("chat", [primary, extra])()
+    with guard.workspace_context((primary, extra) if workflow else ()):
+        assert working_dirs() == {primary}
+        with GUARD.launching_configured(agent_directories=(extra, external)):
+            assert working_dirs() == {primary, extra}
+            with pytest.raises(OSError), GUARD.launching_configured(workspace_roots=(external,)):
+                assert working_dirs() == set()
+                raise OSError("launch failed")
+            assert working_dirs() == {primary, extra}
+        assert working_dirs() == {primary}
+
+
 def test_switch_retires_old_tool_helper_before_next_call(rt: client.Runtime, home: Path) -> None:
     old = _scope(home, "ws")
     rt.hold_scope(old.key)

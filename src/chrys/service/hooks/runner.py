@@ -246,13 +246,15 @@ class HookRunner:
             result.stderr = str(exc)
         finally:
             if invocation is not None:
-                result.decision, result.result_file = _read_result_file(invocation.result_path)
-                _cleanup_invocation_files(invocation)
+                with guard.host_storage():
+                    result.decision, result.result_file = _read_result_file(invocation.result_path)
+                    _cleanup_invocation_files(invocation)
             result.duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
         return result
 
     # ── internal ─────────────────────────────────────────────────────
 
+    @guard.host_storage()
     def _build_invocation(
         self,
         hook: HookConfig,
@@ -410,9 +412,10 @@ class HookRunner:
         log_path = self._log_path_for(hook, payload)
 
         try:
-            invocation_path = self._write_detached_invocation(invocation, hook_id=hook.id, job=job)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_file = _open_owner_only_append(log_path)
+            with guard.host_storage():
+                invocation_path = self._write_detached_invocation(invocation, hook_id=hook.id, job=job)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_file = _open_owner_only_append(log_path)
             worker_env = os.environ.copy()
             strip_python_runtime_overrides(worker_env)
             if is_frozen_runtime(worker_env):
@@ -443,24 +446,25 @@ class HookRunner:
                 worker_cmd[-1] = "-"
                 kwargs["cwd"] = invocation.cwd
                 with contextlib.ExitStack() as stack:
-                    kwargs["stdin"] = stack.enter_context(secure_open_regular_binary(invocation_path))
-                    invocation_path.unlink()
-                    box = Outbox(self._hooks_dir / "outbox") if job is not None else None
-                    if box is not None and job is not None:
-                        receipt = box.receipt_path(job)
-                        try:
-                            fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                        except FileExistsError as exc:
-                            raise DetachedAttemptClaimed from exc
-                        stack.callback(os.close, fd)
-                        # A peer can finish and remove the receipt between
-                        # mark_started and the exclusive open.
-                        if box.skip_pending(job.job_id):
-                            with contextlib.suppress(OSError):
-                                receipt.unlink()
-                            raise DetachedAttemptClaimed
-                        kwargs["pass_fds"] = (fd,)
-                        worker_cmd.append(str(fd))
+                    with guard.host_storage():
+                        kwargs["stdin"] = stack.enter_context(secure_open_regular_binary(invocation_path))
+                        invocation_path.unlink()
+                        box = Outbox(self._hooks_dir / "outbox") if job is not None else None
+                        if box is not None and job is not None:
+                            receipt = box.receipt_path(job)
+                            try:
+                                fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                            except FileExistsError as exc:
+                                raise DetachedAttemptClaimed from exc
+                            stack.callback(os.close, fd)
+                            # A peer can finish and remove the receipt between
+                            # mark_started and the exclusive open.
+                            if box.skip_pending(job.job_id):
+                                with contextlib.suppress(OSError):
+                                    receipt.unlink()
+                                raise DetachedAttemptClaimed
+                            kwargs["pass_fds"] = (fd,)
+                            worker_cmd.append(str(fd))
                     proc = subprocess.Popen(worker_cmd, **kwargs)  # noqa: S603 - iCode worker argv
                 try:
                     threading.Thread(target=_collect_detached, args=(proc, box, job), daemon=True).start()
@@ -469,10 +473,11 @@ class HookRunner:
             else:
                 subprocess.Popen(worker_cmd, **kwargs)  # noqa: S603 - iCode worker argv
         except BaseException:
-            _cleanup_invocation_files(invocation)
-            if invocation_path is not None:
-                with contextlib.suppress(OSError):
-                    invocation_path.unlink(missing_ok=True)
+            with guard.host_storage():
+                _cleanup_invocation_files(invocation)
+                if invocation_path is not None:
+                    with contextlib.suppress(OSError):
+                        invocation_path.unlink(missing_ok=True)
             raise
         finally:
             # The worker has dup'd the FD; closing here doesn't affect it.

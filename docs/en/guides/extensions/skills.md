@@ -42,7 +42,7 @@ The iCode user skills directory is always loaded, the Agent Skills shared direct
 
 To define an inline skill directly in an agent's YAML without files, see [Agent profile reference](../../reference/agent-profile.md#skillsinline).
 
-> **Note**: Skill scripts run as local processes without sandbox isolation. Before installing a third-party skill, review its `SKILL.md`, scripts, and bundled files, and use only trusted sources. iCode runs skill scripts through `run_skill_script`; whether confirmation is required depends on the agent's approval rules and the [current approval mode](../configuration/approval.md).
+> **Note**: Skill scripts run locally. When enabled, the [process sandbox](../configuration/file-sandbox.md) limits their file access. Before installing a third-party skill, review its `SKILL.md`, scripts, and bundled files, and use only trusted sources. iCode runs skill scripts through `run_skill_script`; whether confirmation is required depends on the agent's approval rules and the [current approval mode](../configuration/approval.md).
 
 ## Confirm that skills have loaded
 

@@ -37,6 +37,13 @@ FORK_SELECTION_OPTION = "--__sandbox-selection="
 _workspace = contextvars.ContextVar[tuple[str, ...]]("admitted_workspace", default=())
 
 
+@contextlib.contextmanager
+def host_storage() -> Generator[None]:
+    """Scope synchronous iCode storage I/O only, never callbacks or child launches."""
+    with current().host_storage():
+        yield
+
+
 def workspace_roots() -> tuple[str, ...]:
     """Roots of this task's admitted workspace, independent of the host chat."""
     return _workspace.get()
@@ -121,7 +128,7 @@ class Guard(Protocol):
 
     def approval_preview_context(self) -> contextvars.Context: ...
 
-    def approval_storage(self) -> contextlib.AbstractContextManager[None]: ...
+    def host_storage(self) -> contextlib.AbstractContextManager[None]: ...
 
     def skill_resource_read(self, path: Path | None) -> contextlib.AbstractContextManager[None]: ...
 
@@ -141,6 +148,7 @@ class Guard(Protocol):
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
         workspace_roots: tuple[str, ...] = (),
+        agent_directories: tuple[str, ...] = (),
         verify_exec: bool = False,
     ) -> contextlib.AbstractContextManager[Callable[[], Awaitable[None]] | None]:
         """When verifying exec, await the returned check after spawn and before leaving the block."""
@@ -175,7 +183,7 @@ class _NoGuard:
     def approval_preview_context(self) -> contextvars.Context:
         return contextvars.Context()
 
-    def approval_storage(self) -> contextlib.AbstractContextManager[None]:
+    def host_storage(self) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
     def skill_resource_read(self, path: Path | None) -> contextlib.AbstractContextManager[None]:
@@ -200,6 +208,7 @@ class _NoGuard:
         reads: list[str] | tuple[str, ...] = (),
         writes: list[str] | tuple[str, ...] = (),
         workspace_roots: tuple[str, ...] = (),
+        agent_directories: tuple[str, ...] = (),
         verify_exec: bool = False,
     ) -> contextlib.AbstractContextManager[Callable[[], Awaitable[None]] | None]:
         return contextlib.nullcontext()

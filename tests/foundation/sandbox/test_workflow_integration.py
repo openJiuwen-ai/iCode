@@ -24,8 +24,23 @@ _ENV = {"PYTHONPATH": str(Path(__file__).resolve().parents[3])}
 def test_workflow_effects_in_selected_workspace(sandbox: Sandbox, kind: str) -> None:
     from tests.orchestration.workflows._hosting import PROFILE, write_workflow
 
+    if kind.startswith("acp"):
+        from .test_write_control import _git
+
+        # Both directories have Git metadata outside their own trees.
+        seed = sandbox.root / "seed"
+        seed.mkdir()
+        (seed / "tracked").write_bytes(b"initial")
+        _git(seed, "init", "-q")
+        _git(seed, "add", "tracked")
+        _git(seed, "commit", "-qm", "seed")
+        _git(sandbox.root, "init", "-q")
+        for folder in (sandbox.other, sandbox.granted):
+            folder.rename(folder.with_suffix(".unused"))
+            _git(sandbox.root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(seed), folder.name)
     if kind == "acp_external":
         (sandbox.root / "external").mkdir()
+        (sandbox.granted / ".venv").mkdir()
     profile = "External" if kind.startswith("acp") else PROFILE
     write_workflow(
         sandbox.other,
@@ -96,6 +111,9 @@ async def run():
             from dataclasses import replace
             profile = _acp_profile("write_additional_notes" if kind == "acp_external" else "write_workspace_note")
             if kind == "acp_external":
+                # Model iCode running in the additional project's virtual environment.
+                installs = policy.install_paths()
+                patch.setattr(policy, "install_paths", lambda: [*installs, str(Path(GRANT, ".venv"))])
                 profile.acp = replace(profile.acp, cwd=os.environ["EXTERNAL_CWD"], allow_external_cwd=True)
             profiles.append(profile)
         host = make_host(Path(CONFIG), project=Path(WS), profiles=profiles)
@@ -132,7 +150,10 @@ asyncio.run(run())
     assert results["outcome"] == "completed"
     assert results["roots"] == []
     if kind.startswith("acp"):
-        assert (sandbox.granted / "acp-output.txt").read_bytes() == b"note"
+        for folder in (sandbox.other, sandbox.granted):
+            assert (folder / "acp-output.txt").read_bytes() == b"note"
+            staged = subprocess.run(["git", "show", ":acp-output.txt"], cwd=folder, capture_output=True, check=True)
+            assert staged.stdout == b"note"
         for name in ("acp-output.txt", "workflow_run_start.txt", "session_end.txt"):
             assert (sandbox.other / name).read_bytes() == b"note"
             # Host shutdown ends both sessions. Only the workflow has an ACP node and run hooks.
@@ -437,3 +458,228 @@ asyncio.run(main())
     done = json.loads((box.root / "done" / pending.name).read_bytes())
     assert (done["exit_code"], done["retries"]) == (0, 1)
     assert (sandbox.other / "old.txt").read_bytes() == b"completed"
+
+
+def test_approval_edit_runs_the_hook_with_both_versions(sandbox: Sandbox) -> None:
+    hooks = sandbox.root / "config" / "hooks"
+    hooks.mkdir()
+    script = """
+import json, os
+from pathlib import Path
+payload = json.loads(Path(os.environ["CHRYS_HOOK_PAYLOAD_FILE"]).read_text())
+with Path("checked").open("a") as log:
+    print(payload["tool"]["args"]["content"], file=log)
+"""
+    config = {
+        "version": 1,
+        "hooks": [
+            {
+                "id": "review",
+                "event": "before_tool_call",
+                "run": {"type": "command", "argv": [sys.executable, "-c", script]},
+                "execution": {"mode": "blocking", "on_error": "block"},
+            }
+        ],
+    }
+    plant_owner_only_bytes(hooks / "hooks.yaml", json.dumps(config).encode())
+    target = sandbox.ws / "note.txt"
+    target.write_bytes(b"original")
+    results = sandbox.run(
+        r"""
+import asyncio, pytest
+from pathlib import Path
+from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
+from chrys.service.approval.policy import ApprovalMode
+from chrys.service.llm.mock import MockChatClient, MockResponse
+from tests.orchestration.workflows._hosting import make_host, make_profile, patch_runtime
+
+async def main():
+    args = {"path": str(Path(WS, "note.txt")), "content": "draft", "overwrite": True}
+    call = MockResponse(tool_calls=[("write_file", "write", args)])
+    with pytest.MonkeyPatch.context() as patch:
+        patch_runtime(patch, [MockChatClient(responses=[call, MockResponse(text="ok")])], builtin_tools=True)
+        profile = make_profile(builtins=["filesystem.write"])
+        host = make_host(Path(CONFIG), project=Path(WS), profiles=[profile],
+                         approval_mode=ApprovalMode.MANUAL, allow_user_interaction=True)
+        async def approve(event):
+            await host.event_bus.publish(ApprovalResponse(
+                request_id=event.request_id, approved=True, modified_args={**args, "content": "edited"}))
+        await host.event_bus.subscribe(ApprovalRequest, approve)
+        try:
+            await host.start()
+            await host.run_until_final("Write a note", timeout=20)
+        finally:
+            await host.shutdown()
+        results["scope_restored"] = client.current_scope.get() is None
+
+asyncio.run(main())
+""",
+        env=_ENV,
+    )
+    assert results["scope_restored"]
+    assert (sandbox.ws / "checked").read_text().splitlines() == ["draft", "edited"]
+    assert target.read_bytes() == b"edited"
+    assert not list((hooks / "tmp").iterdir())
+
+
+@pytest.mark.parametrize("mode", ["blocking", "async", "fire_and_forget"])
+def test_sub_agent_hook_storage_and_command_scope(sandbox: Sandbox, mode: str) -> None:
+    result = sandbox.run(
+        r"""
+import asyncio
+from pathlib import Path
+from tests.service.hooks.test_manager import HookManager, HookEvent, _file, _hook
+
+async def main():
+    hooks = Path(CONFIG) / "hooks"
+    mode = os.environ["HOOK_MODE"]
+    script = '''import json, os
+from pathlib import Path
+payload = json.loads(Path(os.environ["CHRYS_HOOK_PAYLOAD_FILE"]).read_text())
+Path(payload["note"]).write_text(payload["event"])
+'''
+    hook = _hook(hook_id="note", event=HookEvent.SUB_AGENT_END, mode=mode, script=script,
+                 delivery="best_effort" if mode=="blocking" else "durable", detach=mode=="fire_and_forget")
+    manager = HookManager(file=_file(hook, outbox_retry_age_seconds=0), hooks_dir=hooks)
+    scope = policy.Scope("agent", (WS, OTHER), WS)
+    with client.scoped(scope):
+        await manager.fire(HookEvent.SUB_AGENT_END, {
+            "session_id":"agent", "cwd":WS, "sub_agent":{"name":"sub"}, "note":str(Path(OTHER, "note.txt"))})
+        await manager.drain_session()
+        results["same"] = client.current_scope.get() is scope
+    results["released"] = client.current_scope.get() is None
+    if mode != "blocking":
+        async with asyncio.timeout(20):
+            while not list((hooks / "outbox" / "done").glob("*.json")):
+                if list((hooks / "outbox" / "failed").glob("*.json")):
+                    raise AssertionError("sub-agent hook failed")
+                await asyncio.sleep(0.02)
+
+asyncio.run(main())
+""",
+        env={**_ENV, "HOOK_MODE": mode},
+    )
+    assert result["same"] and result["released"]
+    assert (sandbox.other / "note.txt").read_text() == "sub_agent_end"
+    assert not list((sandbox.root / "config" / "hooks" / "tmp").iterdir())
+
+
+def test_shell_trace_uses_child_writable_scratch_once(sandbox: Sandbox) -> None:
+    from tests.service.mutations.test_trace import _write_fake_tracer
+
+    tracer = _write_fake_tracer(sandbox.ws)
+    result = sandbox.run(
+        r"""
+import asyncio
+from pathlib import Path
+from chrys.foundation.config.settings import resolve_sessions_dir
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.platform import get_platform
+from chrys.service.mutations.pipeline import prepare_mutation_tracking, finalize_mutation_tracking
+from chrys.service.mutations.store import SnapshotStore
+from chrys.service.mutations.tracker import MutationTracker
+from chrys.service.mutations.trace import shell_trace_argv
+from chrys.service.tools.builtins.shell import ShellTools
+
+async def main():
+    tracker = MutationTracker(SnapshotStore(resolve_sessions_dir(Path(CONFIG)) / "0123456789ab"))
+    tracker.start_turn(1)
+    shell = ShellTools(SessionEnvironment.capture())
+    cmd = "python3 -c \"open('invocation-count', 'a').write('once')\""
+    ctx = await prepare_mutation_tracking(tracker, get_platform().shell.name, {"command":cmd}, "run", True, workspace_cwd=WS)
+    assert ctx.trace_file
+    path = Path(ctx.trace_file)
+    with client.scoped(policy.Scope("0123456789ab", (WS,), WS)):
+        results["output"] = await shell.execute(cmd, reason="test")
+    results["logged"] = path.read_text().splitlines()
+    await finalize_mutation_tracking(tracker, ctx, "run")
+    results["clean"] = not path.exists() and shell_trace_argv.get() is None
+
+asyncio.run(main())
+""",
+        env={**_ENV, "CHRYS_FSATRACE_PATH": str(tracer)},
+    )
+    assert "[exit_code: 0]" in result["output"]
+    assert result["logged"] == ["w|invocation-count"]
+    assert result["clean"]
+    assert (sandbox.ws / "invocation-count").read_text() == "once"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Finder")
+def test_session_folder_action_unavailable_inside_process_sandbox(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        r"""
+import asyncio
+from pathlib import Path
+from unittest.mock import patch
+from textual.app import App
+from chrys.app.tui.screens.dialogs.session_title import SessionTitleDialog
+from chrys.app.tui.support import file_manager
+from chrys.app.tui.theme import TuiVariableDefaultsMixin
+
+class DialogApp(TuiVariableDefaultsMixin, App):
+    pass
+
+async def show_dialog():
+    app = DialogApp()
+    async with app.run_test():
+        dialog = SessionTitleDialog(session_id="0123456789ab", session_folder=Path(WS), custom_title="Title")
+        await app.push_screen(dialog)
+        results["copy_id"] = bool(dialog.query("#session-title-copy-id"))
+        results["open_folder"] = bool(dialog.query("#session-title-open-folder"))
+
+with patch.object(file_manager, "can_access_local_desktop", return_value=True):
+    asyncio.run(show_dialog())
+    with patch.object(file_manager.subprocess, "Popen") as launch:
+        check("open", lambda: file_manager.open_in_file_manager(Path(WS)))
+        results["launched"] = launch.called
+""",
+        env=_ENV,
+    )
+    assert result["copy_id"] and not result["open_folder"]
+    assert not result["launched"]
+    assert result["open"]["error"] == "OSError"
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_acp_panel_test_uses_the_active_workspace(sandbox: Sandbox, external: bool) -> None:
+    result = sandbox.run(
+        r"""
+import asyncio
+from dataclasses import replace
+from textual.app import App
+from chrys.app.tui.screens.agents.panels.acp import AcpConfigPanel
+from chrys.app.tui.screens.dialogs.connection_test import ConnectionTestDialog
+from chrys.app.tui.theme import TuiVariableDefaultsMixin
+from tests.orchestration.workflows.test_agent_node_retry import _acp_profile
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+
+RT.prepare_workspace_activation("chat", [WS, OTHER])()
+config = _acp_profile("write_additional_notes").acp
+if os.environ["EXTERNAL"] == "1":
+    config = replace(config, cwd=GRANT, allow_external_cwd=True)
+panel = AcpConfigPanel(config, workspace_cwd=WS, workspace_roots=[WS, OTHER])
+
+class PanelApp(TuiVariableDefaultsMixin, App):
+    def compose(self):
+        yield panel
+
+async def main():
+    async with PanelApp().run_test() as pilot:
+        panel.query_one("#acp-test").press()
+        def finished():
+            screen = pilot.app.screen
+            return (isinstance(screen, ConnectionTestDialog) and not panel._testing
+                    and (screen.has_class("-success") or screen.has_class("-error")))
+        await wait_for(finished, timeout=ENGINE_TURN_TIMEOUT, pilot=pilot, description="ACP test finished")
+        results["connected"] = pilot.app.screen.has_class("-success")
+        if not results["connected"]:
+            results["error"] = str(pilot.app.screen.query_one("#connection-test-message").render())
+
+asyncio.run(main())
+""",
+        env={**_ENV, "EXTERNAL": "1" if external else "0"},
+    )
+    assert result["connected"], result.get("error")
+    assert (sandbox.other / "acp-output.txt").read_bytes() == b"note"
+    assert (sandbox.ws / "acp-output.txt").exists() == external

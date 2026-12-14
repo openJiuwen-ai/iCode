@@ -159,7 +159,7 @@ class BaselineStore:
         shared = []
         local = []
         try:
-            with guard.current().approval_storage():
+            with guard.host_storage():
                 rules = self.load()
                 if self.pause_reason():
                     return ()

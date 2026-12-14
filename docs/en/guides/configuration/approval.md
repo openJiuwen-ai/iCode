@@ -184,7 +184,7 @@ These operations normally run without prompting:
 These operations are protected by default in MANUAL and AUTO modes (BYPASS skips them):
 
 - **Sensitive targets**: Shell commands or file reads/writes accessing `.env` files, credentials, or private keys always require approval, even for reads or inside a Git repo.
-- **Skill scripts**: Run locally with your user permissions and no sandbox, so they request approval by default; inspect third-party skills before running them.
+- **Skill scripts**: These run locally and request approval by default. When enabled, the [process sandbox](file-sandbox.md) limits their file access. Inspect third-party skills before running them.
 - **Web tools**: `web_search` and `web_fetch` require approval by default (explicit `approval.overrides` still win; provider-run web search is outside these rules). See [Approve web tool calls](./web-tools.md#approve-web-tool-calls).
 
 ## Verify approval modes in the TUI

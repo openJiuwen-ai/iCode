@@ -67,6 +67,8 @@ Session storage follows `CHRYS_SESSION_ROOT_DIR` or `storage.session_root_dir`, 
 
 Hooks, skill scripts and MCP servers run under the same limits: a hook that writes to a file in your home outside these folders gets "Operation not permitted". Have it write in the working folder or a temporary folder, or add its folder under `sandbox.files.commands.write_paths`.
 
+When Shell write tracing is available, iCode uses a temporary file for each command and removes it after processing the trace. If it cannot reserve the file, the command runs without tracing.
+
 Git works in a repository's root, a linked worktree and a submodule. If your working folder is a subfolder of a repository, git also has to read the rest of the repository. That isn't open by default; add the repository's root under `sandbox.files.commands.allow_paths` if you want git to work there.
 
 Under `sandbox.files`, use a YAML list for `main.allow_paths`, `commands.allow_paths`, `commands.write_paths` and `floor.extra`. Each item is one path, even when it contains a comma. Delimited text still works. After changing these settings, `/reload` reports that a restart is required.
@@ -148,14 +150,14 @@ The process probe uses a temporary home and empty configuration, independently o
 - The limits on changing files apply to commands and file tools. Everything in your working folders can still change, and anything there that runs later (source code, `Makefile`, `.git/hooks`) runs as you. Build caches can change too, and a tool may later run what's in them.
 - Services already running outside the sandbox can change files for a command as well as read them, including macOS's settings service through `defaults write`.
 - A service **already running outside the sandbox** can still be asked over its local socket to read for a command, for example Docker, a tmux server, or (on Linux) a desktop or systemd user session. Don't start iCode with such services exposed to untrusted work.
-- On macOS, while the sandbox is on, iCode can't open other applications: opening a new iCode window or showing a folder in Finder doesn't work. Start another `icode` yourself instead. Leaving this open would let a command start a program outside the sandbox.
+- On macOS, iCode hides the actions for opening a new window or revealing a session folder in Finder while the process sandbox is active. Start another `icode` from your terminal or open the folder in Finder yourself.
 - What the model has already read is part of the conversation and is sent to your model provider.
 - If code running inside iCode itself were taken over (for example through a malicious document that exploits a parser), it could ask for folders you could grant. It can't read credentials and browser data while it runs, but iCode's own process isn't limited in what it changes: it could change iCode's own files or a shell startup file, and what it changed would run with your full rights the next time they start.
 - A command run by the agent that itself starts iCode (`icode run` inside the shell) runs inside the agent's sandbox and can't read iCode's settings.
 
 When opening a named workspace with `--workspace`, the sandbox uses its primary folder and additional working folders. The “This working directory” read grant remains tied to the primary folder, including in named workspaces; it is not a grant to every folder that may later join the workspace. Write grants last at most for the session.
 
-A workflow can use a different workspace from the chat. Rollback snapshots before the first write, ACP nodes, and lifecycle hooks all use the workspace selected for that workflow. ACP nodes can write to the primary and additional working folders. Starting an agent in an external directory does not grant write access to that directory.
+A workflow can use a different workspace from the chat. Rollback snapshots before the first write, ACP nodes, and lifecycle hooks all use the workspace selected for that workflow. ACP nodes can write to the primary and additional working folders, including Git submodules. A working folder can contain the virtual environment running iCode. Starting an agent in an external directory does not grant write access to that directory.
 
 When you switch workspaces, iCode reads the new workspace’s instructions and any enabled skills and hooks before the first tool call. These temporary reads do not add a workspace to other sessions. After a successful switch, `@` file suggestions and the built-in terminal can use the new workspace immediately.
 

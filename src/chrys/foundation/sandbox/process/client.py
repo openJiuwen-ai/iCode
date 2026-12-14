@@ -634,15 +634,17 @@ class Runtime:
             self._child_write_sets[(roots, extra)] = cached
         return cached
 
-    def _served_access(self, cwd: str | None, roots: list[str] | None = None) -> policy.AccessSet:
-        """A command iCode starts outside any tool call may change the workspace it runs in, no other."""
+    def _served_access(
+        self, cwd: str | None, roots: list[str] | None, *, agent_directories: tuple[str, ...]
+    ) -> policy.AccessSet:
+        """Select only admitted roots containing the cwd or requested as agent working directories."""
         if not cwd:
             return policy.AccessSet()
         if roots is None:
             with self._state_lock:
                 roots = sorted({p for paths in self._service_roots.values() for p in paths})
         directory = confine.real(cwd)
-        return policy.AccessSet(roots=[r for r in roots if confine.is_within(directory, r)])
+        return policy.AccessSet(roots=[r for r in roots if r in agent_directories or confine.is_within(directory, r)])
 
     def _helper_paths(self, access: policy.AccessSet) -> tuple[frozenset[str], frozenset[str]]:
         # Reads and writes must describe the same snapshot of the grants.
@@ -847,19 +849,19 @@ class Runtime:
 
     def child_profile(self, scope: policy.Scope | None, cwd: str | None = None) -> confine.Profile:
         # Explicit launches (e.g. an MCP connection being prepared) carry their
-        # own roots. A tool keeps its scope. Other children use the admitted
-        # workflow, with writes confined to the root containing their cwd.
-        if candidate := launch.launch_workspace.get() or (workspace_roots() if scope is None else ()):
-            roots, _ = self._partition_roots(candidate)
-            access = self._served_access(cwd, roots)
-        elif scope is None:
-            access = self._served_access(cwd)
-            roots = self.service_paths()
-        else:
+        # own roots. Tools keep their scope. Workflow and interactive ACP
+        # launches select working directories from their respective workspaces.
+        paths = launch.launch_paths.get()
+        if scope is not None and not paths.workspace_roots:
             access = self.access_set(scope)
             roots = access.paths()
-        extra = [p for p in launch.launch_reads.get() if not policy.is_protected(p, self.settings.floor_extra)]
-        writable_extra = self._write_extras(launch.launch_writes.get())
+        else:
+            candidate = paths.workspace_roots or workspace_roots()
+            admitted = self._partition_roots(candidate)[0] if candidate else None
+            access = self._served_access(cwd, admitted, agent_directories=paths.agent_directories)
+            roots = admitted if admitted is not None else self.service_paths()
+        extra = [p for p in paths.reads if not policy.is_protected(p, self.settings.floor_extra)]
+        writable_extra = self._write_extras(paths.writes)
         git_dirs = self._git_dirs(access.roots)
         roots = [
             *roots,

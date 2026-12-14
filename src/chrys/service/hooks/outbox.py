@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Final
 from uuid import uuid4
 
+from chrys.foundation import guard
 from chrys.foundation.models.workdir_migration import source_edit
 from chrys.foundation.platform.files import replace_with_retry, secure_open_regular_binary
 
@@ -160,6 +161,7 @@ class Outbox:
     single event loop; serialization is fine.
     """
 
+    @guard.host_storage()
     def __init__(self, root: Path) -> None:
         self._root = root
         for sub in (PENDING, DONE, FAILED):
@@ -199,6 +201,7 @@ class Outbox:
         self._write(job)
         return job
 
+    @guard.host_storage()
     def mark_started(self, job: OutboxJob) -> bool:
         """Stamp the pending job, returning whether it is still eligible to run."""
         if self.skip_pending(job.job_id):
@@ -270,6 +273,7 @@ class Outbox:
 
     # ── recovery (called once at startup) ────────────────────────────
 
+    @guard.host_storage()
     def skip_pending(self, job_id: str) -> bool:
         """Skip a terminal job and discard its leftover pending file when possible."""
         skip, _ = self._skip_pending_path(self._root / PENDING / _job_filename(job_id))
@@ -345,11 +349,13 @@ class Outbox:
 
     # ── internals ────────────────────────────────────────────────────
 
+    @guard.host_storage()
     def _write(self, job: OutboxJob) -> None:
         data = asdict(job)
         path = self._root / PENDING / _job_filename(job.job_id)
         _write_json_atomic_owner_only(path, data)
 
+    @guard.host_storage()
     def _move(self, job: OutboxJob, *, src: str, dst: str) -> None:
         name = _job_filename(job.job_id)
         src_path = self._root / src / name

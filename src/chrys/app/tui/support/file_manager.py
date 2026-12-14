@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from chrys.app.tui.terminal.launcher import can_access_local_desktop
+from chrys.foundation import guard
 from chrys.foundation.platform import get_platform
 
 _MACOS_OPEN_PATH = Path("/usr/bin/open")
@@ -22,7 +23,7 @@ def can_open_in_file_manager(env: Mapping[str, str] | None = None) -> bool:
         return False
     platform = get_platform()
     if platform.is_macos:
-        return _MACOS_OPEN_PATH.is_file()
+        return not guard.confined() and _MACOS_OPEN_PATH.is_file()
     if platform.is_windows:
         return callable(getattr(os, "startfile", None))
     return shutil.which("xdg-open") is not None
@@ -37,6 +38,8 @@ def open_in_file_manager(path: Path) -> None:
     """
     platform = get_platform()
     if platform.is_macos:
+        if guard.confined():
+            raise OSError("Opening Finder is unavailable in the process sandbox")
         argv = [str(_MACOS_OPEN_PATH), str(path)]
     elif platform.is_windows:
         start_file = getattr(os, "startfile", None)

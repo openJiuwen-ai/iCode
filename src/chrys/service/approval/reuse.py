@@ -157,7 +157,7 @@ class ApprovalReuseService:
     def rules(self) -> list[ApprovalGrant]:
         result = []
         for store, scopes in ((self.store, {"WORKSPACE", "WORKDIR"}), (self.session_store, {"SESSION"})):
-            with guard.current().approval_storage():
+            with guard.host_storage():
                 payloads = store.load()
             for payload in payloads:
                 try:
@@ -235,5 +235,5 @@ class ApprovalReuseService:
             ).model_dump(mode="json", exclude_none=True)
             for key in keys
         ]
-        with guard.current().approval_storage():
+        with guard.host_storage():
             return (self.session_store if session else self.store).add_many(payloads)

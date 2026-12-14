@@ -346,7 +346,9 @@ execution:
 | `best_effort` (default) | No retries. |
 | `durable` | Persists pending tasks and retries unfinished ones on later startup per [Global settings](#global-settings) (valid only for `async` and `fire_and_forget`; already-failed or timed-out tasks are not retried). Scripts must be idempotent. |
 
-With the process sandbox active, a detached worker records the command's exit status. If iCode has already exited, it processes this receipt during the next outbox recovery before retrying unfinished tasks. A pending job with a saved working directory waits until you reopen that directory as the primary workspace. Opening another workspace does not use up retries.
+With the process sandbox active, iCode manages the hook's input files and delivery records. The hook command runs in the calling workspace, including when you edit arguments during approval or a sub-agent triggers the hook.
+
+A detached worker in the process sandbox records the command's exit status. If iCode has already exited, it processes this receipt during the next outbox recovery before retrying unfinished tasks. A pending job with a saved working directory waits until you reopen that directory as the primary workspace. Opening another workspace does not use up retries.
 
 You can combine `detach` and `delivery: durable` as follows
 

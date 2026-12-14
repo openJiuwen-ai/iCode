@@ -10,6 +10,7 @@ import contextvars
 import os
 import socket
 from collections.abc import Awaitable, Callable, Generator, Mapping
+from dataclasses import dataclass
 
 from chrys.foundation.sandbox.process.runtime import confine
 
@@ -19,14 +20,20 @@ wants_controlling_tty: contextvars.ContextVar[bool] = contextvars.ContextVar("sa
 launch_error_socket: contextvars.ContextVar[socket.socket | None] = contextvars.ContextVar(
     "sandbox_launch_error_socket", default=None
 )
-launch_workspace: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
-    "sandbox_launch_workspace", default=()
-)
-launch_writes: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("sandbox_launch_writes", default=())
-"""Paths the program started in this context, and no other, may also change."""
-launch_reads: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("sandbox_launch_reads", default=())
-"""Extra paths a program *the person configured* (an ACP agent, an MCP server)
-may read when iCode starts it: its own files. Never set for model-chosen commands."""
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchPaths:
+    """One configured launch. Only admitted working directories have workspace semantics."""
+
+    workspace_roots: tuple[str, ...] = ()
+    agent_directories: tuple[str, ...] = ()
+    reads: tuple[str, ...] = ()
+    writes: tuple[str, ...] = ()
+
+
+_EMPTY_PATHS = LaunchPaths()
+launch_paths = contextvars.ContextVar("sandbox_launch_paths", default=_EMPTY_PATHS)
 
 
 def find_program(command: str, cwd: str, env: Mapping[str, str] | None) -> str | None:
@@ -115,10 +122,14 @@ def launching_configured(
     *,
     writes: list[str] | tuple[str, ...] = (),
     workspace_roots: tuple[str, ...] = (),
+    agent_directories: tuple[str, ...] = (),
     verify_exec: bool = False,
 ) -> Generator[Callable[[], Awaitable[None]] | None]:
     """Commands started in this block may also read *paths* and change *writes* (the floors still apply)."""
-    with launch_workspace.set(workspace_roots), launch_reads.set(tuple(paths)), launch_writes.set(tuple(writes)):
+    configured = LaunchPaths(
+        workspace_roots=workspace_roots, agent_directories=agent_directories, reads=tuple(paths), writes=tuple(writes)
+    )
+    with launch_paths.set(configured):
         if verify_exec:
             with _exec_status() as check:
                 yield check
