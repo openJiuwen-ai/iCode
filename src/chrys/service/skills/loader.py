@@ -168,7 +168,7 @@ def _fallback_line_parse(yaml_block: str) -> dict[str, object]:
     fields: dict[str, object] = {}
     for match in _LINE_KV_RE.finditer(yaml_block):
         value = match.group(2).rstrip()
-        if len(value) > 2 and value[0] in _QUOTES and value[-1] in _QUOTES:
+        if len(value) >= 2 and value[0] in _QUOTES and value[-1] == value[0]:
             value = value[1:-1]
         fields.setdefault(match.group(1).lower(), value)
     return fields

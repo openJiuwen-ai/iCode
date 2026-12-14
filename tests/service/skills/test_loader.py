@@ -867,3 +867,21 @@ def test_flat_metadata_keeps_numbers_and_dates_as_text(tmp_path: Path) -> None:
     assert isinstance(skill, Skill)
     assert skill.license == "2"
     assert skill.metadata == {"count": "3", "released": "2026-10-05"}
+
+
+def test_fallback_line_parse_requires_matching_quotes_and_unquotes_empty_scalars(tmp_path: Path) -> None:
+    """Fallback frontmatter parsing must not strip mismatched quotes and must unquote empty ``\"\"``/``''``."""
+    from chrys.service.skills.loader import _fallback_line_parse
+
+    assert _fallback_line_parse("note: 'foo' + \"bar\"") == {"note": "'foo' + \"bar\""}
+    assert _fallback_line_parse("empty_dq: \"\"\nempty_sq: ''") == {"empty_dq": "", "empty_sq": ""}
+
+    skill_dir = tmp_path / "empty-desc-fallback"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        '---\nname: empty-desc-fallback\ndescription: ""\nnote: bad: yaml\n---\nBody\n',
+        encoding="utf-8",
+    )
+    loaded = _load(skill_dir)
+    assert isinstance(loaded, SkillLoadFailure)
+    assert "missing a `description`" in loaded.reason
