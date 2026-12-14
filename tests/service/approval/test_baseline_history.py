@@ -1510,13 +1510,15 @@ async def test_pause_during_snapshot_read_skips_withdrawals_but_allows_manual_le
 
     config, folder, history, model = session
     learner = AutoBaselineLearner()
-    loop = asyncio.get_running_loop()
-    original = session_learning.saved_examples
+    to_thread = asyncio.to_thread
+    pause_signal = learner.pause_signal
 
-    def read(*args):
-        rows = original(*args)
-        loop.call_soon_threadsafe(learner.pause)
-        return rows
+    async def pause_before_delivery(func, /, *args, **kwargs):
+        result = await to_thread(func, *args, **kwargs)
+        if func is session_learning.saved_examples and result:
+            # A queued callback can run too late if the worker has already finished.
+            learner.pause()
+        return result
 
     _record_decision(history, tmp_path, [Message("user", ["Edit guide"])], path="guide.md", decision="rejected")
     digest = _save(folder, history)
@@ -1526,10 +1528,13 @@ async def test_pause_during_snapshot_read_skips_withdrawals_but_allows_manual_le
     store.propose([rule])
     store.activate(rule.id)
     with monkeypatch.context() as patch:
-        patch.setattr(session_learning, "saved_examples", read)
-        learner.submit(config, folder, _SESSION, profile, content_hash=digest)
-        await learner.drain()
-        await learner.close()
+        patch.setattr(asyncio, "to_thread", pause_before_delivery)
+        try:
+            learner.submit(config, folder, _SESSION, profile, content_hash=digest)
+            await learner.drain()
+            assert pause_signal.is_set()
+        finally:
+            await learner.close()
     assert [rule.state for rule in store.load()] == ["active"]
     await _replay(config, folder, history)
     assert [rule.state for rule in store.load()] == ["revoked"]
