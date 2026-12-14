@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import hashlib
+import io
 import logging
 import os
 import shutil
@@ -98,24 +100,29 @@ def default_user_helper_dir() -> Path:
 
 
 def discover_helper(configured_path: str = "") -> Path | None:
-    """Locate the native ``icode-cua-helper`` binary in deterministic precedence order."""
+    """Return exactly the binary selected by the diagnostic command."""
+    return locate_helper(configured_path)[0]
+
+
+def locate_helper(configured_path: str = "") -> tuple[Path | None, str]:
+    """Report why this binary won. A broken explicit override never falls back."""
     if configured_path:
         candidate = Path(configured_path).expanduser()
-        return candidate if candidate.is_file() else None
+        return (candidate if candidate.is_file() else None), "ICODE_CUA_HELPER"
     exe_name = "icode-cua-helper.exe" if sys.platform == "win32" else "icode-cua-helper"
     pkg_dir = Path(__file__).resolve().parents[1]
     ext_root = Path(__file__).resolve().parents[3]
     candidates = [
-        default_user_helper_dir() / exe_name,
-        pkg_dir / "bin" / exe_name,
-        ext_root / "native" / "cua-helper" / "target" / "release" / exe_name,
-        ext_root / "native" / "cua-helper" / "target" / "debug" / exe_name,
+        (default_user_helper_dir() / exe_name, "user"),
+        (pkg_dir / "bin" / exe_name, "bundled"),
+        (ext_root / "native" / "cua-helper" / "target" / "release" / exe_name, "release"),
+        (ext_root / "native" / "cua-helper" / "target" / "debug" / exe_name, "debug"),
     ]
-    for path in candidates:
+    for path, source in candidates:
         if path.is_file():
-            return path
+            return path, source
     found = which_trusted("icode-cua-helper")
-    return Path(found) if found else None
+    return (Path(found) if found else None), "trusted PATH"
 
 
 def pid_alive(pid: int) -> bool:
@@ -281,6 +288,11 @@ class ChildProcess:
     _win_rundown_captured: bool = field(default=False, compare=False, repr=False)
     _win_job_query_failures: int = field(default=0, compare=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # Keep control writes unbuffered. FileIO.readline otherwise reads a large JSONL reply byte by byte.
+        if isinstance(raw := self._popen.stdout, io.FileIO):
+            self._popen.stdout = io.BufferedReader(raw, buffer_size=64 * 1024)
 
     @property
     def stdin(self) -> IO[bytes]:
@@ -559,6 +571,13 @@ def spawn_helper(argv: list[str], *, log_path: Path) -> ChildProcess:
     """Spawn the native helper with piped stdin/stdout (JSONL RPC) and stderr redirected to *log_path*."""
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
+        if logger.isEnabledFor(logging.DEBUG):
+            with contextlib.suppress(OSError), Path(argv[0]).open("rb") as binary:
+                logger.debug(
+                    "CUA helper=%s sha256=%s",
+                    Path(argv[0]).resolve(),
+                    hashlib.file_digest(binary, "sha256").hexdigest(),
+                )
         with open(log_path, "ab", buffering=0) as log_file:
             if sys.platform == "win32":
                 return _spawn_windows(argv, log_file)
@@ -571,6 +590,7 @@ __all__ = [
     "ChildProcess",
     "default_user_helper_dir",
     "discover_helper",
+    "locate_helper",
     "pid_alive",
     "spawn_helper",
     "which_trusted",

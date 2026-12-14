@@ -2,16 +2,8 @@
 
 """JSONL stdio ``HelperDriver`` with orthogonal OS-ownership liveness, late-spawn reaping, and bounded frames.
 
-Key lifecycle invariants:
-- ``is_open`` reflects REAL live ownership: True while a spawn is pending OR an OS child process
-  tree is still alive. Setting ``_closing = True`` rejects new requests immediately WITHOUT ever
-  masking a live OS process or pending spawn from ``ComputerRegistry``'s exit confirmation.
-- ``spawn_helper`` runs inside an owned task that checks ``_closing`` the moment it returns and
-  reaps any late-arriving ``ChildProcess`` before clearing pending state.
-- ``stdout`` is closed ONLY after the child exits and the reader thread is joined, avoiding
-  Windows ``readline()`` / ``close()`` deadlocks.
-- JSONL lines are bounded (``MAX_RPC_LINE_BYTES``) and screenshot base64 decoding runs off the
-  event loop.
+Closing rejects requests but never hides a live process or owned spawn. Reap late children
+before releasing the lease. Join the reader before closing stdout to avoid Windows deadlocks.
 """
 
 from __future__ import annotations
@@ -27,18 +19,19 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from ..policy import ComputerConfig, Owner
 from ..protocol import (
     ActionOutcome,
     AppAction,
     AppListOutcome,
+    Bounds,
     ClipboardAction,
     ClipboardOutcome,
     ComputerError,
     DesktopState,
-    ErrorCode,
+    Frame,
     NormalizedStep,
     ObserveOutcome,
     ObserveRequest,
@@ -47,11 +40,12 @@ from ..protocol import (
 )
 from ._wire import (
     MAX_SCREENSHOT_BYTES,
-    VALID_ERROR_CODES,
     decode_screenshot_sync,
     delta_base,
+    observe_params,
     parse_batch,
     parse_capabilities,
+    parse_reply,
     parse_state,
     parse_window,
     prepare_batch,
@@ -68,12 +62,6 @@ MAX_RPC_LINE_BYTES = 32 * 1024 * 1024  # 32 MiB ceiling per JSONL reply frame
 _IO_CONTROL_METHODS: frozenset[str] = frozenset({"cancel", "shutdown"})
 
 __all__ = ["MAX_RPC_LINE_BYTES", "MAX_SCREENSHOT_BYTES", "HelperDriver"]
-
-
-_parse_state = parse_state
-_parse_window = parse_window
-_decode_screenshot_sync = decode_screenshot_sync
-_VALID_ERROR_CODES = VALID_ERROR_CODES
 
 
 class HelperDriver:
@@ -214,6 +202,7 @@ class HelperDriver:
                 },
             )
             self._capabilities = parse_capabilities(hello)
+            logger.debug("CUA protocol=%s capabilities=%s", hello.get("protocol_version", "legacy"), self._capabilities)
             self._publish(hello)
         except BaseException:
             with self._proc_lock:
@@ -337,6 +326,10 @@ class HelperDriver:
             )
         except (TypeError, ValueError, UnicodeEncodeError) as exc:
             raise ComputerError("bad_request", f"Invalid RPC payload for {method!r}: {exc}") from exc
+        # Even a failed RPC can have replaced the helper's live observation.
+        if method in {"observe", "act", "app", "wait"}:
+            self._state = None
+            self._view_id = ""
         with self._pending_lock:
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             self._pending[req_id] = fut
@@ -351,56 +344,63 @@ class HelperDriver:
                 if not is_control and req_id in self._unsettled_rpcs:
                     self._cancelled_rpc_ids.add(req_id)
             raise
-        if not reply.get("ok", False):
-            err_raw = reply.get("error")
-            err: Mapping[str, Any] = err_raw if isinstance(err_raw, Mapping) else {}
-            code_raw = str(err.get("code", "unavailable"))
-            code: ErrorCode = cast(ErrorCode, code_raw if code_raw in _VALID_ERROR_CODES else "unavailable")
-            message = str(err.get("message") or f"Helper call {method!r} failed.")
-            raise ComputerError(code, message)
-        result = reply.get("result")
-        return dict(result) if isinstance(result, Mapping) else {}
+        return parse_reply(reply, method)
 
     def _publish(
-        self, reply: Mapping[str, Any], *, listing: bool = False, baseline: DesktopState | None = None
+        self,
+        reply: Mapping[str, Any],
+        *,
+        listing: bool = False,
+        baseline: DesktopState | None = None,
+        frame: Frame | None = None,
     ) -> DesktopState:
-        state = _parse_state(reply.get("state"), baseline=baseline)
+        state = parse_state(reply.get("state"), baseline=baseline)
         if not listing:
             self._view_id = secrets.token_hex(6) if state.elements else ""
         published = replace(
             state,
+            frame=frame,
             view_id="" if listing else self._view_id,
             input_mode="uia_only" if self._config.block_system_input or self._config.guarded_actions else "uia+hid",
             capabilities=self._capabilities,
             guarded_actions=self._config.guarded_actions,
             required_checks=self._config.required_checks,
         )
-        if not listing or not self._view_id:
+        if not listing or not (self._state and (self._state.view_id or self._state.frame)):
             self._state = published
         return published
 
     async def list_apps(self) -> AppListOutcome:
         res = await self._rpc("list_apps", {})
         state = self._publish(res, listing=True)
-        windows = tuple(_parse_window(w) for w in res.get("windows", ()) if isinstance(w, Mapping)) or state.windows
+        windows = tuple(parse_window(w) for w in res.get("windows", ()) if isinstance(w, Mapping)) or state.windows
         return AppListOutcome(state=state, windows=windows)
 
     async def observe(self, request: ObserveRequest) -> ObserveOutcome:
-        res = await self._rpc(
-            "observe",
-            {
-                "mode": request.mode,
-                "app_id": request.app_id,
-                "window_id": request.window_id,
-                "max_depth": request.max_depth,
-                "max_elements": request.max_elements,
-            },
-        )
-        state = self._publish(res)
+        started = time.monotonic()
+        res = await self._rpc("observe", observe_params(request, self._capabilities))
+        received = time.monotonic()
+        frame = None
         shot: ScreenshotOutcome | None = None
         shot_raw = res.get("screenshot")
         if isinstance(shot_raw, Mapping) and shot_raw.get("data_base64"):
-            shot = await asyncio.to_thread(_decode_screenshot_sync, shot_raw)
+            shot = await asyncio.to_thread(decode_screenshot_sync, shot_raw, request.region)
+            logger.debug(
+                "CUA observe rpc_ms=%.1f capture_ms=%s encode_ms=%s decode_ms=%.1f bytes=%d",
+                (received - started) * 1000,
+                shot_raw.get("capture_ms"),
+                shot_raw.get("encode_ms"),
+                (time.monotonic() - received) * 1000,
+                len(shot.data),
+            )
+            if (request.window_id or request.app_id) and "targeted_hid" in self._capabilities:
+                bounds = Bounds(shot.origin_x, shot.origin_y, shot.width, shot.height)
+                frame = Frame(secrets.token_hex(6), bounds, shot.zoom)
+        state = self._publish(res, frame=frame)
+        if frame and (not state.target_window_id or request.window_id and request.window_id != state.target_window_id):
+            self._state = None
+            self._view_id = ""
+            raise ComputerError("stale_ref", "Screenshot window changed. Observe the target again.")
         return ObserveOutcome(state=state, mode=request.mode, screenshot=shot, max_chars=request.max_chars)
 
     async def act(

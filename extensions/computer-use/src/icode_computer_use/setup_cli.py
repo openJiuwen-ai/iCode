@@ -27,14 +27,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
+from .helper._wire import CAPABILITIES, parse_capabilities
 from .helper.process import (
     default_user_helper_dir,
-    discover_helper,
+    locate_helper,
     which_trusted,
     windows_hidden_kwargs,
     windows_system_exe,
 )
 from .policy import scrub_child_env
+from .protocol import ComputerError
 
 _MAX_BINARY_BYTES = 64 * 1024 * 1024  # 64 MiB ceiling for helper binaries
 
@@ -213,7 +215,14 @@ def _probe_helper(binary: Path) -> tuple[bool, str]:
     if shutdown["result"].get("shutdown") is not True:
         return False, f"Helper did not confirm shutdown: {shutdown}"
 
-    return True, f"platform={platform_name} version={version}"
+    try:
+        caps = parse_capabilities(result)
+    except ComputerError as exc:
+        return False, exc.message
+    protocol = result.get("protocol_version", "legacy")
+    missing = sorted(set(CAPABILITIES) - set(caps))
+    status = "missing=" + ",".join(missing) + " (upgrade helper)" if missing else "all capabilities available"
+    return True, f"platform={platform_name} version={version} protocol={protocol} {status}"
 
 
 def _install_from_staged(
@@ -254,7 +263,7 @@ def _install_from_staged(
 
 
 def _cmd_check(configured_path: str) -> int:
-    helper = discover_helper(configured_path)
+    helper, source = locate_helper(configured_path)
     if helper is None:
         print(
             "icode-cua-helper NOT found.\n"
@@ -269,7 +278,9 @@ def _cmd_check(configured_path: str) -> int:
     if not ok:
         print(f"FAIL: Found helper at {helper}, but probe failed: {detail}", file=sys.stderr)
         return 1
-    print(f"OK: {helper} ({detail})")
+    with helper.open("rb") as binary:
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    print(f"OK: {helper.resolve()} (source={source}, {detail}, sha256={digest})")
     return 0
 
 

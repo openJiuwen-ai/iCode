@@ -86,6 +86,8 @@ class _Slot:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     admitted: int = 0
     close_epoch: int = 0
+    invocation_id: str | None = None
+    first_call: float = 0.0
     current: _Instance | None = None
     idle_task: asyncio.Task[None] | None = None
 
@@ -124,6 +126,14 @@ class ComputerRegistry:
             base = Path(self.config.lease_dir) if self.config.lease_dir else default_private_lease_dir()
             self._lease = DesktopLease(base)
         return self._lease
+
+    def invocation_start(self, key: OwnerKey, invocation_id: str | None, started: float) -> float:
+        """Use the active slot only. No timers or state retained after the helper closes."""
+        slot = self._slots[key]
+        if not invocation_id or slot.invocation_id != invocation_id:
+            slot.invocation_id = invocation_id
+            slot.first_call = started
+        return slot.first_call
 
     def peek_state(self, key: OwnerKey) -> DesktopState | None:
         slot = self._slots.get(key)

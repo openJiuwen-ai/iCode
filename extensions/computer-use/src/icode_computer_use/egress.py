@@ -17,7 +17,7 @@ from . import protocol as p
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _SPOOF_SECTION_RE = re.compile(
-    r"(?m)^(\s*)\[(STATE|STEPS|VIEW|APPS|CLIPBOARD|WARNING|SAMPLE|RESULT|RECOVERY|SCREENSHOT)\]"
+    r"(?m)^(\s*)\[(STATE|STEPS|VIEW|APPS|CLIPBOARD|WARNING|SAMPLE|RESULT|RECOVERY|SCREENSHOT|TIME)\]"
 )
 _SECRET_INLINE_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])("
@@ -134,7 +134,18 @@ def render_state_header(state: p.DesktopState) -> str:
         active_str = "active=none"
     perm = "" if state.permission_ok else f' permission=MISSING("{_one(state.permission_hint, 80, quote=True)}")'
     mode = f" mode={state.input_mode}" if state.input_mode else ""
-    if state.input_mode == "uia_only" and state.elements:
+    if state.input_mode == "uia+hid":
+        if "targeted_hid" not in state.capabilities:
+            mode += " hid=upgrade_required"
+        elif state.target_window_id and (not active or active.window_id != state.target_window_id):
+            mode += " hid=focus_required (focus target then observe again)"
+    if state.truncated_elements or state.observation_notes:
+        mode += " uia=partial"
+    elif state.elements and all(
+        not el.patterns and el.role in {"control", "pane", "window", "text", "group"} for el in state.elements
+    ):
+        mode += " uia=no_actionable_refs"
+    elif state.input_mode == "uia_only" and state.elements:
         mode += " (use UIA refs directly, skip focus)"
     target = _one(state.target_window_id, 64) or "none"
     view = _one(state.view_id, 24) or "none"
@@ -220,6 +231,32 @@ def render_app_list(outcome: p.AppListOutcome, max_tokens: int) -> str:
     )
 
 
+def render_screenshot(outcome: p.ObserveOutcome, screenshot_path: Path, session_rel_path: str) -> str:
+    if outcome.screenshot is None:
+        raise p.ComputerError("unavailable", "Screenshot missing.")
+    shot = outcome.screenshot
+    dims = f"{shot.width}x{shot.height}@{shot.scale_factor:g}x, " if shot.width and shot.height else ""
+    origin = f"origin=({shot.origin_x},{shot.origin_y}), "
+    # Preserve real filesystem path verbatim (no secret-regex mangling or mid-path truncation),
+    # while still stripping control characters, newlines, BiDi, and section-spoof markers.
+    safe_path = sanitize_text(str(screenshot_path), single_line=True, redact_secrets=False)
+    shot_lines = [
+        f"[SCREENSHOT] saved={safe_path} ({_one(shot.mime_type, 32)}, {dims}{origin}{len(shot.data)} bytes)",
+    ]
+    if (frame := outcome.state.frame) and outcome.state.input_mode == "uia+hid":
+        shot_lines.append(
+            f"frame_id={frame.id} zoom={frame.zoom}x. Pass frame_id for image pixels from top left. "
+            "Without it use screen pixels. Do not multiply by DPI."
+        )
+    if session_rel_path:
+        safe_rel = sanitize_text(session_rel_path, single_line=True, redact_secrets=False)
+        shot_lines.append(f"Session file: {safe_rel}")
+    shot_lines.append(
+        "Inspect the absolute path with view_image (never read_file). Without it use actionable UI refs only."
+    )
+    return "\n".join(shot_lines)
+
+
 def render_observe_outcome(
     outcome: p.ObserveOutcome,
     max_tokens: int,
@@ -229,23 +266,7 @@ def render_observe_outcome(
 ) -> str:
     sections = [render_state_header(outcome.state)]
     if outcome.screenshot is not None and screenshot_path is not None:
-        shot = outcome.screenshot
-        dims = f"{shot.width}x{shot.height}@{shot.scale_factor:g}x, " if shot.width and shot.height else ""
-        origin = f"origin=({shot.origin_x},{shot.origin_y}), "
-        # Preserve real filesystem path verbatim (no secret-regex mangling or mid-path truncation),
-        # while still stripping control characters, newlines, BiDi, and section-spoof markers.
-        safe_path = sanitize_text(str(screenshot_path), single_line=True, redact_secrets=False)
-        shot_lines = [
-            f"[SCREENSHOT] saved={safe_path} ({_one(shot.mime_type, 32)}, {dims}{origin}{len(shot.data)} bytes)",
-        ]
-        if session_rel_path:
-            safe_rel = sanitize_text(session_rel_path, single_line=True, redact_secrets=False)
-            shot_lines.append(f"Session file: {safe_rel}")
-        shot_lines.append(
-            "If view_image is available, inspect the saved absolute path with it (never read_file); "
-            "otherwise use [VIEW] refs and screen coords."
-        )
-        sections.append("\n".join(shot_lines))
+        sections.append(render_screenshot(outcome, screenshot_path, session_rel_path))
     prefix = "\n".join(sections)
     if outcome.mode == "screenshot":
         return prefix
@@ -257,8 +278,16 @@ def render_observe_outcome(
     )
 
 
+def _effect(outcome: p.ActionOutcome) -> str:
+    if not outcome.batch_complete or outcome.warning or any(c != "verified" for c in outcome.checks):
+        return "unknown"
+    if outcome.checks:
+        return "checks_verified"
+    return "unverified" if any(s.op not in {"wait", "wait_text"} for s in outcome.steps) else ""
+
+
 def render_action_outcome(
-    outcome: p.ActionOutcome, max_tokens: int, *, max_view_chars: int = p.DEFAULT_VIEW_CHARS
+    outcome: p.ActionOutcome, max_tokens: int, *, max_view_chars: int = p.DEFAULT_VIEW_CHARS, screenshot: str = ""
 ) -> str:
     sections = [render_state_header(outcome.state)]
     if outcome.wait_status:
@@ -268,6 +297,9 @@ def render_action_outcome(
         ok = sum(s.status == "ok" for s in outcome.steps)
         complete = str(outcome.batch_complete).lower()
         result = f"[RESULT] batch_complete={complete} ok={ok}/{n} unreported={n - len(outcome.steps)}"
+        effect = _effect(outcome)
+        if effect:
+            result += f" effect={effect}"
         if outcome.stop_reason:
             result += f" stop={outcome.stop_reason}"
         if outcome.checks:
@@ -275,12 +307,18 @@ def render_action_outcome(
         if outcome.state.refresh:
             sections.append("[SAMPLE] " + _one(outcome.state.refresh, 70))
         sections.append(result)
-        if outcome.batch_complete and any(check != "verified" for check in outcome.checks):
+        if effect == "unverified":
+            sections.append(
+                "[RECOVERY] Input dispatched. Verify target and receipt before claiming success. Do not replay."
+            )
+        elif outcome.batch_complete and effect == "unknown":
             sections.append("[RECOVERY] Postconditions unconfirmed. Observe or wait. Do not replay or submit.")
         if outcome.stop_reason == "human_takeover":
             sections.append("[RECOVERY] Stop. Yield to the user. No more input this invocation.")
         elif any(s.status == "uncertain" for s in outcome.steps):
             sections.append("[RECOVERY] Effects unknown. Inspect the target. Never replay the batch.")
+        elif outcome.stop_reason == "occluded":
+            sections.append("[RECOVERY] Inspect prior effects. Focus the intended window, then observe it again.")
         elif not outcome.batch_complete:
             sections.append(
                 "[RECOVERY] Inspect the current view. Preserve completed steps. Verify any submission before continuing."
@@ -294,9 +332,13 @@ def render_action_outcome(
         ]
         stop = f" [stopped:{outcome.stop_reason}]" if outcome.stop_reason else ""
         sections.append("[STEPS] " + " | ".join(items) + stop)
+    if screenshot:
+        sections.append(screenshot)
     if outcome.warning:
         sections.append(f"[WARNING] {_one(outcome.warning, 200)}")
     prefix = "\n".join(sections)
+    if screenshot and not outcome.state.elements:
+        return prefix
     return _fit(
         lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=chars)}",
         max_view_chars,
@@ -324,12 +366,16 @@ def render_clipboard_outcome(outcome: p.ClipboardOutcome, max_tokens: int) -> st
     )
 
 
+def render_timing(text: str, operation_ms: int, elapsed_ms: int, wall_time: str) -> str:
+    return f"{text}\n[TIME] tool_ms={operation_ms} since_first_computer_call_ms={elapsed_ms} local={wall_time}"
+
+
 def render_turn_context(state: p.DesktopState | None) -> str | None:
     if state is None:
         return None
     return (
         f"{render_state_header(state)}\n"
-        "Reuse [VIEW] returned by computer_app/computer_act (bounds are screen coords; each new snapshot invalidates older refs); batch 1-8 steps into computer_act (focus auto-restores minimized windows; wait_text waits for UI text).\n"
+        "Use the latest [VIEW] refs when available. Focus the target before system input. Batch 1-8 steps into computer_act.\n"
         "Only request mode='screenshot'/'both' when view_image is available (never read_file on PNG); otherwise use mode='ui_tree'.\n"
         "After a timeout or cancellation, observe current state before retrying because earlier desktop input is not rolled back.\n"
         "For web pages inside a browser, prefer browser_* tools instead of desktop coordinates."

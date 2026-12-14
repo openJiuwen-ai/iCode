@@ -18,6 +18,7 @@ from ..protocol import (
     DisplayInfo,
     ErrorCode,
     NormalizedStep,
+    ObserveRequest,
     ScreenshotOutcome,
     StepOp,
     StepReport,
@@ -34,26 +35,43 @@ VALID_STOP_REASONS = frozenset(get_args(StopReason))
 VALID_STEP_STATUSES = frozenset(get_args(StepStatus))
 
 
+CAPABILITIES = (
+    "isolated_probe",
+    "set_checked",
+    "match_role",
+    "delta_view",
+    "live_guard",
+    "local_refresh",
+    "checkpoint",
+    "ref_check",
+    "event_wait",
+    "new_field",
+    "targeted_hid",
+    "region",
+)
+
+
+def parse_reply(reply: Mapping[str, Any], method: str) -> dict[str, Any]:
+    if not reply.get("ok", False):
+        err_raw = reply.get("error")
+        err: Mapping[str, Any] = err_raw if isinstance(err_raw, Mapping) else {}
+        code_raw = str(err.get("code", "unavailable"))
+        code: ErrorCode = cast(ErrorCode, code_raw if code_raw in VALID_ERROR_CODES else "unavailable")
+        message = str(err.get("message") or f"Helper call {method!r} failed.")
+        raise ComputerError(code, message)
+    result = reply.get("result")
+    return dict(result) if isinstance(result, Mapping) else {}
+
+
 def parse_capabilities(hello: Mapping[str, Any]) -> tuple[str, ...]:
-    names = hello.get("capabilities")
-    if hello.get("protocol_version") != 2 or not isinstance(names, list):
+    """A missing version means legacy. Unknown versions never inherit current features."""
+    if "protocol_version" not in hello:
         return ()
-    return tuple(
-        name
-        for name in (
-            "isolated_probe",
-            "set_checked",
-            "match_role",
-            "delta_view",
-            "live_guard",
-            "local_refresh",
-            "checkpoint",
-            "ref_check",
-            "event_wait",
-            "new_field",
-        )
-        if name in names
-    )
+    if type(hello["protocol_version"]) is not int or hello["protocol_version"] != 2:
+        raise ComputerError("unavailable", "Unsupported helper protocol. Install a compatible helper.")
+    if not isinstance(hello.get("capabilities"), list) or any(not isinstance(s, str) for s in hello["capabilities"]):
+        raise ComputerError("unavailable", "Malformed helper protocol 2 capabilities.")
+    return tuple(name for name in CAPABILITIES if name in hello["capabilities"])
 
 
 def require_role_support(role: str, capabilities: tuple[str, ...]) -> None:
@@ -69,6 +87,11 @@ def prepare_batch(
     probed = False
     checked_probe = False
     for step in steps:
+        if step.global_input:
+            if "targeted_hid" not in capabilities:
+                raise ComputerError("blocked", "Upgrade the helper to verify window identity before system input.")
+            if not step.window_id:
+                raise ComputerError("blocked", "Observe or focus the intended window before system input.")
         if step.new_role and (not checked_probe or "new_field" not in capabilities or "ref_check" not in capabilities):
             raise ComputerError("blocked", "New fields need a checkpoint and compatible helper.")
         if step.checkpoint and "checkpoint" not in capabilities:
@@ -307,7 +330,23 @@ def serialize_step(step: NormalizedStep) -> dict[str, Any]:
     return payload
 
 
-def decode_screenshot_sync(shot_raw: Mapping[str, Any]) -> ScreenshotOutcome:
+def observe_params(request: ObserveRequest, capabilities: tuple[str, ...]) -> dict[str, Any]:
+    params = asdict(request)
+    params.pop("max_chars")
+    if not request.region:
+        params.pop("region")
+    elif "region" not in capabilities:
+        raise ComputerError("blocked", "Upgrade the helper for window region capture.")
+    return params
+
+
+def decode_screenshot_sync(shot_raw: Mapping[str, Any], region: Bounds | None = None) -> ScreenshotOutcome:
+    # Never interpret a silently ignored crop or an unexpected scale as local pixels.
+    zoom = shot_raw.get("zoom", 1)
+    if type(zoom) is not int or zoom != (2 if region else 1):
+        raise ComputerError("unavailable", "Unexpected screenshot zoom. Refresh the window image.")
+    if region and (shot_raw.get("width"), shot_raw.get("height")) != (region.width * zoom, region.height * zoom):
+        raise ComputerError("unavailable", "Screenshot size does not match the requested region.")
     b64 = str(shot_raw["data_base64"])
     # Base64 expands 3 bytes -> 4 chars.
     if len(b64) > (MAX_SCREENSHOT_BYTES * 4 // 3) + 16:
@@ -326,4 +365,5 @@ def decode_screenshot_sync(shot_raw: Mapping[str, Any]) -> ScreenshotOutcome:
         scale_factor=float(shot_raw.get("scale_factor", 1.0)),
         origin_x=int(shot_raw.get("origin_x", 0)),
         origin_y=int(shot_raw.get("origin_y", 0)),
+        zoom=zoom,
     )

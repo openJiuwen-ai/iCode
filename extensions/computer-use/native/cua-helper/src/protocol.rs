@@ -86,6 +86,8 @@ pub struct DisplayInfo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WindowInfo {
+    #[serde(skip)]
+    pub dpi: u32,
     pub window_id: String,
     pub app_id: String,
     pub pid: u32,
@@ -187,6 +189,9 @@ impl DesktopState {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScreenshotPayload {
+    pub capture_ms: u64,
+    pub encode_ms: u64,
+    pub zoom: u32,
     pub data_base64: String,
     pub mime_type: String,
     pub width: u32,
@@ -214,6 +219,7 @@ pub struct HelloParams {
 
 #[derive(Debug, Deserialize)]
 pub struct ObserveParams {
+    pub region: Option<Bounds>,
     #[serde(default = "default_observe_mode")]
     pub mode: String,
     #[serde(default)]

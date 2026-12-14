@@ -278,6 +278,7 @@ fn window_info_for_hwnd_detailed(
             .unwrap_or(&process_name)
             .to_lowercase();
         let info = WindowInfo {
+            dpi: GetDpiForWindow(hwnd),
             window_id: format_window_token(hwnd, pid, process_create_time),
             app_id,
             pid,

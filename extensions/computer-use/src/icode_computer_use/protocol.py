@@ -44,15 +44,7 @@ StepOp = Literal[
     "focus",
 ]
 ScrollDirection = Literal["up", "down", "left", "right"]
-StopReason = Literal[
-    "",
-    "human_takeover",
-    "elevated_target",
-    "occluded",
-    "app_changed",
-    "dialog_opened",
-    "step_failed",
-]
+StopReason = Literal["", "human_takeover", "elevated_target", "occluded", "app_changed", "dialog_opened", "step_failed"]
 StepStatus = Literal["ok", "stopped", "uncertain", "error"]
 
 MAX_BATCH_STEPS = 8
@@ -159,6 +151,13 @@ class UiElement:
 
 
 @dataclass(frozen=True, slots=True)
+class Frame:
+    id: str
+    bounds: Bounds  # physical screen origin and image dimensions in pixels
+    zoom: int
+
+
+@dataclass(frozen=True, slots=True)
 class DesktopState:
     platform: str = ""
     display: DisplayInfo = DisplayInfo(0, 0)
@@ -178,6 +177,7 @@ class DesktopState:
     required_checks: frozenset[str] = frozenset()
     delta_from: str = ""
     reused: int = 0
+    frame: Frame | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +189,7 @@ class ScreenshotOutcome:
     scale_factor: float = 1.0
     origin_x: int = 0
     origin_y: int = 0
+    zoom: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +200,7 @@ class ObserveRequest:
     max_depth: int = DEFAULT_MAX_DEPTH
     max_elements: int = DEFAULT_MAX_ELEMENTS
     max_chars: int = DEFAULT_VIEW_CHARS
+    region: Bounds | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +243,10 @@ class NormalizedStep:
     checkpoint: bool = False
     new_role: str = ""
     new_name: str = ""
+
+    @property
+    def global_input(self) -> bool:
+        return not self.ref and self.op not in {"wait", "wait_text", "focus", "set_checked"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,32 +310,19 @@ class WaitRequest:
 
 
 class ComputerDriver(Protocol):
-    """One owned desktop helper backend, driven by a single registry instance and started at most once.
+    """One owner starts the driver once. Close may race any operation, including start.
 
-    Behavioral contract (pinned by ``tests/test_driver_conformance.py``):
-    - Registry serializes operations, but ``close()`` may run concurrently with ``start()`` or any
-      operation and must settle promptly.
-    - Expected failures raise ``ComputerError``; unsanitized desktop content must never leak into
-      unhandled exception strings.
-    - ``act()`` never raises for a step-level failure once step 1 is dispatched: it returns an
-      ``ActionOutcome`` with ``stop_reason`` set so earlier step progress is preserved.
-    - Every ``act()`` batch, cancel, or close must release held modifier/mouse inputs via
-      ``release_held_inputs()`` so no keys stay stuck on the user's desktop.
-    - ``on_disconnect`` must be invoked on the registry's event-loop thread if the helper dies.
+    Report typed errors without desktop content. After dispatch, preserve partial progress
+    in ActionOutcome. Release held inputs after every batch, cancel and close. Notify
+    disconnects on the registry loop. State accessors must never perform I/O.
     """
 
     @property
-    def is_open(self) -> bool:
-        """Whether the native helper is still connected; cheap and synchronous."""
-        ...
+    def is_open(self) -> bool: ...
 
-    def peek_state(self) -> DesktopState | None:
-        """Last observed desktop state without I/O."""
-        ...
+    def peek_state(self) -> DesktopState | None: ...
 
-    async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
-        """Launch and handshake with the native helper."""
-        ...
+    async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None: ...
 
     async def list_apps(self) -> AppListOutcome: ...
 
@@ -403,6 +396,7 @@ def validate_observe_request(
     max_depth: int,
     max_elements: int,
     max_chars: int,
+    region: Sequence[int] = (),
 ) -> ObserveRequest:
     if mode not in {"screenshot", "ui_tree", "both"}:
         raise ComputerError("bad_request", f"Invalid observe mode {mode!r}; use 'screenshot', 'ui_tree', or 'both'.")
@@ -412,7 +406,18 @@ def validate_observe_request(
         raise ComputerError("bad_request", "max_elements must be an integer.")
     if isinstance(max_chars, bool) or not isinstance(max_chars, int):
         raise ComputerError("bad_request", "max_chars must be an integer.")
+    if not isinstance(region, (tuple, list)):
+        raise ComputerError("bad_request", "region must be a list of pixel coordinates.")
+    if region and (
+        mode == "ui_tree"
+        or not window_id.strip()
+        or len(region) != 4
+        or any(type(v) is not int or not 0 <= v <= 8192 for v in region)
+        or not all(region[2:])
+    ):
+        raise ComputerError("bad_request", "Use region=[left,top,width,height] with a window_id and screenshot.")
     return ObserveRequest(
+        region=Bounds(*region) if region else None,
         mode=mode,
         app_id=app_id.strip(),
         window_id=window_id.strip(),

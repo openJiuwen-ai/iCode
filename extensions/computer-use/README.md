@@ -53,6 +53,8 @@ Helper discovery precedence:
 4. Local Rust build output (`native/cua-helper/target/{release,debug}/`)
 5. Trusted `PATH` lookup (no Windows CWD or `.cmd`/`.bat` hijacking)
 
+Run `icode-cua-setup --check` in the Python environment that runs iCode. It prints the resolved file, selection source, SHA-256, protocol and missing capabilities. A legacy helper can pass the connection check while lacking features. An invalid explicit path or unsupported protocol fails the check. Upgrade both components and restart iCode before relying on new features.
+
 ## Agent Profile Setup
 
 Enable `computer` in an agent profile (e.g. `~/.chrys/agents/Computer.yaml` or `%APPDATA%\chrys\agents\Computer.yaml`).
@@ -111,6 +113,36 @@ Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls.
 - Use `match_role` with the role shown in the tree to avoid matching text inside an edit field. A match can predate the action. Check the actual receipt or expected state change.
 - `[RESULT]` reports batch completion separately from the application outcome. `unreported` counts steps with no receipt. For `uncertain` or a lost reply, inspect the target before deciding what remains. Never resend the entire batch. After `human_takeover`, the same host invocation may inspect or close but cannot send input again. If the host supplies no invocation ID, start a new session.
 - The optional continuation policy requires a verified, enabled foreground target and the same root before and after the step. A new window must also be a non-active, non-elevated, non-activating tool window of the same process instance with disjoint bounds. Remaining steps cannot fall back to HID. Keep the option off to retain conservative stops and inspect the warning.
+
+## Working with a window image
+
+If `uia=no_actionable_refs` appears, inspect the image with `view_image` before choosing a location. `uia=partial` means the sample can omit controls. Use `computer_app(action="focus", window_id=..., screenshot=true)` for a fresh foreground window image. With `hid=focus_required`, focus and observe the target before issuing system input. With `hid=upgrade_required`, install a helper that advertises `targeted_hid`. Existing UIA-only policy still applies.
+
+For a small control, pass the following arguments to `computer_observe`, replacing the window ID. The optional `region` requires the helper's `region` capability and uses unscaled window pixels in the order left, top, width, height.
+
+```json
+{"mode":"screenshot","window_id":"<current window id>","region":[120,80,160,72]}
+```
+
+Inspect the saved 320 × 144 image. Substitute the latest `frame_id` in this example for `computer_act` to address the center of the crop.
+
+```json
+{"steps":[{"op":"click","x":160,"y":72}],"frame_id":"<current frame id>","screenshot":true}
+```
+
+- With `frame_id`, use pixels of the saved file measured from its top left. The resulting screen origin can be negative on secondary displays. The plugin handles those offsets and the 2× zoom. Without `frame_id`, coordinates are physical screen pixels. Never apply DPI scaling.
+- An image ID applies to one current window observation. Refresh it after a new capture, action or wait. Keep ref actions and focus separate from frame-based input. A desktop-wide image cannot establish an input target. The helper rechecks foreground identity, bounds, DPI and pointer hits. Window contents can still change within the same window.
+- On a completed action, `screenshot=true` requests a new target image and replaces prior UI refs. If capture fails, inspect the reported steps before continuing. Never repeat a submission based on a missing screenshot.
+- `effect=unverified` indicates dispatched input. `effect=checks_verified` covers only the requested checks. `effect=unknown` warns about partial or inconclusive results. Confirm the recipient and draft before submission, then look for a fresh receipt.
+- `[TIME]` includes local time, call duration and elapsed time since the first computer call in this invocation while the helper remains open. Debug logs include observation RPC, native capture and encoding, Python decoding and screenshot save times. Capture and encoding are part of the RPC duration.
+
+### 窗口截图与输入
+
+优先使用当前控件引用。界面缺少可用控件时，用 `computer_app` 聚焦目标窗口并指定 `screenshot=true`，再用 `view_image` 检查新图。需要放大时，给 `computer_observe` 传入 `window_id` 和 `region=[左, 上, 宽, 高]`，按原窗口像素裁剪并放大两倍。
+
+给 `computer_act` 传入最新 `frame_id` 时，坐标从保存图片的左上角起算。省略时使用屏幕物理坐标。两种方式都无需手工换算 DPI。焦点、窗口位置或缩放发生变化后要重新观察。用户接管时停止输入。仅允许 UIA 的配置仍禁止系统输入。
+
+`ok` 表示步骤已执行，`checks_verified` 只确认指定条件。提交前核对对象和内容，提交后检查新回执。截图失败或超时应先观察当前状态，避免重复提交。用 iCode 所在环境的 `icode-cua-setup --check` 核对实际加载路径、哈希和缺失能力。
 
 ## Incremental observations and postconditions
 

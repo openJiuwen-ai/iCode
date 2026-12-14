@@ -99,11 +99,44 @@ pub fn mask_rgba_rects(
     masked_count
 }
 
+/// Nearest-neighbor magnification keeps every output pixel tied to one source pixel.
+fn crop_2x(rgba: &[u8], width: i32, height: i32, area: &Bounds) -> Result<Vec<u8>, HelperError> {
+    if area.width <= 0
+        || area.height <= 0
+        || area.x < 0
+        || area.y < 0
+        || area.width > MAX_CAPTURE_DIM / 2
+        || area.height > MAX_CAPTURE_DIM / 2
+        || area.x > width - area.width
+        || area.y > height - area.height
+        || area.width as usize * area.height as usize > MAX_CAPTURE_PIXELS / 4
+    {
+        return Err(HelperError::new(
+            "bad_request",
+            "Region exceeds the window or 2x image budget.",
+        ));
+    }
+    let row_bytes = area.width as usize * 4;
+    let mut image = Vec::with_capacity(row_bytes * area.height as usize * 4);
+    for y in area.y..area.y + area.height {
+        let offset = (y * width + area.x) as usize * 4;
+        let start = image.len();
+        for pixel in rgba[offset..offset + row_bytes].as_chunks::<4>().0 {
+            image.extend_from_slice(pixel);
+            image.extend_from_slice(pixel);
+        }
+        image.extend_from_within(start..);
+    }
+    Ok(image)
+}
+
 pub fn capture_png(
     target_hwnd: Option<HWND>,
     display: &DisplayInfo,
     mask_rects: &[Bounds],
+    region: Option<&Bounds>,
 ) -> Result<(ScreenshotPayload, usize), HelperError> {
+    let started = std::time::Instant::now();
     unsafe {
         let (origin_x, origin_y, width, height, scale_factor) = if let Some(hwnd) = target_hwnd {
             if IsIconic(hwnd).as_bool() {
@@ -267,6 +300,20 @@ pub fn capture_png(
             0
         };
 
+        let (origin_x, origin_y, width, height, zoom) = if let Some(area) = region {
+            bgra = crop_2x(&bgra, width, height, area)?;
+            (
+                origin_x + area.x,
+                origin_y + area.y,
+                area.width * 2,
+                area.height * 2,
+                2,
+            )
+        } else {
+            (origin_x, origin_y, width, height, 1)
+        };
+        let capture_ms = started.elapsed().as_millis() as u64;
+        let encoding = std::time::Instant::now();
         let mut png_bytes = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut png_bytes, width as u32, height as u32);
@@ -283,7 +330,10 @@ pub fn capture_png(
 
         Ok((
             ScreenshotPayload {
+                zoom,
                 data_base64: BASE64.encode(&png_bytes),
+                capture_ms,
+                encode_ms: encoding.elapsed().as_millis() as u64,
                 mime_type: "image/png".to_string(),
                 width: width as u32,
                 height: height as u32,
@@ -299,6 +349,35 @@ pub fn capture_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn region_keeps_exact_source_pixels_and_rejects_outside_bounds() {
+        let rgba: Vec<u8> = (0..24).collect();
+        let area = Bounds {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 1,
+        };
+        let enlarged = crop_2x(&rgba, 3, 2, &area).unwrap();
+        let row = [&rgba[16..20], &rgba[16..20], &rgba[20..24], &rgba[20..24]].concat();
+        assert_eq!(enlarged, row.repeat(2));
+        for x in [-1, 2, i32::MAX] {
+            assert!(crop_2x(&rgba, 3, 2, &Bounds { x, ..area }).is_err());
+        }
+        assert!(
+            crop_2x(
+                &rgba,
+                3,
+                2,
+                &Bounds {
+                    height: i32::MAX,
+                    ..area
+                }
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn mask_rgba_rects_blacks_out_blocked_window_region_only() {

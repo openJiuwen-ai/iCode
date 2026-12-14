@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from chrys.extensions import ToolContext, ToolError, TurnContext
 from fake_driver import FakeDriver
 
+from icode_computer_use import protocol as p
 from icode_computer_use.adapter import (
     computer_act,
     computer_app,
@@ -132,6 +135,61 @@ async def test_adapter_maps_policy_and_driver_errors_to_tool_error(tmp_path: Pat
     assert stale.value.code == "stale_ref"
 
     await computer_close(ctx)
+
+
+@pytest.mark.parametrize("capture", ["ok", "failure", "timeout"])
+async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, capture: str) -> None:
+    class VisualDriver(FakeDriver):
+        observations = 0
+
+        async def observe(self, request: p.ObserveRequest) -> p.ObserveOutcome:
+            assert request.window_id == "w:1001" and request.mode == "screenshot"
+            self.observations += 1
+            if self.observations > 1:
+                if capture == "failure":
+                    raise p.ComputerError("unavailable", "Simulated capture failure")
+                if capture == "timeout":
+                    await asyncio.Event().wait()
+            self._state = replace(
+                self._state,
+                target_window_id=request.window_id,
+                elements=(),
+                input_mode="uia+hid",
+                capabilities=("targeted_hid",),
+                frame=p.Frame(f"frame{self.observations}", p.Bounds(120, 200, 1, 1), 1),
+            )
+            return await super().observe(request)
+
+    drv = VisualDriver()
+    cfg = ComputerConfig(
+        lease_dir=str(tmp_path / "lease"), session_idle_seconds=0.0, op_timeout=0.3 if capture == "timeout" else 3.0
+    )
+    configure_driver_factory(lambda _o, _c: drv, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id="session",
+        invocation_type="turn",
+        invocation_id="turn",
+    )
+    first = await computer_observe(ctx, window_id="w:1001", mode="screenshot")
+    assert "frame_id=frame1" in first and "[TIME]" in first
+    click: p.ActionStep = {"op": "click", "x": 0, "y": 0}
+    result = await computer_act(ctx, [click], frame_id="frame1", screenshot=True)
+    assert "ok=1/1" in result and "Do not replay" in result
+    step = drv.act_calls[0][0][0]
+    assert (step.window_id, step.x, step.y) == ("w:1001", 120, 200)
+    if capture == "ok":
+        assert "frame_id=frame2" in result and "effect=unverified" in result
+        assert len(list((tmp_path / "session" / "screenshots").glob("*.png"))) == 2
+        with pytest.raises(ToolError, match="Image expired"):
+            await computer_act(ctx, [click], frame_id="frame1")
+    else:
+        assert "Follow-up screenshot unavailable" in result and "[SCREENSHOT]" not in result
+    assert len(drv.act_calls) == 1 and drv.observations == 2
+    if capture == "timeout":
+        assert not drv.is_open
 
 
 def _contains_key(obj: object, target_key: str) -> bool:

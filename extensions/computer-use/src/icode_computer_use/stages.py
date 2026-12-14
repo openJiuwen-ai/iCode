@@ -5,10 +5,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .policy import ComputerConfig
-from .protocol import MAX_BATCH_STEPS, ComputerError, DesktopState, Expectation, NormalizedStep
+from .protocol import MAX_BATCH_STEPS, ComputerError, DesktopState, Expectation, Frame, NormalizedStep
 from .verification import bind_guards, complete_target, label_present, select_controls
 
 
@@ -45,6 +45,36 @@ def _write_checks(writes: Sequence[NormalizedStep], state: DesktopState) -> list
     return checks
 
 
+def _screen_point(frame: Frame, x: float, y: float) -> tuple[int, int]:
+    b = frame.bounds
+    if not (0 <= x < b.width and 0 <= y < b.height) or frame.zoom not in {1, 2}:
+        raise ComputerError("bad_request", "Point outside this image. Use pixel coordinates in the saved image.")
+    return b.x + int(x) // frame.zoom, b.y + int(y) // frame.zoom
+
+
+def _bind_input(step: NormalizedStep, state: DesktopState | None, frame_id: str) -> NormalizedStep:
+    if not step.global_input:
+        return step
+    if not state or not state.target_window_id:
+        raise ComputerError("blocked", "Focus the intended window and observe it by window_id before system input.")
+    if step.window_id and step.window_id != state.target_window_id:
+        raise ComputerError("stale_ref", "Different window. Observe the intended window again.")
+    if not state.active_window or state.active_window.window_id != state.target_window_id:
+        raise ComputerError("blocked", "Target not in foreground. Use computer_app focus then observe it again.")
+    step = replace(step, window_id=state.target_window_id)
+    if frame_id:
+        frame = state.frame
+        if not frame or frame.id != frame_id:
+            raise ComputerError("stale_ref", "Image expired. Observe the target again and use its new frame_id.")
+        if step.x is not None and step.y is not None:
+            x, y = _screen_point(frame, step.x, step.y)
+            step = replace(step, x=x, y=y)
+        if step.to_x is not None and step.to_y is not None:
+            x, y = _screen_point(frame, step.to_x, step.to_y)
+            step = replace(step, to_x=x, to_y=y)
+    return step
+
+
 def prepare_actions(
     steps: tuple[NormalizedStep, ...],
     state: DesktopState | None,
@@ -52,8 +82,12 @@ def prepare_actions(
     require: Sequence[Expectation],
     expect: Sequence[Expectation],
     checkpoint: str,
+    frame_id: str = "",
 ) -> ActionPlan:
     """Never upgrade a stale ref by guessing a corresponding name or ordinal."""
+    if frame_id and (not any(s.global_input for s in steps) or any(s.ref or s.op == "focus" for s in steps)):
+        raise ComputerError("bad_request", "Use frame_id with system input only. Focus and ref actions are separate.")
+    steps = tuple(_bind_input(s, state, frame_id) for s in steps)
     if any(step.new_role for step in steps) and not checkpoint:
         raise ComputerError("blocked", "New fields are only available after a checkpoint.")
     if not checkpoint and not any("ref" in c for c in expect):

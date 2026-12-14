@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, POINT};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, LASTINPUTINFO, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -17,7 +17,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
+use super::windows_util::{foreground_root_matches, is_point_occluded};
 use crate::protocol::HelperError;
+
+// A step may span several sends. Recheck focus after pointer motion and before
+// each text chunk or key-down, but never suppress a required key/button release.
+fn check_destination(hwnd: HWND, point: Option<(i32, i32)>) -> Result<(), HelperError> {
+    if !foreground_root_matches(hwnd)
+        || point
+            .is_some_and(|(x, y)| get_cursor_pos() != Some((x, y)) || is_point_occluded(hwnd, x, y))
+    {
+        return Err(HelperError::new(
+            "occluded",
+            "Input target changed during the step. Inspect before continuing.",
+        ));
+    }
+    Ok(())
+}
 
 const WHEEL_DELTA: i32 = 120;
 const TAKEOVER_CURSOR_PX: i32 = 12;
@@ -153,13 +169,21 @@ impl InputController {
         Ok(())
     }
 
-    pub fn click(&mut self, x: i32, y: i32, right: bool, double: bool) -> Result<(), HelperError> {
+    pub fn click(
+        &mut self,
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        right: bool,
+        double: bool,
+    ) -> Result<(), HelperError> {
         self.move_cursor(x, y)?;
         let count = if double { 2 } else { 1 };
         for i in 0..count {
             if i > 0 {
                 self.ensure_not_taken_over()?;
             }
+            check_destination(hwnd, Some((x, y)))?;
             if right {
                 send_mouse(MOUSEEVENTF_RIGHTDOWN, 0)?;
                 self.held_right_mouse = true;
@@ -181,6 +205,7 @@ impl InputController {
 
     pub fn drag(
         &mut self,
+        hwnd: HWND,
         x: i32,
         y: i32,
         to_x: i32,
@@ -188,6 +213,7 @@ impl InputController {
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), HelperError> {
         self.move_cursor(x, y)?;
+        check_destination(hwnd, Some((x, y)))?;
         send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
         self.held_left_mouse = true;
         self.record_synthetic_state();
@@ -200,6 +226,7 @@ impl InputController {
             let ix = x + ((to_x - x) * i) / steps;
             let iy = y + ((to_y - y) * i) / steps;
             self.move_cursor(ix, iy)?;
+            check_destination(hwnd, Some((ix, iy)))?;
             thread::sleep(Duration::from_millis(12));
         }
         send_mouse(MOUSEEVENTF_LEFTUP, 0)?;
@@ -210,6 +237,7 @@ impl InputController {
 
     pub fn scroll(
         &mut self,
+        hwnd: HWND,
         direction: &str,
         amount: i32,
         at: Option<(i32, i32)>,
@@ -219,6 +247,10 @@ impl InputController {
         } else {
             self.pre_hid_check()?;
         }
+        let point = at
+            .or_else(get_cursor_pos)
+            .ok_or_else(|| HelperError::new("occluded", "Scroll target unavailable."))?;
+        check_destination(hwnd, Some(point))?;
         let ticks = amount.clamp(1, 50) * WHEEL_DELTA;
         match direction {
             "up" => send_mouse(MOUSEEVENTF_WHEEL, ticks as u32)?,
@@ -239,6 +271,7 @@ impl InputController {
     /// Type arbitrary Unicode/CJK text in small chunks, polling cancel & human takeover mid-string.
     pub fn type_unicode(
         &mut self,
+        hwnd: HWND,
         text: &str,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), HelperError> {
@@ -255,6 +288,7 @@ impl InputController {
             } else {
                 self.check_interrupted(cancel)?;
             }
+            check_destination(hwnd, None)?;
             let mut batch: Vec<INPUT> = Vec::with_capacity(chunk.len() * 2);
             for &unit in chunk {
                 batch.push(unicode_key_input(unit, false));
@@ -273,7 +307,7 @@ impl InputController {
         Ok(())
     }
 
-    pub fn send_key_combo(&mut self, combo: &str) -> Result<(), HelperError> {
+    pub fn send_key_combo(&mut self, hwnd: HWND, combo: &str) -> Result<(), HelperError> {
         self.pre_hid_check()?;
         let parts: Vec<&str> = combo
             .split('+')
@@ -294,6 +328,7 @@ impl InputController {
                 let _ = self.release_held_inputs();
                 return Err(err);
             }
+            check_destination(hwnd, None)?;
             send_inputs(&[vk_input(vk, false)])?;
             self.held_vks.push(vk);
             self.record_synthetic_state();
@@ -361,7 +396,7 @@ impl Drop for InputController {
     }
 }
 
-fn get_cursor_pos() -> Option<(i32, i32)> {
+pub(super) fn get_cursor_pos() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {

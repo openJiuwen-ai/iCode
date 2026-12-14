@@ -8,6 +8,7 @@ mod input;
 mod polling;
 mod refresh;
 use polling::sleep_cancellable;
+mod target;
 mod transitions;
 mod uia;
 mod windows_util;
@@ -342,6 +343,7 @@ pub struct PlatformBackend {
     watch: Option<events::Watch>,
     view: PublishedView,
     input: InputController,
+    frame_pending: bool,
     last_target_window: Option<WindowInfo>,
     policy: PolicyGuard,
     uia: UiaContext,
@@ -363,6 +365,7 @@ impl PlatformBackend {
             watch: None,
             view: PublishedView::default(),
             input: InputController::new(),
+            frame_pending: false,
             last_target_window: None,
             policy: PolicyGuard::with_host_ancestors(detect_host_ancestor_pids()),
             uia,
@@ -471,6 +474,7 @@ impl PlatformBackend {
         };
 
         self.last_target_window = None;
+        self.frame_pending = false;
         let Some((hwnd, win_info)) = resolved else {
             self.view.invalidate();
             if strict_target && explicit {
@@ -633,8 +637,10 @@ impl PlatformBackend {
         let map_err = |e: HelperError| make_err(&e.code, &e.message);
 
         // Defensively reject ref on global HID operations so ref can never bypass foreground policy checks.
-        if matches!(step.op.as_str(), "key" | "press" | "hotkey" | "scroll")
-            && !step.ref_id.is_empty()
+        if matches!(
+            step.op.as_str(),
+            "key" | "press" | "hotkey" | "scroll" | "drag"
+        ) && !step.ref_id.is_empty()
         {
             return Err(make_err(
                 "bad_request",
@@ -645,23 +651,33 @@ impl PlatformBackend {
             ));
         }
 
-        // Fail-closed foreground policy enforcement before untargeted keyboard/scroll HID.
-        if matches!(
-            step.op.as_str(),
-            "type" | "key" | "press" | "hotkey" | "scroll"
-        ) && step.ref_id.is_empty()
-        {
+        let verify_input_target = |live: &WindowInfo| {
+            self.policy
+                .enforce_window(live, allow_elevated)
+                .map_err(map_err)?;
+            if !step.app_id.is_empty() && !matches_process(live, &step.app_id) {
+                return Err(make_err(
+                    "blocked",
+                    "Input target does not match the requested application.",
+                ));
+            }
+            target::verify(self.last_target_window.as_ref(), &step.window_id, live).map_err(map_err)
+        };
+        if target::uses_system_input(step) {
             let Some(fg) = foreground_window_info() else {
                 return Err(make_err(
                     "blocked",
                     "Cannot identify active foreground window for global HID input (fail-closed).",
                 ));
             };
-            self.policy
-                .enforce_window(&fg, allow_elevated)
-                .map_err(map_err)?;
+            verify_input_target(&fg)?;
         }
 
+        let raw_hwnd = || {
+            parse_window_token(&step.window_id)
+                .map(|(hwnd, _, _)| hwnd)
+                .ok_or_else(|| make_err("blocked", "No valid input window."))
+        };
         let check_point_policy = |x: i32, y: i32| -> Result<(), Box<(StepReport, &'static str)>> {
             let Some(info) = window_info_at_point(x, y) else {
                 return Err(make_err(
@@ -669,9 +685,7 @@ impl PlatformBackend {
                     &format!("Cannot identify target window at ({x},{y}) (fail-closed)."),
                 ));
             };
-            self.policy
-                .enforce_window(&info, allow_elevated)
-                .map_err(map_err)
+            verify_input_target(&info)
         };
 
         let check_ref_target = |stored: &StoredRef| -> Result<(), Box<(StepReport, &'static str)>> {
@@ -867,7 +881,9 @@ impl PlatformBackend {
                             ),
                         ));
                     }
-                    self.input.click(cx, cy, right, double).map_err(map_err)?;
+                    self.input
+                        .click(stored.hwnd, cx, cy, right, double)
+                        .map_err(map_err)?;
                 } else {
                     if block_system_input {
                         return Err(make_err(
@@ -880,7 +896,9 @@ impl PlatformBackend {
                         step.y.unwrap_or(0.0).round() as i32,
                     );
                     check_point_policy(x, y)?;
-                    self.input.click(x, y, right, double).map_err(map_err)?;
+                    self.input
+                        .click(raw_hwnd()?, x, y, right, double)
+                        .map_err(map_err)?;
                 }
             }
             "move" => {
@@ -918,7 +936,9 @@ impl PlatformBackend {
                 );
                 check_point_policy(x, y)?;
                 check_point_policy(tx, ty)?;
-                self.input.drag(x, y, tx, ty, cancel).map_err(map_err)?;
+                self.input
+                    .drag(raw_hwnd()?, x, y, tx, ty, cancel)
+                    .map_err(map_err)?;
             }
             "scroll" => {
                 if block_system_input {
@@ -931,15 +951,16 @@ impl PlatformBackend {
                     (Some(x), Some(y)) => Some((x.round() as i32, y.round() as i32)),
                     _ => None,
                 };
-                if let Some((x, y)) = at {
-                    check_point_policy(x, y)?;
-                }
+                let (x, y) = at
+                    .or_else(input::get_cursor_pos)
+                    .ok_or_else(|| make_err("blocked", "Cannot verify the scroll point."))?;
+                check_point_policy(x, y)?;
                 self.input
-                    .scroll(&step.direction, step.amount, at)
+                    .scroll(raw_hwnd()?, &step.direction, step.amount, at)
                     .map_err(map_err)?;
             }
             "type" => {
-                if !step.ref_id.is_empty() {
+                let hwnd = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
                     if try_uia_set_value(stored, &step.text, step.clear).map_err(map_err)? {
                         return Ok(success("uia_value"));
@@ -965,20 +986,27 @@ impl PlatformBackend {
                             ),
                         ));
                     }
-                    self.input.click(cx, cy, false, false).map_err(map_err)?;
+                    self.input
+                        .click(stored.hwnd, cx, cy, false, false)
+                        .map_err(map_err)?;
                     focus_element_strict(stored, &step.ref_id).map_err(map_err)?;
+                    stored.hwnd
                 } else if block_system_input {
                     return Err(make_err(
                         "blocked",
                         "Typing without UI ref disabled by block_system_input.",
                     ));
-                }
+                } else {
+                    raw_hwnd()?
+                };
                 if step.clear {
-                    self.input.send_key_combo("ctrl+a").map_err(map_err)?;
-                    self.input.send_key_combo("backspace").map_err(map_err)?;
+                    self.input.send_key_combo(hwnd, "ctrl+a").map_err(map_err)?;
+                    self.input
+                        .send_key_combo(hwnd, "backspace")
+                        .map_err(map_err)?;
                 }
                 self.input
-                    .type_unicode(&step.text, cancel)
+                    .type_unicode(hwnd, &step.text, cancel)
                     .map_err(map_err)?;
             }
             "key" | "press" | "hotkey" => {
@@ -989,7 +1017,9 @@ impl PlatformBackend {
                     ));
                 }
                 self.policy.check_hotkey(&step.key).map_err(map_err)?;
-                self.input.send_key_combo(&step.key).map_err(map_err)?;
+                self.input
+                    .send_key_combo(raw_hwnd()?, &step.key)
+                    .map_err(map_err)?;
             }
             other => {
                 return Err(make_err(
@@ -1032,10 +1062,17 @@ impl DesktopPlatform for PlatformBackend {
         params: &ObserveParams,
         cancel: &Arc<AtomicBool>,
     ) -> Result<ObserveResult, HelperError> {
+        self.frame_pending = false;
         let need_tree = params.mode != "screenshot";
         let need_shot = params.mode != "ui_tree";
         let explicit = !params.app_id.is_empty() || !params.window_id.is_empty();
 
+        if params.region.is_some() && (!need_shot || params.window_id.is_empty()) {
+            return Err(HelperError::new(
+                "bad_request",
+                "Region capture requires a window_id and image mode.",
+            ));
+        }
         let (mut state, target_hwnd) = if need_tree {
             self.observe_state(
                 &params.app_id,
@@ -1065,7 +1102,8 @@ impl DesktopPlatform for PlatformBackend {
                 };
                 self.policy.check_window_allowed(&info)?;
                 let mut state = self.base_state(visible);
-                state.target_window_id = info.window_id;
+                state.target_window_id = info.window_id.clone();
+                self.last_target_window = Some(info);
                 (state, Some(hwnd))
             } else {
                 if let Some(fg) = foreground_window_info() {
@@ -1077,7 +1115,9 @@ impl DesktopPlatform for PlatformBackend {
 
         if !need_tree {
             self.view.invalidate();
-            self.last_target_window = None;
+            if !explicit {
+                self.last_target_window = None;
+            }
         }
         let screenshot = if need_shot {
             let capture_hwnd = if explicit { target_hwnd } else { None };
@@ -1086,7 +1126,26 @@ impl DesktopPlatform for PlatformBackend {
             } else {
                 Vec::new()
             };
-            let (shot, masked_count) = capture_png(capture_hwnd, &state.display, &mask_rects)?;
+            // Retain the input baseline through the model's image inspection, not just within a batch.
+            self.input.begin_batch();
+            let (shot, masked_count) = capture_png(
+                capture_hwnd,
+                &state.display,
+                &mask_rects,
+                params.region.as_ref(),
+            )?;
+            if let Some(hwnd) = capture_hwnd {
+                let live = window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
+                    .ok_or_else(|| {
+                        HelperError::new("stale_ref", "Window closed during capture.")
+                    })?;
+                target::verify(
+                    self.last_target_window.as_ref(),
+                    &state.target_window_id,
+                    &live,
+                )?;
+                self.frame_pending = true;
+            }
             if masked_count > 0 {
                 state.observation_notes.push(format!(
                     "Masked {masked_count} disallowed/unidentified window(s) in desktop screenshot"
@@ -1123,7 +1182,11 @@ impl DesktopPlatform for PlatformBackend {
         let mut stop_reason = String::new();
         let mut warning = String::new();
 
-        self.input.begin_batch();
+        let from_frame = std::mem::take(&mut self.frame_pending)
+            && params.steps.iter().any(target::uses_system_input);
+        if !from_frame {
+            self.input.begin_batch();
+        }
         // Monitor human input across the entire checked continuation, including
         // a background preparation control that can activate its own root.
         let checked_batch = params.steps.iter().any(|s| s.checkpoint);
@@ -1147,7 +1210,8 @@ impl DesktopPlatform for PlatformBackend {
             // Check human takeover on HID batches AND on foreground UIA mutations (without false-triggering
             // background non-interactive desktop sessions where foreground is NULL or unrelated).
             let takeover_active = self.input.is_hid_engaged() || foreground_mutated;
-            if i > 0 && takeover_active && self.input.check_user_input_activity() {
+            if (from_frame || (i > 0 && takeover_active)) && self.input.check_user_input_activity()
+            {
                 reports.push(StepReport {
                     index: idx,
                     op: step.op.clone(),

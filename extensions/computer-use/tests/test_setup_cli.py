@@ -228,10 +228,47 @@ def test_setup_cli_probe_rejects_stub_missing_shutdown_and_nonzero_exit(
     )
     ok4, detail4 = setup_cli._probe_helper(fake_exe)
     assert ok4 and "platform=windows" in detail4 and "version=0.1.0" in detail4
+    assert "protocol=legacy" in detail4 and "missing=" in detail4 and "targeted_hid" in detail4
+    monkeypatch.setattr(
+        setup_cli,
+        "_run_handshake",
+        fake_handshake(
+            [
+                {
+                    "id": 1,
+                    "ok": True,
+                    "result": {
+                        "version": "0.1.0",
+                        "protocol_version": 99,
+                        "state": {"platform": "windows", "permission_ok": True},
+                    },
+                },
+                {"id": 2, "ok": True, "result": {"shutdown": True}},
+            ],
+            rc=0,
+        ),
+    )
+    ok, detail = setup_cli._probe_helper(fake_exe)
+    assert not ok and "Unsupported helper protocol" in detail
+
+
+def test_check_reports_actual_override_and_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    binary = tmp_path / "custom-helper.exe"
+    binary.write_bytes(b"test payload")
+    monkeypatch.setenv("ICODE_CUA_HELPER", str(binary))
+    monkeypatch.setattr(setup_cli, "_probe_helper", lambda path: (path == binary, "protocol=2"))
+    assert setup_cli.main(["--check"]) == 0
+    output = capsys.readouterr().out
+    assert str(binary.resolve()) in output and "source=ICODE_CUA_HELPER" in output
+    assert hashlib.sha256(binary.read_bytes()).hexdigest() in output
+    monkeypatch.setenv("ICODE_CUA_HELPER", str(tmp_path / "missing.exe"))
+    assert setup_cli.main(["--check"]) == 2
 
 
 def test_setup_cli_check_reports_missing_helper(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(setup_cli, "discover_helper", lambda _cfg="": None)
+    monkeypatch.setattr(setup_cli, "locate_helper", lambda _cfg="": (None, "trusted PATH"))
     assert setup_cli.main(["--check"]) == 2
 
 

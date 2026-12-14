@@ -438,3 +438,40 @@ async def test_real_helper_sampling_evidence(tmp_path: Path, scenario: str) -> N
             )
     finally:
         await driver.close()
+
+
+async def test_real_helper_window_crop_preserves_pixel_mapping_and_expires_the_previous_frame(tmp_path: Path) -> None:
+    from desktop_fixture import desktop_fixture
+
+    from icode_computer_use.protocol import Bounds
+
+    helper = _require_real_helper()
+    config = ComputerConfig(helper_path=str(helper), block_system_input=True, allowed_apps=frozenset({"python"}))
+    driver = HelperDriver(Owner(("crop", "session", ""), "session", 0.0), config)
+    await driver.start()
+    try:
+        async with desktop_fixture(tmp_path) as (title, _):
+            apps = await driver.list_apps()
+            (window,) = [w for w in apps.windows if w.title == title]
+            full = await driver.observe(ObserveRequest("both", window_id=window.window_id))
+            shot = full.screenshot
+            assert shot and full.state.frame and full.state.view_id
+            area = Bounds(12, 24, 96, 64)
+            crop = await driver.observe(ObserveRequest("screenshot", window_id=window.window_id, region=area))
+            image = crop.screenshot
+            assert image and image.zoom == 2
+            assert (image.width, image.height) == (192, 128)
+            assert (image.origin_x, image.origin_y) == (shot.origin_x + 12, shot.origin_y + 24)
+            assert crop.state.target_window_id == window.window_id
+            assert crop.state.frame and crop.state.frame.id != full.state.frame.id
+            assert not crop.state.view_id and not crop.state.elements
+            await driver.list_apps()
+            assert driver.peek_state() == crop.state
+            with pytest.raises(ComputerError, match="Region"):
+                await driver.observe(
+                    ObserveRequest("screenshot", window_id=window.window_id, region=Bounds(1, 1, 8192, 64))
+                )
+            # A failed capture may have replaced the native view. Do not reuse the previous image.
+            assert driver.peek_state() is None
+    finally:
+        await driver.close()

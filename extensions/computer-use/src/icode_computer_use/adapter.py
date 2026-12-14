@@ -9,8 +9,11 @@ by ``max_tokens``, and the single ``ComputerError`` -> ``ToolError`` mapping.
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -22,6 +25,8 @@ from .egress import (
     render_app_list,
     render_clipboard_outcome,
     render_observe_outcome,
+    render_screenshot,
+    render_timing,
     render_turn_context,
     sanitize_error,
 )
@@ -82,17 +87,19 @@ async def _gate[T](
     spec = TOOL_SPECS[name]
     with _tool_errors():
         owner = _owner(ctx)
+        started = time.monotonic()
 
-        async def _run(driver: p.ComputerDriver) -> T:
+        async def _run(driver: p.ComputerDriver) -> tuple[T, float]:
+            first = registry.invocation_start(owner.key, ctx.invocation_id, started)
             if sends_input:
                 registry.require_input(owner.key, ctx.invocation_id)
             result = await op(driver)
             if isinstance(result, p.ActionOutcome) and result.stop_reason == "human_takeover":
                 registry.yield_input(owner.key, ctx.invocation_id)
-            return result
+            return result, first
 
         try:
-            result = await registry.run(
+            result, first = await registry.run(
                 owner, _run, lazy_start=spec.lazy_start, release_inputs_after=release_inputs_after
             )
         except p.ComputerError as exc:
@@ -103,7 +110,13 @@ async def _gate[T](
             raise
         if isinstance(result, p.ActionOutcome) and (failed := result.preflight_failure) and failed.error_code:
             raise p.ComputerError(failed.error_code, f"{failed.op} rejected. {failed.detail} Observe before retrying.")
-        return render(result, spec.max_tokens)
+        if name == "computer_clipboard":
+            return render(result, spec.max_tokens)
+        text = render(result, spec.max_tokens - 40)
+        now = time.monotonic()
+        return render_timing(
+            text, round((now - started) * 1000), round((now - first) * 1000), time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        )
 
 
 @extension.context(name="computer_state")
@@ -121,6 +134,9 @@ async def computer_list_apps(ctx: ToolContext) -> str:
     return await _gate(ctx, "computer_list_apps", lambda d: d.list_apps(), render_app_list)
 
 
+_NO_REGION: list[int] = []
+
+
 @_tool("computer_observe")
 async def computer_observe(
     ctx: ToolContext,
@@ -135,6 +151,9 @@ async def computer_observe(
         int, "Maximum interactive UI elements returned in [VIEW] (10-300)"
     ] = p.DEFAULT_MAX_ELEMENTS,
     max_chars: Annotated[int, "Maximum output characters (400-12000)"] = p.DEFAULT_VIEW_CHARS,
+    region: Annotated[
+        list[int], "Optional [left,top,width,height] in original window pixels. Requires window_id. Returns a 2x crop."
+    ] = _NO_REGION,
 ) -> str:
     """Observe the desktop: capture a compact UI accessibility tree ([VIEW] refs with screen coords) and/or a saved screenshot.
 
@@ -142,27 +161,73 @@ async def computer_observe(
     Reuse [VIEW] already returned by computer_app/computer_act when sufficient; only capture screenshots when view_image is available (never call read_file on PNG files).
     """
     with _tool_errors():
-        request = p.validate_observe_request(mode, app_id, window_id, max_depth, max_elements, max_chars)
+        request = p.validate_observe_request(mode, app_id, window_id, max_depth, max_elements, max_chars, region)
         if request.app_id:
             check_app_allowed(request.app_id, registry.config)
 
+    return await _gate(ctx, "computer_observe", lambda d: _observe(ctx, d, request), _render_observation)
+
+
+type _Observation = tuple[p.ObserveOutcome, Path | None, str]
+
+
+async def _observe(ctx: ToolContext, driver: p.ComputerDriver, request: p.ObserveRequest) -> _Observation:
+    outcome = await driver.observe(request)
+    if outcome.screenshot is None:
+        return outcome, None, ""
     session_dir = ctx.session_data_dir
+    directory = (session_dir if session_dir is not None else ctx.data_dir) / "screenshots"
+    started = time.monotonic()
+    saved = await save_screenshot(directory, outcome.screenshot, keep=registry.config.screenshot_keep)
+    logging.getLogger(__name__).debug("CUA screenshot save_ms=%.1f", (time.monotonic() - started) * 1000)
+    return outcome, saved, f"screenshots/{saved.name}" if session_dir is not None else ""
 
-    async def _observe(driver: p.ComputerDriver) -> tuple[p.ObserveOutcome, Path | None, str]:
-        outcome = await driver.observe(request)
-        if outcome.screenshot is None:
-            return outcome, None, ""
-        directory = session_dir / "screenshots" if session_dir is not None else ctx.data_dir / "screenshots"
-        keep = registry.config.screenshot_keep
-        saved = await save_screenshot(directory, outcome.screenshot, keep=keep)
-        rel = f"screenshots/{saved.name}" if session_dir is not None else ""
-        return outcome, saved, rel
 
-    def _render(result: tuple[p.ObserveOutcome, Path | None, str], max_tokens: int) -> str:
-        outcome, saved, rel = result
-        return render_observe_outcome(outcome, max_tokens, screenshot_path=saved, session_rel_path=rel)
+def _render_observation(result: _Observation, max_tokens: int) -> str:
+    outcome, saved, rel = result
+    return render_observe_outcome(outcome, max_tokens, screenshot_path=saved, session_rel_path=rel)
 
-    return await _gate(ctx, "computer_observe", _observe, _render)
+
+async def _action_tool(
+    ctx: ToolContext, name: str, op: Callable[[p.ComputerDriver], Awaitable[p.ActionOutcome]], screenshot: bool
+) -> str:
+    """Capture inside the same owner lock, without replaying input if the follow-up fails."""
+    image = ""
+    dispatched: p.ActionOutcome | None = None
+    unavailable = "Follow-up screenshot unavailable. Inspect the target. Do not replay."
+
+    async def _run(driver: p.ComputerDriver) -> p.ActionOutcome:
+        nonlocal image, dispatched
+        result = await op(driver)
+        if not screenshot or not result.batch_complete or result.warning:
+            return result
+        window_id = result.state.target_window_id
+        if not window_id:
+            return replace(result, warning="No verified window for follow-up capture. Inspect before continuing.")
+        # Retain confirmed dispatch even if the registry has to terminate a hung capture.
+        dispatched = replace(result, state=p.DesktopState(), warning=unavailable)
+        try:
+            observation, saved, rel = await _observe(ctx, driver, p.ObserveRequest("screenshot", window_id=window_id))
+            if saved is None or observation.state.target_window_id != window_id:
+                raise p.ComputerError("unavailable", "No matching window screenshot.")
+            image = render_screenshot(observation, saved, rel)
+            return replace(result, state=observation.state)
+        except p.ComputerError, OSError:
+            return dispatched
+
+    try:
+        return await _gate(
+            ctx,
+            name,
+            _run,
+            lambda result, budget: render_action_outcome(result, budget, screenshot=image),
+            release_inputs_after=name == "computer_act",
+            sends_input=True,
+        )
+    except ToolError as exc:
+        if exc.code != "timeout" or dispatched is None:
+            raise
+        return render_action_outcome(dispatched, TOOL_SPECS[name].max_tokens)
 
 
 _NO_CHECKS: list[p.Expectation] = []
@@ -198,6 +263,13 @@ async def computer_act(
         "Avoid dynamic names. For a fresh receipt use only role=text and new_text substring, no ref or name.",
     ] = _NO_CHECKS,
     view_id: Annotated[str, "Optional view_id from STATE shared by all refs in this batch."] = "",
+    screenshot: Annotated[
+        bool, "After a completed batch, save a fresh window screenshot for view_image. Replaces UI refs."
+    ] = False,
+    frame_id: Annotated[
+        str,
+        "For system input on a saved window image, pass its latest frame_id. Coordinates are then image pixels, otherwise physical screen pixels. Never multiply by DPI.",
+    ] = "",
 ) -> str:
     """Execute 1-8 actions on current refs. UIA needs no focus click. Inspect the returned [VIEW] before retrying partial work. Protected actions require a separate click with live checks. Stop on human_takeover."""
     with _tool_errors():
@@ -210,7 +282,7 @@ async def computer_act(
         before = driver.peek_state()
         if expect and (before is None or not before.target_window_id or not before.elements):
             raise p.ComputerError("bad_request", "Observe the target tree before requesting postconditions.")
-        plan = prepare_actions(validated, before, registry.config, require, expect, checkpoint)
+        plan = prepare_actions(validated, before, registry.config, require, expect, checkpoint, frame_id)
         result = await driver.act(
             plan.steps,
             track_refs=plan.track_refs,
@@ -218,14 +290,7 @@ async def computer_act(
         )
         return verify_outcome(plan.checks, before, result)
 
-    return await _gate(
-        ctx,
-        "computer_act",
-        _act,
-        render_action_outcome,
-        release_inputs_after=True,
-        sends_input=True,
-    )
+    return await _action_tool(ctx, "computer_act", _act, screenshot)
 
 
 @_tool("computer_app")
@@ -235,6 +300,9 @@ async def computer_app(
     app_id: Annotated[str, "Application identifier or executable name (e.g. 'notepad')"] = "",
     window_id: Annotated[str, "Window id from computer_list_apps or [STATE]"] = "",
     app_name: Annotated[str, "Optional display name or command when action='open'"] = "",
+    screenshot: Annotated[
+        bool, "Save a fresh screenshot of the resulting window for view_image. Replaces UI refs."
+    ] = False,
 ) -> str:
     """Open, focus, minimize, maximize, restore, or close a desktop application window."""
     with _tool_errors():
@@ -248,12 +316,11 @@ async def computer_app(
         if action != "open" and not (clean_app or clean_win or clean_name):
             raise p.ComputerError("bad_request", f"app_id, window_id, or app_name is required for action={action!r}.")
         check_app_allowed(clean_app or clean_name, registry.config)
-    return await _gate(
+    return await _action_tool(
         ctx,
         "computer_app",
         lambda d: d.app(action=action, app_id=clean_app, window_id=clean_win, app_name=clean_name),
-        render_action_outcome,
-        sends_input=True,
+        screenshot,
     )
 
 
