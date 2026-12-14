@@ -653,7 +653,8 @@ def _windows_resolve_application(command: str, env: dict[str, str], cwd: str) ->
         )
         or _WINDOWS_DEFAULT_PATHEXT
     )
-    has_extension = bool(ntpath.splitext(command)[1])
+    suffix = ntpath.splitext(command)[1]
+    has_pathext = bool(suffix) and any(suffix.casefold() == extension.casefold() for extension in extensions)
     for raw_directory in (lookup.get("path") or "").split(";"):
         directory = raw_directory.strip().strip('"')
         if not directory:
@@ -667,7 +668,7 @@ def _windows_resolve_application(command: str, env: dict[str, str], cwd: str) ->
             # not even the isfile probe consults parent state.
             continue
         base = ntpath.join(directory, command)
-        candidates = (base,) if has_extension else tuple(base + extension for extension in extensions)
+        candidates = (base,) if has_pathext else tuple(base + extension for extension in extensions)
         for candidate in candidates:
             if os.path.isfile(candidate) and not is_windows_store_python_stub(candidate):
                 return ntpath.normpath(candidate)
