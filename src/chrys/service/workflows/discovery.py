@@ -259,7 +259,7 @@ def _discover_workflows(config_dir: Path, workdir: Path | None) -> Discovery:
 
 
 def recognize_candidate(
-    root: Path, entry: os.DirEntry[str], kind: str, *, reserves_sdk: bool
+    root: Path, entry: os.DirEntry[str] | Path, kind: str, *, reserves_sdk: bool
 ) -> WorkflowCandidate | None:
     """Whether one entry of a workflow directory names a workflow, judged from directory listings alone.
 
@@ -538,7 +538,7 @@ def _package_too_large(directory: Path, problem: str) -> WorkflowSourceError:
     )
 
 
-def _is_link_entry(entry: os.DirEntry[str]) -> bool:
+def _is_link_entry(entry: os.DirEntry[str] | Path) -> bool:
     return entry.is_symlink() or entry.is_junction()
 
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation import guard
 from chrys.foundation.events.types import WorkflowRollbackRequest, WorkflowRollbackResult
 from chrys.foundation.models.mutation_scope import WorkflowRunScope
 from chrys.foundation.util.once_close import finish_close
@@ -49,13 +50,17 @@ async def rollback_files(
         registry_root=directory.parent / ATTRIBUTION_DIR_NAME, session_id=request.session_id
     )
 
-    def apply() -> tuple[WorkflowRollbackResult, dict[str, Any] | None]:
-        from chrys.foundation import guard
+    roots = workspace.roots
 
+    def apply() -> tuple[WorkflowRollbackResult, dict[str, Any] | None]:
+        with guard.workspace_context(roots), guard.current().workspace_reads(roots):
+            return apply_in_workspace()
+
+    def apply_in_workspace() -> tuple[WorkflowRollbackResult, dict[str, Any] | None]:
         snapshots = SnapshotStore(directory, policy=SnapshotPolicy.from_settings(settings))
         tracker = MutationTracker.deserialize(mutations, snapshots)
         cwd = workspace.primary_cwd
-        scope_paths = [cwd, *(directory.path for directory in workspace.working_dirs)]
+        scope_paths = list(roots)
         reclassified = coordinator.reclassify(tracker, force=True, fallback_root=cwd)
         periods = tracker.get_all_periods()
         target = tracker.get_period(WorkflowRunScope(request.run_id))

@@ -4,7 +4,7 @@ Hooks let iCode automatically run local scripts or commands when specific events
 
 > **Security notice**
 >
-> Hooks run with your current user's permissions, without tool approval or sandbox isolation. Inspect any working-directory hook configuration and its scripts before enabling it.
+> Hooks run as your user without a tool approval prompt. When the process sandbox is active, its file restrictions also apply to hook commands. Inspect any working-directory hook configuration and its scripts before enabling it.
 >
 > Hooks may receive conversation content, tool arguments, and tool results. Check for sensitive data before sending payloads to external services.
 
@@ -346,7 +346,9 @@ execution:
 | `best_effort` (default) | No retries. |
 | `durable` | Persists pending tasks and retries unfinished ones on later startup per [Global settings](#global-settings) (valid only for `async` and `fire_and_forget`; already-failed or timed-out tasks are not retried). Scripts must be idempotent. |
 
-`detach` and `delivery: durable` can be combined:
+With the process sandbox active, a detached worker records the command's exit status. If iCode has already exited, it processes this receipt during the next outbox recovery before retrying unfinished tasks.
+
+You can combine `detach` and `delivery: durable` as follows
 
 ```yaml
 execution:

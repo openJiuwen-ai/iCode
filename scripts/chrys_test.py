@@ -390,6 +390,22 @@ REGULAR_RULES = (
             "tests/orchestration/workflows/test_agent_node_retry.py",
         ),
     ),
+    TestRule(
+        "tests/foundation/sandbox/test_workflow_integration.py",
+        (
+            "src/chrys/app/cli/workflow.py",
+            "src/chrys/foundation/guard.py",
+            "src/chrys/orchestration/workflows/**",
+            "src/chrys/service/acp_client/**",
+            "src/chrys/service/hooks/**",
+            "src/chrys/service/mutations/**",
+            "src/chrys/service/workflows/**",
+            "tests/orchestration/workflows/_hosting.py",
+            "tests/orchestration/workflows/test_agent_node_retry.py",
+            "tests/service/hooks/test_manager.py",
+            "tests/support/acp_stub_agent.py",
+        ),
+    ),
     # Nested process probes import the guard and Shell inside a fresh interpreter.
     TestRule(
         "tests/foundation/sandbox/test_process_boundaries.py",

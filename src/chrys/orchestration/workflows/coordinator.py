@@ -27,6 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
+from chrys.foundation import guard
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.warnings import settings_warning_events
 from chrys.foundation.errors import format_exception_diagnostic, format_exception_log_summary
@@ -529,11 +530,12 @@ class WorkflowCoordinator:
                 )
 
             try:
-                result = await runner.run(
-                    event.input_text,
-                    startup=(attach_session, start_hooks),
-                    record_end=end_hooks,
-                )
+                with guard.workspace_context(active.owner.require_workspace().roots):
+                    result = await runner.run(
+                        event.input_text,
+                        startup=(attach_session, start_hooks),
+                        record_end=end_hooks,
+                    )
             finally:
                 await journal.store.close()
             _remember(self._results, result.run_id, result, MAX_REMEMBERED_RESULTS)

@@ -153,6 +153,8 @@ The process probe uses a temporary home and empty configuration, independently o
 
 When opening a named workspace with `--workspace`, the sandbox uses its primary folder and additional working folders. The “This working directory” read grant remains tied to the primary folder, including in named workspaces; it is not a grant to every folder that may later join the workspace. Write grants last at most for the session.
 
+A workflow can use a different workspace from the chat. Rollback snapshots before the first write, ACP nodes, and lifecycle hooks all use the workspace selected for that workflow.
+
 When you switch workspaces, iCode reads the new workspace’s instructions and any enabled skills and hooks before the first tool call. These temporary reads do not add a workspace to other sessions. After a successful switch, `@` file suggestions and the built-in terminal can use the new workspace immediately.
 
 Temporary access follows the logical operation: a chat answer releases its turn grants when it completes or stops; steering and a resumed attempt within the same workflow invocation retain them until that operation ends. Closing one shared adapter does not revoke a live sibling’s grants. Releasing the final owner discards temporary call/turn grants, while session and workdir grants keep their existing lifetime.

@@ -42,7 +42,7 @@ from chrys.service.hooks.operation import args_key
 from chrys.service.hooks.outbox import Outbox, OutboxJob
 from chrys.service.hooks.retired_shell_args import renamed_override, with_new_names, with_retired_names
 from chrys.service.hooks.run_log import indented_json
-from chrys.service.hooks.runner import HookResult, HookRunner
+from chrys.service.hooks.runner import DetachedAttemptClaimed, HookResult, HookRunner
 from chrys.service.hooks.schema import HookConfig, HookDecision, HooksFile, MergedHooksFile
 from chrys.service.trajectory.hooks import HookOperationTrace, HookOutcome, TrajectoryContextProvider
 
@@ -1251,6 +1251,10 @@ class HookManager:
                         trace.finished_soon(outcome=HookOutcome.ABANDONED)
                     return
                 log_path = await self._runner.spawn_detached(hook, payload, job=job, payload_text=run.payload_text)
+            except DetachedAttemptClaimed:
+                if trace is not None:
+                    trace.finished_soon(outcome=HookOutcome.ABANDONED)
+                return
             except asyncio.CancelledError:
                 if trace is not None:
                     trace.finished_soon(outcome=HookOutcome.CANCELLED)

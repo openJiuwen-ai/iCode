@@ -409,3 +409,27 @@ def test_process_selection_accepts_only_active_inherited_status(
     monkeypatch.setattr(guard, "_current", guard._NoGuard(st))
     monkeypatch.setattr(guard, "_launch_decision", guard.Decision(enabled=True, source="cli", on_unavailable="refuse"))
     assert (guard.process_selection_problem() == "") is allowed
+
+
+async def test_workspace_context_is_local_to_each_run_and_restored_after_errors() -> None:
+    import asyncio
+
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def run() -> None:
+        with guard.workspace_context(("workflow", "extra")):
+            ready.set()
+            await release.wait()
+            assert guard.workspace_roots() == ("workflow", "extra")
+            raise ValueError("cancel this run")
+
+    with guard.workspace_context(("chat",)):
+        task = asyncio.create_task(run())
+        await ready.wait()
+        assert guard.workspace_roots() == ("chat",)
+        release.set()
+        with pytest.raises(ValueError, match="cancel this run"):
+            await task
+        assert guard.workspace_roots() == ("chat",)
+    assert guard.workspace_roots() == ()

@@ -199,6 +199,10 @@ class StubAgent:
         message_id: str | None = None,
         **kwargs: Any,
     ) -> schema.PromptResponse | dict[str, Any]:
+        if self._scenario == "write_workspace_note":
+            Path("acp-output.txt").write_text("note", encoding="utf-8")
+            await self._send_text("done")
+            return schema.PromptResponse(stopReason="end_turn")
         if self._scenario == "text_then_stall":
             await self._require_conn().session_update(
                 session_id=_SESSION_ID, update=acp.start_tool_call("checkpoint-tool", "Read", kind="read")

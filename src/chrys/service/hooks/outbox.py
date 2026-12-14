@@ -203,11 +203,47 @@ class Outbox:
         """Stamp the pending job, returning whether it is still eligible to run."""
         if self.skip_pending(job.job_id):
             return False
+        if self.collect_receipt(job):
+            return False
+        # Retire an incomplete receipt when retrying an interrupted worker.
+        self._discard_receipt(job)
         job.last_started_at = _now_iso()
         job.retries += 1
         self._write(job)
         # Completion may have landed while the pending write was in progress.
         return not self.skip_pending(job.job_id)
+
+    def receipt_path(self, job: OutboxJob) -> Path:
+        """The confined worker can write just this attempt's inherited descriptor."""
+        return (self.root / PENDING / _job_filename(job.job_id)).with_suffix(f".{job.retries}.exit")
+
+    def _discard_receipt(self, job: OutboxJob) -> None:
+        if job.retries and os.name == "posix":
+            with contextlib.suppress(OSError):
+                self.receipt_path(job).unlink()
+
+    def collect_receipt(self, job: OutboxJob) -> bool:
+        """Settle on worker exit, or during recovery if the host already exited."""
+        if not job.retries or os.name != "posix":
+            return False
+        path = self.receipt_path(job)
+        try:
+            with secure_open_regular_binary(path) as stream:
+                raw = stream.read(16)
+        except FileNotFoundError:
+            return False
+        if not raw.endswith(b"\n"):
+            return False
+        try:
+            code = None if raw == b"launch failed\n" else int(raw)
+        except ValueError:
+            return False
+        if not self.skip_pending(job.job_id):
+            if code == 0:
+                self.mark_done(job, exit_code=0)
+            else:
+                self.mark_failed(job, exit_code=code, error="launch failed" if code is None else f"exit_code={code}")
+        return True
 
     def mark_done(self, job: OutboxJob, *, exit_code: int) -> None:
         """Move the job to ``done/``."""
@@ -271,6 +307,12 @@ class Outbox:
                 continue
             if job is None:
                 continue
+            try:
+                if self.collect_receipt(job):
+                    continue
+            except OSError as exc:
+                logger.warning("Could not settle detached hook %s: %s", job.job_id, exc)
+                continue
             anchor = job.last_started_at or job.created_at
             if not anchor:
                 out.append(job)
@@ -318,6 +360,7 @@ class Outbox:
         _write_json_atomic_owner_only(dst_path, data)
         with contextlib.suppress(FileNotFoundError):
             src_path.unlink()
+        self._discard_receipt(job)
 
     def _read(self, path: Path) -> OutboxJob | None:
         try:

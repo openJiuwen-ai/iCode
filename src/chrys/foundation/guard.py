@@ -21,7 +21,7 @@ from chrys.foundation.sandbox import startup
 from chrys.foundation.sandbox.selection import SandboxBackend, SandboxSelection
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping
     from types import ModuleType
 
     from chrys.foundation.sandbox.process.client import Runtime
@@ -32,6 +32,34 @@ Decision = startup.Decision
 SANDBOX_EVENTS_FILE = "sandbox_events.jsonl"
 EXIT_UNAVAILABLE = 78
 FORK_SELECTION_OPTION = "--__sandbox-selection="
+
+
+_workspace = contextvars.ContextVar[tuple[str, ...]]("admitted_workspace", default=())
+
+
+def workspace_roots() -> tuple[str, ...]:
+    """Roots of this task's admitted workspace, independent of the host chat."""
+    return _workspace.get()
+
+
+@contextlib.contextmanager
+def workspace_context(roots: tuple[str, ...]) -> Generator[None]:
+    """Bind only immutable roots. File helpers belong to the synchronous reader."""
+    with _workspace.set(roots):
+        yield
+
+
+def workspace_observer[**P, T](observe: Callable[P, T]) -> Callable[P, T]:
+    """Carry only the selected workspace through run_in_executor, including Git reads."""
+    roots = workspace_roots()
+    if not roots or not current().active:
+        return observe
+
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        with workspace_context(roots), current().workspace_reads(roots):
+            return observe(*args, **kwargs)
+
+    return run
 
 
 @dataclass

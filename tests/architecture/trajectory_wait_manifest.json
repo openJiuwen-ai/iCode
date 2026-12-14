@@ -4985,7 +4985,11 @@
         ["wrapper", "await wait_for_subprocess(drain_process_pipes(proc, stdout, stderr), timeout=hook.execution.timeout_seconds, process_group_id=process_group_id)", "unresolved", "chrys.foundation.platform.process.wait_for_subprocess"]
       ],
       "HookRunner.spawn_detached": [
-        ["thread_pool", "await asyncio.to_thread(subprocess.Popen, worker_cmd, **kwargs)", "unresolved"]
+        ["wrapper", "await finish_close(asyncio.create_task(asyncio.to_thread(self._spawn_detached, hook, payload, job, payload_text)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["thread_pool", "asyncio.to_thread(self._spawn_detached, hook, payload, job, payload_text)", "unresolved"]
+      ],
+      "_collect_detached": [
+        ["subprocess", "proc.wait()", "unresolved"]
       ]
     },
     "chrys.service.llm.anthropic_messages.client": {
@@ -5567,30 +5571,30 @@
         ["wrapper", "await finish_close(asyncio.create_task(_record_completed_shell(tracker, ctx, call_id, coordinator, tool_errored)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "_record_completed_shell": [
-        ["thread_pool", "await loop.run_in_executor(None, _track_shell_scan_after, ctx.shell_scan_before, tracker)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(_track_shell_scan_after), ctx.shell_scan_before, tracker)", "unresolved"],
         ["wrapper", "await _track_git_calibrate_after(ctx.git_calibrator, same_call_paths)", "unresolved", "chrys.service.mutations.pipeline._track_git_calibrate_after"],
-        ["thread_pool", "await loop.run_in_executor(None, _settle_shell_observations, tracker, ctx, observations, call_id, truncated)", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, proven)", "unresolved"]
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(_settle_shell_observations), tracker, ctx, observations, call_id, truncated)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, proven)", "unresolved"]
       ],
       "_track_git_calibrate_after": [
-        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, _calibrate)", "unresolved"]
+        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, workspace_observer(_calibrate))", "unresolved"]
       ],
       "_track_git_capture_before": [
-        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, _capture)", "unresolved"]
+        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, workspace_observer(_capture))", "unresolved"]
       ],
       "finalize_mutation_tracking": [
-        ["thread_pool", "await loop.run_in_executor(None, partial(tracker.record_after, ctx.file_mutation, settled=True))", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _read_file_snapshot_with_status, tracker, ctx.file_mutation)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(partial(tracker.record_after, ctx.file_mutation, settled=True)))", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(_read_file_snapshot_with_status), tracker, ctx.file_mutation)", "unresolved"],
         ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, tool_errored)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"],
-        ["thread_pool", "await loop.run_in_executor(None, _read_shell_snapshots, tracker, shell_mutations)", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, [])", "unresolved"]
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(_read_shell_snapshots), tracker, shell_mutations)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, [])", "unresolved"]
       ],
       "prepare_mutation_tracking": [
         ["thread_pool", "await loop.run_in_executor(None, _open_window)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, allocate_trace_file, tracker.store.mutations_dir)", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _track_file_mutation_before, tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(_track_file_mutation_before), tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id)", "unresolved"],
         ["wrapper", "await _track_git_capture_before(tracker, args, workspace_cwd, ctx.shell_capture)", "unresolved", "chrys.service.mutations.pipeline._track_git_capture_before"],
-        ["thread_pool", "await loop.run_in_executor(None, _track_shell_scan_before, tracker, args, workspace_cwd, ctx.shell_capture)", "unresolved"]
+        ["thread_pool", "await loop.run_in_executor(None, workspace_observer(_track_shell_scan_before), tracker, args, workspace_cwd, ctx.shell_capture)", "unresolved"]
       ],
       "settle_cancelled_tool": [
         ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, False)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"]

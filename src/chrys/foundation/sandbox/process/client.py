@@ -41,6 +41,7 @@ from typing import Any
 
 from chrys.foundation.guard import SANDBOX_EVENTS_FILE as SESSION_EVENTS_FILE
 from chrys.foundation.guard import GuardStatus as Status
+from chrys.foundation.guard import workspace_roots
 from chrys.foundation.platform.files import publish_file_no_replace
 from chrys.foundation.sandbox.process import launch, policy
 from chrys.foundation.sandbox.process.file_helper import FileHelper, HelperGone
@@ -190,7 +191,11 @@ class Runtime:
                     json.dumps(config),
                 ],
                 pass_fds=[theirs.fileno()],
+                # Detached commands can keep the broker alive beyond iCode's
+                # exit. Their own streams travel with the command slot.
                 stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
                 start_new_session=True,
             )
@@ -841,9 +846,10 @@ class Runtime:
     # -------------------------------------------------------------- commands
 
     def child_profile(self, scope: policy.Scope | None, cwd: str | None = None) -> confine.Profile:
-        if candidate := launch.launch_workspace.get():
-            # An MCP connection can be built before its workspace commits.
-            # Read the candidate folders, write only within the one hosting cwd.
+        # Explicit launches (e.g. an MCP connection being prepared) carry their
+        # own roots. A tool keeps its scope. Other children use the admitted
+        # workflow, with writes confined to the root containing their cwd.
+        if candidate := launch.launch_workspace.get() or (workspace_roots() if scope is None else ()):
             roots, _ = self._partition_roots(candidate)
             access = self._served_access(cwd, roots)
         elif scope is None:
