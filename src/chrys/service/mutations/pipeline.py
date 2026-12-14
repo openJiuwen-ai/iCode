@@ -16,12 +16,11 @@ import os
 import threading
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
 
 from chrys.foundation import guard
-from chrys.foundation.guard import workspace_observer
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.util.once_close import finish_close
 from chrys.service.mutations.coordination import canonical_key, fold_case
@@ -92,6 +91,7 @@ class MutationContext:
     # that set it, before settlement is handed to a child task.
     trace_file: str | None = None
     trace_token: Token[tuple[str, ...] | None] | None = None
+    observe: guard.WorkspaceObserver = field(default_factory=guard.WorkspaceObserver)
 
 
 @dataclass
@@ -321,12 +321,12 @@ def _git_calibration_scope_paths(cwd: str, workspace_cwd: str | None) -> list[st
 async def _track_git_capture_before(
     tracker: MutationTracker,
     args: dict,
-    workspace_cwd: str | None = None,
-    capture: ShellCapture | None = None,
+    ctx: MutationContext,
 ) -> GitDiffCalibrator | None:
     """Capture git state before a shell command for implicit change detection."""
     from chrys.service.mutations.git_calibrator import GitDiffCalibrator
 
+    workspace_cwd, capture = ctx.workspace_cwd, ctx.shell_capture
     raw_cwd = args.get("workdir") or args.get("cwd") or workspace_cwd
     cwd = resolve_workspace_path(raw_cwd, base_cwd=workspace_cwd) if raw_cwd else resolve_workspace_path(".")
 
@@ -346,7 +346,7 @@ async def _track_git_capture_before(
         return cal
 
     try:
-        return await asyncio.get_running_loop().run_in_executor(None, workspace_observer(_capture))
+        return await asyncio.get_running_loop().run_in_executor(None, ctx.observe(_capture))
     except Exception:
         logger.debug("Git calibration capture_before failed", exc_info=True)
         tracker.note_shell_detection_truncated(capture)
@@ -354,6 +354,7 @@ async def _track_git_capture_before(
 
 
 async def _track_git_calibrate_after(
+    ctx: MutationContext,
     calibrator: GitDiffCalibrator,
     same_call_paths: set[str],
 ) -> list[_ShellObservation]:
@@ -375,7 +376,7 @@ async def _track_git_calibrate_after(
         ]
 
     try:
-        return await asyncio.get_running_loop().run_in_executor(None, workspace_observer(_calibrate))
+        return await asyncio.get_running_loop().run_in_executor(None, ctx.observe(_calibrate))
     except Exception:
         logger.debug("Git calibration detect_implicit failed", exc_info=True)
         calibrator.mark_detection_truncated()
@@ -614,12 +615,15 @@ async def prepare_mutation_tracking(
     workspace_cwd: str | None = None,
     coordinator: MutationCoordinator | None = None,
     tool_operation_id: str | None = None,
+    session_id: str | None = None,
 ) -> MutationContext:
     """Capture pre-execution mutation state.
 
     Call this before publishing the start event and executing the tool.
     """
-    ctx = MutationContext(workspace_cwd=workspace_cwd, tool_operation_id=tool_operation_id)
+    ctx = MutationContext(
+        workspace_cwd=workspace_cwd, tool_operation_id=tool_operation_id, observe=guard.WorkspaceObserver(session_id)
+    )
     if tracker is None:
         return ctx
 
@@ -668,7 +672,7 @@ async def prepare_mutation_tracking(
         if tool_name in _FILE_TOOLS and not ctx.capture_at_publication:
             ctx.file_mutation = await loop.run_in_executor(
                 None,
-                workspace_observer(_track_file_mutation_before),
+                ctx.observe(_track_file_mutation_before),
                 tracker,
                 tool_name,
                 args,
@@ -682,10 +686,10 @@ async def prepare_mutation_tracking(
 
         # Git calibration + shell heuristic scan
         if is_shell or tool_name in _IMPLICIT_WRITE_TOOLS:
-            ctx.git_calibrator = await _track_git_capture_before(tracker, args, workspace_cwd, ctx.shell_capture)
+            ctx.git_calibrator = await _track_git_capture_before(tracker, args, ctx)
             if is_shell:
                 ctx.shell_scan_before = await loop.run_in_executor(
-                    None, workspace_observer(_track_shell_scan_before), tracker, args, workspace_cwd, ctx.shell_capture
+                    None, ctx.observe(_track_shell_scan_before), tracker, args, workspace_cwd, ctx.shell_capture
                 )
     except BaseException:
         abort_mutation_tracking(ctx, coordinator, tracker=tracker, may_have_run=False)
@@ -721,12 +725,12 @@ async def finalize_mutation_tracking(
     if ctx.file_mutation is not None:
         if not ctx.file_mutation.settled:
             await loop.run_in_executor(
-                None, workspace_observer(partial(tracker.record_after, ctx.file_mutation, settled=True))
+                None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True))
             )
             ctx.file_mutation.t_end = time.time()
         result.file_changed_at = ctx.file_mutation.changed_at
         before_text, after_text, before_missing, after_missing = await loop.run_in_executor(
-            None, workspace_observer(_read_file_snapshot_with_status), tracker, ctx.file_mutation
+            None, ctx.observe(_read_file_snapshot_with_status), tracker, ctx.file_mutation
         )
         result.file_snapshot = (before_text, after_text)
         result.file_before_missing = before_missing
@@ -749,11 +753,11 @@ async def finalize_mutation_tracking(
         shell_mutations = await _finish_shell_capture(tracker, ctx, call_id, coordinator, tool_errored)
         if shell_mutations:
             result.shell_snapshots = await loop.run_in_executor(
-                None, workspace_observer(_read_shell_snapshots), tracker, shell_mutations
+                None, ctx.observe(_read_shell_snapshots), tracker, shell_mutations
             )
     elif coordinator is not None:
         await loop.run_in_executor(
-            None, workspace_observer(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, []
+            None, ctx.observe(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, []
         )
 
     return result
@@ -817,7 +821,7 @@ async def _record_completed_shell(
     if ctx.shell_scan_before is not None:
         try:
             observations, truncated = await loop.run_in_executor(
-                None, workspace_observer(_track_shell_scan_after), ctx.shell_scan_before, tracker
+                None, ctx.observe(_track_shell_scan_after), ctx.shell_scan_before, tracker
             )
         except OSError:
             logger.debug("Shell after-scan failed", exc_info=True)
@@ -825,15 +829,15 @@ async def _record_completed_shell(
 
     if ctx.git_calibrator is not None:
         same_call_paths = {observation.path for observation in observations}
-        observations.extend(await _track_git_calibrate_after(ctx.git_calibrator, same_call_paths))
+        observations.extend(await _track_git_calibrate_after(ctx, ctx.git_calibrator, same_call_paths))
         truncated |= ctx.git_calibrator.detection_truncated
 
     mutations, proven = await loop.run_in_executor(
-        None, workspace_observer(_settle_shell_observations), tracker, ctx, observations, call_id, truncated
+        None, ctx.observe(_settle_shell_observations), tracker, ctx, observations, call_id, truncated
     )
     if coordinator is not None:
         await loop.run_in_executor(
-            None, workspace_observer(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, proven
+            None, ctx.observe(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, proven
         )
     return mutations
 
@@ -1018,7 +1022,7 @@ def abort_mutation_tracking(
     if tracker is not None and ctx.file_mutation is not None and not ctx.file_mutation.settled:
         try:
             if may_have_run:
-                tracker.record_after(ctx.file_mutation)
+                ctx.observe(tracker.record_after)(ctx.file_mutation)
             else:
                 tracker.settle_unexecuted(ctx.file_mutation)
         except Exception:

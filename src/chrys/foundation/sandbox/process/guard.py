@@ -64,9 +64,13 @@ class SandboxGuard:
     def user_reads(self) -> contextlib.AbstractContextManager[None]:
         return sandbox_client.user_reads()
 
-    def workspace_reads(self, roots: tuple[str, ...]) -> contextlib.AbstractContextManager[None]:
+    def workspace_reads(
+        self, roots: tuple[str, ...], *, snapshot_session: str | None = None
+    ) -> contextlib.AbstractContextManager[None]:
         rt = self.active_runtime()
-        return rt.workspace_reads(roots) if rt is not None else contextlib.nullcontext()
+        return (
+            rt.workspace_reads(roots, snapshot_session=snapshot_session) if rt is not None else contextlib.nullcontext()
+        )
 
     def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]:
         return sandbox_client.workdir_config_reads(path)

@@ -599,6 +599,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                 is_shell,
                 workspace_cwd=self._workspace_cwd,
                 coordinator=self._mutation_coordinator,
+                session_id=self._session_id,
                 tool_operation_id=tool_operation_id(_meta),
             )
             if mut_ctx.shell_capture is not None:

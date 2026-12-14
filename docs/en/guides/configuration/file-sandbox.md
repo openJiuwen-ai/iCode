@@ -59,7 +59,7 @@ If an automatic scratch or cache directory contains the running iCode installati
 
 So some commands stop working under the sandbox, and tell you so with "Operation not permitted": `git config --global` and `cargo install`, for example. Run those yourself, outside iCode. If a build tool needs another folder, add it under **`sandbox.files.commands.write_paths`** in `~/.chrys/settings.yaml`; what's listed above as never changeable stays that way. An MCP server you configured can be given its own folders with `write_paths`, as with `read_paths` below.
 
-When you approve a write outside the workspace, iCode takes the before and after snapshots while that approval is active. The snapshots do not extend the approval.
+When you approve a write outside the workspace, iCode takes the before and after snapshots while that approval is active. iCode also takes snapshots of changes it detects from Shell commands in folders you allow for the turn or session, or list in `sandbox.files.commands.write_paths`. This includes changes Git detects when a script runs in an approved repository. Taking a snapshot does not extend the approval.
 
 Rolling back a turn follows the same rules: a file is put back only where the agent may change files now. If a folder on its path has since been turned into a link to somewhere outside, that file isn't restored, and the rollback says why.
 

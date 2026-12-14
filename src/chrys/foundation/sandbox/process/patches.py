@@ -219,7 +219,7 @@ def _fallback_fd(path: str, flags: int, mode: int = 0o666, *, given: str | None 
     if rt.service_covers(path, given=given):
         return rt.open_service(path, flags, mode)
     reader = sandbox_client.workspace_reader.get()
-    return reader(path, flags) if reader is not None else None
+    return reader.read(path, flags) if reader is not None else None
 
 
 def _open_file(path: str | bytes, flags: int) -> int:
@@ -538,7 +538,7 @@ def _fallback_dir_fd(path: str) -> int | None:
     if rt.service_covers(path):
         return rt.opendir_service(path)
     reader = sandbox_client.workspace_reader.get()
-    return reader(path, None) if reader is not None else None
+    return reader.read(path, None) if reader is not None else None
 
 
 def _patched_listdir(path="."):

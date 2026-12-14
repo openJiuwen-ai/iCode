@@ -395,6 +395,7 @@ REGULAR_RULES = (
         (
             "src/chrys/app/cli/workflow.py",
             "src/chrys/app/tui/screens/agents/panels/acp.py",
+            "src/chrys/app/tui/screens/diff/rollback_modal.py",
             "src/chrys/app/tui/screens/dialogs/connection_test.py",
             "src/chrys/app/tui/screens/dialogs/session_title.py",
             "src/chrys/app/tui/support/file_manager.py",

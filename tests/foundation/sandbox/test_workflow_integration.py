@@ -326,29 +326,58 @@ asyncio.run(run())
     assert not list((hooks / "tmp").iterdir())
 
 
-@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "shell", "shell_sibling", "shell_git", "shell_configured"])
 def test_approved_external_file_rolls_back_each_turn(sandbox: Sandbox, tool: str) -> None:
-    target = sandbox.granted / "note.txt"
+    configured = tool == "shell_configured"
+    target = (sandbox.ws if configured else sandbox.granted) / "note.txt"
     target.write_bytes(b"original")
+    sibling = sandbox.granted / "second.txt"
+    sibling.write_bytes(b"untouched")
+    if configured:
+        (sandbox.root / "config" / "settings.yaml").write_text(
+            f"sandbox:\n  files:\n    commands:\n      write_paths: [{json.dumps(str(sandbox.granted))}]\n",
+            encoding="utf-8",
+        )
+    if tool == "shell_git":
+        from .test_write_control import _git
+
+        (sandbox.granted / "update.sh").write_bytes(b"printf done > second.txt\n")
+        _git(sandbox.granted, "init", "-q")
+        _git(sandbox.granted, "add", ".")
+        _git(sandbox.granted, "commit", "-qm", "initial")
     results = sandbox.run(
         r"""
-import asyncio, pytest
+import asyncio, pytest, shlex
 from pathlib import Path
+from chrys.app.tui.screens.diff.rollback_modal import plan_for_target
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, RollbackResult, UserRollback
+from chrys.foundation.platform import get_platform
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from tests.orchestration.workflows._hosting import make_host, make_profile, patch_runtime
 
 async def main():
-    target = Path(GRANT) / "note.txt"
     tool = os.environ["FILE_TOOL"]
-    responses = []
-    for old, new in [("original", "writing"), ("writing", "done")]:
-        args = {"content": new, "overwrite": True} if tool == "write_file" else {"old_string": old, "new_string": new}
-        responses.extend([MockResponse(tool_calls=[(tool, new, {"path": str(target), **args})]), MockResponse(text="ok")])
+    target = Path(WS if tool == "shell_configured" else GRANT) / "note.txt"
+    second = Path(GRANT) / "second.txt" if tool.startswith("shell_") else target
+    calls = [
+        ("write_file", "first", {"path": str(target), "content": "writing", "overwrite": True}),
+        ("write_file", "second", {"path": str(second), "content": "done", "overwrite": True}),
+    ]
+    if tool == "edit_file":
+        calls = [(tool, new, {"path": str(target), "old_string": old, "new_string": new})
+                 for old, new in [("original", "writing"), ("writing", "done")]]
+    elif tool.startswith("shell"):
+        args = {"command": "printf done > " + shlex.quote(str(second)), "reason": "Edit note"}
+        if tool == "shell_git":
+            # The script's target is invisible to the command-line detector.
+            args.update(command="sh update.sh", workdir=GRANT)
+        calls[1] = (get_platform().shell.name, "second", args)
+    responses = [response for call in calls for response in (MockResponse(tool_calls=[call]), MockResponse(text="ok"))]
     with pytest.MonkeyPatch.context() as patch:
         patch_runtime(patch, [MockChatClient(responses=responses)], builtin_tools=True)
-        profile = make_profile(builtins=["filesystem.write", "filesystem.read"])
+        profile = make_profile(builtins=["filesystem.write", "filesystem.read", "shell"])
         host = make_host(Path(CONFIG), project=Path(WS), profiles=[profile],
                          approval_mode=ApprovalMode.MANUAL, allow_user_interaction=True)
         results.update(prompts=[], rollbacks=[], sizes=[])
@@ -362,12 +391,19 @@ async def main():
         await host.event_bus.subscribe(RollbackResult, reverted)
         try:
             await host.start()
-            for i in range(2):
-                await host.run_until_final(f"Update note {i}", timeout=20)
-                results["sizes"].append(target.stat().st_size)
+            for i, path in enumerate((target, second)):
+                await host.run_until_final(f"Update note {i}", timeout=ENGINE_TURN_TIMEOUT)
+                results["sizes"].append(path.stat().st_size)
+            tracker = host.engine.mutation_tracker
+            results["plans"] = []
             for turn in (1, 0):
+                plan = plan_for_target(tracker, turn)
+                results["plans"].append([len(plan.entries), [reason.value for _, reason in plan.exclusions]])
+            for turn, path in ((1, second), (0, target)):
                 await host.event_bus.publish(UserRollback(target_turn=turn, revert_changes=True), raise_handler_errors=True)
-                results["sizes"].append(target.stat().st_size)
+                results["sizes"].append(path.stat().st_size)
+                assert client.current_scope.get() is None
+                assert client.workspace_reader.get() is None
         finally:
             await host.shutdown()
 
@@ -375,10 +411,15 @@ asyncio.run(main())
 """,
         env={**_ENV, "FILE_TOOL": tool},
     )
-    assert results["prompts"] == ["sandbox.write", "filesystem.write", "filesystem.write"]
+    second_kind = "shell" if tool.startswith("shell") else "filesystem.write"
+    sandbox_prompts = [] if configured else ["sandbox.write"]
+    assert results["prompts"] == [*sandbox_prompts, "filesystem.write", second_kind]
+    separate_files = tool.startswith("shell_")
+    assert results["plans"] == [[1, []], [2 if separate_files else 1, []]]
     assert results["rollbacks"] == [[True, 1, 0], [True, 1, 0]]
-    assert results["sizes"] == [7, 4, 7, 8]
+    assert results["sizes"] == [7, 4, 9 if separate_files else 7, 8]
     assert target.read_bytes() == b"original"
+    assert sibling.read_bytes() == b"untouched"
 
 
 @pytest.mark.parametrize(("mode", "detach"), [("async", False), ("fire_and_forget", True)])
@@ -683,3 +724,79 @@ asyncio.run(main())
     assert result["connected"], result.get("error")
     assert (sandbox.other / "acp-output.txt").read_bytes() == b"note"
     assert (sandbox.ws / "acp-output.txt").exists() == external
+
+
+def test_snapshot_observer_follows_live_write_grants(sandbox: Sandbox) -> None:
+    target = sandbox.granted / "note.txt"
+    target.write_bytes(b"original")
+    results = sandbox.run(
+        r"""
+from pathlib import Path
+from chrys.foundation import guard
+
+path = Path(GRANT) / "note.txt"
+scope = policy.Scope(key="a", roots=(WS,), workdir_root=WS)
+observe = guard.WorkspaceObserver(scope.key)
+other = guard.WorkspaceObserver("b")
+read = observe(path.read_text)
+
+def snapshot():
+    check("during", path.read_text)
+    reader = client.workspace_reader.get()
+    assert reader.read(str(path), os.O_WRONLY) is None
+    assert not RT.service_covers(str(path))
+    profile = RT.child_profile(None, GRANT)
+    assert GRANT in profile.allow and GRANT not in profile.write_allow
+    RT.revoke(grant.id)
+    check("revoked", path.read_text)
+    assert GRANT not in RT.child_profile(None, GRANT).allow
+
+RT.grant(scope, "session", GRANT, access="read")
+RT.grant(scope, "call", GRANT, access="write")
+check("temporary", read)
+grant = RT.grant(scope, "session", GRANT, access="write")
+check("other", other(path.read_text))
+observe(snapshot)()
+RT.grant(scope, "turn", GRANT, access="write")
+check("turn", read)
+RT.end_turn(scope.key)
+check("ended", read)
+check("host", path.read_text)
+assert client.workspace_reader.get() is None
+assert client.current_scope.get() is None
+""",
+    )
+    for key in ("during", "turn"):
+        assert results[key] == {"ok": True, "value": "original"}
+    for key in ("temporary", "other", "revoked", "ended", "host"):
+        assert results[key]["error"] == "PermissionError", results[key]
+    assert target.read_bytes() == b"original"
+
+
+def test_aborted_file_snapshot_uses_original_session(sandbox: Sandbox) -> None:
+    results = sandbox.run(
+        r"""
+from pathlib import Path
+from chrys.foundation import guard
+from chrys.service.mutations.pipeline import MutationContext, abort_mutation_tracking
+from chrys.service.mutations.store import SnapshotStore
+from chrys.service.mutations.tracker import MutationTracker
+from chrys.service.mutations.types import MutationOp, MutationSource
+
+scope = policy.Scope(key="session", roots=(WS,), workdir_root=WS)
+target = Path(GRANT) / "f.txt"
+tracker = MutationTracker(SnapshotStore(RT.sessions_dir / "session"))
+tracker.start_turn(1)
+RT.grant(scope, "session", GRANT, access="write")
+with client.scoped(scope):
+    row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "call")
+    target.write_text("edited")
+# Simulate cancellation before the post-write snapshot settled.
+ctx = MutationContext(file_mutation=row, observe=guard.WorkspaceObserver(scope.key))
+abort_mutation_tracking(ctx, None, tracker=tracker)
+results["after"] = tracker.store.read_blob(row.after_hash).decode() if row.after_hash else str(row.after_skip)
+assert client.workspace_reader.get() is None
+assert client.current_scope.get() is None
+""",
+    )
+    assert results["after"] == "edited"

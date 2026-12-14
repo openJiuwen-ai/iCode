@@ -71,7 +71,13 @@ workdir_config_paths: contextvars.ContextVar[tuple[str, ...]] = contextvars.Cont
 )
 
 
-workspace_reader: contextvars.ContextVar[Callable[[str, int | None], int | None] | None] = contextvars.ContextVar(
+@dataclass
+class _WorkspaceReader:
+    read: Callable[[str, int | None], int | None]
+    snapshot_session: str | None
+
+
+workspace_reader: contextvars.ContextVar[_WorkspaceReader | None] = contextvars.ContextVar(
     "sandbox_workspace_reader", default=None
 )
 
@@ -330,42 +336,69 @@ class Runtime:
         return accepted, refused
 
     @contextlib.contextmanager
-    def workspace_reads(self, roots: tuple[str, ...]) -> Generator[None]:
-        """Read a candidate workspace during a synchronous load, before its first tool call.
+    def workspace_reads(self, roots: tuple[str, ...], *, snapshot_session: str | None = None) -> Generator[None]:
+        """Read a candidate workspace or take a synchronous mutation snapshot.
 
         Keep the helper local to this reader. A failed build must never register
         the candidate as a service root or change the paths of child processes.
         """
         accepted, _ = self._partition_roots(roots)
         pending = [p for p in accepted if self.is_private(p) and not self.service_covers(p) and os.path.isdir(p)]
-        if not pending:
+        if not pending and not snapshot_session:
             yield
             return
         helper: FileHelper | None = None
 
-        def pick() -> FileHelper:
-            nonlocal helper
-            if helper is None or helper.closed:
-                helper = self._spawn_helper(pending, writes=[])
-            return helper
-
         def read(path: str, flags: int | None) -> int | None:
-            if current_scope.get() is not None or not any(confine.is_within(path, root) for root in pending):
+            if current_scope.get() is not None or (flags is not None and flags & _WRITE_FLAGS):
                 return None
+            grant_root = None
+            if not any(confine.is_within(path, root) for root in pending):
+                # Check for revocation even when this scan already has a helper.
+                grant_root = self._snapshot_root(reader.snapshot_session, path)
+                if grant_root is None:
+                    return None
+
+            def pick() -> FileHelper:
+                nonlocal helper
+                if helper is not None and not helper.closed and (not grant_root or grant_root in helper.paths):
+                    return helper
+                paths = [*pending, grant_root] if grant_root else pending
+                if helper is not None:
+                    helper.retire()
+                helper = self._spawn_helper(paths, writes=[])
+                return helper
+
             if flags is None:
                 return self._with_retry(pick, {"op": "list", "path": path})
-            if flags & _WRITE_FLAGS:
-                return None
             return self._with_retry(pick, {"op": "open", "path": path, "flags": flags})
 
-        token = workspace_reader.set(read)
+        reader = _WorkspaceReader(read, snapshot_session)
+        token = workspace_reader.set(reader)
         try:
             yield
         finally:
             workspace_reader.reset(token)
             pending.clear()
+            reader.snapshot_session = None
             if helper is not None:
                 helper.retire()
+
+    def _snapshot_root(self, session_id: str | None, path: str) -> str | None:
+        """Match configured or reusable write access, excluding another call's temporary grants."""
+        if not session_id:
+            return None
+        roots = [
+            grant.path
+            for grant in self.grants.entries(session_id)
+            if grant.kind in ("turn", "session") and grant.access == "write"
+        ]
+        for root in (*roots, *self._write_extras()):
+            if not confine.is_within(path, root):
+                continue
+            if self._grant_check()(root) and not self.is_write_protected(root, holding_install=True):
+                return root
+        return None
 
     def register_roots(self, owner: str, roots: list[str] | tuple[str, ...]) -> list[str]:
         """Serve *roots* to iCode's own code; returns the roots refused as protected."""
@@ -861,6 +894,15 @@ class Runtime:
             access = self._served_access(cwd, admitted, agent_directories=paths.agent_directories)
             roots = admitted if admitted is not None else self.service_paths()
         extra = [p for p in paths.reads if not policy.is_protected(p, self.settings.floor_extra)]
+        # Git calibration runs outside the tool scope. Read just its repository
+        # without treating the session's grant as another writable workspace.
+        reader = workspace_reader.get()
+        if scope is None and cwd and reader is not None and reader.snapshot_session:
+            directory = confine.real(cwd)
+            if not any(confine.is_within(directory, root) for root in roots) and self._snapshot_root(
+                reader.snapshot_session, directory
+            ):
+                extra.append(directory)
         writable_extra = self._write_extras(paths.writes)
         git_dirs = self._git_dirs(access.roots)
         roots = [

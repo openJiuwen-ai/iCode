@@ -65,17 +65,22 @@ def matches_workspace(cwd: str) -> bool:
         return False
 
 
-def workspace_observer[**P, T](observe: Callable[P, T]) -> Callable[P, T]:
-    """Carry only the selected workspace through run_in_executor, including Git reads."""
-    roots = workspace_roots()
-    if not roots or not current().active:
-        return observe
+@dataclass(frozen=True)
+class WorkspaceObserver:
+    """Carry the tool's workspace and session identity, never an open helper or a grant."""
 
-    def run(*args: P.args, **kwargs: P.kwargs) -> T:
-        with workspace_context(roots), current().workspace_reads(roots):
-            return observe(*args, **kwargs)
+    session_id: str | None = None
+    roots: tuple[str, ...] = field(default_factory=workspace_roots)
 
-    return run
+    def __call__[**P, T](self, observe: Callable[P, T]) -> Callable[P, T]:
+        if not (self.roots or self.session_id) or not current().active:
+            return observe
+
+        def run(*args: P.args, **kwargs: P.kwargs) -> T:
+            with workspace_context(self.roots), current().workspace_reads(self.roots, snapshot_session=self.session_id):
+                return observe(*args, **kwargs)
+
+        return run
 
 
 @dataclass
@@ -134,7 +139,9 @@ class Guard(Protocol):
 
     def user_reads(self) -> contextlib.AbstractContextManager[None]: ...
 
-    def workspace_reads(self, roots: tuple[str, ...]) -> contextlib.AbstractContextManager[None]: ...
+    def workspace_reads(
+        self, roots: tuple[str, ...], *, snapshot_session: str | None = None
+    ) -> contextlib.AbstractContextManager[None]: ...
 
     def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]: ...
 
@@ -192,7 +199,9 @@ class _NoGuard:
     def user_reads(self) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
-    def workspace_reads(self, roots: tuple[str, ...]) -> contextlib.AbstractContextManager[None]:
+    def workspace_reads(
+        self, roots: tuple[str, ...], *, snapshot_session: str | None = None
+    ) -> contextlib.AbstractContextManager[None]:
         return contextlib.nullcontext()
 
     def workdir_config_reads(self, path: Path) -> contextlib.AbstractContextManager[None]:

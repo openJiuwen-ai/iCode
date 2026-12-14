@@ -59,7 +59,7 @@ process 后端随 iCode 主安装包提供，只有请求保护时才加载。�
 
 所以有些命令在沙箱里会报 Operation not permitted，比如 `git config --global`、`cargo install`，请你在 iCode 之外自己运行。如果构建工具需要别的文件夹，在 `~/.chrys/settings.yaml` 的 **`sandbox.files.commands.write_paths`** 里添加；上面"永远不可改"的位置加了也不生效。你配置的 MCP 服务可以用 `write_paths` 单独放行自己的文件夹，写法和下面的 `read_paths` 相同。
 
-你批准写入工作区外的文件后，iCode 会在授权有效期内保存写入前后的快照。保存快照不会延长授权。
+你批准写入工作区外的文件后，iCode 会在授权有效期内保存写入前后的快照。如果你授权本轮或本会话写入某个目录，或在 `sandbox.files.commands.write_paths` 中列出该目录，iCode 也会为检测到的 Shell 文件改动保存快照。这包括在已授权仓库内运行脚本时，Git 检测到的改动。保存快照不会延长授权。
 
 回滚一个回合也遵守同样的规则：文件只会恢复到智能体现在能改动的位置。如果它路径上的某个文件夹后来被换成了指向外面的链接，这个文件不会被恢复，回滚结果会写明原因。
 
