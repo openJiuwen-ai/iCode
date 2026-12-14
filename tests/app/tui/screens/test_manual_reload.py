@@ -832,3 +832,64 @@ async def test_panel_finalize_failure_stops_only_this_reload(agent_engine, tmp_p
         await wait_for(
             lambda: session.seen.of(ev.SettingsReloaded), pilot=session.pilot, description="a later reload succeeds"
         )
+
+
+async def test_repair_legacy_sandbox_at_startup_reloads_even_when_already_off(agent_engine, tmp_path, monkeypatch):
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+
+    path = settings_path()
+    path.write_text("sandbox.files.enabled: maybe\n", encoding="utf-8")
+    activate_model_profile(MAIN_MODEL)
+    initial = load_settings(model_profile=MAIN_MODEL)
+    assert initial.sandbox_needs_repair
+    install_process_settings(initial)
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial.settings) as session:
+        session.engine.settings_handle.install(initial)
+        panel = session.main._settings_coordinator()
+        assert panel.loaded.sandbox_needs_repair
+        panel.schedule_persist(
+            {"sandbox.backend": "jiuwenbox", "sandbox.enabled": False, "sandbox.files.enabled": False}
+        )
+        panel.on_dialog_closed()
+        assert await panel.wait_for_finalize(panel.finalize_failures) is None
+        assert not panel.loaded.sandbox_needs_repair
+        assert not panel.restart_pending_keys()
+
+
+async def test_conflicting_sandbox_choices_do_not_recommend_a_restart(agent_engine, tmp_path, monkeypatch):
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+
+    path = settings_path()
+    activate_model_profile(MAIN_MODEL)
+    initial = load_settings(model_profile=MAIN_MODEL)
+    install_process_settings(initial)
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial.settings) as session:
+        path.write_text("sandbox.enabled: true\nsandbox.files.enabled: true\n", encoding="utf-8")
+        report = await reload_report(session)
+        assert "controls.sandbox_conflict" in report
+        assert "controls.settings_restart_required" not in report
+        panel = session.main._settings_coordinator()
+        assert panel.loaded.sandbox_next_invalid
+        panel.schedule_persist(
+            {"sandbox.backend": "jiuwenbox", "sandbox.enabled": False, "sandbox.files.enabled": False}
+        )
+        panel.on_dialog_closed()
+        assert await panel.wait_for_finalize(panel.finalize_failures) is None
+        assert not panel.loaded.sandbox_next_invalid
+
+
+async def test_fork_reload_does_not_label_a_saved_switch_as_overridden(
+    agent_engine, tmp_path, monkeypatch, forked_remote_sandbox
+):
+    from chrys.foundation.config.settings_store import load_settings
+
+    path, initial = forked_remote_sandbox
+    async with running_session(agent_engine, tmp_path, monkeypatch, settings=initial) as session:
+        # Match TUI startup, which installs the inherited selector's CLI provenance.
+        session.engine.settings_handle.install(load_settings(model_profile=MAIN_MODEL))
+        path.write_bytes(b"sandbox.backend: process\nsandbox.enabled: true\n")
+        report = await reload_report(session)
+        assert "sandbox.backend" in report["controls.settings_restart_required"]
+        assert "sandbox.backend" not in report.get("controls.reload_shadowed", "")

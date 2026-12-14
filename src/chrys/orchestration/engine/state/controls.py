@@ -198,6 +198,10 @@ _WORKSPACE_CHANGE_CANCELLED = msg(
     "controls.workspace_change_cancelled", fallback="Changing the working directory or workspace was cancelled."
 )
 _WORKSPACE_SESSION_CHANGED = msg("controls.workspace_session_changed", fallback="The active session changed.")
+_SANDBOX_CONFLICT = msg(
+    "controls.sandbox_conflict",
+    fallback="Sandbox settings conflict. Check sandbox.backend, sandbox.enabled and sandbox.files.enabled before restarting.",
+)
 _CONTROLS_SETTINGS_RESTART_REQUIRED = msg(
     "controls.settings_restart_required",
     fallback="Restart to apply these settings: {keys}.",
@@ -816,7 +820,26 @@ class RuntimeControls:
                 # A reload is the moment a user finds out their edit did not take.
                 # Startup already reports these; dropping them here would make the
                 # same bad value silent from the second read onwards.
-                for warning in settings_warning_events(loaded):
+                warnings = settings_warning_events(loaded)
+                if loaded.sandbox_next_invalid:
+                    # Retain the fork snapshot, but never recommend restarting
+                    # into an invalid selector. Individual errors already warn.
+                    deferred_keys = tuple(key for key in deferred_keys if key not in SANDBOX_KEYS)
+                    if candidate.settings.sandbox_selection().problem and candidate.sealed_keys.isdisjoint(
+                        SANDBOX_KEYS
+                    ):
+                        conflict = _SANDBOX_CONFLICT.bind()
+                        if event.manual:
+                            report.append(conflict)
+                        else:
+                            warnings.append(
+                                Warning(
+                                    code="sandbox_config_error",
+                                    message=format_message(conflict),
+                                    display_message=conflict,
+                                )
+                            )
+                for warning in warnings:
                     await self._bus.publish(dataclasses.replace(warning, session_id=self._session.session_id))
                 if deferred_keys and not event.manual:
                     display_message = _CONTROLS_SETTINGS_RESTART_REQUIRED.bind(keys=DisplaySequence(deferred_keys))
@@ -1000,7 +1023,10 @@ class RuntimeControls:
                     if not (name == "model_profile" and kept_model)
                     and name in new.file_values
                     and new.file_values[name] != after[name]
-                    and new.source_for(entry.key).layer in upper_layers
+                    and (
+                        new.next_source_for(entry.key) if entry.key in SANDBOX_KEYS else new.source_for(entry.key)
+                    ).layer
+                    in upper_layers
                 )
                 if shadowed:
                     report.append(_RELOAD_SHADOWED.bind(keys=DisplaySequence(tuple(shadowed))))

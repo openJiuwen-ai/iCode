@@ -9,7 +9,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 from chrys.foundation import guard
 from chrys.foundation.sandbox import startup
@@ -88,12 +87,8 @@ def test_process_probe_is_independent_of_user_selection(
     assert result["status"] == "active"
     assert len(result["checks"]) >= 18
     assert all(check["pass"] for check in result["checks"])
-    # CLI bootstrap may add upstream migration metadata. Sandbox choices must
-    # remain untouched; the diagnostic subprocess uses a separate empty home.
-    saved = yaml.safe_load((config / "settings.yaml").read_text())
-    saved.pop("migrations", None)
-    saved.pop("schema_version", None)
-    assert saved == (yaml.safe_load(document) or {})
+    # Diagnostics must leave even an empty settings document byte-for-byte intact.
+    assert (config / "settings.yaml").read_bytes() == document.encode()
     assert not list(home.glob(".icode-sandbox-probe-*"))
 
 

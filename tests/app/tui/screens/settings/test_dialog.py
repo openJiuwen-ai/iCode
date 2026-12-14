@@ -1337,3 +1337,19 @@ async def test_sandbox_selector_names_the_process_environment_override(monkeypat
         row = _rows(dialog)["sandbox.backend"]
         assert row.query_one(Select).disabled
         assert "CHRYS_FILE_SANDBOX" in _hint(row)
+
+
+async def test_sandbox_invalid_enable_can_be_repaired_by_selecting_off() -> None:
+    ports = StubPorts(sealed_keys=frozenset({"sandbox.enabled"}))
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        control = _rows(dialog)["sandbox.backend"].query_one(Select)
+        assert control.value == "invalid"
+        control.value = ""
+        await wait_for(lambda: bool(ports.persisted), pilot=pilot, description="repair invalid sandbox settings")
+        ports.desired.update(ports.persisted[0])
+        dialog.reproject()
+        assert control.value == ""
+        assert ports.persisted == [
+            {"sandbox.backend": "jiuwenbox", "sandbox.enabled": False, "sandbox.files.enabled": False}
+        ]

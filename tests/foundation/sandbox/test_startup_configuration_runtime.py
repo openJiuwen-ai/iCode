@@ -56,7 +56,10 @@ guard.install_at_startup(["run", "test"])
 initial = bootstrap_runtime(workdir=Path.cwd(), setup_telemetry=False).loaded
 result = {"active": guard.current().active, "clean": initial.document_error is None,
           "initial": initial.settings.session_title_auto}
+link = Path.home() / ".chrys/settings.yaml"
+assert link.is_symlink()
 result["reload"] = load_settings(manual_reload=True).settings.session_title_auto
+assert link.is_symlink()
 result["saved"] = persist({"session.title.auto": True}).ok
 result["after"] = load_settings(manual_reload=True).settings.session_title_auto
 print(json.dumps(result))

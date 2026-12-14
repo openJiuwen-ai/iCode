@@ -419,7 +419,7 @@ class WorkflowWorkerClient:
 
         try:
             # Its compiled bytecode: this worker's alone, no command the model starts may change it.
-            with guard.current().launching_configured(writes=[str(bytecode_cache)]):
+            with guard.current().launching_configured(writes=[str(bytecode_cache)], workspace_roots=(str(workspace),)):
                 process = await spawn_managed_stdio_process(
                     environment.executable,
                     str(host_path),

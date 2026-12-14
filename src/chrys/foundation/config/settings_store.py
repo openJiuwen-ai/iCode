@@ -219,8 +219,26 @@ class LoadedSettings:
     sandbox_next_start: Mapping[str, tuple[Any, SettingOrigin]] = field(default_factory=dict)
     """Selector values and sources before restart routing holds the running backend."""
 
+    sandbox_next_invalid: bool = False
+    """The saved selectors are invalid even if restart routing kept a usable running selection."""
+
     sandbox_write_revision: int | None = None
     """Writes confirmed before this reload read the files. Unset on snapshots outside the reload path."""
+
+    @property
+    def sandbox_needs_repair(self) -> bool:
+        """Whether the settings panel needs a repair even if Off is already in force."""
+        if self.sandbox_next_start:
+            if self.sandbox_next_invalid:
+                return True
+        elif not self.sealed_keys.isdisjoint(SANDBOX_KEYS):
+            return True
+        # The legacy switch falls through on invalid input instead of sealing.
+        # Don't hide a valid selection that won at another layer.
+        return any(
+            warning.key == "sandbox.files.enabled" and warning.origin.layer is Source.USER and warning.rejected
+            for warning in self.warnings
+        ) and all(self.next_source_for(key).layer is Source.DEFAULT for key in SANDBOX_KEYS)
 
     def next_source_for(self, key: str) -> SettingOrigin:
         """Source of a saved choice in the settings panel, including a deferred switch."""

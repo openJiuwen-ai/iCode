@@ -411,6 +411,13 @@ msgstr "模型配置不可用：{model}。"
 msgid "controls.reload_unknown_theme"
 msgstr "此会话中没有可用的主题“{theme}”。"
 
+#. English: Sandbox settings conflict. Check sandbox.backend, sandbox.enabled
+#. and sandbox.files.enabled before restarting.
+#. chrys-meta={"fingerprint":"cd2b0bfc774e42950330479a59d17255a277453b9f6c0b042d6661b00b00258a","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/state/controls.py
+msgid "controls.sandbox_conflict"
+msgstr "沙箱配置冲突。请先检查 sandbox.backend、sandbox.enabled 和 sandbox.files.enabled，再重启。"
+
 #. English: Restart to apply these settings: {keys}.
 #. chrys-meta={"fingerprint":"58a78efc37d84e54f532e99c0df0973b9fbbff5223608eb47574448dbc8fc04a","multiline":false,"placeholders":["keys"]}
 #: src/chrys/orchestration/engine/state/controls.py
@@ -7710,6 +7717,13 @@ msgstr "正在创建会话分支..."
 msgid "tui.fork_session.resume_hint"
 msgstr "命令会读取新终端的配置。若已启用 {backend}，请去掉 --sandbox。"
 
+#. English: The process sandbox cannot open a separate terminal. Switch here or
+#. copy the command to another terminal.
+#. chrys-meta={"fingerprint":"996cb1d518bdd53ce6e45ebbd3bd479bd55fe6b402dbf92adcf20d6c787da423","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/fork_session.py
+msgid "tui.fork_session.sandbox"
+msgstr "进程沙箱无法打开独立终端。请在当前窗口切换会话，或复制命令到其他终端运行。"
+
 #. English: macOS denied permission to control the terminal.
 #. chrys-meta={"fingerprint":"11a4a2110d21bd176b512e784b7999949f68a031022cc5714ce09c3cf1aa5d2d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/terminal/fork_tab.py
@@ -13229,6 +13243,12 @@ msgstr "将沙箱保护更改为“{mode}”？此设置影响所有工作区。
 #: src/chrys/app/tui/screens/settings/panes/sandbox.py
 msgid "tui.settings.sandbox.inherited"
 msgstr "沙箱设置继承自父窗口。执行 /reload 可重新读取配置。切换后端或更改进程沙箱开关需要重启。"
+
+#. English: Invalid configuration
+#. chrys-meta={"fingerprint":"6faec77e3070f3ac08eec6e1ce53f2e681d250b6703526a49f1a3149690db90b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.invalid"
+msgstr "配置无效"
 
 #. English: Protection
 #. chrys-meta={"fingerprint":"4f1ab633b569cfc6c52c3361c98997bc765aeccc84d1b1a0d61b3fdaed47901e","multiline":false,"placeholders":[]}

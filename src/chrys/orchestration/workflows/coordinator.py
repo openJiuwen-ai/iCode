@@ -627,7 +627,7 @@ class WorkflowCoordinator:
                 raise _not_confirmed(source)
         try:
             sdk = await materialize_runtime_sdk(config_dir)
-            environment = await prepare_workflow_environment(source, sdk=sdk)
+            environment = await prepare_workflow_environment(source, sdk=sdk, workspace=workdir)
         except WorkflowPreviewError as exc:
             raise _Rejection(exc.code, exc.message) from exc
         except OSError as exc:

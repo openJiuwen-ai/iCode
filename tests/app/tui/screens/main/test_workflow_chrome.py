@@ -21,7 +21,6 @@ from chrys.app.tui.screens.dialogs.runtime_details import RuntimeDetailsDialog
 from chrys.app.tui.screens.dialogs.workflow_input import WorkflowInputDialog
 from chrys.app.tui.screens.dialogs.workflow_picker import WorkflowPickerDialog
 from chrys.app.tui.screens.guides.screen import GuideDialog
-from chrys.app.tui.screens.main import workflow_content
 from chrys.app.tui.screens.main.model_indicator import ModelIndicatorState
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen, set_widget_visibility_without_layout
 from chrys.app.tui.widgets.chat.panel import ChatPanel
@@ -33,6 +32,7 @@ from chrys.foundation.config.settings import Settings
 from chrys.foundation.events import types as events
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.execution import ExecutionSnapshot
+from chrys.orchestration.workflows import preview as workflow_preview
 from tests.app.tui.screens.main._workflow_support import (
     WorkflowEngine,
     open_workflow,
@@ -475,14 +475,14 @@ async def test_slow_source_read_does_not_switch_back_to_code_tab(
         graph = panel.query_one(WorkflowGraph)
         diagram = graph.diagram
         started, release = threading.Event(), threading.Event()
-        read_entry_bytes = workflow_content.read_entry_bytes
+        read_entry_bytes = workflow_preview.read_entry_bytes
 
         def delayed_read(path: Path, kind: str) -> bytes:
             started.set()
             assert release.wait(10), "source read was not released"
             return read_entry_bytes(path, kind)
 
-        monkeypatch.setattr(workflow_content, "read_entry_bytes", delayed_read)
+        monkeypatch.setattr(workflow_preview, "read_entry_bytes", delayed_read)
         try:
             await click_when_settled(pilot, tabs.get_tab("workflow-code-tab"))
             await wait_for(started.is_set, pilot=pilot)

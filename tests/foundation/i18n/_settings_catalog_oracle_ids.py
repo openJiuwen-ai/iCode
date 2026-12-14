@@ -230,6 +230,7 @@ SETTINGS_MESSAGE_IDS: frozenset[str | tuple[str, str]] = frozenset(
         "tui.settings.sandbox.confirm",
         "tui.settings.sandbox.inherited",
         "tui.settings.sandbox.label",
+        "tui.settings.sandbox.invalid",
         "tui.settings.sandbox.off",
         "tui.settings.sandbox.pinned",
         "tui.settings.sandbox.process",

@@ -196,3 +196,21 @@ async def test_open_action_dismisses_only_after_host_success(monkeypatch) -> Non
             await wait_for(results.__len__, pilot=pilot)
             assert results == [result]
         assert calls == [(target, "fork-id", "/workspace"), (None, "fork-id", "/workspace")]
+
+
+async def test_confined_fork_offers_switch_and_copy_instead_of_terminal_launch(monkeypatch) -> None:
+    from textual.app import App
+
+    from chrys.app.tui.screens.dialogs.fork_session import ForkSessionDialog
+    from chrys.app.tui.terminal.fork_tab import ForkTabTarget
+    from chrys.foundation import guard
+
+    monkeypatch.setattr(guard, "confined", lambda: True)
+    app = App()
+    dialog = ForkSessionDialog("fork-1234", tab_target=ForkTabTarget("Ghostty", "/dev/ttys001"))
+    async with app.run_test():
+        await app.push_screen(dialog)
+        assert not list(dialog.query("#fork-session-open"))
+        assert dialog.query_one("#fork-session-switch").display
+        assert dialog.query_one("#fork-session-copy").display
+        assert dialog.query_one("#fork-session-tab-reason").display

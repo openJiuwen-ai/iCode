@@ -277,3 +277,34 @@ run(scenario)
     )
     assert result["prompts"] == 0, result
     assert "hard link" in result["message"] and "credentials" not in result["message"], result
+
+
+@pytest.mark.parametrize("tool", ["edit_file", "write_file"])
+def test_write_replaces_an_external_link_after_approval_of_its_directory(sandbox, tool):
+    link = sandbox.granted / "linked.txt"
+    link.symlink_to(sandbox.ws / "f.txt")
+    result = sandbox.run(
+        TOOLS
+        + f"TOOL = {tool!r}\n"
+        + r"""
+dialogs = []
+async def _respond(event):
+    dialogs.append(event.presentation_kind)
+    await BUS.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+async def scenario():
+    mw = middleware()
+    try:
+        path = os.path.join(GRANT, "linked.txt")
+        args = dict(old_string="WS", new_string="edited") if TOOL == "edit_file" else dict(content="edited", overwrite=True)
+        results["outcome"] = await call(mw, TOOL, path=path, **args)
+        results["dialogs"] = dialogs
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["dialogs"] == ["sandbox.write", ""], result
+    assert not link.is_symlink(), result
+    assert link.read_text() == "edited"
+    assert (sandbox.ws / "f.txt").read_text() == "WS"

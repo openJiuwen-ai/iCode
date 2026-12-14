@@ -1270,7 +1270,7 @@ async def test_start_engine_drops_deferred_settings_warnings_after_a_successful_
 
 
 async def test_start_engine_flushes_deferred_settings_warnings_when_falling_back() -> None:
-    """A failed restore leaves the bootstrap settings in force, so their warnings are due."""
+    """A failed restore reports the fallback directory's warnings."""
     calls: list[object] = []
 
     class _Engine:
@@ -1332,14 +1332,17 @@ async def test_start_engine_flushes_deferred_settings_warnings_when_falling_back
     app._startup_session_id = "session-1"
     app._startup_workspace_id = None
     app._bus = bus
-    app._deferred_settings_warnings = [Warning(code="settings_layer_warning", message="From the launch cwd.")]
+    app._deferred_settings_warnings = [Warning(code="stale", message="From the saved workspace.")]
+    app._settings_handle = SettingsHandle(
+        LoadedSettings(settings=Settings(), provenance={}, unknown_keys=("unknown.key",))
+    )
 
     from unittest.mock import AsyncMock
 
     app._choose_new_startup_session = AsyncMock(return_value=True)
     await app._start_engine(object(), _Screen())  # type: ignore[arg-type]
 
-    assert calls == ["prepare", "reset_restore", ("flushed", "settings_layer_warning"), "start"]
+    assert calls == ["prepare", "reset_restore", ("flushed", "setting_unknown_keys"), "start"]
     assert app._deferred_settings_warnings == []
 
 

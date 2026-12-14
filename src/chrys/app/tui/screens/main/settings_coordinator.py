@@ -307,6 +307,10 @@ class SettingsCoordinator:
             del self._desired[key]
         return self._queue.projected_value(key, self._desired.get(key, current))
 
+    def sandbox_edit_pending(self) -> bool:
+        """A complete selector edit supersedes a rejected file value in the open dialog."""
+        return "sandbox.backend" in self._desired or self._queue.projected_value("sandbox.backend", None) is not None
+
     def _sandbox_apply(self) -> Apply | None:
         """The process backend and backend switches take effect at startup."""
         loaded = self.loaded
@@ -386,6 +390,10 @@ class SettingsCoordinator:
         if "approval.default_mode" in result.written:
             # The shared handle has already recorded this receipt, including any environment override.
             self.projected_value("approval.default_mode")
+        if self.loaded.sandbox_needs_repair and not result.written.keys().isdisjoint(SANDBOX_KEYS):
+            # Repairing the on-disk selector may leave the effective value
+            # unchanged. Read it back so the rejection is retired as well.
+            self._reload_dirty = True
         if any(key in self._reload_keys and key not in SANDBOX_KEYS for key in result.written):
             self._reload_dirty = True
         self._reproject_dialog()

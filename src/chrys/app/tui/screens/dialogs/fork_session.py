@@ -41,6 +41,10 @@ _FORK_CREATED = msg("tui.fork_session.created", fallback="Created fork {fork_sho
 _FORK_TITLE_LOADING = msg("tui.fork_session.title.loading", fallback="Forking Session")
 _FORK_TITLE_ERROR = msg("tui.fork_session.title.error", fallback="Fork Failed")
 _FORK_TITLE_SUCCESS = msg("tui.fork_session.title.success", fallback="Session Forked")
+_FORK_SANDBOX = msg(
+    "tui.fork_session.sandbox",
+    fallback="The process sandbox cannot open a separate terminal. Switch here or copy the command to another terminal.",
+)
 _FORK_SWITCH = msg("tui.fork_session.button.switch", fallback="Switch")
 _FORK_OPEN_NEW_WINDOW = msg("tui.fork_session.button.open_new_window", fallback="Open in New Window")
 _FORK_NEW_TAB = msg("tui.fork_session.button.new_tab", fallback="Open in New Tab")
@@ -76,11 +80,14 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
     ) -> None:
         self._locale_controller = locale_controller
         self._fork_id = fork_id
-        self._show_new_window = show_new_window
-        self._tab_target = tab_target
+        confined = guard.confined()
+        self._show_new_window = show_new_window and not confined
+        self._tab_target = None if confined else tab_target
         self._cwd = cwd
         self._sandbox_selection = sandbox_selection
-        self._open_error: ForkSessionMessage | None = None if tab_target else TAB_UNAVAILABLE.bind()
+        self._open_error: ForkSessionMessage | None = (
+            _FORK_SANDBOX.bind() if confined else None if tab_target else TAB_UNAVAILABLE.bind()
+        )
         self._opening = False
         self._state: ForkSessionState = "success" if fork_id else "loading"
         self._message_value: ForkSessionMessage = (

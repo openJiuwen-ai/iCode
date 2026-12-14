@@ -100,13 +100,13 @@ async def rollback_files(
             window = coordinator.open_window(scope_paths, fallback_root=cwd)
             try:
                 started = time()
-                before = {path: snapshots.probe(path) for path, _ in plan.entries}
-                if any(_file_revision(path) != revision for path, revision in revisions.items()):
-                    raise ValueError(
-                        "Files changed while preparing rollback. Review the updated plan before confirming."
-                    )
-                # Under the sandbox, as the tool calls that made these changes were.
+                # Capture the pre-image and restore in the same workflow workspace.
                 with guard.current().session_scope(request.session_id, scope_paths, cwd):
+                    before = {path: snapshots.probe(path) for path, _ in plan.entries}
+                    if any(_file_revision(path) != revision for path, revision in revisions.items()):
+                        raise ValueError(
+                            "Files changed while preparing rollback. Review the updated plan before confirming."
+                        )
                     restored = tracker.restore_files(plan, blob_contents=blob_contents)
                 finished = time()
                 restored_paths = {item.path for item in restored if item.changed}

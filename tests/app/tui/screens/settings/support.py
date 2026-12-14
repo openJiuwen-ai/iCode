@@ -164,6 +164,9 @@ class StubPorts:
             return self.desired[key]
         return dataclasses.asdict(self.loaded.settings)[field_names_by_key(Settings)[key]]
 
+    def sandbox_edit_pending(self) -> bool:
+        return "sandbox.backend" in self.desired
+
     def restart_pending_keys(self) -> frozenset[str]:
         return self.restart_pending
 

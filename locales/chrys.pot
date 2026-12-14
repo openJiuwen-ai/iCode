@@ -378,6 +378,13 @@ msgstr ""
 msgid "controls.reload_unknown_theme"
 msgstr ""
 
+#. English: Sandbox settings conflict. Check sandbox.backend, sandbox.enabled
+#. and sandbox.files.enabled before restarting.
+#. chrys-meta={"fingerprint":"cd2b0bfc774e42950330479a59d17255a277453b9f6c0b042d6661b00b00258a","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/state/controls.py
+msgid "controls.sandbox_conflict"
+msgstr ""
+
 #. English: Restart to apply these settings: {keys}.
 #. chrys-meta={"fingerprint":"58a78efc37d84e54f532e99c0df0973b9fbbff5223608eb47574448dbc8fc04a","multiline":false,"placeholders":["keys"]}
 #: src/chrys/orchestration/engine/state/controls.py
@@ -7663,6 +7670,13 @@ msgstr ""
 msgid "tui.fork_session.resume_hint"
 msgstr ""
 
+#. English: The process sandbox cannot open a separate terminal. Switch here or
+#. copy the command to another terminal.
+#. chrys-meta={"fingerprint":"996cb1d518bdd53ce6e45ebbd3bd479bd55fe6b402dbf92adcf20d6c787da423","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/fork_session.py
+msgid "tui.fork_session.sandbox"
+msgstr ""
+
 #. English: macOS denied permission to control the terminal.
 #. chrys-meta={"fingerprint":"11a4a2110d21bd176b512e784b7999949f68a031022cc5714ce09c3cf1aa5d2d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/terminal/fork_tab.py
@@ -13010,6 +13024,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"3cbb87444c7b9e9eebb7b9b4cd1c60b4ce9e86bbb063a07a9d379626a35a9d74","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/panes/sandbox.py
 msgid "tui.settings.sandbox.inherited"
+msgstr ""
+
+#. English: Invalid configuration
+#. chrys-meta={"fingerprint":"6faec77e3070f3ac08eec6e1ce53f2e681d250b6703526a49f1a3149690db90b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.invalid"
 msgstr ""
 
 #. English: Protection

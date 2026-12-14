@@ -77,7 +77,7 @@ def scope_for(session_id: str | None, roots: list[str], workspace_cwd: str | Non
 
 def candidate_paths(tool_kind: str, arguments: Any, workspace_cwd: str | None) -> list[str]:
     """Resolved, existing paths a file tool call names."""
-    if tool_kind not in _PATH_KINDS or not isinstance(arguments, dict):
+    if (tool_kind not in _PATH_KINDS and tool_kind != KIND_FILESYSTEM_WRITE) or not isinstance(arguments, dict):
         return []
     raw: list[str] = []
     for key in _PATH_KEYS:
@@ -91,7 +91,12 @@ def candidate_paths(tool_kind: str, arguments: Any, workspace_cwd: str | None) -
     found = []
     for item in raw:
         try:
-            resolved = confine.real(resolve_workspace_path(item, base_cwd=workspace_cwd))
+            lexical = resolve_workspace_path(item, base_cwd=workspace_cwd)
+            # Atomic writes replace a link in its own directory. The original
+            # content for its preview and edit comes from a separate file.
+            if tool_kind == KIND_FILESYSTEM_WRITE and not os.path.islink(lexical):
+                continue
+            resolved = confine.real(lexical)
         except OSError, ValueError:
             continue
         if os.path.lexists(resolved):
@@ -131,7 +136,9 @@ def write_targets(tool_kind: str, arguments: Any, workspace_cwd: str | None) -> 
         for item in value if isinstance(value, list) else [value]:
             if isinstance(item, str) and item:
                 with contextlib.suppress(OSError, ValueError):
-                    found.append(confine.real(resolve_workspace_path(item, base_cwd=workspace_cwd)))
+                    lexical = resolve_workspace_path(item, base_cwd=workspace_cwd)
+                    parent, name = os.path.split(lexical)
+                    found.append(os.path.join(os.path.realpath(parent, strict=os.path.ALLOW_MISSING), name))
     return found
 
 

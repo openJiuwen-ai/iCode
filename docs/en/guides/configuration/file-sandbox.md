@@ -18,9 +18,11 @@ If the sandbox is requested but this computer can't provide it, iCode does not s
 
 The process backend ships in the main iCode installation and loads only when requested. For the common `sandbox.enabled` / `sandbox.backend: process` configuration and legacy switch compatibility, see [Configure a sandbox](./sandbox.md). A working-directory-only request still warns rather than stopping startup if protection is unavailable; it cannot weaken a request in the user settings.
 
-A user-owned `settings.yaml` symlink is supported, including its path allowances, extra protected paths and audit redaction settings. Reload follows the link. Saving from Settings replaces the link with a local settings file and leaves the external file unchanged. This does not make working-directory settings symlinks trusted.
+A user-owned `settings.yaml` symlink is supported, including its path allowances, extra protected paths and audit redaction settings. Checking status leaves the link intact. Reload follows the link. If the target is missing, check the warning from `icode sandbox status`. Saving from Settings replaces the link with a local settings file and leaves the external file unchanged. This does not make working-directory settings symlinks trusted.
 
 Whole private roots (such as the home folder, `/Volumes` or `/mnt`) and their ancestors cannot be granted or used as workspace/command allowances. Alternate spellings and filesystem aliases follow the same rule. Old grants covering these roots are ignored. A specific file directly below such a root can still be approved for one call, but its entire parent folder cannot be remembered; ordinary subdirectory grants are unchanged.
+
+When editing a symbolic link to a file, iCode reads the original content from the target and replaces the link itself on save. You may see separate requests to read the target and write in the link’s directory.
 
 ## What can be read
 

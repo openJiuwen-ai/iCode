@@ -3313,7 +3313,7 @@
         ["thread_pool", "await asyncio.to_thread(discover_workflows, config_dir=config_dir, workdir=workdir)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(ConfirmationLedger, ledger_path(config_dir))", "unresolved"],
         ["wrapper", "await materialize_runtime_sdk(config_dir)", "unresolved", "chrys.orchestration.workflows.preview.materialize_runtime_sdk"],
-        ["wrapper", "await prepare_workflow_environment(source, sdk=sdk)", "unresolved", "chrys.orchestration.workflows.preview.prepare_workflow_environment"],
+        ["wrapper", "await prepare_workflow_environment(source, sdk=sdk, workspace=workdir)", "unresolved", "chrys.orchestration.workflows.preview.prepare_workflow_environment"],
         ["wrapper", "await load_workflow(source, environment=environment, sdk=sdk, workspace=workdir, bytecode_cache=worker_bytecode_cache_dir(config_dir), ask_handler=callbacks.ask, emit_handler=callbacks.emit)", "unresolved", "chrys.orchestration.workflows.preview.load_workflow"],
         ["awaitable", "await owner.prepare(run_id=execution.run_id, identity=identity, title=admitted.graph.title, settings=settings, model_registry=self._model_registry, hooks=self._build_hooks, request_id=event.request_id, has_agents=bool(admitted.resolved_nodes()))", "unresolved"],
         ["wrapper", "await finish_close(asyncio.create_task(owner.save()))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
@@ -3448,7 +3448,7 @@
         ["awaitable", "await WorkflowEnvironmentManager(sdk_digest=sdk.digest).prepare(plan)", "unresolved"]
       ],
       "preview_workflow": [
-        ["wrapper", "await prepare_workflow_environment(source, sdk=sdk)", "unresolved", "chrys.orchestration.workflows.preview.prepare_workflow_environment"],
+        ["wrapper", "await prepare_workflow_environment(source, sdk=sdk, workspace=workspace)", "unresolved", "chrys.orchestration.workflows.preview.prepare_workflow_environment"],
         ["awaitable", "await on_environment_ready(environment)", "unresolved"],
         ["wrapper", "await load_workflow(source, environment=environment, sdk=sdk, workspace=workspace, bytecode_cache=bytecode_cache, diagnose=diagnose)", "unresolved", "chrys.orchestration.workflows.preview.load_workflow"],
         ["wrapper", "await _close_worker(loaded.client)", "unresolved", "chrys.orchestration.workflows.preview._close_worker"]

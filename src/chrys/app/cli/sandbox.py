@@ -490,9 +490,10 @@ def main(argv: list[str] | None = None) -> int:
     probe.add_argument("--json", action="store_true")
     args = parser.parse_args(argv or ["status"])
 
-    from chrys.orchestration.startup import bootstrap_runtime
+    from chrys.orchestration.startup import configure_utf8_stdio
 
-    bootstrap_runtime(configure_stdio=True, setup_telemetry=False)
+    # Inspection must not migrate or rewrite the user's configuration.
+    configure_utf8_stdio()
     if args.action in (None, "status"):
         if args.action is None:
             args = parser.parse_args(["status"])

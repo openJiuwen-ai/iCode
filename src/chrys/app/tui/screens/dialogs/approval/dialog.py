@@ -198,9 +198,12 @@ class _ReuseScope(RadioSet):
     """Keep every scope visible even when the translated labels no longer fit."""
 
     def on_resize(self, event: events.Resize) -> None:
+        self.fit_options()
+
+    def fit_options(self) -> None:
         buttons = self.query(RadioButton)
         required = sum(button.render().cell_length + button.styles.margin.right for button in buttons)
-        self.set_class(required > event.size.width, "-stacked")
+        self.set_class(required > self.size.width, "-stacked")
         if self.has_focus:
             self.call_after_refresh(self.scroll_visible, animate=False, immediate=True, top=True)
 
@@ -452,6 +455,11 @@ class ApprovalDialog(
     @on(Checkbox.Changed, "#reuse-remember")
     def _on_reuse_remember_changed(self, event: Checkbox.Changed) -> None:
         self.query_one("#reuse-options").display = event.value
+        if event.value:
+            # Showing a child of a scrolled container need not emit Resize.
+            scope = self.query_one("#reuse-scope", _ReuseScope)
+            scope.add_class("-stacked")
+            self.call_after_refresh(scope.fit_options)
         if self._reuse_offer is not None and self._reuse_offer.kind in _SANDBOX_OFFERS:
             self.query_one("#reuse-once-hint").display = not event.value
         if not event.value and self._reuse_offer is not None and self._reuse_offer.prefix:

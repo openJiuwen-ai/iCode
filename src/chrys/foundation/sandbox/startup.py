@@ -72,7 +72,11 @@ def settings_doc(path: Path, *, owned: bool = False, problems: list[str] | None 
         from chrys.foundation.config.user_settings import settings_edit
         from chrys.foundation.config.yaml_store import read_yaml_doc_readonly
 
-        doc = read_yaml_doc_readonly(Path(os.path.realpath(path)) if owned else path, strict=owned) or {}
+        document = path
+        if owned:
+            # An absent preference file is normal, a broken link is not.
+            document = path.resolve(strict=path.is_symlink())
+        doc = read_yaml_doc_readonly(document, strict=owned) or {}
         settings_edit(doc)
     except Exception as exc:
         if owned and problems is not None:

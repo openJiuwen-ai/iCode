@@ -344,10 +344,11 @@ def route_restart_settings(
         # Ordinary reloads replay the parent choice. Keep the user's most
         # recent explicit projection while a switch is pending.
         next_start = in_force.sandbox_next_start
+        rejected = in_force.sandbox_next_invalid
     else:
         # A fresh launch does not inherit a fork's synthetic process default.
         # Only rejected edits lack a usable next-start selection.
-        rejected = candidate_selection.problem or not selectors.isdisjoint(candidate.sealed_keys)
+        rejected = bool(candidate_selection.problem) or not selectors.isdisjoint(candidate.sealed_keys)
         saved = routed_values if rejected else candidate_values
         next_start = {
             entry.key: (saved[name], candidate.controlling_source_for(entry.key))
@@ -356,7 +357,12 @@ def route_restart_settings(
         }
     # Workspace staging carries the last acknowledged write. Only a settings
     # reload can advance it to the revision captured before its own read.
-    routed = replace(routed, sandbox_next_start=next_start, sandbox_write_revision=in_force.sandbox_write_revision)
+    routed = replace(
+        routed,
+        sandbox_next_start=next_start,
+        sandbox_next_invalid=rejected,
+        sandbox_write_revision=in_force.sandbox_write_revision,
+    )
     deferred = tuple(
         entry.key
         for name, entry in specs.items()

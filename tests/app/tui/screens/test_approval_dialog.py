@@ -1614,7 +1614,8 @@ async def test_sandbox_persistent_selection_keeps_workdir_scope() -> None:
         ("en", 32, "This working directory"),
     ],
 )
-async def test_keyboard_grant_scope_remains_visible_on_resize(locale, width, label):
+@pytest.mark.parametrize("scrolled", [False, True])
+async def test_keyboard_grant_scope_remains_visible_on_resize(locale, width, label, scrolled):
     from chrys.app.tui.i18n import LocaleController
     from chrys.foundation.i18n import Localizer
 
@@ -1626,11 +1627,16 @@ async def test_keyboard_grant_scope_remains_visible_on_resize(locale, width, lab
         tool_name="read_file",
         tool_kind="sandbox.read",
         presentation_kind="sandbox.read",
-        args={"path": "/outside/file"},
+        args={"path": "/outside/file", "tool": "read_file"},
         reuse_offer=ApprovalReuseOffer(kind="read_folder", targets=("/outside",)),
     )
-    async with TestApp().run_test(size=(width, 24)) as pilot:
+    height = 20 if scrolled else 24
+    async with TestApp().run_test(size=(width, height)) as pilot:
         await pilot.app.push_screen(dialog)
+        if scrolled:
+            await pilot.pause()
+            dialog.query_one("#approval-inner").scroll_end(animate=False)
+            await pilot.pause()
         dialog.query_one("#reuse-remember").focus()
         await pilot.press("space")
         dialog.query_one("#reuse-scope").focus()
@@ -1642,8 +1648,9 @@ async def test_keyboard_grant_scope_remains_visible_on_resize(locale, width, lab
             rows = dialog._compositor.render_strips()
             return " ".join(row.crop(region.x, region.right).text.strip() for row in rows[region.y : region.bottom])
 
-        for columns, height in ((width, 24), (120, 32), (width, 24)):
-            await pilot.resize_terminal(columns, height)
+        for columns, lines in ((width, height), (120, 32), (width, height)):
+            if (columns, lines) != (pilot.app.size.width, pilot.app.size.height):
+                await pilot.resize_terminal(columns, lines)
             await wait_for(
                 lambda columns=columns: (
                     visible_scope() == f"(*) {label}"

@@ -894,3 +894,104 @@ results["same_roots"] = RT.service_paths() == before
 """)
     assert result["dormant"] == ["workdir.skills_enabled"], result
     assert result["same_roots"]
+
+
+@needs_kernel
+def test_command_can_receive_keyboard_interrupt(sandbox: Sandbox) -> None:
+    result = sandbox.run(r"""
+code = "import signal; print(signal.getsignal(signal.SIGINT) == signal.default_int_handler)"
+check("interrupt", lambda: subprocess.check_output([sys.executable, "-c", code], text=True).strip())
+""")
+    assert result["interrupt"] == {"ok": True, "value": "True"}
+
+
+@needs_kernel
+def test_app_and_command_can_reopen_private_tempfiles(sandbox: Sandbox) -> None:
+    scratch = sandbox.root / "home" / "tmp"
+    scratch.mkdir(parents=True)
+    result = sandbox.run(
+        r"""
+import tempfile
+from pathlib import Path
+
+def round_trip():
+    with tempfile.NamedTemporaryFile() as temp:
+        temp.write(b"main")
+        temp.flush()
+        return Path(temp.name).read_text()
+
+check("main", round_trip)
+check("scratch", lambda: subprocess.check_output(["/bin/sh", "-c",
+    'echo test > "$TMPDIR/sample" && cat "$TMPDIR/sample"'], text=True).strip())
+""",
+        env={"TMPDIR": str(scratch)},
+    )
+    assert result["main"] == {"ok": True, "value": "main"}
+    assert result["scratch"] == {"ok": True, "value": "test"}
+
+
+@needs_kernel
+@pytest.mark.parametrize("package", [False, True])
+def test_workflow_uses_its_own_workspace_from_preview_through_run_and_delete(sandbox: Sandbox, package: bool) -> None:
+    import shlex
+
+    from tests.support.workflow_workers import python_workflow
+
+    folder = sandbox.other / ".chrys" / "workflows"
+    if package:
+        folder /= "my-demo"
+    folder.mkdir(parents=True)
+    code = python_workflow(
+        "from pathlib import Path\n"
+        "def fn(text):\n"
+        "    Path('output.txt').write_text(Path('f.txt').read_text())\n"
+        "    return 'ok'\n",
+        "fn",
+    )
+    if package:
+        python = sandbox.other / "python"
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python.chmod(0o700)
+        code = b'# /// script\n# [tool.chrys]\n# python = "../../../python"\n# ///\n' + code
+    entry = folder / "my-demo.py"
+    entry.write_bytes(code)
+    result = sandbox.run(
+        r"""
+import asyncio
+import pytest
+from pathlib import Path
+from chrys.foundation.models.workspace import Workspace
+from chrys.orchestration.workflows.catalog import WorkflowCatalog
+from chrys.service.llm.mock import MockChatClient
+from tests.orchestration.workflows._hosting import make_host, patch_runtime
+
+async def run():
+    with pytest.MonkeyPatch.context() as patch:
+        patch_runtime(patch, [MockChatClient(responses=[])])
+        host = make_host(Path(CONFIG), project=Path(WS))
+        try:
+            await host.start()
+            target = host.workflow_target("my-demo", new_session=True, workspace=Workspace(OTHER))
+            prepared = await host.preview_workflow(target, trust=True)
+            catalog = WorkflowCatalog(config_dir=Path(CONFIG), workdir=Path(OTHER))
+            results["current"] = catalog.is_current(prepared.preview)
+            results["code"] = prepared.preview.read_current_source() == prepared.preview.source.source
+            host.confirm_workflow(prepared)
+            outcome = await host.run_workflow_until_final(prepared)
+            results["outcome"] = outcome.outcome.value
+            entry = prepared.preview.source.canonical_path
+            catalog.check_delete(entry)
+            catalog.delete(entry)
+        finally:
+            await host.shutdown()
+
+asyncio.run(run())
+""",
+        env={"PYTHONPATH": str(Path(__file__).resolve().parents[3])},
+    )
+    assert result["current"]
+    assert result["code"]
+    assert result["outcome"] == "completed"
+    assert not entry.exists()
+    assert (sandbox.other / "output.txt").read_text() == "OTHER"
+    assert not (sandbox.ws / "output.txt").exists()

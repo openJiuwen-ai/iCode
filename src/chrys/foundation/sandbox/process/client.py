@@ -213,8 +213,14 @@ class Runtime:
 
     def confine_main(self) -> None:
         policy.ensure_user_cache_dirs()
-        policy.temp_write_paths()
-        self.main_allow = policy.main_allow(self.config_dir, [*self.settings.main_allow, str(self.sessions_dir)])
+        scratch = [
+            path
+            for path in policy.temp_write_paths()
+            if self.is_private(path) and not self.is_write_protected(path, holding_install=True)
+        ]
+        self.main_allow = policy.main_allow(
+            self.config_dir, [*self.settings.main_allow, str(self.sessions_dir), *scratch]
+        )
         profile = confine.Profile(
             mode="except",
             allow=self.main_allow,
@@ -857,7 +863,12 @@ class Runtime:
         writes = self._child_writes((*access.writable(), *git_dirs), writable_extra)
         # Existence of ancestor configs, skills, hooks and workflow directories
         # can change between two commands with the exact same workspace.
-        allow = policy.child_allow(self.config_dir, roots, self.settings.shell_allow, self.settings.floor_extra)
+        # Only scratch directories already accepted for writes need reopening.
+        # Reuse that verdict instead of repeating the checks on every spawn.
+        scratch = set(policy.temp_write_paths()).intersection(writes)
+        allow = policy.child_allow(
+            self.config_dir, roots, (*self.settings.shell_allow, *scratch), self.settings.floor_extra
+        )
         return confine.Profile(
             mode="except", allow=allow, deny_roots=self.private_roots, restrict_writes=True, write_allow=writes
         )

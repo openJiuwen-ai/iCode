@@ -17,6 +17,7 @@ from chrys.foundation.i18n import msg
 from chrys.foundation.sandbox.selection import SANDBOX_KEYS, SandboxBackend, select_backend
 
 _LABEL = msg("tui.settings.sandbox.label", fallback="Protection")
+_INVALID = msg("tui.settings.sandbox.invalid", fallback="Invalid configuration")
 _OFF = msg("tui.settings.sandbox.off", fallback="Off")
 _PROCESS = msg("tui.settings.sandbox.process", fallback="{backend} · files and commands")
 _SHELL = msg("tui.settings.sandbox.shell", fallback="{backend} · Shell only")
@@ -31,6 +32,7 @@ _CONFIRM = msg(
 )
 _MODES = {
     "": _OFF.bind(),
+    "invalid": _INVALID.bind(),
     SandboxBackend.PROCESS: _PROCESS.bind(backend=SandboxBackend.PROCESS.value),
     SandboxBackend.JIUWENBOX: _SHELL.bind(backend=SandboxBackend.JIUWENBOX.value),
 }
@@ -56,10 +58,12 @@ class SandboxRow(SelectRow):
         loaded = self._ports.loaded
         backend, enabled, legacy = (self._ports.projected_value(key) for key in SANDBOX_KEYS)
         selection = select_backend(backend=backend, enabled=enabled, files_enabled=legacy)
-        self._last_value = selection.backend if selection.enabled else ""
+        rejected = next((key for key in SANDBOX_KEYS if key in loaded.sealed_keys), None)
+        invalid = bool(selection.problem) or (loaded.sandbox_needs_repair and not self._ports.sandbox_edit_pending())
+        self._last_value = "invalid" if invalid else selection.backend if selection.enabled else ""
         self._error = None
         self.read_only_reason = None
-        self._provenance = provenance_view(loaded, self.spec.key)
+        self._provenance = provenance_view(loaded, rejected if invalid and rejected else self.spec.key)
         # A process override can also supply the normalized common keys.
         # Prefer its actual variable name over the derived settings' names.
         keys = reversed(SANDBOX_KEYS) if selection.backend == SandboxBackend.PROCESS else SANDBOX_KEYS
@@ -85,7 +89,7 @@ class SandboxRow(SelectRow):
     def _edited(self, value: Any, *, allow_confirm: bool = True) -> None:
         if not self._projected or value == self._last_value:
             return
-        if not allow_confirm or self.read_only_reason or not self._provenance.editable:
+        if value == "invalid" or not allow_confirm or self.read_only_reason or not self._provenance.editable:
             self.project()
             return
 

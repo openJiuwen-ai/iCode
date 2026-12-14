@@ -586,3 +586,24 @@ def test_status_uses_restored_workdir_settings(tmp_path, monkeypatch, capsys, en
     assert report["selected_enabled"] is report["enabled_at_next_start"] is enabled
     assert report["backend"] == "process"
     assert report["selected_backend"] == ("process" if enabled else "jiuwenbox")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_status_keeps_user_settings_link_and_reports_missing_target(tmp_path, monkeypatch, capsys, missing):
+    from tests.support.symlinks import symlink_or_skip
+
+    path = user_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(cli, "_config_dir", lambda: path.parent)
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    target = tmp_path / "dotfiles.yaml"
+    if not missing:
+        plant_owner_only_bytes(target, b"sandbox.backend: process\nsandbox.enabled: true\n")
+    symlink_or_skip(path, target)
+    monkeypatch.setattr(cli, "_live_check", lambda: (True, "ok"))
+    assert cli.main(["status", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert path.is_symlink()
+    assert report["selected_enabled"] is not missing
+    assert bool(report.get("warnings")) is missing

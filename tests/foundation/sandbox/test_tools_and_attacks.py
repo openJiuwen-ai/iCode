@@ -390,7 +390,7 @@ check("forge a grant for a grantable path", forge_grant)
     assert not r["widen own sandbox"]["ok"]
     assert r["ask broker for ~/.ssh"]["value"] is False
     # Known residual risk: pinned so a change in behaviour is noticed.
-    assert r["forge a grant for a grantable path"]["value"] == "OTHER"
+    assert r["forge a grant for a grantable path"] == {"ok": True, "value": "OTHER"}
 
 
 @pytest.mark.parametrize("tool", ["read_file", "grep", "glob"])

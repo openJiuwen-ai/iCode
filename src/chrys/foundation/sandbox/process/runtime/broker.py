@@ -607,7 +607,9 @@ def _no_late_imports(event: str, _args: tuple) -> None:
 def main() -> int:
     control = socket.socket(fileno=int(sys.argv[1]))
     config = json.loads(sys.argv[2])
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C belongs to iCode
+    # Ctrl+C belongs to iCode. A caught signal resets on exec, whereas
+    # SIG_IGN would also disable interrupts in commands and terminal jobs.
+    signal.signal(signal.SIGINT, lambda _signum, _frame: None)
     broker = Broker(config)
     sys.addaudithook(_no_late_imports)
     try:
