@@ -38,7 +38,6 @@ _SAFE_READONLY_COMMANDS = frozenset(
         "tac",
         "head",
         "tail",
-        "less",
         "more",
         "wc",
         "stat",
@@ -243,6 +242,17 @@ def _segment_command_and_args(segment: list[_ShellToken]) -> tuple[str, list[str
     return segment[idx].text, [token.text for token in segment[idx + 1 :]]
 
 
+def _is_safe_less_tokens(segment: list[_ShellToken], arg_count: int) -> bool:
+    """Reject dynamic words before ``--`` so runtime expansion cannot inject ``less -o``."""
+    arg_tokens = segment[len(segment) - arg_count :] if arg_count else []
+    for token in arg_tokens:
+        if token.dynamic:
+            return False
+        if token.text == "--":
+            return True
+    return True
+
+
 def _tokens_are_safe_readonly(tokens: list[_ShellToken]) -> bool:
     segments = _command_token_segments_from_tokens(tokens)
     if not segments:
@@ -256,6 +266,8 @@ def _tokens_are_safe_readonly(tokens: list[_ShellToken]) -> bool:
         # A runtime word can become an action or option, including in a
         # command dispatched by xargs. Only validate those against literal argv.
         if (cmd in {"find", "xargs"}) and any(token.dynamic or token.home_prefix for token in segment):
+            return False
+        if cmd == "less" and not _is_safe_less_tokens(segment, len(args)):
             return False
         if cmd in _SAFE_READONLY_COMMANDS:
             continue
