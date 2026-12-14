@@ -150,16 +150,7 @@ jobs:
             artifact: macos
             os: macos
             workers: 6
-            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui --ignore=tests/service/llm
-          # Each client probe builds a real SDK client in a fresh interpreter.
-          # With six workers a single probe exceeded its 15 s budget on macOS.
-          # Run the LLM tests serially so the probes have the runner to themselves.
-          - label: macos/llm
-            artifact: macos-llm
-            os: macos
-            workers: 0
-            skip_typecheck: true
-            pytest_args: tests/service/llm
+            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
           # The same TUI cut as Linux and Windows (see test_linux).
           - label: macos/1/tui
             artifact: macos-tui-1
