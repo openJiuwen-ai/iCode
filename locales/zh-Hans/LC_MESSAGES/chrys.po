@@ -13280,12 +13280,6 @@ msgstr "{backend} · 文件和命令"
 msgid "tui.settings.sandbox.shell"
 msgstr "{backend} · 仅 Shell 命令"
 
-#. English: No local sandbox is available on this platform.
-#. chrys-meta={"fingerprint":"7d5b6ac6b5f4b2e230a3856fddddeda464b3cb68a3d419836728591776bc80f8","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/settings/panes/sandbox.py
-msgid "tui.settings.sandbox.unsupported"
-msgstr "当前平台不支持本地沙箱。"
-
 #. English: Could not save settings; the store rejected: {keys}.
 #. chrys-meta={"fingerprint":"16a74971b57de5711328da353dbee3a64d24fe1089f8b419d04f51f960848eac","multiline":false,"placeholders":["keys"]}
 #: src/chrys/app/tui/screens/main/screen.py
@@ -20160,6 +20154,9 @@ msgstr "工作区列表无法保存：{reason}"
 
 #~ msgid "tui.settings.provenance.dotenv"
 #~ msgstr "被 {path}（{variable}）覆盖。"
+
+#~ msgid "tui.settings.sandbox.unsupported"
+#~ msgstr "当前平台不支持本地沙箱。"
 
 #~ msgid "tui.settings.section.prompt_shortcuts"
 #~ msgstr "快捷指令"

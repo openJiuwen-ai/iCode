@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
-import sys
 from typing import Any
 
 from chrys.app.tui.i18n import render_str, widget_localizer
+from chrys.app.tui.screens.settings.layout import sandbox_backends
 from chrys.app.tui.screens.settings.provenance import provenance_view
 from chrys.app.tui.screens.settings.rows import SelectRow
 from chrys.foundation import guard
@@ -26,7 +26,6 @@ _INHERITED = msg(
     "tui.settings.sandbox.inherited",
     fallback="Inherited from the parent window. Use /reload to read settings. Restart to switch backends or change process protection.",
 )
-_UNSUPPORTED = msg("tui.settings.sandbox.unsupported", fallback="No local sandbox is available on this platform.")
 _CONFIRM = msg(
     "tui.settings.sandbox.confirm", fallback="Change sandbox protection to {mode}? This affects all workspaces."
 )
@@ -45,11 +44,7 @@ class SandboxRow(SelectRow):
         return render_str(widget_localizer(self), _LABEL.bind())
 
     def _base_options(self) -> list[tuple[str, str]]:
-        options = [""]
-        if sys.platform in {"darwin", "linux"}:
-            options.append(SandboxBackend.PROCESS.value)
-        if sys.platform == "linux":
-            options.append(SandboxBackend.JIUWENBOX.value)
+        options = ["", *(backend.value for backend in sandbox_backends())]
         if self._last_value and self._last_value not in options:
             options.append(self._last_value)
         return [(render_str(widget_localizer(self), _MODES[name]), name) for name in options]
@@ -79,9 +74,6 @@ class SandboxRow(SelectRow):
                     )
                     self.read_only_reason = (_INHERITED if inherited else _PINNED).bind()
                 break
-        else:
-            if sys.platform not in {"darwin", "linux"} and not self._last_value:
-                self.read_only_reason = _UNSUPPORTED.bind()
         self.write_control(self._last_value, editable=self._provenance.editable and self.read_only_reason is None)
         self.refresh_localization()
         self._projected = True

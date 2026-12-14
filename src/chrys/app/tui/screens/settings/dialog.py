@@ -121,7 +121,7 @@ class SettingsDialog(BaseDialog[None]):
             return [NotificationsPane(self._ports.notifications())]
         localizer = widget_localizer(self)
         groups: list[Widget] = []
-        for section in tab.sections:
+        for section in tab.visible_sections:
             group = VerticalGroup(*(self._build_row(row) for row in section.rows), classes="settings-section")
             group.border_title = Text(render_str(localizer, section.title.bind()))
             groups.append(group)
@@ -245,7 +245,7 @@ class SettingsDialog(BaseDialog[None]):
             pane = self.query_one(f"#{pane_id(tab.id)}", TabPane)
             # Registered with the mount call, so a tab still mounting is retitled too.
             groups = list(pane.query(".settings-section"))
-            for group, section in zip(groups, tab.sections, strict=True):
+            for group, section in zip(groups, tab.visible_sections, strict=True):
                 group.border_title = Text(render_str(localizer, section.title.bind()))
         for row in self.rows():
             row.refresh_localization()

@@ -4,7 +4,7 @@ One user file, `~/.chrys/settings.yaml` (`%APPDATA%\chrys\settings.yaml` on Wind
 
 By default the sandbox is off. Shell commands then run on the host with [live output and background support](./tools.md#commands-that-keep-running-in-the-background).
 
-Press **F10** and open **Safety → Sandbox**, or enter `/settings safety`. Choose **Off**, **process · files and commands** (macOS and Linux) or **jiuwenbox · Shell only** (Linux). Confirm to save your user settings. Restart iCode after switching backends or toggling process protection. With jiuwenbox already selected, toggling it applies on closing Settings, after the current turn finishes. The selector is read-only when launch options, environment variables or the working directory control the selection. The footer shield shows current process protection only.
+On macOS or Linux, press **F10** and open **Safety → Sandbox**, or enter `/settings safety`. Choose **Off**, **process · files and commands** (macOS and Linux) or **jiuwenbox · Shell only** (Linux). Confirm to save your user settings. Restart iCode after switching backends or toggling process protection. With jiuwenbox already selected, toggling it applies on closing Settings, after the current turn finishes. The selector is read-only when launch options, environment variables or the working directory control the selection. The footer shield shows current process protection only.
 
 If you select **Off** before restarting, iCode cancels the pending backend switch and turns off the original backend on its usual schedule.
 
@@ -140,4 +140,4 @@ When iCode exits, it also deletes the sandboxes it created on each `sandbox.url`
 
 ## Windows and macOS
 
-Enabling jiuwenbox on Windows or macOS causes Shell commands to return an error. The process backend supports macOS and Linux.
+Windows supports neither backend, so Settings hides the Sandbox section. Existing sandbox settings stay in the user file. On macOS, Settings offers **Off** and **process**. Enabling jiuwenbox in the file on Windows or macOS causes Shell commands to return an error, even with a remote service URL.

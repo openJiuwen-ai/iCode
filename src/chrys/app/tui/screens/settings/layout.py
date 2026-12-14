@@ -11,11 +11,12 @@ that are persisted but deliberately not rendered yet are listed in
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from enum import Enum, auto
 
 from chrys.foundation.i18n import MessageDef, msg
-from chrys.foundation.sandbox.selection import SANDBOX_KEYS
+from chrys.foundation.sandbox.selection import SANDBOX_KEYS, SandboxBackend
 
 # ── Tab titles ─────────────────────────────────────────────────────────
 _TAB_GENERAL = msg("tui.settings.tab.general", fallback="General")
@@ -312,6 +313,15 @@ class SettingsSection:
     rows: tuple[SettingRowSpec, ...]
 
 
+def sandbox_backends() -> tuple[SandboxBackend, ...]:
+    """Choices offered by this build's platform in Settings."""
+    if sys.platform == "linux":
+        return (SandboxBackend.PROCESS, SandboxBackend.JIUWENBOX)
+    if sys.platform == "darwin":
+        return (SandboxBackend.PROCESS,)
+    return ()
+
+
 @dataclass(frozen=True, slots=True)
 class SettingsTab:
     id: str
@@ -320,6 +330,13 @@ class SettingsTab:
     sections: tuple[SettingsSection, ...]
     custom_pane: bool = False
     """Rendered by a dedicated pane rather than the generic row renderer."""
+
+    @property
+    def visible_sections(self) -> tuple[SettingsSection, ...]:
+        """Mount and relabel the same sections without changing the persisted settings schema."""
+        if sandbox_backends():
+            return self.sections
+        return tuple(section for section in self.sections if section.title is not _SECTION_SANDBOX)
 
 
 GENERAL_TAB_ID = "general"

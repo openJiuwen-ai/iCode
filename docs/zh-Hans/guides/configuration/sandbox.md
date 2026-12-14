@@ -4,7 +4,7 @@
 
 沙箱默认关闭。此时 Shell 命令直接在宿主机运行，支持[实时输出和后台执行](./tools.md#在后台继续运行的命令)。
 
-按 **F10** 打开**安全管控 → 沙箱**，或输入 `/settings safety`。选择**关闭**、**process · 文件和命令**（macOS、Linux）或 **jiuwenbox · 仅 Shell 命令**（Linux），确认后保存到用户设置。切换后端或更改 process 开关需要重启 iCode。同一 jiuwenbox 后端的开关会在关闭设置后重载，正在执行的回合会先结束。启动参数、环境变量或工作目录控制沙箱时，选择框为只读。底栏盾牌只反映当前进程的文件访问保护。
+在 macOS 或 Linux 上，按 **F10** 打开**安全管控 → 沙箱**，或输入 `/settings safety`。选择**关闭**、**process · 文件和命令**（macOS、Linux）或 **jiuwenbox · 仅 Shell 命令**（Linux），确认后保存到用户设置。切换后端或更改 process 开关需要重启 iCode。同一 jiuwenbox 后端的开关会在关闭设置后重载，正在执行的回合会先结束。启动参数、环境变量或工作目录控制沙箱时，选择框为只读。底栏盾牌只反映当前进程的文件访问保护。
 
 重启前选择**关闭**会取消尚未生效的后端切换，原后端仍按自身的重载或重启规则关闭。
 
@@ -140,4 +140,4 @@ iCode 退出时，也会删除它在用过的每个 `sandbox.url` 上创建的�
 
 ## Windows 和 macOS
 
-在 Windows 或 macOS 上启用 jiuwenbox 时，Shell 命令会返回错误。process 后端支持 macOS 和 Linux。
+Windows 不支持这两种后端，设置中隐藏整个“沙箱”区块，用户文件里的已有配置会保留。macOS 的设置中可选**关闭**或 **process**。在 Windows 或 macOS 上通过配置文件启用 jiuwenbox 时，即使指定远程服务地址，Shell 命令也会返回错误。
