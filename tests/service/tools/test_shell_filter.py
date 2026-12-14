@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.tools.builtins.shell_filter import (
@@ -185,6 +189,20 @@ def test_subshell_in_quotes_not_blocked() -> None:
     assert result.allowed
 
 
+def test_subshell_in_double_quotes_blocked() -> None:
+    f = ShellCommandFilter(allow_subshells=False)
+    assert not f.validate('echo "$(whoami)"').allowed
+    assert not f.validate('echo "`whoami`"').allowed
+    assert not READONLY.validate('echo "$(rm -rf /)"').allowed
+    assert not READONLY.validate('echo "`rm -rf /`"').allowed
+    assert f.validate(r'echo "\$(literal)"').allowed
+    assert f.validate('Write-Output "line1`nline2"', shell_name="pwsh").allowed
+    assert f.validate('Write-Output "line1`nline2"', shell_name="powershell").allowed
+    assert f.validate('Write-Output "`$(literal)"', shell_name="pwsh").allowed
+    assert not f.validate('Write-Output "$(Remove-Item foo)"', shell_name="pwsh").allowed
+    assert f.validate('echo "$(literal)"', shell_name="cmd").allowed
+
+
 # ──────────────────── Predefined presets ──────────────────────────────
 
 
@@ -255,6 +273,25 @@ async def test_execute_without_filter() -> None:
     shell = ShellTools(runtime)  # no filter
     result = await shell.execute("echo unrestricted", reason="test")
     assert "unrestricted" in result
+
+
+async def test_execute_forwards_shell_name_to_command_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = SessionEnvironment.capture()
+    shell = ShellTools(
+        runtime,
+        command_filter=ShellCommandFilter(whitelist=frozenset({"Write-Output"}), allow_subshells=False),
+    )
+    monkeypatch.setattr(shell, "_shell", SimpleNamespace(name="pwsh", path="pwsh", args=("-Command",), version=""))
+
+    async def _fake_run(*_args: object, **_kwargs: object) -> str:
+        return "line1\nline2\n[exit_code: 0]"
+
+    monkeypatch.setattr(shell, "_run", _fake_run)
+    allowed = await shell.execute('Write-Output "line1`nline2"', reason="test")
+    assert "[exit_code: 0]" in allowed
+
+    blocked = await shell.execute('Write-Output "$(Remove-Item foo)"', reason="test")
+    assert "blocked" in blocked.lower()
 
 
 # ──────────────────── Safe read-only detection ──────────────────────────
