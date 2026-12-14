@@ -655,7 +655,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         ):
                             reason = "unsupported_shell_configuration"
                         else:
-                            prepared_shell = prepare_shell(
+                            prepared_shell = await prepare_shell(
                                 shell_tool.shell,
                                 cmd,
                                 observed.executables,
@@ -671,6 +671,10 @@ class ApprovalMiddleware(FunctionMiddleware):
                         shell_review=shell_review,
                         launch_prepared=prepared_shell is not None,
                     )
+                except asyncio.CancelledError:
+                    if not validity.is_valid:
+                        _prejudge_logger.info("%s pre-judge preparation cancelled reason=invalidated", prejudge_mode)
+                    raise
                 except Exception as exc:
                     prepared_shell = None
                     # Exceptions from source processing can embed the full command.

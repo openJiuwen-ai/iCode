@@ -4027,6 +4027,7 @@
       ],
       "ApprovalMiddleware._process_with_evidence": [
         ["wrapper", "await run_abandonable('icode-write-target', self._prepare_file_write, fs_writer, parsed_args)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["wrapper", "await prepare_shell(shell_tool.shell, cmd, observed.executables, tuple(self._workspace_roots), validity=validity)", "unresolved", "chrys.service.approval.prejudge_v2.execution.prepare_shell"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
@@ -4483,6 +4484,14 @@
       ],
       "ApprovalJudge.review_direct": [
         ["wrapper", "await self.ask(system=_SYSTEM_PROMPT, user=build_user_prompt(request), parse=parse, correction='Invalid response. Return one JSON object with only \"approved\" (boolean) and \"reason\" (string). Write reason in the same language as the latest user prompt whenever possible.', exhausted_reason='Judge returned invalid response', stage='direct', log_path=log_path, meter=meter)", "unresolved", "chrys.service.approval.judge.ApprovalJudge.ask"]
+      ]
+    },
+    "chrys.service.approval.prejudge_v2.execution": {
+      "ApprovedShell.require_launch": [
+        ["wrapper", "await run_abandonable('icode-prejudge-recheck', _launch_snapshot, self.locations, self.environment, self.executables, self.roots)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
+      ],
+      "prepare_shell": [
+        ["wrapper", "await run_abandonable('icode-prejudge-prepare', _prepare_launch, locations, executables, roots)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
       ]
     },
     "chrys.service.approval.review_types": {
@@ -6305,10 +6314,15 @@
       "_await_pty_master_drained": [
         ["sleep", "await asyncio.sleep(0)", "event-loop-yield"]
       ],
+      "_shell_launch": [
+        ["awaitable", "await approved.require_launch(shell, command)", "unresolved"]
+      ],
       "_spawn_pipe": [
+        ["wrapper", "await _shell_launch(shell, command, pipe=True)", "unresolved", "chrys.service.tools.builtins.shell._shell_launch"],
         ["wrapper", "await spawn_managed_stdio_process(*argv, cwd=cwd, env=env, limit=_READ_CHUNK_BYTES)", "unresolved", "chrys.foundation.platform.process.spawn_managed_stdio_process"]
       ],
       "_spawn_pty": [
+        ["wrapper", "await _shell_launch(shell, command)", "unresolved", "chrys.service.tools.builtins.shell._shell_launch"],
         ["awaitable", "await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL, stdout=slave, stderr=slave, cwd=cwd, env=env, preexec_fn=_setup_pty)", "unresolved"],
         ["awaitable", "await asyncio.get_running_loop().connect_read_pipe(lambda: PtyOutputProtocol(reader), master_file)", "unresolved"],
         ["awaitable", "await run.close()", "unresolved"]

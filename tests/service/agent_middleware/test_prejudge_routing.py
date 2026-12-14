@@ -154,7 +154,7 @@ async def test_structured_allow_respects_commit_and_launch_lifetime(tmp_path, mo
             raise asyncio.CancelledError
         if outcome == "failed":
             raise RuntimeError("fixture failure")
-        approved.require_launch(shell.shell, command)
+        await approved.require_launch(shell.shell, command)
         launch_calls += 1
 
     async def commit_then_launch() -> None:
@@ -617,7 +617,7 @@ async def test_literal_dollar_argv_preserves_readonly_approval(tmp_path, monkeyp
             shell = tool.bound_instance
             assert isinstance(shell, ShellTools)
             assert approved.claim(shell.shell, command)
-            approved.require_launch(shell.shell, command)
+            await approved.require_launch(shell.shell, command)
 
     execute = AsyncMock(spec=lambda: None, side_effect=issue_if_bound)
     try:

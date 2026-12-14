@@ -336,15 +336,15 @@ def _prepare_pipe_command(command: str, shell: ShellInfo) -> str:
     return f"{_POWERSHELL_UTF8_PREAMBLE}\n{command}"
 
 
-def _shell_launch(
+async def _shell_launch(
     shell: ShellInfo, command: str, *, pipe: bool = False
 ) -> tuple[list[tuple[str, ...]], dict[str, str]]:
     approved = isolated_shell_call.get()
     if approved is None:
         payload = _prepare_pipe_command(command, shell) if pipe else command
         return _shell_argv_variants(shell, payload), build_shell_subprocess_env()
-    approved.require_launch(shell, command)
-    return _shell_argv_variants(shell, command, startup_args=("--noprofile", "--norc")), approved.environment
+    await approved.require_launch(shell, command)
+    return _shell_argv_variants(shell, command, startup_args=("--noprofile", "--norc")), dict(approved.environment)
 
 
 _READ_CHUNK_BYTES = 64 * 1024
@@ -652,7 +652,7 @@ async def _spawn_pty(command: str, shell: ShellInfo, cwd: str) -> _Command:
         # stdio fds are inherited, ``setsid`` applies to fsatrace, and
         # the shell inherits its process group — draining and
         # group-kill behave exactly as untraced.
-        argv_variants, env = _shell_launch(shell, command)
+        argv_variants, env = await _shell_launch(shell, command)
         proc: asyncio.subprocess.Process | None = None
         for index, argv in enumerate(argv_variants):
             try:
@@ -742,7 +742,7 @@ async def _spawn_pipe(command: str, shell: ShellInfo, cwd: str) -> _Command:
     of its own elsewhere: every process the command starts can be listed and
     stopped with it.
     """
-    argv_variants, env = _shell_launch(shell, command, pipe=True)
+    argv_variants, env = await _shell_launch(shell, command, pipe=True)
     proc: ManagedStdioProcess | None = None
     for index, argv in enumerate(argv_variants):
         try:

@@ -136,7 +136,7 @@ async def test_structured_allow_precedes_legacy_readonly(allow_policy: Path, mon
         shell = tool.bound_instance
         assert isinstance(shell, ShellTools)
         assert approved is not None and approved.claim(shell.shell, "configured_tool --version")
-        approved.require_launch(shell.shell, "configured_tool --version")
+        await approved.require_launch(shell.shell, "configured_tool --version")
         executed = True
 
     try:
