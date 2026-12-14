@@ -71,6 +71,46 @@ approval:
     assert policy.set_user_override("require") is False
 
 
+def test_text_false_shell_filter_flags_do_not_bypass_restrictions(tmp_path: Path) -> None:
+    """``"false"`` in ``tools.shell_filter`` flags must coerce to ``False``, and ``null`` to default ``True``."""
+    restricted = tmp_path / "restricted.yaml"
+    restricted.write_text(
+        """\
+name: restricted-shell
+tools:
+  shell_filter:
+    mode: whitelist
+    commands: [echo]
+    allow_redirections: "false"
+    allow_subshells: "false"
+""",
+        encoding="utf-8",
+    )
+
+    sf = load_profile_from_yaml(restricted).tools.shell_filter
+    assert sf is not None
+    assert sf.allow_redirections is False
+    assert sf.allow_subshells is False
+
+    null_defaults = tmp_path / "null-defaults.yaml"
+    null_defaults.write_text(
+        """\
+name: null-defaults-shell
+tools:
+  shell_filter:
+    mode: whitelist
+    commands: [echo]
+    allow_redirections: null
+    allow_subshells: null
+""",
+        encoding="utf-8",
+    )
+    sf_null = load_profile_from_yaml(null_defaults).tools.shell_filter
+    assert sf_null is not None
+    assert sf_null.allow_redirections is True
+    assert sf_null.allow_subshells is True
+
+
 def test_profile_with_non_text_display_name_is_not_registered(tmp_path: Path) -> None:
     """A refused profile never reaches the registry, so a selector miss stays a miss."""
     (tmp_path / "good.yaml").write_text("name: good\n", encoding="utf-8")

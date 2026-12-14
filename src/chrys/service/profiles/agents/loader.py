@@ -520,8 +520,8 @@ def _parse_shell_filter(raw: object) -> ShellFilterConfig | None:
         preset=_shell_filter_preset(raw_map.get("preset", "")),
         mode=raw_map.get("mode", "whitelist"),
         commands=raw_map.get("commands", []),
-        allow_redirections=raw_map.get("allow_redirections", True),
-        allow_subshells=raw_map.get("allow_subshells", True),
+        allow_redirections=coerce_bool(raw_map.get("allow_redirections"), default=True),
+        allow_subshells=coerce_bool(raw_map.get("allow_subshells"), default=True),
     )
 
 
