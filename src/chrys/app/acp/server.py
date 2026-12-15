@@ -213,6 +213,11 @@ ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
 #    ``subAgentPause`` in its handshake (see _declares_sub_agent_pause).
 ACP_EXTENSION_API_VERSION = 2
 
+# Upper bound for restoring a main-agent tool card to ``in_progress`` after
+# permission is allowed, matching the 5-second bound on terminal card updates
+# so a slow client never stalls ``ApprovalResponse`` delivery.
+_RESUME_TOOL_CARD_TIMEOUT_SECONDS = 5.0
+
 
 # Sub-agent tool-result metadata keys whose values carry whole file contents.
 _FILE_SNAPSHOT_KEY = "file_snapshot"
@@ -2403,7 +2408,10 @@ class ChrysAcpServer:
             and (resume_update := bridge.resume_tool_call_update(event.call_id)) is not None
         ):
             try:
-                await client.session_update(session_id=session_id, update=resume_update)
+                await asyncio.wait_for(
+                    client.session_update(session_id=session_id, update=resume_update),
+                    timeout=_RESUME_TOOL_CARD_TIMEOUT_SECONDS,
+                )
             except Exception:
                 logger.debug("Failed to restore tool card %s to in_progress", event.call_id, exc_info=True)
         await event_bus.publish(

@@ -1272,3 +1272,57 @@ async def test_permission_does_not_restore_in_progress_on_reject_or_non_main_car
     )
 
     assert len(client.updates) == before_count
+
+
+@pytest.mark.anyio
+async def test_allowed_permission_resume_update_timeout_does_not_block_response(monkeypatch) -> None:
+    import chrys.app.acp.server as acp_server_module
+
+    monkeypatch.setattr(acp_server_module, "_RESUME_TOOL_CARD_TIMEOUT_SECONDS", 0.02)
+
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient(option_id="allow")
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    bridge = AcpEventBridge()
+    pending: dict[str, ApprovalRequest] = {}
+    responses: list[ApprovalResponse] = []
+
+    async def _collect(event: ApprovalResponse) -> None:
+        responses.append(event)
+
+    await host.event_bus.subscribe(ApprovalResponse, _collect)
+    await server._handle_event(
+        "s1",
+        InvocationToolCallStart(
+            origin=InvocationOrigin("turn", "s1", "inv-1", None),
+            call_id="call-slow-1",
+            tool_name="bash",
+            tool_kind="shell",
+            args={"command": "echo hi"},
+            session_id="s1",
+        ),
+        bridge,
+        pending,
+    )
+
+    async def _stalled_update(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(client, "session_update", _stalled_update)
+    await server._handle_event(
+        "s1",
+        ApprovalRequest(
+            request_id="req-slow-1",
+            call_id="call-slow-1",
+            tool_name="bash",
+            tool_kind="shell",
+            args={"command": "echo hi"},
+            session_id="s1",
+        ),
+        bridge,
+        pending,
+    )
+
+    assert len(responses) == 1
+    assert responses[0].approved is True
