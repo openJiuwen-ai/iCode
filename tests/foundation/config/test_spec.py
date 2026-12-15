@@ -157,8 +157,7 @@ def test_every_dangerous_shipped_field_is_sealed_and_defaults_safe() -> None:
     assert fail_closed.mutation_trace_fsatrace_path == ""
 
 
-def test_a_persisted_field_without_a_label_is_rejected_at_construction() -> None:
-    """The panel renders every persisted field, so a missing label is a hole in it."""
+def test_a_persisted_field_requires_a_label_unless_explicitly_config_only() -> None:
     with pytest.raises(ValueError, match="persisted settings require a label"):
         SettingSpec(
             key="ui.unlabelled",
@@ -167,6 +166,14 @@ def test_a_persisted_field_without_a_label_is_rejected_at_construction() -> None
             group="ui",
             kind=Kind.TEXT,
         )
+
+
+def test_config_only_fields_must_persist_without_panel_copy() -> None:
+    interval = specs_by_key(Settings)["approval.baseline_learning_interval_replies"]
+    with pytest.raises(ValueError, match="config-only"):
+        replace(interval, label=_PLAIN_LABEL)
+    with pytest.raises(ValueError, match="config-only"):
+        replace(interval, persist=False)
 
 
 def test_a_runtime_only_field_may_go_without_a_label() -> None:
