@@ -83,9 +83,15 @@ async def await_engine_startup(app: ChrysApp, pilot: Pilot) -> None:
     assert task is not None, "expected on_mount to schedule engine startup"
     # Startup itself awaits call_after_refresh. Keep driving the headless
     # screen until that paint and the subsequent engine work have finished.
-    async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
-        await wait_for(task.done, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="engine startup after paint")
-        await task
+    try:
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            await wait_for(
+                task.done, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="engine startup after paint"
+            )
+    except TimeoutError as exc:
+        exc.add_note(f"Waiting for engine startup after paint: {task!r}")
+        raise
+    await task
 
 
 def make_chrys_app(
