@@ -751,8 +751,6 @@ class MCPConnectionCache:
 
     async def _connect_and_store(self, key: str, effective: MCPEffectiveConfig) -> MCPTool:
         """Connect an MCP server and publish the result into the cache entry."""
-        config = effective.config
-        mcp_tool: MCPTool | None = None
         stored = False
         try:
             mcp_tool = await self._open_marked_tool(effective)
@@ -769,10 +767,8 @@ class MCPConnectionCache:
                     return mcp_tool
             finally:
                 if not stored:
-                    await self._close_tool(config.name, mcp_tool)
+                    await self._close_untracked_tools((mcp_tool,))
         except asyncio.CancelledError:
-            if mcp_tool is not None and not stored:
-                await self._close_tool(config.name, mcp_tool)
             raise
         except Exception:
             async with self._lock:
