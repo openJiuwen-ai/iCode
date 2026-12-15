@@ -1,6 +1,4 @@
-# Copyright (c) 2021 Will McGugan
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-# Contains code adapted from Textual (MIT License; see NOTICE).
 
 """Keep source order without hashing the entire stylesheet for every node.
 
@@ -23,6 +21,7 @@ logger = logging.getLogger(__name__)
 _PATCH = FilePatch(
     package="textual",
     module_file="css/stylesheet.py",
+    # Match string from Will McGugan's Textual (MIT, see NOTICE 1.1 and 4.1).
     old_fragment="        rules = list(filter(limit_rules.__contains__, reversed(self.rules)))",
     new_fragment="""\
         source = self.rules
